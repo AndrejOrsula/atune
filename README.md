@@ -1,5 +1,15 @@
 # atune
 
-Hyperparameter optimization in Rust for reinforcement learning and other iterative workloads.
+**Rust-native hyperparameter optimization, built for reinforcement learning.**
 
-Licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/atune_core` | Model, traits, samplers, schedulers, storage — `wasm32`-clean |
+| `crates/atune` | Facade: re-exports, feature wiring, heavy-dependency algorithms |
+
+## License
+
+Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at
+your option.

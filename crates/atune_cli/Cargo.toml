@@ -1,0 +1,29 @@
+[package]
+name = "atune_cli"
+description = "Command-line interface for the atune hyperparameter optimization framework"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md" # relative to this package, not the workspace root
+keywords.workspace = true
+categories = ["command-line-utilities", "science"]
+
+[[bin]]
+name = "atune"
+path = "src/main.rs"
+# The binary is named `atune`, the same as the facade *library*. Without this,
+# `cargo doc --workspace` warns about an output-filename collision
+# (rust-lang/cargo#6313); the binary has no useful rustdoc anyway.
+doc = false
+
+[dependencies]
+# The workspace entry is `default-features = false` (see the root manifest), so
+# the binary opts back into what it needs: it is a native CLI and always wants
+# the OS facilities.
+atune = { workspace = true, features = ["system"] }
+
+[lints]
+workspace = true

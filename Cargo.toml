@@ -1,0 +1,76 @@
+[workspace]
+members = [
+    # Model, traits, samplers, schedulers, storage — wasm-clean
+    "crates/atune_core",
+    # Facade: re-exports, feature wiring, heavy-dep algorithms
+    "crates/atune",
+    # Binary `atune`
+    "crates/atune_cli",
+    # Procedural macros (`#[derive(Space)]`)
+    "crates/atune_derive",
+    # `atune_macros` is not a workspace member.
+    # DSL earns its existence).
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/AndrejOrsula/atune"
+readme = "README.md"
+keywords = ["hyperparameter", "optimization", "tuning", "hpo", "search"]
+categories = ["science", "algorithms"]
+
+[workspace.dependencies]
+## Internal crates (path + version so they are publishable)
+# `default-features = false` on both internal entries is what makes
+# `cargo test -p atune_core --no-default-features` mean anything: with defaults
+# left on, `atune_cli -> atune -> atune/default -> atune_core/system` would be
+# unified back in and `atune_core` would compile *with* `system` regardless of
+# the flag. Each dependent opts back into the features it actually needs.
+atune = { path = "crates/atune", version = "0.1.0", default-features = false }
+# The facade owns the feature wiring and forwards `atune_core/system` through
+# its own `system` feature.
+atune_core = { path = "crates/atune_core", version = "0.1.0", default-features = false }
+atune_derive = { path = "crates/atune_derive", version = "0.1.0" }
+
+## External
+# `rand` is pulled with `default-features = false`: the default feature set
+# enables `sys_rng`/`thread_rng`, which drag in `getrandom` and break
+# `wasm32-unknown-unknown` (no backend without an explicit cfg). The RNG
+# algorithm is pinned to `rand_chacha::ChaCha8Rng`,
+# so an OS entropy source is never needed inside the model layer.
+rand = { version = "0.10", default-features = false, features = ["std"] }
+rand_chacha = { version = "0.10", default-features = false, features = [
+    "std",
+] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0"
+
+# Lint policy. Applied to every member via
+# `[lints] workspace = true`. The release gate runs clippy with `-D warnings`,
+# so everything below that is a `warn` is effectively an error in CI.
+[workspace.lints.rust]
+# Unsafe code is forbidden by default.
+unsafe_code = "forbid"
+# Public items should include documentation.
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# No panics on library paths. These are `warn` (hence CI errors)
+# rather than `deny`/`forbid` so that test modules and provably-infallible
+# spots can opt out locally with `#[allow(clippy::unwrap_used)]` (+ a comment
+# saying why) instead of the whole workspace becoming unbuildable.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# The `todo!` lint is temporarily allowed while seam implementations are incomplete.
+todo = "allow"

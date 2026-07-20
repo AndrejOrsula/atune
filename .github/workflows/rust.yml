@@ -1,0 +1,110 @@
+name: Rust
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MSRV: "1.92"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release_gate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --all-targets
+
+      # `--all-targets` deliberately EXCLUDES doctests, so this step is not
+      # redundant: without it the doc examples — which are the executable
+      # statement of several load-bearing contracts — are never even compiled.
+      - name: cargo test --doc
+        run: cargo test --workspace --doc
+
+      # The storage conformance suite lives behind `cfg(any(feature =
+      # "conformance", test))`, so the workspace doctest run above never even
+      # compiles its examples — and those examples ARE the "write your own
+      # Storage backend" guide. Without this step it can rot silently.
+      - name: cargo test -p atune_core --features conformance --doc
+        run: cargo test -p atune_core --features conformance --doc
+
+      # Per-package, because a workspace-wide `--no-default-features` is a
+      # no-op here: `atune_cli` depends on `atune` with `features = ["system"]`,
+      # and feature unification would re-enable `atune_core/system` anyway.
+      # Only selecting `atune_core` alone actually isolates it.
+      - name: cargo test -p atune_core --no-default-features
+        run: cargo test -p atune_core --all-targets --no-default-features
+
+      - name: cargo test -p atune_core --doc --no-default-features
+        run: cargo test -p atune_core --doc --no-default-features
+
+      - name: cargo clippy -p atune_core --no-default-features
+        run: cargo clippy -p atune_core --all-targets --no-default-features -- -D warnings
+
+      - name: cargo check -p atune --no-default-features
+        run: cargo check -p atune --all-targets --no-default-features
+
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: git diff whitespace check
+        run: git diff --check
+
+  wasm:
+    # Keep the core buildable for wasm32-unknown-unknown without clocks, files or threads.
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: cargo check (wasm32-unknown-unknown)
+        run: cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features
+
+  deny:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources

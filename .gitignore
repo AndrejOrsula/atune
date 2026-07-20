@@ -1,0 +1,22 @@
+## Rust & Cargo
+## NOTE: Cargo.lock IS committed — this workspace ships a binary (`atune`).
+/target/
+**/*.rs.bk
+**/*.pdb
+**/.cargo/config.toml
+!.cargo/config.toml
+
+## Editors
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/*.code-snippets
+.idea/
+*.swp
+*.swo
+
+## OS noise
+.DS_Store
+Thumbs.db

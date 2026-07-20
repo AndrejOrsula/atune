@@ -1,0 +1,199 @@
+//! The crate-wide error type.
+//!
+//! `atune` never panics on library paths:
+//! every fallible operation returns [`Result`], and every failure mode that a
+//! caller might reasonably want to *distinguish* gets its own variant rather
+//! than being flattened into a string.
+//!
+//! Two variants carry special meaning:
+//!
+//! - [`Error::TrialPruned`] is a **sentinel**, not a failure. It is what
+//!   [`TrialCtx::should_stop`](crate::objective::TrialCtx::should_stop)
+//!   returns so that objective code can bail out with `?` when a scheduler
+//!   decides the trial is not worth continuing. A trial that ends this way is
+//!   recorded as [`TrialState::Pruned`](crate::trial::TrialState::Pruned), not
+//!   as a failure.
+//! - [`Error::LostRace`] is the *typed* form of "somebody else got there
+//!   first". Storage backends report a lost state transition as `Ok(false)`
+//!   from [`Storage::try_transition`](crate::storage::Storage::try_transition);
+//!   this variant exists for the paths where the loss is not expressible as a
+//!   boolean.
+
+/// The crate-wide result alias.
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// Everything that can go wrong inside `atune`.
+///
+/// The type is fully owned (no borrowed lifetimes) and `Send + Sync`, so it
+/// can cross thread and process boundaries, be stored in a trial record, and
+/// be boxed into a foreign error chain.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The trial was pruned by the scheduler; the objective should stop.
+    ///
+    /// This is the `?`-able sentinel described in the module documentation. It
+    /// signals a *decision*, not an error: the trial's last intermediate value
+    /// becomes its objective value
+    /// (see [`FrozenTrial::objective_value`](crate::trial::FrozenTrial::objective_value)).
+    #[error("trial pruned")]
+    TrialPruned,
+
+    /// A parameter's distribution is incompatible with the one already
+    /// recorded for that name in this study.
+    ///
+    /// Numeric bound drift is *accepted*; a change of categorical choice set,
+    /// of log scaling, or of distribution kind is rejected — see
+    /// [`Distribution::is_compatible_with`](crate::space::Distribution::is_compatible_with).
+    #[error("parameter `{param}` is incompatible with the recorded distribution: {reason}")]
+    Incompatible {
+        /// The parameter name.
+        param: String,
+        /// Why the two distributions cannot describe the same parameter.
+        reason: String,
+    },
+
+    /// A parameter name was referenced that the search space does not declare.
+    #[error("unknown parameter `{0}`")]
+    UnknownParam(String),
+
+    /// A value falls outside the support of its distribution.
+    #[error("value for parameter `{param}` is out of range: {detail}")]
+    OutOfRange {
+        /// The parameter name.
+        param: String,
+        /// What was expected and what was seen.
+        detail: String,
+    },
+
+    /// A search space (or a single distribution) is malformed.
+    ///
+    /// Raised by the fallible [`Distribution`](crate::space::Distribution)
+    /// constructors: `low > high`, a non-finite bound, a non-positive step, a
+    /// logarithmic distribution whose lower bound is not strictly positive, a
+    /// duplicate parameter name, an empty or duplicated categorical choice
+    /// set.
+    #[error("invalid search space: {0}")]
+    InvalidSpace(String),
+
+    /// A finite search space has no unvisited configuration left.
+    ///
+    /// Returned by exhaustive samplers (`Grid`) once every point of the
+    /// cartesian product has been handed out.
+    #[error("search space exhausted")]
+    SpaceExhausted,
+
+    /// A concurrent worker won a race for the same resource.
+    ///
+    /// Callers should re-read state and retry rather than fail the study.
+    #[error("lost a race against a concurrent worker")]
+    LostRace,
+
+    /// The requested operation contradicts durable state.
+    ///
+    /// The canonical case is mutating a finished trial: `Complete`, `Pruned`
+    /// and `Failed` trials are immutable.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    /// The requested study, trial or state blob does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// A storage backend failed for a backend-specific reason.
+    #[error("storage: {0}")]
+    Storage(String),
+
+    /// A sampler failed to produce a value.
+    #[error("sampler: {0}")]
+    Sampler(String),
+
+    /// A scheduler failed to reach a decision.
+    #[error("scheduler: {0}")]
+    Scheduler(String),
+
+    /// The user's objective function failed.
+    ///
+    /// The original error is preserved as the source of the chain so that a
+    /// failed trial's record keeps the real cause
+    #[error("objective failed: {0}")]
+    Objective(#[source] Box<dyn core::error::Error + Send + Sync>),
+}
+
+impl Error {
+    /// Wraps a user error from an objective function.
+    ///
+    /// ```
+    /// use atune_core::error::Error;
+    ///
+    /// let io = std::io::Error::other("checkpoint missing");
+    /// let err = Error::objective(io);
+    /// assert!(matches!(err, Error::Objective(_)));
+    /// ```
+    #[must_use]
+    pub fn objective<E>(source: E) -> Self
+    where
+        E: core::error::Error + Send + Sync + 'static,
+    {
+        Self::Objective(Box::new(source))
+    }
+
+    /// Returns `true` for the [`Error::TrialPruned`] sentinel.
+    ///
+    /// Study loops use this to route a pruned trial to
+    /// [`TrialState::Pruned`](crate::trial::TrialState::Pruned) instead of
+    /// [`TrialState::Failed`](crate::trial::TrialState::Failed).
+    #[must_use]
+    pub const fn is_pruned(&self) -> bool {
+        matches!(self, Self::TrialPruned)
+    }
+
+    /// Returns `true` if retrying the operation may succeed.
+    ///
+    /// Lost races are always retryable; nothing else is decided here (a
+    /// retry policy for failed *trials* is a study-level concern).
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::LostRace)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
+mod tests {
+    use super::{Error, Result};
+
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+
+    #[test]
+    fn error_is_send_sync_and_owned() {
+        assert_send_sync::<Error>();
+        assert_send_sync::<Result<()>>();
+    }
+
+    #[test]
+    fn pruned_sentinel_is_distinguishable() {
+        assert!(Error::TrialPruned.is_pruned());
+        assert!(!Error::LostRace.is_pruned());
+        assert!(Error::LostRace.is_retryable());
+        assert!(!Error::TrialPruned.is_retryable());
+    }
+
+    #[test]
+    fn objective_wraps_a_source() {
+        let err = Error::objective(std::io::Error::other("boom"));
+        let source = core::error::Error::source(&err).map(ToString::to_string);
+        assert_eq!(source.as_deref(), Some("boom"));
+        assert_eq!(err.to_string(), "objective failed: boom");
+    }
+
+    #[test]
+    fn messages_name_the_parameter() {
+        let err = Error::Incompatible {
+            param: "lr".into(),
+            reason: "choice set changed".into(),
+        };
+        assert!(err.to_string().contains("lr"));
+        assert!(err.to_string().contains("choice set changed"));
+    }
+}

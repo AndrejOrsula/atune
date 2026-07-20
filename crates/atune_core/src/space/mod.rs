@@ -1,0 +1,34 @@
+//! Search spaces: values, distributions, transforms, schemas.
+//!
+//! The layer is four types deep and no deeper:
+//!
+//! | Type | Answers |
+//! |---|---|
+//! | [`ParamValue`] | *what* one parameter is set to, with its type intact |
+//! | [`Distribution`] | *which* values are legal, and how to map them to `[0, 1]` |
+//! | [`Assignment`] | what a whole trial was set to (sorted by name) |
+//! | [`SpaceSchema`] | which parameters a study declares (in declaration order) |
+//!
+//! Two invariants run through all of them:
+//!
+//! - **Parameters are identified by stable string names, values are typed.**
+//!   Nothing is keyed on declaration order (the footgun that global-counter
+//!   designs hit), and a boolean never becomes the integer `1` (the collapse
+//!   that Optuna's `f64` union suffers).
+//! - **There is exactly one transform layer.** [`Distribution::to_unit`] and
+//!   [`Distribution::from_unit`] are the only implementations of log scaling,
+//!   step snapping and categorical indexing in the codebase; a sampler that
+//!   wants numeric vectors goes through them explicitly.
+//!
+//! Conditional parameters (`enabled_if`) are deliberately absent: they arrive
+//! with `#[derive(Space)]`.
+
+mod assignment;
+mod distribution;
+mod schema;
+mod value;
+
+pub use assignment::Assignment;
+pub use distribution::{Distribution, MAX_GRID_POINTS, Scale};
+pub use schema::{ParamSpec, SpaceSchema};
+pub use value::{CatChoices, ParamValue, ValueKind};

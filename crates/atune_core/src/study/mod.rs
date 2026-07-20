@@ -1,0 +1,476 @@
+//! Studies: configuration, budgets, and the read snapshot.
+//!
+//! A study is a search space, a direction (or several), a seed, a budget and
+//! the trials evaluated so far. This module owns the *data* half of that: the
+//! configuration a study is created from, and the [`StudyView`] snapshot that
+//! samplers and schedulers see.
+//!
+//! # Status
+//!
+//! The driving half (`Study`, ask/tell, `optimize`)
+//! is complete.
+
+mod view;
+
+pub use view::StudyView;
+
+// Re-exported for convenience: a cursor is a storage concept, but almost every
+// caller meets it through a `StudyView`.
+pub use crate::storage::Cursor;
+
+use crate::error::{Error, Result};
+use crate::space::SpaceSchema;
+use serde::{Deserialize, Serialize};
+
+/// Which way is better for one objective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Direction {
+    /// Smaller is better.
+    Minimize,
+    /// Larger is better.
+    Maximize,
+}
+
+impl Direction {
+    /// `true` if `candidate` is strictly better than `incumbent`.
+    ///
+    /// NaN is never better than anything, and nothing is better than NaN —
+    /// a NaN objective cannot silently win a comparison.
+    #[must_use]
+    pub fn is_better(self, candidate: f64, incumbent: f64) -> bool {
+        if candidate.is_nan() || incumbent.is_nan() {
+            return false;
+        }
+        match self {
+            Self::Minimize => candidate < incumbent,
+            Self::Maximize => candidate > incumbent,
+        }
+    }
+
+    /// The value that any real objective beats.
+    #[must_use]
+    pub const fn worst_value(self) -> f64 {
+        match self {
+            Self::Minimize => f64::INFINITY,
+            Self::Maximize => f64::NEG_INFINITY,
+        }
+    }
+}
+
+/// What the `step` of an intermediate report counts.
+///
+/// Declaring the unit is what makes multi-fidelity scheduling explicit instead
+/// of "whatever `step` meant to the caller":
+/// a budget of 1e6 *steps* and a budget of 1e6 *episodes* are wildly different
+/// runs, and a scheduler that rations fidelity has to know which it is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ResourceUnit {
+    /// Environment steps — the RL default.
+    #[default]
+    Steps,
+    /// Completed episodes.
+    Episodes,
+    /// Milliseconds of wall time.
+    Walltime,
+    /// A caller-defined unit (`"epochs"`, `"samples"`, …).
+    Custom(String),
+}
+
+impl ResourceUnit {
+    /// A short label, for logs and reports.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Steps => "steps",
+            Self::Episodes => "episodes",
+            Self::Walltime => "walltime_ms",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
+/// What a study is allowed to spend.
+///
+/// Every field is optional; `None` means unbounded. Budgets are enforced at
+/// ask time and exposed to objectives through
+/// [`TrialCtx::budget`](crate::objective::TrialCtx::budget), because an RL run
+/// legitimately needs to know how many environment steps it may use
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    /// Maximum number of trials to create.
+    pub max_trials: Option<u64>,
+    /// Maximum total fidelity, in the study's
+    /// [`ResourceUnit`], summed over trials.
+    pub max_fidelity_units: Option<u64>,
+    /// Wall-clock deadline, in the study clock's milliseconds. Compared
+    /// against a [`Clock`](crate::clock::Clock); never read from the OS here.
+    pub deadline_millis: Option<u64>,
+}
+
+impl Budget {
+    /// An unbounded budget.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            max_trials: None,
+            max_fidelity_units: None,
+            deadline_millis: None,
+        }
+    }
+
+    /// A budget of `max_trials` trials.
+    #[must_use]
+    pub const fn trials(max_trials: u64) -> Self {
+        Self {
+            max_trials: Some(max_trials),
+            ..Self::unbounded()
+        }
+    }
+
+    /// Sets the fidelity budget.
+    #[must_use]
+    pub const fn with_fidelity_units(mut self, units: u64) -> Self {
+        self.max_fidelity_units = Some(units);
+        self
+    }
+
+    /// Sets the deadline, in the study clock's milliseconds.
+    #[must_use]
+    pub const fn with_deadline_millis(mut self, millis: u64) -> Self {
+        self.deadline_millis = Some(millis);
+        self
+    }
+
+    /// `true` if nothing is limited.
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        self.max_trials.is_none()
+            && self.max_fidelity_units.is_none()
+            && self.deadline_millis.is_none()
+    }
+
+    /// `true` if the budget is exhausted at `(trials, fidelity_units, now)`.
+    ///
+    /// `now_millis` comes from the study's [`Clock`](crate::clock::Clock).
+    #[must_use]
+    pub fn is_exhausted(&self, trials: u64, fidelity_units: u64, now_millis: u64) -> bool {
+        self.max_trials.is_some_and(|limit| trials >= limit)
+            || self
+                .max_fidelity_units
+                .is_some_and(|limit| fidelity_units >= limit)
+            || self.deadline_millis.is_some_and(|at| now_millis >= at)
+    }
+}
+
+/// Everything a study is created from.
+///
+/// The seed is part of the configuration, not of the runtime: reproducing a
+/// study means reading this back from storage and running again.
+///
+/// ```
+/// use atune_core::study::{Direction, StudyConfig};
+///
+/// let cfg = StudyConfig::new("ppo-cartpole")
+///     .with_seed(42)
+///     .with_directions([Direction::Maximize])
+///     .unwrap();
+///
+/// assert_eq!(cfg.seed(), 42);
+/// assert!(!cfg.is_multi_objective());
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StudyConfigRepr", into = "StudyConfigRepr")]
+pub struct StudyConfig {
+    name: String,
+    directions: Vec<Direction>,
+    seed: u64,
+    space: Option<SpaceSchema>,
+    resource_unit: ResourceUnit,
+    metric_names: Option<Vec<String>>,
+}
+
+impl StudyConfig {
+    /// A single-objective, minimizing study with seed `0` and no declared
+    /// space.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            directions: vec![Direction::Minimize],
+            seed: 0,
+            space: None,
+            resource_unit: ResourceUnit::default(),
+            metric_names: None,
+        }
+    }
+
+    /// Sets the objective directions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if the list is empty — a study without a
+    /// direction cannot rank anything.
+    pub fn with_directions<I>(mut self, directions: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = Direction>,
+    {
+        self.directions = directions.into_iter().collect();
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Sets the study seed — the root of every derived seed.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Attaches a statically declared search space.
+    ///
+    /// When a space is attached, the relative (joint) space is exact rather
+    /// than inferred from history.
+    #[must_use]
+    pub fn with_space(mut self, space: SpaceSchema) -> Self {
+        self.space = Some(space);
+        self
+    }
+
+    /// Declares what intermediate `step` values count.
+    #[must_use]
+    pub fn with_resource_unit(mut self, unit: ResourceUnit) -> Self {
+        self.resource_unit = unit;
+        self
+    }
+
+    /// Names the objectives, for reports and dashboards.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if the number of names does not match the
+    /// number of directions.
+    pub fn with_metric_names<I, S>(mut self, names: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.metric_names = Some(names.into_iter().map(Into::into).collect());
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The study's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The objective directions; at least one.
+    #[must_use]
+    pub fn directions(&self) -> &[Direction] {
+        &self.directions
+    }
+
+    /// The study seed.
+    #[must_use]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// The statically declared search space, if there is one.
+    #[must_use]
+    pub const fn space(&self) -> Option<&SpaceSchema> {
+        self.space.as_ref()
+    }
+
+    /// What intermediate `step` values count.
+    #[must_use]
+    pub const fn resource_unit(&self) -> &ResourceUnit {
+        &self.resource_unit
+    }
+
+    /// The objective names, if they were declared.
+    #[must_use]
+    pub fn metric_names(&self) -> Option<&[String]> {
+        self.metric_names.as_deref()
+    }
+
+    /// `true` if the study has more than one objective.
+    #[must_use]
+    pub fn is_multi_objective(&self) -> bool {
+        self.directions.len() > 1
+    }
+
+    /// Checks the configuration's invariants.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if there is no direction, or if the metric
+    /// names do not match the directions one for one.
+    pub fn validate(&self) -> Result<()> {
+        if self.directions.is_empty() {
+            return Err(Error::InvalidSpace(
+                "a study needs at least one direction".into(),
+            ));
+        }
+        if let Some(names) = &self.metric_names
+            && names.len() != self.directions.len()
+        {
+            return Err(Error::InvalidSpace(format!(
+                "{} metric names for {} directions",
+                names.len(),
+                self.directions.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Serialization mirror of [`StudyConfig`], so that deserialization runs the
+/// same validation as the builder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StudyConfigRepr {
+    name: String,
+    directions: Vec<Direction>,
+    seed: u64,
+    space: Option<SpaceSchema>,
+    resource_unit: ResourceUnit,
+    metric_names: Option<Vec<String>>,
+}
+
+impl TryFrom<StudyConfigRepr> for StudyConfig {
+    type Error = Error;
+
+    fn try_from(repr: StudyConfigRepr) -> Result<Self> {
+        let cfg = Self {
+            name: repr.name,
+            directions: repr.directions,
+            seed: repr.seed,
+            space: repr.space,
+            resource_unit: repr.resource_unit,
+            metric_names: repr.metric_names,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+impl From<StudyConfig> for StudyConfigRepr {
+    fn from(cfg: StudyConfig) -> Self {
+        Self {
+            name: cfg.name,
+            directions: cfg.directions,
+            seed: cfg.seed,
+            space: cfg.space,
+            resource_unit: cfg.resource_unit,
+            metric_names: cfg.metric_names,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    reason = "tests may panic and compare exact constants"
+)]
+mod tests {
+    use super::{Budget, Direction, ResourceUnit, StudyConfig};
+    use crate::error::Error;
+    use crate::space::{Distribution, ParamSpec, SpaceSchema};
+
+    #[test]
+    fn direction_comparisons_are_nan_safe() {
+        assert!(Direction::Minimize.is_better(1.0, 2.0));
+        assert!(!Direction::Minimize.is_better(2.0, 1.0));
+        assert!(
+            !Direction::Minimize.is_better(1.0, 1.0),
+            "ties are not better"
+        );
+        assert!(Direction::Maximize.is_better(2.0, 1.0));
+        assert!(!Direction::Maximize.is_better(f64::NAN, 1.0));
+        assert!(!Direction::Maximize.is_better(1.0, f64::NAN));
+        assert_eq!(Direction::Minimize.worst_value(), f64::INFINITY);
+        assert_eq!(Direction::Maximize.worst_value(), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn resource_units_carry_a_label() {
+        assert_eq!(ResourceUnit::default(), ResourceUnit::Steps);
+        assert_eq!(ResourceUnit::Steps.label(), "steps");
+        assert_eq!(ResourceUnit::Walltime.label(), "walltime_ms");
+        assert_eq!(ResourceUnit::Custom("epochs".into()).label(), "epochs");
+    }
+
+    #[test]
+    fn budgets_are_unbounded_until_set() {
+        assert!(Budget::default().is_unbounded());
+        assert!(!Budget::default().is_exhausted(u64::MAX, u64::MAX, u64::MAX));
+
+        let budget = Budget::trials(10)
+            .with_fidelity_units(1_000)
+            .with_deadline_millis(5_000);
+        assert!(!budget.is_unbounded());
+        assert!(!budget.is_exhausted(9, 999, 4_999));
+        assert!(budget.is_exhausted(10, 0, 0), "trial limit");
+        assert!(budget.is_exhausted(0, 1_000, 0), "fidelity limit");
+        assert!(budget.is_exhausted(0, 0, 5_000), "deadline");
+    }
+
+    #[test]
+    fn config_defaults_are_single_objective_minimizing() {
+        let cfg = StudyConfig::new("s");
+        assert_eq!(cfg.name(), "s");
+        assert_eq!(cfg.directions(), [Direction::Minimize]);
+        assert_eq!(cfg.seed(), 0);
+        assert_eq!(cfg.space(), None);
+        assert_eq!(cfg.resource_unit(), &ResourceUnit::Steps);
+        assert_eq!(cfg.metric_names(), None);
+        assert!(!cfg.is_multi_objective());
+    }
+
+    #[test]
+    fn config_builder_validates() {
+        let space =
+            SpaceSchema::new(
+                [ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()],
+            )
+            .unwrap();
+        let cfg = StudyConfig::new("s")
+            .with_seed(7)
+            .with_space(space.clone())
+            .with_resource_unit(ResourceUnit::Episodes)
+            .with_directions([Direction::Minimize, Direction::Maximize])
+            .unwrap()
+            .with_metric_names(["loss", "reward"])
+            .unwrap();
+        assert_eq!(cfg.seed(), 7);
+        assert_eq!(cfg.space(), Some(&space));
+        assert!(cfg.is_multi_objective());
+        assert_eq!(cfg.metric_names().unwrap().len(), 2);
+
+        assert!(matches!(
+            StudyConfig::new("s").with_directions([]),
+            Err(Error::InvalidSpace(_))
+        ));
+        assert!(matches!(
+            StudyConfig::new("s").with_metric_names(["a", "b"]),
+            Err(Error::InvalidSpace(_))
+        ));
+    }
+
+    #[test]
+    fn config_serde_round_trips_and_validates() {
+        let cfg = StudyConfig::new("s")
+            .with_seed(3)
+            .with_directions([Direction::Maximize])
+            .unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: StudyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+
+        let bad = r#"{"name":"s","directions":[],"seed":0,"resource_unit":"Steps","space":null,"metric_names":null}"#;
+        assert!(serde_json::from_str::<StudyConfig>(bad).is_err());
+    }
+}

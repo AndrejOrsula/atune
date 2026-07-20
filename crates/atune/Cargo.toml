@@ -1,0 +1,44 @@
+[package]
+name = "atune"
+description = "Rust-native hyperparameter optimization, built for reinforcement learning"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md" # relative to this package, not the workspace root
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["system"]
+
+# Forwards `atune_core`'s OS-facility gate (system clock, thread-parallel
+# `optimize`). Turning it off keeps the facade `wasm32`-compatible.
+system = ["atune_core/system"]
+# Exports the storage conformance suite (see `atune_core`).
+conformance = ["atune_core/conformance"]
+
+# ---------------------------------------------------------------------------
+# Reserved feature names. Each is a deliberate no-op today so that downstream
+# feature wiring can be written against the final names.
+# ---------------------------------------------------------------------------
+# In-house GP-EI sampler (pulls `faer` for Cholesky/eigendecomposition).
+gp = []
+# In-house CMA-ES sampler (pulls `faer`).
+cmaes = []
+# `SqliteStorage` backed by bundled rusqlite.
+sqlite = []
+# fANOVA hyperparameter-importance analysis.
+fanova = []
+# Optuna journal/RDB import-export converters.
+optuna-compat = []
+# Tokio adapter wrapping ask/tell for async objectives.
+async = []
+
+[dependencies]
+atune_core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "atune_derive"
+description = "Procedural macros for the atune hyperparameter optimization framework"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md" # relative to this package, not the workspace root
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+
+[lints]
+workspace = true
