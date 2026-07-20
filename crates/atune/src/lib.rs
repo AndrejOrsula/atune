@@ -195,6 +195,9 @@ pub mod storage {
     #[cfg(feature = "conformance")]
     pub use atune_core::storage::conformance;
     pub use atune_core::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+    /// The flagship single-file, resume-by-replay backend (needs `system`).
+    #[cfg(feature = "system")]
+    pub use atune_core::storage::{Durability, FailedOver, JournalOptions, JournalStorage};
 }
 
 /// Studies: configuration, budgets, the read snapshot, and the loop.

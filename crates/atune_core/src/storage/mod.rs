@@ -26,8 +26,12 @@
 
 #[cfg(any(feature = "conformance", test))]
 pub mod conformance;
+#[cfg(feature = "system")]
+mod journal;
 mod mem;
 
+#[cfg(feature = "system")]
+pub use journal::{Durability, FailedOver, JournalOptions, JournalStorage};
 pub use mem::MemStorage;
 
 use crate::error::Result;

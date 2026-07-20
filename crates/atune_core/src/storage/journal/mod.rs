@@ -1,0 +1,872 @@
+//! The journal [`Storage`] backend — one file, no server. See [`JournalStorage`].
+//!
+//! # Operating a shared-filesystem journal (the HPC path)
+//!
+//! The journal exists so that *N* workers can tune one study by pointing at one
+//! file on a shared filesystem, with no database, no server and no coordinator
+//! needed. This section is the operator's guide to
+//! running that on a cluster and recovering it when a node dies. The knobs it
+//! refers to are all on [`JournalOptions`]; the failure behaviour it describes
+//! is proven by the integration tests in `crates/atune_core/tests/journal_*.rs`.
+//!
+//! ## A SLURM array of workers
+//!
+//! Give every array task the *same* journal path and a *distinct*
+//! [`worker`](JournalOptions::worker) id — `SLURM_ARRAY_TASK_ID` is exactly the
+//! right value, since two workers that share a journal must not share an id (it
+//! is what a stale-lock report, a fail-over decision and
+//! [`FrozenTrial::worker`](crate::trial::FrozenTrial::worker) all name):
+//!
+//! ```text
+//! #!/bin/bash
+//! #SBATCH --job-name=atune-study
+//! #SBATCH --array=0-31            # 32 workers, all on one shared-fs journal
+//! #SBATCH --output=/scratch/%x-%a.log
+//!
+//! # One shared journal on the parallel/NFS filesystem every node mounts.
+//! export ATUNE_JOURNAL=/scratch/shared/study.jsonl
+//! export ATUNE_WORKER_ID="${SLURM_ARRAY_TASK_ID}"
+//!
+//! # Each task opens the same file, derives its own worker id, and appends.
+//! # Whichever task first finds the file missing creates the study; the rest
+//! # replay it and join in. No task is special, and none is a server.
+//! srun atune worker --journal "${ATUNE_JOURNAL}" --worker "${ATUNE_WORKER_ID}"
+//! ```
+//!
+//! There is no ordering requirement between tasks and no separate "create the
+//! study" step to run first: study and trial creation are ordinary appends
+//! serialised by the lock, so the first worker to reach an empty path writes the
+//! header and the `create-study` record, and every other worker replays it.
+//!
+//! ## The durability knob
+//!
+//! [`Durability`] chooses when the log is `fsync`ed:
+//!
+//! - [`Durability::Record`] (the default) `fsync`s after every record, so a
+//!   call that returned has its record on the disk. It costs one round trip per
+//!   mutation — a handful per trial, negligible beside an objective evaluation —
+//!   and it is the right default because it makes *"the study is what the file
+//!   says"* literally true even across a machine crash.
+//! - [`Durability::Os`] hands each record to the operating system and `fsync`s
+//!   only at snapshots. Other workers (and other NFS clients, once the server
+//!   has the write) still see records immediately; a *process* death loses
+//!   nothing; only a *machine* crash can lose the un-synced tail, and replay
+//!   then resumes from the last complete record — which is what recovery does
+//!   anyway. Choose it when a whole SLURM array will simply be re-queued after a
+//!   node failure, so trading the per-record `fsync` for throughput is free.
+//!
+//! ## Heartbeats, grace periods and a dead node
+//!
+//! A running worker records a [`heartbeat`](Storage::heartbeat) periodically.
+//! When a node is preempted, hits its wall-clock limit or is `kill -9`ed, its
+//! trials stop beating. Any surviving worker calls
+//! [`fail_over_stale`](JournalStorage::fail_over_stale), which fails over every
+//! `Running` trial whose last heartbeat is older than the grace period — by
+//! default twice [`heartbeat_interval_millis`](JournalOptions::heartbeat_interval_millis),
+//! or the explicit [`stale_after_millis`](JournalOptions::stale_after_millis) —
+//! and, if [`requeue_on_failover`](JournalOptions::requeue_on_failover) is on,
+//! re-enqueues the failed configuration as a fresh trial so it is still
+//! evaluated. Exactly one worker wins each fail-over; the rest see the trial as
+//! already finished and move on.
+//!
+//! Two grace periods are deliberately distinct:
+//!
+//! - the **fail-over** grace above governs a stale *trial* — how long a silent
+//!   heartbeat is tolerated before another worker takes the trial over;
+//! - the **lock** grace, [`lock_grace_millis`](JournalOptions::lock_grace_millis),
+//!   governs a stale *lock* — a worker `kill -9`ed while holding the append lock
+//!   leaves the lock file behind, and it may be broken only once it is older
+//!   than this. Set it comfortably longer than the slowest single append (an
+//!   `fsync` on a busy NFS server) and shorter than a human's patience; it
+//!   bounds how long one dead worker can block the study's writers.
+//!
+//! **After a node dies there is nothing to repair by hand.** A killed worker
+//! leaves at most a torn final record (discarded on the next read and truncated
+//! before the next append) and possibly a stale lock (broken automatically
+//! after [`lock_grace_millis`](JournalOptions::lock_grace_millis)). The
+//! remaining workers keep going; a fresh worker can be started against the same
+//! path at any time and will resume by replay. The only operator action, if the
+//! study is otherwise idle, is to let one worker run
+//! [`fail_over_stale`](JournalStorage::fail_over_stale) so the dead node's
+//! in-flight trials are re-queued rather than left `Running` forever.
+//!
+//! ## The honest limits of the NFS story
+//!
+//! The lock is an `O_EXCL`/symlink create rather than `flock`/`fcntl`
+//! precisely because POSIX record locks are unreliable over NFS (they need a
+//! working `rpc.lockd`/NLM, silently degrade to no-ops on some exports, and are
+//! lost across a server reboot). The exclusive create is the one primitive every
+//! NFS version guarantees, and the snapshot is published by `rename`, which is
+//! atomic on POSIX and NFS. The correctness of a multi-worker journal therefore
+//! rests on two filesystem guarantees — atomic exclusive-create and atomic
+//! rename — plus newline-framing, and on *no* reliance on append being atomic.
+//!
+//! What this crate's tests cannot establish is that a *particular* server and
+//! mount actually deliver those guarantees: `sync` vs `async` exports, the
+//! `actimeo` attribute-cache window, `nolock`, and `NFSv3` vs `NFSv4` all change the
+//! picture, and no in-process test stands in for them. Before trusting a new
+//! shared filesystem, run the multi-process contention check against a scratch
+//! directory on it — see `nfs_real_filesystem_contention` in
+//! `crates/atune_core/tests/journal_nfs.rs`, driven by the `ATUNE_NFS_DIR`
+//! environment variable. If that passes, the journal's assumptions hold on your
+//! mount; if it does not, prefer a single-host backend (sqlite) or the
+//! remote backend over a shared-fs journal there.
+
+mod lock;
+mod log;
+mod record;
+mod snapshot;
+mod state;
+
+#[cfg(test)]
+mod tests;
+
+pub use log::Durability;
+
+use self::lock::FileLock;
+use self::log::Log;
+use self::record::{Op, OpRecord};
+use self::state::JournalState;
+use crate::clock::{Clock, SystemClock};
+use crate::error::{Error, Result};
+use crate::id::{StudyId, TrialId, WorkerId};
+use crate::space::{Distribution, ParamValue};
+use crate::storage::{Cursor, Scope, StateBlob, Storage};
+use crate::study::StudyConfig;
+use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How many ops between automatic snapshots, unless configured otherwise.
+const DEFAULT_SNAPSHOT_EVERY: u64 = 1_024;
+
+/// How long a worker waits for the append lock before giving up.
+const DEFAULT_LOCK_TIMEOUT_MILLIS: u64 = 30_000;
+
+/// How old a held lock has to be before any worker may break it.
+const DEFAULT_LOCK_GRACE_MILLIS: u64 = 60_000;
+
+/// The interval a worker is assumed to heartbeat at.
+const DEFAULT_HEARTBEAT_INTERVAL_MILLIS: u64 = 30_000;
+
+/// Everything a [`JournalStorage`] can be tuned with.
+///
+/// Every knob has a default that is right for the headline case — a handful of
+/// workers on a shared filesystem — and every one of them is stated here
+/// rather than hidden in the implementation.
+///
+/// ```
+/// use atune_core::storage::{Durability, JournalOptions};
+/// use atune_core::id::WorkerId;
+///
+/// // A SLURM array task: identify yourself, and trade the per-record fsync
+/// // for throughput because the job will re-run from the journal anyway.
+/// let options = JournalOptions::new()
+///     .worker(WorkerId::new(7))
+///     .durability(Durability::Os)
+///     .snapshot_every(Some(4_096));
+/// ```
+#[derive(Debug, Clone)]
+pub struct JournalOptions {
+    /// This handle's worker identity, stamped onto every record it writes.
+    worker: WorkerId,
+    /// The clock every timestamp and every lock stamp comes from.
+    clock: Arc<dyn Clock>,
+    /// When the log is `fsync`ed.
+    durability: Durability,
+    /// Ops between automatic snapshots; `None` disables them.
+    snapshot_every: Option<u64>,
+    /// How long to wait for the append lock.
+    lock_timeout_millis: u64,
+    /// How old a held lock must be before it may be broken.
+    lock_grace_millis: u64,
+    /// The heartbeat interval fail-over's default grace period is derived from.
+    heartbeat_interval_millis: u64,
+    /// Overrides the derived fail-over grace period.
+    stale_after_millis: Option<u64>,
+    /// Whether fail-over re-enqueues the trial it failed.
+    requeue_on_failover: bool,
+}
+
+impl Default for JournalOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JournalOptions {
+    /// The defaults: worker `0`, the system clock, an `fsync` per record,
+    /// a snapshot every 1024 ops, a 30 s lock wait, a 60 s stale-lock grace,
+    /// a 30 s heartbeat interval and no re-enqueue on fail-over.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            worker: WorkerId::new(0),
+            clock: Arc::new(SystemClock::new()),
+            durability: Durability::default(),
+            snapshot_every: Some(DEFAULT_SNAPSHOT_EVERY),
+            lock_timeout_millis: DEFAULT_LOCK_TIMEOUT_MILLIS,
+            lock_grace_millis: DEFAULT_LOCK_GRACE_MILLIS,
+            heartbeat_interval_millis: DEFAULT_HEARTBEAT_INTERVAL_MILLIS,
+            stale_after_millis: None,
+            requeue_on_failover: false,
+        }
+    }
+
+    /// Names this handle among the study's workers.
+    ///
+    /// Two workers sharing a journal **must not** share an id: the id is what
+    /// a stale-lock report, a fail-over decision and
+    /// [`FrozenTrial::worker`](crate::trial::FrozenTrial::worker) all name. In
+    /// a SLURM array, `SLURM_ARRAY_TASK_ID` is exactly the right value.
+    #[must_use]
+    pub const fn worker(mut self, worker: WorkerId) -> Self {
+        self.worker = worker;
+        self
+    }
+
+    /// Uses `clock` for record timestamps and lock stamps.
+    ///
+    /// It has to agree with the other workers' clocks: staleness — of a lock,
+    /// of a heartbeat — is a comparison between a value one process wrote and
+    /// a value another process read. The default is the system clock, which is
+    /// what every node in a cluster already agrees on to within NTP's error.
+    #[must_use]
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Chooses when the log is `fsync`ed.
+    #[must_use]
+    pub const fn durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    /// Snapshots every `n` ops; `None` never snapshots automatically.
+    #[must_use]
+    pub const fn snapshot_every(mut self, n: Option<u64>) -> Self {
+        self.snapshot_every = n;
+        self
+    }
+
+    /// How long a worker waits for the append lock before reporting failure.
+    #[must_use]
+    pub const fn lock_timeout_millis(mut self, millis: u64) -> Self {
+        self.lock_timeout_millis = millis;
+        self
+    }
+
+    /// How old a held lock must be before another worker may break it.
+    ///
+    /// It bounds how long a `kill -9`ed worker can block the study, so it
+    /// should be comfortably longer than the slowest single append (an `fsync`
+    /// on a busy NFS server) and shorter than a human's patience.
+    #[must_use]
+    pub const fn lock_grace_millis(mut self, millis: u64) -> Self {
+        self.lock_grace_millis = millis;
+        self
+    }
+
+    /// The interval workers heartbeat at.
+    ///
+    /// Fail-over's grace period is twice this unless
+    /// [`stale_after_millis`](Self::stale_after_millis) overrides it
+    #[must_use]
+    pub const fn heartbeat_interval_millis(mut self, millis: u64) -> Self {
+        self.heartbeat_interval_millis = millis;
+        self
+    }
+
+    /// Overrides the fail-over grace period derived from the heartbeat interval.
+    #[must_use]
+    pub const fn stale_after_millis(mut self, millis: Option<u64>) -> Self {
+        self.stale_after_millis = millis;
+        self
+    }
+
+    /// Whether [`JournalStorage::fail_over_stale`] re-enqueues what it fails.
+    #[must_use]
+    pub const fn requeue_on_failover(mut self, requeue: bool) -> Self {
+        self.requeue_on_failover = requeue;
+        self
+    }
+
+    /// How long a trial's heartbeat may be silent before it is stale.
+    #[must_use]
+    fn grace_millis(&self) -> u64 {
+        self.stale_after_millis
+            .unwrap_or_else(|| self.heartbeat_interval_millis.saturating_mul(2))
+    }
+}
+
+/// What one fail-over did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedOver {
+    /// The trial that was found stale and moved to
+    /// [`TrialState::Failed`].
+    pub trial: TrialId,
+    /// The worker that owned it, if it was ever recorded.
+    pub previous_owner: Option<WorkerId>,
+    /// The trial created to retry the same configuration, if
+    /// [`JournalOptions::requeue_on_failover`] is on.
+    pub replacement: Option<TrialId>,
+}
+
+/// The state one journal keeps in memory.
+#[derive(Debug)]
+struct Inner {
+    /// The file and the replay position.
+    log: Log,
+    /// The replayed state.
+    state: JournalState,
+    /// The op count the last successful snapshot covered.
+    snapshot_ops: u64,
+}
+
+/// A study in one append-only file: `grep`-able, resumable, and shared between
+/// processes with no server.
+///
+/// This is the flagship backend. A journal is
+/// **JSON Lines**: a versioned header record, then exactly one record per
+/// mutation, appended and never rewritten. That single design choice buys all
+/// of:
+///
+/// - **resume is replay.** Opening a journal folds its records into the same
+///   in-memory shape [`MemStorage`](crate::storage::MemStorage) keeps, so a
+///   resumed study is not *similar* to the one that was interrupted, it is the
+///   same one. Nothing has to be flushed on shutdown, because nothing is ever
+///   held back.
+/// - **multi-process with no coordinator.** A SLURM array of workers against
+///   one journal on a shared filesystem is the whole distribution story: zero
+///   servers, zero ports, zero database. Appends are serialised by an advisory
+///   lock built from the one primitive NFS actually guarantees (see
+///   [`JournalOptions::lock_grace_millis`] and the module source); readers
+///   never take it.
+/// - **a study you can read with `grep`.** Every record is one line of JSON
+///   tagged with its op: `grep '"kind":"set-values"' study.jsonl` is the whole
+///   result set, on a cluster login node, with no `atune` binary in sight.
+/// - **crash tolerance by construction.** A worker killed mid-write leaves a
+///   torn final line; it is discarded on read and truncated away before the
+///   next append, because a record that was never finished is a record that
+///   never happened.
+///
+/// # Files
+///
+/// | Path | What |
+/// |---|---|
+/// | `<path>` | the log — the only authoritative file |
+/// | `<path>.lock` | the append lock, held for the duration of one append |
+/// | `<path>.snapshot` | an optimization: the replayed state as of op *n* |
+///
+/// Deleting a study means deleting all three. A snapshot left next to a
+/// *recreated* journal is normally recognised as unrelated (it carries the
+/// journal's header line) and ignored, but there is no reason to rely on that.
+///
+/// # Durability
+///
+/// Exactly one thing is written per mutating call: one `write(2)` of one whole
+/// record, at the end of the file, with the append lock held. That is what
+/// makes torn and reordered records impossible for a *reader* regardless of
+/// the [`Durability`] setting; the setting chooses whether the write is also
+/// `fsync`ed before the call returns ([`Durability::Record`], the default) or
+/// left to the operating system ([`Durability::Os`]). Snapshots are always
+/// `fsync`ed before they are published, and they are published by `rename`, so
+/// a snapshot is either wholly there or wholly absent.
+///
+/// # Concurrency
+///
+/// Threads of one process share one journal handle and are serialised by an
+/// in-process mutex; separate processes are serialised by the lock file. Reads
+/// take the in-process mutex but never the file lock: they catch up on the
+/// tail they have not read yet, which is how a worker learns what the other
+/// workers did. (Because a write holds the mutex across acquiring the file
+/// lock, an in-process read can wait behind a concurrent writer — up to that
+/// writer's lock-acquisition time — but it never contends for the file lock
+/// itself.) A [`Cursor`] is therefore
+/// durable and portable — it is a study-local sequence number derived from the
+/// log, identical in every process that replays the same file, not a memory
+/// offset that resets when a worker restarts.
+///
+/// ```
+/// use atune_core::prelude::*;
+/// use atune_core::storage::JournalStorage;
+///
+/// let dir = std::env::temp_dir().join("atune-journal-doc-basic");
+/// std::fs::create_dir_all(&dir).expect("create the study directory");
+/// let path = dir.join("study.jsonl");
+/// # let _ = std::fs::remove_file(&path);
+/// # let _ = std::fs::remove_file(dir.join("study.jsonl.snapshot"));
+///
+/// let storage = JournalStorage::open(&path)?;
+/// let study = storage.create_study(StudyConfig::new("demo").with_seed(7))?;
+/// let trial = storage.create_trial(study, None)?;
+/// storage.try_transition(trial.id, TrialState::Waiting, TrialState::Running)?;
+/// storage.set_values(trial.id, &[0.25])?;
+/// storage.try_transition(trial.id, TrialState::Running, TrialState::Complete)?;
+/// drop(storage);
+///
+/// // A second process — here, a second handle — resumes by replaying.
+/// let resumed = JournalStorage::open(&path)?;
+/// assert_eq!(resumed.get_trial(trial.id)?.objective_value(), Some(&[0.25][..]));
+/// assert_eq!(resumed.study_config(study)?.seed(), 7);
+/// # let _ = std::fs::remove_dir_all(&dir);
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct JournalStorage {
+    /// The log path.
+    path: PathBuf,
+    /// `<path>.lock`.
+    lock_path: PathBuf,
+    /// `<path>.snapshot`.
+    snapshot_path: PathBuf,
+    /// The tuning knobs, including the clock and this handle's worker id.
+    options: JournalOptions,
+    /// Everything mutable.
+    inner: Mutex<Inner>,
+}
+
+impl JournalStorage {
+    /// Opens (creating if necessary) the journal at `path`, with the defaults.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the file cannot be created or read, if it is not
+    /// a journal, if its format version is newer than this build understands,
+    /// or if it is corrupt in a way replay cannot explain (a gap in the record
+    /// sequence, an identity that does not match the one replay derives). A
+    /// *torn final record* is none of those: it is discarded.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::with_options(path, JournalOptions::new())
+    }
+
+    /// Opens the journal at `path` with `options`.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn with_options(path: impl AsRef<Path>, options: JournalOptions) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let lock_path = sibling(&path, ".lock");
+        let snapshot_path = sibling(&path, ".snapshot");
+        let now = options.clock.now_millis();
+
+        // Creating the file and writing its header is two steps, so it happens
+        // under the lock: two workers starting at once must not produce two
+        // headers.
+        let lock = FileLock::acquire(
+            &lock_path,
+            options.worker,
+            options.clock.as_ref(),
+            options.lock_grace_millis,
+            options.lock_timeout_millis,
+        )?;
+        let inner = Self::replay(&path, &snapshot_path, &options, now)?;
+        drop(lock);
+
+        Ok(Self {
+            path,
+            lock_path,
+            snapshot_path,
+            options,
+            inner: Mutex::new(inner),
+        })
+    }
+
+    /// Replays the journal, from a snapshot if there is a usable one.
+    ///
+    /// A snapshot is only ever an optimization, so a snapshot-seeded replay
+    /// that fails for *any* reason is retried from the first record before the
+    /// failure is reported: the log is the truth, and a bad side-file must not
+    /// be able to make a good study unopenable.
+    fn replay(
+        path: &Path,
+        snapshot_path: &Path,
+        options: &JournalOptions,
+        now: u64,
+    ) -> Result<Inner> {
+        let mut log = Log::open(path, options.worker, now)?;
+        let mut state = JournalState::default();
+        let mut snapshot_ops = 0;
+
+        if let Some(snapshot) = snapshot::load(snapshot_path, log.header_line())
+            && log.resume_at(snapshot.ops, snapshot.byte_offset)?
+        {
+            snapshot_ops = snapshot.ops;
+            state = JournalState::from_repr(snapshot.state);
+        }
+
+        if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
+            log = Log::open(path, options.worker, now)?;
+            state = JournalState::default();
+            snapshot_ops = 0;
+        }
+        if snapshot_ops == 0 {
+            log.catch_up(&mut state)?;
+        }
+
+        Ok(Inner {
+            log,
+            state,
+            snapshot_ops,
+        })
+    }
+
+    /// The journal's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The append lock's path.
+    #[must_use]
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    /// The snapshot side-file's path.
+    #[must_use]
+    pub fn snapshot_path(&self) -> &Path {
+        &self.snapshot_path
+    }
+
+    /// This handle's worker identity.
+    #[must_use]
+    pub const fn worker(&self) -> WorkerId {
+        self.options.worker
+    }
+
+    /// How many op records this handle has replayed.
+    ///
+    /// Catches up first, so it counts what is in the *file*, including what
+    /// other processes have written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the tail cannot be read.
+    pub fn ops(&self) -> Result<u64> {
+        let mut guard = self.lock_inner()?;
+        Self::catch_up(&mut guard)?;
+        Ok(guard.log.ops())
+    }
+
+    /// Writes a snapshot now, whatever the configured cadence.
+    ///
+    /// Useful before a long pause, and the way to find out *why* automatic
+    /// snapshots are failing: the periodic ones are best-effort and silent (a
+    /// mutation that succeeded must not be reported as failed because an
+    /// optimization could not be written), this one reports.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the tail cannot be read or the snapshot cannot be
+    /// written, synced or published.
+    pub fn snapshot(&self) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        Self::catch_up(&mut guard)?;
+        let now = self.options.clock.now_millis();
+        self.write_snapshot(&mut guard, now)
+    }
+
+    /// Fails over every trial of `study` whose heartbeat has gone quiet.
+    ///
+    /// A `Running` trial whose last heartbeat is older than the grace period
+    /// ([`JournalOptions::stale_after_millis`], by default twice the heartbeat
+    /// interval) belongs to a worker that is not coming back: the node was
+    /// preempted, the job hit its wall clock, somebody `kill -9`ed it. Any
+    /// worker may take it over — that is what "workers coordinate only through
+    /// storage" means when a worker dies.
+    ///
+    /// The trial is failed with an explanatory message, and — if
+    /// [`JournalOptions::requeue_on_failover`] is on — its parameters are
+    /// re-enqueued as a fresh trial, so the configuration is still evaluated.
+    /// A trial that never heartbeat at all is judged on its creation time,
+    /// because "started long ago and never said anything" is the same evidence
+    /// as "said something long ago".
+    ///
+    /// This is the core-side mechanism the architecture keeps out of any one
+    /// backend: its body uses **only**
+    /// [`Storage`] trait methods — [`sync`](Storage::sync) to enumerate the
+    /// study, then [`set_error`](Storage::set_error),
+    /// [`try_transition`](Storage::try_transition) and
+    /// [`create_trial`](Storage::create_trial) — so it is not journal-specific
+    /// and lifts verbatim to `fn fail_over_stale<S: Storage>(…)` in the core
+    /// the moment a second backend wants it. It is exposed here because the
+    /// journal is the backend whose users actually meet dying workers, and the
+    /// frozen trait has no method to hang it on.
+    ///
+    /// # Races
+    ///
+    /// Two workers may decide to fail the same trial over at the same moment.
+    /// Exactly one wins the `Running -> Failed` transition; the loser reports
+    /// nothing for that trial, so a caller can treat the returned list as
+    /// "trials **I** failed over".
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the study does not exist; [`Error::Storage`] on
+    /// a backend fault.
+    pub fn fail_over_stale(&self, study: StudyId, now_millis: u64) -> Result<Vec<FailedOver>> {
+        let grace = self.options.grace_millis();
+        // Enumerate through the trait, not through journal internals: a full
+        // sync from the beginning returns one snapshot per trial.
+        let (deltas, _) = self.sync(study, Cursor::BEGIN)?;
+        let candidates: Vec<FrozenTrial> = deltas
+            .into_iter()
+            .map(|delta| delta.trial)
+            .filter(|trial| {
+                trial.state == TrialState::Running
+                    && now_millis
+                        .saturating_sub(trial.heartbeat_millis.unwrap_or(trial.created_at_millis))
+                        > grace
+            })
+            .collect();
+
+        let mut failed = Vec::new();
+        for trial in candidates {
+            let last = trial.heartbeat_millis.unwrap_or(trial.created_at_millis);
+            let message = format!(
+                "failed over by {}: no heartbeat since {last} ms (grace {grace} ms)",
+                self.options.worker
+            );
+            // The message first, then the transition: finished trials are
+            // immutable, so the other order would lose the text. A lost
+            // fail-over race shows up here as the trial having *already*
+            // finished — another worker failed it over, or the owner came back
+            // and completed it — which `set_error` reports as a `Conflict`.
+            // That trial is not ours; skip it.
+            match self.set_error(trial.id, &message) {
+                Ok(()) => {}
+                Err(Error::Conflict(_)) => continue,
+                Err(err) => return Err(err),
+            }
+            if !self.try_transition(trial.id, TrialState::Running, TrialState::Failed)? {
+                // The trial finished between our `set_error` and this
+                // transition. Same story: not ours.
+                continue;
+            }
+            let replacement = if self.options.requeue_on_failover {
+                Some(
+                    self.create_trial(study, Some(TrialTemplate::fixed(trial.params.clone())))?
+                        .id,
+                )
+            } else {
+                None
+            };
+            failed.push(FailedOver {
+                trial: trial.id,
+                previous_owner: trial.worker,
+                replacement,
+            });
+        }
+        Ok(failed)
+    }
+
+    // ------------------------------------------------------------ internals
+
+    /// Locks the in-process state, reporting poisoning as a storage fault.
+    fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::Storage(format!("journal {}: lock poisoned", self.path.display())))
+    }
+
+    /// Folds in every record that has appeared since the last look.
+    fn catch_up(inner: &mut Inner) -> Result<u64> {
+        let Inner { log, state, .. } = inner;
+        log.catch_up(state)
+    }
+
+    /// Runs a read against an up-to-date state.
+    ///
+    /// Takes the in-process mutex but **not** the append lock: reading the
+    /// tail concurrently with another process's append is safe because only
+    /// complete records are ever applied.
+    fn read<T>(&self, read: impl FnOnce(&JournalState) -> Result<T>) -> Result<T> {
+        let mut guard = self.lock_inner()?;
+        Self::catch_up(&mut guard)?;
+        read(&guard.state)
+    }
+
+    /// Runs a mutation: catch up, plan, append, apply.
+    ///
+    /// The order is the contract. Planning happens against a state that
+    /// already includes every other worker's writes; it validates without
+    /// mutating, so a rejected call leaves both the file and memory untouched;
+    /// and the op is applied to memory only once the bytes are written, so a
+    /// failed write can never leave this process believing something the file
+    /// does not say.
+    fn mutate<T>(
+        &self,
+        plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
+    ) -> Result<T> {
+        let mut guard = self.lock_inner()?;
+        let lock = FileLock::acquire(
+            &self.lock_path,
+            self.options.worker,
+            self.options.clock.as_ref(),
+            self.options.lock_grace_millis,
+            self.options.lock_timeout_millis,
+        )?;
+        // Read the clock *after* the lock is held, so the record's timestamp is
+        // when the mutation actually happened rather than when the wait began.
+        let now = self.options.clock.now_millis();
+        let outcome = self.mutate_locked(&mut guard, plan, now);
+        drop(lock);
+        outcome
+    }
+
+    /// The body of [`mutate`](Self::mutate), with the append lock held.
+    fn mutate_locked<T>(
+        &self,
+        inner: &mut Inner,
+        plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
+        now: u64,
+    ) -> Result<T> {
+        Self::catch_up(inner)?;
+        let (op, value) = plan(&inner.state, now)?;
+        let Some(op) = op else {
+            // A lost race writes nothing at all.
+            return Ok(value);
+        };
+        // A worker killed mid-write left a stump. Cut it off before appending,
+        // or the next record would be glued onto it.
+        if inner.log.has_partial_record() {
+            inner.log.repair()?;
+        }
+        let seq = inner
+            .log
+            .ops()
+            .checked_add(1)
+            .ok_or_else(|| Error::Storage("journal: record sequence overflowed".to_owned()))?;
+        let record = OpRecord {
+            seq,
+            worker: self.options.worker,
+            at_millis: now,
+            op,
+        };
+        inner.log.append(&record, self.options.durability)?;
+        inner
+            .state
+            .apply(&record.op, record.at_millis, record.worker)?;
+        self.maybe_snapshot(inner, now);
+        Ok(value)
+    }
+
+    /// Snapshots if enough ops have accumulated. Best effort, on purpose.
+    ///
+    /// A mutation that reached the disk succeeded; a snapshot that did not is
+    /// an optimization that did not happen. `snapshot_ops` is left alone on
+    /// failure, so the next mutation tries again.
+    fn maybe_snapshot(&self, inner: &mut Inner, now: u64) {
+        let Some(every) = self.options.snapshot_every else {
+            return;
+        };
+        if every == 0 || inner.log.ops().saturating_sub(inner.snapshot_ops) < every {
+            return;
+        }
+        let _ = self.write_snapshot(inner, now);
+    }
+
+    /// Writes the snapshot side-file and records that it covers `ops`.
+    fn write_snapshot(&self, inner: &mut Inner, now: u64) -> Result<()> {
+        if self.options.durability == Durability::Os {
+            // The snapshot claims the log up to this offset exists; make sure
+            // it does before publishing that claim.
+            inner.log.sync()?;
+        }
+        let snapshot = snapshot::Snapshot {
+            format: 1,
+            journal_header: inner.log.header_line().to_owned(),
+            ops: inner.log.ops(),
+            byte_offset: inner.log.applied(),
+            written_at_millis: now,
+            written_by: self.options.worker,
+            state: inner.state.to_repr(),
+        };
+        snapshot::store(&self.snapshot_path, &snapshot)?;
+        inner.snapshot_ops = snapshot.ops;
+        Ok(())
+    }
+}
+
+/// `<path><suffix>`, as a sibling file rather than an extension change.
+///
+/// `study.jsonl` + `.lock` is `study.jsonl.lock`, never `study.lock`: two
+/// studies called `a.jsonl` and `a.json` in one directory must not share a
+/// lock.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+impl Storage for JournalStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.mutate(|state, _now| {
+            let (op, study) = state.plan_create_study(cfg)?;
+            Ok((Some(op), study))
+        })
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.read(|state| state.study_config(study))
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        self.mutate(|state, now| {
+            let (op, record) = state.plan_create_trial(study, template.as_ref(), now)?;
+            Ok((Some(op), record))
+        })
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        self.mutate(|state, _now| {
+            let op = state.plan_transition(trial, from, to)?;
+            let won = op.is_some();
+            Ok((op, won))
+        })
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_params(trial, batch)?), ())))
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_report(trial, step, values)?), ())))
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_set_values(trial, values)?), ())))
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_set_error(trial, message)?), ())))
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_heartbeat(trial, now_millis)?), ())))
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_put_state(scope, blob)?), ())))
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.read(|state| Ok(state.get_state(&scope)))
+    }
+
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.read(|state| state.sync(study, cursor))
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.read(|state| state.get_trial(trial))
+    }
+}

@@ -416,13 +416,27 @@ impl Study {
         // ---- 3. take the queued template, under a restore guard ------------
         // The queue is only truly consumed once the trial is *owned* (step 7).
         // Until then any failure hands the template straight back, in order.
-        let queued = self.next_template()?;
-        match self.start_trial(view, queued.clone(), now) {
+        //
+        // The claimed slot is released on **every** path that does not return a
+        // started trial — a queue-lock fault, a lost race, a backend fault, an
+        // exhausted sampler. Otherwise a study with a flaky backend under-runs
+        // `max_trials`: a failed `ask` would burn a slot it never spent, and a
+        // study asked for 100 trials against a backend that faults one ask in
+        // ten would evaluate ~90. The rule is exactly "a slot is spent iff this
+        // `ask` yields a trial", which is what keeps the budget counting trials
+        // this worker actually runs.
+        let started = self.next_template().and_then(|queued| {
+            self.start_trial(view, queued.clone(), now)
+                .inspect_err(|_| {
+                    if let Some(queued) = queued {
+                        self.restore_template(queued);
+                    }
+                })
+        });
+        match started {
             Ok(ctx) => Ok(Some(ctx)),
             Err(err) => {
-                if let Some(queued) = queued {
-                    self.restore_template(queued);
-                }
+                self.release_trial_slot();
                 Err(err)
             }
         }
@@ -938,6 +952,32 @@ impl Study {
         }
     }
 
+    /// Returns a claimed trial slot to the budget.
+    ///
+    /// Called only when an [`ask`](Study::ask) that claimed a slot then failed
+    /// before starting a trial this handle owns: the slot was reserved but
+    /// nothing was evaluated against it, so a flaky backend must not be able to
+    /// silently shrink the study below its `max_trials`. Saturating at zero,
+    /// because releasing more than was claimed would let the budget run away —
+    /// though by construction a release always pairs with an earlier claim.
+    ///
+    /// An unbounded budget still counts (the claim was still made), so the two
+    /// stay balanced whether or not `max_trials` is set.
+    fn release_trial_slot(&self) {
+        let mut current = self.reserved.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.reserved.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     /// The next queued template, if any, with its attempt number.
     fn next_template(&self) -> Result<Option<Queued>> {
         Ok(self.lock_queue()?.pop_front())
@@ -1294,5 +1334,157 @@ fn default_clock() -> Arc<dyn Clock> {
     #[cfg(not(feature = "system"))]
     {
         Arc::new(crate::clock::ManualClock::new(0))
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::float_cmp,
+    reason = "tests may panic and compare exact constants"
+)]
+mod carryover_tests {
+    //! A failed `ask` must not burn a
+    //! `max_trials` slot. `ask` claims
+    //! a slot before it starts the trial, and every error path now returns it,
+    //! so a study with a flaky backend still runs its whole budget.
+
+    use super::Study;
+    use crate::clock::ManualClock;
+    use crate::error::{Error, Result};
+    use crate::id::{StudyId, TrialId};
+    use crate::space::{Distribution, ParamValue};
+    use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+    use crate::study::{Budget, StudyConfig};
+    use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// [`MemStorage`] whose first `n` `create_trial` calls fault, once each.
+    #[derive(Debug)]
+    struct FaultCreate {
+        /// The real backend everything else delegates to.
+        inner: MemStorage,
+        /// How many `create_trial` calls have arrived.
+        seen: AtomicUsize,
+        /// How many of the first calls fault before one is allowed through.
+        faults: usize,
+    }
+
+    impl FaultCreate {
+        fn new(faults: usize) -> Self {
+            Self {
+                inner: MemStorage::new(),
+                seen: AtomicUsize::new(0),
+                faults,
+            }
+        }
+    }
+
+    impl Storage for FaultCreate {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            if self.seen.fetch_add(1, Ordering::SeqCst) < self.faults {
+                return Err(Error::Storage("injected: create_trial faulted".into()));
+            }
+            self.inner.create_trial(study, template)
+        }
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+        fn write_params(
+            &self,
+            trial: TrialId,
+            batch: &[(String, Distribution, ParamValue)],
+        ) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+        fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+            self.inner.sync(study, cursor)
+        }
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
+
+    /// A study whose backend faults `faults` asks, with a budget of `budget`.
+    fn study(faults: usize, budget: u64) -> Study {
+        Study::builder()
+            .storage(Arc::new(FaultCreate::new(faults)))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(budget))
+            .create(StudyConfig::new("carryover").with_seed(1))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_ask_does_not_consume_a_trial_slot() {
+        let study = study(1, 2);
+
+        // The first ask hits the injected fault.
+        assert!(study.ask().is_err(), "the injected fault must surface");
+
+        // The slot it claimed is back: the full budget of two trials is still
+        // available. Without the fix, the faulted ask would have burned a slot
+        // and only one trial would run.
+        let mut completed = 0;
+        while let Some(ctx) = study.ask().unwrap() {
+            study.tell(ctx, 0.5.into()).unwrap();
+            completed += 1;
+        }
+        assert_eq!(
+            completed, 2,
+            "a flaky backend must not shrink the study below its max_trials"
+        );
+    }
+
+    #[test]
+    fn repeated_ask_faults_still_leave_the_whole_budget() {
+        // Five faults before anything succeeds, budget of three: every fault
+        // returns its slot, so all three trials still run.
+        let study = study(5, 3);
+        let mut errors = 0;
+        let mut completed = 0;
+        // Drive it until the budget is spent, tolerating the injected faults.
+        loop {
+            match study.ask() {
+                Ok(Some(ctx)) => {
+                    study.tell(ctx, 1.0.into()).unwrap();
+                    completed += 1;
+                }
+                Ok(None) => break,
+                Err(_) => errors += 1,
+            }
+        }
+        assert_eq!(errors, 5, "each injected fault surfaced once");
+        assert_eq!(completed, 3, "the budget survived every fault");
     }
 }

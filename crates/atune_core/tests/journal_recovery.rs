@@ -1,0 +1,552 @@
+// Without the `system` feature the journal backend does not exist and this
+// whole file compiles away; keep the empty crate documentation-clean.
+#![allow(missing_docs)]
+#![cfg(feature = "system")]
+//! Journal crash recovery.
+//!
+//! A journal is crash-tolerant *by construction* (
+//! a worker killed mid-write leaves an unterminated final line, which is
+//! discarded on read and truncated away before the next append, because a
+//! record that was never finished is a record that never happened. This file
+//! proves that end to end, three ways:
+//!
+//! 1. **an exhaustive truncation sweep** — for a journal of `N` records, the
+//!    file is truncated at *every byte offset* in the last few records (and at
+//!    scattered offsets deep in the file), reopened, and checked: opening
+//!    succeeds, every complete record before the cut survives *exactly*, and the
+//!    reopened study can be appended to and replayed again cleanly;
+//! 2. **the malformed-file cases** the sweep does not reach — an empty file, a
+//!    header-only file, a truncated (partial) header, a header from a newer
+//!    format version, and garbage bytes spliced into the middle;
+//! 3. **a real `kill -9`** — a child process writing trials is `SIGKILL`ed
+//!    mid-run and the parent reopens and resumes (see
+//!    [`a_real_sigkill_child_leaves_a_recoverable_journal`]).
+//!
+//! ## What the truncation sweep proves, and what the `kill -9` adds
+//!
+//! The sweep is the *exhaustive* proof: it forces a torn record at every single
+//! byte boundary a real crash could produce, which no timing-based test can
+//! guarantee to hit. What it does **not** exercise is a genuine process death —
+//! the operating system reclaiming a killed worker's file descriptors and the
+//! lock it may have been holding. That is what the `kill -9` test adds: a
+//! separate process, a real `SIGKILL`, and a parent that recovers through the
+//! stale-lock path. Together they cover both the byte-level torn-record logic
+//! and the process-level crash it models.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a failing assertion is the point of a test"
+)]
+
+use atune_core::clock::{Clock, ManualClock};
+use atune_core::id::{StudyId, WorkerId};
+use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage};
+use atune_core::study::StudyConfig;
+use atune_core::trial::TrialState;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// =========================================================================
+// a self-cleaning temp directory
+// =========================================================================
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "atune-journal-recovery-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn options(clock: &Arc<ManualClock>) -> JournalOptions {
+    JournalOptions::new()
+        .worker(WorkerId::new(0))
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .durability(Durability::Record)
+        .snapshot_every(None)
+}
+
+/// A canonical, deterministic dump of a study's observable state.
+///
+/// Uses `Debug` rather than a new `serde_json` dependency; every map it touches
+/// (`params`, `distributions`) is a sorted `BTreeMap`, so the string is stable
+/// and two equal states stringify identically.
+fn canonical(storage: &JournalStorage, study: StudyId) -> String {
+    let cfg = storage.study_config(study);
+    let (mut deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
+    deltas.sort_by_key(|d| d.trial.number.get());
+    let trials: Vec<_> = deltas.into_iter().map(|d| d.trial).collect();
+    format!("{cfg:?}||{trials:?}")
+}
+
+/// One observation point in the reference build: the file's byte length and the
+/// canonical state, captured right after an op was made durable.
+struct Point {
+    len: u64,
+    state: String,
+    trials: usize,
+}
+
+/// Builds a reference journal op-by-op, capturing a [`Point`] after each op.
+///
+/// Returns the reference path (kept alive by `dir`), the header length, and one
+/// point per op. Point `k` (0-based) is the state after `k + 1` ops.
+fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
+    let path = dir.join("reference.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let header_len = std::fs::metadata(&path).unwrap().len();
+
+    let study = storage
+        .create_study(StudyConfig::new("recover").with_seed(9))
+        .unwrap();
+    let mut points = Vec::new();
+    let op = |storage: &JournalStorage, points: &mut Vec<Point>| {
+        let (deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
+        points.push(Point {
+            len: std::fs::metadata(&path).unwrap().len(),
+            state: canonical(storage, study),
+            trials: deltas.len(),
+        });
+    };
+    op(&storage, &mut points); // after create_study
+
+    for i in 0..5 {
+        clock.advance(10);
+        let t = storage.create_trial(study, None).unwrap().id;
+        op(&storage, &mut points);
+        storage
+            .try_transition(t, TrialState::Waiting, TrialState::Running)
+            .unwrap();
+        op(&storage, &mut points);
+        storage
+            .write_params(
+                t,
+                &[(
+                    "lr".to_owned(),
+                    Distribution::float(0.0, 1.0).unwrap(),
+                    ParamValue::F64(f64::from(i) / 8.0),
+                )],
+            )
+            .unwrap();
+        op(&storage, &mut points);
+        storage.report(t, 1, &[0.5]).unwrap();
+        op(&storage, &mut points);
+        storage.heartbeat(t, 1_234).unwrap();
+        op(&storage, &mut points);
+        storage.set_values(t, &[0.25]).unwrap();
+        op(&storage, &mut points);
+        storage
+            .try_transition(t, TrialState::Running, TrialState::Complete)
+            .unwrap();
+        op(&storage, &mut points);
+    }
+    drop(storage);
+    (path, header_len, points)
+}
+
+/// The number of complete op records fully contained in a `t`-byte prefix.
+///
+/// The boundary of op `k` (1-based) is `points[k - 1].len`, and the lengths are
+/// strictly increasing, so this is the count of records that end at or before
+/// `t` — i.e. the records a truncation to `t` bytes leaves whole.
+fn surviving_ops(points: &[Point], t: u64) -> usize {
+    points.iter().take_while(|p| p.len <= t).count()
+}
+
+#[test]
+fn truncating_at_every_offset_recovers_the_exact_prefix() {
+    let dir = TempDir::new("sweep");
+    let (reference, header_len, points) = build_reference(&dir);
+    let full = std::fs::read(&reference).unwrap();
+    let total = full.len() as u64;
+    let n = points.len();
+    assert!(n >= 20, "need a reasonably long journal; got {n} ops");
+
+    // Every byte offset within the last few records…
+    let last_few = 4.min(n);
+    let start = points[n - last_few].len.saturating_sub(1);
+    let mut offsets: std::collections::BTreeSet<u64> = (start..=total).collect();
+    // …plus header-region offsets and scattered offsets deep in the file.
+    offsets.insert(header_len);
+    offsets.insert(header_len + 1);
+    for p in &points {
+        offsets.insert(p.len); // a clean record boundary
+        offsets.insert(p.len.saturating_sub(1)); // one byte short (torn)
+        offsets.insert(p.len + 1); // one byte into the next record (torn)
+    }
+    offsets.retain(|&t| t >= header_len && t <= total);
+
+    let work = TempDir::new("sweep-work");
+    let mut checked = 0_usize;
+    for &t in &offsets {
+        let k = surviving_ops(&points, t);
+        let path = work.join(&format!("s{t}.jsonl"));
+        std::fs::write(&path, &full[..usize::try_from(t).unwrap()]).unwrap();
+
+        // (a) opening the truncated file must succeed.
+        let clock = Arc::new(ManualClock::new(5_000));
+        let storage = JournalStorage::with_options(&path, options(&clock))
+            .unwrap_or_else(|err| panic!("truncation to {t} bytes (k={k}) failed to open: {err}"));
+
+        if k == 0 {
+            // Header only (or header + a torn first record): no study yet.
+            assert!(
+                storage.study_config(StudyId::new(0)).is_err(),
+                "truncation to {t} bytes should leave no study"
+            );
+            continue;
+        }
+
+        // (b) every complete record before the cut survived, exactly.
+        let observed = canonical(&storage, StudyId::new(0));
+        assert_eq!(
+            observed,
+            points[k - 1].state,
+            "truncation to {t} bytes: recovered state must equal the state after exactly {k} ops"
+        );
+
+        // (c) the reopened study can be appended to and replays cleanly.
+        let appended = storage.create_trial(StudyId::new(0), None).unwrap();
+        assert_eq!(
+            appended.number.get(),
+            points[k - 1].trials as u64,
+            "the appended trial must take the next contiguous number"
+        );
+        drop(storage);
+
+        let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+        let (deltas, _) = reopened.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+        assert_eq!(
+            deltas.len(),
+            points[k - 1].trials + 1,
+            "after append + reopen, the new trial must survive"
+        );
+        drop(reopened);
+        // Reclaim space so the sweep does not accumulate hundreds of files.
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(work.join(&format!("s{t}.jsonl.lock")));
+        checked += 1;
+    }
+    assert!(
+        checked > 50,
+        "the sweep must actually exercise many offsets; ran {checked}"
+    );
+}
+
+// =========================================================================
+// the malformed-file cases the sweep does not reach
+// =========================================================================
+
+#[test]
+fn an_empty_file_becomes_a_fresh_journal() {
+    let dir = TempDir::new("empty");
+    let path = dir.join("study.jsonl");
+    std::fs::write(&path, b"").unwrap();
+
+    // A zero-byte file is exactly what a worker that died between `create(2)`
+    // and its first `write(2)` leaves. Opening initialises it as a new journal.
+    let storage = JournalStorage::open(&path).unwrap();
+    assert!(
+        storage.study_config(StudyId::new(0)).is_err(),
+        "no study yet"
+    );
+    let study = storage.create_study(StudyConfig::new("fresh")).unwrap();
+    assert_eq!(storage.create_trial(study, None).unwrap().number.get(), 0);
+}
+
+#[test]
+fn a_header_only_file_opens_to_an_empty_journal() {
+    let dir = TempDir::new("header-only");
+    let path = dir.join("study.jsonl");
+    // Opening then dropping a fresh journal leaves exactly a header line.
+    drop(JournalStorage::open(&path).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap().lines().count(),
+        1,
+        "a fresh journal is a single header line"
+    );
+
+    let resumed = JournalStorage::open(&path).unwrap();
+    assert!(
+        resumed.study_config(StudyId::new(0)).is_err(),
+        "no study yet"
+    );
+    let study = resumed.create_study(StudyConfig::new("later")).unwrap();
+    assert_eq!(resumed.create_trial(study, None).unwrap().number.get(), 0);
+}
+
+#[test]
+fn a_partial_header_is_a_clean_error() {
+    let dir = TempDir::new("partial-header");
+    let path = dir.join("study.jsonl");
+    // A header line cut off before its newline — a crash during the very first
+    // write. This is what truncating below the header length looks like.
+    std::fs::write(&path, br#"{"record":"header","format":1,"atune":"0.1"#).unwrap();
+    let err = JournalStorage::open(&path).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("missing or incomplete"),
+        "a partial header must be a clean, descriptive error, got: {msg}"
+    );
+}
+
+#[test]
+fn a_newer_format_version_is_a_clean_error_not_a_panic() {
+    let dir = TempDir::new("newer");
+    let path = dir.join("study.jsonl");
+    std::fs::write(
+        &path,
+        b"{\"record\":\"header\",\"format\":999,\"atune\":\"99.0.0\",\"created_at_millis\":0,\"created_by\":0}\n",
+    )
+    .unwrap();
+    let err = JournalStorage::open(&path).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("newer atune") && msg.contains("999"),
+        "a newer format version must be refused with a clear message, got: {msg}"
+    );
+}
+
+#[test]
+fn garbage_bytes_in_the_middle_are_a_clean_error_not_a_panic() {
+    let dir = TempDir::new("garbage-mid");
+    let ref_dir = TempDir::new("garbage-ref");
+    let (reference, _header_len, points) = build_reference(&ref_dir);
+    let full = std::fs::read(&reference).unwrap();
+
+    // Splice a complete-but-invalid line into the middle of the file, right at
+    // a record boundary a few ops in. A newline-terminated non-record is *not*
+    // the torn-final-record case: it is corruption in already-durable history,
+    // and replay must refuse it rather than guess.
+    let cut = usize::try_from(points[3].len).unwrap();
+    let mut corrupted = Vec::new();
+    corrupted.extend_from_slice(&full[..cut]);
+    corrupted.extend_from_slice(b"this is not a journal record\n");
+    corrupted.extend_from_slice(&full[cut..]);
+
+    let path = dir.join("study.jsonl");
+    std::fs::write(&path, &corrupted).unwrap();
+
+    let err = JournalStorage::open(&path).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("bad record") || msg.contains("gap or a repeat"),
+        "mid-file garbage must be a clean error, got: {msg}"
+    );
+    // And it never touched the good file it was copied from.
+    assert!(JournalStorage::open(&reference).is_ok());
+}
+
+#[test]
+fn a_sequence_gap_deep_in_the_file_is_a_clean_error() {
+    // A record whose sequence number is wrong (a duplicate or a skip) is
+    // corruption the sweep cannot produce — the sweep only ever *removes*
+    // trailing bytes. Splicing one in proves replay validates the chain.
+    let dir = TempDir::new("gap");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("g")).unwrap();
+    storage.create_trial(study, None).unwrap();
+    drop(storage);
+
+    // Append a record that skips ahead in the sequence.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(
+        b"{\"record\":\"op\",\"seq\":99,\"worker\":0,\"at_millis\":0,\"op\":{\"kind\":\"heartbeat\",\"trial\":0,\"at_millis\":0}}\n",
+    );
+    std::fs::write(&path, &bytes).unwrap();
+
+    let err = JournalStorage::open(&path).unwrap_err();
+    assert!(err.to_string().contains("gap or a repeat"), "{err}");
+}
+
+// =========================================================================
+// a real kill -9
+// =========================================================================
+
+/// Child entrypoint (re-executed by [`a_real_sigkill_child_leaves_a_recoverable_journal`]).
+///
+/// When invoked without the coordinating environment variable — i.e. as a
+/// normal test in the suite — it returns immediately and does nothing.
+#[test]
+fn kill9_worker_child() {
+    let Ok(path) = std::env::var("ATUNE_JOURNAL_KILL9_PATH") else {
+        return;
+    };
+    let marker = std::env::var("ATUNE_JOURNAL_KILL9_MARKER").unwrap();
+    let grace: u64 = std::env::var("ATUNE_JOURNAL_KILL9_GRACE")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let options = JournalOptions::new()
+        .worker(WorkerId::new(1))
+        .durability(Durability::Record)
+        .lock_grace_millis(grace)
+        .lock_timeout_millis(10_000)
+        .snapshot_every(None);
+    let storage = JournalStorage::with_options(&path, options).expect("child opens the journal");
+    let study = StudyId::new(0); // the parent created it before spawning us.
+
+    let mut written = 0_u64;
+    loop {
+        let trial = storage.create_trial(study, None).expect("create").id;
+        storage
+            .try_transition(trial, TrialState::Waiting, TrialState::Running)
+            .expect("run");
+        storage
+            .write_params(
+                trial,
+                &[(
+                    "lr".to_owned(),
+                    Distribution::float(0.0, 1.0).unwrap(),
+                    ParamValue::F64(0.5),
+                )],
+            )
+            .expect("params");
+        storage.set_values(trial, &[0.5]).expect("values");
+        storage
+            .try_transition(trial, TrialState::Running, TrialState::Complete)
+            .expect("complete");
+        written += 1;
+        if written == 1 {
+            // Tell the parent we are alive and have produced at least one
+            // recoverable trial.
+            std::fs::write(&marker, b"alive").expect("marker");
+        }
+        // A short pause keeps the file from ballooning and widens the window in
+        // which the kill can land between records as well as during one.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_real_sigkill_child_leaves_a_recoverable_journal() {
+    const GRACE_MILLIS: u64 = 300;
+
+    let dir = TempDir::new("kill9");
+    let path = dir.join("study.jsonl");
+    let marker = dir.join("child-alive");
+
+    // The parent creates the study, then hands the file to a child worker.
+    {
+        let parent = JournalStorage::with_options(
+            &path,
+            JournalOptions::new()
+                .worker(WorkerId::new(0))
+                .durability(Durability::Record)
+                .snapshot_every(None),
+        )
+        .unwrap();
+        parent
+            .create_study(StudyConfig::new("kill9").with_seed(1))
+            .unwrap();
+    }
+
+    let exe = std::env::current_exe().expect("current exe");
+    let mut child = Command::new(&exe)
+        .args(["--exact", "kill9_worker_child", "--quiet"])
+        .env("ATUNE_JOURNAL_KILL9_PATH", &path)
+        .env("ATUNE_JOURNAL_KILL9_MARKER", &marker)
+        .env("ATUNE_JOURNAL_KILL9_GRACE", GRACE_MILLIS.to_string())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn the worker child");
+
+    // Wait until the child has produced at least one durable trial…
+    let started = Instant::now();
+    while !marker.exists() {
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("the child never produced a trial");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // …then let a handful more accumulate, and kill it dead mid-run.
+    std::thread::sleep(Duration::from_millis(150));
+    child.kill().expect("SIGKILL the child");
+    let status = child.wait().expect("reap the child");
+    assert!(
+        !status.success(),
+        "a SIGKILLed worker does not exit cleanly"
+    );
+
+    // Wait past the lock grace period, so that if the child died holding the
+    // append lock, the parent may break it as stale.
+    std::thread::sleep(Duration::from_millis(GRACE_MILLIS + 300));
+
+    // The parent reopens with a matching (short) grace and recovers.
+    let recovered = JournalStorage::with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(0))
+            .durability(Durability::Record)
+            .lock_grace_millis(GRACE_MILLIS)
+            .lock_timeout_millis(10_000)
+            .snapshot_every(None),
+    )
+    .expect("the parent reopens the crashed journal");
+
+    let study = StudyId::new(0);
+    let (mut deltas, _) = recovered.sync(study, Cursor::BEGIN).unwrap();
+    deltas.sort_by_key(|d| d.trial.number.get());
+    let count = deltas.len();
+    assert!(
+        count >= 1,
+        "at least the first trial must have survived the crash"
+    );
+
+    // Every surviving trial is a complete, well-formed replay: numbering is
+    // contiguous from 0, and each individual record parsed (a torn final record
+    // would have been discarded, never half-applied).
+    for (i, delta) in deltas.iter().enumerate() {
+        assert_eq!(
+            delta.trial.number.get(),
+            i as u64,
+            "recovered trial numbers must be contiguous from 0"
+        );
+    }
+
+    // The recovered study is writable, and the append replays cleanly.
+    let appended = recovered.create_trial(study, None).unwrap();
+    assert_eq!(appended.number.get(), count as u64);
+    drop(recovered);
+
+    let reopened = JournalStorage::open(&path).unwrap();
+    let (again, _) = reopened.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(
+        again.len(),
+        count + 1,
+        "the post-crash append must itself survive a reopen"
+    );
+
+    eprintln!("kill -9 recovery: {count} trials survived, then appended one more cleanly");
+}
