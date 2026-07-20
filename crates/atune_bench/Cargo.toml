@@ -1,0 +1,49 @@
+[package]
+name = "atune_bench"
+description = "Benchmark harness and kurobako solver adapter for the atune hyperparameter optimization framework"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md" # relative to this package, not the workspace root
+keywords.workspace = true
+categories.workspace = true
+# The sampler-quality oracle and kurobako adapter are host-only.
+publish = false
+
+# The kurobako solver adapter: a program that speaks kurobako's newline-delimited
+# JSON solver protocol on stdin/stdout, so `kurobako ... solver command
+# atune-solver ...` can drive atune as a solver.
+[[bin]]
+name = "atune-solver"
+path = "src/bin/atune_solver.rs"
+# Cargo sanitizes a hyphenated bin name to `atune_solver` for rustdoc, which
+# would collide with nothing here — but the bin carries no useful rustdoc, and
+# `cargo doc --workspace` runs with `-D warnings`, so keep it out entirely.
+doc = false
+
+# The human-facing curve printer: runs each sampler on each standard problem for
+# a fixed budget and prints the best-value curves (the `cargo bench`-style entry
+# point). This is what a person reads; the regression test is what CI enforces.
+[[bin]]
+name = "atune-bench"
+path = "src/bin/atune_bench.rs"
+# Sanitizes to `atune_bench`, which WOULD collide with this crate's own library
+# target under `cargo doc`; suppress it (rust-lang/cargo#6313).
+doc = false
+
+[dependencies]
+# The workspace entry is `default-features = false`, so this pulls `atune_core`
+# WITHOUT the `system` feature: the harness lives entirely at the sampler seam
+# (samplers, `StudyView`, the transform layer) and needs no OS facilities, and
+# the solver adapter's only OS surface is std stdin/stdout, which is always
+# available. Keeping `system` off is a standing guard that the benchmark path
+# never quietly grows a clock/thread/fs dependency.
+atune_core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -92,11 +92,12 @@
 //!
 //! # Status
 //!
-//! Implemented so far:
-//! the domain model, [`MemStorage`], the
-//! [`Random`] and [`Grid`] samplers, and the
-//! ask/tell study loop. TPE, the journal backend, `#[derive(Space)]` and the
-//! CLI's subcommands are not implemented yet. The public API may still evolve.
+//! Implemented so far. What exists is
+//! what is exported: the domain model, [`MemStorage`] and the flagship
+//! [`JournalStorage`](storage::JournalStorage) (resume-by-replay, shared-fs
+//! safe), the [`Random`], [`Grid`], [`Tpe`] and [`Qmc`] samplers, and the
+//! ask/tell study loop. `#[derive(Space)]`, the string DSL and the CLI's
+//! These features are not implemented yet. The public API may still evolve.
 
 pub use atune_core;
 
@@ -104,7 +105,7 @@ pub use atune_core;
 // callers who prefer `atune::Study` to a glob import. Anything larger belongs
 // in a module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-pub use atune_core::sampler::{Grid, Random, Sampler};
+pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{Decision, NopScheduler, Scheduler};
 pub use atune_core::seed::Stream;
 pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
@@ -130,7 +131,7 @@ pub mod prelude {
 
     pub use crate::{Error, Result};
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-    pub use atune_core::sampler::{Grid, Random, Sampler};
+    pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{Decision, NopScheduler, Scheduler};
     pub use atune_core::seed::Stream;
     pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
@@ -161,9 +162,9 @@ pub mod objective {
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 }
 
-/// The sampling seam and the built-in stateless samplers.
+/// The sampling seam and the built-in samplers.
 pub mod sampler {
-    pub use atune_core::sampler::{Grid, Random, Sampler, SamplerState};
+    pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, SamplerState, Tpe};
 }
 
 /// The pruning/pause/fork seam.

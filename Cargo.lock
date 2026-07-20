@@ -10,6 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atune_bench"
+version = "0.1.0"
+dependencies = [
+ "atune_core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atune_cli"
 version = "0.1.0"
 dependencies = [

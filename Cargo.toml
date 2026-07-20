@@ -8,6 +8,11 @@ members = [
     "crates/atune_cli",
     # Procedural macros (`#[derive(Space)]`)
     "crates/atune_derive",
+    # Benchmark harness + kurobako solver adapter (`publish = false`).
+    # The quality gate: a self-contained sampler-quality oracle that runs
+    # in the normal test gate, plus a program that speaks kurobako's solver
+    # protocol so kurobako can drive atune as a solver.
+    "crates/atune_bench",
     # `atune_macros` is not a workspace member.
     # DSL earns its existence).
 ]
@@ -48,7 +53,13 @@ rand_chacha = { version = "0.10", default-features = false, features = [
     "std",
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+# `float_roundtrip` makes serde_json's PARSER exact: by default it uses a fast
+# approximate float parser that can land 1 ULP off, so a value written by ryu
+# (exact) reopens changed. That silently breaks the journal's "a resumed study
+# IS the interrupted one" guarantee and a history-dependent sampler's
+# determinism across a reopen. Measured: ~29% of random f64 drift 1 ULP without
+# it, 0% with. Pure-Rust, no new deps.
+serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
 thiserror = "2.0"
 
 # Lint policy. Applied to every member via

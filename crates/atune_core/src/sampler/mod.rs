@@ -26,31 +26,43 @@
 //!
 //! # The built-in samplers
 //!
-//! Both are **stateless** and therefore carry the strongest determinism
-//! promise the framework offers:
+//! | Sampler | Chooses | Keyed on | Determinism |
+//! |---|---|---|---|
+//! | [`Random`] | uniformly over each support, independently | `(sampler seed, parameter name)` | strongest (stateless) |
+//! | [`Grid`] | every point of a finite space, once each | the trial number | strongest (stateless) |
+//! | [`Qmc`] | a low-discrepancy Sobol point, filling space evenly | the trial number | strongest (stateless) |
+//! | [`Tpe`] | the point a learned density ratio prefers | the history it is shown | single-worker + replay |
 //!
-//! | Sampler | Chooses | Keyed on |
-//! |---|---|---|
-//! | [`Random`] | uniformly over each support, independently | `(sampler seed, parameter name)` |
-//! | [`Grid`] | every point of a finite space, once each | the trial number |
-//!
-//! `Random` never draws sequentially from one per-trial RNG. Each parameter
-//! gets its own stream, derived with
+//! [`Random`], [`Grid`] and [`Qmc`] are **stateless**: their draw is a pure
+//! function of the trial number and the space, so they carry the strongest
+//! determinism promise the framework offers.
+//! `Random` never draws sequentially from one per-trial RNG —
+//! each parameter gets its own stream, derived with
 //! [`seed_for_name`](crate::seed::seed_for_name), so a value is stable when the
-//! search space gains, loses or reorders a parameter — and
+//! search space gains, loses or reorders a parameter, and
 //! [`Sampler::sample_relative`] and [`Sampler::sample_independent`] agree by
 //! construction.
 //!
+//! [`Tpe`] is **history-dependent** — it learns from completed and pending
+//! trials — so it deliberately does *not* get trial-number determinism under parallelism. It
+//! keeps no hidden mutable state (everything is recomputed from the
+//! [`StudyView`] each decision), which buys it single-worker determinism plus
+//! replayability instead; its own documentation states this precisely.
+//!
 //! # Status
 //!
-//! The trait is frozen; `Random` and `Grid` are available. History-dependent
-//! samplers (TPE and later) arrive later.
+//! The trait is frozen. Besides `Random` and `Grid`, this module provides the
+//! history-dependent [`Tpe`] and the quasi-random [`Qmc`].
 
 mod grid;
+mod qmc;
 mod random;
+mod tpe;
 
 pub use grid::Grid;
+pub use qmc::{Qmc, SOBOL_DIMENSIONS};
 pub use random::Random;
+pub use tpe::Tpe;
 
 use crate::error::Result;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};

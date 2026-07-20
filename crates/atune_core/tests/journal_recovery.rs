@@ -550,3 +550,97 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
 
     eprintln!("kill -9 recovery: {count} trials survived, then appended one more cleanly");
 }
+
+/// A value written to the journal must reopen **bit-for-bit** identical.
+///
+/// The write side is exact (ryu emits the shortest round-trippable decimal),
+/// but `serde_json`'s default parser is a fast *approximate* one that can land
+/// 1 ULP away — so without the `float_roundtrip` feature a study reopened by a
+/// second handle replays subtly different floats than the writer holds in
+/// memory. That silently breaks the "a resumed study IS the interrupted one"
+/// guarantee and, worse, a history-dependent sampler (TPE) resumed from disk
+/// diverges from a never-closed run. This pins the exactness so the feature
+/// cannot be dropped unnoticed.
+#[test]
+fn reopened_floats_are_bit_for_bit_identical() {
+    let dir = TempDir::new("float-exact");
+    let path = dir.join("floats.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+
+    // A spread of awkward magnitudes, all within a comfortable finite range,
+    // the kind a real objective produces: the decimal string of each is not
+    // its own nearest double under an approximate parser. (Bit-exactness is a
+    // property of the stored float, independent of the enclosing range, so a
+    // single wide finite distribution is enough to accept them all.)
+    let values: [f64; 8] = [
+        -3.319_202_491_268_382_6,
+        1.0 / 3.0,
+        std::f64::consts::PI,
+        2.220_446_049_250_313e-6,
+        -987_654.321_012_345_6,
+        9.876_543_210_123_456e-5,
+        123_456_789.987_654_32,
+        0.1 + 0.2,
+    ];
+
+    let ids: Vec<_> = {
+        let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("floats").with_seed(1))
+            .unwrap();
+        values
+            .iter()
+            .map(|&v| {
+                let rec = storage.create_trial(study, None).unwrap();
+                let dist = Distribution::float(-1e9, 1e9).unwrap();
+                storage
+                    .write_params(rec.id, &[("x".to_string(), dist, ParamValue::F64(v))])
+                    .unwrap();
+                storage
+                    .try_transition(rec.id, TrialState::Waiting, TrialState::Running)
+                    .unwrap();
+                storage.report(rec.id, 0, &[v]).unwrap();
+                storage.set_values(rec.id, &[v]).unwrap();
+                storage
+                    .try_transition(rec.id, TrialState::Running, TrialState::Complete)
+                    .unwrap();
+                (rec.id, v)
+            })
+            .collect()
+    };
+
+    // A genuinely fresh handle: replay from disk, nothing carried in memory.
+    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    for (id, expected) in ids {
+        let trial = reopened.get_trial(id).unwrap();
+        let stored_param = match trial.params.get("x") {
+            Some(ParamValue::F64(f)) => *f,
+            other => panic!("param x should be an F64, got {other:?}"),
+        };
+        let stored_value = trial
+            .values
+            .as_ref()
+            .and_then(|v| v.first().copied())
+            .unwrap();
+        let stored_report = trial
+            .intermediates
+            .first()
+            .and_then(|(_, v)| v.first().copied())
+            .unwrap();
+        assert_eq!(
+            stored_param.to_bits(),
+            expected.to_bits(),
+            "param drifted on reopen: {expected} -> {stored_param}"
+        );
+        assert_eq!(
+            stored_value.to_bits(),
+            expected.to_bits(),
+            "objective value drifted on reopen"
+        );
+        assert_eq!(
+            stored_report.to_bits(),
+            expected.to_bits(),
+            "intermediate value drifted on reopen"
+        );
+    }
+}

@@ -1,0 +1,137 @@
+name: Benchmark
+
+# Compare sampler quality.
+#
+# Benchmarks are slow and noisy, so this workflow runs on a **schedule** and on
+# **manual dispatch only** — never on push or pull_request, mirroring how oniro
+# gates its slow model-based solves. The fast, deterministic in-repo regression
+# also runs in the normal release gate (rust.yml, `cargo test --workspace`), so
+# a sampler-quality regression is caught on every push too; this job is the
+# standing nightly oracle that additionally publishes curves and, where it can,
+# drives atune through the real kurobako harness.
+on:
+  schedule:
+    # 04:17 UTC daily — an odd minute so it does not pile onto the hour.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}"
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MSRV: "1.92"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # The in-repo oracle. ALWAYS runs, and is the gate: it needs no external
+  # binary, so it must never be skipped or allowed to fail silently.
+  # ---------------------------------------------------------------------------
+  regression:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The quality gate: determinism, the quality ordering, and the pinned TPE
+      # baseline (crates/atune_bench/tests/regression.rs), plus the solver-adapter
+      # protocol tests. This is the same test the release gate runs.
+      - name: sampler-quality regression
+        run: cargo test -p atune_bench --all-targets
+
+      - name: doctests
+        run: cargo test -p atune_bench --doc
+
+      # Human-readable curves, published as an artifact for a person to inspect.
+      - name: print benchmark curves
+        run: cargo run -p atune_bench --bin atune-bench -- 300 12 | tee curves.txt
+
+      - name: upload curves
+        uses: actions/upload-artifact@v4
+        with:
+          name: atune-sampler-curves
+          path: curves.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Best-effort: install kurobako and drive atune as a real solver against a
+  # small standard problem set. kurobako is not guaranteed to build/install on
+  # the CI toolchain, so every step here is continue-on-error and logs clearly;
+  # this job NEVER gates — the in-repo `regression` job above is the gate.
+  # ---------------------------------------------------------------------------
+  kurobako:
+    runs-on: ubuntu-latest
+    # A failure here is informational, never a red build.
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build the atune-solver adapter
+        run: cargo build --release -p atune_bench --bin atune-solver
+
+      - name: install kurobako (best-effort)
+        id: install
+        continue-on-error: true
+        run: |
+          echo "Attempting to install kurobako (Optuna's benchmark harness)."
+          if cargo install kurobako --locked; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::kurobako failed to install; skipping the live benchmark. The in-repo regression job is the authoritative gate."
+          fi
+
+      - name: run atune as a kurobako solver (best-effort)
+        if: steps.install.outputs.installed == 'true'
+        continue-on-error: true
+        run: |
+          set -x
+          SOLVER="${GITHUB_WORKSPACE}/target/release/atune-solver"
+
+          # Solvers: atune's TPE and Sobol, plus kurobako's own Random as a
+          # reference baseline.
+          kurobako solver --name atune-tpe   command "$SOLVER" --sampler tpe   > solver-tpe.json
+          kurobako solver --name atune-sobol command "$SOLVER" --sampler sobol > solver-sobol.json
+          kurobako solver random > solver-random.json
+
+          # Problems: kurobako's built-in analytic sigopt/evalset functions need
+          # no data download.
+          kurobako problem sigopt sphere    --dim 2 > problem-sphere.json
+          kurobako problem sigopt ackley    --dim 2 > problem-ackley.json
+          kurobako problem sigopt rastrigin --dim 2 > problem-rastrigin.json
+
+          kurobako studies --solvers  "$(cat solver-tpe.json)" "$(cat solver-sobol.json)" "$(cat solver-random.json)" \
+            --problems "$(cat problem-sphere.json)" "$(cat problem-ackley.json)" "$(cat problem-rastrigin.json)" \
+            --repeats 5 --budget 100 | kurobako run --parallelism 1 > result.json
+
+          kurobako report < result.json > kurobako-report.md
+          echo "----- kurobako report -----"
+          cat kurobako-report.md
+
+      - name: upload kurobako results (best-effort)
+        if: steps.install.outputs.installed == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: atune-kurobako-report
+          path: |
+            result.json
+            kurobako-report.md
+          if-no-files-found: warn
