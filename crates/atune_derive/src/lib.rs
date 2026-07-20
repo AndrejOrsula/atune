@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 //! Procedural macros for `atune`.
 //!
-//! This crate will provide `#[derive(Space)]` (and `#[derive(Categorical)]`),
-//! which turn a plain configuration struct into a typed search space — see
-//! . The derives are planned; the
-//! crate ships empty until then so that the workspace layout, the crate name
-//! and the release gate are real.
+//! **This crate is empty and exports nothing.** It ships as a placeholder so
+//! that the workspace layout, the crate name and the release gate are real.
 //!
-//! Do not depend on this crate directly: the `atune` facade re-exports the
-//! macros once they exist.
+//! The derive macros are not implemented yet. Define search
+//! spaces through `atune::TrialCtx` or build an `atune::SpaceSchema` by hand.
+//!
+//! Do not depend on this crate directly. The `atune` facade will re-export the
+//! macros once they exist; today it does not depend on this crate at all,
+//! because an unused dependency is dead weight.
 
-// Intentionally empty.
+// Intentionally empty for now. A proc-macro crate is allowed to
+// export nothing; it still builds, links and gates like any other member.

@@ -2,16 +2,19 @@
 //!
 //! # Status
 //!
-//! **This module is a declared stub.** [`TrialCtx`]'s signatures are frozen
-//! here so that samplers, schedulers and storage can be written against
-//! them; the bodies that need the study loop
-//! are currently `todo!()`. Every stub is
-//! marked with a `# Panics` section. Nothing in this crate calls them.
+//! Complete. [`TrialCtx`]'s signatures were frozen in so that samplers,
+//! schedulers and storage could be written against them; slice filled the
+//! bodies against the study loop. The
+//! plumbing a context needs lives in
+//! [`study::runtime`](crate::study) and is deliberately not public, so it can
+//! keep growing without touching the methods an objective calls.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::scheduler::Decision;
 use crate::seed::{Stream, seed_for};
 use crate::space::{Distribution, ParamValue, Scale};
 use crate::study::Budget;
+use crate::study::runtime::{TrialRuntime, sole_value};
 use crate::trial::TrialMeta;
 use core::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
@@ -105,7 +108,7 @@ pub trait Objective: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::TrialPruned`](crate::error::Error::TrialPruned) — propagated from
+    /// [`Error::TrialPruned`] — propagated from
     /// [`TrialCtx::should_stop`] with `?` — records the trial as pruned rather
     /// than failed. Any other error fails the trial, keeping the message in
     /// the trial record.
@@ -127,6 +130,31 @@ where
 /// define-by-run path), intermediate reporting, the prune signal, and a view
 /// of the budget.
 ///
+/// # The sampling priority chain
+///
+/// Every `suggest_*` resolves a name through exactly one chain
+/// in this order:
+///
+/// 1. **replay** — a name already suggested in this trial returns the recorded
+///    value after a compatibility check, and is never resampled;
+/// 2. **enqueued/fixed** — a parameter fixed by the trial's
+///    [`TrialTemplate`](crate::trial::TrialTemplate) wins over any sampler;
+/// 3. **single-valued** — a support with one point is assigned, not sampled;
+/// 4. **relative** — the joint sample the sampler drew at ask time, if it
+///    covers the name **under exactly the distribution being asked for** and
+///    the value lies in that support;
+/// 5. **independent** — otherwise
+///    [`Sampler::sample_independent`](crate::sampler::Sampler::sample_independent).
+///
+/// Step 4 deliberately demands an exact distribution match rather than mere
+/// [compatibility](crate::space::Distribution::is_compatible_with): a draw made
+/// under a *drifted* support is a different value, and for a define-by-run
+/// study which support the inferred space carries depends on what had completed
+/// when the trial was asked. Falling through to step 5 keeps the resolved value
+/// a pure function of `(sampler seed, name, distribution)`, as the
+/// determinism contract requires, instead of a function of thread
+/// interleaving.
+///
 /// # Determinism
 ///
 /// [`seed`](TrialCtx::seed) is the objective's supply of randomness. Use it —
@@ -134,33 +162,68 @@ where
 /// for the *k*-th repetition of a multi-seed evaluation — rather than any
 /// ambient entropy, and a trial becomes reproducible from `(study seed, trial
 /// number)` alone.
-#[derive(Debug)]
 pub struct TrialCtx<'a> {
     meta: TrialMeta,
     study_seed: u64,
     budget: &'a Budget,
+    run: TrialRuntime<'a>,
+}
+
+impl core::fmt::Debug for TrialCtx<'_> {
+    /// Shows the trial's identity and what it has resolved so far.
+    ///
+    /// The storage, sampler and scheduler handles are omitted: none of the
+    /// three seams requires `Debug`, and a context is not the place to demand
+    /// it.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TrialCtx")
+            .field("meta", &self.meta)
+            .field("budget", &self.budget)
+            .field("params", &self.run.resolved)
+            .field("attempt", &self.run.attempt)
+            .field("pruned", &self.run.pruned)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> TrialCtx<'a> {
     /// Builds a context.
     ///
-    /// **Crate-internal on purpose.** The study loop constructs contexts;
-    /// user code receives one. The parameter list still has to grow
-    /// (it needs storage, sampler, scheduler and clock handles), so
-    /// keeping it unexported means that growth is not a breaking change —
-    /// the frozen public contract is the *methods* below, which is what
-    /// objectives actually call.
+    /// **Crate-internal on purpose.** The study loop constructs contexts; user
+    /// code receives one. Keeping it unexported is what let slice grow
+    /// the parameter list (storage, sampler, scheduler and clock handles all
+    /// arrive through [`TrialRuntime`]) without a breaking change — the frozen
+    /// public contract is the *methods* below, which is what objectives
+    /// actually call.
     #[must_use]
-    #[allow(
-        dead_code,
-        reason = "the only caller is the study loop, which lands in slice"
-    )]
-    pub(crate) const fn new(meta: TrialMeta, study_seed: u64, budget: &'a Budget) -> Self {
+    pub(crate) const fn new(
+        meta: TrialMeta,
+        study_seed: u64,
+        budget: &'a Budget,
+        run: TrialRuntime<'a>,
+    ) -> Self {
         Self {
             meta,
             study_seed,
             budget,
+            run,
         }
+    }
+
+    /// Which retry attempt this trial is; `0` for a first attempt.
+    pub(crate) const fn attempt(&self) -> u32 {
+        self.run.attempt
+    }
+
+    /// `true` once a scheduler has answered
+    /// [`Decision::Prune`](crate::scheduler::Decision::Prune) for this trial.
+    ///
+    /// The study loop consults this rather than trusting the objective's return
+    /// value: `let _ = ctx.report(step, &[loss]);` discards the sentinel, and a
+    /// trial whose fate the scheduler has already decided must not be recorded
+    /// as `Complete` merely because the user's loop kept going.
+    pub(crate) const fn is_pruned(&self) -> bool {
+        self.run.pruned
     }
 
     /// The trial's identity and precomputed sampler seed.
@@ -195,22 +258,21 @@ impl<'a> TrialCtx<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if the range is malformed (see
-    /// [`Distribution::new_float`]); [`Error::Incompatible`](crate::error::Error::Incompatible) if the name was
+    /// [`Error::InvalidSpace`] if the range is malformed (see
+    /// [`Distribution::new_float`]); [`Error::Incompatible`] if the name was
     /// already used with an incompatible distribution;
-    /// [`Error::TrialPruned`](crate::error::Error::TrialPruned) if the trial was pruned meanwhile.
-    ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
+    /// [`Error::TrialPruned`] if the trial was pruned meanwhile.
     pub fn suggest_f64(
         &mut self,
         name: &str,
         range: RangeInclusive<f64>,
         scale: Scale,
     ) -> Result<f64> {
-        let _ = (name, range, scale);
-        todo!("slice study loop")
+        let dist = Distribution::new_float(*range.start(), *range.end(), scale.is_log(), None)?;
+        let value = self.suggest(name, &dist)?;
+        value
+            .as_f64()
+            .ok_or_else(|| wrong_kind(name, "float", value))
     }
 
     /// Suggests an integer in `range`.
@@ -218,18 +280,17 @@ impl<'a> TrialCtx<'a> {
     /// # Errors
     ///
     /// As [`suggest_f64`](TrialCtx::suggest_f64).
-    ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
     pub fn suggest_int(
         &mut self,
         name: &str,
         range: RangeInclusive<i64>,
         scale: Scale,
     ) -> Result<i64> {
-        let _ = (name, range, scale);
-        todo!("slice study loop")
+        let dist = Distribution::new_int(*range.start(), *range.end(), scale.is_log(), 1)?;
+        let value = self.suggest(name, &dist)?;
+        value
+            .as_i64()
+            .ok_or_else(|| wrong_kind(name, "integer", value))
     }
 
     /// Suggests one of `choices`, returning its index.
@@ -241,14 +302,20 @@ impl<'a> TrialCtx<'a> {
     /// # Errors
     ///
     /// As [`suggest_f64`](TrialCtx::suggest_f64), plus
-    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if `choices` is empty or contains duplicates.
-    ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
+    /// [`Error::InvalidSpace`] if `choices` is empty or contains duplicates.
     pub fn suggest_cat(&mut self, name: &str, choices: &[&str]) -> Result<usize> {
-        let _ = (name, choices);
-        todo!("slice study loop")
+        let dist = Distribution::cat_labels(choices.iter().copied())?;
+        let value = self.suggest(name, &dist)?;
+        let index = value
+            .as_cat()
+            .ok_or_else(|| wrong_kind(name, "categorical", value))?;
+        // `usize` is at least 32 bits on every target this crate supports, so
+        // the conversion is infallible in practice; it is still checked rather
+        // than cast, because a lossy index would silently pick another choice.
+        usize::try_from(index).map_err(|_| Error::OutOfRange {
+            param: name.to_owned(),
+            detail: format!("choice index {index} does not fit in a usize"),
+        })
     }
 
     /// Suggests a boolean.
@@ -256,30 +323,136 @@ impl<'a> TrialCtx<'a> {
     /// # Errors
     ///
     /// As [`suggest_f64`](TrialCtx::suggest_f64).
-    ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
     pub fn suggest_bool(&mut self, name: &str) -> Result<bool> {
-        let _ = name;
-        todo!("slice study loop")
+        let value = self.suggest(name, &Distribution::boolean())?;
+        value
+            .as_bool()
+            .ok_or_else(|| wrong_kind(name, "boolean", value))
     }
 
     /// Suggests a value from an explicit distribution.
     ///
     /// The primitive the typed helpers above are written in terms of; also the
-    /// path a generated `impl Space` takes.
+    /// path a generated `impl Space` takes. It walks the priority chain
+    /// documented on [`TrialCtx`] and persists whatever it resolves, so that
+    /// the trial record always explains itself.
+    ///
+    /// The returned value always satisfies
+    /// [`Distribution::contains`] for `dist` — with one documented exception:
+    /// a **repeat** suggest replays exactly what was recorded, even if `dist`
+    /// has meanwhile narrowed around it (Optuna's rule; the recorded value is
+    /// the truth about what was evaluated).
     ///
     /// # Errors
     ///
-    /// As [`suggest_f64`](TrialCtx::suggest_f64).
-    ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
+    /// [`Error::InvalidSpace`] if `dist` is malformed;
+    /// [`Error::Incompatible`] if the name was already recorded — in this trial
+    /// or, through storage's study-wide gate, in an earlier one — with an
+    /// incompatible distribution;
+    /// [`Error::OutOfRange`] if an enqueued fixed value does not lie in
+    /// `dist`; [`Error::Sampler`] if the sampler answers outside the support;
+    /// [`Error::TrialPruned`] if the trial has already been pruned;
+    /// [`Error::Storage`] on a backend fault.
     pub fn suggest(&mut self, name: &str, dist: &Distribution) -> Result<ParamValue> {
-        let _ = (name, dist);
-        todo!("slice study loop")
+        dist.validate()?;
+        if self.run.pruned {
+            return Err(Error::TrialPruned);
+        }
+
+        // 1. Replay. A name suggested twice in one trial keeps its value; only
+        //    the compatibility of the two distributions is checked.
+        if let Some(previous) = self.run.recorded.get(name) {
+            if !previous.is_compatible_with(dist) {
+                return Err(Error::Incompatible {
+                    param: name.to_owned(),
+                    reason: format!("suggested as {previous:?}, then as {dist:?}"),
+                });
+            }
+            if let Some(value) = self.run.resolved.get(name) {
+                return Ok(*value);
+            }
+        }
+
+        let (value, already_persisted) = self.resolve(name, dist)?;
+        if !already_persisted {
+            self.run
+                .storage
+                .write_params(self.meta.id, &[(name.to_owned(), dist.clone(), value)])?;
+        }
+        self.run.resolved.insert(name, value);
+        self.run.recorded.insert(name.to_owned(), dist.clone());
+        Ok(value)
+    }
+
+    /// Steps 2–5 of the priority chain.
+    ///
+    /// Returns the value and whether the ask-time batch write already
+    /// persisted it under exactly this distribution — which is what keeps a
+    /// declared-space study at **one** parameter write per trial instead of
+    /// one per suggest.
+    fn resolve(&self, name: &str, dist: &Distribution) -> Result<(ParamValue, bool)> {
+        // 2. An enqueued (or forked, or retried) fixed parameter outranks
+        //    every sampler. It is persisted by the caller with the
+        //    distribution the objective just supplied, which is also what
+        //    range-checks it.
+        if let Some(fixed) = self.run.fixed.get(name) {
+            return Ok((*fixed, false));
+        }
+
+        // 3. A single-valued support is assigned, never sampled.
+        if dist.is_single_valued() {
+            let value = sole_value(dist)?;
+            let persisted = self.run.space.distribution(name) == Some(dist)
+                && self.run.relative.get(name) == Some(&value);
+            return Ok((value, persisted));
+        }
+
+        // 4. The joint sample drawn at ask time.
+        if let Some(value) = self.run.relative.get(name)
+            && let Some(declared) = self.run.space.distribution(name)
+        {
+            if !declared.is_compatible_with(dist) {
+                return Err(Error::Incompatible {
+                    param: name.to_owned(),
+                    reason: format!("the relative space declares {declared:?}, suggested {dist:?}"),
+                });
+            }
+            // The joint draw is accepted only if it was made under **exactly**
+            // the distribution the objective is now asking for.
+            //
+            // Compatibility is not enough, and this is the determinism-critical
+            // line of the whole chain. A relative draw is
+            // `from_unit(u)` of the *declared* support; the same `u` through a
+            // different support is a different value, so accepting a merely
+            // compatible draw (numeric bound drift is compatible) would make
+            // the returned value a function of which distribution the inferred
+            // space happened to carry. For a define-by-run study that space is
+            // the intersection of the **completed** trials, which under
+            // `parallelism(n)` is empty for the first `n` trials and populated
+            // afterwards — so the value of trial `n` would depend on thread
+            // interleaving, breaking the determinism contract
+            //
+            // Everything else falls through to step 5, which is keyed on
+            // `(sampler seed, name, dist)` and is therefore a pure function of
+            // inputs the trial number determines. For `Random` the two agree
+            // whenever `declared == dist`, so a declared-space study still
+            // costs exactly one parameter write.
+            if declared == dist && dist.contains(value) {
+                return Ok((*value, true));
+            }
+        }
+
+        // 5. Anything the relative space did not cover.
+        let value = self
+            .run
+            .sampler
+            .sample_independent(&self.run.view, &self.meta, name, dist)?;
+        if !dist.contains(&value) {
+            return Err(Error::Sampler(format!(
+                "sampled {value:?} for `{name}`, which is outside {dist:?}"
+            )));
+        }
+        Ok((value, false))
     }
 
     /// Reports intermediate values at `step`.
@@ -287,24 +460,77 @@ impl<'a> TrialCtx<'a> {
     /// `step` counts the study's declared
     /// [`ResourceUnit`](crate::study::ResourceUnit). Reporting also refreshes
     /// the trial's heartbeat and gives the scheduler its decision point;
-    /// call [`should_stop`](TrialCtx::should_stop) right after to act on it.
+    /// call [`should_stop`](TrialCtx::should_stop) right after to act on it —
+    /// or simply propagate this call's own error, which carries the same
+    /// signal.
+    ///
+    /// # What the scheduler's answer does
+    ///
+    /// | [`Decision`] | Effect |
+    /// |---|---|
+    /// | `Continue` | `Ok(())` |
+    /// | `Prune` | the trial is marked pruned and [`Error::TrialPruned`] is returned |
+    /// | `Pause` | [`Error::Scheduler`] — see below |
+    /// | `Fork` | [`Error::Scheduler`] — see below |
+    ///
+    /// **`Pause` and `Fork` are execution semantics**
+    /// (they are executor-mediated — suspend the
+    /// process, record a checkpoint reference, launch a child. This build has no
+    /// executor, so honouring either would mean lying: a "paused" trial nobody
+    /// can resume, or a fork nobody will run. They are therefore refused
+    /// loudly, with a message saying so, and the trial fails with
+    /// that message rather than silently continuing as if the scheduler had
+    /// said `Continue`. No built-in scheduler produces either
+    /// ([`NopScheduler`](crate::scheduler::NopScheduler) answers only
+    /// `Continue`), so this can fire only for a scheduler written ahead of the
+    /// framework.
+    ///
+    /// A scheduler that **fails** is treated as "no decision" and the trial
+    /// continues, exactly as
+    /// [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report)
+    /// specifies. The view it is handed is the ask-time snapshot: a report
+    /// happens inside the objective's inner loop and must not cost a storage
+    /// round trip.
     ///
     /// # Errors
     ///
-    /// [`Error::Conflict`](crate::error::Error::Conflict) if the trial has already finished;
-    /// [`Error::Storage`](crate::error::Error::Storage) on a backend fault.
-    ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
+    /// [`Error::TrialPruned`] if the scheduler pruned the trial;
+    /// [`Error::Scheduler`] for a `Pause` or `Fork` decision;
+    /// [`Error::Conflict`] if the trial has already finished;
+    /// [`Error::Storage`] on a backend fault.
     pub fn report(&mut self, step: u64, values: &[f64]) -> Result<()> {
-        let _ = (step, values);
-        todo!("slice study loop")
+        self.run.storage.report(self.meta.id, step, values)?;
+        self.run
+            .storage
+            .heartbeat(self.meta.id, self.run.clock.now_millis())?;
+
+        // A scheduler that cannot reach a decision does not stop the trial:
+        // "the study loop treats an error as *no decision*, not as a trial
+        // failure" (`Scheduler::on_report`).
+        let decision = self
+            .run
+            .scheduler
+            .on_report(&self.run.view, &self.meta, step, values)
+            .unwrap_or(Decision::Continue);
+
+        match decision {
+            Decision::Continue => Ok(()),
+            Decision::Prune => {
+                self.run.pruned = true;
+                Err(Error::TrialPruned)
+            }
+            Decision::Pause => Err(Error::Scheduler(
+                "Decision::Pause is unsupported: this API has no executor to checkpoint and resume a trial".into(),
+            )),
+            Decision::Fork { parent, .. } => Err(Error::Scheduler(format!(
+                "Decision::Fork (parent {parent}) is unsupported: this API has no executor to checkpoint and launch a child trial"
+            ))),
+        }
     }
 
     /// Asks whether the trial should stop.
     ///
-    /// Returns `Ok(())` to continue and [`Error::TrialPruned`](crate::error::Error::TrialPruned) to stop, so an
+    /// Returns `Ok(())` to continue and [`Error::TrialPruned`] to stop, so an
     /// objective can simply write `ctx.should_stop()?;` in its training loop
     /// and let `?` do the rest.
     ///
@@ -323,14 +549,30 @@ impl<'a> TrialCtx<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::TrialPruned`](crate::error::Error::TrialPruned) if a scheduler decided to stop this trial;
-    /// [`Error::Storage`](crate::error::Error::Storage) on a backend fault.
+    /// [`Error::TrialPruned`] if a scheduler decided to stop this trial.
     ///
-    /// # Panics
-    ///
-    /// This remains unimplemented.
+    /// It answers from the decision [`report`](TrialCtx::report) already
+    /// obtained rather than re-reading storage: the check sits in an inner
+    /// training loop and must stay free. A trial pruned by *another* worker is
+    /// therefore not observed here — no built-in scheduler prunes a trial it does
+    /// not own, and the executor is what makes remote prunes real.
     pub fn should_stop(&mut self) -> Result<()> {
-        todo!("slice study loop")
+        if self.run.pruned {
+            return Err(Error::TrialPruned);
+        }
+        Ok(())
+    }
+}
+
+/// The error for a stored value whose kind does not match the typed helper.
+///
+/// Unreachable through the public API — storage's compatibility gate refuses a
+/// distribution-kind change for a name — but the helpers convert rather than
+/// assume, because unchecked casts are avoided on library paths.
+fn wrong_kind(name: &str, expected: &str, value: ParamValue) -> Error {
+    Error::OutOfRange {
+        param: name.to_owned(),
+        detail: format!("expected a {expected} value, got {value:?}"),
     }
 }
 
@@ -338,18 +580,32 @@ impl<'a> TrialCtx<'a> {
 #[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Objective, Outcome, TrialCtx};
+    use crate::clock::ManualClock;
     use crate::error::Result;
-    use crate::id::{TrialId, TrialNumber};
+    use crate::sampler::Random;
     use crate::seed::{Stream, seed_for};
-    use crate::study::Budget;
-    use crate::trial::TrialMeta;
+    use crate::space::{Distribution, ParamSpec, SpaceSchema};
+    use crate::study::{Budget, Study, StudyConfig};
+    use std::sync::Arc;
 
-    fn ctx(budget: &Budget) -> TrialCtx<'_> {
-        TrialCtx::new(
-            TrialMeta::derive(TrialId::new(5), TrialNumber::new(2), 42),
-            42,
-            budget,
-        )
+    /// A study whose contexts are real: every method below is exercised
+    /// against the loop that produces them, not against a hand-built stub.
+    fn study(budget: Budget) -> Study {
+        Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(budget)
+            .create(StudyConfig::new("objective-tests").with_seed(42))
+            .unwrap()
+    }
+
+    /// The context of trial number `n`.
+    fn ctx_at(study: &Study, number: u64) -> TrialCtx<'_> {
+        let mut ctx = study.ask().unwrap().unwrap();
+        for _ in 0..number {
+            ctx = study.ask().unwrap().unwrap();
+        }
+        assert_eq!(ctx.meta().number.get(), number);
+        ctx
     }
 
     #[test]
@@ -370,8 +626,8 @@ mod tests {
 
     #[test]
     fn closures_are_objectives() {
-        let budget = Budget::trials(1);
-        let mut ctx = ctx(&budget);
+        let study = study(Budget::unbounded());
+        let mut ctx = ctx_at(&study, 2);
         let objective = |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
             Ok(f64::from(u32::try_from(ctx.meta().number.get()).unwrap()).into())
         };
@@ -386,8 +642,8 @@ mod tests {
     /// number, and must differ per stream.
     #[test]
     fn context_seeds_are_derived_not_ambient() {
-        let budget = Budget::unbounded();
-        let ctx = ctx(&budget);
+        let study = study(Budget::unbounded());
+        let ctx = ctx_at(&study, 2);
         assert_eq!(
             ctx.seed(Stream::Objective),
             seed_for(42, 2, Stream::Objective)
@@ -395,5 +651,72 @@ mod tests {
         assert_ne!(ctx.seed(Stream::Objective), ctx.seed(Stream::Replicate(0)));
         assert_eq!(ctx.meta().sampler_seed, seed_for(42, 2, Stream::Sampler));
         assert_eq!(ctx.budget(), &Budget::unbounded());
+    }
+
+    /// The budget an objective reads is the study's, not a copy that can drift.
+    #[test]
+    fn contexts_expose_the_studys_budget() {
+        let budget = Budget::trials(8).with_fidelity_units(1_000);
+        let study = study(budget);
+        let ctx = ctx_at(&study, 0);
+        assert_eq!(ctx.budget(), &budget);
+        assert_eq!(ctx.budget().max_fidelity_units, Some(1_000));
+    }
+
+    /// Step 4 of the priority chain accepts the ask-time relative draw **only**
+    /// under exactly the requested distribution.
+    ///
+    /// Regression test. The guard used to be `dist.contains(value)`, which a
+    /// merely *compatible* (numeric bound drift) request passes — so the
+    /// objective was handed `from_unit(u)` of a **different** support than the
+    /// one it asked for. That made the value a function of whichever
+    /// distribution the inferred relative space happened to carry, and for a
+    /// define-by-run study under parallelism that is thread interleaving.
+    #[test]
+    fn a_drifted_declared_distribution_does_not_replay_the_relative_draw() {
+        let narrow = Distribution::float(0.0, 1.0).unwrap();
+        let wide = Distribution::float(-10.0, 10.0).unwrap();
+        let space = SpaceSchema::new([ParamSpec::new("x", narrow.clone()).unwrap()]).unwrap();
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(StudyConfig::new("drift").with_seed(42).with_space(space))
+            .unwrap();
+
+        // Asked for exactly what the space declares: the joint draw is used.
+        let mut ctx = study.ask().unwrap().unwrap();
+        let seed = ctx.meta().sampler_seed;
+        assert_eq!(
+            ctx.suggest("x", &narrow).unwrap(),
+            Random::new().draw(seed, "x", &narrow).unwrap(),
+            "an exact match must reuse the ask-time draw"
+        );
+        study.tell(ctx, 0.0.into()).unwrap();
+
+        // Asked for a *drifted but compatible* support: the joint draw is
+        // dropped and the independent path — keyed on the requested
+        // distribution — answers.
+        let mut ctx = study.ask().unwrap().unwrap();
+        let seed = ctx.meta().sampler_seed;
+        let drifted = ctx.suggest("x", &wide).unwrap();
+        assert_eq!(
+            drifted,
+            Random::new().draw(seed, "x", &wide).unwrap(),
+            "a drifted request must be answered under the distribution it named"
+        );
+        assert_ne!(
+            drifted,
+            Random::new().draw(seed, "x", &narrow).unwrap(),
+            "the declared-support draw must not be replayed through another support"
+        );
+        assert!(wide.contains(&drifted));
+    }
+
+    /// A context is `Debug` without demanding `Debug` of the four seams.
+    #[test]
+    fn contexts_render_their_identity() {
+        let study = study(Budget::unbounded());
+        let rendered = format!("{:?}", ctx_at(&study, 0));
+        assert!(rendered.starts_with("TrialCtx"), "{rendered}");
+        assert!(rendered.contains("pruned: false"), "{rendered}");
     }
 }

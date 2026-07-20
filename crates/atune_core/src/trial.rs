@@ -133,12 +133,32 @@ pub struct FrozenTrial {
     /// Last heartbeat; used to detect a dead worker.
     pub heartbeat_millis: Option<u64>,
     /// How many times this trial has been retried.
+    ///
+    /// **Reserved, and `0` on every trial the current implementation produces**, for the same reason as
+    /// [`worker`](FrozenTrial::worker): no [`Storage`](crate::storage::Storage)
+    /// method writes it. The study loop records retry lineage as typed state
+    /// instead — see [`RetryRecord`](crate::study::RetryRecord).
     pub retries: u32,
     /// Why the trial failed, if it did. Preserved for failed trials on
     /// purpose. Written through
     /// [`Storage::set_error`](crate::storage::Storage::set_error).
     pub error: Option<String>,
     /// The worker that owns (or last owned) the trial.
+    ///
+    /// **Reserved, and `None` on every trial the current implementation produces.** The frozen
+    /// [`Storage`](crate::storage::Storage) seam has no method that writes it,
+    /// and growing the seam for it is future work: ownership only becomes
+    /// meaningful once the journal backend brings heartbeat-driven fail-over,
+    /// which is what needs to know whose trial a stale heartbeat belongs to.
+    /// [`StudyBuilder::worker`](crate::study::StudyBuilder::worker) sets a
+    /// handle's identity today, but nothing stamps it here.
+    ///
+    /// The field exists now for the same reason [`parent`](FrozenTrial::parent)
+    /// does — so that future changes do not have to change the record format to grow it —
+    /// and is documented as unwritten rather than quietly wrong, exactly as the
+    /// retry lineage is (`retries` has no writer either; the study loop records
+    /// it as typed state, see
+    /// [`RetryRecord`](crate::study::RetryRecord)).
     pub worker: Option<WorkerId>,
     /// The trial this one was forked from, copied verbatim from the
     /// [`TrialTemplate`] it was created with.

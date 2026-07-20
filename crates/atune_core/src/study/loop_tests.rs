@@ -1,0 +1,1736 @@
+//! Behavioural tests for the study loop.
+//!
+//! Each test pins one invariant of the study loop; the doc comment on each
+//! says which.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    clippy::panic,
+    reason = "tests may panic and compare exact constants"
+)]
+
+use crate::clock::{Clock, ManualClock};
+use crate::error::{Error, Result};
+use crate::id::{StudyId, TrialId, WorkerId};
+use crate::objective::{Outcome, TrialCtx};
+use crate::sampler::{Grid, Random, Sampler};
+use crate::scheduler::{Command, Decision, Scheduler};
+use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+use crate::study::{Budget, Direction, RetryPolicy, Study, StudyConfig, StudyView};
+use crate::trial::{FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+// ---------------------------------------------------------------- fixtures
+
+/// Two Rastrigin dimensions — the exit example.
+fn rastrigin_space() -> SpaceSchema {
+    SpaceSchema::new([
+        ParamSpec::new("x0", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
+        ParamSpec::new("x1", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
+    ])
+    .unwrap()
+}
+
+/// The Rastrigin function, define-by-run against the declared space.
+fn rastrigin(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+    let mut total = 0.0;
+    for name in ["x0", "x1"] {
+        let x = ctx.suggest_f64(name, -5.12..=5.12, Scale::Linear)?;
+        total += 10.0f64.mul_add(
+            1.0,
+            x.mul_add(x, -(10.0 * (2.0 * core::f64::consts::PI * x).cos())),
+        );
+    }
+    Ok(total.into())
+}
+
+/// A single continuous parameter, for the priority-chain tests.
+fn one_param_space() -> SpaceSchema {
+    SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
+        .unwrap()
+}
+
+/// A study on a fresh in-memory backend and a frozen clock.
+fn study(cfg: StudyConfig) -> Study {
+    Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .create(cfg)
+        .unwrap()
+}
+
+/// The trial-number-to-assignment map, which is what the determinism guarantee is
+/// actually about.
+fn assignments(study: &Study) -> BTreeMap<u64, Assignment> {
+    study
+        .view()
+        .unwrap()
+        .all()
+        .map(|trial| (trial.number.get(), trial.params.clone()))
+        .collect()
+}
+
+// ------------------------------------------------------- the headline promise
+
+/// **The determinism guarantee**: a multithreaded
+/// study evaluates exactly the configuration set a single-threaded one does.
+/// The assertion is the whole trial-number-to-assignment map, not the best
+/// value — a matching optimum could be luck.
+#[cfg(feature = "system")]
+#[test]
+fn parallel_and_sequential_studies_agree_on_every_assignment() {
+    let run = |threads: usize| {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(32))
+            .parallelism(threads)
+            .create(
+                StudyConfig::new("rastrigin")
+                    .with_seed(20_260_720)
+                    .with_space(rastrigin_space()),
+            )
+            .unwrap();
+        study.optimize(rastrigin).unwrap();
+        assignments(&study)
+    };
+
+    let sequential = run(1);
+    let parallel = run(4);
+
+    assert_eq!(sequential.len(), 32, "the trial budget is spent exactly");
+    assert_eq!(
+        sequential, parallel,
+        "trial n must get the same parameters however many workers ran"
+    );
+    assert!(
+        sequential.values().any(|params| *params != sequential[&0]),
+        "and the study actually explored, rather than repeating one point"
+    );
+}
+
+/// The same promise without threads, so that the property is pinned on every
+/// target — including `wasm32-unknown-unknown`, where the test above cannot
+/// build: two runs of one seed produce the same assignments.
+#[test]
+fn the_same_seed_replays_the_same_assignments() {
+    let run = || {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(8))
+            .create(
+                StudyConfig::new("rastrigin")
+                    .with_seed(20_260_720)
+                    .with_space(rastrigin_space()),
+            )
+            .unwrap();
+        study.optimize(rastrigin).unwrap();
+        assignments(&study)
+    };
+    let first = run();
+    assert_eq!(first.len(), 8);
+    assert_eq!(first, run());
+}
+
+/// The same promise for a **define-by-run** study whose bounds widen mid-run.
+///
+/// Regression test for the sharpest determinism hole had. With no declared
+/// space the relative space is
+/// [`intersection_space`](crate::sampler::Random) over the *completed* trials,
+/// so under `parallelism(4)` it is empty for the first four trials and
+/// populated afterwards. Step 4 of the priority chain used to accept the
+/// ask-time draw whenever the requested support merely *contained* it — and
+/// numeric bound drift is compatible — so from trial 4 on the value depended on
+/// whether the inferred space existed yet, i.e. on thread interleaving. The
+/// assertion is the whole trial-number-to-assignment map on 4 threads against
+/// 1.
+#[cfg(feature = "system")]
+#[test]
+fn a_define_by_run_space_that_widens_is_still_number_deterministic() {
+    let run = |threads: usize| {
+        // Under parallelism the first `threads` trials are held open together,
+        // so their asks provably all happen before any of them completes: that
+        // is the window in which the inferred space is empty for one run and
+        // populated for another, and therefore the window the bug lived in.
+        let barrier = (threads > 1).then(|| std::sync::Barrier::new(threads));
+        let overlapping = u64::try_from(threads).unwrap();
+
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(16))
+            .parallelism(threads)
+            // No `with_space`: the relative space is inferred from history.
+            .create(StudyConfig::new("widening").with_seed(20_260_720))
+            .unwrap();
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                let number = ctx.meta().number.get();
+                if let Some(barrier) = &barrier
+                    && number < overlapping
+                {
+                    barrier.wait();
+                }
+                // Trial 0 records `x` over `[-1, 1]`; every later trial asks
+                // for `[-10, 10]`. So from trial 1 on the inferred space — when
+                // there is one — declares a support that is *compatible with*
+                // but not *equal to* the one being asked for.
+                let bound = if number == 0 { 1.0 } else { 10.0 };
+                let x = ctx.suggest_f64("x", -bound..=bound, Scale::Linear)?;
+                Ok(x.into())
+            })
+            .unwrap();
+        assignments(&study)
+    };
+
+    let sequential = run(1);
+    assert_eq!(sequential.len(), 16);
+    assert_eq!(
+        sequential,
+        run(4),
+        "a widened define-by-run parameter must not depend on thread interleaving"
+    );
+    // Repeated, so the equality above cannot be one lucky interleaving.
+    assert_eq!(sequential, run(4));
+    assert_eq!(sequential, run(8), "the worker count is not an input");
+}
+
+// ------------------------------------------------------- the priority chain
+
+/// Priority step 2: an enqueued fixed parameter outranks the sampler, and is
+/// persisted with the distribution the objective supplied.
+#[test]
+fn an_enqueued_fixed_param_wins_over_sampling() {
+    let study = study(
+        StudyConfig::new("enqueued")
+            .with_seed(1)
+            .with_space(one_param_space()),
+    );
+
+    let mut fixed = Assignment::new();
+    fixed.insert("x", ParamValue::F64(0.125));
+    study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+
+    let mut ctx = study.ask().unwrap().unwrap();
+    let enqueued = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+    assert_eq!(enqueued, 0.125, "the enqueued value, not a sampled one");
+    study.tell(ctx, enqueued.into()).unwrap();
+
+    let mut ctx = study.ask().unwrap().unwrap();
+    let sampled = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+    study.tell(ctx, sampled.into()).unwrap();
+    assert_ne!(sampled, 0.125, "the queue is FIFO and now empty");
+
+    let view = study.view().unwrap();
+    let first = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    assert_eq!(first.params.get("x"), Some(&ParamValue::F64(0.125)));
+    assert!(
+        first.distributions.contains_key("x"),
+        "the fixed value is recorded with the distribution it was suggested with"
+    );
+}
+
+/// Priority step 3: a single-valued support is assigned, never sampled — the
+/// sampler is not even asked.
+#[test]
+fn a_single_valued_distribution_is_not_sampled() {
+    let sampler = Arc::new(CountingSampler::default());
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .sampler(sampler.clone())
+        .create(StudyConfig::new("single-valued").with_seed(3))
+        .unwrap();
+
+    let mut ctx = study.ask().unwrap().unwrap();
+    assert_eq!(ctx.suggest_int("k", 7..=7, Scale::Linear).unwrap(), 7);
+    assert_eq!(ctx.suggest_cat("mode", &["only"]).unwrap(), 0);
+    assert_eq!(
+        sampler.independent.load(Ordering::SeqCst),
+        0,
+        "no sampler call is needed to know the only legal value"
+    );
+
+    let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+    assert!((0.0..=1.0).contains(&x));
+    assert_eq!(
+        sampler.independent.load(Ordering::SeqCst),
+        1,
+        "but a real support does go to the sampler"
+    );
+}
+
+/// A repeat suggest **replays** the recorded value instead of resampling —
+/// proven with a sampler that would answer differently every time.
+#[test]
+fn a_repeat_suggest_replays_the_recorded_value() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .sampler(Arc::new(WalkingSampler::default()))
+        .create(StudyConfig::new("replay").with_seed(5))
+        .unwrap();
+
+    let mut ctx = study.ask().unwrap().unwrap();
+    let first = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+    let again = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+    assert_eq!(first, again, "the second call must not resample");
+
+    // Numeric bound drift is accepted, and still replays.
+    let drifted = ctx.suggest_f64("x", 0.0..=2.0, Scale::Linear).unwrap();
+    assert_eq!(drifted, first);
+
+    // A fresh name does move the walking sampler on, so the test above was
+    // not merely observing a constant sampler.
+    let other = ctx.suggest_f64("y", 0.0..=1.0, Scale::Linear).unwrap();
+    assert_ne!(other, first);
+}
+
+/// A categorical choice-set change is rejected; a log-flag change too.
+#[test]
+fn an_incompatible_repeat_suggest_is_rejected() {
+    let study = study(StudyConfig::new("incompatible").with_seed(7));
+    let mut ctx = study.ask().unwrap().unwrap();
+
+    ctx.suggest_cat("opt", &["adam", "sgd"]).unwrap();
+    let err = ctx
+        .suggest_cat("opt", &["adam", "sgd", "rmsprop"])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Incompatible { param, .. } if param == "opt"),
+        "got {err:?}"
+    );
+
+    ctx.suggest_f64("lr", 0.1..=1.0, Scale::Linear).unwrap();
+    let err = ctx.suggest_f64("lr", 0.1..=1.0, Scale::Log).unwrap_err();
+    assert!(matches!(err, Error::Incompatible { .. }), "got {err:?}");
+}
+
+/// The whole chain in order, including the relative sample landing in storage
+/// as **one** batch write rather than one write per suggest
+/// (the Optuna chattiness fix).
+#[test]
+fn one_batch_write_covers_the_whole_relative_sample() {
+    let counting = Arc::new(CountingStorage::new());
+    let space = SpaceSchema::new([
+        ParamSpec::new("a", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::new("b", Distribution::int(1, 9).unwrap()).unwrap(),
+        ParamSpec::new("c", Distribution::boolean()).unwrap(),
+    ])
+    .unwrap();
+    let study = Study::builder()
+        .storage(counting.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("batched").with_seed(11).with_space(space))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let a = ctx.suggest_f64("a", 0.0..=1.0, Scale::Linear)?;
+            let b = ctx.suggest_int("b", 1..=9, Scale::Linear)?;
+            let c = ctx.suggest_bool("c")?;
+            #[allow(clippy::cast_precision_loss, reason = "b is in 1..=9")]
+            let scalar = a + b as f64;
+            Ok(f64::from(i32::from(c)).mul_add(0.5, scalar).into())
+        })
+        .unwrap();
+
+    assert_eq!(
+        counting.write_params.load(Ordering::SeqCst),
+        1,
+        "three suggests, one parameter write"
+    );
+    // Read before the assertions below, which sync themselves.
+    let syncs = counting.syncs.load(Ordering::SeqCst);
+    assert_eq!(
+        syncs, 2,
+        "one sync at ask, one when the trial ends — no per-suggest re-read"
+    );
+    let trial = study
+        .view()
+        .unwrap()
+        .get(crate::id::TrialNumber::new(0))
+        .cloned()
+        .unwrap();
+    assert_eq!(trial.params.len(), 3);
+    assert_eq!(trial.distributions.len(), 3);
+}
+
+/// Every value a suggest returns lies in the support it was asked for, across
+/// every distribution kind and both scales.
+#[test]
+fn every_suggested_value_is_in_its_support() {
+    let study = study(StudyConfig::new("supports").with_seed(13));
+    for _ in 0..16 {
+        let mut ctx = study.ask().unwrap().unwrap();
+        let linear = ctx.suggest_f64("f", -2.0..=3.5, Scale::Linear).unwrap();
+        let logarithmic = ctx.suggest_f64("l", 1e-5..=1e-1, Scale::Log).unwrap();
+        let integer = ctx.suggest_int("i", -4..=9, Scale::Linear).unwrap();
+        let log_integer = ctx.suggest_int("g", 1..=512, Scale::Log).unwrap();
+        let choice = ctx.suggest_cat("c", &["a", "b", "c"]).unwrap();
+        let _ = ctx.suggest_bool("t").unwrap();
+        assert!((-2.0..=3.5).contains(&linear), "{linear}");
+        assert!((1e-5..=1e-1).contains(&logarithmic), "{logarithmic}");
+        assert!((-4..=9).contains(&integer), "{integer}");
+        assert!((1..=512).contains(&log_integer), "{log_integer}");
+        assert!(choice < 3, "{choice}");
+        study.tell(ctx, linear.into()).unwrap();
+    }
+}
+
+// -------------------------------------------------------------- pruning
+
+/// End to end: the scheduler prunes at step `k`, the objective observes
+/// [`Error::TrialPruned`] through `?`, and the trial keeps its last
+/// intermediate as its objective value (the ASHA-critical rule).
+#[test]
+fn pruning_leaves_the_last_intermediate_as_the_objective_value() {
+    let observed = AtomicBool::new(false);
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(PruneAtStep { step: 3 }))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("pruned").with_seed(17))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            for step in 0..10_u64 {
+                #[allow(clippy::cast_precision_loss, reason = "small test values")]
+                let loss = 1.0 / (step as f64 + 1.0);
+                if let Err(err) = ctx.report(step, &[loss]) {
+                    assert!(err.is_pruned(), "got {err:?}");
+                    observed.store(true, Ordering::SeqCst);
+                    // And the sentinel is `?`-able from `should_stop` too.
+                    ctx.should_stop()?;
+                    panic!("should_stop must not return Ok after a prune");
+                }
+            }
+            Ok(0.0.into())
+        })
+        .unwrap();
+
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "the objective saw the prune"
+    );
+
+    let view = study.view().unwrap();
+    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(
+        trial.values, None,
+        "the loop writes no second source of truth"
+    );
+    assert_eq!(trial.last_intermediate().map(|(step, _)| *step), Some(3));
+    assert_eq!(trial.single_objective_value(), Some(0.25));
+    assert_eq!(
+        view.best().map(|t| t.number.get()),
+        Some(0),
+        "and a pruned trial competes on that value"
+    );
+}
+
+/// The **scheduler's** prune decides the trial's fate, not the objective's
+/// return value.
+///
+/// Regression test. The loop used to route purely on what the objective
+/// returned, so `let _ = ctx.report(step, &[loss]);` — a very common shape in a
+/// training loop, where the report result is not the interesting one — kept
+/// running, returned `Ok`, and the trial was recorded `Complete` with an
+/// arbitrary value: the exact opposite of what the scheduler had decided. Both
+/// shapes must now end `Pruned`, with the last intermediate as the objective
+/// value and no written values at all.
+#[test]
+fn a_pruned_trial_is_pruned_whether_or_not_the_objective_propagates_it() {
+    for propagates in [true, false] {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .scheduler(Arc::new(PruneAtStep { step: 0 }))
+            .budget(Budget::trials(1))
+            .create(StudyConfig::new("ignored-prune").with_seed(83))
+            .unwrap();
+
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+                if propagates {
+                    // The disciplined shape: `?` carries the sentinel out.
+                    ctx.report(0, &[0.75])?;
+                } else {
+                    // The careless (and common) shape: the result is dropped
+                    // and the objective runs to a "successful" conclusion.
+                    let _ = ctx.report(0, &[0.75]);
+                }
+                Ok(99.0.into())
+            })
+            .unwrap();
+
+        let view = study.view().unwrap();
+        let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+        assert_eq!(
+            trial.state,
+            TrialState::Pruned,
+            "propagates = {propagates}: the scheduler's decision is authoritative"
+        );
+        assert_eq!(
+            trial.values, None,
+            "propagates = {propagates}: no objective value is written for a pruned trial"
+        );
+        assert_eq!(
+            trial.single_objective_value(),
+            Some(0.75),
+            "propagates = {propagates}: the last intermediate is the value"
+        );
+        assert_ne!(
+            trial.single_objective_value(),
+            Some(99.0),
+            "propagates = {propagates}: the discarded return value must not win"
+        );
+    }
+}
+
+/// A trial pruned before its first report has no objective value — the honest
+/// answer, rather than an invented one.
+#[test]
+fn a_trial_pruned_without_reports_has_no_objective_value() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .create(StudyConfig::new("prune-early").with_seed(19))
+        .unwrap();
+    let ctx = study.ask().unwrap().unwrap();
+    study.tell_pruned(ctx).unwrap();
+
+    let view = study.view().unwrap();
+    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(trial.objective_value(), None);
+    assert_eq!(view.best(), None);
+}
+
+/// The study loop refuses pause/fork decisions because it cannot checkpoint
+/// trials; it never silently treats them as `Continue`.
+#[test]
+fn pause_and_fork_decisions_are_refused_rather_than_ignored() {
+    for (decision, needle) in [
+        (Decision::Pause, "Decision::Pause"),
+        (
+            Decision::Fork {
+                parent: TrialId::new(0),
+                mutation: Assignment::new(),
+            },
+            "Decision::Fork",
+        ),
+    ] {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .scheduler(Arc::new(FixedDecision(decision.clone())))
+            .budget(Budget::trials(1))
+            .create(StudyConfig::new("m4").with_seed(23))
+            .unwrap();
+
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                ctx.report(1, &[0.5])?;
+                Ok(0.5.into())
+            })
+            .unwrap();
+
+        let view = study.view().unwrap();
+        let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+        assert_eq!(trial.state, TrialState::Failed, "{needle}");
+        let error = trial.error.clone().unwrap_or_default();
+        assert!(error.contains(needle), "{error}");
+        assert!(error.contains("no executor"), "{error}");
+    }
+}
+
+/// A `Command` the loop cannot execute is refused for the same reason.
+#[test]
+fn an_unexecutable_command_is_refused() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(CommandingScheduler))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("commands").with_seed(29))
+        .unwrap();
+
+    let err = study
+        .optimize(|_: &mut TrialCtx<'_>| -> Result<Outcome> { Ok(1.0.into()) })
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Scheduler(message) if message.contains("ResumeTrial") && message.contains("no executor")),
+        "got {err:?}"
+    );
+    // The trial itself still completed: the command is refused *after* it.
+    assert_eq!(
+        study.view().unwrap().completed().count(),
+        1,
+        "the trial is durable before the callbacks run"
+    );
+}
+
+/// A scheduler that fails is "no decision", not a failed trial — the contract
+/// `Scheduler::on_report` states.
+#[test]
+fn a_failing_scheduler_does_not_fail_the_trial() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(BrokenScheduler))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("broken-scheduler").with_seed(31))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.report(1, &[0.25])?;
+            Ok(0.25.into())
+        })
+        .unwrap();
+
+    assert_eq!(study.view().unwrap().completed().count(), 1);
+}
+
+// --------------------------------------------------------- failure and retry
+
+/// A failing objective yields a `Failed` record that keeps its error text and
+/// its parameters, is invisible to samplers, and is retried the configured
+/// number of times with **identical** parameters.
+#[test]
+fn a_failing_trial_is_recorded_invisible_and_retried_with_the_same_params() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(3))
+        .retry_policy(RetryPolicy::times(2))
+        .create(
+            StudyConfig::new("retries")
+                .with_seed(37)
+                .with_space(one_param_space()),
+        )
+        .unwrap();
+
+    let attempts = AtomicUsize::new(0);
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Error::objective(std::io::Error::other("simulator crashed")))
+        })
+        .unwrap();
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        3,
+        "one attempt plus two retries"
+    );
+
+    let view = study.view().unwrap();
+    assert_eq!(view.failed().count(), 3);
+    assert_eq!(
+        view.visible().count(),
+        0,
+        "failures teach the sampler nothing"
+    );
+
+    let params: Vec<&Assignment> = view.all().map(|trial| &trial.params).collect();
+    assert_eq!(
+        params[0], params[1],
+        "a retry re-runs the same configuration"
+    );
+    assert_eq!(params[1], params[2]);
+
+    for trial in view.all() {
+        let error = trial.error.clone().unwrap_or_default();
+        assert!(error.contains("simulator crashed"), "{error}");
+        assert!(!trial.params.is_empty(), "and the parameters survive");
+    }
+
+    // The lineage is recorded, since `FrozenTrial::retries` has no writer in
+    // the frozen storage seam.
+    let ids: Vec<TrialId> = view.all().map(|trial| trial.id).collect();
+    assert_eq!(study.retry_record(ids[0]).unwrap(), None);
+    let first_retry = study.retry_record(ids[1]).unwrap().unwrap();
+    assert_eq!(first_retry.attempt, 1);
+    assert_eq!(first_retry.retry_of, ids[0]);
+    assert_eq!(study.retry_record(ids[2]).unwrap().unwrap().attempt, 2);
+}
+
+/// A retry mapping is fixed **sequentially**, and pinned here so it cannot
+/// drift unnoticed.
+///
+/// The complementary half of the caveat on [`RetryPolicy`]: under parallelism
+/// the trial number a retry template lands on is thread-scheduling dependent
+/// and is *documented* as such, because the enqueue happens when the failure is
+/// observed and that moment is not orderable. Sequentially it is completely
+/// determined, so that is the half a test can hold still.
+#[test]
+fn a_sequential_retry_map_is_fixed() {
+    let retries_by_number = || {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(16))
+            .retry_policy(RetryPolicy::times(1))
+            .create(
+                StudyConfig::new("retry-map")
+                    .with_seed(1)
+                    .with_space(one_param_space()),
+            )
+            .unwrap();
+
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+                if x < 0.5 {
+                    return Err(Error::objective(std::io::Error::other("too small")));
+                }
+                Ok(x.into())
+            })
+            .unwrap();
+
+        // Which trial numbers are retries, and of what: the mapping the caveat
+        // is about.
+        let view = study.view().unwrap();
+        let map: BTreeMap<u64, Option<u32>> = view
+            .all()
+            .map(|trial| {
+                (
+                    trial.number.get(),
+                    study
+                        .retry_record(trial.id)
+                        .unwrap()
+                        .map(|record| record.attempt),
+                )
+            })
+            .collect();
+        (map, assignments(&study))
+    };
+
+    let (map, params) = retries_by_number();
+    assert_eq!(map.len(), 16);
+    // Reproducible, run to run.
+    let (again, params_again) = retries_by_number();
+    assert_eq!(map, again, "a sequential retry map must replay exactly");
+    assert_eq!(params, params_again);
+
+    // And pinned by value, so a change of behaviour shows up as a diff here
+    // rather than as a silent shift in which configuration got a second run.
+    let retried: Vec<u64> = map
+        .iter()
+        .filter_map(|(number, attempt)| attempt.map(|_| *number))
+        .collect();
+    assert_eq!(
+        retried,
+        vec![1, 4, 10, 12, 15],
+        "the trial numbers carrying a retry template are fixed sequentially"
+    );
+    for number in &retried {
+        assert_eq!(
+            map[number],
+            Some(1),
+            "RetryPolicy::times(1) gives exactly one extra attempt"
+        );
+        assert_eq!(
+            params[number],
+            params[&(number - 1)],
+            "a retry re-runs the configuration of the trial before it"
+        );
+    }
+}
+
+/// Without a retry policy a failure is final.
+#[test]
+fn without_a_policy_a_failed_trial_is_not_retried() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(2))
+        .create(StudyConfig::new("no-retry").with_seed(41))
+        .unwrap();
+
+    let seen: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            seen.lock().unwrap().push(ctx.meta().number.get());
+            Err(Error::Sampler("nope".into()))
+        })
+        .unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![0, 1],
+        "two fresh trials, no repeat"
+    );
+    assert_eq!(study.view().unwrap().failed().count(), 2);
+}
+
+/// An objective returning the wrong number of values fails its own trial
+/// rather than the study.
+#[test]
+fn a_wrong_shaped_outcome_fails_only_its_trial() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(1))
+        .create(
+            StudyConfig::new("shape")
+                .with_seed(43)
+                .with_directions([Direction::Minimize, Direction::Maximize])
+                .unwrap(),
+        )
+        .unwrap();
+
+    study
+        .optimize(|_: &mut TrialCtx<'_>| -> Result<Outcome> { Ok(1.0.into()) })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(
+        trial
+            .error
+            .clone()
+            .unwrap_or_default()
+            .contains("2 direction(s)"),
+        "{:?}",
+        trial.error
+    );
+}
+
+/// A panicking objective is recorded as a failed trial instead of poisoning
+/// the study — where the platform lets the panic be caught.
+#[cfg(feature = "system")]
+#[test]
+fn a_panicking_objective_fails_only_its_trial() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(2))
+        .create(StudyConfig::new("panic").with_seed(47))
+        .unwrap();
+
+    // The default hook would print the backtrace of a panic we expect.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+        assert!(ctx.meta().number.get() != 0, "objective exploded");
+        Ok(1.0.into())
+    });
+    std::panic::set_hook(previous);
+    result.unwrap();
+
+    let view = study.view().unwrap();
+    assert_eq!(view.failed().count(), 1);
+    assert_eq!(view.completed().count(), 1, "the study kept going");
+    let failed = view.failed().next().unwrap();
+    let error = failed.error.clone().unwrap_or_default();
+    assert!(error.contains("objective exploded"), "{error}");
+}
+
+// ------------------------------------------------------------------ budgets
+
+/// `max_trials` is respected **exactly** under parallelism: the reservation is
+/// a compare-and-swap, so two workers cannot both take the last slot.
+#[cfg(feature = "system")]
+#[test]
+fn the_trial_budget_is_exact_under_parallelism() {
+    for limit in [1_u64, 7, 10] {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(limit))
+            .parallelism(4)
+            .create(StudyConfig::new("budget").with_seed(53))
+            .unwrap();
+
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+                Ok(x.into())
+            })
+            .unwrap();
+
+        assert_eq!(
+            study.trial_count().unwrap(),
+            usize::try_from(limit).unwrap(),
+            "no over-run and no under-run at limit {limit}"
+        );
+    }
+}
+
+/// The deadline is measured against the **injected** clock, never wall time.
+#[test]
+fn a_deadline_stops_the_loop_on_the_injected_clock() {
+    let clock = Arc::new(ManualClock::new(0));
+    let study = Study::builder()
+        .clock(clock.clone())
+        .budget(Budget::default().with_deadline_millis(1_000))
+        .create(StudyConfig::new("deadline").with_seed(59))
+        .unwrap();
+
+    study
+        .optimize(|_: &mut TrialCtx<'_>| -> Result<Outcome> {
+            clock.advance(400);
+            Ok(1.0.into())
+        })
+        .unwrap();
+
+    // 0, 400 and 800 are inside the deadline; 1200 is not.
+    assert_eq!(study.trial_count().unwrap(), 3);
+    assert_eq!(clock.now_millis(), 1_200);
+}
+
+/// The fidelity budget counts reported steps, and stops the loop when spent.
+#[test]
+fn the_fidelity_budget_counts_reported_steps() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::default().with_fidelity_units(25))
+        .create(StudyConfig::new("fidelity").with_seed(61))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.report(10, &[1.0])?;
+            Ok(1.0.into())
+        })
+        .unwrap();
+
+    // Each trial charges 10 units: after three, 30 >= 25.
+    assert_eq!(study.trial_count().unwrap(), 3);
+}
+
+/// An exhausted grid stops the loop normally — it is how a grid search ends,
+/// not a failure.
+#[test]
+fn space_exhaustion_is_a_normal_stop() {
+    let space = SpaceSchema::new([
+        ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
+        ParamSpec::new("amp", Distribution::boolean()).unwrap(),
+    ])
+    .unwrap();
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
+        .create(StudyConfig::new("grid").with_seed(67).with_space(space))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let opt = ctx.suggest_cat("opt", &["adam", "sgd"])?;
+            let amp = ctx.suggest_bool("amp")?;
+            #[allow(clippy::cast_precision_loss, reason = "two small indices")]
+            Ok((opt as f64 + f64::from(amp)).into())
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    assert_eq!(view.completed().count(), 4, "every grid point, once");
+    let points: Vec<Assignment> = view.completed().map(|t| t.params.clone()).collect();
+    for (left, right) in points.iter().zip(points.iter().skip(1)) {
+        assert_ne!(left, right);
+    }
+    // The trial created for the exhausted point is left `Waiting`, with the
+    // reason recorded, and is invisible to samplers and to pending repulsion.
+    let abandoned = view
+        .all()
+        .find(|trial| trial.state == TrialState::Waiting)
+        .expect("the ask that discovered exhaustion left its trial behind");
+    assert!(
+        abandoned
+            .error
+            .clone()
+            .unwrap_or_default()
+            .contains("exhausted")
+    );
+    assert_eq!(view.running().count(), 0);
+    assert_eq!(view.visible().count(), 4);
+}
+
+// ------------------------------------------------- the template-queue guard
+
+/// A failed [`ask`](Study::ask) must not consume the template it took.
+///
+/// Regression test. `ask` popped the queue *before* creating the trial and
+/// every later failure path returned without putting it back, so a user's
+/// explicitly enqueued configuration was destroyed by a lost race, a backend
+/// fault or an exhausted sampler — silently, and forever. Each reachable
+/// failure stage is forced here in turn, and each time the very next successful
+/// `ask` must still evaluate the enqueued configuration.
+#[test]
+fn a_failed_ask_returns_its_template_to_the_queue() {
+    for (fault, stage) in [
+        (FAULT_CREATE_TRIAL, "create_trial"),
+        (FAULT_WRITE_PARAMS, "write_params"),
+        (FAULT_LOST_RACE, "try_transition"),
+        (FAULT_INFER_SPACE, "infer_relative_space"),
+        (FAULT_SAMPLE_RELATIVE, "sample_relative"),
+    ] {
+        let switch = Arc::new(AtomicU8::new(FAULT_NONE));
+        let study = Study::builder()
+            .storage(Arc::new(FaultyStorage::new(&switch)))
+            .sampler(Arc::new(FaultySampler::new(&switch)))
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(
+                StudyConfig::new("guarded")
+                    .with_seed(89)
+                    .with_space(one_param_space()),
+            )
+            .unwrap();
+
+        let mut fixed = Assignment::new();
+        fixed.insert("x", ParamValue::F64(0.125));
+        study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+
+        switch.store(fault, Ordering::SeqCst);
+        let err = study
+            .ask()
+            .expect_err("the injected fault must surface")
+            .to_string();
+        assert!(!err.is_empty(), "{stage}");
+
+        switch.store(FAULT_NONE, Ordering::SeqCst);
+        let mut ctx = study
+            .ask()
+            .unwrap()
+            .expect("the budget is unbounded, so a trial is always available");
+        assert_eq!(
+            ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap(),
+            0.125,
+            "{stage}: the enqueued configuration was lost by the failed ask"
+        );
+        study.tell(ctx, 0.125.into()).unwrap();
+    }
+}
+
+/// Restoring a template must not reorder the queue.
+#[test]
+fn a_restored_template_keeps_its_place_in_the_queue() {
+    let switch = Arc::new(AtomicU8::new(FAULT_NONE));
+    let study = Study::builder()
+        .storage(Arc::new(FaultyStorage::new(&switch)))
+        .sampler(Arc::new(FaultySampler::new(&switch)))
+        .clock(Arc::new(ManualClock::new(0)))
+        .create(
+            StudyConfig::new("ordered")
+                .with_seed(97)
+                .with_space(one_param_space()),
+        )
+        .unwrap();
+
+    for value in [0.125_f64, 0.375, 0.625] {
+        let mut fixed = Assignment::new();
+        fixed.insert("x", ParamValue::F64(value));
+        study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+    }
+
+    switch.store(FAULT_LOST_RACE, Ordering::SeqCst);
+    assert!(study.ask().is_err());
+    switch.store(FAULT_NONE, Ordering::SeqCst);
+
+    let mut served = Vec::new();
+    for _ in 0..3 {
+        let mut ctx = study.ask().unwrap().unwrap();
+        served.push(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap());
+        study.tell(ctx, 1.0.into()).unwrap();
+    }
+    assert_eq!(
+        served,
+        vec![0.125, 0.375, 0.625],
+        "FIFO order survives a restore"
+    );
+}
+
+// ------------------------------------------------------- worker cancellation
+
+/// A hard error stops the other workers instead of letting them run the budget
+/// out.
+///
+/// The `# Errors` section of [`optimize`](Study::optimize) promises the other
+/// workers "finish the trial they hold first" — which was aspirational: nothing
+/// cancelled them, so a storage fault on the third trial of a 500-trial study
+/// still produced 500 evaluations before the error surfaced. For an RL workload
+/// (trials measured in minutes to hours) that is the whole point of failing
+/// fast.
+#[cfg(feature = "system")]
+#[test]
+fn a_hard_error_stops_the_surviving_workers() {
+    const WORKERS: usize = 4;
+    const BUDGET: u64 = 500;
+    /// Which `create_trial` call faults. Two trials therefore precede it.
+    const FAULT_AT: usize = 3;
+
+    let storage = Arc::new(FaultOnce::new(FAULT_AT));
+    let evaluations = AtomicUsize::new(0);
+    let study = Study::builder()
+        .storage(storage.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(BUDGET))
+        .parallelism(WORKERS)
+        .create(StudyConfig::new("cancelled").with_seed(101))
+        .unwrap();
+
+    let err = study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            evaluations.fetch_add(1, Ordering::SeqCst);
+            Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
+        })
+        .expect_err("the storage fault must reach the caller");
+    assert!(matches!(err, Error::Storage(_)), "got {err:?}");
+
+    let done = evaluations.load(Ordering::SeqCst);
+    // Each surviving worker may finish the trial it holds; none may start
+    // another. The bound is therefore the worker count, not the budget.
+    assert!(
+        done <= FAULT_AT - 1 + WORKERS,
+        "{done} evaluations after a fault on trial {FAULT_AT}: the survivors were not stopped"
+    );
+    assert!(
+        study.trial_count().unwrap() < usize::try_from(BUDGET).unwrap(),
+        "the budget must not have been run out"
+    );
+}
+
+// ------------------------------------------------------------------- resume
+
+/// A study written by one handle is picked up by a second one against the same
+/// storage, with the same configuration and contiguous numbering.
+#[test]
+fn a_second_handle_resumes_the_study() {
+    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let space = one_param_space();
+
+    let first = Study::builder()
+        .storage(storage.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(3))
+        .worker(WorkerId::new(1))
+        .create(
+            StudyConfig::new("resumable")
+                .with_seed(71)
+                .with_space(space),
+        )
+        .unwrap();
+    first
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
+        })
+        .unwrap();
+    let before = assignments(&first);
+    let id = first.id();
+    drop(first);
+
+    let second = Study::builder()
+        .storage(storage)
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(5))
+        .worker(WorkerId::new(2))
+        .load(id)
+        .unwrap();
+    assert_eq!(second.config().seed(), 71, "the seed comes from storage");
+    assert_eq!(second.worker(), WorkerId::new(2));
+
+    second
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
+        })
+        .unwrap();
+
+    let after = assignments(&second);
+    assert_eq!(
+        after.keys().copied().collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4],
+        "numbering continues, contiguous, from where storage left it"
+    );
+    for (number, params) in &before {
+        assert_eq!(after.get(number), Some(params), "history is not rewritten");
+    }
+    assert_eq!(
+        second.trial_count().unwrap(),
+        5,
+        "the trial budget counts the trials already in the study"
+    );
+}
+
+/// Two handles against one storage interleave without colliding — the
+/// multi-worker case in miniature.
+#[test]
+fn two_handles_share_one_study_without_colliding() {
+    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let cfg = StudyConfig::new("shared").with_seed(73);
+    let a = Study::builder()
+        .storage(storage.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .worker(WorkerId::new(1))
+        .create(cfg)
+        .unwrap();
+    let b = Study::builder()
+        .storage(storage)
+        .clock(Arc::new(ManualClock::new(0)))
+        .worker(WorkerId::new(2))
+        .load(a.id())
+        .unwrap();
+
+    let mut numbers = Vec::new();
+    for _ in 0..3 {
+        let ctx_a = a.ask().unwrap().unwrap();
+        let ctx_b = b.ask().unwrap().unwrap();
+        numbers.push(ctx_a.meta().number.get());
+        numbers.push(ctx_b.meta().number.get());
+        a.tell(ctx_a, 1.0.into()).unwrap();
+        b.tell(ctx_b, 2.0.into()).unwrap();
+    }
+    numbers.sort_unstable();
+    assert_eq!(numbers, vec![0, 1, 2, 3, 4, 5], "no gaps, no duplicates");
+    assert_eq!(a.trial_count().unwrap(), 6);
+}
+
+/// `ask` reports a spent budget as `Ok(None)` — a normal stop, not an error.
+#[test]
+fn ask_reports_a_spent_budget_as_none() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("spent").with_seed(79))
+        .unwrap();
+
+    let ctx = study.ask().unwrap().expect("the first slot is free");
+    study.tell(ctx, 1.0.into()).unwrap();
+    assert!(study.ask().unwrap().is_none());
+}
+
+// -------------------------------------------------------- the entry points
+
+/// A closure objective needs **no type annotation**, and the trait-object form
+/// reaches the same implementation.
+///
+/// The public behavior criterion is a three-line quickstart, and
+/// `study.optimize(|ctx| { .. })` used to fail with `error[E0282]: type
+/// annotations needed`: a bound of `impl Objective` gives the compiler nothing
+/// to deduce a closure's argument type from. [`Study::optimize`] is therefore
+/// bound by a *function trait*, which does, and
+/// [`Study::optimize_with`] keeps the general `&dyn Objective` path. This test
+/// is really a compile-time assertion; the equality is the cheap proof that one
+/// implementation serves both.
+#[test]
+fn both_entry_points_agree_and_a_closure_needs_no_annotation() {
+    let run = |use_trait_object: bool| {
+        // No `.storage(..)` either: in-memory is the default.
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(8))
+            .create(StudyConfig::new("entry-points").with_seed(103))
+            .unwrap();
+
+        if use_trait_object {
+            let objective: &dyn crate::objective::Objective =
+                &|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                    Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into())
+                };
+            study.optimize_with(objective).unwrap();
+        } else {
+            // Note the bare `ctx` — this line is the regression test.
+            study
+                .optimize(|ctx| Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into()))
+                .unwrap();
+        }
+        assignments(&study)
+    };
+
+    assert_eq!(run(false).len(), 8, "the default storage really stores");
+    assert_eq!(
+        run(false),
+        run(true),
+        "`optimize` and `optimize_with` must be one implementation"
+    );
+}
+
+// ------------------------------------------------------------------- doubles
+
+/// A sampler that records how often the independent fallback is taken.
+#[derive(Debug, Default)]
+struct CountingSampler {
+    /// The uniform draw everything is delegated to.
+    inner: Random,
+    /// How many independent samples were requested.
+    independent: AtomicUsize,
+}
+
+impl Sampler for CountingSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        Ok(SpaceSchema::empty())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        self.independent.fetch_add(1, Ordering::SeqCst);
+        self.inner.draw(trial.sampler_seed, name, dist)
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+/// A sampler that answers differently on every call, so that a replayed value
+/// is distinguishable from a resampled one.
+#[derive(Debug, Default)]
+struct WalkingSampler {
+    /// How many draws have been served.
+    calls: AtomicU64,
+}
+
+impl Sampler for WalkingSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        Ok(SpaceSchema::empty())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        let step = self.calls.fetch_add(1, Ordering::SeqCst);
+        #[allow(clippy::cast_precision_loss, reason = "a handful of test draws")]
+        let unit = (step as f64) / 10.0;
+        dist.from_unit(unit)
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+/// Prunes every trial at (or after) a fixed step.
+#[derive(Debug)]
+struct PruneAtStep {
+    /// The step at which the trial is stopped.
+    step: u64,
+}
+
+impl Scheduler for PruneAtStep {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(if step >= self.step {
+            Decision::Prune
+        } else {
+            Decision::Continue
+        })
+    }
+}
+
+/// Answers one decision, whatever happened.
+#[derive(Debug)]
+struct FixedDecision(Decision);
+
+impl Scheduler for FixedDecision {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Emits a command the loop cannot execute.
+#[derive(Debug)]
+struct CommandingScheduler;
+
+impl Scheduler for CommandingScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        Ok(vec![Command::ResumeTrial(trial.id)])
+    }
+}
+
+/// Fails to reach a decision, every time.
+#[derive(Debug)]
+struct BrokenScheduler;
+
+impl Scheduler for BrokenScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Err(Error::Scheduler("no idea".into()))
+    }
+}
+
+// ---------------------------------------------------------- fault injection
+
+/// No fault: both doubles below behave exactly like the real thing.
+const FAULT_NONE: u8 = 0;
+/// [`Storage::create_trial`] reports a backend fault.
+const FAULT_CREATE_TRIAL: u8 = 1;
+/// [`Storage::write_params`] reports a backend fault.
+const FAULT_WRITE_PARAMS: u8 = 2;
+/// [`Storage::try_transition`] loses the `Waiting -> Running` race.
+const FAULT_LOST_RACE: u8 = 3;
+/// [`Sampler::infer_relative_space`] fails.
+const FAULT_INFER_SPACE: u8 = 4;
+/// [`Sampler::sample_relative`] reports the space exhausted.
+const FAULT_SAMPLE_RELATIVE: u8 = 5;
+
+/// [`MemStorage`], breakable at one stage at a time.
+///
+/// It shares its switch with [`FaultySampler`], so one setting selects the
+/// failure stage across both seams and a test can walk every reachable failure
+/// path of [`Study::ask`] in one loop.
+#[derive(Debug)]
+struct FaultyStorage {
+    /// The real backend.
+    inner: MemStorage,
+    /// Which stage to break, if any.
+    fault: Arc<AtomicU8>,
+}
+
+impl FaultyStorage {
+    /// A backend that breaks whatever `fault` currently selects.
+    fn new(fault: &Arc<AtomicU8>) -> Self {
+        Self {
+            inner: MemStorage::new(),
+            fault: Arc::clone(fault),
+        }
+    }
+
+    /// `true` if `fault` is the stage currently selected.
+    fn breaks(&self, fault: u8) -> bool {
+        self.fault.load(Ordering::SeqCst) == fault
+    }
+}
+
+impl Storage for FaultyStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        if self.breaks(FAULT_CREATE_TRIAL) {
+            return Err(Error::Storage("injected: create_trial".into()));
+        }
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        if self.breaks(FAULT_LOST_RACE) && to == TrialState::Running {
+            // A lost race, which is `Ok(false)` by contract, never an error.
+            return Ok(false);
+        }
+        self.inner.try_transition(trial, from, to)
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        if self.breaks(FAULT_WRITE_PARAMS) {
+            return Err(Error::Storage("injected: write_params".into()));
+        }
+        self.inner.write_params(trial, batch)
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.inner.sync(study, cursor)
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}
+
+/// [`Random`], breakable at one stage at a time; see [`FaultyStorage`].
+#[derive(Debug)]
+struct FaultySampler {
+    /// The real sampler.
+    inner: Random,
+    /// Which stage to break, if any.
+    fault: Arc<AtomicU8>,
+}
+
+impl FaultySampler {
+    /// A sampler that breaks whatever `fault` currently selects.
+    fn new(fault: &Arc<AtomicU8>) -> Self {
+        Self {
+            inner: Random::new(),
+            fault: Arc::clone(fault),
+        }
+    }
+
+    /// `true` if `fault` is the stage currently selected.
+    fn breaks(&self, fault: u8) -> bool {
+        self.fault.load(Ordering::SeqCst) == fault
+    }
+}
+
+impl Sampler for FaultySampler {
+    fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+        if self.breaks(FAULT_INFER_SPACE) {
+            return Err(Error::Sampler("injected: infer_relative_space".into()));
+        }
+        self.inner.infer_relative_space(study)
+    }
+
+    fn sample_relative(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        if self.breaks(FAULT_SAMPLE_RELATIVE) {
+            return Err(Error::SpaceExhausted);
+        }
+        self.inner.sample_relative(study, trial, space)
+    }
+
+    fn sample_independent(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        self.inner.sample_independent(study, trial, name, dist)
+    }
+
+    fn reseed(&self, seed: u64) {
+        self.inner.reseed(seed);
+    }
+}
+
+/// [`MemStorage`] whose `n`-th `create_trial` faults, exactly once.
+///
+/// Only the worker-cancellation test needs it, and that test needs threads.
+#[cfg(feature = "system")]
+#[derive(Debug)]
+struct FaultOnce {
+    /// The real backend.
+    inner: MemStorage,
+    /// How many `create_trial` calls have been served.
+    calls: AtomicUsize,
+    /// Which call number faults.
+    fault_at: usize,
+}
+
+#[cfg(feature = "system")]
+impl FaultOnce {
+    /// A backend whose `fault_at`-th `create_trial` fails.
+    fn new(fault_at: usize) -> Self {
+        Self {
+            inner: MemStorage::new(),
+            calls: AtomicUsize::new(0),
+            fault_at,
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl Storage for FaultOnce {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.fault_at {
+            return Err(Error::Storage("injected: the backend went away".into()));
+        }
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        self.inner.try_transition(trial, from, to)
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.inner.write_params(trial, batch)
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.inner.sync(study, cursor)
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}
+
+/// [`MemStorage`] plus counters, to observe how chatty the loop is.
+#[derive(Debug)]
+struct CountingStorage {
+    /// The real backend.
+    inner: MemStorage,
+    /// How many parameter batches were written.
+    write_params: AtomicUsize,
+    /// How many incremental reads were made.
+    syncs: AtomicUsize,
+}
+
+impl CountingStorage {
+    /// An empty counting backend.
+    fn new() -> Self {
+        Self {
+            inner: MemStorage::new(),
+            write_params: AtomicUsize::new(0),
+            syncs: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Storage for CountingStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        self.inner.try_transition(trial, from, to)
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.write_params.fetch_add(1, Ordering::SeqCst);
+        self.inner.write_params(trial, batch)
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        self.inner.sync(study, cursor)
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}

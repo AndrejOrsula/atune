@@ -1,17 +1,30 @@
-//! Studies: configuration, budgets, and the read snapshot.
+//! Studies: configuration, budgets, the read snapshot, and the loop.
 //!
 //! A study is a search space, a direction (or several), a seed, a budget and
-//! the trials evaluated so far. This module owns the *data* half of that: the
-//! configuration a study is created from, and the [`StudyView`] snapshot that
-//! samplers and schedulers see.
+//! the trials evaluated so far. This module owns both halves:
 //!
-//! # Status
+//! - the *data*: the [`StudyConfig`] a study is created from, its [`Budget`],
+//!   and the [`StudyView`] snapshot samplers and schedulers see;
+//! - the *driving*: [`Study`], the handle that binds storage, sampler,
+//!   scheduler and clock together and turns them into ask/tell and
+//!   [`optimize`](Study::optimize).
 //!
-//! The driving half (`Study`, ask/tell, `optimize`)
-//! is complete.
+//! # One sync per decision point
+//!
+//! A handle keeps its view and advances it through a [`Cursor`], so a decision
+//! costs exactly one incremental storage read — never a re-read of the study,
+//! and never one read per suggest. The
+//! decision points are `ask` and each terminal `tell`.
 
+pub(crate) mod runtime;
+
+mod handle;
 mod view;
 
+#[cfg(test)]
+mod loop_tests;
+
+pub use handle::{RetryPolicy, RetryRecord, Study, StudyBuilder};
 pub use view::StudyView;
 
 // Re-exported for convenience: a cursor is a storage concept, but almost every

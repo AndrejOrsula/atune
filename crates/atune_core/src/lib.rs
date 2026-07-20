@@ -70,10 +70,13 @@
 //!
 //! Implemented so far: the leaf model — errors, ids, seeds,
 //! clocks, spaces, trials, study configuration and
-//! [`StudyView`](study::StudyView) — is complete. The four seams are frozen
-//! declarations; their reference implementations (`MemStorage`, `Random`,
-//! `Grid`, the study loop) land later, and
-//! [`TrialCtx`](objective::TrialCtx)'s bodies are still `todo!()`.
+//! [`StudyView`](study::StudyView) — is complete, as are the reference
+//! implementations of the four seams ([`MemStorage`](storage::MemStorage),
+//! [`Random`](sampler::Random), [`Grid`](sampler::Grid),
+//! [`NopScheduler`](scheduler::NopScheduler)) and the study loop
+//! ([`Study`](study::Study), ask/tell, [`TrialCtx`](objective::TrialCtx),
+//! `optimize`). The curated public facade, the worked example and the
+//! remaining milestones follow.
 
 pub mod clock;
 pub mod error;

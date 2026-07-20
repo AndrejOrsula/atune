@@ -72,5 +72,6 @@ pedantic = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
-# The `todo!` lint is temporarily allowed while seam implementations are incomplete.
-todo = "allow"
+
+# `todo!` in this workspace is now a real defect rather than a declared gap.
+todo = "warn"
