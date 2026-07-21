@@ -82,6 +82,10 @@
 
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
+use crate::seed_protocol::{
+    Aggregate, FAN_BLOB_KIND, FAN_BLOB_VERSION, Pairing, ReplicateFan, ReplicateResult,
+    SeedProtocol,
+};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::{Cursor, Scope, StateBlob, Storage};
 use crate::study::{Direction, ResourceUnit, StudyConfig, StudyView};
@@ -265,9 +269,13 @@ const THREADED: bool = false;
 
 /// A study's configuration survives the round trip through storage verbatim.
 ///
-/// Pins: the seed, directions, declared space, resource unit and metric names
-/// come back exactly as written — that is what lets a second process reproduce
-/// the first one's sampling — and two studies are independent identities.
+/// Pins: the seed, directions, declared space, resource unit, metric names and
+/// **the multi-seed [`SeedProtocol`]** come back exactly as written — that is
+/// what lets a second process reproduce the first one's sampling *and* its
+/// per-trial fan — and two studies are independent identities. The protocol is
+/// deliberately a non-default one (a fan with a tune/test split), so a backend
+/// that dropped or defaulted it would fail here rather than pass on the
+/// serialize-to-nothing default.
 pub fn check_study_creation_and_config_round_trip(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_study_creation_and_config_round_trip";
     let storage = new_storage();
@@ -277,6 +285,11 @@ pub fn check_study_creation_and_config_round_trip(new_storage: &dyn Fn() -> Box<
         ParamSpec::new("opt", Distribution::cat_labels(["adam", "sgd"]).unwrap()).unwrap(),
     ])
     .unwrap();
+    let protocol = SeedProtocol::new()
+        .with_tune_seeds(4)
+        .with_test_seeds(2)
+        .with_pairing(Pairing::Independent)
+        .with_aggregate(Aggregate::MeanMinusStd(0.5));
     let cfg = StudyConfig::new("round-trip")
         .with_seed(0xDEAD_BEEF)
         .with_space(space)
@@ -284,7 +297,8 @@ pub fn check_study_creation_and_config_round_trip(new_storage: &dyn Fn() -> Box<
         .with_directions([Direction::Minimize, Direction::Maximize])
         .unwrap()
         .with_metric_names(["loss", "reward"])
-        .unwrap();
+        .unwrap()
+        .with_seed_protocol(protocol);
 
     let study = expect_ok(
         CHECK,
@@ -301,6 +315,15 @@ pub fn check_study_creation_and_config_round_trip(new_storage: &dyn Fn() -> Box<
         "study_config must return exactly the stored configuration",
         back == cfg,
         &format!("wrote {cfg:?}, read {back:?}"),
+    );
+    expect_true(
+        CHECK,
+        "study_config must restore the multi-seed protocol",
+        back.seed_protocol() == protocol,
+        &format!(
+            "wrote protocol {protocol:?}, read {:?}",
+            back.seed_protocol()
+        ),
     );
 
     let other = expect_ok(
@@ -1583,6 +1606,78 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
     );
 }
 
+/// A multi-seed trial's **per-seed sub-results round-trip through the backend**.
+///
+/// The replicate fan is the RL protocol's
+/// per-seed data, and it must survive a store/load cycle on any conformant
+/// backend or the protocol silently loses the very numbers it exists to keep.
+/// It is not a new storage *operation* — the fan rides the existing typed state
+/// blob on [`Scope::Trial`], so this check pins that the
+/// [`put_state`](Storage::put_state)/[`get_state`](Storage::get_state) path
+/// carries the fan (non-finite values included) exactly, on a finished trial as
+/// well as a running one (a state write is legal on a finished trial).
+pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_per_seed_sub_results_round_trip";
+    let storage = new_storage();
+    let study = single_objective(CHECK, storage.as_ref(), "fans");
+    let trial = trial_in(CHECK, storage.as_ref(), study, TrialState::Complete);
+
+    let fan = ReplicateFan {
+        tune: vec![
+            ReplicateResult::new(0, 0xABCD, vec![0.25]),
+            ReplicateResult {
+                replicate: 1,
+                seed: 0x1234,
+                // A diverging replicate: +inf must survive, not become null.
+                values: vec![f64::INFINITY],
+                intermediates: vec![(1, vec![0.5]), (2, vec![0.4])],
+            },
+        ],
+        test: vec![ReplicateResult::new(0, 0x9999, vec![0.30])],
+    };
+
+    let blob = StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan)
+        .expect("a replicate fan is serializable");
+    expect_ok(
+        CHECK,
+        "put_state must accept a replicate fan on a finished trial's scope",
+        storage.put_state(Scope::Trial(trial), blob),
+    );
+
+    let got = expect_ok(
+        CHECK,
+        "get_state must return the stored fan blob",
+        storage.get_state(Scope::Trial(trial)),
+    );
+    let Some(blob) = got else {
+        fail(
+            CHECK,
+            "a stored replicate fan must be readable back",
+            "get_state returned None",
+        );
+    };
+    expect_true(
+        CHECK,
+        "the fan blob keeps its kind and version",
+        blob.is(FAN_BLOB_KIND, FAN_BLOB_VERSION),
+        &format!("{blob:?}"),
+    );
+    let back: ReplicateFan = expect_ok(
+        CHECK,
+        "the fan blob must decode back to a ReplicateFan",
+        blob.decode(),
+    );
+    expect_true(
+        CHECK,
+        "every tune and test replicate round-trips, non-finite values included",
+        back == fan
+            && back.tune[1].values[0] == f64::INFINITY
+            && back.tune[1].intermediates.len() == 2
+            && back.test.len() == 1,
+        &format!("stored {fan:?}, read {back:?}"),
+    );
+}
+
 /// Reading a scope that was never written is `Ok(None)`, not an error.
 pub fn check_missing_state_is_none_not_an_error(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_missing_state_is_none_not_an_error";
@@ -2121,6 +2216,7 @@ pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     check_error_text_survives_onto_a_failed_trial(new_storage);
     check_heartbeat_records_the_supplied_timestamp(new_storage);
     check_state_blobs_round_trip_and_overwrite(new_storage);
+    check_per_seed_sub_results_round_trip(new_storage);
     check_missing_state_is_none_not_an_error(new_storage);
     check_sync_returns_deltas_after_the_cursor(new_storage);
     check_sync_at_head_is_empty_and_idempotent(new_storage);
@@ -2190,6 +2286,7 @@ macro_rules! storage_conformance_tests {
             check_error_text_survives_onto_a_failed_trial,
             check_heartbeat_records_the_supplied_timestamp,
             check_state_blobs_round_trip_and_overwrite,
+            check_per_seed_sub_results_round_trip,
             check_missing_state_is_none_not_an_error,
             check_sync_returns_deltas_after_the_cursor,
             check_sync_at_head_is_empty_and_idempotent,

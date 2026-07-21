@@ -87,17 +87,29 @@
 //!   storage conformance suite as `atune::storage::conformance`, so an
 //!   out-of-tree
 //!   backend can run it without naming `atune_core`.
+//! - **`optuna-compat`** — the Optuna interoperability facade
+//!   ([`optuna_compat`]). This slice ships the **export** half: an Optuna
+//!   journal-file writer (`atune export --optuna`) so an atune study opens in
+//!   optuna-dashboard and the whole Optuna viz stack with zero atune GUI code
+//! The import path and RDB-sqlite writer are not implemented yet.
 //!
-//! Optional algorithm and backend features are listed in Cargo.toml.
+//! The following names are reserved and currently no-ops (see `Cargo.toml`):
+//! `gp`,
+//! `cmaes`, `sqlite`, `fanova`, `async`.
 //!
 //! # Status
 //!
-//! Implemented so far. What exists is
-//! what is exported: the domain model, [`MemStorage`] and the flagship
+//! Implemented so far: atune is RL-first. What exists is what is exported:
+//! the domain model; [`MemStorage`] and the flagship
 //! [`JournalStorage`](storage::JournalStorage) (resume-by-replay, shared-fs
-//! safe), the [`Random`], [`Grid`], [`Tpe`] and [`Qmc`] samplers, and the
-//! ask/tell study loop. `#[derive(Space)]`, the string DSL and the CLI's
-//! These features are not implemented yet. The public API may still evolve.
+//! safe); the [`Random`], [`Grid`], [`Tpe`] and [`Qmc`] samplers; the
+//! [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
+//! [`scheduler::HyperbandPruner`] schedulers and the
+//! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
+//! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
+//! `#[derive(Space)]` and the string DSL; the ask/tell study loop and
+//! subprocess executor; and the `run`/`ask`/`tell`/`best`/`trials`/`export`/
+//! `top`/`report` CLI with `optuna-compat` export.
 
 pub use atune_core;
 
@@ -106,8 +118,12 @@ pub use atune_core;
 // in a module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
-pub use atune_core::scheduler::{Decision, NopScheduler, Scheduler};
+pub use atune_core::scheduler::{
+    AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Scheduler,
+    WilcoxonPruner,
+};
 pub use atune_core::seed::Stream;
+pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
 pub use atune_core::storage::{MemStorage, Storage};
 pub use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
@@ -176,8 +192,12 @@ pub mod prelude {
     pub use crate::{Error, Result};
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
     pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
-    pub use atune_core::scheduler::{Decision, NopScheduler, Scheduler};
+    pub use atune_core::scheduler::{
+        AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Scheduler,
+        WilcoxonPruner,
+    };
     pub use atune_core::seed::Stream;
+    pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
     pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
     pub use atune_core::storage::{MemStorage, Storage};
     pub use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
@@ -214,17 +234,40 @@ pub mod sampler {
     pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, SamplerState, Tpe};
 }
 
-/// The pruning/pause/fork seam.
+/// The pruning/pause/fork seam and its built-in schedulers.
 ///
-/// For now there is only [`NopScheduler`], which never stops anything; ASHA, median
-/// and PBT arrive later.
+/// [`NopScheduler`] never stops anything; the pruners are
+/// [`MedianPruner`] (with a variance-aware variant for noisy curves),
+/// [`AshaPruner`] and [`HyperbandPruner`] (which share the reusable
+/// `RungLadder`/`is_promotable`/`bracket_of` core), the [`Patient`]
+/// decorator, and the statistical [`WilcoxonPruner`] (built on the in-house
+/// `wilcoxon_signed_rank` statistic). The pause/fork-capable PBT family is not implemented yet.
 pub mod scheduler {
-    pub use atune_core::scheduler::{Command, Decision, NopScheduler, Scheduler, SchedulerState};
+    pub use atune_core::scheduler::{
+        AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_MIN_PAIRS, DEFAULT_REDUCTION_FACTOR, Decision,
+        Dispersion, HyperbandPruner, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient,
+        RungLadder, RungOccupancy, RungTable, Scheduler, SchedulerState, WilcoxonPruner,
+        WilcoxonReport, bracket_of, crc32_ieee, is_promotable, wilcoxon_signed_rank,
+        wilcoxon_worse,
+    };
 }
 
 /// Seed derivation and the pinned RNG.
 pub mod seed {
     pub use atune_core::seed::{Stream, rng_for, rng_from_seed, seed_for};
+}
+
+/// The RL multi-seed protocol: trial fans, paired common-random-numbers seeds
+/// and the interquartile-mean family of aggregates (
+/// for robust evaluation). Attach a [`SeedProtocol`] with
+/// [`StudyBuilder::seed_protocol`](study::StudyBuilder::seed_protocol) and drive
+/// the final held-out-seed stage with
+/// [`Study::reevaluate`](study::Study::reevaluate).
+pub mod seed_protocol {
+    pub use atune_core::seed_protocol::{
+        Aggregate, FAN_BLOB_KIND, FAN_BLOB_VERSION, PAIRED_TRIAL_SLOT, Pairing, ReplicateFan,
+        ReplicateResult, SeedProtocol, TEST_REPLICATE_OFFSET, aggregate_columns, overfit_gap,
+    };
 }
 
 /// Values, distributions, the transform layer and search-space schemas.
@@ -272,8 +315,8 @@ pub mod exec {
 /// Studies: configuration, budgets, the read snapshot, and the loop.
 pub mod study {
     pub use atune_core::study::{
-        Budget, Cursor, Direction, ResourceUnit, RetryPolicy, RetryRecord, Study, StudyBuilder,
-        StudyConfig, StudyView,
+        Budget, Cursor, Direction, FinalReport, ReevalEntry, ResourceUnit, RetryPolicy,
+        RetryRecord, Study, StudyBuilder, StudyConfig, StudyView,
     };
 }
 
@@ -283,3 +326,16 @@ pub mod trial {
         FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
     };
 }
+
+/// Optuna interoperability (the `optuna-compat` feature).
+///
+/// The GUI strategy that needs zero GUI code: [`export_study`] writes an
+/// atune study as an Optuna journal-file op log, so an existing `optuna-dashboard`
+/// (or `optuna.load_study`, the whole Optuna viz stack) reads atune studies
+/// directly (
+/// differentiator 5). This slice is **export only**; Optuna-journal import
+/// and the RDB-sqlite writer are planned.
+///
+/// [`export_study`]: optuna_compat::export_study
+#[cfg(feature = "optuna-compat")]
+pub mod optuna_compat;

@@ -367,6 +367,112 @@ fn a_study_resumes_across_two_run_invocations() {
     }
 }
 
+/// The seed protocol is fixed at creation and persisted with the study, so a
+/// resume whose `--seeds` disagrees with the stored protocol is a usage error
+/// (exit 2), not a silent switch of objective semantics mid-study.
+#[test]
+fn resuming_with_a_conflicting_seed_flag_is_a_usage_error() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "proto-conflict.atj");
+    let program = child();
+
+    // Create a k=3 fanned study and run two trials (the banner reports the fan).
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "2",
+            "--seeds",
+            "3",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("3 seeds"));
+
+    // Resume with a different fan width: rejected up front, before any trial runs.
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "4",
+            "--seeds",
+            "5",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("stored seed protocol"));
+
+    // The study still has exactly its two original trials — the rejected resume
+    // created nothing.
+    assert_eq!(trials_json(&study).len(), 2);
+}
+
+/// A plain resume — passing no seed-protocol flags — reuses the study's stored
+/// protocol, so a fanned study keeps fanning across resumes. This is the
+/// persisted-protocol property: without it, the resume would silently revert to
+/// single-seed raw draws.
+#[test]
+fn a_plain_resume_reuses_the_stored_seed_protocol() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "proto-resume.atj");
+    let program = child();
+
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "2",
+            "--seeds",
+            "3",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("3 seeds"));
+
+    // Resume WITHOUT --seeds: the stored k=3 protocol is reused, proven by the
+    // run banner still reporting "3 seeds" though no seed flag was passed.
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "4",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("3 seeds"));
+
+    // Numbering continued to four trials — the resume ran rather than erroring.
+    assert_eq!(trials_json(&study).len(), 4);
+}
+
 /// A malformed `--param` DSL spec surfaces the parser's message and exits
 /// non-zero, without a panic.
 #[test]

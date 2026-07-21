@@ -10,7 +10,7 @@ use atune::id::{StudyId, TrialId};
 use atune::sampler::{Grid, Qmc, Random, Sampler, Tpe};
 use atune::space::{Distribution, ParamValue, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
-use atune::study::Direction;
+use atune::study::{Direction, Study};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -87,6 +87,37 @@ pub(crate) fn open_journal(path: &Path) -> CliResult<Arc<JournalStorage>> {
 /// [`CliError::Atune`] if the file cannot be read or is not a journal.
 pub(crate) fn open_journal_read_only(path: &Path) -> CliResult<Arc<JournalStorage>> {
     Ok(Arc::new(JournalStorage::open_read_only(path)?))
+}
+
+/// Loads the study a **read-only** viewer (`top`, `report`) points at.
+///
+/// A pure viewer must neither create the journal (a mistyped `--study` would
+/// otherwise leave an empty file) nor lock it (which fails in a read-only
+/// directory), so this checks existence, opens read-only, and confirms the study
+/// is there before loading it. It is the shared front door for the two
+/// viewers, and it guarantees the read-only, no-lock contract for both.
+///
+/// # Errors
+///
+/// [`CliError::Usage`] if the file is absent or holds no study yet;
+/// [`CliError::Atune`] on a backend fault.
+pub(crate) fn load_study_read_only(path: &Path) -> CliResult<Study> {
+    if !path.exists() {
+        return Err(no_study_yet(path));
+    }
+    let storage = open_journal_read_only(path)?;
+    if !study_exists(&storage)? {
+        return Err(no_study_yet(path));
+    }
+    Ok(Study::builder().storage(storage).load(STUDY_ID)?)
+}
+
+/// The "no study yet" usage error a viewer reports for an absent or empty file.
+fn no_study_yet(path: &Path) -> CliError {
+    CliError::usage(format!(
+        "no study in `{}` yet — run `atune run` or `atune ask` first",
+        path.display()
+    ))
 }
 
 /// Whether the journal already holds the study.

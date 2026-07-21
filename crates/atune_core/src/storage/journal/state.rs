@@ -31,6 +31,7 @@ use super::record::{
 };
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
+use crate::seed_protocol::ReplicateResult;
 use crate::space::{Distribution, ParamValue};
 use crate::storage::{Cursor, Scope, StateBlob};
 use crate::study::StudyConfig;
@@ -742,6 +743,17 @@ struct TrialRepr {
     worker: Option<WorkerId>,
     /// The trial this one forked from.
     parent: Option<TrialId>,
+    /// The per-seed sub-results of a multi-seed fan (format v2).
+    ///
+    /// Empty for a fan-free trial and absent from a v1 journal, which is why it
+    /// carries `#[serde(default)]` — a v1 snapshot reads back with no
+    /// replicates, exactly as a single implicit replicate should. The
+    /// authoritative fan lives in the trial's own state blob (the sampler never
+    /// needs it), so this stays empty for every trial the loop actually writes;
+    /// the field exists so that the on-disk format can carry a fan without a
+    /// third format change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replicates: Vec<ReplicateResult>,
 }
 
 impl From<&FrozenTrial> for TrialRepr {
@@ -769,6 +781,7 @@ impl From<&FrozenTrial> for TrialRepr {
             error: trial.error.clone(),
             worker: trial.worker,
             parent: trial.parent,
+            replicates: trial.replicates.clone(),
         }
     }
 }
@@ -798,6 +811,7 @@ impl From<&TrialRepr> for FrozenTrial {
             error: repr.error.clone(),
             worker: repr.worker,
             parent: repr.parent,
+            replicates: repr.replicates.clone(),
         }
     }
 }

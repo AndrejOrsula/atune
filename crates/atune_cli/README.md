@@ -37,8 +37,9 @@ whole process group, so a wrapper script's grandchildren die with it.
 | Implemented | `run` | tune any program through its flags or config file |
 | Implemented | `ask` / `tell` | shell-worker handshake against a study |
 | Implemented | `best` / `trials` | inspect a study |
-| Planned | `top` | watch a running study in a terminal UI |
-| Planned | `report` / `export` | static HTML report / export to optuna-dashboard |
+| Implemented | `export` | export to an Optuna journal (for optuna-dashboard) |
+| Implemented | `top` | watch a study live in a terminal UI (read-only, no server) |
+| Implemented | `report` | write a self-contained static HTML report of a study |
 | Planned | `serve` | expose a study to remote workers over the network |
 
 

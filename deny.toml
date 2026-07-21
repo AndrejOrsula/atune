@@ -37,6 +37,10 @@ allow = [
     "BSD-2-Clause",                   # https://spdx.org/licenses/BSD-2-Clause.html
     "MIT",                            # https://spdx.org/licenses/MIT.html
     "Unicode-3.0",                    # https://spdx.org/licenses/Unicode-3.0.html
+    # `foldhash` (pulled by ratatui via kasuari→hashbrown, the `atune top` TUI
+    # dependency) is Zlib-licensed: a permissive, OSI-approved, FSF-free license
+    # with no binary-attribution burden, in the same class as MIT/BSD.
+    "Zlib", # https://spdx.org/licenses/Zlib.html
 ]
 exceptions = []
 

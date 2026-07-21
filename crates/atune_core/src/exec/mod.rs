@@ -114,9 +114,13 @@
 //! trial number *n* are exactly what the sampler decided for *n*, obtained by
 //! suggesting each declared parameter through the trial's context — the same
 //! priority chain every objective walks. The
-//! child's own randomness comes from [`ENV_SEED`], which is
-//! `seed_for(study_seed, number, Stream::Objective)` — a pure function of the
-//! trial *number*, so a trial reproduces regardless of which worker ran it.
+//! child's own randomness comes from [`ENV_SEED`], which is the trial's
+//! [`replicate_seed`](crate::objective::TrialCtx::replicate_seed) — outside a
+//! multi-seed fan that is `seed_for(study_seed, number, Stream::Objective)`, a
+//! pure function of the trial *number*, so a trial reproduces regardless of
+//! which worker ran it; under a [`SeedProtocol`](crate::seed_protocol) fan it is
+//! replicate *j*'s seed, so the child of replicate *j* gets the
+//! common-random-numbers seed.
 //!
 //! Because a subprocess run is just [`Study::optimize_with`] over a
 //! [`Subprocess`] objective, a study run this way is **resumable exactly like
@@ -133,7 +137,6 @@ pub use template::CommandTemplate;
 use crate::error::{Error, Result};
 use crate::id::StudyId;
 use crate::objective::{Objective, Outcome, TrialCtx};
-use crate::seed::Stream;
 use crate::space::SpaceSchema;
 use crate::study::Study;
 use std::collections::BTreeMap;
@@ -478,7 +481,12 @@ impl Subprocess {
         }
         command.env(ENV_TRIAL, ctx.meta().id.get().to_string());
         command.env(ENV_TRIAL_NUMBER, ctx.meta().number.get().to_string());
-        command.env(ENV_SEED, ctx.seed(Stream::Objective).to_string());
+        // The child's seed is the *replicate* seed: under a multi-seed protocol
+        // it is replicate `j`'s common-random-numbers seed (so trial i and
+        // trial i+1 evaluate replicate j identically), and outside a fan it is
+        // exactly `seed(Stream::Objective)` — so a single-seed study is
+        // byte-for-byte unchanged.
+        command.env(ENV_SEED, ctx.replicate_seed().to_string());
 
         if let Some(prefix) = &self.param_prefix {
             for (name, value) in rendered {

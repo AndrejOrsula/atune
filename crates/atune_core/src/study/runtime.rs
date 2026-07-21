@@ -49,6 +49,40 @@ pub(crate) struct TrialRuntime<'a> {
     pub(crate) attempt: u32,
     /// Set once a scheduler has answered [`Decision::Prune`](crate::scheduler::Decision::Prune).
     pub(crate) pruned: bool,
+    /// The current replicate of a multi-seed fan, if the study loop is driving
+    /// one.
+    ///
+    /// When `Some`, the trial is being evaluated as one replicate of a
+    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan: the objective's
+    /// seed comes from this replicate rather than from the trial, and reports
+    /// are captured per replicate instead of being written onto the shared
+    /// trial (whose intermediate stream is a fan of `k` runs, not one). `None`
+    /// is the ordinary single-evaluation path, byte-for-byte unchanged.
+    pub(crate) fan: Option<FanContext>,
+    /// When `true`, `suggest` resolves parameters without writing them to
+    /// storage.
+    ///
+    /// The final re-evaluation stage re-runs the objective against an
+    /// already-finished trial's fixed configuration; that trial is immutable, so
+    /// its parameters must be *read* (replayed from `fixed`) without any
+    /// `write_params`. It is `false` on every ordinary trial, so the normal path
+    /// still persists exactly one batch per trial.
+    pub(crate) readonly_params: bool,
+}
+
+/// The live state of one replicate while a multi-seed fan is being evaluated.
+///
+/// The study loop sets this before each replicate run and drains its captured
+/// reports afterwards; the objective reads its seed through
+/// [`TrialCtx::replicate_seed`](crate::objective::TrialCtx::replicate_seed).
+pub(crate) struct FanContext {
+    /// Which replicate is currently being evaluated, `0`-based.
+    pub(crate) replicate: u32,
+    /// The seed this replicate runs under (common-random-numbers or independent,
+    /// per the protocol's pairing).
+    pub(crate) seed: u64,
+    /// Intermediate reports captured during this replicate, keyed by step.
+    pub(crate) captured: Vec<(u64, Vec<f64>)>,
 }
 
 /// The only value of a single-valued distribution.

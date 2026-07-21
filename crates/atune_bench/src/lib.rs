@@ -26,12 +26,29 @@
 //! nothing here re-implements a sampler, and
 //! everything is deterministic given `(sampler, problem, seed, budget)`
 //! ([`harness`]).
+//!
+//! # The scheduler oracle
+//!
+//! A third surface guards the *schedulers* rather than the samplers. Where the
+//! sampler gate asks "does the sampler find good points", the scheduler oracle
+//! asks "does the pruner stop the **right** trials" — a pruner that stops a
+//! would-have-won trial still "runs", so merely observing that pruning happened
+//! proves nothing. [`synthetic`] fabricates reproducible learning curves (noisy,
+//! saturating, deceptive, slow-starting) and [`scheduler_bench`] runs the real
+//! [`Study`](atune_core::study::Study) loop over them under a given scheduler,
+//! recording *which* trials were pruned, at what step, and with what value. The
+//! `scheduler_oracle` integration test turns those records into the assertions
+//! that define the scheduler oracle's acceptance criteria.
 
 pub mod harness;
 pub mod kurobako;
 pub mod problem;
 pub mod sampler;
+pub mod scheduler_bench;
+pub mod synthetic;
 
 pub use harness::optimize;
 pub use problem::{Curve, Problem};
 pub use sampler::SamplerKind;
+pub use scheduler_bench::{BenchReport, TrialOutcome, run as run_scheduler};
+pub use synthetic::{LabeledCurve, LearningCurve};

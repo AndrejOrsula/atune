@@ -120,6 +120,13 @@ fn best_report(study: &Study, best: Option<&FrozenTrial>) -> String {
         trial.number.get(),
         objective_text(trial)
     );
+    out.push_str(&config_block(trial));
+    out
+}
+
+/// A trial's parameters, one `  name = value` line each (sorted by name).
+pub(crate) fn config_block(trial: &FrozenTrial) -> String {
+    let mut out = String::new();
     for (name, value) in &trial.params {
         out.push_str("  ");
         out.push_str(name);

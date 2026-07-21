@@ -14,15 +14,57 @@
 //!   [`ResourceUnit`](crate::study::ResourceUnit), so multi-fidelity
 //!   arithmetic is explicit rather than "whatever `step` meant to the caller".
 //!
+//! # The built-in schedulers
+//!
+//! | Scheduler | Kind | Prunes when |
+//! |---|---|---|
+//! | [`NopScheduler`] | none | never — the default |
+//! | [`MedianPruner`] | pruner | worse than the percentile of the completed trials at the same step (variance-aware variant available) |
+//! | [`AshaPruner`] | pruner | not in the top `1/η` of the trials that reached a rung |
+//! | [`HyperbandPruner`] | pruner | as ASHA, within a `crc32(study, trial)`-assigned bracket |
+//! | [`Patient`] | decorator | delays an inner prune until `N` non-improving reports |
+//! | [`WilcoxonPruner`] | pruner | significantly worse than the incumbent under a paired signed-rank test |
+//!
+//! ASHA and Hyperband share a reusable rung core — the [`RungLadder`] of
+//! resource levels, the [`is_promotable`] promotion rule, and the storage-free
+//! [`bracket_of`] bracket assignment — which the DEHB reuses unchanged.
+//!
+//! # Determinism honesty
+//!
+//! Every real scheduler here decides from the ask-time
+//! [`StudyView`] — median/percentile against the trials
+//! completed by then, ASHA/Hyperband against whichever trials had filled a rung.
+//! That set is **completion-order dependent under parallelism**, so a scheduled
+//! study is *replayable* (its recorded history explains every prune) rather than
+//! *pre-determined* (computable from the seed before it runs) — exactly the
+//! standing of a history-dependent sampler.
+//! Under a single worker with a fixed seed the completion order is fixed, so the
+//! pruning is fully reproducible. Each scheduler restates this in its own docs.
+//!
 //! # Status
 //!
-//! The declarations are frozen; [`NopScheduler`] is the degenerate
-//! scheduler a study runs by default. The real ones (median, ASHA, Hyperband,
-//! PBT) arrive in later releases.
+//! The declarations are frozen; [`NopScheduler`] and the real
+//! pruners above are available. The pause/fork-capable PBT family comes later.
 
+mod asha;
+mod hyperband;
+mod median;
 mod nop;
+mod rung;
+mod wrappers;
 
+pub use asha::{AshaPruner, DEFAULT_REDUCTION_FACTOR};
+pub use hyperband::HyperbandPruner;
+pub use median::{Dispersion, MedianPruner};
 pub use nop::NopScheduler;
+pub use rung::{
+    MIN_REDUCTION_FACTOR, RungLadder, RungOccupancy, RungTable, bracket_of, crc32_ieee,
+    is_promotable,
+};
+pub use wrappers::{
+    DEFAULT_ALPHA, DEFAULT_MIN_PAIRS, Patient, WilcoxonPruner, WilcoxonReport,
+    wilcoxon_signed_rank, wilcoxon_worse,
+};
 
 use crate::error::Result;
 use crate::id::TrialId;

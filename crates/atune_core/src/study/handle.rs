@@ -9,11 +9,15 @@
 
 use crate::clock::Clock;
 use crate::error::{Error, Result};
-use crate::id::{StudyId, TrialId, WorkerId};
+use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::sampler::{Random, Sampler};
 use crate::scheduler::{Command, NopScheduler, Scheduler};
-use crate::space::Assignment;
+use crate::seed_protocol::{
+    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol,
+    aggregate_columns, overfit_gap,
+};
+use crate::space::{Assignment, SpaceSchema};
 use crate::storage::{Scope, StateBlob, Storage};
 use crate::study::runtime::{TrialRuntime, sole_value};
 use crate::study::{Budget, StudyConfig, StudyView};
@@ -115,6 +119,64 @@ pub struct RetryRecord {
     pub retry_of: TrialId,
 }
 
+/// The outcome of the final test-seed re-evaluation stage
+/// ([`Study::reevaluate`]).
+///
+/// It carries the study's honest, held-out-seed answer — [`best`](FinalReport::best),
+/// the test-seed-ranked best trial — alongside the per-configuration tune-vs-test
+/// comparison that exposes overfitting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalReport {
+    /// The study's single objective direction (the stage is single-objective).
+    pub direction: crate::study::Direction,
+    /// The **test-seed-ranked** best trial, by its per-study number; `None` if
+    /// nothing was re-evaluated or every re-evaluation diverged.
+    pub best: Option<TrialNumber>,
+    /// One entry per re-evaluated configuration, in tune-ranked order.
+    pub entries: Vec<ReevalEntry>,
+}
+
+impl FinalReport {
+    /// The re-evaluation entry for the test-ranked [`best`](FinalReport::best)
+    /// trial, if there is one.
+    #[must_use]
+    pub fn best_entry(&self) -> Option<&ReevalEntry> {
+        let best = self.best?;
+        self.entries.iter().find(|entry| entry.number == best)
+    }
+
+    /// Whether the test-ranked best differs from the tune-ranked best — the
+    /// signal that tuning overfit its seeds.
+    ///
+    /// `true` when re-ranking on held-out seeds moved a *different*
+    /// configuration to the top than the one the tune aggregate preferred.
+    #[must_use]
+    pub fn best_changed_under_test(&self) -> bool {
+        // Entries are in tune-ranked order, so `entries[0]` is the tune best.
+        match (self.best, self.entries.first()) {
+            (Some(best), Some(tune_best)) => best != tune_best.number,
+            _ => false,
+        }
+    }
+}
+
+/// One configuration's tune-vs-test comparison in a [`FinalReport`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReevalEntry {
+    /// The re-evaluated trial.
+    pub trial: TrialId,
+    /// Its per-study number.
+    pub number: TrialNumber,
+    /// Its objective aggregated over the **tune** seeds — what the sampler saw.
+    pub tune_value: f64,
+    /// Its objective aggregated over the disjoint **test** seeds.
+    pub test_value: f64,
+    /// The signed [`overfit_gap`](crate::seed_protocol::overfit_gap): positive
+    /// when the configuration looked better on tune seeds than it held up on
+    /// test seeds.
+    pub overfit_gap: f64,
+}
+
 /// A study: storage, sampler, scheduler, clock and configuration, bound.
 ///
 /// A handle is **one worker**. Several handles — threads, processes, machines —
@@ -162,6 +224,13 @@ pub struct Study {
     parallelism: usize,
     /// What a failed trial costs before it is abandoned.
     retry: RetryPolicy,
+    /// The multi-seed protocol, single-seed (no fan) by default.
+    ///
+    /// Derived from [`config`](Self::config) at assembly and never set from any
+    /// other source: the [`StudyConfig`] is the one persisted home of the
+    /// protocol, so a resumed study evaluates its trials under the *stored*
+    /// protocol, not one the resuming caller happened to pass.
+    protocol: SeedProtocol,
     /// The incrementally maintained snapshot; one sync per decision point.
     view: Mutex<StudyView>,
     /// Trials waiting to be created, with the attempt number each carries.
@@ -180,6 +249,7 @@ impl core::fmt::Debug for Study {
             .field("budget", &self.budget)
             .field("parallelism", &self.parallelism)
             .field("retry", &self.retry)
+            .field("protocol", &self.protocol)
             .finish_non_exhaustive()
     }
 }
@@ -228,6 +298,15 @@ impl Study {
     #[must_use]
     pub const fn retry_policy(&self) -> RetryPolicy {
         self.retry
+    }
+
+    /// The multi-seed protocol this study evaluates trials under.
+    ///
+    /// The default is single-seed ([`SeedProtocol::new`]): no fan, and every
+    /// trial is one evaluation.
+    #[must_use]
+    pub const fn seed_protocol(&self) -> SeedProtocol {
+        self.protocol
     }
 
     // ------------------------------------------------------------ convenience
@@ -283,6 +362,48 @@ impl Study {
             return Ok(None);
         }
         blob.decode().map(Some)
+    }
+
+    /// The per-seed replicate fan of a multi-seed trial, if it has one.
+    ///
+    /// `Ok(None)` for a single-seed trial (no fan was stored). The fan carries
+    /// both the tune replicates the sampler's objective aggregates over and — if
+    /// the final [`reevaluate`](Study::reevaluate) stage has run — the disjoint
+    /// test replicates.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the blob cannot be decoded or the backend faults.
+    pub fn trial_fan(&self, trial: TrialId) -> Result<Option<ReplicateFan>> {
+        let Some(blob) = self.storage.get_state(Scope::Trial(trial))? else {
+            return Ok(None);
+        };
+        if !blob.is(FAN_BLOB_KIND, FAN_BLOB_VERSION) {
+            return Ok(None);
+        }
+        blob.decode().map(Some)
+    }
+
+    /// A trial's snapshot with its per-seed fan attached.
+    ///
+    /// [`get_trial`](Storage::get_trial) leaves
+    /// [`FrozenTrial::replicates`](crate::trial::FrozenTrial::replicates) empty —
+    /// storage is fan-agnostic and the sampler never needs it — so this reader
+    /// fills it from the trial's fan blob for a caller that *does* want the
+    /// per-seed sub-results (a report, a dashboard, a Wilcoxon pruner). It
+    /// carries the **tune** replicates; the test replicates stay in
+    /// [`trial_fan`](Study::trial_fan).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the trial does not exist; [`Error::Storage`] on a
+    /// backend fault.
+    pub fn trial_with_fan(&self, trial: TrialId) -> Result<FrozenTrial> {
+        let mut frozen = self.storage.get_trial(trial)?;
+        if let Some(fan) = self.trial_fan(trial)? {
+            frozen.replicates = fan.tune;
+        }
+        Ok(frozen)
     }
 
     /// Queues a trial to be created with something already decided.
@@ -547,6 +668,8 @@ impl Study {
                 recorded: std::collections::BTreeMap::new(),
                 attempt,
                 pruned: false,
+                fan: None,
+                readonly_params: false,
             },
         ))
     }
@@ -733,6 +856,206 @@ impl Study {
         }
     }
 
+    // ---------------------------------------------------------- reevaluation
+
+    /// The final re-evaluation stage: re-rank the top configurations on the
+    /// held-out **test seeds**.
+    ///
+    /// This is the guard against the ICML-2023 failure mode — configurations
+    /// that overfit their tuning seeds. After the optimization budget is spent,
+    /// it takes the `top_k` completed trials by their **tune** aggregate,
+    /// re-evaluates each one's configuration under the protocol's disjoint test
+    /// seeds, and reports:
+    ///
+    /// - the **test-seed-ranked** best (which is *not* necessarily the
+    ///   tune-ranked best — that is the whole point);
+    /// - per configuration, its tune value, its test value, and the signed
+    ///   [`overfit_gap`](crate::seed_protocol::overfit_gap) between them.
+    ///
+    /// The test replicates are stored on each re-evaluated trial's fan (readable
+    /// through [`trial_fan`](Study::trial_fan)); the trial's sampler-visible
+    /// objective — its `values`, and therefore [`best_trial`](Study::best_trial)
+    /// — is **left untouched**, so the sampler's view stays a pure function of
+    /// the tune aggregate. In other words:
+    ///
+    /// - **before / without** `reevaluate`: [`best_trial`](Study::best_trial) is
+    ///   the tune-seed-ranked best.
+    /// - **after** `reevaluate`: [`best_trial`](Study::best_trial) is *still* the
+    ///   tune-ranked best; the test-ranked best is
+    ///   [`FinalReport::best`], which is the study's honest answer.
+    ///
+    /// Nothing else changes about a study, and calling it is optional — it runs
+    /// only when the caller invokes it, and only if the protocol declares test
+    /// seeds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Conflict`] if the study is multi-objective (there is no total
+    /// order to rank a test best by) or if the protocol declares no test seeds;
+    /// plus anything storage or the objective reports.
+    pub fn reevaluate<F>(&self, objective: F, top_k: usize) -> Result<FinalReport>
+    where
+        F: Fn(&mut TrialCtx<'_>) -> Result<Outcome> + Send + Sync,
+    {
+        self.reevaluate_with(&objective, top_k)
+    }
+
+    /// [`reevaluate`](Study::reevaluate) for an [`Objective`] that is not a
+    /// closure (the [`Subprocess`](crate::exec) executor, a boxed trait object).
+    ///
+    /// # Errors
+    ///
+    /// As [`reevaluate`](Study::reevaluate).
+    pub fn reevaluate_with(&self, objective: &dyn Objective, top_k: usize) -> Result<FinalReport> {
+        let [direction] = *self.config.directions() else {
+            return Err(Error::Conflict(
+                "the test-seed re-evaluation stage ranks a single objective; a multi-objective \
+                 study has no total order to pick a test best by"
+                    .into(),
+            ));
+        };
+        let test_seeds = self.protocol.test_seeds();
+        if test_seeds == 0 {
+            return Err(Error::Conflict(
+                "the seed protocol declares no test seeds: set with_test_seeds(m) to enable the \
+                 re-evaluation stage"
+                    .into(),
+            ));
+        }
+
+        // Rank the completed trials by their tune aggregate (their `values`),
+        // best first, ties by lower number, and take the top `top_k`.
+        let view = self.view()?;
+        let mut ranked: Vec<FrozenTrial> = view
+            .completed()
+            .filter(|trial| trial.single_objective_value().is_some_and(|v| !v.is_nan()))
+            .cloned()
+            .collect();
+        ranked.sort_by(|a, b| {
+            let (va, vb) = (
+                a.single_objective_value()
+                    .unwrap_or(direction.worst_value()),
+                b.single_objective_value()
+                    .unwrap_or(direction.worst_value()),
+            );
+            if direction.is_better(va, vb) {
+                core::cmp::Ordering::Less
+            } else if direction.is_better(vb, va) {
+                core::cmp::Ordering::Greater
+            } else {
+                a.number.get().cmp(&b.number.get())
+            }
+        });
+        ranked.truncate(top_k);
+
+        let mut entries = Vec::with_capacity(ranked.len());
+        for trial in &ranked {
+            let tune_value = trial
+                .single_objective_value()
+                .unwrap_or(direction.worst_value());
+            let replicates = self.eval_test_replicates(objective, &view, trial, test_seeds);
+            let test_value = self.protocol.aggregate().apply(
+                &replicates
+                    .iter()
+                    .filter_map(|r| r.value(0))
+                    .collect::<Vec<_>>(),
+            )?;
+
+            // Merge the test replicates into the trial's fan (preserving tune).
+            let mut fan = self.trial_fan(trial.id)?.unwrap_or_default();
+            fan.test = replicates;
+            self.store_fan(trial.id, &fan)?;
+
+            entries.push(ReevalEntry {
+                trial: trial.id,
+                number: trial.number,
+                tune_value,
+                test_value,
+                overfit_gap: overfit_gap(direction, tune_value, test_value),
+            });
+        }
+
+        // The study best is test-seed-ranked: best test value, ties by number.
+        let best = entries
+            .iter()
+            .filter(|entry| !entry.test_value.is_nan())
+            .fold(None::<&ReevalEntry>, |best, entry| match best {
+                Some(current) if !direction.is_better(entry.test_value, current.test_value) => {
+                    Some(current)
+                }
+                _ => Some(entry),
+            })
+            .map(|entry| entry.number);
+
+        Ok(FinalReport {
+            direction,
+            best,
+            entries,
+        })
+    }
+
+    /// Runs the objective under `trial`'s fixed configuration for each test
+    /// seed, without touching the (finished, immutable) trial.
+    fn eval_test_replicates(
+        &self,
+        objective: &dyn Objective,
+        view: &StudyView,
+        trial: &FrozenTrial,
+        test_seeds: u32,
+    ) -> Vec<ReplicateResult> {
+        let expected = self.config.directions().len();
+        let meta = trial.meta(self.config.seed());
+        // One read-only context, replayed under each test seed: `fixed` is the
+        // trial's recorded configuration, so `suggest` returns it without ever
+        // writing to the immutable trial.
+        let mut ctx = TrialCtx::new(
+            meta,
+            self.config.seed(),
+            &self.budget,
+            TrialRuntime {
+                storage: &*self.storage,
+                sampler: &*self.sampler,
+                scheduler: &*self.scheduler,
+                clock: &*self.clock,
+                view: view.clone(),
+                space: SpaceSchema::empty(),
+                relative: Assignment::new(),
+                fixed: trial.params.clone(),
+                resolved: Assignment::new(),
+                recorded: std::collections::BTreeMap::new(),
+                attempt: 0,
+                pruned: false,
+                fan: None,
+                readonly_params: true,
+            },
+        );
+
+        let mut replicates = Vec::with_capacity(test_seeds as usize);
+        for replicate in 0..test_seeds {
+            let seed = self
+                .protocol
+                .test_seed(self.config.seed(), trial.number.get(), replicate);
+            ctx.begin_replicate(replicate, seed);
+            let result = evaluate(objective, &mut ctx);
+            let captured = ctx.take_replicate_capture();
+            // A test replicate that fails or diverges is recorded as a NaN
+            // sub-result rather than aborting the stage: a configuration that
+            // cannot survive its held-out seeds should be *penalised* (a NaN
+            // test aggregate never wins), not allowed to hide the failure.
+            let values = match result {
+                Ok(outcome) if outcome.len() == expected => outcome.into_values(),
+                _ => vec![f64::NAN; expected.max(1)],
+            };
+            replicates.push(ReplicateResult {
+                replicate,
+                seed,
+                values,
+                intermediates: captured,
+            });
+        }
+        replicates
+    }
+
     /// `optimize` on scoped threads.
     ///
     /// Scoped rather than detached so the objective may borrow: no `'static`
@@ -832,6 +1155,9 @@ impl Study {
     /// context first is what makes the prune authoritative for both shapes, and
     /// it is what ASHA will rely on.
     fn run_trial(&self, objective: &dyn Objective, mut ctx: TrialCtx<'_>) -> Result<()> {
+        if self.protocol.fans() {
+            return self.run_fan(objective, ctx);
+        }
         let attempt = ctx.attempt();
         let trial = ctx.meta().id;
         let result = evaluate(objective, &mut ctx);
@@ -858,6 +1184,125 @@ impl Study {
                 let message = err.to_string();
                 self.fail(ctx, &message, trial, attempt)
             }
+        }
+    }
+
+    /// Evaluates one trial as a **fan of `k` replicates** under a
+    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol).
+    ///
+    /// The configuration was sampled once, at ask time; this runs the objective
+    /// `k` times over it, each under replicate *j*'s seed (the objective reads
+    /// it through
+    /// [`TrialCtx::replicate_seed`](crate::objective::TrialCtx::replicate_seed)),
+    /// collects the `k` per-seed values, stores them as the trial's fan, and
+    /// tells the [`Aggregate`](crate::seed_protocol::Aggregate) as the trial's
+    /// objective — the one number the sampler ranks. The determinism guarantee holds
+    /// exactly as for a single-seed study: the params are a pure function of
+    /// `(study_seed, number, space)` and the replicate seeds are deterministic,
+    /// so trial *n*'s fan is reproducible however many workers ran.
+    fn run_fan(&self, objective: &dyn Objective, mut ctx: TrialCtx<'_>) -> Result<()> {
+        let attempt = ctx.attempt();
+        let trial = ctx.meta().id;
+        let number = ctx.meta().number.get();
+        let expected = self.config.directions().len();
+        let k = self.protocol.effective_tune_seeds();
+
+        // Env-steps consumed across the replicates run so far. Every replicate
+        // adds its highest reported step the moment its capture is taken, so
+        // this is correct on *every* exit path — success, and the fail/prune
+        // early-returns that a fan can take mid-way (a diverged RL replicate is
+        // normal, A.4).
+        let mut consumed: u64 = 0;
+        let mut replicates = Vec::with_capacity(k);
+        for replicate in 0..k {
+            let index = u32::try_from(replicate).unwrap_or(u32::MAX);
+            let seed = self.protocol.tune_seed(self.config.seed(), number, index);
+            ctx.begin_replicate(index, seed);
+            let result = evaluate(objective, &mut ctx);
+            let captured = ctx.take_replicate_capture();
+            consumed =
+                consumed.saturating_add(captured.iter().map(|(step, _)| *step).max().unwrap_or(0));
+            match result {
+                Ok(outcome) if outcome.len() == expected => {
+                    replicates.push(ReplicateResult {
+                        replicate: index,
+                        seed,
+                        values: outcome.into_values(),
+                        intermediates: captured,
+                    });
+                }
+                Ok(outcome) => {
+                    let message = format!(
+                        "objective returned {} value(s) for a study with {expected} direction(s) \
+                         (replicate {index})",
+                        outcome.len()
+                    );
+                    self.charge_fan_fidelity(trial, consumed, expected);
+                    return self.fail(ctx, &message, trial, attempt);
+                }
+                // A replicate that signals a prune (no scheduler does, but
+                // an objective may) prunes the whole fan: per-replicate pruning
+                // is not supported. A pruned fan writes no aggregate, so its objective
+                // value is absent — the honest answer for a fan cut short. Its
+                // partial fidelity is deliberately NOT charged: the only way to
+                // record it is a trial-level intermediate, which a Pruned trial
+                // would then adopt as its objective value, corrupting the
+                // absent-objective semantics. A pruned fan's uncounted steps are
+                // a documented, `max_trials`-bounded limitation.
+                Err(err) if err.is_pruned() => return self.tell_pruned(ctx),
+                Err(err) => {
+                    let message = format!("replicate {index}: {err}");
+                    self.charge_fan_fidelity(trial, consumed, expected);
+                    return self.fail(ctx, &message, trial, attempt);
+                }
+            }
+        }
+
+        // Aggregate per objective dimension, then persist the fan and tell.
+        let rows: Vec<Vec<f64>> = replicates.iter().map(|r| r.values.clone()).collect();
+        let aggregate = match aggregate_columns(&rows, self.protocol.aggregate()) {
+            Ok(values) => values,
+            Err(err) => {
+                let message = err.to_string();
+                self.charge_fan_fidelity(trial, consumed, expected);
+                return self.fail(ctx, &message, trial, attempt);
+            }
+        };
+        // Record the fan's total consumed fidelity as one trial-level
+        // intermediate so a `max_fidelity_units` budget — an env-step cap, the
+        // first-class RL knob — counts all `k` replicates. Per-replicate
+        // reports live on the fan blob and never reach storage, so without this
+        // a fanned study's fidelity budget is a silent no-op (a `k`-fan actually
+        // burns `k`× the steps). Guarded by `> 0` so a fan that reported no
+        // intermediate steps records nothing.
+        if consumed > 0
+            && let Err(err) = self.storage.report(trial, consumed, &aggregate)
+        {
+            let message = err.to_string();
+            return self.fail(ctx, &message, trial, attempt);
+        }
+        if let Err(err) = self.store_fan(trial, &ReplicateFan::from_tune(replicates)) {
+            let message = err.to_string();
+            return self.fail(ctx, &message, trial, attempt);
+        }
+        self.tell(ctx, aggregate.into())
+    }
+
+    /// Charges a *failing* fan's consumed env-steps to the fidelity budget.
+    ///
+    /// A fanned trial's per-replicate reports never reach storage, so a fan
+    /// that ends `Failed` mid-way would otherwise contribute nothing to
+    /// [`max_fidelity_units`](crate::study::Budget) even though its replicates
+    /// ran — inconsistent with the single-seed path, where a failed trial's
+    /// reports are already durable. This records the consumed steps as one
+    /// trial-level intermediate (best-effort: a storage fault here must not
+    /// mask the real failure that is about to be recorded). It is safe only for
+    /// the `Failed` path, where `objective_value` ignores intermediates; a
+    /// `Pruned` fan must not use it (it would adopt the marker as its value).
+    fn charge_fan_fidelity(&self, trial: TrialId, consumed: u64, expected: usize) {
+        if consumed > 0 {
+            let marker = vec![f64::NAN; expected.max(1)];
+            let _ = self.storage.report(trial, consumed, &marker);
         }
     }
 
@@ -924,6 +1369,21 @@ impl Study {
     fn abandon(&self, trial: TrialId, cause: Error) -> Error {
         let _ = self.storage.set_error(trial, &cause.to_string());
         cause
+    }
+
+    /// Persists a trial's replicate fan as a typed state blob on its own scope.
+    ///
+    /// This is the frozen-trait-respecting home for the per-seed sub-results:
+    /// the [`Storage`] trait has no method to write them onto the trial record,
+    /// so — exactly as retry lineage is stored — they ride
+    /// [`put_state`](Storage::put_state) on
+    /// [`Scope::Trial`](crate::storage::Scope). A state write is legal on a
+    /// finished trial (it is not a trial mutation), which is what lets the
+    /// re-evaluation stage attach test replicates after the trial is
+    /// `Complete`.
+    fn store_fan(&self, trial: TrialId, fan: &ReplicateFan) -> Result<()> {
+        let blob = StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, fan)?;
+        self.storage.put_state(Scope::Trial(trial), blob)
     }
 
     /// Claims one trial slot, or reports the trial budget spent.
@@ -1128,6 +1588,12 @@ pub struct StudyBuilder {
     parallelism: usize,
     /// What a failed trial costs before it is abandoned.
     retry: RetryPolicy,
+    /// A multi-seed protocol to write into a **newly created** study's config.
+    ///
+    /// `None` means "leave the config's protocol as it is". It is consulted only
+    /// by [`create`](StudyBuilder::create) — [`load`](StudyBuilder::load) takes
+    /// the stored config's protocol, so the config is the single source of truth.
+    protocol: Option<SeedProtocol>,
 }
 
 impl core::fmt::Debug for StudyBuilder {
@@ -1138,6 +1604,7 @@ impl core::fmt::Debug for StudyBuilder {
             .field("budget", &self.budget)
             .field("parallelism", &self.parallelism)
             .field("retry", &self.retry)
+            .field("protocol", &self.protocol)
             .finish_non_exhaustive()
     }
 }
@@ -1162,6 +1629,7 @@ impl StudyBuilder {
             budget: Budget::unbounded(),
             parallelism: 1,
             retry: RetryPolicy::none(),
+            protocol: None,
         }
     }
 
@@ -1243,6 +1711,30 @@ impl StudyBuilder {
         self
     }
 
+    /// Evaluates each trial as a multi-seed fan under `protocol`.
+    ///
+    /// The default is [`SeedProtocol::new`] (single-seed, no fan), which takes
+    /// the ordinary one-evaluation-per-trial path. A protocol with a fan width
+    /// above one turns a trial into `k` replicates of the same configuration
+    /// under `k` seeds, aggregated into the sampler-visible objective
+    ///; see
+    /// [`Study::reevaluate`] for the final held-out-seed stage.
+    ///
+    /// # This applies only when [`create`](StudyBuilder::create)-ing
+    ///
+    /// The protocol is a persisted property of the study
+    /// ([`StudyConfig::seed_protocol`]): `create` writes what you set here into
+    /// the config it stores, and the study evaluates trials under it. On
+    /// [`load`](StudyBuilder::load) this setting is **ignored** — a resumed study
+    /// takes the protocol from its stored config, so it can never silently mix a
+    /// fanned study's aggregate objective with fan-free raw draws. Passing a
+    /// protocol here and then `load`-ing is therefore a no-op, not an override.
+    #[must_use]
+    pub const fn seed_protocol(mut self, protocol: SeedProtocol) -> Self {
+        self.protocol = Some(protocol);
+        self
+    }
+
     /// Creates a new study in storage.
     ///
     /// # Errors
@@ -1251,6 +1743,14 @@ impl StudyBuilder {
     /// [`Error::Conflict`] if the backend enforces unique names and the name
     /// is taken; [`Error::Storage`] on a backend fault.
     pub fn create(mut self, cfg: StudyConfig) -> Result<Study> {
+        // The protocol is a persisted property of the study: fold a builder-set
+        // protocol into the config *before* it is stored, so it is written to
+        // the backend and restored on every later resume. If none was set here,
+        // the config keeps whatever protocol it already carries.
+        let cfg = match self.protocol.take() {
+            Some(protocol) => cfg.with_seed_protocol(protocol),
+            None => cfg,
+        };
         let storage = self.backend();
         let id = storage.create_study(cfg.clone())?;
         let view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
@@ -1259,10 +1759,14 @@ impl StudyBuilder {
 
     /// Loads an existing study — the resume path.
     ///
-    /// The configuration (and therefore the seed) comes from storage, so a
-    /// second handle reproduces the first one's sampling. Trial numbering
-    /// continues where storage left it, and the trial budget counts the trials
-    /// already in the study.
+    /// The configuration (and therefore the seed **and the
+    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol)**) comes from
+    /// storage, so a second handle reproduces the first one's sampling *and* its
+    /// per-trial fan: a study created with a `k`-seed fan resumes as a `k`-seed
+    /// fan even from a plain builder that set no protocol. Any protocol passed to
+    /// this builder via [`seed_protocol`](StudyBuilder::seed_protocol) is
+    /// ignored. Trial numbering continues where storage left it, and the trial
+    /// budget counts the trials already in the study.
     ///
     /// # Errors
     ///
@@ -1313,6 +1817,10 @@ impl StudyBuilder {
             budget: self.budget,
             parallelism: self.parallelism,
             retry: self.retry,
+            // The config is the source of truth for the protocol; a builder-set
+            // protocol was already folded into `cfg` by `create`, and `load`
+            // took `cfg` from storage. Either way it rides the config from here.
+            protocol: cfg.seed_protocol(),
             config: cfg,
             view: Mutex::new(view),
             queue: Mutex::new(VecDeque::new()),

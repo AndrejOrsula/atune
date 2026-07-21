@@ -14,7 +14,7 @@ use crate::scheduler::Decision;
 use crate::seed::{Stream, seed_for};
 use crate::space::{Distribution, ParamValue, Scale};
 use crate::study::Budget;
-use crate::study::runtime::{TrialRuntime, sole_value};
+use crate::study::runtime::{FanContext, TrialRuntime, sole_value};
 use crate::trial::TrialMeta;
 use core::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
@@ -251,6 +251,56 @@ impl<'a> TrialCtx<'a> {
         seed_for(self.study_seed, self.meta.number.get(), stream)
     }
 
+    /// The replicate index currently being evaluated, if this trial is one
+    /// replicate of a multi-seed fan.
+    ///
+    /// `None` for an ordinary single-seed evaluation.
+    #[must_use]
+    pub fn replicate_index(&self) -> Option<u32> {
+        self.run.fan.as_ref().map(|fan| fan.replicate)
+    }
+
+    /// The seed the objective should run its environment under.
+    ///
+    /// This is the accessor a multi-seed objective reads instead of
+    /// `seed(Stream::Objective)`: when the study loop is driving a
+    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan it returns the
+    /// **replicate's** seed — common across trials under
+    /// [`Pairing::Paired`](crate::seed_protocol::Pairing::Paired), which is the
+    /// common-random-numbers variance reduction — so trial *i* and trial
+    /// *i + 1* evaluate their replicate *j* under identical randomness. Outside a
+    /// fan it is exactly `seed(Stream::Objective)`, so an objective written for
+    /// multi-seed still works in a single-seed study.
+    #[must_use]
+    pub fn replicate_seed(&self) -> u64 {
+        match self.run.fan.as_ref() {
+            Some(fan) => fan.seed,
+            None => self.seed(Stream::Objective),
+        }
+    }
+
+    /// Begins a replicate: routes the objective's seed and captured reports to
+    /// this replicate. Study-loop internal.
+    pub(crate) fn begin_replicate(&mut self, replicate: u32, seed: u64) {
+        self.run.fan = Some(FanContext {
+            replicate,
+            seed,
+            captured: Vec::new(),
+        });
+        // A replicate is a fresh evaluation: it must not inherit a prior
+        // replicate's prune signal.
+        self.run.pruned = false;
+    }
+
+    /// Ends a replicate, taking whatever it reported. Study-loop internal.
+    pub(crate) fn take_replicate_capture(&mut self) -> Vec<(u64, Vec<f64>)> {
+        self.run
+            .fan
+            .as_mut()
+            .map(|fan| core::mem::take(&mut fan.captured))
+            .unwrap_or_default()
+    }
+
     /// Suggests a float in `range`.
     ///
     /// The first call for a name samples and persists the value; a repeat call
@@ -374,7 +424,10 @@ impl<'a> TrialCtx<'a> {
         }
 
         let (value, already_persisted) = self.resolve(name, dist)?;
-        if !already_persisted {
+        // The re-evaluation stage replays a finished trial's fixed configuration
+        // and must not write to that immutable record, so a read-only context
+        // resolves the value without persisting it.
+        if !already_persisted && !self.run.readonly_params {
             self.run
                 .storage
                 .write_params(self.meta.id, &[(name.to_owned(), dist.clone(), value)])?;
@@ -499,6 +552,23 @@ impl<'a> TrialCtx<'a> {
     /// [`Error::Conflict`] if the trial has already finished;
     /// [`Error::Storage`] on a backend fault.
     pub fn report(&mut self, step: u64, values: &[f64]) -> Result<()> {
+        // Inside a multi-seed fan a report belongs to *this replicate*, not to
+        // the shared trial: the trial's intermediate stream is a fan of `k`
+        // runs, and writing `k` replicates' reports onto one trial (keyed by
+        // step) would have them clobber each other. Capture per replicate
+        // instead; the study loop stores them on the replicate's sub-result.
+        // The scheduler is not consulted here — there is no per-replicate pruning
+        // (`NopScheduler`, the only scheduler, would answer `Continue`
+        // anyway), so a fan replicate is never pruned mid-run.
+        if let Some(fan) = self.run.fan.as_mut() {
+            if let Some(slot) = fan.captured.iter_mut().find(|(seen, _)| *seen == step) {
+                slot.1 = values.to_vec();
+            } else {
+                fan.captured.push((step, values.to_vec()));
+            }
+            return Ok(());
+        }
+
         self.run.storage.report(self.meta.id, step, values)?;
         self.run
             .storage

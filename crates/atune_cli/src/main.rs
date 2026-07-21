@@ -11,10 +11,13 @@
 //!   a trial outcome;
 //! - `ask` / `tell` — the scripted handshake, for tuning a program in any
 //!   language from a shell loop;
-//! - `best` / `trials` — read a study back, as text or JSON.
+//! - `best` / `trials` — read a study back, as text or JSON;
+//! - `export` — write a study as an Optuna journal file (`--optuna`), so it
+//!   opens in optuna-dashboard with zero atune GUI code;
+//! - `top` — a live terminal view of a study (ratatui), read-only, no server;
+//! - `report` — a self-contained static HTML report of a study.
 //!
-//! `export`/`import`/`serve`/`top`/`report` are planned releases and are
-//! deliberately not present.
+//! `import`/`serve` are planned releases and are deliberately not present.
 //!
 //! Every fallible path returns a value: a bad argument or a failed child is a
 //! [`CliError`](common::CliError) and a non-zero exit, never a panic. Argument
@@ -23,9 +26,13 @@
 
 mod cli;
 mod common;
+mod export;
 mod handshake;
 mod report;
+mod report_html;
 mod run;
+mod summary;
+mod top;
 
 use clap::Parser;
 
@@ -54,5 +61,8 @@ fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Tell(args) => handshake::tell(args),
         Command::Best(query) => report::best(query),
         Command::Trials(query) => report::trials(query),
+        Command::Export(args) => export::export(args),
+        Command::Top(args) => top::top(args),
+        Command::Report(args) => report_html::report(args),
     }
 }

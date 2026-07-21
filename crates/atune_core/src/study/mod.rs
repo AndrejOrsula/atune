@@ -24,7 +24,7 @@ mod view;
 #[cfg(test)]
 mod loop_tests;
 
-pub use handle::{RetryPolicy, RetryRecord, Study, StudyBuilder};
+pub use handle::{FinalReport, ReevalEntry, RetryPolicy, RetryRecord, Study, StudyBuilder};
 pub use view::StudyView;
 
 // Re-exported for convenience: a cursor is a storage concept, but almost every
@@ -32,6 +32,7 @@ pub use view::StudyView;
 pub use crate::storage::Cursor;
 
 use crate::error::{Error, Result};
+use crate::seed_protocol::SeedProtocol;
 use crate::space::SpaceSchema;
 use serde::{Deserialize, Serialize};
 
@@ -200,6 +201,7 @@ pub struct StudyConfig {
     space: Option<SpaceSchema>,
     resource_unit: ResourceUnit,
     metric_names: Option<Vec<String>>,
+    seed_protocol: SeedProtocol,
 }
 
 impl StudyConfig {
@@ -214,6 +216,7 @@ impl StudyConfig {
             space: None,
             resource_unit: ResourceUnit::default(),
             metric_names: None,
+            seed_protocol: SeedProtocol::new(),
         }
     }
 
@@ -253,6 +256,22 @@ impl StudyConfig {
     #[must_use]
     pub fn with_resource_unit(mut self, unit: ResourceUnit) -> Self {
         self.resource_unit = unit;
+        self
+    }
+
+    /// Attaches the multi-seed [`SeedProtocol`].
+    ///
+    /// The protocol is a **persisted property of the study**, exactly like the
+    /// seed and the directions: a study created with a fan (or a tune/test seed
+    /// split) records it here, so a later resume — even a plain one that passes
+    /// no seed flags — evaluates its trials under the *same* protocol rather than
+    /// silently reverting to single-seed draws and mixing two objective
+    /// semantics in one study. The default
+    /// is [`SeedProtocol::new`] (single-seed, no fan), which serializes to
+    /// nothing and leaves a non-RL study's on-disk form unchanged.
+    #[must_use]
+    pub const fn with_seed_protocol(mut self, protocol: SeedProtocol) -> Self {
+        self.seed_protocol = protocol;
         self
     }
 
@@ -302,6 +321,18 @@ impl StudyConfig {
         &self.resource_unit
     }
 
+    /// The multi-seed protocol the study evaluates its trials under.
+    ///
+    /// The single source of truth for the protocol: a study built with
+    /// [`StudyBuilder::seed_protocol`](crate::study::StudyBuilder::seed_protocol)
+    /// carries it here, storage persists it verbatim as part of this config, and
+    /// a resumed study reads it back from here rather than from the resuming
+    /// caller. The default is [`SeedProtocol::new`] (single-seed, no fan).
+    #[must_use]
+    pub const fn seed_protocol(&self) -> SeedProtocol {
+        self.seed_protocol
+    }
+
     /// The objective names, if they were declared.
     #[must_use]
     pub fn metric_names(&self) -> Option<&[String]> {
@@ -349,6 +380,16 @@ struct StudyConfigRepr {
     space: Option<SpaceSchema>,
     resource_unit: ResourceUnit,
     metric_names: Option<Vec<String>>,
+    /// The multi-seed protocol.
+    ///
+    /// `#[serde(default)]` so a journal written before this field existed (v1,
+    /// and any v2 record written for a fan-free study) deserializes to the
+    /// single-seed default — exactly the fan-free behaviour, so old studies are
+    /// unaffected. `skip_serializing_if` so the default serializes to *nothing*:
+    /// a study that never sets a protocol is written byte-for-byte as before,
+    /// keeping the on-disk goldens unchanged.
+    #[serde(default, skip_serializing_if = "SeedProtocol::is_single_seed_default")]
+    seed_protocol: SeedProtocol,
 }
 
 impl TryFrom<StudyConfigRepr> for StudyConfig {
@@ -362,6 +403,7 @@ impl TryFrom<StudyConfigRepr> for StudyConfig {
             space: repr.space,
             resource_unit: repr.resource_unit,
             metric_names: repr.metric_names,
+            seed_protocol: repr.seed_protocol,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -377,6 +419,7 @@ impl From<StudyConfig> for StudyConfigRepr {
             space: cfg.space,
             resource_unit: cfg.resource_unit,
             metric_names: cfg.metric_names,
+            seed_protocol: cfg.seed_protocol,
         }
     }
 }
@@ -391,6 +434,7 @@ impl From<StudyConfig> for StudyConfigRepr {
 mod tests {
     use super::{Budget, Direction, ResourceUnit, StudyConfig};
     use crate::error::Error;
+    use crate::seed_protocol::{Aggregate, SeedProtocol};
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
 
     #[test]
@@ -485,5 +529,52 @@ mod tests {
 
         let bad = r#"{"name":"s","directions":[],"seed":0,"resource_unit":"Steps","space":null,"metric_names":null}"#;
         assert!(serde_json::from_str::<StudyConfig>(bad).is_err());
+    }
+
+    #[test]
+    fn config_carries_the_default_seed_protocol() {
+        let cfg = StudyConfig::new("s");
+        assert_eq!(cfg.seed_protocol(), SeedProtocol::new());
+        assert!(!cfg.seed_protocol().fans());
+    }
+
+    /// A non-default protocol round-trips through serde, and the default protocol
+    /// serializes to *nothing* — so a fan-free study's bytes are unchanged and
+    /// the on-disk goldens hold.
+    #[test]
+    fn seed_protocol_persists_and_the_default_is_omitted() {
+        // The default protocol adds no `seed_protocol` key to the JSON.
+        let plain = StudyConfig::new("s");
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(
+            !plain_json.contains("seed_protocol"),
+            "the default protocol must not appear on disk: {plain_json}"
+        );
+
+        // A non-default protocol is written in full and read back verbatim.
+        let protocol = SeedProtocol::new()
+            .with_tune_seeds(3)
+            .with_test_seeds(2)
+            .with_aggregate(Aggregate::Iqm);
+        let cfg = StudyConfig::new("s").with_seed_protocol(protocol);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            json.contains("seed_protocol"),
+            "a non-default protocol must be serialized: {json}"
+        );
+        let back: StudyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.seed_protocol(), protocol);
+    }
+
+    /// A config written before the field existed (no `seed_protocol` key) reads
+    /// back as the single-seed default — the fan-free behaviour.
+    #[test]
+    fn a_config_without_a_protocol_reads_as_single_seed() {
+        let legacy = r#"{"name":"s","directions":["Minimize"],"seed":7,"space":null,"resource_unit":"Steps","metric_names":null}"#;
+        let cfg: StudyConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.seed(), 7);
+        assert_eq!(cfg.seed_protocol(), SeedProtocol::new());
+        assert!(!cfg.seed_protocol().fans());
     }
 }

@@ -8,12 +8,13 @@
 //! `atune_core`; this module only assembles it from the command line.
 
 use atune::exec::{CommandTemplate, DEFAULT_PARAM_PREFIX, Subprocess};
+use atune::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune::space::SpaceSchema;
 use atune::storage::Storage;
-use atune::study::{Budget, RetryPolicy, Study, StudyConfig};
+use atune::study::{Budget, FinalReport, RetryPolicy, Study, StudyConfig};
 use std::time::Duration;
 
-use crate::cli::RunArgs;
+use crate::cli::{AggregateKind, PairingKind, RunArgs};
 use crate::common::{
     CliError, CliResult, STUDY_ID, build_sampler, direction, open_journal, parse_params,
     study_exists, study_name,
@@ -37,21 +38,32 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     let storage = open_journal(&args.study)?;
     let resuming = study_exists(&storage)?;
 
-    // Resolve the config to create (fresh study) or the space to sample against
-    // (resumed study, whose declared space is authoritative).
-    let (config, exec_schema) = if resuming {
+    // Resolve, together: the config to create (fresh study) or the space to
+    // sample against (resumed study, whose declared space is authoritative), and
+    // the seed protocol. The protocol is a *persisted property of the study*: on
+    // the create path it is built from the flags and stored in the config; on the
+    // resume path it is read back from the study and any flag that contradicts it
+    // is a usage error — so a fanned study stays fanned across a plain resume
+    // instead of silently mixing aggregate and raw objectives.
+    let (config, exec_schema, protocol) = if resuming {
         let cfg = storage.study_config(STUDY_ID)?;
+        let stored = cfg.seed_protocol();
+        check_resumed_protocol_flags(args, stored)?;
         let space = cfg.space().cloned().unwrap_or_else(|| parsed.clone());
-        (None, space)
+        (None, space, stored)
     } else {
+        let protocol = build_protocol(args)?;
         let cfg = StudyConfig::new(study_name(&args.study, args.name.as_deref()))
             .with_seed(args.seed)
             .with_directions([direction(args.maximize)])?
-            .with_space(parsed.clone());
-        (Some(cfg), parsed)
+            .with_space(parsed.clone())
+            .with_seed_protocol(protocol);
+        (Some(cfg), parsed, protocol)
     };
 
     let sampler = build_sampler(args.sampler, Some(&exec_schema))?;
+    // No `.seed_protocol(..)` on the builder: the protocol now rides inside the
+    // config on `create`, and on `load` comes from the stored config.
     let builder = Study::builder()
         .storage(storage.clone())
         .sampler(sampler)
@@ -66,12 +78,22 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     let executor = build_executor(exec_schema, template, timeout, prune_code, args)?;
 
     println!(
-        "atune run: study `{}` ({}), {} trials on {} worker(s), sampler {}{}",
+        "atune run: study `{}` ({}), {} trials on {} worker(s), sampler {}{}{}",
         study.config().name(),
         if resuming { "resumed" } else { "new" },
         args.trials,
         args.parallel,
         args.sampler,
+        if protocol.fans() {
+            format!(
+                ", {} seeds ({} {})",
+                protocol.effective_tune_seeds(),
+                pairing_label(protocol.pairing()),
+                aggregate_label(protocol.aggregate())
+            )
+        } else {
+            String::new()
+        },
         if args.retry > 0 {
             format!(", retry x{}", args.retry)
         } else {
@@ -80,7 +102,214 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     );
 
     executor.run(&study)?;
-    report::print_run_summary(&study)
+    report::print_run_summary(&study)?;
+
+    // The final held-out-seed stage: re-rank the top configurations on the
+    // disjoint test seeds and report the tune-vs-test gap.
+    if protocol.has_test_stage() {
+        let report = study.reevaluate_with(&executor, args.test_top_k)?;
+        print_test_report(&study, &report)?;
+    }
+    Ok(())
+}
+
+/// The fan width when `--seeds` is absent (single-seed, no fan).
+const DEFAULT_SEEDS: u32 = 1;
+/// The number of held-out test seeds when `--test-seeds` is absent (stage off).
+const DEFAULT_TEST_SEEDS: u32 = 0;
+/// The dispersion weight when `--std-lambda` is absent.
+const DEFAULT_STD_LAMBDA: f64 = 1.0;
+
+/// Builds the multi-seed protocol from the `--seeds`/`--test-seeds`/… flags,
+/// filling every unset flag with its default. Used on the **create** path.
+///
+/// # Errors
+///
+/// [`CliError::Usage`] for a non-finite `--std-lambda`.
+fn build_protocol(args: &RunArgs) -> CliResult<SeedProtocol> {
+    Ok(SeedProtocol::new()
+        .with_tune_seeds(args.seeds.unwrap_or(DEFAULT_SEEDS))
+        .with_test_seeds(args.test_seeds.unwrap_or(DEFAULT_TEST_SEEDS))
+        .with_pairing(to_core_pairing(args.pairing.unwrap_or(PairingKind::Paired)))
+        .with_aggregate(resolve_aggregate(
+            args.aggregate.unwrap_or(AggregateKind::Iqm),
+            args.std_lambda,
+        )?))
+}
+
+/// Maps the CLI pairing enum to the core [`Pairing`].
+const fn to_core_pairing(kind: PairingKind) -> Pairing {
+    match kind {
+        PairingKind::Paired => Pairing::Paired,
+        PairingKind::Independent => Pairing::Independent,
+    }
+}
+
+/// Maps the CLI aggregate enum — and, for `mean-minus-std`, its dispersion
+/// weight — to the core [`Aggregate`].
+///
+/// # Errors
+///
+/// [`CliError::Usage`] for a non-finite `--std-lambda`.
+fn resolve_aggregate(kind: AggregateKind, std_lambda: Option<f64>) -> CliResult<Aggregate> {
+    Ok(match kind {
+        AggregateKind::Mean => Aggregate::Mean,
+        AggregateKind::Median => Aggregate::Median,
+        AggregateKind::Iqm => Aggregate::Iqm,
+        AggregateKind::MeanMinusStd => {
+            let lambda = std_lambda.unwrap_or(DEFAULT_STD_LAMBDA);
+            if !lambda.is_finite() {
+                return Err(CliError::usage(format!(
+                    "--std-lambda must be a finite number, got {lambda}"
+                )));
+            }
+            Aggregate::MeanMinusStd(lambda)
+        }
+    })
+}
+
+/// Rejects seed-protocol flags that contradict a resumed study's **stored**
+/// protocol.
+///
+/// The protocol is fixed at creation and persisted with the study, so a resume
+/// that passes a protocol flag disagreeing with the stored value is a user error
+/// rather than a silent switch to a second, incompatible objective semantics
+/// (an aggregate over `k` replicates vs a single raw draw). A resume that passes
+/// no protocol flag — or one that agrees — uses the stored protocol. Each flag
+/// is checked only when it is actually given, so re-passing some-but-not-all of
+/// the original flags never trips a false conflict on the ones left unset.
+///
+/// # Errors
+///
+/// [`CliError::Usage`] listing every flag that disagrees.
+fn check_resumed_protocol_flags(args: &RunArgs, stored: SeedProtocol) -> CliResult<()> {
+    let mut conflicts = Vec::new();
+    if let Some(seeds) = args.seeds
+        && seeds != stored.tune_seeds()
+    {
+        conflicts.push(format!(
+            "--seeds {seeds} (the study was created with {})",
+            stored.tune_seeds()
+        ));
+    }
+    if let Some(test_seeds) = args.test_seeds
+        && test_seeds != stored.test_seeds()
+    {
+        conflicts.push(format!(
+            "--test-seeds {test_seeds} (the study was created with {})",
+            stored.test_seeds()
+        ));
+    }
+    if let Some(kind) = args.pairing {
+        let pairing = to_core_pairing(kind);
+        if pairing != stored.pairing() {
+            conflicts.push(format!(
+                "--pairing {} (the study was created with {})",
+                pairing_label(pairing),
+                pairing_label(stored.pairing())
+            ));
+        }
+    }
+    match args.aggregate {
+        // The aggregate and its dispersion weight are one setting.
+        Some(kind) => {
+            let aggregate = resolve_aggregate(kind, args.std_lambda)?;
+            if aggregate != stored.aggregate() {
+                conflicts.push(format!(
+                    "--aggregate {} (the study was created with {})",
+                    aggregate_label(aggregate),
+                    aggregate_label(stored.aggregate())
+                ));
+            }
+        }
+        // A lone --std-lambda matters only when the stored aggregate uses it;
+        // otherwise it is ignored, matching its "ignored otherwise" documentation.
+        // The comparison routes through `Aggregate`'s equality, never a bare
+        // float compare.
+        None => {
+            if let Some(lambda) = args.std_lambda
+                && matches!(stored.aggregate(), Aggregate::MeanMinusStd(_))
+                && Aggregate::MeanMinusStd(lambda) != stored.aggregate()
+            {
+                conflicts.push(format!(
+                    "--std-lambda {lambda} (the study was created with {})",
+                    aggregate_label(stored.aggregate())
+                ));
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::usage(format!(
+        "these flags contradict the study's stored seed protocol: {}. Resume without them to \
+         reuse the stored protocol, or start a new study to change it.",
+        conflicts.join("; ")
+    )))
+}
+
+/// A short label for a [`Pairing`], matching the `--pairing` value it parses from.
+const fn pairing_label(pairing: Pairing) -> &'static str {
+    match pairing {
+        Pairing::Paired => "paired",
+        Pairing::Independent => "independent",
+    }
+}
+
+/// A short label for an [`Aggregate`], matching the `--aggregate` value it parses
+/// from (the dispersion weight is shown for `mean-minus-std`).
+fn aggregate_label(aggregate: Aggregate) -> String {
+    match aggregate {
+        Aggregate::Mean => "mean".to_owned(),
+        Aggregate::Median => "median".to_owned(),
+        Aggregate::Iqm => "iqm".to_owned(),
+        Aggregate::MeanMinusStd(lambda) => format!("mean-minus-std(lambda={lambda})"),
+    }
+}
+
+/// Prints the held-out-seed re-evaluation summary.
+///
+/// # Errors
+///
+/// [`CliError::Atune`] on a sync fault while resolving the test-ranked best.
+fn print_test_report(study: &Study, report: &FinalReport) -> CliResult<()> {
+    println!(
+        "atune run: test-seed re-evaluation of {} config(s):",
+        report.entries.len()
+    );
+    for entry in &report.entries {
+        println!(
+            "  #{:<4} tune {:>12.6}  test {:>12.6}  overfit gap {:>+12.6}",
+            entry.number.get(),
+            entry.tune_value,
+            entry.test_value,
+            entry.overfit_gap,
+        );
+    }
+    match report.best {
+        Some(number) => {
+            let changed = if report.best_changed_under_test() {
+                " (differs from the tune-ranked best — tuning overfit its seeds)"
+            } else {
+                ""
+            };
+            println!(
+                "atune run: test-seed best is trial #{}{changed}",
+                number.get()
+            );
+            // Show the winner's configuration, read straight from the study.
+            if let Some(trial) = study
+                .view()?
+                .all()
+                .find(|trial| trial.number == number)
+                .cloned()
+            {
+                print!("{}", report::config_block(&trial));
+            }
+        }
+        None => println!("atune run: no configuration survived its test seeds"),
+    }
+    Ok(())
 }
 
 /// Assembles the [`Subprocess`] executor from the parsed arguments.

@@ -32,10 +32,16 @@ cmaes = []
 sqlite = []
 # fANOVA hyperparameter-importance analysis.
 fanova = []
-# Optuna journal/RDB import-export converters.
-optuna-compat = []
 # Tokio adapter wrapping ask/tell for async objectives.
 async = []
+
+# Optuna journal/RDB interop. The **export** half — `atune export --optuna`, an
+# Optuna journal-file writer so an atune study opens in optuna-dashboard with
+# zero GUI code — comes first; import and the RDB-sqlite writer follow.
+# It pulls `serde_json` (already in the graph via `atune_core`) only to render
+# shortest round-tripping floats; the writer is otherwise dependency-free and
+# `atune_core` stays untouched (this is a facade-only feature).
+optuna-compat = ["dep:serde_json"]
 
 [dependencies]
 atune_core.workspace = true
@@ -43,6 +49,9 @@ atune_core.workspace = true
 # prelude; its generated code names `::atune::…`, so the facade is the
 # crate a `#[derive(Space)]` user depends on.
 atune_derive.workspace = true
+# Only for the `optuna-compat` export writer (float rendering + its tests);
+# gated so the default facade build pulls nothing new.
+serde_json = { workspace = true, optional = true }
 
 [lints]
 workspace = true

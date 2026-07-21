@@ -31,7 +31,21 @@ use std::collections::BTreeMap;
 /// Bumping it is a breaking change to the on-disk format; a journal whose
 /// entry; a journal whose header carries a *higher*
 /// version is refused rather than guessed at.
-pub(super) const FORMAT_VERSION: u32 = 1;
+///
+/// # Version history
+///
+/// - **v1**: the base op log — the nine mutation records, the versioned
+///   header, non-finite floats as strings.
+/// - **v2**: the multi-seed protocol. The record grammar is *unchanged* —
+///   a replicate fan rides on the existing `put-state` op as a typed blob on the
+///   trial's scope, and the snapshot's trial mirror gains an optional
+///   `replicates` field. A **v1 journal still opens** under this reader
+///   ([`read_header`](super::log::Log) accepts any format `<= FORMAT_VERSION`),
+///   and every one of its trials reads back as a single implicit replicate (an
+///   empty fan). The version is bumped so that a file this build produced —
+///   which *may* contain fan blobs an older build would not understand — is
+///   marked as such and refused by that older build.
+pub(super) const FORMAT_VERSION: u32 = 2;
 
 // =========================================================================
 // floats

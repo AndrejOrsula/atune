@@ -24,6 +24,7 @@
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::seed::{Stream, seed_for};
+use crate::seed_protocol::ReplicateResult;
 use crate::space::{Assignment, Distribution};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -169,6 +170,32 @@ pub struct FrozenTrial {
     /// created, and the journal format would otherwise have to change to
     /// grow the field later.
     pub parent: Option<TrialId>,
+    /// The per-seed sub-results of a multi-seed fan (
+    ///
+    /// A trial run under a [`SeedProtocol`](crate::seed_protocol::SeedProtocol)
+    /// with a fan width above one evaluates the *same* configuration under
+    /// several seeds; each replicate carries its index, its seed and its own
+    /// objective value(s). The trial-level [`values`](FrozenTrial::values) is
+    /// the [`Aggregate`](crate::seed_protocol::Aggregate) over these — the one
+    /// number the sampler ranks — while the per-seed values are kept here and
+    /// never lost to aggregation.
+    ///
+    /// **The authoritative fan lives in a per-trial state blob** — the frozen
+    /// [`Storage`](crate::storage::Storage) trait has no method to write it onto
+    /// the record, so the study loop persists it with
+    /// [`put_state`](crate::storage::Storage::put_state) on
+    /// [`Scope::Trial`](crate::storage::Scope::Trial) (blob kind
+    /// [`FAN_BLOB_KIND`](crate::seed_protocol::FAN_BLOB_KIND)). This field is
+    /// therefore **empty** on a snapshot read straight from storage — the
+    /// sampler's hot path pays nothing for it and needs only the aggregate — and
+    /// is filled on demand by the fan-aware readers on
+    /// [`Study`](crate::study::Study) (see
+    /// [`Study::trial_fan`](crate::study::Study::trial_fan)). It is data, not the
+    /// trait: it round-trips through serde and defaults to empty, so a trial
+    /// written before the protocol existed reads back as a single implicit
+    /// replicate (an empty fan).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicates: Vec<ReplicateResult>,
 }
 
 impl FrozenTrial {
@@ -191,6 +218,7 @@ impl FrozenTrial {
             error: None,
             worker: None,
             parent: None,
+            replicates: Vec::new(),
         }
     }
 
@@ -573,6 +601,11 @@ mod tests {
         trial.intermediates.push((1, vec![0.2]));
         trial.error = Some("nothing broke, but the field must survive".into());
         trial.parent = Some(TrialId::new(2));
+        trial.replicates = vec![crate::seed_protocol::ReplicateResult::new(
+            0,
+            777,
+            vec![0.375],
+        )];
 
         let delta = TrialDelta::new(9, trial.clone());
         let json = serde_json::to_string(&delta).unwrap();
@@ -594,5 +627,6 @@ mod tests {
         assert_eq!(trial.worker, None);
         assert_eq!(trial.error, None);
         assert_eq!(trial.parent, None, "a trial has no parent unless forked");
+        assert!(trial.replicates.is_empty(), "a fresh trial has no fan");
     }
 }

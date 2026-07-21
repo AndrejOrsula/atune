@@ -1,0 +1,254 @@
+//! The exact atune → Optuna value mappings.
+//!
+//! Every function here is a total, pure translation of one atune concept into
+//! the shape Optuna's journal reader expects. They are the load-bearing half of
+//! the export: get these wrong and Optuna either refuses the file or shows the
+//! wrong numbers.
+
+use atune_core::space::{Distribution, ParamValue};
+use atune_core::study::Direction;
+use atune_core::trial::TrialState;
+
+use super::json::Json;
+
+/// Optuna `JournalOperation.CREATE_STUDY`.
+pub(crate) const OP_CREATE_STUDY: i64 = 0;
+/// Optuna `JournalOperation.SET_STUDY_USER_ATTR`.
+pub(crate) const OP_SET_STUDY_USER_ATTR: i64 = 2;
+/// Optuna `JournalOperation.CREATE_TRIAL`.
+///
+/// The export writes a whole trial as one `CREATE_TRIAL` op carrying its state,
+/// value(s), distributions, params, attrs and intermediate values — the same
+/// "template trial" shape `optuna.study.Study.add_trial` uses. This sidesteps
+/// Optuna's cross-trial `SET_TRIAL_PARAM` distribution-compatibility check, so a
+/// study whose per-trial distributions drift (define-by-run) exports each trial
+/// with its own recorded distribution rather than dropping the drifted params.
+pub(crate) const OP_CREATE_TRIAL: i64 = 4;
+
+/// The `worker_id` stamped on every exported op.
+///
+/// It is a fixed, non-UUID string, so it never matches the `worker_id` a
+/// loading Optuna process computes for itself. That matters: Optuna's replay
+/// only *raises* on a conflicting op when the op was "issued by this worker";
+/// for every foreign op it silently skips instead. A constant foreign id
+/// therefore guarantees a clean load.
+pub const EXPORT_WORKER_ID: &str = "atune-export";
+
+/// Optuna's `StudyDirection` integer value.
+///
+/// `MINIMIZE = 1`, `MAXIMIZE = 2` (`NOT_SET = 0` is never emitted).
+pub(crate) const fn direction_code(direction: Direction) -> i64 {
+    match direction {
+        Direction::Minimize => 1,
+        Direction::Maximize => 2,
+    }
+}
+
+/// Optuna's `TrialState` integer value.
+///
+/// `RUNNING = 0`, `COMPLETE = 1`, `PRUNED = 2`, `FAIL = 3`, `WAITING = 4`.
+///
+/// Optuna has **no paused state**: a scheduler-suspended atune trial has partial
+/// results worth showing, so it maps to `RUNNING` (the state a dashboard renders
+/// as an in-progress curve) rather than `WAITING` (which shows nothing). This is
+/// the one state atune can hold that Optuna cannot represent exactly.
+pub(crate) const fn state_code(state: TrialState) -> i64 {
+    match state {
+        TrialState::Running | TrialState::Paused => 0,
+        TrialState::Complete => 1,
+        TrialState::Pruned => 2,
+        TrialState::Failed => 3,
+        TrialState::Waiting => 4,
+    }
+}
+
+/// The Optuna distribution JSON *string* for an atune distribution.
+///
+/// The result is the value Optuna stores under a trial's `distributions[name]`:
+/// itself a JSON document, embedded in the op as a string
+/// (`distribution_to_json` in Optuna). Key order inside the document is
+/// irrelevant to Optuna's reader, which reconstructs the class by keyword
+/// arguments.
+///
+/// | atune | Optuna |
+/// |---|---|
+/// | `Float { low, high, log, step }` | `FloatDistribution(low, high, log, step)` |
+/// | `Int { low, high, log, step }` | `IntDistribution(low, high, log, step)` |
+/// | `Cat { choices }` | `CategoricalDistribution(choices)` — **by label** |
+/// | `Bool` | `CategoricalDistribution([false, true])` |
+pub(crate) fn distribution_json(dist: &Distribution) -> String {
+    named_distribution(dist).to_line()
+}
+
+/// The `{"name": ..., "attributes": {...}}` object for a distribution.
+fn named_distribution(dist: &Distribution) -> Json {
+    let (name, attributes) = match dist {
+        Distribution::Float {
+            low,
+            high,
+            log,
+            step,
+        } => (
+            "FloatDistribution",
+            vec![
+                ("low".into(), Json::Float(*low)),
+                ("high".into(), Json::Float(*high)),
+                ("log".into(), Json::Bool(*log)),
+                ("step".into(), step.map_or(Json::Null, Json::Float)),
+            ],
+        ),
+        Distribution::Int {
+            low,
+            high,
+            log,
+            step,
+        } => (
+            "IntDistribution",
+            vec![
+                ("low".into(), Json::Int(*low)),
+                ("high".into(), Json::Int(*high)),
+                ("log".into(), Json::Bool(*log)),
+                ("step".into(), Json::Int(*step)),
+            ],
+        ),
+        Distribution::Cat { choices } => (
+            "CategoricalDistribution",
+            vec![(
+                "choices".into(),
+                Json::Array(
+                    choices
+                        .iter()
+                        .map(|label| Json::Str(label.clone()))
+                        .collect(),
+                ),
+            )],
+        ),
+        Distribution::Bool => (
+            "CategoricalDistribution",
+            // atune `Bool` is index 0 = false, 1 = true; Optuna's idiomatic form
+            // is a categorical over the two JSON booleans.
+            vec![(
+                "choices".into(),
+                Json::Array(vec![Json::Bool(false), Json::Bool(true)]),
+            )],
+        ),
+    };
+    Json::Object(vec![
+        ("name".into(), Json::Str(name.into())),
+        ("attributes".into(), Json::Object(attributes)),
+    ])
+}
+
+/// Optuna's internal (float) representation of a param value under `dist`.
+///
+/// Optuna stores every param as a float `param_value_internal` and recovers the
+/// external value with `distribution.to_external_repr`:
+///
+/// - `FloatDistribution`: identity — the float itself;
+/// - `IntDistribution`: `float(value)`, recovered as `int(...)`;
+/// - `CategoricalDistribution`: the **choice index** as a float, recovered as
+///   `choices[int(...)]` — i.e. the label, exactly matching atune's index model;
+/// - `Bool`: `0.0`/`1.0`, recovered as the Python booleans `False`/`True`.
+///
+/// Returns `None` only if the value's kind does not match the distribution's,
+/// which an atune-produced study never does — the caller drops such a param
+/// rather than emit an inconsistent one.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "i64 -> f64 is Optuna's own internal repr; the >2^53 loss is the \
+              framework-wide wide-integer limitation documented on `Distribution::Int`"
+)]
+pub(crate) fn internal_repr(dist: &Distribution, value: &ParamValue) -> Option<f64> {
+    match (dist, value) {
+        (Distribution::Float { .. }, ParamValue::F64(v)) => Some(*v),
+        (Distribution::Int { .. }, ParamValue::I64(v)) => Some(*v as f64),
+        (Distribution::Cat { .. }, ParamValue::Cat(index)) => Some(f64::from(*index)),
+        (Distribution::Bool, ParamValue::Bool(flag)) => Some(if *flag { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests may panic")]
+mod tests {
+    use super::{direction_code, distribution_json, internal_repr, state_code};
+    use atune_core::space::{CatChoices, Distribution, ParamValue};
+    use atune_core::study::Direction;
+    use atune_core::trial::TrialState;
+
+    #[test]
+    fn direction_and_state_codes_match_optuna() {
+        assert_eq!(direction_code(Direction::Minimize), 1);
+        assert_eq!(direction_code(Direction::Maximize), 2);
+        assert_eq!(state_code(TrialState::Running), 0);
+        assert_eq!(state_code(TrialState::Paused), 0);
+        assert_eq!(state_code(TrialState::Complete), 1);
+        assert_eq!(state_code(TrialState::Pruned), 2);
+        assert_eq!(state_code(TrialState::Failed), 3);
+        assert_eq!(state_code(TrialState::Waiting), 4);
+    }
+
+    #[test]
+    fn float_distribution_json() {
+        // Parse rather than byte-match: the exact shortest float rendering
+        // (`1e-5` vs `0.00001`) is `serde_json`'s call, and Optuna reads either.
+        let dist = Distribution::float_log(1e-5, 1e-2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&distribution_json(&dist)).unwrap();
+        assert_eq!(value["name"], "FloatDistribution");
+        assert_eq!(value["attributes"]["low"], 1e-5);
+        assert_eq!(value["attributes"]["high"], 0.01);
+        assert_eq!(value["attributes"]["log"], true);
+        assert!(value["attributes"]["step"].is_null());
+    }
+
+    #[test]
+    fn int_and_categorical_and_bool_json() {
+        let int: serde_json::Value =
+            serde_json::from_str(&distribution_json(&Distribution::int_log(1, 512).unwrap()))
+                .unwrap();
+        assert_eq!(int["name"], "IntDistribution");
+        assert_eq!(int["attributes"]["low"], 1);
+        assert_eq!(int["attributes"]["high"], 512);
+        assert_eq!(int["attributes"]["log"], true);
+        assert_eq!(int["attributes"]["step"], 1);
+
+        let cat = Distribution::cat(CatChoices::new(["adam", "sgd"]).unwrap());
+        let cat: serde_json::Value = serde_json::from_str(&distribution_json(&cat)).unwrap();
+        assert_eq!(cat["name"], "CategoricalDistribution");
+        assert_eq!(
+            cat["attributes"]["choices"],
+            serde_json::json!(["adam", "sgd"])
+        );
+
+        let boolean: serde_json::Value =
+            serde_json::from_str(&distribution_json(&Distribution::Bool)).unwrap();
+        assert_eq!(
+            boolean["attributes"]["choices"],
+            serde_json::json!([false, true])
+        );
+    }
+
+    #[test]
+    fn internal_repr_matches_optuna_to_internal_repr() {
+        let float = Distribution::float(0.0, 1.0).unwrap();
+        assert_eq!(internal_repr(&float, &ParamValue::F64(0.25)), Some(0.25));
+
+        let int = Distribution::int(1, 10).unwrap();
+        assert_eq!(internal_repr(&int, &ParamValue::I64(7)), Some(7.0));
+
+        let cat = Distribution::cat(CatChoices::new(["a", "b", "c"]).unwrap());
+        assert_eq!(internal_repr(&cat, &ParamValue::Cat(2)), Some(2.0));
+
+        assert_eq!(
+            internal_repr(&Distribution::Bool, &ParamValue::Bool(true)),
+            Some(1.0)
+        );
+        assert_eq!(
+            internal_repr(&Distribution::Bool, &ParamValue::Bool(false)),
+            Some(0.0)
+        );
+
+        // A kind mismatch is dropped, never mis-encoded.
+        assert_eq!(internal_repr(&float, &ParamValue::I64(1)), None);
+    }
+}

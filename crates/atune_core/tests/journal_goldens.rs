@@ -27,9 +27,9 @@
 //!
 //! # Regenerating the golden
 //!
-//! The golden lives at `tests/goldens/journal_full_study_v1.jsonl`. When a
-//! **deliberate** format change lands (which is a breaking change requiring a
-//! `FORMAT_VERSION` bump),
+//! The current golden lives at `tests/goldens/journal_full_study_v2.jsonl`
+//! (format v2, the multi-seed protocol). When a **deliberate** format change
+//! lands (which is a breaking change requiring a `FORMAT_VERSION` bump),
 //! regenerate it with:
 //!
 //! ```text
@@ -39,6 +39,17 @@
 //! then read the diff to confirm the change is the one you intended before
 //! committing the new golden. A regeneration is never automatic: without the
 //! environment variable this test only ever *compares*.
+//!
+//! # Backward compatibility
+//!
+//! The previous-format golden `tests/goldens/journal_full_study_v1.jsonl` is
+//! **kept, unchanged**, as a compatibility fixture:
+//! [`a_v1_journal_opens_under_the_v2_reader`] replays it through this build to
+//! prove a v1 journal still opens under the v2 reader, with every trial reading
+//! back as a single implicit replicate (an empty fan). The v2 golden's *only*
+//! byte difference from it is the header's `format` field — the record grammar
+//! did not change (a replicate fan rides the existing `put-state` op), so a
+//! fan-free study serializes identically at both versions.
 
 #![allow(
     clippy::unwrap_used,
@@ -51,6 +62,7 @@
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, WorkerId};
+use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::storage::{Durability, JournalOptions, JournalStorage, Scope, StateBlob, Storage};
 use atune_core::study::{Direction, StudyConfig};
@@ -61,12 +73,22 @@ use std::sync::Arc;
 /// The placeholder the volatile `atune` version string is normalised to.
 const VERSION_PLACEHOLDER: &str = "0.0.0-GOLDEN";
 
-/// The committed golden, relative to the crate manifest.
+/// The committed golden (current on-disk format), relative to the crate
+/// manifest.
 fn golden_path() -> PathBuf {
+    goldens_dir().join("journal_full_study_v2.jsonl")
+}
+
+/// The previous-format compatibility fixture, kept verbatim.
+fn v1_golden_path() -> PathBuf {
+    goldens_dir().join("journal_full_study_v1.jsonl")
+}
+
+/// The goldens directory.
+fn goldens_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("goldens")
-        .join("journal_full_study_v1.jsonl")
 }
 
 /// A self-cleaning unique temp directory (the crate takes no `tempfile` dep).
@@ -310,6 +332,9 @@ fn the_golden_is_a_replayable_journal() {
     assert_eq!(cfg.name(), "golden");
     assert_eq!(cfg.seed(), 0x00A7);
     assert_eq!(cfg.directions().len(), 2);
+    // The golden study is fan-free, so its config carries (and its bytes omit)
+    // the single-seed default protocol.
+    assert_eq!(cfg.seed_protocol(), SeedProtocol::new());
 
     let (deltas, _) = resumed
         .sync(study, atune_core::storage::Cursor::BEGIN)
@@ -359,4 +384,52 @@ fn the_build_is_reproducible_byte_for_byte() {
         a, b,
         "two runs of the same seeded study must be byte-identical"
     );
+}
+
+/// A v1 journal — written before the multi-seed protocol existed — still opens
+/// under this (v2) build and replays to the same study, with every trial reading
+/// back as a single implicit replicate (an empty fan). This is the on-disk
+/// backward-compatibility promise of the `FORMAT_VERSION` 1 -> 2 bump.
+#[test]
+fn a_v1_journal_opens_under_the_v2_reader() {
+    // Copy the committed v1 fixture into a temp dir, so nothing in the source
+    // tree is touched, and replay it read-only.
+    let dir = TempDir::new("v1-compat");
+    let path = dir.join("v1.jsonl");
+    std::fs::copy(v1_golden_path(), &path).expect("copy the v1 fixture");
+    // The header still says format:1; the v2 reader accepts anything it
+    // understands (<= FORMAT_VERSION), so opening must succeed.
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"format\":1"),
+        "the fixture must be a v1 journal"
+    );
+
+    let resumed = JournalStorage::open_read_only(&path).expect("a v1 journal must open under v2");
+    let study = StudyId::new(0);
+    let cfg = resumed.study_config(study).unwrap();
+    assert_eq!(cfg.name(), "golden");
+    assert_eq!(cfg.seed(), 0x00A7);
+    // A v1 config has no `seed_protocol` field at all; `#[serde(default)]` fills
+    // it with the single-seed default — exactly the fan-free behaviour.
+    assert_eq!(
+        cfg.seed_protocol(),
+        SeedProtocol::new(),
+        "a v1 journal reads back as the single-seed default protocol"
+    );
+
+    let (deltas, _) = resumed
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(deltas.len(), 5, "the five trials replay");
+    for delta in &deltas {
+        assert!(
+            delta.trial.replicates.is_empty(),
+            "a v1 trial reads back as a single implicit replicate (an empty fan)"
+        );
+    }
+    // The v1 sampler state blob still reads back too.
+    let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
+    assert!(blob.is("tpe", 1));
 }

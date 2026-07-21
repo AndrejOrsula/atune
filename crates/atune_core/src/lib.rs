@@ -31,6 +31,7 @@
 //! | [`error`] | [`Error`], [`Result`], the `TrialPruned` sentinel |
 //! | [`id`] | identifiers, including the determinism-critical [`TrialNumber`](id::TrialNumber) |
 //! | [`seed`] | the stable seed-derivation function and the pinned RNG |
+//! | [`seed_protocol`] | the RL multi-seed protocol: fans, paired CRN seeds, aggregation |
 //! | [`clock`] | injected time; no `std::time` anywhere else |
 //! | [`space`] | values, distributions, the single transform layer, schemas |
 //! | [`trial`] | trial state machine, snapshots, deltas |
@@ -69,15 +70,19 @@
 //!
 //! # Status
 //!
-//! Implemented so far: the leaf model — errors, ids, seeds,
-//! clocks, spaces, trials, study configuration and
-//! [`StudyView`](study::StudyView) — is complete, as are the reference
-//! implementations of the four seams ([`MemStorage`](storage::MemStorage),
-//! [`Random`](sampler::Random), [`Grid`](sampler::Grid),
-//! [`NopScheduler`](scheduler::NopScheduler)) and the study loop
-//! ([`Study`](study::Study), ask/tell, [`TrialCtx`](objective::TrialCtx),
-//! `optimize`). The curated public facade, the worked example and the
-//! remaining milestones follow.
+//! Implemented so far: the RL-first core includes the leaf model
+//! (errors, ids, seeds, clocks, spaces, trials, study config,
+//! [`StudyView`](study::StudyView)); the reference storage backends
+//! ([`MemStorage`](storage::MemStorage) and the flagship
+//! [`JournalStorage`](storage::JournalStorage)); the samplers
+//! [`sampler::Random`]/[`sampler::Grid`]/[`sampler::Tpe`]/[`sampler::Qmc`];
+//! the schedulers [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
+//! [`scheduler::HyperbandPruner`] and the
+//! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers (plus
+//! [`scheduler::NopScheduler`]); the study loop ([`study::Study`], ask/tell,
+//! [`objective::TrialCtx`], `optimize`); the [`Subprocess`](exec) executor; and
+//! the multi-seed protocol [`seed_protocol::SeedProtocol`] (CRN fans,
+//! aggregation, tune/test split).
 
 pub mod clock;
 pub mod error;
@@ -92,6 +97,7 @@ pub mod objective;
 pub mod sampler;
 pub mod scheduler;
 pub mod seed;
+pub mod seed_protocol;
 pub mod space;
 pub mod storage;
 pub mod study;
@@ -113,6 +119,9 @@ pub mod prelude {
     pub use crate::sampler::{Sampler, SamplerState};
     pub use crate::scheduler::{Command, Decision, Scheduler, SchedulerState};
     pub use crate::seed::{Stream, rng_for, rng_from_seed, seed_for};
+    pub use crate::seed_protocol::{
+        Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol,
+    };
     pub use crate::space::{
         Assignment, CatChoices, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema,
     };
