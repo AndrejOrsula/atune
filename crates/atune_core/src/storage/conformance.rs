@@ -1631,6 +1631,8 @@ pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn S
                 // A diverging replicate: +inf must survive, not become null.
                 values: vec![f64::INFINITY],
                 intermediates: vec![(1, vec![0.5]), (2, vec![0.4])],
+                // A per-seed constraint vector rides the fan too.
+                constraints: vec![0.75],
             },
         ],
         test: vec![ReplicateResult::new(0, 0x9999, vec![0.30])],
@@ -1669,10 +1671,13 @@ pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn S
     );
     expect_true(
         CHECK,
-        "every tune and test replicate round-trips, non-finite values included",
+        "every tune and test replicate round-trips, non-finite values and per-seed constraints \
+         included",
         back == fan
             && back.tune[1].values[0] == f64::INFINITY
             && back.tune[1].intermediates.len() == 2
+            && back.tune[1].constraints == vec![0.75]
+            && back.tune[0].constraints.is_empty()
             && back.test.len() == 1,
         &format!("stored {fan:?}, read {back:?}"),
     );

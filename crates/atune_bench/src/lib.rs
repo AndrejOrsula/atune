@@ -91,12 +91,35 @@
 //! integration test states the same way: win-rates over 32 seeds, thresholds from
 //! a measured 64-seed sweep, and the honest comparison against TPE recorded
 //! whichever way it falls.
+//!
+//! # The NSGA-II oracle
+//!
+//! A seventh surface guards [`Nsga2`](atune_core::sampler::Nsga2), the
+//! **multi-objective** sampler — and it is the one whose *quality* is a different
+//! shape from every other oracle here. A multi-objective study has no best value
+//! ([`StudyView::best`](atune_core::study::StudyView::best) answers `None` on
+//! purpose), so there is no best-so-far [`Curve`] to compare: quality is
+//! **front** quality, and a front is good along three separable axes —
+//! *coverage* (hypervolume), *convergence* (distance to the analytically known
+//! true front) and *diversity* (is it spread, or one point cloned). [`nsga2_bench`]
+//! builds four problems with knowable answers (ZDT1, the concave ZDT2, the
+//! three-objective DTLZ2 and Deb's constrained CONSTR) and measures all three
+//! axes; [`CrowdlessNsga2`] — NSGA-II with **crowding distance deleted**, the same
+//! operators and the same RNG stream otherwise — is the regression sentinel that
+//! proves the diversity axis bites, since a hypervolume-only gate cannot see the
+//! difference. The `nsga2_oracle` integration test states every claim as a
+//! win-rate over 32 seeds with thresholds from a measured 64-seed sweep, and
+//! records the honest comparisons (including the ones NSGA-II loses).
+//!
+//! [`Curve`]: crate::problem::Curve
 
 pub mod cmaes_bench;
+pub mod crowdless_nsga2;
 pub mod dehb_bench;
 pub mod harness;
 pub mod isotropic_es;
 pub mod kurobako;
+pub mod nsga2_bench;
 pub mod pbt_bench;
 pub mod problem;
 pub mod sampler;
@@ -106,11 +129,16 @@ pub mod synthetic;
 pub use cmaes_bench::{
     CONDITION, Landscape, RunReport, Searcher, rayleigh, run as run_landscape, run_cmaes,
 };
+pub use crowdless_nsga2::CrowdlessNsga2;
 pub use dehb_bench::{
     DeKnobs, MfReport, MultiFidelity, run_dehb, run_full_fidelity, run_on_ladder,
 };
 pub use harness::optimize;
 pub use isotropic_es::IsotropicEs;
+pub use nsga2_bench::{
+    MoProblem, MoReport, MoSearcher, POPULATION, run as run_multi_objective,
+    run_with_population as run_multi_objective_with_population,
+};
 pub use pbt_bench::{Member, PbtReport, ScheduleProblem, random_search_best, run_pbt, tuned_pbt};
 pub use problem::{Curve, Problem};
 pub use sampler::SamplerKind;

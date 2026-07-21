@@ -13,6 +13,7 @@ use crate::checkpoint::{
     CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
 };
 use crate::error::{Error, Result};
+use crate::pareto::constraint::{constraint_blob, constraint_scope};
 use crate::scheduler::Decision;
 use crate::seed::{Stream, seed_for};
 use crate::space::{Distribution, ParamValue, Scale};
@@ -340,11 +341,26 @@ impl<'a> TrialCtx<'a> {
     /// [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints). A
     /// study that never calls this writes no checkpoint state.
     ///
+    /// # It is a no-op on a read-only replay
+    ///
+    /// Like [`record_constraints`](TrialCtx::record_constraints), and for the
+    /// same reason: the held-out re-evaluation stage
+    /// ([`Study::reevaluate`](crate::study::Study::reevaluate)) replays a
+    /// **finished** trial's configuration under the test seeds, and a finished
+    /// trial is immutable. A reference recorded there would replace the trial's
+    /// most advanced tune-stage checkpoint, so a later
+    /// [`Fork`](crate::scheduler::Decision::Fork) of that trial would resume from
+    /// a *test-seed* run. A **resumed** trial is not affected — it is live, and
+    /// records normally.
+    ///
     /// # Errors
     ///
     /// [`Error::Storage`] if the reference cannot be written or an existing one
     /// cannot be decoded.
     pub fn record_checkpoint(&mut self, step: u64, reference: impl Into<String>) -> Result<()> {
+        if self.run.trial_is_immutable() {
+            return Ok(());
+        }
         let scope = checkpoint_scope(self.run.study, self.meta.id);
         let mut checkpoints = match self.run.storage.get_state(scope.clone())? {
             Some(blob) if blob.is(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION) => {
@@ -357,6 +373,125 @@ impl<'a> TrialCtx<'a> {
         self.run.storage.put_state(scope, blob)
     }
 
+    /// Records this trial's **constraint values** — the feasibility-first
+    /// side-channel.
+    ///
+    /// **`≤ 0` is satisfied, `> 0` is violated** (Optuna's convention, so a
+    /// constraint function ported from there keeps its sign). The magnitude
+    /// matters: it is what ranks two infeasible configurations against each
+    /// other, driving an infeasible population back toward the feasible region
+    /// rather than leaving it to drift.
+    ///
+    /// A multi-objective sampler ([`Nsga2`](crate::sampler::Nsga2)) then ranks by
+    /// [`constrained_dominates`](crate::pareto::constrained_dominates) — a
+    /// feasible solution beats an infeasible one whatever their objectives say —
+    /// and
+    /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports the
+    /// **feasible** front. A study whose trials never call this is ranked by
+    /// plain Pareto dominance and writes no constraint state at all.
+    ///
+    /// The values are kept as **typed state**
+    /// ([`Scope::Named`](crate::storage::Scope::Named), keyed by the trial —
+    /// never an extra objective column and never a new storage operation, see
+    /// [`pareto::constraint`](crate::pareto::constraint)), so they survive a
+    /// resume, are readable through
+    /// [`Study::trial_constraints`](crate::study::Study::trial_constraints), and
+    /// reach the sampler through
+    /// [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints).
+    /// Calling it twice **within one evaluation** replaces the previous values.
+    ///
+    /// # A multi-seed fan records one vector per replicate
+    ///
+    /// Under a [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan the
+    /// objective runs `k` times for one trial, so this is called once per
+    /// replicate and the calls do **not** overwrite each other. Each replicate's
+    /// vector is kept on its
+    /// [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints)
+    /// — exactly where its per-seed objective values are kept — and the trial
+    /// carries their componentwise **worst**
+    /// ([`worst_constraints`](crate::pareto::worst_constraints)), because a
+    /// configuration counts as feasible only if it is feasible under **every**
+    /// seed. A configuration that satisfies its constraints on two replicates and
+    /// violates them on the third is therefore ranked infeasible, which is the
+    /// conservative reading and the only one that makes the fan's aggregate
+    /// objective trustworthy.
+    ///
+    /// # It is a no-op on a read-only replay
+    ///
+    /// [`Study::reevaluate`](crate::study::Study::reevaluate) replays a
+    /// **finished** trial's fixed configuration under the held-out test seeds. A
+    /// finished trial is immutable, so that
+    /// context resolves parameters without writing them — and this method
+    /// likewise records nothing and returns `Ok(())`. Its arguments are still
+    /// validated, so a non-finite value is still an error wherever it is called.
+    /// Without the gate the test stage would overwrite the trial's *tune-stage*
+    /// constraints with the last test replicate's, silently changing which trials
+    /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports.
+    ///
+    /// A **resumed** trial is deliberately *not* covered: it is live rather than
+    /// finished (only its parameters are settled), so it records its constraints
+    /// exactly as any other running trial does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] if any value is **non-finite**: a `NaN` constraint
+    /// is a constraint that could not be evaluated, and a `±∞` one cannot
+    /// survive the JSON state blob (it round-trips as `null`), so both are
+    /// refused at the source rather than silently changing meaning later.
+    /// [`Error::Storage`] if the values cannot be written.
+    ///
+    /// ```
+    /// # use atune_core::prelude::*;
+    /// # use atune_core::study::{Budget, Study};
+    /// # use std::sync::Arc;
+    /// # let study = Study::builder()
+    /// #     .clock(Arc::new(ManualClock::new(0)))
+    /// #     .budget(Budget::trials(1))
+    /// #     .create(StudyConfig::new("constrained"))?;
+    /// study.optimize(|ctx| {
+    ///     let x = ctx.suggest_f64("x", 0.0..=10.0, Scale::Linear)?;
+    ///     // "x must be at most 4": satisfied while x - 4 <= 0.
+    ///     ctx.record_constraints(&[x - 4.0])?;
+    ///     Ok(x.into())
+    /// })?;
+    /// # Ok::<(), atune_core::Error>(())
+    /// ```
+    pub fn record_constraints(&mut self, values: &[f64]) -> Result<()> {
+        if let Some(bad) = values.iter().find(|value| !value.is_finite()) {
+            return Err(Error::OutOfRange {
+                param: "constraints".into(),
+                detail: format!(
+                    "a constraint value must be finite, got {bad}: a NaN is a constraint that \
+                     could not be evaluated and an infinity cannot survive the state blob"
+                ),
+            });
+        }
+        // A replay of a finished trial must not touch it — the same rule
+        // `suggest` follows for parameters, applied to the side-table this
+        // method writes.
+        if self.run.trial_is_immutable() {
+            return Ok(());
+        }
+        // Inside a fan the values belong to *this replicate*, not to the shared
+        // trial: the study loop drains them per replicate and stores their
+        // componentwise worst as the trial's own vector.
+        if let Some(fan) = self.run.fan.as_mut() {
+            fan.constraints = Some(values.to_vec());
+            self.run
+                .constraints_recorded
+                .store(true, core::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
+        let scope = constraint_scope(self.run.study, self.meta.id);
+        self.run
+            .storage
+            .put_state(scope, constraint_blob(values.to_vec())?)?;
+        self.run
+            .constraints_recorded
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Begins a replicate: routes the objective's seed and captured reports to
     /// this replicate. Study-loop internal.
     pub(crate) fn begin_replicate(&mut self, replicate: u32, seed: u64) {
@@ -364,6 +499,7 @@ impl<'a> TrialCtx<'a> {
             replicate,
             seed,
             captured: Vec::new(),
+            constraints: None,
         });
         // A replicate is a fresh evaluation: it must not inherit a prior
         // replicate's prune signal.
@@ -377,6 +513,12 @@ impl<'a> TrialCtx<'a> {
             .as_mut()
             .map(|fan| core::mem::take(&mut fan.captured))
             .unwrap_or_default()
+    }
+
+    /// Takes the constraint values this replicate recorded, if any.
+    /// Study-loop internal.
+    pub(crate) fn take_replicate_constraints(&mut self) -> Option<Vec<f64>> {
+        self.run.fan.as_mut().and_then(|fan| fan.constraints.take())
     }
 
     /// Suggests a float in `range`.
@@ -505,7 +647,7 @@ impl<'a> TrialCtx<'a> {
         // The re-evaluation stage replays a finished trial's fixed configuration
         // and must not write to that immutable record, so a read-only context
         // resolves the value without persisting it.
-        if !already_persisted && !self.run.readonly_params {
+        if !already_persisted && !self.run.params_are_settled() {
             self.run
                 .storage
                 .write_params(self.meta.id, &[(name.to_owned(), dist.clone(), value)])?;

@@ -196,6 +196,32 @@ pub struct FrozenTrial {
     /// replicate (an empty fan).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replicates: Vec<ReplicateResult>,
+    /// The typed constraint values the trial recorded, if any
+    /// (the typed side tables).
+    ///
+    /// **`≤ 0` is satisfied, `> 0` is violated** — the convention the whole
+    /// feasibility-first machinery rests on
+    /// ([`pareto::constraint`](crate::pareto::constraint)). An objective records
+    /// them with
+    /// [`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints);
+    /// [`Nsga2`](crate::sampler::Nsga2) ranks with them through
+    /// [`constrained_dominates`](crate::pareto::constrained_dominates), so a
+    /// feasible trial outranks an infeasible one whatever their objectives say.
+    ///
+    /// **The authoritative values live in a per-trial state blob**, exactly as
+    /// the replicate fan does and for the same reason — the frozen
+    /// [`Storage`](crate::storage::Storage) trait has no method to write them
+    /// onto the record — so this field is **empty** on a snapshot read straight
+    /// from storage. The study loop fills it on the finishing trial before
+    /// [`after_trial`](crate::sampler::Sampler::after_trial), which is the
+    /// sampler's channel, and
+    /// [`Study::trial_constraints`](crate::study::Study::trial_constraints) /
+    /// [`Study::pareto_front`](crate::study::Study::pareto_front) fill it on
+    /// demand for a reader. It round-trips through serde and defaults to empty,
+    /// so a trial written before constraints existed reads back as one that
+    /// declared none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<f64>,
 }
 
 impl FrozenTrial {
@@ -219,6 +245,7 @@ impl FrozenTrial {
             worker: None,
             parent: None,
             replicates: Vec::new(),
+            constraints: Vec::new(),
         }
     }
 
@@ -260,6 +287,20 @@ impl FrozenTrial {
                     .map(|(_, values)| values.as_slice())
             }),
             _ => None,
+        }
+    }
+
+    /// The trial's constraint values as the [`pareto`](crate::pareto)
+    /// comparison layer wants them: `None` when the trial declared none.
+    ///
+    /// An empty list is *not* a declaration — see
+    /// [`Point::new`](crate::pareto::Point::new).
+    #[must_use]
+    pub fn declared_constraints(&self) -> Option<&[f64]> {
+        if self.constraints.is_empty() {
+            None
+        } else {
+            Some(&self.constraints)
         }
     }
 

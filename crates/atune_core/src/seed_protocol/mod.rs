@@ -454,10 +454,21 @@ pub struct ReplicateResult {
         with = "json_safe::steps"
     )]
     pub intermediates: Vec<(u64, Vec<f64>)>,
+    /// The constraint values **this replicate** recorded
+    /// ([`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints)),
+    /// empty unless it recorded any.
+    ///
+    /// Kept per replicate for the same reason [`values`](ReplicateResult::values)
+    /// is: aggregation must not lose the per-seed evidence. The trial-level
+    /// vector the sampler and the Pareto front rank by is their componentwise
+    /// worst ([`worst_constraints`](crate::pareto::worst_constraints)) — a
+    /// configuration is feasible only if it is feasible on **every** seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<f64>,
 }
 
 impl ReplicateResult {
-    /// A replicate result with no intermediate reports.
+    /// A replicate result with no intermediate reports and no constraints.
     #[must_use]
     pub const fn new(replicate: u32, seed: u64, values: Vec<f64>) -> Self {
         Self {
@@ -465,6 +476,7 @@ impl ReplicateResult {
             seed,
             values,
             intermediates: Vec::new(),
+            constraints: Vec::new(),
         }
     }
 
@@ -807,6 +819,7 @@ mod tests {
                 seed: 222,
                 values: vec![f64::INFINITY, f64::NEG_INFINITY],
                 intermediates: vec![(1, vec![0.9]), (2, vec![f64::NAN])],
+                constraints: vec![-1.5, 0.25],
             },
         ]);
         let blob = StateBlob::encode(super::FAN_BLOB_KIND, super::FAN_BLOB_VERSION, &fan).unwrap();
@@ -816,6 +829,10 @@ mod tests {
         assert_eq!(back.tune[1].values[0], f64::INFINITY);
         assert_eq!(back.tune[1].values[1], f64::NEG_INFINITY);
         assert!(back.tune[1].intermediates[1].1[0].is_nan());
+        // Per-replicate constraints ride the same blob and are omitted entirely
+        // when a replicate recorded none.
+        assert!(back.tune[0].constraints.is_empty());
+        assert_eq!(back.tune[1].constraints, vec![-1.5, 0.25]);
     }
 
     #[test]

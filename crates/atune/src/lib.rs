@@ -67,7 +67,7 @@
 //! |---|---|
 //! | [`prelude`] | what writing an *objective* needs, and nothing else |
 //! | crate root | the same handful of names, for callers who dislike glob imports |
-//! | [`clock`], [`error`], [`id`], [`objective`], [`sampler`], [`scheduler`], [`seed`], [`space`], [`storage`], [`study`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
+//! | [`clock`], [`error`], [`id`], [`objective`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`space`], [`storage`], [`study`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
 //! | [`atune_core`] | the escape hatch — everything, uncurated |
 //!
 //! A few `atune_core` items are deliberately **not** re-exported, because they
@@ -111,16 +111,17 @@
 //! the domain model; [`MemStorage`] and the flagship
 //! [`JournalStorage`](storage::JournalStorage) (resume-by-replay, shared-fs
 //! safe); the [`Random`], [`Grid`], [`Tpe`], [`Qmc`], the stateful
-//! differential-evolution-Hyperband [`Dehb`] and (behind the `cmaes`
-//! feature) the in-house `Cmaes` samplers; the
+//! differential-evolution-Hyperband [`Dehb`], (behind the `cmaes`
+//! feature) the in-house `Cmaes` and the multi-objective [`Nsga2`]
+//! samplers with the [`pareto`] comparison layer; the
 //! [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
 //! [`scheduler::HyperbandPruner`] schedulers and the
 //! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
 //! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
 //! `#[derive(Space)]` and the string DSL; the ask/tell study loop and
 //! subprocess executor; and the `run`/`ask`/`tell`/`best`/`trials`/`export`/
-//! `top`/`report` CLI with `optuna-compat` export. Planned work includes NSGA-II +
-//! Pareto and the sqlite backend. The public API may still evolve.
+//! `top`/`report` CLI with `optuna-compat` export. Planned work includes the sqlite
+//! backend. The public API may still evolve.
 
 pub use atune_core;
 
@@ -128,7 +129,7 @@ pub use atune_core;
 // callers who prefer `atune::Study` to a glob import. Anything larger belongs
 // in a module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-pub use atune_core::sampler::{Dehb, Grid, Qmc, Random, Sampler, Tpe};
+pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{
     AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt, Scheduler,
     WilcoxonPruner,
@@ -202,7 +203,7 @@ pub mod prelude {
 
     pub use crate::{Error, Result};
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-    pub use atune_core::sampler::{Dehb, Grid, Qmc, Random, Sampler, Tpe};
+    pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{
         AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt, Scheduler,
         WilcoxonPruner,
@@ -248,8 +249,10 @@ pub mod sampler {
     #[cfg(feature = "cmaes")]
     pub use crate::cmaes::Cmaes;
     pub use atune_core::sampler::{
-        DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_FACTOR, Dehb, Grid, MAX_TOTAL_POP_SIZE, Qmc,
-        Random, Sampler, SamplerState, Tpe, dehb,
+        DEFAULT_CROSSOVER_ETA, DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_ETA,
+        DEFAULT_MUTATION_FACTOR, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB, Dehb, Grid,
+        MAX_POPULATION_SIZE, MAX_TOTAL_POP_SIZE, MIN_POPULATION_SIZE, Nsga2, Qmc, Random, Sampler,
+        SamplerState, Tpe, dehb, nsga2,
     };
 }
 
@@ -301,6 +304,29 @@ pub mod space {
     pub use atune_core::space::{
         Assignment, CatChoices, Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema,
         ValueKind,
+    };
+}
+
+/// Multi-objective comparison: Pareto dominance, fronts, crowding distance,
+/// typed constraints and hypervolume.
+///
+/// The layer [`Nsga2`] ranks with, and the answer to the question
+/// [`StudyView::best`](study::StudyView::best) deliberately refuses for a
+/// multi-objective study — read the front with
+/// [`Study::pareto_front`](study::Study::pareto_front). Constraints are
+/// **feasibility-first** (`≤ 0` satisfied, `> 0` violated) and are recorded as
+/// typed state with
+/// [`TrialCtx::record_constraints`](objective::TrialCtx::record_constraints); a
+/// multi-seed trial carries the componentwise worst of its replicates'
+/// ([`worst_constraints`](pareto::worst_constraints)), so "feasible" means
+/// feasible on every seed.
+pub mod pareto {
+    pub use atune_core::pareto::constraint;
+    pub use atune_core::pareto::{
+        CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, MAX_EXACT_HYPERVOLUME_DIM, Point,
+        TrialConstraints, constrained_dominates, constraint_scope, crowding_distance, dominates,
+        fast_non_dominated_sort, hypervolume, is_feasible, nadir_point, non_domination_ranks,
+        pareto_front_indices, total_violation, worst_constraints,
     };
 }
 

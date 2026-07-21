@@ -33,6 +33,7 @@
 //! | [`Qmc`] | a low-discrepancy Sobol point, filling space evenly | the trial number | strongest (stateless) |
 //! | [`Tpe`] | the point a learned density ratio prefers | the history it is shown | single-worker + replay |
 //! | [`Dehb`] | a differential-evolution child of a per-fidelity population | the DE state it carries | single-worker + replay |
+//! | [`Nsga2`] | a crossover-and-mutation child of a Pareto-ranked population | the population it carries | single-worker + replay |
 //!
 //! [`Random`], [`Grid`] and [`Qmc`] are **stateless**: their draw is a pure
 //! function of the trial number and the space, so they carry the strongest
@@ -57,20 +58,32 @@
 //! study reopened from storage continues with the exact populations it left.
 //! Like [`Tpe`] it is single-worker deterministic and parallel-replayable.
 //!
+//! [`Nsga2`] is the **multi-objective** sampler: it carries a Pareto-ranked
+//! population, ranks it by non-domination and crowding distance
+//! ([`pareto`](crate::pareto)), and answers the question
+//! [`StudyView::best`](crate::study::StudyView::best) deliberately refuses for a
+//! multi-objective study. Like [`Dehb`] it is stateful, single-worker
+//! deterministic and parallel-replayable.
+//!
 //! # Status
 //!
 //! The trait is frozen. Besides `Random` and `Grid`, this module provides the
 //! history-dependent [`Tpe`], the quasi-random [`Qmc`] and the
-//! stateful [`Dehb`].
+//! stateful [`Dehb`], plus the multi-objective [`Nsga2`].
 
 pub mod dehb;
 mod grid;
+pub mod nsga2;
 mod qmc;
 mod random;
 mod tpe;
 
 pub use dehb::{DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_FACTOR, Dehb, MAX_TOTAL_POP_SIZE};
 pub use grid::Grid;
+pub use nsga2::{
+    DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB,
+    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2,
+};
 pub use qmc::{Qmc, SOBOL_DIMENSIONS};
 pub use random::Random;
 pub use tpe::Tpe;

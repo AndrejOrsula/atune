@@ -88,15 +88,64 @@ pub(crate) struct TrialRuntime<'a> {
     /// trial (whose intermediate stream is a fan of `k` runs, not one). `None`
     /// is the ordinary single-evaluation path, byte-for-byte unchanged.
     pub(crate) fan: Option<FanContext>,
-    /// When `true`, `suggest` resolves parameters without writing them to
-    /// storage.
+    /// Set by the study the first time **any** trial of it records constraint
+    /// values.
     ///
-    /// The final re-evaluation stage re-runs the objective against an
-    /// already-finished trial's fixed configuration; that trial is immutable, so
-    /// its parameters must be *read* (replayed from `fixed`) without any
-    /// `write_params`. It is `false` on every ordinary trial, so the normal path
-    /// still persists exactly one batch per trial.
-    pub(crate) readonly_params: bool,
+    /// The gate that keeps constrained studies free for everybody else: the
+    /// study loop only reads a finishing trial's constraint blob when this says
+    /// one may exist, so an ordinary study pays no extra storage read per trial
+    /// (the same shape as the `protocol.fans()` gate on the replicate fan). It
+    /// is a `&AtomicBool` because a context is handed out per trial while the
+    /// flag belongs to the study, and several worker threads may set it at once.
+    pub(crate) constraints_recorded: &'a std::sync::atomic::AtomicBool,
+    /// What this context is allowed to record about its trial.
+    pub(crate) writes: WriteScope,
+}
+
+/// How much of a trial a running context may write.
+///
+/// Three states rather than two independent flags, because two of the three
+/// combinations are meaningful and the fourth is not: a context either owns its
+/// trial completely, owns everything *except* the already-settled parameters, or
+/// owns nothing at all. Conflating the last two — the shape a first attempt at
+/// this took — silently stops a **resumed** trial from recording its constraints
+/// and its checkpoint, which it must be able to do: it is a live trial that has
+/// not recorded them yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteScope {
+    /// An ordinary trial: everything it records is persisted.
+    Full,
+    /// A **resumed** trial: its parameters were written when it was first asked,
+    /// so `suggest` replays them from `fixed` without a redundant
+    /// `write_params`. Everything else — intermediate reports, constraints,
+    /// checkpoints — is recorded normally.
+    ParamsSettled,
+    /// A replay of a **finished** trial: nothing may be written onto it.
+    ///
+    /// Set only by the held-out re-evaluation stage
+    /// ([`Study::reevaluate`](crate::study::Study::reevaluate)), which re-runs
+    /// the objective over an already-finished trial's fixed configuration under
+    /// the test seeds. Finished trials are immutable, so
+    /// [`record_constraints`](crate::objective::TrialCtx::record_constraints) and
+    /// [`record_checkpoint`](crate::objective::TrialCtx::record_checkpoint) are
+    /// no-ops there: a test replicate that overwrote the trial's tune-stage
+    /// constraints would change which trials
+    /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports, and one
+    /// that overwrote its checkpoint reference would point a later fork at a
+    /// **test-seed** run directory.
+    FinishedReplay,
+}
+
+impl TrialRuntime<'_> {
+    /// Whether `suggest` must resolve a parameter without persisting it.
+    pub(crate) const fn params_are_settled(&self) -> bool {
+        !matches!(self.writes, WriteScope::Full)
+    }
+
+    /// Whether nothing at all may be recorded onto this trial.
+    pub(crate) const fn trial_is_immutable(&self) -> bool {
+        matches!(self.writes, WriteScope::FinishedReplay)
+    }
 }
 
 /// The live state of one replicate while a multi-seed fan is being evaluated.
@@ -112,6 +161,17 @@ pub(crate) struct FanContext {
     pub(crate) seed: u64,
     /// Intermediate reports captured during this replicate, keyed by step.
     pub(crate) captured: Vec<(u64, Vec<f64>)>,
+    /// The constraint values *this replicate* recorded, if it recorded any.
+    ///
+    /// Captured per replicate for the same reason `captured` is: the trial's one
+    /// constraint slot is shared by all `k` runs, so writing each replicate's
+    /// values straight to it would leave the trial carrying whichever replicate
+    /// happened to run last — and a configuration that violated on two seeds out
+    /// of three would be ranked feasible. The study loop drains this after each
+    /// replicate and stores the componentwise worst
+    /// ([`worst_constraints`](crate::pareto::worst_constraints)) as the trial's
+    /// values, keeping the per-replicate vectors on the fan.
+    pub(crate) constraints: Option<Vec<f64>>,
 }
 
 /// A [`Fork`](crate::scheduler::Decision::Fork) a scheduler requested while a

@@ -14,6 +14,10 @@ use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::objective::{Objective, Outcome, TrialCtx};
+use crate::pareto::constraint::{
+    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_blob,
+    constraint_scope, worst_constraints,
+};
 use crate::sampler::{Random, Sampler};
 use crate::scheduler::{Command, NopScheduler, Scheduler};
 use crate::seed_protocol::{
@@ -22,7 +26,7 @@ use crate::seed_protocol::{
 };
 use crate::space::{Assignment, ParamValue, SpaceSchema};
 use crate::storage::{Scope, StateBlob, Storage};
-use crate::study::runtime::{ForkRequest, TrialRuntime, sole_value};
+use crate::study::runtime::{ForkRequest, TrialRuntime, WriteScope, sole_value};
 use crate::study::{Budget, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
@@ -248,6 +252,15 @@ pub struct Study {
     resume_queue: Mutex<VecDeque<TrialId>>,
     /// Trial slots this handle has claimed, for the `max_trials` budget.
     reserved: AtomicU64,
+    /// Whether any trial of this handle has recorded constraint values.
+    ///
+    /// The gate on the per-trial constraint read in [`finish`](Study::finish):
+    /// an unconstrained study never records one, so it never pays for the
+    /// lookup — the same shape as the `protocol.fans()` gate on the replicate
+    /// fan. Set by
+    /// [`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints)
+    /// through the borrow the runtime carries.
+    constraints_recorded: AtomicBool,
 }
 
 impl core::fmt::Debug for Study {
@@ -340,15 +353,32 @@ impl Study {
         Ok(guard.clone())
     }
 
-    /// The best trial of a single-objective study, if there is one.
+    /// The best trial of a single-objective study, if there is one —
+    /// **feasibility first**.
     ///
-    /// `None` for a multi-objective study — see [`StudyView::best`].
+    /// `None` for a multi-objective study, whose honest answer is
+    /// [`pareto_front`](Study::pareto_front) — see [`StudyView::best`].
+    ///
+    /// Like [`pareto_front`](Study::pareto_front) this attaches each visible
+    /// trial's recorded constraint values before ranking (storage cannot carry
+    /// them on the record), so a trial that violated its constraints never wins
+    /// while a feasible one exists, whatever the objectives say. That is the same
+    /// relation the Pareto front uses, so the two answers cannot disagree about
+    /// feasibility. An unconstrained study is unaffected: with nothing recorded
+    /// the ranking is the plain objective comparison it always was.
+    ///
+    /// # Cost
+    ///
+    /// A **reporting** call: one sync plus one
+    /// [`get_state`](Storage::get_state) per visible trial, exactly as
+    /// [`pareto_front`](Study::pareto_front) costs. It is not a per-suggest path.
     ///
     /// # Errors
     ///
-    /// As [`view`](Study::view).
+    /// As [`view`](Study::view), plus [`Error::Storage`] if a constraint blob
+    /// cannot be decoded.
     pub fn best_trial(&self) -> Result<Option<FrozenTrial>> {
-        Ok(self.view()?.best().cloned())
+        Ok(self.pareto_view()?.best().cloned())
     }
 
     /// How many trials the study has, in any state.
@@ -453,6 +483,123 @@ impl Study {
                 .latest()
                 .map(|(_, reference)| reference.to_owned())
         }))
+    }
+
+    /// The constraint values a trial recorded, if it recorded any.
+    ///
+    /// **`≤ 0` is satisfied, `> 0` is violated**
+    /// ([`pareto::constraint`](crate::pareto::constraint)). `Ok(None)` when the
+    /// trial declared none — which is *not* the same as declaring an empty list,
+    /// and is *not* the same as being feasible.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the blob cannot be decoded or the backend faults.
+    pub fn trial_constraints(&self, trial: TrialId) -> Result<Option<Vec<f64>>> {
+        let Some(blob) = self.storage.get_state(constraint_scope(self.id, trial))? else {
+            return Ok(None);
+        };
+        if !blob.is(CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION) {
+            return Ok(None);
+        }
+        let constraints: TrialConstraints = blob.decode()?;
+        Ok(Some(constraints.values))
+    }
+
+    /// The study's **Pareto front**: the non-dominated set of completed trials.
+    ///
+    /// The multi-objective analogue of [`best_trial`](Study::best_trial), which
+    /// correctly answers `None` for a multi-objective study because a front has
+    /// no total order. Trials are returned in
+    /// **trial-number order**, so the answer does not depend on completion
+    /// order, and a single-objective study gets the (possibly tied) best trials
+    /// — the degenerate case, not a special case.
+    ///
+    /// Ranking is [`constrained_dominates`](crate::pareto::constrained_dominates):
+    /// if trials recorded constraint values, a feasible trial outranks an
+    /// infeasible one whatever their objectives say, and the front is the
+    /// feasible one whenever any trial is feasible.
+    ///
+    /// # Cost
+    ///
+    /// This is a **reporting** call, not a hot path. It syncs the view once and
+    /// then, if any trial of this handle has recorded constraints, reads one
+    /// state blob per candidate trial to attach them (storage cannot carry them
+    /// on the record — see
+    /// [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints)),
+    /// exactly as [`trial_with_fan`](Study::trial_with_fan) does for the
+    /// replicate fan. Ranking itself is `O(M·N²)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`view`](Study::view), plus [`Error::Storage`] if a constraint blob
+    /// cannot be decoded.
+    pub fn pareto_front(&self) -> Result<Vec<FrozenTrial>> {
+        let view = self.pareto_view()?;
+        Ok(view.pareto_front().into_iter().cloned().collect())
+    }
+
+    /// The **nadir point** of the study's comparable trials: the componentwise
+    /// worst objective value observed.
+    ///
+    /// The conventional default reference for [`hypervolume`](Study::hypervolume)
+    /// — see [`nadir_point`](crate::pareto::nadir_point) for why a hypervolume
+    /// *history* must nonetheless be measured against one **fixed** reference
+    /// rather than a moving nadir. `Ok(None)` when no trial has a comparable
+    /// objective vector yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`view`](Study::view).
+    pub fn nadir_point(&self) -> Result<Option<Vec<f64>>> {
+        Ok(self.view()?.nadir_point())
+    }
+
+    /// The **hypervolume** the study's Pareto front covers, bounded by
+    /// `reference`.
+    ///
+    /// The standard scalar quality measure of a multi-objective run: it rewards
+    /// a front for converging *and* for spreading out, which no single number
+    /// derived from one objective can. Larger is better whatever the directions
+    /// are. Only **feasible** front members count.
+    ///
+    /// # Errors
+    ///
+    /// As [`view`](Study::view), plus everything
+    /// [`hypervolume`](crate::pareto::hypervolume) reports — notably
+    /// [`Error::InvalidSpace`] above
+    /// [`MAX_EXACT_HYPERVOLUME_DIM`](crate::pareto::MAX_EXACT_HYPERVOLUME_DIM)
+    /// objectives, where an exact computation would take exponential time and is
+    /// refused rather than silently attempted.
+    pub fn hypervolume(&self, reference: &[f64]) -> Result<f64> {
+        self.pareto_view()?.hypervolume(reference)
+    }
+
+    /// A view whose trials carry their recorded constraint values.
+    ///
+    /// Storage cannot write constraints onto a trial record (the seam is
+    /// frozen), so the read-side Pareto answers attach them here — one
+    /// [`get_state`](Storage::get_state) per visible trial, the same shape as
+    /// [`trial_with_fan`](Study::trial_with_fan).
+    ///
+    /// Deliberately **not** gated on the `constraints_recorded` flag the way the
+    /// per-trial fill in [`finish`](Study::finish) is. That flag is per *handle*:
+    /// a study **resumed** in a fresh process has it clear even though its
+    /// trials' constraint blobs are sitting in storage, and a report that
+    /// silently forgot them would show an infeasible Pareto front as the answer.
+    /// The hot path can afford to be optimistic because a constrained objective
+    /// sets the flag on its very first trial, before that trial finishes; a
+    /// reporting call cannot.
+    fn pareto_view(&self) -> Result<StudyView> {
+        let mut view = self.view()?;
+        let candidates: Vec<FrozenTrial> = view.visible().cloned().collect();
+        for mut trial in candidates {
+            if let Some(values) = self.trial_constraints(trial.id)? {
+                trial.constraints = values;
+                view.upsert(trial);
+            }
+        }
+        Ok(view)
     }
 
     /// The study's fork genealogy — the population tree a forking scheduler
@@ -755,7 +902,8 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint,
                 fan: None,
-                readonly_params: false,
+                constraints_recorded: &self.constraints_recorded,
+                writes: WriteScope::Full,
             },
         ))
     }
@@ -1154,7 +1302,10 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint: None,
                 fan: None,
-                readonly_params: true,
+                constraints_recorded: &self.constraints_recorded,
+                // The trial being replayed is finished, so nothing this context
+                // does may reach it (see `WriteScope::FinishedReplay`).
+                writes: WriteScope::FinishedReplay,
             },
         );
 
@@ -1179,6 +1330,10 @@ impl Study {
                 seed,
                 values,
                 intermediates: captured,
+                // Empty by construction: this context is read-only, so
+                // `record_constraints` deliberately records nothing (it must not
+                // touch the finished, immutable trial it is replaying).
+                constraints: Vec::new(),
             });
         }
         replicates
@@ -1345,6 +1500,19 @@ impl Study {
     /// exactly as for a single-seed study: the params are a pure function of
     /// `(study_seed, number, space)` and the replicate seeds are deterministic,
     /// so trial *n*'s fan is reproducible however many workers ran.
+    ///
+    /// # Constraints are aggregated too, and conservatively
+    ///
+    /// An objective that calls
+    /// [`record_constraints`](crate::objective::TrialCtx::record_constraints)
+    /// calls it once per replicate. Each replicate's vector is kept on its
+    /// [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints)
+    /// — the analogue of keeping its per-seed objective values — and the trial's
+    /// own vector is their componentwise **worst**
+    /// ([`worst_constraints`]), because a configuration is feasible only if it is
+    /// feasible under **every** seed. Storing the last replicate's values instead
+    /// would rank a configuration that violated on two seeds out of three as
+    /// feasible.
     fn run_fan(&self, objective: &dyn Objective, mut ctx: TrialCtx<'_>) -> Result<()> {
         let attempt = ctx.attempt();
         let trial = ctx.meta().id;
@@ -1365,6 +1533,7 @@ impl Study {
             ctx.begin_replicate(index, seed);
             let result = evaluate(objective, &mut ctx);
             let captured = ctx.take_replicate_capture();
+            let recorded = ctx.take_replicate_constraints();
             consumed =
                 consumed.saturating_add(captured.iter().map(|(step, _)| *step).max().unwrap_or(0));
             match result {
@@ -1374,6 +1543,7 @@ impl Study {
                         seed,
                         values: outcome.into_values(),
                         intermediates: captured,
+                        constraints: recorded.unwrap_or_default(),
                     });
                 }
                 Ok(outcome) => {
@@ -1426,11 +1596,41 @@ impl Study {
             let message = err.to_string();
             return self.fail(ctx, &message, trial, attempt);
         }
+        // The fan's constraint aggregate, written **before** the tell — `finish`
+        // reads the trial's constraint blob to fill `FrozenTrial::constraints`
+        // for `after_trial`, so a sampler that ranks feasibility-first must find
+        // the aggregate already there.
+        // No `charge_fan_fidelity` on this path — the report above already
+        // recorded the fan's consumed steps, and charging twice would overwrite
+        // that intermediate with the `NaN` marker.
+        if let Err(err) = self.store_fan_constraints(trial, &replicates) {
+            let message = err.to_string();
+            return self.fail(ctx, &message, trial, attempt);
+        }
         if let Err(err) = self.store_fan(trial, &ReplicateFan::from_tune(replicates)) {
             let message = err.to_string();
             return self.fail(ctx, &message, trial, attempt);
         }
         self.tell(ctx, aggregate.into())
+    }
+
+    /// Writes a fanned trial's constraint values: the componentwise **worst**
+    /// over its replicates ([`worst_constraints`]).
+    ///
+    /// A no-op when no replicate recorded anything, so an unconstrained fanned
+    /// study writes no constraint state — exactly like an unconstrained
+    /// single-seed one.
+    fn store_fan_constraints(&self, trial: TrialId, replicates: &[ReplicateResult]) -> Result<()> {
+        let per_replicate: Vec<&[f64]> = replicates
+            .iter()
+            .map(|replicate| replicate.constraints.as_slice())
+            .collect();
+        let worst = worst_constraints(&per_replicate);
+        if worst.is_empty() {
+            return Ok(());
+        }
+        self.storage
+            .put_state(constraint_scope(self.id, trial), constraint_blob(worst)?)
     }
 
     /// Charges a *failing* fan's consumed env-steps to the fidelity budget.
@@ -1489,6 +1689,18 @@ impl Study {
             && let Some(fan) = self.trial_fan(trial)?
         {
             frozen.replicates = fan.tune;
+        }
+        // Constraint visibility, the same channel and the same shape: a
+        // trial's constraint values live in a typed blob because the frozen
+        // `Storage` seam cannot write them onto the record, so the loop copies
+        // them onto the finishing trial for `after_trial` — which is how
+        // `Nsga2` ranks feasibility-first. Gated on the flag, so a study that
+        // never records a constraint pays nothing and sees the identical
+        // empty-constraints snapshot it always did.
+        if self.constraints_recorded.load(Ordering::SeqCst)
+            && let Some(values) = self.trial_constraints(trial)?
+        {
+            frozen.constraints = values;
         }
         self.sampler.after_trial(&view, &frozen)?;
         let commands = self.scheduler.on_trial_end(&view, &frozen)?;
@@ -1716,7 +1928,11 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint: checkpoint,
                 fan: None,
-                readonly_params: true,
+                constraints_recorded: &self.constraints_recorded,
+                // A resumed trial is live, not finished: only its *parameters*
+                // are settled, and it may still record constraints and
+                // checkpoints as it runs.
+                writes: WriteScope::ParamsSettled,
             },
         ))
     }
@@ -2188,6 +2404,7 @@ impl StudyBuilder {
             queue: Mutex::new(VecDeque::new()),
             resume_queue: Mutex::new(VecDeque::new()),
             reserved: AtomicU64::new(existing_trials),
+            constraints_recorded: AtomicBool::new(false),
         }
     }
 }

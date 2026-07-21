@@ -34,6 +34,7 @@
 //! | [`seed_protocol`] | the RL multi-seed protocol: fans, paired CRN seeds, aggregation |
 //! | [`clock`] | injected time; no `std::time` anywhere else |
 //! | [`space`] | values, distributions, the single transform layer, schemas |
+//! | [`pareto`] | multi-objective comparison: dominance, fronts, crowding, constraints, hypervolume |
 //! | [`trial`] | trial state machine, snapshots, deltas |
 //! | [`storage`] | the persistence seam |
 //! | [`sampler`] | the sampling seam |
@@ -95,6 +96,7 @@ pub mod error;
 pub mod exec;
 pub mod id;
 pub mod objective;
+pub mod pareto;
 pub mod sampler;
 pub mod scheduler;
 pub mod seed;

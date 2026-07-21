@@ -14,16 +14,20 @@ happens in exactly one place.
 Implemented so far. What exists is what is exported:
 
 - `Study`, with ask/tell and a thread-parallel `optimize` loop;
-- the `Random`, `Grid`, `Qmc` (Sobol), `Tpe` and `Dehb` samplers, plus
+- the `Random`, `Grid`, `Qmc` (Sobol), `Tpe`, `Dehb` and `Nsga2` samplers, plus
   **`Cmaes`** behind the `cmaes` feature;
 - the `MedianPruner`, `AshaPruner`, `HyperbandPruner`, `Patient`,
   `WilcoxonPruner` and `Pbt` schedulers;
+- **multi-objective** studies: `atune::pareto` (dominance, non-dominated
+  sorting, crowding distance, feasibility-first typed constraints, exact
+  2-D/3-D hypervolume) and `Study::pareto_front` — the answer `best_trial`
+  correctly refuses to give when a study has more than one direction;
 - `MemStorage` and `JournalStorage`, the multi-seed `SeedProtocol`, the string
   DSL and `#[derive(Space)]`;
 - the define-by-run `suggest_*` API on `TrialCtx`;
 - runs that reproduce exactly from a fixed seed — trial-number-indexed for the
   stateless samplers on any number of threads, and single-worker-plus-replayable
-  for the history-dependent ones (TPE, DEHB, CMA-ES).
+  for the history-dependent ones (TPE, DEHB, CMA-ES, NSGA-II).
 
 `SqliteStorage`, the Python package and the GUI arrive later (see the roadmap).
 No API is stable yet.
@@ -61,7 +65,7 @@ The same program is runnable as
 |---|---|
 | `atune::prelude` | what writing an objective needs, and nothing else |
 | crate root | the same names, for callers who dislike glob imports |
-| `atune::{clock, error, id, objective, sampler, scheduler, seed, space, storage, study, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
+| `atune::{clock, error, id, objective, pareto, sampler, scheduler, seed, space, storage, study, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
 | `atune::cmaes` | the in-house CMA-ES sampler and its constants (`cmaes` feature) |
 | `atune::atune_core` | the escape hatch — everything, uncurated |
 

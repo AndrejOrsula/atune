@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
+use crate::pareto::{Point, constrained_dominates, pareto_front_indices};
 use crate::space::SpaceSchema;
 use crate::storage::Cursor;
 use crate::study::Direction;
@@ -131,35 +132,177 @@ impl StudyView {
         self.all().filter(|trial| trial.state == TrialState::Failed)
     }
 
-    /// The best trial of a **single-objective** study.
+    /// The best trial of a **single-objective** study, **feasibility first**.
     ///
     /// Returns `None` for a multi-objective study — there is no total order on
     /// a Pareto front, and silently picking the first objective would be a
     /// lie. Pruned trials compete on their last intermediate value
     /// ([`FrozenTrial::objective_value`]). Ties go to the lower trial number,
     /// so the answer does not depend on completion order.
+    ///
+    /// # Constraints outrank the objective
+    ///
+    /// Ranking is [`constrained_dominates`](crate::pareto::constrained_dominates),
+    /// the same relation [`pareto_front`](StudyView::pareto_front) uses, so a
+    /// trial that recorded constraints
+    /// ([`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints))
+    /// and satisfies them beats one that violates them whatever their objectives
+    /// say, and two infeasible trials are ranked by total violation. That is what
+    /// "typed constraints, feasibility-first best" means
+    /// a constrained study whose `best` was an
+    /// illegal configuration would be reporting an answer the user cannot use.
+    /// A study where **no** trial recorded constraints is ranked by the objective
+    /// alone, exactly as before — the relation degenerates to
+    /// [`Direction::is_better`](crate::study::Direction::is_better) for one
+    /// objective.
+    ///
+    /// # A view synced from storage carries no constraints
+    ///
+    /// The same caveat [`pareto_front`](StudyView::pareto_front) carries, and for
+    /// the same reason: [`FrozenTrial::constraints`] is empty on a snapshot read
+    /// straight from storage (the frozen [`Storage`](crate::storage::Storage)
+    /// seam cannot write it), so **this method is constraint-blind unless the
+    /// caller has attached them**.
+    /// [`Study::best_trial`](crate::study::Study::best_trial) is the
+    /// constrained-aware entry point.
     #[must_use]
     pub fn best(&self) -> Option<&FrozenTrial> {
-        let [direction] = self.directions.as_slice() else {
+        if self.directions.len() != 1 {
             return None;
-        };
-        let mut best: Option<(&FrozenTrial, f64)> = None;
+        }
+        let mut best: Option<(&FrozenTrial, Point<'_>)> = None;
         for trial in self.visible() {
-            let Some(value) = trial.single_objective_value() else {
+            let Some(values) = trial.objective_value() else {
                 continue;
             };
-            if value.is_nan() {
+            // A `NaN` objective is incomparable rubbish and never wins — but it
+            // must not become the incumbent either, or a well-formed trial would
+            // beat it merely by existing and the answer would depend on which
+            // trial was seen first.
+            if values.len() != 1 || values.iter().any(|value| value.is_nan()) {
                 continue;
             }
+            let candidate = Point::new(values, trial.constraints.as_slice());
             let better = match best {
                 None => true,
-                Some((_, incumbent)) => direction.is_better(value, incumbent),
+                // Strict: a tie answers `false`, so the incumbent (the lower
+                // trial number, since iteration is by number) keeps the slot.
+                Some((_, incumbent)) => {
+                    constrained_dominates(candidate, incumbent, &self.directions)
+                }
             };
             if better {
-                best = Some((trial, value));
+                best = Some((trial, candidate));
             }
         }
         best.map(|(trial, _)| trial)
+    }
+
+    /// The **Pareto front**: the non-dominated set of trials a sampler may learn
+    /// from.
+    ///
+    /// The multi-objective answer to [`best`](StudyView::best), which returns
+    /// `None` for a multi-objective study on purpose — there is no total order
+    /// on a front, so the honest answer is a *set*
+    ///, and trials come back in **trial-number
+    /// order**, so the answer does not depend on completion order.
+    ///
+    /// Candidates are [`visible`](StudyView::visible) trials with an objective
+    /// vector of the right arity (a pruned trial competes on its last
+    /// intermediate, as everywhere else); a trial with a `NaN` objective is
+    /// dominated by every well-formed one and can never reach the front
+    /// ([`dominates`](crate::pareto::dominates)). Ranking is
+    /// [`constrained_dominates`](crate::pareto::constrained_dominates) over each
+    /// trial's [`constraints`](FrozenTrial::constraints), so a feasible trial
+    /// outranks an infeasible one.
+    ///
+    /// # A view synced from storage carries no constraints
+    ///
+    /// [`FrozenTrial::constraints`] is empty on a snapshot read straight from
+    /// storage (the frozen [`Storage`](crate::storage::Storage) seam cannot
+    /// write it), so **this method is constraint-blind unless the caller has
+    /// attached them**. [`Study::pareto_front`](crate::study::Study::pareto_front)
+    /// is the constrained-aware entry point: it attaches each trial's recorded
+    /// values first. For an unconstrained study the two agree exactly.
+    ///
+    /// # Complexity
+    ///
+    /// `O(M·N²)` in the number of comparable trials — a reporting call, not a
+    /// per-suggest one.
+    #[must_use]
+    pub fn pareto_front(&self) -> Vec<&FrozenTrial> {
+        let candidates = self.comparable();
+        let points: Vec<Point<'_>> = candidates
+            .iter()
+            .map(|(_, values, constraints)| Point::new(values, constraints))
+            .collect();
+        pareto_front_indices(&points, &self.directions)
+            .into_iter()
+            .filter_map(|index| candidates.get(index).map(|(trial, _, _)| *trial))
+            .collect()
+    }
+
+    /// The **nadir point** of the comparable trials: the componentwise worst
+    /// objective value observed.
+    ///
+    /// The conventional default reference for [`hypervolume`](StudyView::hypervolume).
+    /// It is taken over **every** comparable trial rather than over the front
+    /// alone, so it is the more stable of the two choices; a hypervolume history
+    /// must still be measured against one *fixed* reference (see
+    /// [`nadir_point`](crate::pareto::nadir_point)). `None` when nothing is
+    /// comparable yet.
+    #[must_use]
+    pub fn nadir_point(&self) -> Option<Vec<f64>> {
+        let values: Vec<Vec<f64>> = self
+            .comparable()
+            .into_iter()
+            .map(|(_, values, _)| values.to_vec())
+            .collect();
+        crate::pareto::nadir_point(&values, &self.directions)
+    }
+
+    /// The **hypervolume** the front covers, bounded by `reference`.
+    ///
+    /// Computed over the [`pareto_front`](StudyView::pareto_front), keeping only
+    /// its **feasible** members: an infeasible solution has not earned the
+    /// objective space it appears to cover. (It reaches the front at all only
+    /// when nothing feasible exists.)
+    ///
+    /// # Errors
+    ///
+    /// Everything [`hypervolume`](crate::pareto::hypervolume) reports — notably
+    /// [`Error::InvalidSpace`] above
+    /// [`MAX_EXACT_HYPERVOLUME_DIM`](crate::pareto::MAX_EXACT_HYPERVOLUME_DIM)
+    /// objectives.
+    pub fn hypervolume(&self, reference: &[f64]) -> Result<f64> {
+        let front: Vec<Vec<f64>> = self
+            .pareto_front()
+            .into_iter()
+            .filter(|trial| {
+                trial
+                    .declared_constraints()
+                    .is_none_or(crate::pareto::is_feasible)
+            })
+            .filter_map(|trial| trial.objective_value().map(<[f64]>::to_vec))
+            .collect();
+        crate::pareto::hypervolume(&front, reference, &self.directions)
+    }
+
+    /// The visible trials that carry an objective vector of the study's arity,
+    /// with their values and constraints borrowed for comparison.
+    ///
+    /// In trial-number order, because [`all`](StudyView::all) is.
+    fn comparable(&self) -> Vec<(&FrozenTrial, &[f64], &[f64])> {
+        self.visible()
+            .filter_map(|trial| {
+                let values = trial.objective_value()?;
+                (values.len() == self.directions.len()).then_some((
+                    trial,
+                    values,
+                    trial.constraints.as_slice(),
+                ))
+            })
+            .collect()
     }
 
     /// Folds storage deltas in and advances the cursor.
@@ -314,6 +457,112 @@ mod tests {
         trial.values = Some(vec![1.0, 2.0]);
         view.upsert(trial);
         assert_eq!(view.best(), None);
+    }
+
+    /// The multi-objective answer `best` refuses to give: a front, in
+    /// trial-number order.
+    #[test]
+    fn pareto_front_is_the_non_dominated_set_in_trial_number_order() {
+        let mut view = empty_view(vec![Direction::Minimize, Direction::Maximize]);
+        let multi = |number: u64, state: TrialState, values: Vec<f64>| {
+            let mut trial = trial(number, state, None);
+            trial.values = Some(values);
+            trial
+        };
+        // 0 and 2 trade off; 1 is dominated by 0; 3 failed (invisible);
+        // 4 carries a NaN and can never reach the front.
+        view.upsert(multi(0, TrialState::Complete, vec![1.0, 10.0]));
+        view.upsert(multi(1, TrialState::Complete, vec![2.0, 9.0]));
+        view.upsert(multi(2, TrialState::Complete, vec![5.0, 20.0]));
+        view.upsert(multi(3, TrialState::Failed, vec![0.0, 100.0]));
+        view.upsert(multi(4, TrialState::Complete, vec![f64::NAN, 100.0]));
+
+        let front: Vec<u64> = view
+            .pareto_front()
+            .into_iter()
+            .map(|trial| trial.number.get())
+            .collect();
+        assert_eq!(front, [0, 2]);
+
+        // The nadir is over every comparable trial, worst per direction.
+        assert_eq!(view.nadir_point(), Some(vec![5.0, 9.0]));
+
+        // A single-objective study degenerates to the (possibly tied) best.
+        let mut single = empty_view(vec![Direction::Minimize]);
+        single.upsert(trial(0, TrialState::Complete, Some(1.0)));
+        single.upsert(trial(1, TrialState::Complete, Some(1.0)));
+        single.upsert(trial(2, TrialState::Complete, Some(2.0)));
+        let front: Vec<u64> = single
+            .pareto_front()
+            .into_iter()
+            .map(|trial| trial.number.get())
+            .collect();
+        assert_eq!(front, [0, 1]);
+    }
+
+    /// A feasible trial outranks an infeasible one whatever its objectives say.
+    #[test]
+    fn pareto_front_is_feasibility_first_when_constraints_are_attached() {
+        let mut view = empty_view(vec![Direction::Minimize, Direction::Minimize]);
+        let with = |number: u64, values: Vec<f64>, constraints: Vec<f64>| {
+            let mut trial = trial(number, TrialState::Complete, None);
+            trial.values = Some(values);
+            trial.constraints = constraints;
+            trial
+        };
+        view.upsert(with(0, vec![0.0, 0.0], vec![2.0])); // unbeatable but violating
+        view.upsert(with(1, vec![9.0, 1.0], vec![-1.0]));
+        view.upsert(with(2, vec![1.0, 9.0], vec![-1.0]));
+
+        let front: Vec<u64> = view
+            .pareto_front()
+            .into_iter()
+            .map(|trial| trial.number.get())
+            .collect();
+        assert_eq!(front, [1, 2], "the infeasible best-objective trial sinks");
+    }
+
+    /// The hypervolume of a hand-computed front, read through the view.
+    #[test]
+    #[allow(clippy::float_cmp, reason = "exact hand-computed constants")]
+    fn hypervolume_reads_the_front_and_refuses_high_dimensions() {
+        let mut view = empty_view(vec![Direction::Minimize, Direction::Minimize]);
+        let point = |number: u64, values: Vec<f64>| {
+            let mut trial = trial(number, TrialState::Complete, None);
+            trial.values = Some(values);
+            trial
+        };
+        view.upsert(point(0, vec![1.0, 3.0]));
+        view.upsert(point(1, vec![2.0, 2.0]));
+        view.upsert(point(2, vec![3.0, 1.0]));
+        // The 2-D golden: 3 + 2 + 1.
+        assert_eq!(view.hypervolume(&[4.0, 4.0]).unwrap(), 6.0);
+
+        // A study where every trial declares constraints: the violating one has
+        // unbeatable objectives but must not be credited with the space it
+        // appears to cover.
+        let mut constrained = empty_view(vec![Direction::Minimize, Direction::Minimize]);
+        for (number, values) in [
+            (0, vec![1.0, 3.0]),
+            (1, vec![2.0, 2.0]),
+            (2, vec![3.0, 1.0]),
+        ] {
+            let mut trial = point(number, values);
+            trial.constraints = vec![-1.0];
+            constrained.upsert(trial);
+        }
+        let mut infeasible = point(3, vec![0.0, 0.0]);
+        infeasible.constraints = vec![1.0];
+        constrained.upsert(infeasible);
+        assert_eq!(
+            constrained.hypervolume(&[4.0, 4.0]).unwrap(),
+            6.0,
+            "the violating point contributes nothing"
+        );
+
+        let wide = empty_view(vec![Direction::Minimize; 4]);
+        assert!(wide.hypervolume(&[1.0; 4]).is_err());
+        assert_eq!(empty_view(vec![Direction::Minimize]).nadir_point(), None);
     }
 
     #[test]

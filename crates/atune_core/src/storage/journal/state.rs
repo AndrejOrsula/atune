@@ -812,6 +812,12 @@ impl From<&TrialRepr> for FrozenTrial {
             worker: repr.worker,
             parent: repr.parent,
             replicates: repr.replicates.clone(),
+            // Constraint values are typed state on their own scope, not part of
+            // the trial record — no `Storage` method writes them, so a replayed
+            // trial has none and the on-disk format is unchanged. A reader that
+            // wants them calls
+            // `Study::trial_constraints`/`Study::pareto_front`.
+            constraints: Vec::new(),
         }
     }
 }

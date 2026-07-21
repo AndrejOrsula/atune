@@ -1,0 +1,275 @@
+//! Exact hypervolume for low-dimensional fronts.
+
+use crate::error::{Error, Result};
+use crate::study::Direction;
+
+/// The highest objective count [`hypervolume`] computes **exactly**.
+///
+/// Above this the function refuses rather than silently running an algorithm
+/// whose cost explodes: exact hypervolume is `#P`-hard in the number of
+/// objectives, and every general algorithm (HSO, WFG, FPRAS) is either
+/// exponential in the dimension or approximate. Refusing is the honest answer
+/// for a function whose contract says *exact*; a general-dimension WFG
+/// implementation is a later slice, and it will be a **new** entry point rather
+/// than a silent change of this one's cost.
+pub const MAX_EXACT_HYPERVOLUME_DIM: usize = 3;
+
+/// The **hypervolume indicator**: the volume of objective space that `points`
+/// dominate, bounded by `reference`.
+///
+/// The standard scalar quality measure for a Pareto front — it rewards a front
+/// for being both close to the true front (convergence) and spread along it
+/// (diversity), which no single-objective summary of a multi-objective study
+/// can do. Larger is always better, whatever the directions are.
+///
+/// # The reference point
+///
+/// The hypervolume is only defined relative to a point that every solution is
+/// better than in **every** objective; it is the far corner of the box being
+/// measured. A solution that ties or loses to the reference in any objective
+/// contributes **zero** and is silently skipped — it is outside the measured
+/// box, not an error.
+///
+/// [`nadir_point`] computes the usual choice (the componentwise worst observed
+/// value). Note what that implies: the worst solution in each objective sits
+/// *on* the reference and therefore contributes nothing, and a reference
+/// recomputed as the study grows makes the numbers from different moments
+/// incomparable. **A hypervolume history must be computed against one fixed
+/// reference**, chosen once — for instance the nadir of the final population,
+/// or a domain-knowledge bound such as "0 return, 1 second". That choice is the
+/// caller's, which is why this function does not make it.
+///
+/// # Complexity, and the dimension limit
+///
+/// | Objectives | Algorithm | Cost |
+/// |---|---|---|
+/// | 1 | the single best value | `O(N)` |
+/// | 2 | staircase sweep after a sort | `O(N log N)` |
+/// | 3 | dimension sweep: slice along objective 3, 2-D sweep per slab | `O(N² log N)` |
+/// | ≥ 4 | **refused** ([`MAX_EXACT_HYPERVOLUME_DIM`]) | — |
+///
+/// # Errors
+///
+/// [`Error::InvalidSpace`] if `directions` is empty, if it holds more than
+/// [`MAX_EXACT_HYPERVOLUME_DIM`] objectives, if `reference` does not have one
+/// entry per direction, or if `reference` carries a non-finite value (there is
+/// no finite volume to report against an infinite corner). A **point** that is
+/// malformed or non-finite is skipped rather than fatal, so one diverged trial
+/// cannot make a whole report unanswerable.
+///
+/// ```
+/// use atune_core::pareto::hypervolume;
+/// use atune_core::study::Direction::Minimize;
+///
+/// // Three points of a minimisation front against the reference (4, 4).
+/// let front = vec![vec![1.0, 3.0], vec![2.0, 2.0], vec![3.0, 1.0]];
+/// let hv = hypervolume(&front, &[4.0, 4.0], &[Minimize, Minimize])?;
+/// assert_eq!(hv, 6.0);
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+pub fn hypervolume(
+    points: &[Vec<f64>],
+    reference: &[f64],
+    directions: &[Direction],
+) -> Result<f64> {
+    let dim = directions.len();
+    if dim == 0 {
+        return Err(Error::InvalidSpace(
+            "hypervolume needs at least one objective direction".into(),
+        ));
+    }
+    if dim > MAX_EXACT_HYPERVOLUME_DIM {
+        return Err(Error::InvalidSpace(format!(
+            "exact hypervolume is implemented for at most {MAX_EXACT_HYPERVOLUME_DIM} objectives, \
+             not {dim}: beyond that every exact algorithm is exponential in the objective count, \
+             so this refuses rather than quietly taking exponential time"
+        )));
+    }
+    if reference.len() != dim {
+        return Err(Error::InvalidSpace(format!(
+            "hypervolume reference point has {} coordinates for {dim} objectives",
+            reference.len()
+        )));
+    }
+    if reference.iter().any(|value| !value.is_finite()) {
+        return Err(Error::InvalidSpace(
+            "hypervolume reference point must be finite".into(),
+        ));
+    }
+
+    // Everything below works in minimisation form, so one implementation covers
+    // any mix of directions: a maximised objective is negated on the way in.
+    let reference: Vec<f64> = reference
+        .iter()
+        .zip(directions)
+        .map(|(value, direction)| to_min(*value, *direction))
+        .collect();
+    let mut minimised: Vec<Vec<f64>> = Vec::new();
+    for point in points {
+        if point.len() != dim {
+            continue;
+        }
+        let row: Vec<f64> = point
+            .iter()
+            .zip(directions)
+            .map(|(value, direction)| to_min(*value, *direction))
+            .collect();
+        // Non-finite objectives, and anything that does not strictly beat the
+        // reference in every objective, enclose no volume.
+        if row.iter().any(|value| !value.is_finite()) {
+            continue;
+        }
+        if row
+            .iter()
+            .zip(&reference)
+            .any(|(value, bound)| value >= bound)
+        {
+            continue;
+        }
+        minimised.push(row);
+    }
+    if minimised.is_empty() {
+        return Ok(0.0);
+    }
+
+    Ok(match dim {
+        1 => hv_1d(&minimised, &reference),
+        2 => hv_2d(&minimised, &reference),
+        _ => hv_3d(&minimised, &reference),
+    })
+}
+
+/// The **nadir point** of a set of objective vectors: the componentwise worst
+/// value observed, in the study's own orientation.
+///
+/// The conventional default reference for [`hypervolume`]. Every well-formed
+/// point then lies on or inside the box it spans — which is exactly why the
+/// worst point in each objective contributes zero volume, and why a *moving*
+/// nadir makes a hypervolume history incomparable across time. Use it to pick a
+/// reference **once**, not per measurement.
+///
+/// Returns `None` when no point is well-formed (wrong arity, or a non-finite
+/// coordinate — both are skipped) or `directions` is empty.
+///
+/// ```
+/// use atune_core::pareto::nadir_point;
+/// use atune_core::study::Direction::{Maximize, Minimize};
+///
+/// let points = vec![vec![1.0, 9.0], vec![4.0, 2.0]];
+/// // Worst = largest for a minimised objective, smallest for a maximised one.
+/// assert_eq!(nadir_point(&points, &[Minimize, Maximize]), Some(vec![4.0, 2.0]));
+/// ```
+#[must_use]
+pub fn nadir_point(points: &[Vec<f64>], directions: &[Direction]) -> Option<Vec<f64>> {
+    let dim = directions.len();
+    if dim == 0 {
+        return None;
+    }
+    let mut nadir: Option<Vec<f64>> = None;
+    for point in points {
+        if point.len() != dim || point.iter().any(|value| !value.is_finite()) {
+            continue;
+        }
+        match nadir.as_mut() {
+            None => nadir = Some(point.clone()),
+            Some(worst) => {
+                for ((slot, value), direction) in worst.iter_mut().zip(point).zip(directions) {
+                    let is_worse = match direction {
+                        Direction::Minimize => *value > *slot,
+                        Direction::Maximize => *value < *slot,
+                    };
+                    if is_worse {
+                        *slot = *value;
+                    }
+                }
+            }
+        }
+    }
+    nadir
+}
+
+/// Maps one objective value into minimisation form.
+fn to_min(value: f64, direction: Direction) -> f64 {
+    match direction {
+        Direction::Minimize => value,
+        Direction::Maximize => -value,
+    }
+}
+
+/// One objective: the span from the best value to the reference.
+fn hv_1d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+    let Some(&bound) = reference.first() else {
+        return 0.0;
+    };
+    let best = points
+        .iter()
+        .filter_map(|point| point.first().copied())
+        .fold(f64::INFINITY, f64::min);
+    (bound - best).max(0.0)
+}
+
+/// Two objectives: sort by the first, then walk the staircase, adding one
+/// rectangle per point that improves on the running best second coordinate.
+///
+/// `O(N log N)`. Dominated points never improve the running best and so add
+/// nothing, which is why no separate filtering pass is needed.
+fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+    let (Some(&ref_x), Some(&ref_y)) = (reference.first(), reference.get(1)) else {
+        return 0.0;
+    };
+    let mut sorted: Vec<(f64, f64)> = points
+        .iter()
+        .filter_map(|point| Some((*point.first()?, *point.get(1)?)))
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut area = 0.0;
+    let mut ceiling = ref_y;
+    for (x, y) in sorted {
+        if y < ceiling {
+            area += (ref_x - x) * (ceiling - y);
+            ceiling = y;
+        }
+    }
+    area
+}
+
+/// Three objectives: the classical dimension sweep.
+///
+/// Sort by the third objective; between consecutive levels `z_k` and `z_{k+1}`
+/// the dominated region is a prism whose cross-section is the 2-D hypervolume of
+/// every point with `z ≤ z_k`. Summing `area × thickness` over the slabs is
+/// exact. `O(N² log N)` — one 2-D sweep per slab.
+fn hv_3d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+    let Some(&ref_z) = reference.get(2) else {
+        return 0.0;
+    };
+    let mut sorted: Vec<&Vec<f64>> = points.iter().collect();
+    sorted.sort_by(|a, b| match (a.get(2), b.get(2)) {
+        (Some(x), Some(y)) => x.total_cmp(y),
+        _ => core::cmp::Ordering::Equal,
+    });
+
+    let mut total = 0.0;
+    for (index, point) in sorted.iter().enumerate() {
+        let Some(&z) = point.get(2) else {
+            continue;
+        };
+        let z_next = sorted
+            .get(index + 1)
+            .and_then(|next| next.get(2).copied())
+            .unwrap_or(ref_z);
+        let thickness = z_next - z;
+        if thickness <= 0.0 {
+            continue;
+        }
+        let slab: Vec<Vec<f64>> = sorted
+            .get(..=index)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| Some(vec![*p.first()?, *p.get(1)?]))
+            .collect();
+        total += hv_2d(&slab, reference) * thickness;
+    }
+    total
+}
