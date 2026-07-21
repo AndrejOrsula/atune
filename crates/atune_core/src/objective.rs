@@ -9,12 +9,16 @@
 //! [`study::runtime`](crate::study) and is deliberately not public, so it can
 //! keep growing without touching the methods an objective calls.
 
+use crate::checkpoint::{
+    CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
+};
 use crate::error::{Error, Result};
 use crate::scheduler::Decision;
 use crate::seed::{Stream, seed_for};
 use crate::space::{Distribution, ParamValue, Scale};
+use crate::storage::StateBlob;
 use crate::study::Budget;
-use crate::study::runtime::{FanContext, TrialRuntime, sole_value};
+use crate::study::runtime::{FanContext, ForkRequest, TrialRuntime, sole_value};
 use crate::trial::TrialMeta;
 use core::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
@@ -226,6 +230,25 @@ impl<'a> TrialCtx<'a> {
         self.run.pruned
     }
 
+    /// `true` once a scheduler has answered
+    /// [`Decision::Pause`](crate::scheduler::Decision::Pause) for this trial.
+    ///
+    /// Consulted by the study loop like [`is_pruned`](TrialCtx::is_pruned): the
+    /// pause is authoritative whether or not the objective propagated the
+    /// [`Error::TrialPaused`] sentinel.
+    pub(crate) const fn is_paused(&self) -> bool {
+        self.run.paused
+    }
+
+    /// Takes the [`Fork`](crate::scheduler::Decision::Fork) requests a scheduler
+    /// emitted during this trial's reports, leaving none behind.
+    ///
+    /// Study-loop internal: the loop drains these once the trial ends and
+    /// materializes each into a child trial.
+    pub(crate) fn take_forks(&mut self) -> Vec<ForkRequest> {
+        core::mem::take(&mut self.run.forks)
+    }
+
     /// The trial's identity and precomputed sampler seed.
     #[must_use]
     pub const fn meta(&self) -> &TrialMeta {
@@ -277,6 +300,61 @@ impl<'a> TrialCtx<'a> {
             Some(fan) => fan.seed,
             None => self.seed(Stream::Objective),
         }
+    }
+
+    /// The checkpoint reference this trial should start from, if any.
+    ///
+    /// `Some` in exactly two cases, both resolved by the study loop at ask time:
+    ///
+    /// - a **forked** child — the reference is the *parent's* latest checkpoint,
+    ///   so the child continues the parent's run (PBT exploit);
+    /// - a **resumed** trial — the reference is the trial's *own* latest
+    ///   checkpoint, recorded before it was paused.
+    ///
+    /// `None` for an ordinary trial. It is an opaque reference — a run-directory
+    /// path, an artifact id — that atune never reads
+    /// ([`record_checkpoint`](TrialCtx::record_checkpoint) wrote it); an
+    /// objective (or the subprocess it launches) is what restores from it. For a
+    /// [`Subprocess`](crate::exec::Subprocess) trial the same reference is handed
+    /// to the child as the [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT)
+    /// environment variable.
+    #[must_use]
+    pub fn parent_checkpoint(&self) -> Option<&str> {
+        self.run.parent_checkpoint.as_deref()
+    }
+
+    /// Records a checkpoint **reference** for this trial at `step`.
+    ///
+    /// atune stores the reference and never reads its bytes
+    /// `reference` is whatever the objective
+    /// wrote — a run-directory path, an artifact id — and the framework only
+    /// hands it back to a later [`Fork`](crate::scheduler::Decision::Fork) or
+    /// [`resume`](crate::scheduler::Command::ResumeTrial) of the trial, through
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint). Recording a reference
+    /// at a `step` already present replaces it; the most advanced one is what a
+    /// fork or resume starts from.
+    ///
+    /// It is kept as typed state
+    /// ([`Scope::Named`](crate::storage::Scope::Named), keyed by the trial), so
+    /// it survives a resume and is readable through
+    /// [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints). A
+    /// study that never calls this writes no checkpoint state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the reference cannot be written or an existing one
+    /// cannot be decoded.
+    pub fn record_checkpoint(&mut self, step: u64, reference: impl Into<String>) -> Result<()> {
+        let scope = checkpoint_scope(self.run.study, self.meta.id);
+        let mut checkpoints = match self.run.storage.get_state(scope.clone())? {
+            Some(blob) if blob.is(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION) => {
+                blob.decode()?
+            }
+            _ => TrialCheckpoints::default(),
+        };
+        checkpoints.record(step, reference);
+        let blob = StateBlob::encode(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, &checkpoints)?;
+        self.run.storage.put_state(scope, blob)
     }
 
     /// Begins a replicate: routes the objective's seed and captured reports to
@@ -523,20 +601,21 @@ impl<'a> TrialCtx<'a> {
     /// |---|---|
     /// | `Continue` | `Ok(())` |
     /// | `Prune` | the trial is marked pruned and [`Error::TrialPruned`] is returned |
-    /// | `Pause` | [`Error::Scheduler`] — see below |
-    /// | `Fork` | [`Error::Scheduler`] — see below |
+    /// | `Pause` | the trial is marked paused and [`Error::TrialPaused`] is returned |
+    /// | `Fork` | the fork is buffered for the study loop; `Ok(())` — a fork does not stop this trial |
     ///
-    /// **`Pause` and `Fork` are execution semantics**
-    /// (they are executor-mediated — suspend the
-    /// process, record a checkpoint reference, launch a child. This build has no
-    /// executor, so honouring either would mean lying: a "paused" trial nobody
-    /// can resume, or a fork nobody will run. They are therefore refused
-    /// loudly, with a message saying so, and the trial fails with
-    /// that message rather than silently continuing as if the scheduler had
-    /// said `Continue`. No built-in scheduler produces either
-    /// ([`NopScheduler`](crate::scheduler::NopScheduler) answers only
-    /// `Continue`), so this can fire only for a scheduler written ahead of the
-    /// framework.
+    /// **`Pause` and `Fork` are executed by the study loop.**
+    /// A `Pause` stops the trial and the study
+    /// loop records it [`Paused`](crate::trial::TrialState::Paused) — a
+    /// resumable, non-terminal state that keeps the trial's checkpoint
+    /// reference. A `Fork` does **not** stop the reporting trial
+    /// ([`Decision::Fork`] is PBT's
+    /// exploit-and-explore, which spawns a *sibling*): it is recorded on the
+    /// context and the study loop materializes a child trial from it once this
+    /// trial ends. No built-in scheduler produces either
+    /// ([`NopScheduler`](crate::scheduler::NopScheduler) and the pruners
+    /// answer only `Continue`/`Prune`), so both fire only for a population
+    /// scheduler.
     ///
     /// A scheduler that **fails** is treated as "no decision" and the trial
     /// continues, exactly as
@@ -548,7 +627,7 @@ impl<'a> TrialCtx<'a> {
     /// # Errors
     ///
     /// [`Error::TrialPruned`] if the scheduler pruned the trial;
-    /// [`Error::Scheduler`] for a `Pause` or `Fork` decision;
+    /// [`Error::TrialPaused`] if the scheduler paused the trial;
     /// [`Error::Conflict`] if the trial has already finished;
     /// [`Error::Storage`] on a backend fault.
     pub fn report(&mut self, step: u64, values: &[f64]) -> Result<()> {
@@ -589,12 +668,17 @@ impl<'a> TrialCtx<'a> {
                 self.run.pruned = true;
                 Err(Error::TrialPruned)
             }
-            Decision::Pause => Err(Error::Scheduler(
-                "Decision::Pause is unsupported: this API has no executor to checkpoint and resume a trial".into(),
-            )),
-            Decision::Fork { parent, .. } => Err(Error::Scheduler(format!(
-                "Decision::Fork (parent {parent}) is unsupported: this API has no executor to checkpoint and launch a child trial"
-            ))),
+            Decision::Pause => {
+                self.run.paused = true;
+                Err(Error::TrialPaused)
+            }
+            Decision::Fork { parent, mutation } => {
+                // A fork does not stop the reporting trial: it is
+                // buffered and the study loop materializes a child of `parent`
+                // once this trial ends.
+                self.run.forks.push(ForkRequest { parent, mutation });
+                Ok(())
+            }
         }
     }
 
@@ -619,16 +703,20 @@ impl<'a> TrialCtx<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::TrialPruned`] if a scheduler decided to stop this trial.
+    /// [`Error::TrialPruned`] if a scheduler decided to prune this trial;
+    /// [`Error::TrialPaused`] if a scheduler decided to pause it.
     ///
     /// It answers from the decision [`report`](TrialCtx::report) already
     /// obtained rather than re-reading storage: the check sits in an inner
     /// training loop and must stay free. A trial pruned by *another* worker is
-    /// therefore not observed here — no built-in scheduler prunes a trial it does
-    /// not own, and the executor is what makes remote prunes real.
+    /// therefore not observed here — no built-in scheduler prunes a trial it
+    /// does not own, and the executor is what makes remote prunes real.
     pub fn should_stop(&mut self) -> Result<()> {
         if self.run.pruned {
             return Err(Error::TrialPruned);
+        }
+        if self.run.paused {
+            return Err(Error::TrialPaused);
         }
         Ok(())
     }

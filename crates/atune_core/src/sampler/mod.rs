@@ -32,6 +32,7 @@
 //! | [`Grid`] | every point of a finite space, once each | the trial number | strongest (stateless) |
 //! | [`Qmc`] | a low-discrepancy Sobol point, filling space evenly | the trial number | strongest (stateless) |
 //! | [`Tpe`] | the point a learned density ratio prefers | the history it is shown | single-worker + replay |
+//! | [`Dehb`] | a differential-evolution child of a per-fidelity population | the DE state it carries | single-worker + replay |
 //!
 //! [`Random`], [`Grid`] and [`Qmc`] are **stateless**: their draw is a pure
 //! function of the trial number and the space, so they carry the strongest
@@ -49,16 +50,26 @@
 //! [`StudyView`] each decision), which buys it single-worker determinism plus
 //! replayability instead; its own documentation states this precisely.
 //!
+//! [`Dehb`] is the first genuinely **stateful** sampler: it carries DE
+//! populations, one per multi-fidelity budget, that cannot be recomputed from
+//! history — so it is the first real consumer of the state seam
+//! ([`state`](Sampler::state)/[`restore_state`](Sampler::restore_state)), and a
+//! study reopened from storage continues with the exact populations it left.
+//! Like [`Tpe`] it is single-worker deterministic and parallel-replayable.
+//!
 //! # Status
 //!
 //! The trait is frozen. Besides `Random` and `Grid`, this module provides the
-//! history-dependent [`Tpe`] and the quasi-random [`Qmc`].
+//! history-dependent [`Tpe`], the quasi-random [`Qmc`] and the
+//! stateful [`Dehb`].
 
+pub mod dehb;
 mod grid;
 mod qmc;
 mod random;
 mod tpe;
 
+pub use dehb::{DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_FACTOR, Dehb, MAX_TOTAL_POP_SIZE};
 pub use grid::Grid;
 pub use qmc::{Qmc, SOBOL_DIMENSIONS};
 pub use random::Random;
@@ -169,6 +180,35 @@ pub trait Sampler: Send + Sync {
         Ok(None)
     }
 
+    /// Restores a sampler from a previously [persisted](Sampler::state) blob.
+    ///
+    /// The framework calls this **once**, when a study is constructed or
+    /// resumed, before any sampling: it reads
+    /// [`Scope::Sampler`](crate::storage::Scope) and, if a blob is present,
+    /// hands it here so a stateful sampler continues from exactly where the last
+    /// handle left off. A stateful sampler holds its state behind interior
+    /// mutability (as [`Patient`](crate::scheduler::Patient) and the Wilcoxon
+    /// machinery already do), so `&self` is enough to overwrite it.
+    ///
+    /// The default is a **no-op**, which is correct for every stateless sampler
+    /// ([`Random`], [`Grid`], [`Qmc`], [`Tpe`]): they recompute their decision
+    /// from the trial number and the [`StudyView`], persist nothing
+    /// ([`state`](Sampler::state) is `None`, so this is never called with a blob
+    /// of theirs), and would be broken by a restore. A stateful sampler
+    /// (CMA-ES, whose evolution path cannot be recomputed from history)
+    /// overrides both methods together, and the pair must round-trip **exactly**
+    /// — a study torn down and resumed must reproduce, bit for bit, what a
+    /// never-closed study would have sampled next (
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`](crate::error::Error::Sampler) if the blob cannot be
+    /// decoded — for instance a version this sampler no longer understands.
+    fn restore_state(&self, blob: &SamplerState) -> Result<()> {
+        let _ = blob;
+        Ok(())
+    }
+
     /// Reseeds the sampler.
     ///
     /// Needed for the parallel-worker case, where two workers must not draw
@@ -225,6 +265,15 @@ mod tests {
         assert!(sampler.infer_relative_space(&view).unwrap().is_empty());
         let state: Option<SamplerState> = sampler.state().unwrap();
         assert!(state.is_none(), "stateless samplers persist nothing");
+        // The default `restore_state` is inert: a stateless sampler ignores any
+        // blob without erroring.
+        sampler
+            .restore_state(&crate::storage::StateBlob::new(
+                "anything",
+                1,
+                serde_json::json!({}),
+            ))
+            .unwrap();
         sampler.reseed(1);
     }
 }

@@ -42,6 +42,13 @@ doc = false
 # available. Keeping `system` off is a standing guard that the benchmark path
 # never quietly grows a clock/thread/fs dependency.
 atune_core = { workspace = true }
+# The CMA-ES benchmark oracle uses the facade's optional `cmaes` feature.
+atune = { workspace = true, features = ["cmaes"] }
+# The pinned RNG required by the determinism contract, for the covariance-free
+# CMA-ES ablation the oracle's regression sentinel runs (`isotropic_es`). Same
+# workspace pins the samplers use; nothing here ever seeds from ambient entropy.
+rand = { workspace = true }
+rand_chacha = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

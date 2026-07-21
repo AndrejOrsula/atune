@@ -510,46 +510,46 @@ fn a_trial_pruned_without_reports_has_no_objective_value() {
     assert_eq!(view.best(), None);
 }
 
-/// The study loop refuses pause/fork decisions because it cannot checkpoint
-/// trials; it never silently treats them as `Continue`.
+/// A `Pause` decision suspends the trial: it becomes
+/// `Paused` — a resumable, non-terminal state — keeping its checkpoint
+/// reference, rather than being failed or completed.
 #[test]
-fn pause_and_fork_decisions_are_refused_rather_than_ignored() {
-    for (decision, needle) in [
-        (Decision::Pause, "Decision::Pause"),
-        (
-            Decision::Fork {
-                parent: TrialId::new(0),
-                mutation: Assignment::new(),
-            },
-            "Decision::Fork",
-        ),
-    ] {
-        let study = Study::builder()
-            .clock(Arc::new(ManualClock::new(0)))
-            .scheduler(Arc::new(FixedDecision(decision.clone())))
-            .budget(Budget::trials(1))
-            .create(StudyConfig::new("m4").with_seed(23))
-            .unwrap();
+fn a_pause_decision_suspends_the_trial_and_keeps_its_checkpoint() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(FixedDecision(Decision::Pause)))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("pause").with_seed(23))
+        .unwrap();
 
-        study
-            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-                ctx.report(1, &[0.5])?;
-                Ok(0.5.into())
-            })
-            .unwrap();
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.record_checkpoint(5, "ckpt/pause-0")?;
+            ctx.report(1, &[0.5])?; // FixedDecision(Pause) -> Err(TrialPaused)
+            Ok(0.5.into())
+        })
+        .unwrap();
 
-        let view = study.view().unwrap();
-        let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
-        assert_eq!(trial.state, TrialState::Failed, "{needle}");
-        let error = trial.error.clone().unwrap_or_default();
-        assert!(error.contains(needle), "{error}");
-        assert!(error.contains("no executor"), "{error}");
-    }
+    let view = study.view().unwrap();
+    let trial = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    assert_eq!(
+        trial.state,
+        TrialState::Paused,
+        "a paused trial is suspended, not failed or completed"
+    );
+    assert_eq!(trial.values, None, "a paused trial has no objective value");
+    // The checkpoint reference recorded before the pause survives and is
+    // readable — it is what a resume would restart from.
+    assert_eq!(
+        study.latest_checkpoint(trial.id).unwrap().as_deref(),
+        Some("ckpt/pause-0")
+    );
 }
 
-/// A `Command` the loop cannot execute is refused for the same reason.
+/// Resuming a trial that is **not** paused is a scheduler error, refused
+/// loudly rather than moving a finished trial back to `Running`.
 #[test]
-fn an_unexecutable_command_is_refused() {
+fn resuming_a_non_paused_trial_is_refused() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .scheduler(Arc::new(CommandingScheduler))
@@ -557,11 +557,13 @@ fn an_unexecutable_command_is_refused() {
         .create(StudyConfig::new("commands").with_seed(29))
         .unwrap();
 
+    // CommandingScheduler asks to resume the trial that just *completed*, which
+    // is not Paused, so the command is refused.
     let err = study
         .optimize(|_: &mut TrialCtx<'_>| -> Result<Outcome> { Ok(1.0.into()) })
         .unwrap_err();
     assert!(
-        matches!(&err, Error::Scheduler(message) if message.contains("ResumeTrial") && message.contains("no executor")),
+        matches!(&err, Error::Scheduler(message) if message.contains("ResumeTrial") && message.contains("not Paused")),
         "got {err:?}"
     );
     // The trial itself still completed: the command is refused *after* it.
@@ -1733,4 +1735,560 @@ impl Storage for CountingStorage {
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.inner.get_trial(trial)
     }
+}
+
+// =========================================================================
+// Sampler and scheduler state persistence
+//
+// The acceptance oracle CMA-ES relies on: a study torn down and resumed
+// must reproduce, bit for bit, what a never-closed study would sample next
+//, as demonstrated with a deliberately *stateful*
+// sampler whose next draw is a pure function of internal state that cannot be
+// recomputed from the StudyView — over both MemStorage and (behind `system`) a
+// JournalStorage reopened from disk, so the journal float-exactness path is exercised
+// through a state blob carrying floats.
+// =========================================================================
+
+/// How many trials each half of the resume test runs.
+const COUNTER_N: usize = 6;
+
+/// The single tuned parameter, identical in the space and in the objective's
+/// `suggest`, so step 4 of the priority chain replays the ask-time draw exactly.
+fn dist_x() -> Distribution {
+    Distribution::float(0.0, 1.0).unwrap()
+}
+
+/// A one-parameter space over [`dist_x`].
+fn counter_space() -> SpaceSchema {
+    SpaceSchema::new([ParamSpec::new("x", dist_x()).unwrap()]).unwrap()
+}
+
+/// State that cannot be recomputed from history: a step counter and a running
+/// sum of objective values, both floats (so the journal round-trip is under
+/// test).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CounterState {
+    counter: f64,
+    running_sum: f64,
+}
+
+/// The CMA-ES stand-in: its next draw depends on state advanced at ask time
+/// (the counter) and at trial end (the running sum), neither derivable from the
+/// [`StudyView`]. If the state seam fails to persist or restore it — or a
+/// journal reopen drifts the float sum by even one ULP — the resumed study
+/// diverges from the never-closed one and the test catches it.
+struct CounterSampler {
+    state: Mutex<CounterState>,
+    dist: Distribution,
+}
+
+impl CounterSampler {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CounterState {
+                counter: 0.0,
+                running_sum: 0.0,
+            }),
+            dist: dist_x(),
+        }
+    }
+}
+
+impl Sampler for CounterSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        Ok(counter_space())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        let mut state = self.state.lock().unwrap();
+        // A value derived from BOTH counter and running sum — a wrong (or
+        // float-drifted) state produces a different draw.
+        let u = (state.counter * 0.013_7 + state.running_sum * 0.031).rem_euclid(1.0);
+        let value = self.dist.from_unit(u)?;
+        state.counter += 1.0;
+        let mut assignment = Assignment::new();
+        for spec in space {
+            assignment.insert(spec.name(), value);
+        }
+        Ok(assignment)
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        // Never reached: the objective asks for the exact declared distribution,
+        // so the ask-time relative draw is replayed (step 4 of the chain).
+        dist.from_unit(0.5)
+    }
+
+    fn after_trial(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<()> {
+        if let Some(value) = trial.single_objective_value() {
+            self.state.lock().unwrap().running_sum += value;
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        let state = *self.state.lock().unwrap();
+        Ok(Some(StateBlob::encode("test.counter", 1, &state)?))
+    }
+
+    fn restore_state(&self, blob: &StateBlob) -> Result<()> {
+        *self.state.lock().unwrap() = blob.decode()?;
+        Ok(())
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+/// The objective under test: suggest `x` under the exact declared distribution
+/// and return it, so the running sum accumulates the drawn values.
+fn counter_objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+    let value = ctx.suggest("x", &dist_x())?.as_f64().unwrap();
+    Ok(value.into())
+}
+
+/// Each trial's `x`, in trial-number order.
+fn collect_x(study: &Study) -> Vec<f64> {
+    study
+        .view()
+        .unwrap()
+        .all()
+        .map(|trial| trial.params.get("x").unwrap().as_f64().unwrap())
+        .collect()
+}
+
+/// A never-closed reference run of `trials` trials in one handle.
+fn counter_reference(trials: usize) -> Vec<f64> {
+    let study = Study::builder()
+        .storage(Arc::new(MemStorage::new()))
+        .sampler(Arc::new(CounterSampler::new()))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(u64::try_from(trials).unwrap()))
+        .create(
+            StudyConfig::new("counter")
+                .with_seed(7)
+                .with_space(counter_space()),
+        )
+        .unwrap();
+    study.optimize(counter_objective).unwrap();
+    collect_x(&study)
+}
+
+#[test]
+fn a_stateful_sampler_resumes_with_identical_state_over_memstorage() {
+    let reference = counter_reference(2 * COUNTER_N);
+
+    // One shared backend; two handles with independent (fresh) sampler
+    // instances — the resume must carry state through storage, not the object.
+    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let id = {
+        let study = Study::builder()
+            .storage(Arc::clone(&storage))
+            .sampler(Arc::new(CounterSampler::new()))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(u64::try_from(COUNTER_N).unwrap()))
+            .create(
+                StudyConfig::new("counter")
+                    .with_seed(7)
+                    .with_space(counter_space()),
+            )
+            .unwrap();
+        study.optimize(counter_objective).unwrap();
+        study.id()
+    };
+    let study = Study::builder()
+        .storage(Arc::clone(&storage))
+        .sampler(Arc::new(CounterSampler::new()))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(u64::try_from(2 * COUNTER_N).unwrap()))
+        .load(id)
+        .unwrap();
+    study.optimize(counter_objective).unwrap();
+    let resumed = collect_x(&study);
+
+    // The sampler is genuinely stateful: the second half differs from the first,
+    // so a broken restore (state reset to zero) would reproduce the *first* half
+    // and diverge from the reference — which is exactly what this catches.
+    assert_ne!(
+        reference[..COUNTER_N],
+        reference[COUNTER_N..],
+        "the stateful sampler must be non-constant for the test to bite"
+    );
+    assert_eq!(
+        resumed, reference,
+        "a resumed study must reproduce the never-closed draws exactly"
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_stateful_sampler_resumes_over_a_journal_with_float_exact_state() {
+    use crate::storage::JournalStorage;
+    use std::path::PathBuf;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+    impl TempDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("atune-pstate-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    let reference = counter_reference(2 * COUNTER_N);
+
+    let dir = TempDir::new();
+    let path = dir.path.join("study.atj");
+
+    // First handle: create + run half, persisting sampler state to the journal,
+    // then drop everything so the reopen must read state back from disk.
+    let id = {
+        let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+        let study = Study::builder()
+            .storage(storage)
+            .sampler(Arc::new(CounterSampler::new()))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(u64::try_from(COUNTER_N).unwrap()))
+            .create(
+                StudyConfig::new("counter")
+                    .with_seed(7)
+                    .with_space(counter_space()),
+            )
+            .unwrap();
+        study.optimize(counter_objective).unwrap();
+        study.id()
+    };
+
+    // Reopen from disk (replay): the persisted state — including its float
+    // running-sum — must round-trip exactly for the resumed draws to match.
+    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+    let study = Study::builder()
+        .storage(storage)
+        .sampler(Arc::new(CounterSampler::new()))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(u64::try_from(2 * COUNTER_N).unwrap()))
+        .load(id)
+        .unwrap();
+    study.optimize(counter_objective).unwrap();
+    let resumed = collect_x(&study);
+
+    assert_ne!(
+        reference[..COUNTER_N],
+        reference[COUNTER_N..],
+        "the stateful sampler must be non-constant for the test to bite"
+    );
+    assert_eq!(
+        resumed, reference,
+        "state restored from a reopened journal must reproduce the exact draws, floats included"
+    );
+}
+
+// =========================================================================
+// Checkpoint contract: pause, fork, and resume execution
+// =========================================================================
+
+/// Pauses the first trial to report (once), then resumes it when a *different*
+/// trial completes (once) — a minimal pause/resume policy, no real PBT.
+#[derive(Debug)]
+struct PauseThenResume {
+    paused: Mutex<Option<TrialId>>,
+    resumed: AtomicBool,
+}
+
+impl PauseThenResume {
+    fn new() -> Self {
+        Self {
+            paused: Mutex::new(None),
+            resumed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Scheduler for PauseThenResume {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        let mut paused = self.paused.lock().unwrap();
+        if paused.is_none() {
+            *paused = Some(trial.id);
+            return Ok(Decision::Pause);
+        }
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        let paused = *self.paused.lock().unwrap();
+        if let Some(target) = paused
+            && target != trial.id
+            && !self.resumed.swap(true, Ordering::SeqCst)
+        {
+            return Ok(vec![Command::ResumeTrial(target)]);
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
+    let runs: Arc<Mutex<BTreeMap<TrialId, u32>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let resume_had_checkpoint = Arc::new(AtomicBool::new(false));
+
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(PauseThenResume::new()))
+        .budget(Budget::trials(2))
+        .create(StudyConfig::new("resume").with_seed(41))
+        .unwrap();
+
+    let runs_obj = Arc::clone(&runs);
+    let had_ckpt_obj = Arc::clone(&resume_had_checkpoint);
+    study
+        .optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let run = {
+                let mut map = runs_obj.lock().unwrap();
+                let count = map.entry(ctx.meta().id).or_insert(0);
+                *count += 1;
+                *count
+            };
+            if run == 1 {
+                // First run: record a checkpoint reference, then report (which
+                // may pause this trial).
+                ctx.record_checkpoint(0, format!("ckpt/{}", ctx.meta().id.get()))?;
+                ctx.report(1, &[0.5])?;
+                Ok(0.5.into())
+            } else {
+                // Resumed run: the trial was handed its own checkpoint back.
+                had_ckpt_obj.store(ctx.parent_checkpoint().is_some(), Ordering::SeqCst);
+                ctx.report(2, &[0.4])?;
+                Ok(0.4.into())
+            }
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let trial0 = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let trial1 = view.get(crate::id::TrialNumber::new(1)).unwrap();
+
+    // Trial 0 was paused on its first report, then resumed and completed.
+    assert_eq!(
+        trial0.state,
+        TrialState::Complete,
+        "the resumed trial ran to completion"
+    );
+    assert_eq!(
+        runs.lock().unwrap().get(&trial0.id).copied(),
+        Some(2),
+        "the resumed trial ran twice: once before the pause, once after the resume"
+    );
+    assert!(
+        resume_had_checkpoint.load(Ordering::SeqCst),
+        "the resumed trial was handed its own checkpoint reference"
+    );
+    // Trial 1 (which triggered the resume) ran once and completed.
+    assert_eq!(trial1.state, TrialState::Complete);
+    assert_eq!(runs.lock().unwrap().get(&trial1.id).copied(), Some(1));
+}
+
+/// Forks a child of the first reporting trial exactly once, with a fixed
+/// mutation.
+#[derive(Debug)]
+struct ForkOnce {
+    forked: AtomicBool,
+    mutation: Assignment,
+}
+
+impl Scheduler for ForkOnce {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        if self.forked.swap(true, Ordering::SeqCst) {
+            return Ok(Decision::Continue);
+        }
+        Ok(Decision::Fork {
+            parent: trial.id,
+            mutation: self.mutation.clone(),
+        })
+    }
+}
+
+#[test]
+fn a_fork_creates_a_child_with_the_parent_lineage_and_mutation() {
+    let space = SpaceSchema::new([
+        ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        ParamSpec::new("y", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+    ])
+    .unwrap();
+    let mut mutation = Assignment::new();
+    mutation.insert("x", ParamValue::F64(0.9)); // a scalar (allowed) perturbation
+
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(ForkOnce {
+            forked: AtomicBool::new(false),
+            mutation,
+        }))
+        .budget(Budget::trials(3))
+        .create(StudyConfig::new("fork").with_seed(5).with_space(space))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            let y = ctx.suggest_f64("y", 0.0..=1.0, Scale::Linear)?;
+            ctx.report(1, &[x + y])?;
+            Ok((x + y).into())
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let parent = view.get(crate::id::TrialNumber::new(0)).unwrap();
+    let child = view.get(crate::id::TrialNumber::new(1)).unwrap();
+
+    // The lineage is recorded and readable: the child points at its parent.
+    assert_eq!(
+        child.parent,
+        Some(parent.id),
+        "the forked child records its parent trial"
+    );
+    // Its mutated parameter is the fork's value; unmutated ones are inherited
+    // from the parent verbatim.
+    assert_eq!(
+        child.params.get("x"),
+        Some(&ParamValue::F64(0.9)),
+        "the mutated parameter takes the fork's value"
+    );
+    assert_eq!(
+        child.params.get("y"),
+        parent.params.get("y"),
+        "an unmutated parameter is inherited from the parent"
+    );
+}
+
+#[test]
+fn a_fork_mutation_of_a_shape_parameter_is_refused() {
+    let space = SpaceSchema::new([ParamSpec::new(
+        "opt",
+        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
+    let mut mutation = Assignment::new();
+    mutation.insert("opt", ParamValue::Cat(1)); // a categorical (shape) mutation
+
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(ForkOnce {
+            forked: AtomicBool::new(false),
+            mutation,
+        }))
+        .budget(Budget::trials(3))
+        .create(
+            StudyConfig::new("fork-shape")
+                .with_seed(5)
+                .with_space(space),
+        )
+        .unwrap();
+
+    let err = study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.report(1, &[1.0])?;
+            Ok(1.0.into())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidSpace(message) if message.contains("scalar") && message.contains("shape")),
+        "a shape mutation must be refused loudly: {err:?}"
+    );
+}
+
+// =========================================================================
+// Scheduler fan visibility
+//
+// A scheduler at trial end can read the finishing trial's per-seed fan through
+// FrozenTrial::replicates (populated by the loop for a fanned study).
+// =========================================================================
+
+/// Records how many replicates each finishing trial carried at `on_trial_end`.
+#[derive(Debug)]
+struct FanWatcher {
+    seen: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Scheduler for FanWatcher {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        self.seen.lock().unwrap().push(trial.replicates.len());
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_scheduler_reads_the_finishing_trials_fan_at_trial_end() {
+    use crate::seed_protocol::SeedProtocol;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(FanWatcher {
+            seen: Arc::clone(&seen),
+        }))
+        .budget(Budget::trials(2))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .create(
+            StudyConfig::new("fan-visible")
+                .with_seed(11)
+                .with_space(counter_space()),
+        )
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let value = ctx.suggest("x", &dist_x())?.as_f64().unwrap();
+            Ok(value.into())
+        })
+        .unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "on_trial_end ran for both fanned trials");
+    assert!(
+        seen.iter().all(|&k| k == 3),
+        "each finishing trial carried its 3-seed fan through the seam: {seen:?}"
+    );
 }

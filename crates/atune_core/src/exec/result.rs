@@ -15,9 +15,12 @@ use serde::Deserialize;
 
 /// A JSON result object: `{"value": 0.37}` or `{"values": [0.37, 12.0]}`.
 ///
-/// Both fields are optional and unknown fields are ignored, so a child may add
+/// All fields are optional and unknown fields are ignored, so a child may add
 /// its own annotations (`{"value": 0.37, "note": "converged"}`) without
-/// breaking the protocol.
+/// breaking the protocol. A child that writes a checkpoint reports it as
+/// `{"value": 0.37, "checkpoint": "runs/ppo/3", "step": 30000}` — a *reference*,
+/// never bytes — which atune records so a later
+/// fork or resume can hand it back.
 #[derive(Debug, Deserialize)]
 struct ResultJson {
     /// A single objective value.
@@ -26,6 +29,13 @@ struct ResultJson {
     /// Several objective values, for a multi-objective study.
     #[serde(default)]
     values: Option<Vec<f64>>,
+    /// A checkpoint **reference** (a run-dir path, an artifact id) the child
+    /// wrote, recorded verbatim and never interpreted.
+    #[serde(default)]
+    checkpoint: Option<String>,
+    /// The resource step the checkpoint was written at; defaults to `0`.
+    #[serde(default)]
+    step: Option<u64>,
 }
 
 /// Parses the objective values from a child's captured stdout.
@@ -77,6 +87,23 @@ pub(crate) fn parse_objective(stdout: &[u8]) -> Result<Vec<f64>, String> {
     }
 }
 
+/// Reads a checkpoint **reference** from a child's captured stdout, if it
+/// reported one.
+///
+/// A child that wrote a checkpoint reports it as a `checkpoint` field on the
+/// same last-line JSON object the objective is read from, optionally with the
+/// `step` it was written at (default `0`). Returns `(step, reference)` when
+/// present, `None` otherwise — a bare-number result, or JSON without a
+/// `checkpoint`, simply records nothing. The reference is kept verbatim; atune
+/// never reads what it points at.
+pub(crate) fn parse_checkpoint(stdout: &[u8]) -> Option<(u64, String)> {
+    let text = String::from_utf8_lossy(stdout);
+    let line = text.lines().map(str::trim).rev().find(|l| !l.is_empty())?;
+    let parsed = serde_json::from_str::<ResultJson>(line).ok()?;
+    let reference = parsed.checkpoint?;
+    Some((parsed.step.unwrap_or(0), reference))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -117,6 +144,24 @@ mod tests {
     fn a_non_finite_objective_is_reported_verbatim() {
         assert!(parse_objective(b"NaN").unwrap()[0].is_nan());
         assert_eq!(parse_objective(b"inf").unwrap(), vec![f64::INFINITY]);
+    }
+
+    #[test]
+    fn a_checkpoint_reference_is_read_when_present() {
+        use super::parse_checkpoint;
+        assert_eq!(
+            parse_checkpoint(br#"{"value": 0.37, "checkpoint": "runs/ppo/3", "step": 30000}"#),
+            Some((30_000, "runs/ppo/3".to_owned()))
+        );
+        // No `step` defaults to 0.
+        assert_eq!(
+            parse_checkpoint(br#"{"value": 1.0, "checkpoint": "runs/a"}"#),
+            Some((0, "runs/a".to_owned()))
+        );
+        // A bare number, or JSON without a checkpoint, records nothing.
+        assert_eq!(parse_checkpoint(b"0.5"), None);
+        assert_eq!(parse_checkpoint(br#"{"value": 0.5}"#), None);
+        assert_eq!(parse_checkpoint(b""), None);
     }
 
     #[test]

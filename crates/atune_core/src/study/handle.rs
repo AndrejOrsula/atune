@@ -7,6 +7,9 @@
 //! is what keeps in-process threads, CLI workers and (later) remote workers on
 //! one code path.
 
+use crate::checkpoint::{
+    CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
+};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
@@ -17,9 +20,9 @@ use crate::seed_protocol::{
     FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol,
     aggregate_columns, overfit_gap,
 };
-use crate::space::{Assignment, SpaceSchema};
+use crate::space::{Assignment, ParamValue, SpaceSchema};
 use crate::storage::{Scope, StateBlob, Storage};
-use crate::study::runtime::{TrialRuntime, sole_value};
+use crate::study::runtime::{ForkRequest, TrialRuntime, sole_value};
 use crate::study::{Budget, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
@@ -235,6 +238,14 @@ pub struct Study {
     view: Mutex<StudyView>,
     /// Trials waiting to be created, with the attempt number each carries.
     queue: Mutex<VecDeque<Queued>>,
+    /// Paused trials a scheduler has asked to wake, via
+    /// [`Command::ResumeTrial`](crate::scheduler::Command::ResumeTrial).
+    ///
+    /// [`ask`](Study::ask) drains this **before** creating a fresh trial, so a
+    /// resumed trial is re-driven from its checkpoint
+    /// rather than starting anew, and it never claims a fresh `max_trials`
+    /// slot (the trial already exists and was counted).
+    resume_queue: Mutex<VecDeque<TrialId>>,
     /// Trial slots this handle has claimed, for the `max_trials` budget.
     reserved: AtomicU64,
 }
@@ -406,6 +417,61 @@ impl Study {
         Ok(frozen)
     }
 
+    /// The checkpoint references a trial recorded, if any.
+    ///
+    /// atune stores checkpoint **references**, never bytes
+    /// each entry maps a resource
+    /// [`step`](crate::study::ResourceUnit) to an opaque reference string that an
+    /// objective wrote through
+    /// [`TrialCtx::record_checkpoint`](crate::objective::TrialCtx::record_checkpoint).
+    /// `Ok(None)` when the trial recorded none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the blob cannot be decoded or the backend faults.
+    pub fn trial_checkpoints(&self, trial: TrialId) -> Result<Option<TrialCheckpoints>> {
+        let Some(blob) = self.storage.get_state(checkpoint_scope(self.id, trial))? else {
+            return Ok(None);
+        };
+        if !blob.is(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION) {
+            return Ok(None);
+        }
+        blob.decode().map(Some)
+    }
+
+    /// A trial's most advanced checkpoint reference, if it recorded one.
+    ///
+    /// This is the reference a [`Fork`](crate::scheduler::Decision::Fork) child
+    /// or a resumed trial starts from.
+    ///
+    /// # Errors
+    ///
+    /// As [`trial_checkpoints`](Study::trial_checkpoints).
+    pub fn latest_checkpoint(&self, trial: TrialId) -> Result<Option<String>> {
+        Ok(self.trial_checkpoints(trial)?.and_then(|checkpoints| {
+            checkpoints
+                .latest()
+                .map(|(_, reference)| reference.to_owned())
+        }))
+    }
+
+    /// The study's fork genealogy — the population tree a forking scheduler
+    /// (such as [`Pbt`](crate::scheduler::Pbt)) builds.
+    ///
+    /// Syncs the view once and reconstructs, per trial, its parent and the
+    /// recovered explore perturbation (the parameter difference from its parent).
+    /// This is the inspectable lineage the design calls the headline PBT artifact
+    /// and the tree the GUI renders; the pure
+    /// reconstruction is [`fork_lineage`](crate::study::fork_lineage). Entries are
+    /// in trial-number order, so the answer does not depend on completion order.
+    ///
+    /// # Errors
+    ///
+    /// As [`view`](Study::view).
+    pub fn lineage(&self) -> Result<Vec<crate::study::LineageEntry>> {
+        Ok(crate::study::fork_lineage(&self.view()?))
+    }
+
     /// Queues a trial to be created with something already decided.
     ///
     /// The enqueued parameters outrank every sampler: they are step 2 of the
@@ -505,6 +571,14 @@ impl Study {
         if self.budget.deadline_millis.is_some_and(|at| now >= at) {
             return Ok(None);
         }
+        // ---- 1a′. a paused trial to resume outranks creating a new one -----
+        // A resume wakes an *existing* trial from its checkpoint, so it neither
+        // claims a fresh `max_trials` slot nor is blocked by a spent one: the
+        // trial was counted when it was first created. It does respect the
+        // deadline, which is why it sits just below that check.
+        if let Some(ctx) = self.try_resume(now)? {
+            return Ok(Some(ctx));
+        }
         // A spent trial budget is visible without touching storage, and saying
         // so here is what keeps the *last* ask of a study from costing a sync.
         // It is only a fast path: the authoritative claim is the
@@ -595,6 +669,14 @@ impl Study {
         // ---- 4. the trial's seeds, derived from the *number* ---------------
         let meta = TrialMeta::derive(trial, record.number, self.config.seed());
 
+        // A forked child starts from its parent's latest checkpoint reference
+        // resolve it now so the objective (and the subprocess it
+        // launches) can restore from it. `None` for an ordinary trial.
+        let parent_checkpoint = match template.as_ref().and_then(|t| t.parent) {
+            Some(parent) => self.latest_checkpoint(parent)?,
+            None => None,
+        };
+
         // ---- 5. infer and sample the relative space ------------------------
         let fixed = template.map(|t| t.fixed).unwrap_or_default();
         let space = match self.sampler.infer_relative_space(&view) {
@@ -656,6 +738,7 @@ impl Study {
             self.config.seed(),
             &self.budget,
             TrialRuntime {
+                study: self.id,
                 storage: &*self.storage,
                 sampler: &*self.sampler,
                 scheduler: &*self.scheduler,
@@ -668,6 +751,9 @@ impl Study {
                 recorded: std::collections::BTreeMap::new(),
                 attempt,
                 pruned: false,
+                paused: false,
+                forks: Vec::new(),
+                parent_checkpoint,
                 fan: None,
                 readonly_params: false,
             },
@@ -691,8 +777,9 @@ impl Study {
     /// # Errors
     ///
     /// [`Error::Conflict`] if the value count does not match the study's
-    /// directions or the trial has already finished; [`Error::Scheduler`] for
-    /// a [`Command`] cannot execute; plus anything storage reports.
+    /// directions or the trial has already finished; [`Error::Scheduler`] if the
+    /// scheduler asks to resume a trial that is not paused; plus anything storage
+    /// or a stateful seam reports.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "consuming the context is the point: the handle of a finished trial must not stay usable"
@@ -766,6 +853,43 @@ impl Study {
             return Ok(());
         }
         self.finish(trial)
+    }
+
+    /// Suspends a trial, keeping its checkpoint — the execution of
+    /// [`Decision::Pause`](crate::scheduler::Decision::Pause).
+    ///
+    /// The trial moves `Running -> Paused`, a **non-terminal** state: no values
+    /// are written, its recorded checkpoint reference is left in place, and it
+    /// can be woken later with
+    /// [`Command::ResumeTrial`](crate::scheduler::Command::ResumeTrial). Because
+    /// a paused trial is not finished, the sampler's
+    /// [`after_trial`](crate::sampler::Sampler::after_trial) and the scheduler's
+    /// [`on_trial_end`](crate::scheduler::Scheduler::on_trial_end) — both defined
+    /// as terminal-state callbacks — do **not** run here; the seam state that a
+    /// pause decision may have mutated (in
+    /// [`on_report`](crate::scheduler::Scheduler::on_report)) is persisted so a
+    /// resume across a reopen is exact.
+    ///
+    /// A lost race is handled exactly as in [`tell`](Study::tell).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] on a backend fault; anything a stateful sampler's or
+    /// scheduler's [`state`](crate::sampler::Sampler::state) reports while its
+    /// blob is persisted.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "consuming the context is the point: the handle of a suspended trial must not stay usable"
+    )]
+    pub fn tell_paused(&self, ctx: TrialCtx<'_>) -> Result<()> {
+        let trial = ctx.meta().id;
+        if !self
+            .storage
+            .try_transition(trial, TrialState::Running, TrialState::Paused)?
+        {
+            return Ok(());
+        }
+        self.persist_seam_state()
     }
 
     // ---------------------------------------------------------------- optimize
@@ -1013,6 +1137,7 @@ impl Study {
             self.config.seed(),
             &self.budget,
             TrialRuntime {
+                study: self.id,
                 storage: &*self.storage,
                 sampler: &*self.sampler,
                 scheduler: &*self.scheduler,
@@ -1025,6 +1150,9 @@ impl Study {
                 recorded: std::collections::BTreeMap::new(),
                 attempt: 0,
                 pruned: false,
+                paused: false,
+                forks: Vec::new(),
+                parent_checkpoint: None,
                 fan: None,
                 readonly_params: true,
             },
@@ -1145,15 +1273,21 @@ impl Study {
 
     /// Evaluates one trial and tells the result.
     ///
-    /// The **context** decides whether the trial was pruned, not the
+    /// The **context** decides whether the trial was pruned or paused, not the
     /// objective's return value: a scheduler's
-    /// [`Decision::Prune`](crate::scheduler::Decision::Prune) is recorded on
+    /// [`Decision::Prune`](crate::scheduler::Decision::Prune) /
+    /// [`Decision::Pause`](crate::scheduler::Decision::Pause) is recorded on
     /// the context by [`TrialCtx::report`], and an objective that discards that
     /// call's `Result` — `let _ = ctx.report(step, &[loss]);`, a common shape in
     /// a training loop — would otherwise run to completion and be told as
     /// `Complete` with a value the scheduler had already refused. Asking the
-    /// context first is what makes the prune authoritative for both shapes, and
-    /// it is what ASHA will rely on.
+    /// context first is what makes the decision authoritative for both shapes,
+    /// and it is what ASHA relies on.
+    ///
+    /// [`Fork`](crate::scheduler::Decision::Fork) requests do **not** stop the
+    /// trial (they spawn a sibling), so they are drained off the context and
+    /// materialized into child trials *after* this trial is told, whatever its
+    /// own fate.
     fn run_trial(&self, objective: &dyn Objective, mut ctx: TrialCtx<'_>) -> Result<()> {
         if self.protocol.fans() {
             return self.run_fan(objective, ctx);
@@ -1161,30 +1295,41 @@ impl Study {
         let attempt = ctx.attempt();
         let trial = ctx.meta().id;
         let result = evaluate(objective, &mut ctx);
+        // Drain fork requests before the context is consumed by a tell.
+        let forks = ctx.take_forks();
+
+        // Tell the trial its own terminal (or paused) state first.
         if ctx.is_pruned() {
-            return self.tell_pruned(ctx);
-        }
-        match result {
-            Ok(outcome) => {
-                let expected = self.config.directions().len();
-                if outcome.len() == expected {
-                    self.tell(ctx, outcome)
-                } else {
-                    // A shape mismatch is the objective's mistake, so it fails
-                    // that trial rather than the study.
-                    let message = format!(
-                        "objective returned {} value(s) for a study with {expected} direction(s)",
-                        outcome.len()
-                    );
-                    self.fail(ctx, &message, trial, attempt)
+            self.tell_pruned(ctx)?;
+        } else if ctx.is_paused() {
+            self.tell_paused(ctx)?;
+        } else {
+            match result {
+                Ok(outcome) => {
+                    let expected = self.config.directions().len();
+                    if outcome.len() == expected {
+                        self.tell(ctx, outcome)?;
+                    } else {
+                        // A shape mismatch is the objective's mistake, so it
+                        // fails that trial rather than the study.
+                        let message = format!(
+                            "objective returned {} value(s) for a study with {expected} direction(s)",
+                            outcome.len()
+                        );
+                        self.fail(ctx, &message, trial, attempt)?;
+                    }
+                }
+                Err(err) if err.is_pruned() => self.tell_pruned(ctx)?,
+                Err(err) if err.is_paused() => self.tell_paused(ctx)?,
+                Err(err) => {
+                    let message = err.to_string();
+                    self.fail(ctx, &message, trial, attempt)?;
                 }
             }
-            Err(err) if err.is_pruned() => self.tell_pruned(ctx),
-            Err(err) => {
-                let message = err.to_string();
-                self.fail(ctx, &message, trial, attempt)
-            }
         }
+
+        // Now enqueue any forked children (a bad mutation is refused loudly).
+        self.materialize_forks(forks)
     }
 
     /// Evaluates one trial as a **fan of `k` replicates** under a
@@ -1333,29 +1478,98 @@ impl Study {
         // and it happens after the transition, so the snapshot the sampler and
         // the scheduler see already contains the finished trial.
         let view = self.view()?;
-        let frozen = self.storage.get_trial(trial)?;
-        self.sampler.after_trial(&view, &frozen)?;
-        // Every command knows is one it cannot execute, so the first is
-        // enough to refuse on; the `for` shape returns when the enum grows.
-        if let Some(command) = self
-            .scheduler
-            .on_trial_end(&view, &frozen)?
-            .into_iter()
-            .next()
+        let mut frozen = self.storage.get_trial(trial)?;
+        // Fan visibility: for a fanned study, hand the scheduler (and the
+        // sampler) the finishing trial's per-seed replicates through the
+        // otherwise-empty `FrozenTrial::replicates`, so a fan-aware decision can
+        // read the per-seed samples at trial end. Gated on `fans()`, so a
+        // single-seed study pays nothing and sees the identical empty-replicates
+        // snapshot it always did.
+        if self.protocol.fans()
+            && let Some(fan) = self.trial_fan(trial)?
         {
+            frozen.replicates = fan.tune;
+        }
+        self.sampler.after_trial(&view, &frozen)?;
+        let commands = self.scheduler.on_trial_end(&view, &frozen)?;
+
+        // Persist sampler and scheduler state after the callbacks that mutate
+        // it. A stateless seam returns `None` and nothing is written — no
+        // blob, no journal op, no behaviour change — so this is free for every
+        // built-in sampler and scheduler.
+        self.persist_seam_state()?;
+
+        // Execute the scheduler's commands. `ResumeTrial` wakes a paused trial
+        // by queueing it for the next `ask`, which re-drives it from its
+        // checkpoint — the execution of what earlier stages could only
+        // refuse.
+        for command in commands {
             match command {
-                // Resuming is executor-mediated (
-                // the trial has to be handed to a worker that can restore
-                // its checkpoint. has no executor, so the honest answer is
-                // to refuse rather than to move a trial to `Running` that
-                // nothing will advance. No built-in scheduler emits commands.
-                Command::ResumeTrial(target) => {
-                    return Err(Error::Scheduler(format!(
-                        "Command::ResumeTrial({target}) is unsupported: this API has no executor to checkpoint and resume a trial"
-                    )));
-                }
+                Command::ResumeTrial(target) => self.resume_command(target)?,
             }
         }
+        Ok(())
+    }
+
+    /// Reads the persisted sampler and scheduler state and restores it into the
+    /// seams — once, on study construction or resume.
+    ///
+    /// Reads [`Scope::Sampler`] and [`Scope::Scheduler`] and, when a blob is
+    /// present, hands it to
+    /// [`Sampler::restore_state`](crate::sampler::Sampler::restore_state) /
+    /// [`Scheduler::restore_state`](crate::scheduler::Scheduler::restore_state).
+    /// For a freshly created study both scopes are empty and this is a no-op;
+    /// for a resumed one it is what lets a stateful sampler (CMA-ES) or scheduler
+    /// (PBT) continue with the exact state the previous handle left behind. A
+    /// stateless seam ignores the call (its `restore_state` default is a no-op).
+    fn restore_seam_state(&self) -> Result<()> {
+        if let Some(blob) = self.storage.get_state(Scope::Sampler(self.id))? {
+            self.sampler.restore_state(&blob)?;
+        }
+        if let Some(blob) = self.storage.get_state(Scope::Scheduler(self.id))? {
+            self.scheduler.restore_state(&blob)?;
+        }
+        Ok(())
+    }
+
+    /// Persists the sampler's and scheduler's state to their scopes, if they
+    /// have any.
+    ///
+    /// Called after a decision point that may have mutated a stateful seam
+    /// (a terminal [`finish`](Study::finish), or a
+    /// [`tell_paused`](Study::tell_paused) whose pause decision was reached in
+    /// `on_report`). A seam that returns `Some` has its blob written to
+    /// [`Scope::Sampler`] / [`Scope::Scheduler`]; a stateless one returns `None`
+    /// and nothing is written — no blob, no cost, no behaviour change. This is
+    /// what makes a stateful sampler survive a study torn down and resumed, and
+    /// its restore exact through a journal state blob carrying floats
+    fn persist_seam_state(&self) -> Result<()> {
+        if let Some(blob) = self.sampler.state()? {
+            self.storage.put_state(Scope::Sampler(self.id), blob)?;
+        }
+        if let Some(blob) = self.scheduler.state()? {
+            self.storage.put_state(Scope::Scheduler(self.id), blob)?;
+        }
+        Ok(())
+    }
+
+    /// Queues a paused trial to be resumed — the execution of
+    /// [`Command::ResumeTrial`](crate::scheduler::Command::ResumeTrial).
+    ///
+    /// The target must genuinely be [`Paused`](TrialState::Paused); resuming a
+    /// trial in any other state is a scheduler error, refused loudly rather than
+    /// silently. The wake itself (the `Paused -> Running` transition) happens in
+    /// [`try_resume`](Study::try_resume) when a worker claims the work, so it is
+    /// atomic with picking the trial up.
+    fn resume_command(&self, target: TrialId) -> Result<()> {
+        let state = self.storage.get_trial(target)?.state;
+        if state != TrialState::Paused {
+            return Err(Error::Scheduler(format!(
+                "Command::ResumeTrial({target}) names a trial in {state:?}, not Paused; only a \
+                 paused trial can be resumed"
+            )));
+        }
+        self.lock_resume_queue()?.push_back(target);
         Ok(())
     }
 
@@ -1438,6 +1652,127 @@ impl Study {
         }
     }
 
+    /// Resumes a paused trial from its checkpoint, if one is queued.
+    ///
+    /// Drains the resume queue (populated by
+    /// [`resume_command`](Study::resume_command)), wakes the trial
+    /// `Paused -> Running` and returns a context that **replays** its recorded
+    /// configuration (so nothing is re-sampled or re-written) and carries the
+    /// trial's own latest checkpoint reference for the objective to restore
+    /// from. A lost wake — another worker resumed or failed it first, or it is
+    /// no longer paused — is skipped, and the next queued resume is tried.
+    ///
+    /// `Ok(None)` means nothing is waiting to resume, which is the common case;
+    /// the caller then creates a fresh trial instead.
+    fn try_resume(&self, now: u64) -> Result<Option<TrialCtx<'_>>> {
+        loop {
+            let Some(target) = self.lock_resume_queue()?.pop_front() else {
+                return Ok(None);
+            };
+            if self
+                .storage
+                .try_transition(target, TrialState::Paused, TrialState::Running)?
+            {
+                self.storage.heartbeat(target, now)?;
+                return self.build_resume_ctx(target).map(Some);
+            }
+            // Lost the wake (already resumed/failed by someone else); try the
+            // next queued resume rather than giving up.
+        }
+    }
+
+    /// Builds the replay context for a just-woken paused trial.
+    ///
+    /// The trial's recorded parameters become `fixed` and the context is
+    /// read-only over them, so a `suggest` replays the exact recorded value
+    /// without a redundant `write_params` (the sampler is not consulted — the
+    /// configuration is settled). The trial resumes from its **own** latest
+    /// checkpoint reference, exposed through
+    /// [`TrialCtx::parent_checkpoint`](crate::objective::TrialCtx::parent_checkpoint).
+    fn build_resume_ctx(&self, target: TrialId) -> Result<TrialCtx<'_>> {
+        let view = self.view()?;
+        let record = self.storage.get_trial(target)?;
+        let meta = record.meta(self.config.seed());
+        let checkpoint = self.latest_checkpoint(target)?;
+        Ok(TrialCtx::new(
+            meta,
+            self.config.seed(),
+            &self.budget,
+            TrialRuntime {
+                study: self.id,
+                storage: &*self.storage,
+                sampler: &*self.sampler,
+                scheduler: &*self.scheduler,
+                clock: &*self.clock,
+                view,
+                space: SpaceSchema::empty(),
+                relative: Assignment::new(),
+                fixed: record.params,
+                resolved: Assignment::new(),
+                recorded: std::collections::BTreeMap::new(),
+                attempt: 0,
+                pruned: false,
+                paused: false,
+                forks: Vec::new(),
+                parent_checkpoint: checkpoint,
+                fan: None,
+                readonly_params: true,
+            },
+        ))
+    }
+
+    /// Materializes the [`Fork`](crate::scheduler::Decision::Fork) requests a
+    /// trial collected into child trials on the template queue.
+    ///
+    /// Each child inherits the parent's full configuration with the fork's
+    /// mutation applied, carries the parent reference for lineage, and starts
+    /// from the parent's checkpoint (resolved at ask time). A mutation that is
+    /// not scalar is refused loudly — see
+    /// [`build_fork_template`](Study::build_fork_template).
+    fn materialize_forks(&self, forks: Vec<ForkRequest>) -> Result<()> {
+        for fork in forks {
+            let child = self.build_fork_template(fork.parent, &fork.mutation)?;
+            self.lock_queue()?.push_back((child, 0, None));
+        }
+        Ok(())
+    }
+
+    /// Builds a fork child's template: the parent's parameters with `mutation`
+    /// applied, and the parent recorded as lineage.
+    ///
+    /// The child's `fixed` parameters are the parent's params overridden by the
+    /// mutation, so the child reproduces the parent's configuration and only the
+    /// perturbed dimensions differ (PBT exploit-and-explore). The parent
+    /// reference rides [`TrialTemplate::parent`] into
+    /// [`FrozenTrial::parent`](crate::trial::FrozenTrial::parent).
+    ///
+    /// # Scalar mutations only
+    ///
+    /// A fork child resumes from the parent's checkpoint, so a mutation may only
+    /// perturb **scalar** (numeric) hyperparameters — a learning rate, a clip
+    /// range. A categorical or boolean mutation changes the *shape* of the
+    /// model (its architecture, which components exist), and the parent
+    /// checkpoint would not load into it; such
+    /// a mutation is refused with [`Error::InvalidSpace`] rather than producing
+    /// a child that cannot start.
+    fn build_fork_template(&self, parent: TrialId, mutation: &Assignment) -> Result<TrialTemplate> {
+        for (name, value) in mutation {
+            if !is_scalar_mutation(value) {
+                return Err(Error::InvalidSpace(format!(
+                    "fork mutation for `{name}` is {value:?}, which is not a scalar: a fork may \
+                     only perturb continuous hyperparameters — a shape (categorical/boolean) \
+                     parameter is resume-blocked because the parent checkpoint would not load \
+                     "
+                )));
+            }
+        }
+        let mut params = self.storage.get_trial(parent)?.params;
+        for (name, value) in mutation {
+            params.insert(name.clone(), *value);
+        }
+        Ok(TrialTemplate::fork(parent, params))
+    }
+
     /// The next queued template, if any, with its attempt number.
     fn next_template(&self) -> Result<Option<Queued>> {
         Ok(self.lock_queue()?.pop_front())
@@ -1471,6 +1806,23 @@ impl Study {
             .lock()
             .map_err(|_| Error::Storage("the study queue lock is poisoned".into()))
     }
+
+    /// Locks the resume queue, reporting poisoning as a storage fault.
+    fn lock_resume_queue(&self) -> Result<std::sync::MutexGuard<'_, VecDeque<TrialId>>> {
+        self.resume_queue
+            .lock()
+            .map_err(|_| Error::Storage("the study resume queue lock is poisoned".into()))
+    }
+}
+
+/// `true` if `value` is a scalar (numeric) parameter a fork may perturb.
+///
+/// Continuous hyperparameters ([`F64`](ParamValue::F64), [`I64`](ParamValue::I64))
+/// are scalar. A categorical or boolean value selects a *shape* — an
+/// architecture, whether a component exists — which a fork must not change,
+/// because the parent checkpoint the child resumes from would not load
+const fn is_scalar_mutation(value: &ParamValue) -> bool {
+    matches!(value, ParamValue::F64(_) | ParamValue::I64(_))
 }
 
 /// Runs the objective, catching a panic where the platform allows it.
@@ -1754,7 +2106,12 @@ impl StudyBuilder {
         let storage = self.backend();
         let id = storage.create_study(cfg.clone())?;
         let view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
-        Ok(self.assemble(id, cfg, view, 0))
+        let study = self.assemble(id, cfg, view, 0);
+        // A fresh study has no persisted seam state, so this is a no-op — but it
+        // is the same call the resume path makes, so the two are symmetric and a
+        // stateful sampler/scheduler is restored the moment it exists.
+        study.restore_seam_state()?;
+        Ok(study)
     }
 
     /// Loads an existing study — the resume path.
@@ -1782,7 +2139,12 @@ impl StudyBuilder {
         // starts warm on this view, which is also one fewer read later.
         view.apply(deltas, cursor)?;
         let existing = u64::try_from(view.len()).unwrap_or(u64::MAX);
-        Ok(self.assemble(id, cfg, view, existing))
+        let study = self.assemble(id, cfg, view, existing);
+        // The resume path: read the persisted sampler and scheduler state back
+        // and hand it to the seams, so a stateful sampler (CMA-ES) or scheduler
+        // (PBT) continues from exactly where the previous handle left off.
+        study.restore_seam_state()?;
+        Ok(study)
     }
 
     /// The chosen backend, defaulting to a fresh in-memory one.
@@ -1824,6 +2186,7 @@ impl StudyBuilder {
             config: cfg,
             view: Mutex::new(view),
             queue: Mutex::new(VecDeque::new()),
+            resume_queue: Mutex::new(VecDeque::new()),
             reserved: AtomicU64::new(existing_trials),
         }
     }

@@ -8,6 +8,7 @@
 
 use crate::clock::Clock;
 use crate::error::Result;
+use crate::id::{StudyId, TrialId};
 use crate::sampler::Sampler;
 use crate::scheduler::Scheduler;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -21,6 +22,12 @@ use std::collections::BTreeMap;
 /// context can never outlive the handles it talks to, and cheap to build: the
 /// only owned pieces are the study snapshot and the trial's own bookkeeping.
 pub(crate) struct TrialRuntime<'a> {
+    /// The study this trial belongs to.
+    ///
+    /// Needed so checkpoint references can be keyed by
+    /// [`checkpoint_scope`](crate::checkpoint::checkpoint_scope), which is a
+    /// [`Scope::Named`](crate::storage::Scope::Named) slot per `(study, trial)`.
+    pub(crate) study: StudyId,
     /// The backend every write goes to.
     pub(crate) storage: &'a dyn Storage,
     /// The sampler consulted for parameters the relative sample did not cover.
@@ -49,6 +56,28 @@ pub(crate) struct TrialRuntime<'a> {
     pub(crate) attempt: u32,
     /// Set once a scheduler has answered [`Decision::Prune`](crate::scheduler::Decision::Prune).
     pub(crate) pruned: bool,
+    /// Set once a scheduler has answered [`Decision::Pause`](crate::scheduler::Decision::Pause).
+    ///
+    /// Like [`pruned`](Self::pruned) this is authoritative regardless of whether
+    /// the objective propagated the [`Error::TrialPaused`](crate::error::Error::TrialPaused)
+    /// sentinel: the study loop records the trial [`Paused`](crate::trial::TrialState::Paused)
+    /// on the strength of this flag.
+    pub(crate) paused: bool,
+    /// [`Fork`](crate::scheduler::Decision::Fork) requests a scheduler emitted
+    /// from [`on_report`](crate::scheduler::Scheduler::on_report) during this
+    /// trial.
+    ///
+    /// A fork does not stop the reporting trial, so these are buffered here and
+    /// materialized into child trials by the study loop once the trial ends.
+    pub(crate) forks: Vec<ForkRequest>,
+    /// The checkpoint reference a forked child (its parent's) or a resumed trial
+    /// (its own) starts from, resolved at ask time.
+    ///
+    /// `None` for an ordinary trial. Exposed to the objective through
+    /// [`TrialCtx::parent_checkpoint`](crate::objective::TrialCtx::parent_checkpoint)
+    /// and, for a subprocess trial, handed down as the
+    /// [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT) environment variable.
+    pub(crate) parent_checkpoint: Option<String>,
     /// The current replicate of a multi-seed fan, if the study loop is driving
     /// one.
     ///
@@ -83,6 +112,21 @@ pub(crate) struct FanContext {
     pub(crate) seed: u64,
     /// Intermediate reports captured during this replicate, keyed by step.
     pub(crate) captured: Vec<(u64, Vec<f64>)>,
+}
+
+/// A [`Fork`](crate::scheduler::Decision::Fork) a scheduler requested while a
+/// trial was reporting.
+///
+/// Buffered on the [`TrialRuntime`] and drained by the study loop when the trial
+/// ends: a fork does not stop the trial that reported it, so it is materialized
+/// into a child trial afterwards rather than mid-evaluation.
+#[derive(Debug, Clone)]
+pub(crate) struct ForkRequest {
+    /// The trial to copy the checkpoint and base parameters from.
+    pub(crate) parent: TrialId,
+    /// The parameters that differ from the parent's (an exploit-and-explore
+    /// perturbation).
+    pub(crate) mutation: Assignment,
 }
 
 /// The only value of a single-valued distribution.

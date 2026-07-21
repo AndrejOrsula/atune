@@ -84,6 +84,7 @@
 //! the multi-seed protocol [`seed_protocol::SeedProtocol`] (CRN fans,
 //! aggregation, tune/test split).
 
+pub mod checkpoint;
 pub mod clock;
 pub mod error;
 // The subprocess executor. Its documentation lives in the module's own inner

@@ -39,6 +39,21 @@ pub enum Error {
     #[error("trial pruned")]
     TrialPruned,
 
+    /// The trial was paused by the scheduler; the objective should stop, but
+    /// the trial is **not finished** and may be resumed later.
+    ///
+    /// The `?`-able sibling of [`TrialPruned`](Error::TrialPruned), returned by
+    /// [`TrialCtx::report`](crate::objective::TrialCtx::report) /
+    /// [`TrialCtx::should_stop`](crate::objective::TrialCtx::should_stop) when a
+    /// scheduler answers [`Decision::Pause`](crate::scheduler::Decision::Pause).
+    /// A trial that ends its evaluation this way is recorded as
+    /// [`TrialState::Paused`](crate::trial::TrialState::Paused) — it keeps its
+    /// checkpoint reference and can be woken again with
+    /// [`Command::ResumeTrial`](crate::scheduler::Command::ResumeTrial) — rather
+    /// than as a failure or a terminal prune.
+    #[error("trial paused")]
+    TrialPaused,
+
     /// A parameter's distribution is incompatible with the one already
     /// recorded for that name in this study.
     ///
@@ -148,6 +163,17 @@ impl Error {
         matches!(self, Self::TrialPruned)
     }
 
+    /// Returns `true` for the [`Error::TrialPaused`] sentinel.
+    ///
+    /// Study loops use this to route a paused trial to
+    /// [`TrialState::Paused`](crate::trial::TrialState::Paused) — a resumable,
+    /// non-terminal state — instead of
+    /// [`TrialState::Failed`](crate::trial::TrialState::Failed).
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self, Self::TrialPaused)
+    }
+
     /// Returns `true` if retrying the operation may succeed.
     ///
     /// Lost races are always retryable; nothing else is decided here (a
@@ -177,6 +203,15 @@ mod tests {
         assert!(!Error::LostRace.is_pruned());
         assert!(Error::LostRace.is_retryable());
         assert!(!Error::TrialPruned.is_retryable());
+    }
+
+    #[test]
+    fn paused_sentinel_is_distinguishable() {
+        assert!(Error::TrialPaused.is_paused());
+        assert!(!Error::TrialPaused.is_pruned(), "pause is not a prune");
+        assert!(!Error::TrialPruned.is_paused(), "prune is not a pause");
+        assert!(!Error::TrialPaused.is_retryable());
+        assert_eq!(Error::TrialPaused.to_string(), "trial paused");
     }
 
     #[test]

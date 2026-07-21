@@ -11,7 +11,13 @@
 //! cargo run -p atune_bench --bin atune-bench           # default budget/seeds
 //! cargo run -p atune_bench --bin atune-bench -- 300 8  # budget=300, seeds=0..8
 //! ```
+//!
+//! A second section prints the **multi-fidelity** curve: DEHB against
+//! full-fidelity baselines on the *resource-unit* axis, because a multi-fidelity
+//! sampler compared at a matched trial count is being handed `max/min` times the
+//! compute (`atune_bench::dehb_bench`).
 
+use atune_bench::dehb_bench::{DeKnobs, MultiFidelity, run_dehb, run_full_fidelity};
 use atune_bench::{Problem, SamplerKind, optimize};
 use std::process::ExitCode;
 
@@ -20,6 +26,9 @@ const DEFAULT_BUDGET: usize = 200;
 
 /// The default number of seeds to average over.
 const DEFAULT_SEEDS: u64 = 8;
+
+/// The default resource budget of the multi-fidelity section, in fidelity units.
+const DEFAULT_UNIT_BUDGET: u64 = 1440;
 
 /// The problems the printer sweeps, built fresh each run.
 fn problems() -> Vec<Problem> {
@@ -126,7 +135,74 @@ fn run() -> Result<(), String> {
         }
         println!();
     }
+    multi_fidelity(seeds)
+}
+
+/// Prints the multi-fidelity section: DEHB against full-fidelity searchers at a
+/// matched **resource-unit** budget.
+///
+/// Each line is a searcher's mean incumbent — the true value of the best
+/// configuration it evaluated at the full budget — so the numbers are comparable
+/// across searchers that spend their units very differently.
+fn multi_fidelity(seeds: u64) -> Result<(), String> {
+    println!(
+        "multi-fidelity — budget {DEFAULT_UNIT_BUDGET} fidelity units, mean of {seeds} seeds\n\
+         quality is the true value of the best configuration evaluated at the FULL budget\n"
+    );
+    let problems = [
+        ("bowl", MultiFidelity::bowl()),
+        ("rugged", MultiFidelity::rugged()),
+        ("wide-bowl", MultiFidelity::wide_bowl()),
+    ];
+    for (label, built) in problems {
+        let problem = built.map_err(|e| e.to_string())?;
+        let ladder = problem.fidelities().map_err(|e| e.to_string())?;
+        println!("{label} ({}, ladder {ladder:?})", problem.name());
+        let mut rows: Vec<(String, f64, f64)> = Vec::new();
+        for seed in 0..seeds.max(1) {
+            let dehb = run_dehb(&problem, DeKnobs::reference(), DEFAULT_UNIT_BUDGET, seed)
+                .map_err(|e| e.to_string())?;
+            accumulate(&mut rows, "dehb", dehb.incumbent_true, dehb.evaluations());
+            for kind in [SamplerKind::Random, SamplerKind::Tpe] {
+                let run = run_full_fidelity(&problem, kind, DEFAULT_UNIT_BUDGET, seed)
+                    .map_err(|e| e.to_string())?;
+                accumulate(
+                    &mut rows,
+                    kind.label(),
+                    run.incumbent_true,
+                    run.evaluations(),
+                );
+            }
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "the seed count is a handful; no precision is lost"
+        )]
+        let n = seeds.max(1) as f64;
+        for (name, total, evals) in &rows {
+            println!(
+                "    {name:<7} mean incumbent {:.4e}   ({:.0} evaluations per run)",
+                total / n,
+                evals / n
+            );
+        }
+        println!();
+    }
     Ok(())
+}
+
+/// Folds one run into the per-searcher accumulator, preserving insertion order.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "an evaluation count is far below 2^53"
+)]
+fn accumulate(rows: &mut Vec<(String, f64, f64)>, label: &str, value: f64, evaluations: usize) {
+    if let Some(row) = rows.iter_mut().find(|(name, _, _)| name == label) {
+        row.1 += value;
+        row.2 += evaluations as f64;
+    } else {
+        rows.push((label.to_owned(), value, evaluations as f64));
+    }
 }
 
 fn main() -> ExitCode {

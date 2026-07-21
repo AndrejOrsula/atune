@@ -19,12 +19,14 @@
 pub(crate) mod runtime;
 
 mod handle;
+mod lineage;
 mod view;
 
 #[cfg(test)]
 mod loop_tests;
 
 pub use handle::{FinalReport, ReevalEntry, RetryPolicy, RetryRecord, Study, StudyBuilder};
+pub use lineage::{LineageEntry, fork_lineage};
 pub use view::StudyView;
 
 // Re-exported for convenience: a cursor is a storage concept, but almost every

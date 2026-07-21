@@ -25,16 +25,19 @@
 //!   or [`MedianPruner`](super::MedianPruner).
 //! - **Multi-seed fan study.** During a fan the loop **captures each replicate's
 //!  reports and does not stream them to the scheduler** (
-//!   notes): the fan lives in a [`Scope::Trial`](crate::storage::Scope::Trial)
-//!   state blob, and the frozen [`Scheduler`] seam hands neither a storage handle
-//!   nor the fan itself (a [`FrozenTrial`] read from storage has an empty
-//!   `replicates`). So a fan-level Wilcoxon prune **cannot** be driven through
-//!   `on_report`/`on_trial_end` today. Its honest home is a caller that holds the
-//!   study, reading the two fans through
-//!   [`Study::trial_fan`](crate::study::Study::trial_fan) and calling
-//!   [`wilcoxon_worse`] between trials. The fan's paired common-random-numbers
-//!   seeds (replicate *j* shares a seed across trials) are exactly the paired
-//!   structure the signed-rank test wants — see the free function's docs.
+//!   notes): per-replicate reports never reach [`on_report`](Scheduler::on_report),
+//!  so a *mid-fan* Wilcoxon prune is still not possible. Since the loop
+//!   *does* hand [`on_trial_end`](Scheduler::on_trial_end) the finishing trial's
+//!   fan — its per-seed [`replicates`](FrozenTrial::replicates) are populated for
+//!   a fanned study — so a scheduler can read the just-finished trial's per-seed
+//!   samples through the seam. What it still cannot read there is *another*
+//!   trial's fan: the [`StudyView`] stays fan-agnostic, so every other trial in
+//!   it has an empty `replicates`. A between-trials fan comparison (this trial's
+//!   fan against an incumbent's) therefore remains a caller-side operation:
+//!   read both fans through [`Study::trial_fan`](crate::study::Study::trial_fan)
+//!   and call [`wilcoxon_worse`]. The fan's paired common-random-numbers seeds
+//!   (replicate *j* shares a seed across trials) are exactly the paired structure
+//!   the signed-rank test wants — see the free function's docs.
 
 use super::rung::value_at_step;
 use super::{Command, Decision, Scheduler, SchedulerState};
@@ -261,19 +264,19 @@ pub const DEFAULT_MIN_PAIRS: usize = 5;
 /// # Fanned vs single-seed — what this scheduler actually sees
 ///
 /// The design imagines a Wilcoxon prune over a **fan's per-seed samples**
-///, but the frozen seams do not deliver that, and
-/// this pruner does not pretend otherwise. In a **single-seed** study the
-/// objective streams a value per report, so the per-report paired test above is
-/// honestly wired. In a **multi-seed fan** study the loop *captures* each
-/// replicate's reports and does **not** stream them to the scheduler
-/// the fan lives in a
-/// [`Scope::Trial`](crate::storage::Scope::Trial) blob the frozen [`Scheduler`]
-/// seam hands no handle to read. So a fan-level Wilcoxon prune cannot be driven
-/// through `on_report`/`on_trial_end` today; its honest home is a caller that
-/// reads the two fans through
-/// [`Study::trial_fan`](crate::study::Study::trial_fan) and calls
-/// [`wilcoxon_worse`] between trials (the fan's paired common-random-numbers
-/// seeds are exactly the matched structure that free function wants).
+///, whereas in a **single-seed** study the objective
+/// streams a value per report, so the per-report paired test above is honestly
+/// wired. In a **multi-seed fan** study the loop *captures* each replicate's
+/// reports and does **not** stream them to the scheduler,
+/// so a *mid-fan* prune is still impossible. Since the finishing
+/// trial's fan *is* visible at [`on_trial_end`](Scheduler::on_trial_end) (its
+/// [`replicates`](FrozenTrial::replicates) are populated for a fanned study),
+/// but the *other* trials in the [`StudyView`] still have empty `replicates`, so
+/// a between-trials fan comparison (this trial's fan against an incumbent's)
+/// remains a caller-side operation: read both fans through
+/// [`Study::trial_fan`](crate::study::Study::trial_fan) and call
+/// [`wilcoxon_worse`] (the fan's paired common-random-numbers seeds are exactly
+/// the matched structure that free function wants).
 ///
 /// # Why it tracks per-trial state
 ///

@@ -1,0 +1,914 @@
+//! PBT — population-based training.
+//!
+//! [`Pbt`] is the first scheduler with **fork rights**
+//! (: *a population is just N concurrent trials
+//! plus a scheduler with fork rights*): at a fixed interval each trial that
+//! reports is ranked against the population, and an underperformer **exploits** a top
+//! performer (copies its parameters and checkpoint via a [`Decision::Fork`]) and
+//! **explores** (perturbs the copied **scalar** hyperparameters). The whole
+//! public contract — the algorithm, the checkpoint contract the objective must
+//! honour, the execution model and its one honestly-reported seam limitation, the
+//! single-seed scope, and the determinism statement — lives on the [`Pbt`] type.
+
+use super::rung::value_at_step;
+use super::{Decision, Scheduler, SchedulerState};
+use crate::error::{Error, Result};
+use crate::seed::{Stream, rng_from_seed, seed_for};
+use crate::space::{Assignment, Distribution, ParamValue};
+use crate::study::StudyView;
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use rand::RngExt;
+use rand_chacha::ChaCha8Rng;
+
+/// The default **exploit** quantile: the bottom 20% of the population exploit
+/// (Jaderberg et al., 2017).
+pub const DEFAULT_BOTTOM_FRACTION: f64 = 0.2;
+
+/// The default **top** quantile: an exploit copies a random member of the best
+/// 20% (Jaderberg et al., 2017).
+pub const DEFAULT_TOP_FRACTION: f64 = 0.2;
+
+/// The default multiplicative perturbation applied when exploring *down*.
+pub const DEFAULT_PERTURB_DOWN: f64 = 0.8;
+
+/// The default multiplicative perturbation applied when exploring *up*.
+pub const DEFAULT_PERTURB_UP: f64 = 1.2;
+
+/// How a scalar hyperparameter is perturbed during the **explore** step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Perturb {
+    /// Multiply each scalar by one of two factors, chosen per parameter by the
+    /// seeded RNG (Jaderberg et al.: `0.8` or `1.2`). Integer parameters are
+    /// scaled, rounded to the nearest integer, and — like floats — clamped back
+    /// into the parameter's recorded bounds so a fork never leaves the search
+    /// space.
+    Factors {
+        /// The downward factor (`< 1` narrows/shrinks).
+        down: f64,
+        /// The upward factor (`> 1` widens/grows).
+        up: f64,
+    },
+}
+
+impl Default for Perturb {
+    /// [`DEFAULT_PERTURB_DOWN`] and [`DEFAULT_PERTURB_UP`].
+    fn default() -> Self {
+        Self::Factors {
+            down: DEFAULT_PERTURB_DOWN,
+            up: DEFAULT_PERTURB_UP,
+        }
+    }
+}
+
+impl Perturb {
+    /// Multiply each scalar by `down` or `up`, chosen at random per parameter.
+    #[must_use]
+    pub const fn factors(down: f64, up: f64) -> Self {
+        Self::Factors { down, up }
+    }
+
+    /// Builds the fork **mutation**: the perturbed **scalar** parameters of
+    /// `parent`.
+    ///
+    /// Only [`F64`](ParamValue::F64) and [`I64`](ParamValue::I64) parameters are
+    /// perturbed. [`Cat`](ParamValue::Cat)/[`Bool`](ParamValue::Bool) parameters
+    /// are shape parameters and are **omitted** from the mutation entirely, so
+    /// the child inherits them verbatim and the loop's scalar-only fork guard
+    /// always accepts the result. Each perturbed
+    /// value is clamped to the parameter's recorded
+    /// [`Distribution`](crate::space::Distribution) bounds.
+    #[must_use]
+    fn mutate(self, parent: &FrozenTrial, rng: &mut ChaCha8Rng) -> Assignment {
+        let mut mutation = Assignment::new();
+        for (name, value) in &parent.params {
+            if let Some(perturbed) = self.perturb_one(*value, parent.distributions.get(name), rng) {
+                mutation.insert(name.clone(), perturbed);
+            }
+        }
+        mutation
+    }
+
+    /// Perturbs one parameter, or `None` for a shape parameter left untouched.
+    fn perturb_one(
+        self,
+        value: ParamValue,
+        dist: Option<&Distribution>,
+        rng: &mut ChaCha8Rng,
+    ) -> Option<ParamValue> {
+        match self {
+            Self::Factors { down, up } => {
+                let factor = if rng.random::<bool>() { up } else { down };
+                match value {
+                    ParamValue::F64(x) => Some(ParamValue::F64(clamp_f64(x * factor, dist))),
+                    ParamValue::I64(x) => {
+                        Some(ParamValue::I64(clamp_i64(scale_int(x, factor), dist)))
+                    }
+                    // Shape parameters are never perturbed (resume-blocked).
+                    ParamValue::Cat(_) | ParamValue::Bool(_) => None,
+                }
+            }
+        }
+    }
+}
+
+/// Scales an integer hyperparameter by `factor`, rounding to the nearest integer.
+///
+/// The float→int conversion is saturating (Rust's `as`), so a runaway factor
+/// cannot overflow; the caller clamps the result to the parameter's bounds
+/// anyway.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "a hyperparameter integer is tiny (well inside f64's exact range); the float→int cast is saturating and the result is clamped to the distribution bounds"
+)]
+fn scale_int(value: i64, factor: f64) -> i64 {
+    (value as f64 * factor).round() as i64
+}
+
+/// Clamps a perturbed float to its `Float` distribution bounds, if known.
+fn clamp_f64(value: f64, dist: Option<&Distribution>) -> f64 {
+    match dist {
+        Some(Distribution::Float { low, high, .. }) if low <= high => value.clamp(*low, *high),
+        _ => value,
+    }
+}
+
+/// Clamps a perturbed integer to its `Int` distribution bounds, if known.
+fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
+    match dist {
+        Some(Distribution::Int { low, high, .. }) if low <= high => value.clamp(*low, *high),
+        _ => value,
+    }
+}
+
+/// Population-based training: exploit-and-explore at a fixed interval
+///
+/// A population of trials trains in parallel; at a fixed **interval** (in the
+/// study's [`ResourceUnit`](crate::study::ResourceUnit)) each trial that reports
+/// is ranked against the population, and an **underperformer** (in the worst
+/// [`bottom_fraction`](Pbt::with_bottom_fraction)) is told to **exploit and
+/// explore**:
+///
+/// - **exploit** — copy a randomly chosen **top performer** (from the best
+///   [`top_fraction`](Pbt::with_top_fraction)): its parameters *and* its
+///   checkpoint reference. That is a [`Decision::Fork`] whose `parent` is the top
+///   trial, so the child resumes from the parent's checkpoint
+/// - **explore** — perturb the exploited **scalar** hyperparameters (a learning
+///   rate, an entropy coefficient) by a documented factor
+///   ([`Perturb`]); these become the fork
+///   [`mutation`](Decision::Fork). **Shape** parameters (categorical/boolean) are
+///   never perturbed — they change the model's architecture and the parent
+///   checkpoint would not load into a differently-shaped model
+/// which is why the loop refuses a shape
+///   mutation.
+///
+/// A trial **above** the exploit quantile just [continues](Decision::Continue).
+/// PBT thereby learns a hyperparameter **schedule**: a lineage can carry one
+/// learning rate early and, through a later exploit-and-explore, inherit and
+/// perturb it to another — an adaptation no single fixed value achieves.
+///
+/// # The checkpoint contract the objective must honour
+///
+/// Exploit is only *real* if there is a checkpoint to copy. A PBT objective is
+/// therefore expected to
+/// [`record_checkpoint`](crate::objective::TrialCtx::record_checkpoint) at each
+/// interval (an specialized workloads-dir path, an artifact id — `atune` stores the
+/// reference, never the bytes). A forked child then
+/// receives that reference through
+/// [`parent_checkpoint`](crate::objective::TrialCtx::parent_checkpoint) — for a
+/// [`Subprocess`](crate::exec::Subprocess) child, as the
+/// [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT) environment variable — and is
+/// expected to warm-restart from it. If an objective records no checkpoint,
+/// exploit degrades gracefully to *copy the parameters only* (a cold start with
+/// the winning configuration); nothing panics.
+///
+/// # The execution model, and one seam limitation reported honestly
+///
+/// PBT works against today's oniro through the chained
+/// `run_training(steps = interval)` → `run_training_resume` model
+/// a trial trains toward the interval,
+/// [`record_checkpoint`](crate::objective::TrialCtx::record_checkpoint)s and
+/// [`report`](crate::objective::TrialCtx::report)s there; PBT ranks it; the child
+/// it forks resumes the winner. The population is the set of concurrent trials —
+/// run under [`parallelism(N)`](crate::study::StudyBuilder::parallelism) or a
+/// population ask/tell loop.
+///
+/// **The one limitation.** The frozen [`Decision`] cannot both *stop* the
+/// reporting underperformer **and** *fork* a replacement in a single answer: a
+/// [`Fork`](Decision::Fork) deliberately does **not** stop the trial that emitted
+/// it (it spawns a *sibling*). So `atune`'s PBT
+/// does not overwrite an underperformer *in place* the way the canonical
+/// algorithm does; it adds the exploit child and lets the underperformer run out
+/// its own segment. Over a run the exploit children dominate the population (they
+/// carry the winning configurations forward), so the search is sound, but a true
+/// in-place replacement would want a small **additive** seam — a companion
+/// [`Command`](crate::scheduler::Command) that stops the parent, emitted
+/// alongside the fork. This is reported, not silently worked around
+///
+/// # Single-seed vs multi-seed
+///
+/// This is **single-seed** PBT: it works directly on the
+/// [`Fork`](Decision::Fork)/checkpoint seam, where each trial is one evaluation
+/// and streams a value per [`report`](crate::objective::TrialCtx::report). A
+/// *fanned* population (PBT over multi-seed fans) needs fan×fork wiring, which remains
+/// deferred — during a fan the loop captures per-replicate
+/// reports and does not stream them to [`on_report`](Scheduler::on_report), so
+/// PBT never sees a fan's intervals — and is left to later work.
+///
+/// # Determinism
+///
+/// Single-worker PBT with a fixed seed is **reproducible**: the population a
+/// decision reads is the ask-time [`StudyView`], the exploited top performer is
+/// chosen by an RNG seeded from the reporting trial's derived seed and the step
+/// (never ambient entropy), and the perturbation draws from the same RNG. Under
+/// [`parallelism`](crate::study::StudyBuilder::parallelism) the population at each
+/// interval depends on completion order, so — exactly like every
+/// history-dependent scheduler — a PBT study is
+/// **replayable, not pre-determined**. The genealogy is fully **reconstructable
+/// from storage** (parent links + the recorded parameters, read through
+/// [`Study::lineage`](crate::study::Study::lineage)), so PBT keeps **no persistent
+/// scheduler state** — [`state`](Scheduler::state) is `None`, like ASHA's rung
+/// tables are recomputed from the view.
+///
+/// ```
+/// use atune_core::scheduler::Pbt;
+///
+/// // Decide every 10 resource units; Jaderberg defaults (bottom/top 20%,
+/// // perturb by 0.8 / 1.2).
+/// let pbt = Pbt::new(10)?;
+/// assert_eq!(pbt.interval(), 10);
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pbt {
+    /// The interval, in the study's [`ResourceUnit`](crate::study::ResourceUnit),
+    /// at which the population is ranked.
+    interval: u64,
+    /// The fraction of the population that exploits (the worst
+    /// `bottom_fraction`).
+    bottom_fraction: f64,
+    /// The fraction of the population an exploit may copy (the best
+    /// `top_fraction`).
+    top_fraction: f64,
+    /// How the exploited scalar hyperparameters are perturbed.
+    perturb: Perturb,
+    /// Which objective dimension to rank by.
+    obj: usize,
+}
+
+impl Pbt {
+    /// Builds a PBT scheduler that decides every `interval` resource units, with
+    /// the Jaderberg defaults ([`DEFAULT_BOTTOM_FRACTION`],
+    /// [`DEFAULT_TOP_FRACTION`], [`Perturb::default`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if `interval` is `0` — an interval of zero would
+    /// gate every trial before it has run, exactly as a rung at step 0 does
+    /// ([`RungLadder::new`](crate::scheduler::RungLadder::new)).
+    pub fn new(interval: u64) -> Result<Self> {
+        if interval == 0 {
+            return Err(Error::InvalidSpace(
+                "a PBT interval must be >= 1: an interval of 0 would rank every trial before it \
+                 has trained"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            interval,
+            bottom_fraction: DEFAULT_BOTTOM_FRACTION,
+            top_fraction: DEFAULT_TOP_FRACTION,
+            perturb: Perturb::default(),
+            obj: 0,
+        })
+    }
+
+    /// Sets the **exploit** quantile — the worst `fraction` of the population
+    /// exploit (clamped to `[0, 1]`; `0` disables exploiting).
+    #[must_use]
+    pub fn with_bottom_fraction(mut self, fraction: f64) -> Self {
+        self.bottom_fraction = fraction.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the **top** quantile — an exploit copies a random member of the best
+    /// `fraction` (clamped to `[0, 1]`; `0` disables exploiting).
+    #[must_use]
+    pub fn with_top_fraction(mut self, fraction: f64) -> Self {
+        self.top_fraction = fraction.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the explore perturbation (default [`Perturb::default`]).
+    #[must_use]
+    pub const fn with_perturb(mut self, perturb: Perturb) -> Self {
+        self.perturb = perturb;
+        self
+    }
+
+    /// Selects which objective dimension PBT ranks by (default `0`).
+    #[must_use]
+    pub const fn with_objective(mut self, obj: usize) -> Self {
+        self.obj = obj;
+        self
+    }
+
+    /// The interval, in the study's resource unit, at which PBT decides.
+    #[must_use]
+    pub const fn interval(&self) -> u64 {
+        self.interval
+    }
+
+    /// The exploit quantile.
+    #[must_use]
+    pub const fn bottom_fraction(&self) -> f64 {
+        self.bottom_fraction
+    }
+
+    /// The top quantile.
+    #[must_use]
+    pub const fn top_fraction(&self) -> f64 {
+        self.top_fraction
+    }
+
+    /// The exploit-and-explore decision for `value` reported at `step` by
+    /// `reporter`.
+    ///
+    /// Split out of [`on_report`](Scheduler::on_report) so it is testable without
+    /// the loop. Returns [`Continue`](Decision::Continue) unless the reporter is
+    /// an interval-boundary underperformer with a top performer to copy, in which
+    /// case it returns a [`Fork`](Decision::Fork) of that top performer with the
+    /// explore mutation applied.
+    fn decide(&self, view: &StudyView, reporter: &TrialMeta, step: u64, value: f64) -> Decision {
+        let [direction] = view.directions() else {
+            // Successive-halving-style single-objective ranking; a multi-objective
+            // study is never forked rather than gate on one dimension.
+            return Decision::Continue;
+        };
+        let direction = *direction;
+
+        // Only an exact interval boundary is a decision point (step 0 is the
+        // start line, never a boundary), so the ranked value is the value *at
+        // that resource*, the same resource every competitor is judged at —
+        // exactly ASHA's rung discipline.
+        if step == 0 || !step.is_multiple_of(self.interval) {
+            return Decision::Continue;
+        }
+
+        // The population that reached this interval: every occupant with a value
+        // at exactly this step. The reporting trial is normally not in the view
+        // (created after the ask-time sync); it is excluded explicitly anyway —
+        // so it can never rank against or exploit *itself* — and ranked in
+        // separately below.
+        let members: Vec<(&FrozenTrial, f64)> = view
+            .all()
+            .filter(|trial| trial.id != reporter.id && occupies_population(trial.state))
+            .filter_map(|trial| value_at_step(trial, step, self.obj).map(|v| (trial, v)))
+            .collect();
+
+        let n = members.len() + 1; // + the reporter
+        let n_bottom = quantile_count(self.bottom_fraction, n);
+        let n_top = quantile_count(self.top_fraction, n);
+        if n_bottom == 0 || n_top == 0 {
+            // Population too small for a quantile to name anyone — optimistic, so
+            // a baseline can form (the degenerate one-trial case lands here too).
+            return Decision::Continue;
+        }
+
+        // The reporter underperforms when at least `n - n_bottom` members are
+        // *strictly* better than it — i.e. it is among the worst `n_bottom`. Ties
+        // never count as "better", so a trial tied with the field is never an
+        // underperformer. A NaN (diverged) reporter is always an underperformer.
+        let strictly_better = members
+            .iter()
+            .filter(|(_, other)| direction.is_better(*other, value))
+            .count();
+        let is_underperformer = value.is_nan() || strictly_better >= n - n_bottom;
+        if !is_underperformer {
+            return Decision::Continue;
+        }
+
+        // The top set: the best `n_top` members (fewer than `n_top` peers are
+        // strictly better), excluding diverged ones — a NaN top performer has no
+        // meaningful checkpoint to copy.
+        let top: Vec<&FrozenTrial> = members
+            .iter()
+            .filter(|(_, v)| !v.is_nan())
+            .filter(|(_, v)| {
+                members
+                    .iter()
+                    .filter(|(_, other)| direction.is_better(*other, *v))
+                    .count()
+                    < n_top
+            })
+            .map(|(trial, _)| *trial)
+            .collect();
+        if top.is_empty() {
+            // No top performer to exploit (e.g. everyone else diverged) — clean,
+            // not a panic.
+            return Decision::Continue;
+        }
+
+        // Exploit: choose a top performer, and explore: perturb it. Both draw
+        // from an RNG seeded from the reporting trial's derived seed and the step,
+        // so the choice is reproducible single-worker and never uses ambient
+        // entropy.
+        let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
+        let parent = top[rng.random_range(0..top.len())];
+        let mutation = self.perturb.mutate(parent, &mut rng);
+        Decision::Fork {
+            parent: parent.id,
+            mutation,
+        }
+    }
+}
+
+impl Scheduler for Pbt {
+    /// Exploits-and-explores at each interval; see the [type docs](Pbt).
+    ///
+    /// # Errors
+    ///
+    /// Never — the decision is total.
+    fn on_report(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        step: u64,
+        values: &[f64],
+    ) -> Result<Decision> {
+        let Some(&value) = values.get(self.obj) else {
+            return Ok(Decision::Continue);
+        };
+        Ok(self.decide(study, trial, step, value))
+    }
+
+    /// `None`: PBT's genealogy lives in storage (parent links + checkpoints), so
+    /// the scheduler recomputes every decision from the [`StudyView`] and persists
+    /// nothing — see [the type docs](Pbt#determinism).
+    fn state(&self) -> Result<Option<SchedulerState>> {
+        Ok(None)
+    }
+}
+
+/// Whether a trial's life-cycle state lets it occupy the population at an
+/// interval.
+///
+/// Mirrors the rung-occupant rule
+/// ([`competitors_at_rung`](super::rung)): a `Failed` trial crashed (invisible to
+/// ranking) and a `Waiting` one has no reports; everything else that reported at
+/// the interval is a legitimate population member — including a still-running
+/// trial that has passed it (the asynchronous part) and a paused one.
+const fn occupies_population(state: TrialState) -> bool {
+    matches!(
+        state,
+        TrialState::Complete | TrialState::Pruned | TrialState::Running | TrialState::Paused
+    )
+}
+
+/// `floor(fraction · n)` for a quantile over a population of `n`.
+///
+/// `fraction` is clamped to `[0, 1]`, so the product lies in `[0, n]`: it is
+/// non-negative and never exceeds `n`, so the floored cast to `usize` is total.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a population count is tiny (exact in f64); the product lies in [0, n], so the floored cast is non-negative and within usize"
+)]
+fn quantile_count(fraction: f64, n: usize) -> usize {
+    (fraction.clamp(0.0, 1.0) * n as f64).floor() as usize
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    reason = "tests may panic, compare exact constants, and cast small counts"
+)]
+mod tests {
+    use super::{DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, Pbt, Perturb};
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::scheduler::{Decision, Scheduler};
+    use crate::space::{Distribution, ParamValue};
+    use crate::study::{Direction, StudyView};
+    use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+
+    const STUDY: StudyId = StudyId::new(1);
+
+    /// A completed population member: `value` at the interval `step`, carrying a
+    /// scalar `lr` (and its recorded distribution, so a perturbation can clamp).
+    fn member(number: u64, step: u64, value: f64, lr: f64) -> FrozenTrial {
+        let mut trial = FrozenTrial::new(
+            TrialId::new(100 + number),
+            TrialNumber::new(number),
+            STUDY,
+            0,
+        );
+        trial.state = TrialState::Complete;
+        trial.intermediates = vec![(step, vec![value])];
+        trial.params.insert("lr", ParamValue::F64(lr));
+        trial
+            .distributions
+            .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+        trial
+    }
+
+    fn view(direction: Direction) -> StudyView {
+        StudyView::new(STUDY, vec![direction], None)
+    }
+
+    /// The reporting trial, with a fixed derived seed so the exploit choice is
+    /// reproducible.
+    fn reporter(number: u64) -> TrialMeta {
+        TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 42)
+    }
+
+    /// A hand-built population of five members with values `10..50` at the
+    /// interval, each with a distinct `lr`.
+    fn population(direction: Direction) -> StudyView {
+        let mut v = view(direction);
+        for (n, (value, lr)) in [
+            (10.0, 0.10),
+            (20.0, 0.20),
+            (30.0, 0.30),
+            (40.0, 0.40),
+            (50.0, 0.50),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v.upsert(member(n as u64, 10, value, lr));
+        }
+        v
+    }
+
+    // ---- the exploit / continue decision -----------------------------------
+
+    /// An underperformer at the interval forks from a top performer, carrying a
+    /// scalar-only mutation; the parent it copies is one of the top set.
+    #[test]
+    fn an_underperformer_forks_from_a_top_performer() {
+        let pbt = Pbt::new(10).unwrap();
+        let v = population(Direction::Minimize); // best = small
+        // Reporter value 99 (worst of six): n = 6, n_bottom = 1, n_top = 1.
+        let decision = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap();
+        let Decision::Fork { parent, mutation } = decision else {
+            panic!("an interval-boundary underperformer must fork, got {decision:?}");
+        };
+        // The exploited parent is the best member (value 10, number 0) — the only
+        // one in the top 1/6.
+        assert_eq!(parent, TrialId::new(100), "copies the single top performer");
+        // The mutation perturbs the parent's scalar `lr` and nothing else.
+        assert_eq!(mutation.len(), 1);
+        let perturbed = mutation.get("lr").unwrap().as_f64().unwrap();
+        // Parent lr is 0.10; the factor is 0.8 or 1.2.
+        assert!(
+            perturbed == 0.10 * DEFAULT_PERTURB_DOWN || perturbed == 0.10 * DEFAULT_PERTURB_UP,
+            "explore multiplies the scalar by one of the two factors, got {perturbed}"
+        );
+    }
+
+    /// A trial above the exploit quantile just continues.
+    #[test]
+    fn a_top_performer_continues() {
+        let pbt = Pbt::new(10).unwrap();
+        let v = population(Direction::Minimize);
+        // Reporter value 5 (best of six): not in the worst 1/6.
+        assert_eq!(
+            pbt.on_report(&v, &reporter(5), 10, &[5.0]).unwrap(),
+            Decision::Continue
+        );
+    }
+
+    /// Maximize flips which end exploits.
+    #[test]
+    fn maximize_flips_who_exploits() {
+        let pbt = Pbt::new(10).unwrap();
+        let v = population(Direction::Maximize); // best = large
+        // Worst of six (value 5) exploits; it copies the best (value 50).
+        let decision = pbt.on_report(&v, &reporter(5), 10, &[5.0]).unwrap();
+        let Decision::Fork { parent, .. } = decision else {
+            panic!("got {decision:?}");
+        };
+        assert_eq!(parent, TrialId::new(104), "copies the highest-value member");
+        // The best of six just continues.
+        assert_eq!(
+            pbt.on_report(&v, &reporter(5), 10, &[55.0]).unwrap(),
+            Decision::Continue
+        );
+    }
+
+    /// Between intervals nothing is ever a decision point, so no fork fires even
+    /// for the worst trial.
+    #[test]
+    fn between_intervals_is_never_a_decision_point() {
+        let pbt = Pbt::new(10).unwrap();
+        let v = population(Direction::Minimize); // members reported at step 10
+        for step in [1, 5, 9, 11, 15, 19] {
+            assert_eq!(
+                pbt.on_report(&v, &reporter(5), step, &[999.0]).unwrap(),
+                Decision::Continue,
+                "step {step} is not an interval boundary"
+            );
+        }
+        // The interval boundary (step 10, where the population reported) fires.
+        assert!(matches!(
+            pbt.on_report(&v, &reporter(5), 10, &[999.0]).unwrap(),
+            Decision::Fork { .. }
+        ));
+    }
+
+    /// A diverged (NaN) reporter is always an underperformer and exploits — the
+    /// RL crash-reality case.
+    #[test]
+    fn a_diverged_reporter_exploits() {
+        let pbt = Pbt::new(10).unwrap();
+        let v = population(Direction::Minimize);
+        assert!(matches!(
+            pbt.on_report(&v, &reporter(5), 10, &[f64::NAN]).unwrap(),
+            Decision::Fork { .. }
+        ));
+    }
+
+    // ---- the perturbation math ---------------------------------------------
+
+    /// The perturbation multiplies scalars by a factor, clamps to bounds, and
+    /// never touches shape (categorical/boolean) parameters.
+    #[test]
+    fn perturbation_scales_scalars_clamps_and_skips_shape() {
+        use rand::SeedableRng;
+        let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        parent.params.insert("lr", ParamValue::F64(0.5));
+        parent
+            .distributions
+            .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+        parent.params.insert("epochs", ParamValue::I64(10));
+        parent
+            .distributions
+            .insert("epochs".into(), Distribution::int(1, 100).unwrap());
+        // A scalar at the upper bound: even the up-factor must clamp back in.
+        parent.params.insert("clip", ParamValue::F64(1.0));
+        parent
+            .distributions
+            .insert("clip".into(), Distribution::float(0.0, 1.0).unwrap());
+        // Shape parameters must be left out of the mutation entirely.
+        parent.params.insert("opt", ParamValue::Cat(1));
+        parent.params.insert("use_gae", ParamValue::Bool(true));
+
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+        let mutation = Perturb::default().mutate(&parent, &mut rng);
+
+        // Only the three scalars are perturbed; the two shape params are absent.
+        assert_eq!(mutation.len(), 3, "shape parameters are not perturbed");
+        assert!(mutation.get("opt").is_none());
+        assert!(mutation.get("use_gae").is_none());
+
+        let lr = mutation.get("lr").unwrap().as_f64().unwrap();
+        assert!(
+            lr == 0.5 * 0.8 || lr == 0.5 * 1.2,
+            "lr scaled by a factor: {lr}"
+        );
+
+        let epochs = mutation.get("epochs").unwrap().as_i64().unwrap();
+        assert!(
+            epochs == 8 || epochs == 12,
+            "epochs scaled and rounded: {epochs}"
+        );
+
+        let clip = mutation.get("clip").unwrap().as_f64().unwrap();
+        assert!(
+            clip <= 1.0,
+            "a perturbed scalar is clamped to its bounds: {clip}"
+        );
+        assert!(
+            clip == 1.0 * 0.8 || clip == 1.0,
+            "0.8 stays in-range, 1.2 clamps to 1.0"
+        );
+    }
+
+    /// The fork mutation is scalar-only, so the loop's scalar-only fork guard
+    /// always accepts it.
+    #[test]
+    fn the_fork_mutation_is_scalar_only() {
+        let pbt = Pbt::new(10).unwrap();
+        let mut v = view(Direction::Minimize);
+        // A population whose members carry a shape parameter too.
+        for (n, value) in [10.0, 20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
+            let mut m = member(n as u64, 10, value, 0.1 * (n as f64 + 1.0));
+            m.params.insert("opt", ParamValue::Cat(0));
+            v.upsert(m);
+        }
+        let Decision::Fork { mutation, .. } = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap()
+        else {
+            panic!("expected a fork");
+        };
+        for (name, value) in &mutation {
+            assert!(
+                matches!(value, ParamValue::F64(_) | ParamValue::I64(_)),
+                "mutation of `{name}` must be scalar, got {value:?}"
+            );
+        }
+    }
+
+    // ---- determinism -------------------------------------------------------
+
+    /// The same view, reporter and step decide identically (parent *and*
+    /// perturbation) — single-worker reproducibility.
+    #[test]
+    fn the_decision_is_deterministic() {
+        let pbt = Pbt::new(10).unwrap();
+        let v = population(Direction::Minimize);
+        let first = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap();
+        let second = pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap();
+        assert_eq!(first, second, "same inputs, same fork parent and mutation");
+        // A different reporting trial number seeds a (possibly) different choice,
+        // but is itself reproducible.
+        let other = pbt.on_report(&v, &reporter(6), 10, &[99.0]).unwrap();
+        assert_eq!(other, pbt.on_report(&v, &reporter(6), 10, &[99.0]).unwrap());
+    }
+
+    // ---- degenerate cases (clean, never a panic) ---------------------------
+
+    /// A population too small for a quantile (one trial, all-equal, no top) just
+    /// continues.
+    #[test]
+    fn degenerate_populations_continue_cleanly() {
+        let pbt = Pbt::new(10).unwrap();
+
+        // One trial (the reporter alone): n = 1, no quantile, Continue.
+        let empty = view(Direction::Minimize);
+        assert_eq!(
+            pbt.on_report(&empty, &reporter(0), 10, &[5.0]).unwrap(),
+            Decision::Continue
+        );
+
+        // All-equal values across a full population: nobody is *strictly* worse,
+        // so nobody exploits.
+        let mut equal = view(Direction::Minimize);
+        for n in 0..5 {
+            equal.upsert(member(n, 10, 7.0, 0.1));
+        }
+        assert_eq!(
+            pbt.on_report(&equal, &reporter(5), 10, &[7.0]).unwrap(),
+            Decision::Continue,
+            "an all-equal field prunes nobody"
+        );
+
+        // No usable top performer: every member diverged (NaN), so even a NaN
+        // reporter has nothing to copy.
+        let mut all_nan = view(Direction::Minimize);
+        for n in 0..5 {
+            all_nan.upsert(member(n, 10, f64::NAN, 0.1));
+        }
+        assert_eq!(
+            pbt.on_report(&all_nan, &reporter(5), 10, &[f64::NAN])
+                .unwrap(),
+            Decision::Continue,
+            "no finite top performer to exploit"
+        );
+    }
+
+    /// A multi-objective study is never forked (no single dimension to rank by).
+    #[test]
+    fn multi_objective_is_never_forked() {
+        let pbt = Pbt::new(10).unwrap();
+        let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
+        for n in 0..5 {
+            let mut m = member(n, 10, 9.0, 0.1);
+            m.intermediates = vec![(10, vec![9.0, 9.0])];
+            v.upsert(m);
+        }
+        assert_eq!(
+            pbt.on_report(&v, &reporter(5), 10, &[100.0, 100.0])
+                .unwrap(),
+            Decision::Continue
+        );
+    }
+
+    #[test]
+    fn a_zero_interval_is_rejected() {
+        assert!(
+            Pbt::new(0).is_err(),
+            "an interval of 0 gates before any run"
+        );
+        assert!(Pbt::new(1).is_ok());
+    }
+
+    #[test]
+    fn fractions_are_clamped_and_no_state_is_persisted() {
+        let pbt = Pbt::new(5)
+            .unwrap()
+            .with_bottom_fraction(2.0)
+            .with_top_fraction(-1.0);
+        assert_eq!(pbt.bottom_fraction(), 1.0);
+        assert_eq!(pbt.top_fraction(), 0.0);
+        assert!(
+            pbt.state().unwrap().is_none(),
+            "PBT recomputes from the view"
+        );
+    }
+
+    // ---- end to end through the real study loop ----------------------------
+
+    use crate::clock::ManualClock;
+    use crate::objective::{Outcome, TrialCtx};
+    use crate::space::{ParamSpec, Scale, SpaceSchema};
+    use crate::study::{Budget, Study, StudyConfig};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn lr_space() -> SpaceSchema {
+        SpaceSchema::new([ParamSpec::new("lr", Distribution::float(1e-3, 1.0).unwrap()).unwrap()])
+            .unwrap()
+    }
+
+    /// One trial's e2e record: its id, its fork parent (if any) and its `lr`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Node {
+        id: TrialId,
+        parent: Option<TrialId>,
+        lr: f64,
+    }
+
+    /// Runs a small single-worker PBT study whose per-trial value is its trial
+    /// number (so later trials are the worst of the field and provoke a fork),
+    /// and returns, per trial number, its [`Node`].
+    fn run_pbt(seed: u64) -> BTreeMap<u64, Node> {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .scheduler(Arc::new(Pbt::new(1).unwrap())) // decide at every report (step 1)
+            .budget(Budget::trials(9))
+            .create(
+                StudyConfig::new("pbt-e2e")
+                    .with_seed(seed)
+                    .with_space(lr_space()),
+            )
+            .unwrap();
+
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> crate::error::Result<Outcome> {
+                let _lr = ctx.suggest_f64("lr", 1e-3..=1.0, Scale::Linear)?;
+                // Record a checkpoint so exploit has a reference to copy.
+                ctx.record_checkpoint(1, format!("ckpt/{}", ctx.meta().id.get()))?;
+                // Value = trial number: monotone, so every trial from the fifth
+                // on is the worst of the field so far and exploits a top one.
+                let value = ctx.meta().number.get() as f64;
+                ctx.report(1, &[value])?; // Pbt decides here
+                Ok(value.into())
+            })
+            .unwrap();
+
+        study
+            .view()
+            .unwrap()
+            .all()
+            .map(|t| {
+                (
+                    t.number.get(),
+                    Node {
+                        id: t.id,
+                        parent: t.parent,
+                        lr: t.params.get("lr").and_then(ParamValue::as_f64).unwrap(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// End to end through the real loop: a PBT study forks underperformers from
+    /// top performers, records lineage on the child, perturbs the parent's `lr`,
+    /// and is reproducible single-worker.
+    #[test]
+    fn pbt_forks_through_the_loop_with_perturbed_lineage() {
+        let first = run_pbt(2024);
+        let by_id: BTreeMap<TrialId, Node> = first.values().map(|n| (n.id, *n)).collect();
+
+        // At least one trial was forked (records a parent).
+        let forked: Vec<&Node> = first.values().filter(|n| n.parent.is_some()).collect();
+        assert!(
+            !forked.is_empty(),
+            "over nine trials PBT must fork at least one underperformer"
+        );
+
+        // Each forked child's lr is the exploited parent's lr scaled by a factor
+        // (possibly clamped to the [1e-3, 1.0] bounds).
+        for child in &forked {
+            let parent = by_id[&child.parent.unwrap()];
+            let down = (parent.lr * DEFAULT_PERTURB_DOWN).clamp(1e-3, 1.0);
+            let up = (parent.lr * DEFAULT_PERTURB_UP).clamp(1e-3, 1.0);
+            assert!(
+                child.lr == down || child.lr == up,
+                "child lr {} must be parent lr {} perturbed (× {DEFAULT_PERTURB_DOWN} or × {DEFAULT_PERTURB_UP})",
+                child.lr,
+                parent.lr
+            );
+        }
+
+        // Reproducible single-worker: the same seed replays the same lineage.
+        let second = run_pbt(2024);
+        assert_eq!(first, second, "single-worker PBT is reproducible");
+    }
+}

@@ -26,8 +26,12 @@ conformance = ["atune_core/conformance"]
 # ---------------------------------------------------------------------------
 # In-house GP-EI sampler (pulls `faer` for Cholesky/eigendecomposition).
 gp = []
-# In-house CMA-ES sampler (pulls `faer`).
-cmaes = []
+# In-house CMA-ES sampler. `faer` is the linalg floor: it does the
+# covariance eigendecomposition and nothing else. Gated because that dependency
+# tree is the heaviest thing in the graph and `atune_core` must stay tiny and
+# `wasm32`-clean; a heavy-dep algorithm lives in the facade for exactly this
+# reason, so `atune_core` never learns the word `faer`.
+cmaes = ["dep:faer", "dep:rand", "dep:rand_chacha", "dep:serde"]
 # `SqliteStorage` backed by bundled rusqlite.
 sqlite = []
 # fANOVA hyperparameter-importance analysis.
@@ -49,9 +53,28 @@ atune_core.workspace = true
 # prelude; its generated code names `::atune::…`, so the facade is the
 # crate a `#[derive(Space)]` user depends on.
 atune_derive.workspace = true
+# The linear-algebra floor: pure Rust, no BLAS, no system deps, no GPU
+# ever. `default-features = false` deliberately drops `rayon` (a parallel
+# reduction would make the eigendecomposition's rounding thread-count
+# dependent, and CMA-ES state must be reproducible), `npy`, `sparse-linalg` and
+# `rand`. Only the `cmaes` feature pulls it.
+faer = { version = "0.24.4", optional = true, default-features = false }
+# The pinned RNG for the CMA-ES offspring draws (the determinism contract).
+# Same workspace pins `atune_core` uses; `cmaes`-gated.
+rand = { workspace = true, optional = true }
+rand_chacha = { workspace = true, optional = true }
+# `#[derive(Serialize, Deserialize)]` on the CMA-ES state blob.
+serde = { workspace = true, optional = true }
 # Only for the `optuna-compat` export writer (float rendering + its tests);
 # gated so the default facade build pulls nothing new.
 serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Tests only: the CMA-ES state tests round-trip a `StateBlob` through JSON
+# *text* — the exact thing storage does — so that "no non-finite float ever
+# reaches the blob" is asserted on the bytes and on the decoded value, not on a
+# claim. A dev-dependency adds nothing to the shipped dependency graph.
+serde_json.workspace = true
 
 [lints]
 workspace = true

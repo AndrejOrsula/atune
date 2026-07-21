@@ -11,15 +11,22 @@ happens in exactly one place.
 
 ## Implemented so far
 
-The facade exports the capabilities implemented so far:
+Implemented so far. What exists is what is exported:
 
 - `Study`, with ask/tell and a thread-parallel `optimize` loop;
-- the `Random` and `Grid` samplers, and `MemStorage`;
+- the `Random`, `Grid`, `Qmc` (Sobol), `Tpe` and `Dehb` samplers, plus
+  **`Cmaes`** behind the `cmaes` feature;
+- the `MedianPruner`, `AshaPruner`, `HyperbandPruner`, `Patient`,
+  `WilcoxonPruner` and `Pbt` schedulers;
+- `MemStorage` and `JournalStorage`, the multi-seed `SeedProtocol`, the string
+  DSL and `#[derive(Space)]`;
 - the define-by-run `suggest_*` API on `TrialCtx`;
-- runs that reproduce exactly from a fixed seed, on any number of threads.
+- runs that reproduce exactly from a fixed seed — trial-number-indexed for the
+  stateless samplers on any number of threads, and single-worker-plus-replayable
+  for the history-dependent ones (TPE, DEHB, CMA-ES).
 
-Not implemented yet: TPE, journal storage, `#[derive(Space)]` and the CLI's subcommands.
-The public API may still evolve.
+`SqliteStorage`, the Python package and the GUI arrive later (see the roadmap).
+No API is stable yet.
 
 ## Quickstart
 
@@ -55,6 +62,7 @@ The same program is runnable as
 | `atune::prelude` | what writing an objective needs, and nothing else |
 | crate root | the same names, for callers who dislike glob imports |
 | `atune::{clock, error, id, objective, sampler, scheduler, seed, space, storage, study, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
+| `atune::cmaes` | the in-house CMA-ES sampler and its constants (`cmaes` feature) |
 | `atune::atune_core` | the escape hatch — everything, uncurated |
 
 ## Features
@@ -63,6 +71,8 @@ The same program is runnable as
 |---|---|---|
 | `system` | yes | OS facilities: system clock, thread-parallel `optimize` |
 | `conformance` | no | Re-exports the storage conformance suite as `atune::storage::conformance` |
+| `cmaes` | no | **`atune::cmaes::Cmaes`** — the in-house CMA-ES sampler. Pulls [`faer`](https://crates.io/crates/faer) (pure Rust, no BLAS, no GPU) for the one thing it needs a decomposition for: the symmetric eigendecomposition of the covariance. Gated so `atune_core` never gains a `faer` edge in any feature combination and stays `wasm32`-clean by construction |
+| `optuna-compat` | no | Optuna journal **export** (`atune export --optuna`); import and RDB support are not implemented yet |
 
 Without `system` the facade is `wasm32`-compatible, and `optimize` refuses a
 `parallelism` above 1 rather than silently running sequentially.

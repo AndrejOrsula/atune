@@ -24,6 +24,11 @@
 //! | [`HyperbandPruner`] | pruner | as ASHA, within a `crc32(study, trial)`-assigned bracket |
 //! | [`Patient`] | decorator | delays an inner prune until `N` non-improving reports |
 //! | [`WilcoxonPruner`] | pruner | significantly worse than the incumbent under a paired signed-rank test |
+//! | [`Pbt`] | scheduler | forks an underperformer from a top performer at each interval (exploit + explore) |
+//!
+//! [`Pbt`] is the first scheduler that uses [`Decision::Fork`] rights — a
+//! population of trials in which an underperformer copies and perturbs a top
+//! performer's checkpoint.
 //!
 //! ASHA and Hyperband share a reusable rung core — the [`RungLadder`] of
 //! resource levels, the [`is_promotable`] promotion rule, and the storage-free
@@ -44,12 +49,13 @@
 //! # Status
 //!
 //! The declarations are frozen; [`NopScheduler`] and the real
-//! pruners above are available. The pause/fork-capable PBT family comes later.
+//! pruners above are available, as is [`Pbt`], the first fork-capable population scheduler.
 
 mod asha;
 mod hyperband;
 mod median;
 mod nop;
+mod pbt;
 mod rung;
 mod wrappers;
 
@@ -57,6 +63,10 @@ pub use asha::{AshaPruner, DEFAULT_REDUCTION_FACTOR};
 pub use hyperband::HyperbandPruner;
 pub use median::{Dispersion, MedianPruner};
 pub use nop::NopScheduler;
+pub use pbt::{
+    DEFAULT_BOTTOM_FRACTION, DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_TOP_FRACTION, Pbt,
+    Perturb,
+};
 pub use rung::{
     MIN_REDUCTION_FACTOR, RungLadder, RungOccupancy, RungTable, bracket_of, crc32_ieee,
     is_promotable,
@@ -91,15 +101,23 @@ pub enum Decision {
     /// Suspend, keeping the checkpoint. The trial may be resumed later via
     /// [`Command::ResumeTrial`].
     ///
-    /// Declared in the public model, produced by schedulers in later releases.
+    /// Declared in the public model, **executed from **: the study loop transitions the
+    /// trial to [`TrialState::Paused`](crate::trial::TrialState::Paused) — a
+    /// resumable, non-terminal state that keeps the trial's checkpoint
+    /// reference — instead of completing, pruning or failing it.
     Pause,
     /// Start a child of `parent` with mutated parameters — PBT's
     /// exploit-and-explore step.
     ///
-    /// Declared in the public model, produced by schedulers in later releases. The executor
-    /// materializes it as a new trial whose
+    /// Declared in the public model, **executed from **. A fork does **not** stop the
+    /// trial that reported it (see [`stops_the_trial`](Decision::stops_the_trial)):
+    /// the study loop materializes a *new* trial whose
     /// [`TrialTemplate`](crate::trial::TrialTemplate) carries the parent
-    /// reference and the mutation.
+    /// reference and whose parameters are the parent's with `mutation` applied,
+    /// and the child starts from the parent's checkpoint reference. Only
+    /// **scalar** perturbations are allowed in `mutation` — a shape/categorical
+    /// parameter is resume-blocked because the parent checkpoint would not load
+    /// — and one that is not is refused loudly.
     Fork {
         /// The trial to copy the checkpoint from.
         parent: TrialId,
@@ -157,7 +175,26 @@ pub trait Scheduler: Send + Sync {
     /// Called once a trial reaches a terminal state.
     ///
     /// The place where rung tables are updated and where a promotion decides
-    /// to wake a paused trial. The default does nothing.
+    /// to wake a paused trial (by returning
+    /// [`Command::ResumeTrial`]). The default does nothing.
+    ///
+    /// # What is visible for a fanned trial
+    ///
+    /// For a study running a multi-seed [`SeedProtocol`](crate::seed_protocol),
+    /// the `trial` handed here carries its **per-seed fan** in
+    /// [`FrozenTrial::replicates`](crate::trial::FrozenTrial::replicates) — the
+    /// study loop fills it before this call. So a scheduler can read the
+    /// just-finished trial's per-seed samples (values and intermediates) at
+    /// trial end, which is what a fan-aware decision needs. Two limits are
+    /// deliberate and unchanged by this: the *other* trials reachable through
+    /// `study` still have an **empty** `replicates` (the [`StudyView`] stays
+    /// fan-agnostic so the sampler hot path pays nothing for fans), and
+    /// per-replicate reports are **captured, not streamed** to
+    /// [`on_report`](Scheduler::on_report) during the fan. A between-trials fan
+    /// comparison (this trial's fan against an incumbent's) therefore still
+    /// needs the incumbent's fan, read caller-side through
+    /// [`Study::trial_fan`](crate::study::Study::trial_fan). For a single-seed
+    /// study `replicates` is empty, exactly as before.
     ///
     /// # Errors
     ///
@@ -178,6 +215,32 @@ pub trait Scheduler: Send + Sync {
     /// cannot be serialized.
     fn state(&self) -> Result<Option<SchedulerState>> {
         Ok(None)
+    }
+
+    /// Restores a scheduler from a previously [persisted](Scheduler::state) blob.
+    ///
+    /// The framework calls this **once**, when a study is constructed or
+    /// resumed, before any decision: it reads
+    /// [`Scope::Scheduler`](crate::storage::Scope) and, if a blob is present,
+    /// hands it here so a stateful scheduler (a PBT population it carries, a
+    /// promotion ladder it must not recompute) continues from where the last
+    /// handle left off. State lives behind interior mutability, so `&self`
+    /// suffices.
+    ///
+    /// The default is a **no-op**, correct for every built-in scheduler
+    /// ([`NopScheduler`], [`MedianPruner`], [`AshaPruner`], [`HyperbandPruner`],
+    /// [`Patient`], [`WilcoxonPruner`]): they are stateless-by-recomputation
+    /// (rung tables are rebuilt from the [`StudyView`]), persist nothing
+    /// ([`state`](Scheduler::state) is `None`, so this is never called with a
+    /// blob of theirs), and would be broken by a restore.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Scheduler`](crate::error::Error::Scheduler) if the blob cannot
+    /// be decoded.
+    fn restore_state(&self, blob: &SchedulerState) -> Result<()> {
+        let _ = blob;
+        Ok(())
     }
 }
 
@@ -231,6 +294,15 @@ mod tests {
                 .is_empty()
         );
         assert!(scheduler.state().unwrap().is_none());
+        // The default `restore_state` is inert: a stateless scheduler ignores
+        // any blob without erroring.
+        scheduler
+            .restore_state(&crate::storage::StateBlob::new(
+                "anything",
+                1,
+                serde_json::json!({}),
+            ))
+            .unwrap();
     }
 
     #[test]

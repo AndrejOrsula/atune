@@ -56,6 +56,17 @@ jobs:
       - name: cargo test -p atune_core --features conformance --doc
         run: cargo test -p atune_core --features conformance --doc
 
+      # `cargo test --workspace --all-targets` uses DEFAULT features, so a
+      # feature-gated module's tests are compiled by clippy (`--all-features`)
+      # but never RUN. CMA-ES lives behind the facade's `cmaes` feature
+      # and carries the state-seam acceptance test, so it gets its own
+      # run — targets and doctests both.
+      - name: cargo test -p atune --features cmaes
+        run: cargo test -p atune --features cmaes --all-targets
+
+      - name: cargo test -p atune --features cmaes --doc
+        run: cargo test -p atune --features cmaes --doc
+
       # Per-package, because a workspace-wide `--no-default-features` is a
       # no-op here: `atune_cli` depends on `atune` with `features = ["system"]`,
       # and feature unification would re-enable `atune_core/system` anyway.

@@ -63,7 +63,10 @@
 //!   [`export_params`](Subprocess::export_params) each sampled parameter is
 //!   *also* exported as `<prefix><name>` (default prefix [`DEFAULT_PARAM_PREFIX`]),
 //!   so a program that prefers to read its configuration from the environment
-//!   can, without an `atune ask` round trip.
+//!   can, without an `atune ask` round trip. A **forked or resumed** trial is
+//!   additionally given [`ENV_CHECKPOINT`], the checkpoint *reference* to restore
+//!   from (e.g. oniro's `run_training_resume` run-dir) — a reference hand-off,
+//!   never bytes.
 //!
 //! # The result protocol
 //!
@@ -84,6 +87,12 @@
 //!    A `0` exit whose stdout does **not** carry a readable objective is a
 //!    clean `Failed` — a program that succeeded but printed garbage is a bug in
 //!    the program, recorded as a failed trial, never a crash in the tuner.
+//!
+//! A completed child may also carry a **checkpoint reference** on that same JSON
+//! line — `{"value": 0.37, "checkpoint": "runs/ppo/3", "step": 30000}` — which
+//! atune records so a later
+//! [`Fork`](crate::scheduler::Decision::Fork) or resume can hand it back through
+//! [`ENV_CHECKPOINT`].
 //!
 //! A [`timeout`](Subprocess::timeout) kills a child that overruns its deadline
 //! and records the trial `Failed`.
@@ -169,6 +178,17 @@ pub const ENV_TRIAL_NUMBER: &str = "ATUNE_TRIAL_NUMBER";
 
 /// The environment variable carrying the child's per-trial objective seed.
 pub const ENV_SEED: &str = "ATUNE_SEED";
+
+/// The environment variable carrying a **checkpoint reference** for the child
+/// to resume from.
+///
+/// Set only for a forked or resumed trial: it is
+/// the parent's — or, on a resume, the trial's own — latest checkpoint
+/// reference, a run-directory path or artifact id the child restores from (e.g.
+/// oniro's `run_training_resume`). atune never reads what it points at; it is a
+/// reference hand-off. Absent for an ordinary trial, so a program that never
+/// forks or resumes never sees it.
+pub const ENV_CHECKPOINT: &str = "ATUNE_CHECKPOINT";
 
 /// The default prefix for exported parameter environment variables.
 ///
@@ -423,7 +443,17 @@ impl Subprocess {
                 status,
                 stdout,
                 stderr,
-            } => self.interpret(status, &stdout, &stderr),
+            } => {
+                let outcome = self.interpret(status, &stdout, &stderr)?;
+                // A child that reported a checkpoint reference has it recorded so
+                // a later fork or resume of this trial can hand it back.
+                // Only a completed trial reaches here (a prune or failure returns
+                // above), and the reference is stored, never read.
+                if let Some((step, reference)) = result::parse_checkpoint(&stdout) {
+                    ctx.record_checkpoint(step, reference)?;
+                }
+                Ok(outcome)
+            }
         }
     }
 
@@ -487,6 +517,12 @@ impl Subprocess {
         // exactly `seed(Stream::Objective)` — so a single-seed study is
         // byte-for-byte unchanged.
         command.env(ENV_SEED, ctx.replicate_seed().to_string());
+        // A forked or resumed trial hands the child its checkpoint reference to
+        // restore from — a reference, never bytes. Ordinary trials have
+        // none, so the variable is simply absent for them.
+        if let Some(reference) = ctx.parent_checkpoint() {
+            command.env(ENV_CHECKPOINT, reference);
+        }
 
         if let Some(prefix) = &self.param_prefix {
             for (name, value) in rendered {

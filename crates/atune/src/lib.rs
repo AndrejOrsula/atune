@@ -87,6 +87,14 @@
 //!   storage conformance suite as `atune::storage::conformance`, so an
 //!   out-of-tree
 //!   backend can run it without naming `atune_core`.
+//! - **`cmaes`** — the in-house CMA-ES sampler, in the `atune::cmaes`
+//!   module (only present with the feature, which is why this is not a link).
+//!   The first
+//!   algorithm that lives *in the facade* rather than in `atune_core`, because
+//!   it is the first that needs a heavy numerical dependency: `faer` does its
+//!   covariance eigendecomposition (the pure-Rust linalg floor,
+//!   no BLAS, no GPU ever). Keeping it here is what lets `atune_core` stay tiny
+//!   and `wasm32`-green in **every** feature combination.
 //! - **`optuna-compat`** — the Optuna interoperability facade
 //!   ([`optuna_compat`]). This slice ships the **export** half: an Optuna
 //!   journal-file writer (`atune export --optuna`) so an atune study opens in
@@ -95,21 +103,24 @@
 //!
 //! The following names are reserved and currently no-ops (see `Cargo.toml`):
 //! `gp`,
-//! `cmaes`, `sqlite`, `fanova`, `async`.
+//! `sqlite`, `fanova`, `async`.
 //!
 //! # Status
 //!
 //! Implemented so far: atune is RL-first. What exists is what is exported:
 //! the domain model; [`MemStorage`] and the flagship
 //! [`JournalStorage`](storage::JournalStorage) (resume-by-replay, shared-fs
-//! safe); the [`Random`], [`Grid`], [`Tpe`] and [`Qmc`] samplers; the
+//! safe); the [`Random`], [`Grid`], [`Tpe`], [`Qmc`], the stateful
+//! differential-evolution-Hyperband [`Dehb`] and (behind the `cmaes`
+//! feature) the in-house `Cmaes` samplers; the
 //! [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
 //! [`scheduler::HyperbandPruner`] schedulers and the
 //! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
 //! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
 //! `#[derive(Space)]` and the string DSL; the ask/tell study loop and
 //! subprocess executor; and the `run`/`ask`/`tell`/`best`/`trials`/`export`/
-//! `top`/`report` CLI with `optuna-compat` export.
+//! `top`/`report` CLI with `optuna-compat` export. Planned work includes NSGA-II +
+//! Pareto and the sqlite backend. The public API may still evolve.
 
 pub use atune_core;
 
@@ -117,9 +128,9 @@ pub use atune_core;
 // callers who prefer `atune::Study` to a glob import. Anything larger belongs
 // in a module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
+pub use atune_core::sampler::{Dehb, Grid, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{
-    AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Scheduler,
+    AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt, Scheduler,
     WilcoxonPruner,
 };
 pub use atune_core::seed::Stream;
@@ -191,9 +202,9 @@ pub mod prelude {
 
     pub use crate::{Error, Result};
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
-    pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
+    pub use atune_core::sampler::{Dehb, Grid, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{
-        AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Scheduler,
+        AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt, Scheduler,
         WilcoxonPruner,
     };
     pub use atune_core::seed::Stream;
@@ -231,7 +242,15 @@ pub mod objective {
 
 /// The sampling seam and the built-in samplers.
 pub mod sampler {
-    pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, SamplerState, Tpe};
+    /// The in-house CMA-ES sampler (needs the `cmaes` feature). It lives in the
+    /// facade rather than in `atune_core` because it pulls `faer`; see
+    /// [`crate::cmaes`].
+    #[cfg(feature = "cmaes")]
+    pub use crate::cmaes::Cmaes;
+    pub use atune_core::sampler::{
+        DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_FACTOR, Dehb, Grid, MAX_TOTAL_POP_SIZE, Qmc,
+        Random, Sampler, SamplerState, Tpe, dehb,
+    };
 }
 
 /// The pruning/pause/fork seam and its built-in schedulers.
@@ -241,14 +260,17 @@ pub mod sampler {
 /// [`AshaPruner`] and [`HyperbandPruner`] (which share the reusable
 /// `RungLadder`/`is_promotable`/`bracket_of` core), the [`Patient`]
 /// decorator, and the statistical [`WilcoxonPruner`] (built on the in-house
-/// `wilcoxon_signed_rank` statistic). The pause/fork-capable PBT family is not implemented yet.
+/// `wilcoxon_signed_rank` statistic). [`Pbt`] is the first fork-capable
+/// population scheduler: an underperformer copies and perturbs a top performer's
+/// checkpoint via [`Decision::Fork`] (exploit + explore).
 pub mod scheduler {
     pub use atune_core::scheduler::{
-        AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_MIN_PAIRS, DEFAULT_REDUCTION_FACTOR, Decision,
-        Dispersion, HyperbandPruner, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient,
-        RungLadder, RungOccupancy, RungTable, Scheduler, SchedulerState, WilcoxonPruner,
-        WilcoxonReport, bracket_of, crc32_ieee, is_promotable, wilcoxon_signed_rank,
-        wilcoxon_worse,
+        AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_MIN_PAIRS,
+        DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION,
+        Decision, Dispersion, HyperbandPruner, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler,
+        Patient, Pbt, Perturb, RungLadder, RungOccupancy, RungTable, Scheduler, SchedulerState,
+        WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, is_promotable,
+        wilcoxon_signed_rank, wilcoxon_worse,
     };
 }
 
@@ -307,16 +329,29 @@ pub mod storage {
 pub mod exec {
     #[cfg(feature = "system")]
     pub use atune_core::exec::{
-        CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_SEED, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_NUMBER,
-        PRUNE_EXIT_CODE, Subprocess, SubprocessError,
+        CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED, ENV_STUDY, ENV_TRIAL,
+        ENV_TRIAL_NUMBER, PRUNE_EXIT_CODE, Subprocess, SubprocessError,
+    };
+}
+
+/// The checkpoint contract: atune moves *references*, never bytes.
+///
+/// A trial records a checkpoint reference (a run-dir path, an artifact id) with
+/// [`TrialCtx::record_checkpoint`](objective::TrialCtx::record_checkpoint); a
+/// [`Fork`](scheduler::Decision::Fork) child or a resumed trial then starts from
+/// it. Read a trial's references back with
+/// [`Study::trial_checkpoints`](study::Study::trial_checkpoints).
+pub mod checkpoint {
+    pub use atune_core::checkpoint::{
+        CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
     };
 }
 
 /// Studies: configuration, budgets, the read snapshot, and the loop.
 pub mod study {
     pub use atune_core::study::{
-        Budget, Cursor, Direction, FinalReport, ReevalEntry, ResourceUnit, RetryPolicy,
-        RetryRecord, Study, StudyBuilder, StudyConfig, StudyView,
+        Budget, Cursor, Direction, FinalReport, LineageEntry, ReevalEntry, ResourceUnit,
+        RetryPolicy, RetryRecord, Study, StudyBuilder, StudyConfig, StudyView, fork_lineage,
     };
 }
 
@@ -326,6 +361,12 @@ pub mod trial {
         FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
     };
 }
+
+// The in-house CMA-ES sampler (the `cmaes` feature). Its documentation lives on
+// the module itself; an outer doc comment here would be concatenated with the
+// module's own and resolved in *this* scope, breaking its intra-doc links.
+#[cfg(feature = "cmaes")]
+pub mod cmaes;
 
 /// Optuna interoperability (the `optuna-compat` feature).
 ///
