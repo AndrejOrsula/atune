@@ -22,15 +22,16 @@ Implemented so far. What exists is what is exported:
   sorting, crowding distance, feasibility-first typed constraints, exact
   2-D/3-D hypervolume) and `Study::pareto_front` — the answer `best_trial`
   correctly refuses to give when a study has more than one direction;
-- `MemStorage` and `JournalStorage`, the multi-seed `SeedProtocol`, the string
-  DSL and `#[derive(Space)]`;
+- `MemStorage` and `JournalStorage`, plus **`SqliteStorage`** behind the
+  `sqlite` feature; the multi-seed `SeedProtocol`, the string DSL and
+  `#[derive(Space)]`;
 - the define-by-run `suggest_*` API on `TrialCtx`;
 - runs that reproduce exactly from a fixed seed — trial-number-indexed for the
   stateless samplers on any number of threads, and single-worker-plus-replayable
   for the history-dependent ones (TPE, DEHB, CMA-ES, NSGA-II).
 
-`SqliteStorage`, the Python package and the GUI arrive later (see the roadmap).
-No API is stable yet.
+The Python package and the GUI arrive later (see the roadmap). No API is
+stable yet.
 
 ## Quickstart
 
@@ -67,6 +68,7 @@ The same program is runnable as
 | crate root | the same names, for callers who dislike glob imports |
 | `atune::{clock, error, id, objective, pareto, sampler, scheduler, seed, space, storage, study, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
 | `atune::cmaes` | the in-house CMA-ES sampler and its constants (`cmaes` feature) |
+| `atune::sqlite` | the `SqliteStorage` backend, its options and its schema version (`sqlite` feature) |
 | `atune::atune_core` | the escape hatch — everything, uncurated |
 
 ## Features
@@ -76,6 +78,7 @@ The same program is runnable as
 | `system` | yes | OS facilities: system clock, thread-parallel `optimize` |
 | `conformance` | no | Re-exports the storage conformance suite as `atune::storage::conformance` |
 | `cmaes` | no | **`atune::cmaes::Cmaes`** — the in-house CMA-ES sampler. Pulls [`faer`](https://crates.io/crates/faer) (pure Rust, no BLAS, no GPU) for the one thing it needs a decomposition for: the symmetric eigendecomposition of the covariance. Gated so `atune_core` never gains a `faer` edge in any feature combination and stays `wasm32`-clean by construction |
+| `sqlite` | no | **`atune::storage::SqliteStorage`** — a study in one SQLite database. Pulls [`rusqlite`](https://crates.io/crates/rusqlite) with `bundled`, so a build needs a C compiler but **no system libsqlite3**. Implies `system`. WAL mode, `BEGIN IMMEDIATE` transactions and a busy timeout make many workers on one host safe; the schema is versioned, migrated forward and refuses a newer one; floats live in `REAL` columns and round-trip bit for bit. The `SELECT`-it-yourself counterpart to the shared-filesystem journal |
 | `optuna-compat` | no | Optuna journal **export** (`atune export --optuna`); import and RDB support are not implemented yet |
 
 Without `system` the facade is `wasm32`-compatible, and `optimize` refuses a

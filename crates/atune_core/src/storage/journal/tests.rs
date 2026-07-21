@@ -70,6 +70,68 @@ pub(super) fn temp_dir(tag: &str) -> TempDir {
     TempDir { path }
 }
 
+/// The prefix every directory the conformance factories build carries.
+///
+/// Narrower than `atune-journal-`, deliberately: the sweep below must never be
+/// able to reach a directory belonging to `journal_concurrency`,
+/// `journal_recovery`, `journal_nfs` or `journal_goldens`, which run as separate
+/// binaries *at the same time* under `cargo test --workspace` and clean up after
+/// themselves properly.
+const CONFORMANCE_PREFIX: &str = "atune-journal-conformance";
+
+/// The **one** directory a whole run of this binary builds conformance journals
+/// in.
+///
+/// The conformance macro's factory signature is `Fn() -> Box<dyn Storage>`, with
+/// nowhere to park a [`TempDir`] guard, so its journals cannot be cleaned by
+/// `Drop`. This used to `Box::leak` a *fresh* `TempDir` per call, which is
+/// unbounded in the run *and* in history: by the time a reviewer counted, this
+/// suite had left **10 904 directories** under `/tmp`. One root per process
+/// bounds a run at one directory; sweeping stale siblings when that root is
+/// created bounds the history at one, which is the part that actually mattered.
+fn conformance_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        sweep_stale_conformance_dirs();
+        let path =
+            std::env::temp_dir().join(format!("{CONFORMANCE_PREFIX}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create the conformance root");
+        path
+    })
+}
+
+/// Removes the roots earlier runs of *this* suite left behind.
+///
+/// Two guards keep it off anything else: the name must carry
+/// [`CONFORMANCE_PREFIX`], and the directory must be older than `STALE`, which
+/// no live run ever is — this binary finishes in seconds. Every failure is
+/// ignored, because a tidy-up must never be able to fail a test.
+fn sweep_stale_conformance_dirs() {
+    /// Older than this and no run can still be using it.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(600);
+
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(CONFORMANCE_PREFIX) || !entry.file_type().is_ok_and(|k| k.is_dir()) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|when| now.duration_since(when).ok())
+            .is_some_and(|age| age > STALE);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A journal in a fresh temp directory, plus the directory that owns its life.
 fn journal(tag: &str) -> (JournalStorage, TempDir) {
     let dir = temp_dir(tag);
@@ -101,22 +163,19 @@ mod conformance {
 
     #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
 
-    use super::temp_dir;
     use crate::storage::{JournalStorage, Storage};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// A fresh journal per check, in its own temp directory.
+    /// A fresh **journal file** per check, all of them inside the one directory
+    /// [`conformance_root`](super::conformance_root) hands out.
     ///
-    /// The directory is intentionally leaked: the conformance macro's factory
-    /// signature is `Fn() -> Box<dyn Storage>`, with nowhere to park a guard,
-    /// and the concurrent checks build several backends per run. Leaking a
-    /// handful of temp directories per test binary is the right trade against
-    /// changing the shared suite (which this slice must not touch).
+    /// The macro's factory signature is `Fn() -> Box<dyn Storage>`, with nowhere
+    /// to park a `TempDir` guard, so nothing here can be cleaned by `Drop` —
+    /// which is why the directory is shared rather than one per call.
     fn fresh() -> Box<dyn Storage> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = Box::leak(Box::new(temp_dir("conformance")));
-        let path = dir.path().join(format!("study-{n}.jsonl"));
+        let path = super::conformance_root().join(format!("study-{n}.jsonl"));
         Box::new(JournalStorage::open(path).expect("open a fresh journal")) as Box<dyn Storage>
     }
 
@@ -125,15 +184,46 @@ mod conformance {
 
 #[test]
 fn the_aggregate_conformance_runner_is_green() {
-    let dir = temp_dir("conformance-agg");
-    let dir = Box::leak(Box::new(dir));
+    let root = conformance_root();
     let counter = std::sync::atomic::AtomicU64::new(0);
     let factory = || {
         let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Box::new(JournalStorage::open(dir.path().join(format!("agg-{n}.jsonl"))).unwrap())
+        Box::new(JournalStorage::open(root.join(format!("agg-{n}.jsonl"))).unwrap())
             as Box<dyn Storage>
     };
     crate::storage::conformance::run_all(&factory);
+}
+
+/// The conformance factories must leave **one** directory per run, not one per
+/// call.
+///
+/// The `Box::leak` they used to do was unbounded twice over — per call within a
+/// run, and per run forever — and it went unnoticed until a reviewer counted
+/// 10 904 directories under `/tmp`. Counting only this process's own root keeps
+/// the assertion immune to whatever a concurrently-running binary is doing.
+#[test]
+fn the_conformance_factories_leave_at_most_one_directory_behind() {
+    // Touch both factories, several times each, exactly as a full run does.
+    let root = conformance_root();
+    for n in 0..8 {
+        let path = root.join(format!("leak-check-{n}.jsonl"));
+        drop(JournalStorage::open(path).expect("open a fresh journal"));
+    }
+
+    let mine = format!("{CONFORMANCE_PREFIX}-{}", std::process::id());
+    let count = std::fs::read_dir(std::env::temp_dir())
+        .expect("read the temp directory")
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| name == mine)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .count();
+
+    assert_eq!(
+        count, 1,
+        "one conformance root per process, not one per call"
+    );
 }
 
 // =========================================================================

@@ -95,6 +95,14 @@
 //!   covariance eigendecomposition (the pure-Rust linalg floor,
 //!   no BLAS, no GPU ever). Keeping it here is what lets `atune_core` stay tiny
 //!   and `wasm32`-green in **every** feature combination.
+//! - **`sqlite`** — the `SQLite` storage backend, in the `atune::sqlite`
+//!   module (only present with the feature, which is why this is not a link),
+//!   re-exported as [`storage::SqliteStorage`](storage). Here rather than in
+//!   `atune_core` for the same reason `cmaes` is: bundled `rusqlite` compiles
+//!   `SQLite` from C and is the heaviest edge in the graph, so `atune_core` never
+//!   gains it and the wasm gate stays green by construction. Implies `system` —
+//!   a file-backed database is OS code. The many-worker-single-host, long-study,
+//!   `SELECT`-it-yourself counterpart to the shared-filesystem journal.
 //! - **`optuna-compat`** — the Optuna interoperability facade
 //!   ([`optuna_compat`]). This slice ships the **export** half: an Optuna
 //!   journal-file writer (`atune export --optuna`) so an atune study opens in
@@ -103,7 +111,7 @@
 //!
 //! The following names are reserved and currently no-ops (see `Cargo.toml`):
 //! `gp`,
-//! `sqlite`, `fanova`, `async`.
+//! `fanova`, `async`.
 //!
 //! # Status
 //!
@@ -119,9 +127,10 @@
 //! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
 //! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
 //! `#[derive(Space)]` and the string DSL; the ask/tell study loop and
-//! subprocess executor; and the `run`/`ask`/`tell`/`best`/`trials`/`export`/
-//! `top`/`report` CLI with `optuna-compat` export. Planned work includes the sqlite
-//! backend. The public API may still evolve.
+//! subprocess executor; (behind the `sqlite` feature) the
+//! `SqliteStorage` backend; and the `run`/`ask`/`tell`/`best`/`trials`/
+//! `export`/`top`/`report` CLI with `optuna-compat` export. No API is stable
+//! yet.
 
 pub use atune_core;
 
@@ -332,6 +341,15 @@ pub mod pareto {
 
 /// The persistence seam and the in-memory backend.
 pub mod storage {
+    /// The SQL backend for many-worker single-host studies and tooling queries
+    /// (`sqlite` feature). It lives in the facade, not in `atune_core`, because
+    /// bundled `rusqlite` is the heaviest edge in the graph — see
+    /// [`crate::sqlite`].
+    #[cfg(feature = "sqlite")]
+    pub use crate::sqlite::{
+        DEFAULT_BUSY_TIMEOUT_MILLIS, MAX_BUSY_TIMEOUT_MILLIS, SCHEMA_VERSION, SqliteOptions,
+        SqliteStorage,
+    };
     /// The backend-agnostic conformance suite every storage backend must pass.
     ///
     /// Enabled by the `conformance` feature; it is the specification a
@@ -393,6 +411,11 @@ pub mod trial {
 // module's own and resolved in *this* scope, breaking its intra-doc links.
 #[cfg(feature = "cmaes")]
 pub mod cmaes;
+
+// The `SQLite` storage backend (the `sqlite` feature). Same reason as `cmaes`
+// above for the missing outer doc comment: the module documents itself.
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 /// Optuna interoperability (the `optuna-compat` feature).
 ///

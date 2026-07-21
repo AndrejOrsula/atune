@@ -67,6 +67,17 @@ jobs:
       - name: cargo test -p atune --features cmaes --doc
         run: cargo test -p atune --features cmaes --doc
 
+      # Same reason as CMA-ES above: `SqliteStorage` lives behind the
+      # facade's `sqlite` feature, and its acceptance criterion is the shared
+      # storage conformance suite — which the default-feature workspace run
+      # compiles nothing of. Without this step the whole backend is only ever
+      # type-checked, never executed.
+      - name: cargo test -p atune --features sqlite
+        run: cargo test -p atune --features sqlite --all-targets
+
+      - name: cargo test -p atune --features sqlite --doc
+        run: cargo test -p atune --features sqlite --doc
+
       # Per-package, because a workspace-wide `--no-default-features` is a
       # no-op here: `atune_cli` depends on `atune` with `features = ["system"]`,
       # and feature unification would re-enable `atune_core/system` anyway.
@@ -85,6 +96,18 @@ jobs:
 
       - name: cargo doc
         run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # The step above uses DEFAULT features, so it compiles *nothing* of a
+      # feature-gated module — and a rustdoc error inside one is therefore
+      # invisible. shipped exactly that: `atune::sqlite`'s module docs
+      # carried a `redundant_explicit_links` error for a whole slice while the
+      # mandated doc gate stayed green. This is the guard; it covers `sqlite`,
+      # `cmaes` and every feature added after them, which a `--features sqlite`
+      # step would not.
+      - name: cargo doc --all-features
+        run: cargo doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 
