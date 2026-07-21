@@ -38,6 +38,7 @@
 //! | [`sampler`] | the sampling seam |
 //! | [`scheduler`] | the pruning/pause/fork seam |
 //! | [`objective`] | the user-code seam and [`TrialCtx`](objective::TrialCtx) |
+//! | `exec` | the subprocess executor (`system` feature) — run any program as a trial |
 //! | [`study`] | study configuration, budgets, [`StudyView`](study::StudyView) |
 //!
 //! # Determinism
@@ -80,6 +81,12 @@
 
 pub mod clock;
 pub mod error;
+// The subprocess executor. Its documentation lives in the module's own inner
+// `//!` doc rather than here: an outer doc comment on a `pub mod` line would
+// merge with the inner doc and force every intra-doc link in it to resolve in
+// *this* (crate-root) scope, where `Subprocess` and friends are not in scope.
+#[cfg(feature = "system")]
+pub mod exec;
 pub mod id;
 pub mod objective;
 pub mod sampler;

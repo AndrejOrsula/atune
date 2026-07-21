@@ -68,6 +68,18 @@ serde = { version = "1.0.229", features = ["derive"] }
 # it, 0% with. Pure-Rust, no new deps.
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
 thiserror = "2.0"
+# Correct process-group signalling for the subprocess executor. The
+# `--timeout`/kill path must reach a child's *descendants* (a `train.sh` that
+# spawns `python`), which means signalling the child's whole process group, not
+# just its pid. `rustix::process::kill_process_group` is a SAFE wrapper — no
+# `unsafe`, no `libc`, no `pre_exec` — so `#![forbid(unsafe_code)]` holds. It is
+# pulled ONLY behind `atune_core`'s `system` feature and ONLY on Unix (see that
+# crate's `[target.'cfg(unix)'.dependencies]`); the wasm-clean core and every
+# `--no-default-features` build never compile it. `default-features = false`
+# keeps it to the `process` module (linux_raw backend on Linux, no `std`/fs/net
+# extras). Its licenses (rustix / linux-raw-sys / bitflags:
+# Apache-2.0/MIT/BSD-family) are already in deny.toml's allow set.
+rustix = { version = "1", features = ["process"], default-features = false }
 
 # Lint policy. Applied to every member via
 # `[lints] workspace = true`. The release gate runs clippy with `-D warnings`,

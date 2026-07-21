@@ -253,6 +253,22 @@ pub mod storage {
     pub use atune_core::storage::{Durability, FailedOver, JournalOptions, JournalStorage};
 }
 
+/// The subprocess executor: run any program, in any language, as a trial.
+///
+/// The any-language path (and the one Oniro drives):
+/// each trial becomes a child process fed the sampled parameters through
+/// its argument vector and environment, with the objective read back from the
+/// child's output. Needs `system` (spawning a process is OS code); the module
+/// path exists on every target but is empty without the feature, exactly as
+/// [`storage::JournalStorage`] is.
+pub mod exec {
+    #[cfg(feature = "system")]
+    pub use atune_core::exec::{
+        CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_SEED, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_NUMBER,
+        PRUNE_EXIT_CODE, Subprocess, SubprocessError,
+    };
+}
+
 /// Studies: configuration, budgets, the read snapshot, and the loop.
 pub mod study {
     pub use atune_core::study::{

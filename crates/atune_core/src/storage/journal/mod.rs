@@ -475,6 +475,81 @@ impl JournalStorage {
         })
     }
 
+    /// Opens the journal at `path` for **read-only** queries.
+    ///
+    /// This is the path a pure reader — `atune best`, `atune trials`, any
+    /// command that only inspects a study — should take. Unlike
+    /// [`open`](Self::open) it **neither creates the file nor takes the append
+    /// lock**, so it will not leave an empty journal behind on a mistyped path
+    /// and it succeeds in a directory the process cannot write (where taking the
+    /// `.lock` would fail with a permission error).
+    ///
+    /// The returned handle serves every *read* of the [`Storage`] trait —
+    /// [`study_config`](Storage::study_config), [`sync`](Storage::sync),
+    /// [`get_trial`](Storage::get_trial), [`get_state`](Storage::get_state). A
+    /// *mutating* call will fail, because the underlying file is opened read-only
+    /// and no lock is held; use [`open`](Self::open) for anything that writes.
+    /// This is an inherent method, not part of the frozen [`Storage`] trait.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the file does not exist or cannot be read, if it is
+    /// not a journal, or if its format version is newer than this build
+    /// understands. A missing file is reported rather than created — the caller
+    /// distinguishes "no study yet" by checking existence first if it wants a
+    /// friendlier message.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let lock_path = sibling(&path, ".lock");
+        let snapshot_path = sibling(&path, ".snapshot");
+        // No lock is acquired: reads never take it (see the `Concurrency`
+        // section), and the whole point of this constructor is to work without
+        // write access to the directory.
+        let inner = Self::replay_read_only(&path, &snapshot_path)?;
+
+        Ok(Self {
+            path,
+            lock_path,
+            snapshot_path,
+            options: JournalOptions::new(),
+            inner: Mutex::new(inner),
+        })
+    }
+
+    /// Replays the journal read-only, from a snapshot if there is a usable one.
+    ///
+    /// The read-only twin of [`replay`](Self::replay): it opens the log with
+    /// [`Log::open_read_only`] (no create, no `O_APPEND`) and otherwise folds the
+    /// records identically. A bad snapshot side-file still falls back to a full
+    /// replay, because the log is the truth.
+    fn replay_read_only(path: &Path, snapshot_path: &Path) -> Result<Inner> {
+        let mut log = Log::open_read_only(path)?;
+        let mut state = JournalState::default();
+        let mut snapshot_ops = 0;
+
+        if let Some(snapshot) = snapshot::load(snapshot_path, log.header_line())
+            && log.resume_at(snapshot.ops, snapshot.byte_offset)?
+        {
+            snapshot_ops = snapshot.ops;
+            state = JournalState::from_repr(snapshot.state);
+        }
+
+        if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
+            log = Log::open_read_only(path)?;
+            state = JournalState::default();
+            snapshot_ops = 0;
+        }
+        if snapshot_ops == 0 {
+            log.catch_up(&mut state)?;
+        }
+
+        Ok(Inner {
+            log,
+            state,
+            snapshot_ops,
+        })
+    }
+
     /// Replays the journal, from a snapshot if there is a usable one.
     ///
     /// A snapshot is only ever an optimization, so a snapshot-seeded replay

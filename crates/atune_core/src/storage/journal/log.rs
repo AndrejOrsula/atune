@@ -109,6 +109,39 @@ impl Log {
         Ok(log)
     }
 
+    /// Opens the journal at `path` **read-only**, for a pure query.
+    ///
+    /// Unlike [`open`](Self::open) this never creates the file, never writes a
+    /// header, and opens without `O_APPEND`, so it works against a study in a
+    /// directory the caller cannot write. Only the read paths
+    /// ([`catch_up`](Self::catch_up), [`resume_at`](Self::resume_at)) may be used
+    /// on the result; [`append`](Self::append), [`repair`](Self::repair) and
+    /// [`sync`](Self::sync) would fail on the read-only handle, and a read-only
+    /// journal never calls them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] if the file does not exist or cannot be read, if its
+    /// first line is not a journal header, or if that header declares a format
+    /// version this build does not understand.
+    pub(super) fn open_read_only(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|err| Error::Storage(format!("journal {}: {err}", path.display())))?;
+
+        let mut log = Self {
+            path: path.to_path_buf(),
+            file,
+            applied: 0,
+            ops: 0,
+            partial: 0,
+            header_line: String::new(),
+        };
+        log.read_header()?;
+        Ok(log)
+    }
+
     /// Reads and validates the first line, leaving `applied` just past it.
     fn read_header(&mut self) -> Result<()> {
         let mut reader = self.reader_from(0)?;

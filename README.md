@@ -36,6 +36,8 @@ nothing else.
 |---|---|
 | `crates/atune_core` | Model, traits, samplers, schedulers, storage — `wasm32`-clean |
 | `crates/atune` | Facade: re-exports, feature wiring, heavy-dependency algorithms |
+| `crates/atune_cli` | The `atune` binary — `run`/`ask`/`tell`/`best`/`trials` |
+| `crates/atune_derive` | `#[derive(Space)]` — a typed config struct as a search space |
 
 ## License
 

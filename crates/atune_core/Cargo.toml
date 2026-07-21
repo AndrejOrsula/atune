@@ -18,7 +18,11 @@ default = ["system"]
 # links `std`; what this flag gates is the *operating system* surface that
 # `wasm32-unknown-unknown` does not have. The wasm gate is
 # `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`.
-system = []
+# `dep:rustix` is target-gated to Unix below, so enabling `system` pulls it in
+# only on a Unix host; a non-Unix `system` build and every `--no-default-features`
+# build (wasm included) never see it. rustix gives the executor a SAFE
+# process-group kill for the `--timeout` path (no `unsafe`, no `pre_exec`).
+system = ["dep:rustix"]
 # Exports the storage conformance suite so other crates and out-of-tree
 # storage backends can run it against their own implementations.
 conformance = []
@@ -29,6 +33,14 @@ rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+# Unix-only, and only when `system` enables it (see the `system` feature above).
+# The subprocess executor puts each child in its own process group and, on a
+# timeout, SIGKILLs the whole group through `rustix::process::kill_process_group`
+# — a safe wrapper, so `#![forbid(unsafe_code)]` is upheld. Process groups do not
+# exist the same way off Unix, so this is genuinely Unix-scoped OS code.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -1,35 +1,58 @@
 #![forbid(unsafe_code)]
-//! Stub entry point for the `atune` command-line interface.
+//! `atune` — the command-line interface to the atune tuner.
 //!
-//! There are no subcommands yet, and this binary deliberately does not pretend
-//! otherwise: it prints what the library can already do and lists the planned
-//! subcommands, then exits
-//! successfully. It exists today so that the workspace layout, the binary name
-//! and the release gate are real.
+//! `hone`'s interaction model, modernized: no daemon and no RPC stack, because
+//! the journal file *is* the coordination point
+//! between calls. Five subcommands:
+//!
+//! - `run` — the headline one-shot tuner: sample the `--param` distributions,
+//!   substitute them into a child process's argument vector and environment, run
+//!   `N` trials (up to `K` at once), and map each child's stdout/exit-status to
+//!   a trial outcome;
+//! - `ask` / `tell` — the scripted handshake, for tuning a program in any
+//!   language from a shell loop;
+//! - `best` / `trials` — read a study back, as text or JSON.
+//!
+//! `export`/`import`/`serve`/`top`/`report` are planned releases and are
+//! deliberately not present.
+//!
+//! Every fallible path returns a value: a bad argument or a failed child is a
+//! [`CliError`](common::CliError) and a non-zero exit, never a panic. Argument
+//! parsing itself is `clap`'s, which exits with its own message on a malformed
+//! invocation.
 
-/// The version of the crate this binary was built from.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+mod cli;
+mod common;
+mod handshake;
+mod report;
+mod run;
 
-/// Prints an honest description of what exists and what does not.
+use clap::Parser;
+
+use crate::cli::{Cli, Command};
+use crate::common::CliResult;
+
+/// Parses the command line and dispatches, mapping an error to a non-zero exit.
 fn main() {
-    println!("atune {VERSION} — the command-line interface is not implemented yet.");
-    println!();
-    println!("What works today, as a library (`cargo add atune`):");
-    println!("  studies with ask/tell and a thread-parallel `optimize` loop");
-    println!("  the Random and Grid samplers, in-memory storage");
-    println!("  runs that reproduce exactly from a fixed seed");
-    println!("  a worked example: cargo run -p atune --example rastrigin");
-    println!();
-    println!("Planned subcommands (not available yet):");
-    println!("  run      tune any program through its flags or config file");
-    println!("  ask      print the next trial's parameters, for shell workers");
-    println!("  tell     report a trial's result back to storage");
-    println!("  best     print the best trial of a study");
-    println!("  trials   list a study's trials");
-    println!("  top      watch a running study in a terminal UI");
-    println!("  report   render a static HTML report");
-    println!("  serve    expose a study to remote workers over the network");
-    println!();
-    println!("Project documentation:");
-    println!("  https://github.com/AndrejOrsula/atune");
+    let cli = Cli::parse();
+    if let Err(err) = dispatch(&cli) {
+        eprintln!("atune: {err}");
+        std::process::exit(err.exit_code());
+    }
+}
+
+/// Runs the requested subcommand.
+///
+/// # Errors
+///
+/// Whatever the subcommand reports — a usage mistake, a storage or sampler
+/// fault, or a bad DSL spec.
+fn dispatch(cli: &Cli) -> CliResult<()> {
+    match &cli.command {
+        Command::Run(args) => run::run(args),
+        Command::Ask(args) => handshake::ask(args),
+        Command::Tell(args) => handshake::tell(args),
+        Command::Best(query) => report::best(query),
+        Command::Trials(query) => report::trials(query),
+    }
 }

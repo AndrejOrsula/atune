@@ -24,6 +24,22 @@ doc = false
 # the binary opts back into what it needs: it is a native CLI and always wants
 # the OS facilities.
 atune = { workspace = true, features = ["system"] }
+# Argument parsing. `derive` gives the declarative `#[derive(Parser)]` surface;
+# the crate is host-only (a CLI never targets `wasm32`), so it does not touch
+# `atune_core`'s wasm cleanliness.
+clap = { version = "4.6", features = ["derive"] }
+# The `--format json` output path. The workspace entry carries `float_roundtrip`
+# (see the root manifest), which does not affect the CLI's write side.
+serde_json = { workspace = true }
+# The CLI error type: argument/usage faults and wrapped `atune`/IO errors.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# End-to-end tests spawn the built `atune` binary and assert on its output.
+assert_cmd = "2"
+predicates = "3"
+# Each test gets an isolated directory for its journal and helper child.
+tempfile = "3"
 
 [lints]
 workspace = true
