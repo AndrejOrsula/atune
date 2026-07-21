@@ -7,6 +7,7 @@ name = "atune"
 version = "0.1.0"
 dependencies = [
  "atune_core",
+ "atune_derive",
 ]
 
 [[package]]
@@ -39,6 +40,11 @@ dependencies = [
 [[package]]
 name = "atune_derive"
 version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "cfg-if"

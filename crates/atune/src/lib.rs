@@ -108,11 +108,55 @@ pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{Decision, NopScheduler, Scheduler};
 pub use atune_core::seed::Stream;
-pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
 pub use atune_core::storage::{MemStorage, Storage};
 pub use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 pub use atune_core::trial::{FrozenTrial, TrialState};
 pub use atune_core::{Error, Result};
+
+/// `#[derive(Space)]` — turn a flat config struct into a typed search space.
+///
+/// The derive lives in `atune_derive`; the facade re-exports it (and the
+/// [`Space` trait](space::Space) it implements) so a caller depends only on
+/// `atune`. The generated impl lowers to the same
+/// [`SpaceSchema`]/[`Distribution`] engine as the string DSL — see
+/// the `atune_derive` crate docs for the
+/// full `#[space(...)]` attribute grammar.
+///
+/// ```
+/// use atune::prelude::*;
+/// use atune::space::Assignment;
+///
+/// #[derive(Space, Default)]
+/// struct Ppo {
+///     #[space(log, range = 1e-5..=1e-2)]
+///     learning_rate: f64,
+///     #[space(range = 0.9..=0.999)]
+///     gae_lambda: f64,
+///     #[space(choices = [64, 128, 256])]
+///     hidden: usize,
+///     #[space(range = 1..=16)]
+///     epochs: u32,
+///     #[space(fixed)]
+///     seed_base: u64, // present in the config, not tuned
+/// }
+///
+/// // The schema keeps declaration order and excludes the fixed field.
+/// let schema = Ppo::schema()?;
+/// assert_eq!(
+///     schema.names().collect::<Vec<_>>(),
+///     ["learning_rate", "gae_lambda", "hidden", "epochs"],
+/// );
+///
+/// // A typed config encodes to a point and decodes back.
+/// let ppo = Ppo { learning_rate: 3e-4, gae_lambda: 0.95, hidden: 128, epochs: 8, seed_base: 7 };
+/// let point: Assignment = ppo.encode();
+/// let back = Ppo::decode(&point)?;
+/// assert_eq!(back.hidden, 128);
+/// assert_eq!(back.seed_base, 0); // fixed fields decode from `Default`
+/// # Ok::<(), atune::Error>(())
+/// ```
+pub use atune_derive::Space;
 
 /// Everything an objective needs, for `use atune::prelude::*;`.
 ///
@@ -134,10 +178,13 @@ pub mod prelude {
     pub use atune_core::sampler::{Grid, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{Decision, NopScheduler, Scheduler};
     pub use atune_core::seed::Stream;
-    pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+    pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
     pub use atune_core::storage::{MemStorage, Storage};
     pub use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
     pub use atune_core::trial::{FrozenTrial, TrialState};
+    /// The `#[derive(Space)]` macro, so `#[derive(Space)]` resolves from the
+    /// prelude glob (the trait of the same name is re-exported just above).
+    pub use atune_derive::Space;
 }
 
 /// Injected time: the only source of "now" in the framework.
@@ -182,8 +229,13 @@ pub mod seed {
 
 /// Values, distributions, the transform layer and search-space schemas.
 pub mod space {
+    /// The string DSL: parse a compact text spec into a [`Distribution`], and
+    /// render one back (`atune_core::space::dsl`). The zero-code path shared by
+    /// the CLI and the TOML overlay.
+    pub use atune_core::space::dsl;
     pub use atune_core::space::{
-        Assignment, CatChoices, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema, ValueKind,
+        Assignment, CatChoices, Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema,
+        ValueKind,
     };
 }
 

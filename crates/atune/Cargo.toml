@@ -39,6 +39,10 @@ async = []
 
 [dependencies]
 atune_core.workspace = true
+# The `#[derive(Space)]` proc-macro. Re-exported from the facade root and
+# prelude; its generated code names `::atune::…`, so the facade is the
+# crate a `#[derive(Space)]` user depends on.
+atune_derive.workspace = true
 
 [lints]
 workspace = true

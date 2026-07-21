@@ -24,11 +24,15 @@
 //! with `#[derive(Space)]`.
 
 mod assignment;
+mod derive_support;
 mod distribution;
 mod schema;
 mod value;
 
+pub mod dsl;
+
 pub use assignment::Assignment;
+pub use derive_support::Space;
 pub use distribution::{Distribution, MAX_GRID_POINTS, Scale};
 pub use schema::{ParamSpec, SpaceSchema};
 pub use value::{CatChoices, ParamValue, ValueKind};
