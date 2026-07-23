@@ -25,6 +25,7 @@ conformance = ["atune_core/conformance"]
 # feature wiring can be written against the final names.
 # ---------------------------------------------------------------------------
 # In-house GP-EI sampler (pulls `faer` for Cholesky/eigendecomposition).
+# PB2 is its only dependent.
 gp = []
 # In-house CMA-ES sampler. `faer` is the linalg floor: it does the
 # covariance eigendecomposition and nothing else. Gated because that dependency
@@ -46,7 +47,7 @@ cmaes = ["dep:faer", "dep:rand", "dep:rand_chacha", "dep:serde"]
 sqlite = ["system", "dep:rusqlite", "dep:serde", "dep:serde_json"]
 # fANOVA hyperparameter-importance analysis.
 fanova = []
-# Tokio adapter wrapping ask/tell for async objectives.
+# Tokio adapter wrapping ask/tell for async objectives (not yet scheduled).
 async = []
 
 # Optuna journal/RDB interop. The **export** half — `atune export --optuna`, an

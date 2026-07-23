@@ -1,0 +1,68 @@
+[package]
+name = "atune_py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Published to PyPI as a wheel (name `atune`), never to crates.io.
+publish = false
+description = "Python bindings for the atune hyperparameter-optimization framework"
+
+[lib]
+# The compiled module must be `atune.so` so Python does `import atune`; `rlib`
+# so the crate's own embedded-Python tests (and any doctests) can link it.
+name = "atune"
+crate-type = ["cdylib", "rlib"]
+# `doc = false`: the lib name `atune` collides with the facade crate `atune`
+# under `cargo doc --workspace` (both render to the same output path). This
+# crate's public documentation is its Python docstrings, not rustdoc, and it is
+# `publish = false`, so skipping it from the workspace doc build is correct.
+doc = false
+
+[dependencies]
+# The facade is *also* named `atune`, which would clash with this crate's `[lib]
+# name = "atune"`. Rename it so Rust code refers to it as `atune_facade::…`.
+# `system` and `sqlite` enable file-backed storage;
+# `cmaes` enables the `CmaEs` sampler; `importance` powers `Study.param_importance`.
+atune_facade = { package = "atune", path = "../atune", version = "0.1.0", features = [
+    "system",
+    "cmaes",
+    "sqlite",
+] }
+# abi3-py310: one wheel for CPython ≥ 3.10. `extension-module` is
+# **deliberately not** enabled here — it suppresses linking `libpython`, which
+# the embedded-Python test harness (the crate's normal gate) needs. The wheel
+# build turns it on through `pyproject.toml`. `auto-initialize` is **never**
+# enabled anywhere: pyo3 emits a hard `compile_error!` when both it and
+# `extension-module` are on, and the workspace gate's `clippy --all-features`
+# turns `extension-module` on. Tests initialize the interpreter by hand with
+# `pyo3::Python::initialize` instead.
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+# Paired with pyo3 0.29; retained for stable dependency resolution.
+numpy = "0.29"
+
+[features]
+# Off by default so the embedded tests link libpython; the wheel enables it via
+# `[tool.maturin] features`.
+default = []
+extension-module = ["pyo3/extension-module"]
+
+# This crate uses `deny` rather than `forbid` for its narrowly scoped Python bridge.
+# the workspace lints (`[lints] workspace = true` would re-impose `forbid` and
+# cannot be relaxed); instead we mirror them verbatim with the single change
+# `unsafe_code = "forbid" → "deny"`, so every other standard still bites under
+# the gate's `-D warnings`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"

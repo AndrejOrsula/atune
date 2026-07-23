@@ -1,0 +1,143 @@
+//! Read-only report objects returned by `Study.reevaluate` and `Study.lineage`.
+//!
+//! These are thin, immutable Python views over the core report types
+//! (`atune_facade::study::{FinalReport, ReevalEntry, LineageEntry}`), resolving
+//! the core's storage-global [`TrialId`](atune_facade::id::TrialId)s to the
+//! per-study **numbers** a Python caller reasons in.
+
+use pyo3::prelude::*;
+
+/// One configuration's tune-vs-test comparison, an entry of a [`ReevalReport`].
+#[pyclass(name = "ReevalEntry", frozen, module = "atune")]
+pub(crate) struct ReevalEntry {
+    /// The trial's per-study number.
+    #[pyo3(get)]
+    number: u64,
+    /// Its objective aggregated over the tune seeds — what the sampler saw.
+    #[pyo3(get)]
+    tune_value: f64,
+    /// Its objective aggregated over the disjoint test seeds.
+    #[pyo3(get)]
+    test_value: f64,
+    /// The signed overfit gap: positive when tuning looked better than it held
+    /// up under the held-out seeds.
+    #[pyo3(get)]
+    overfit_gap: f64,
+}
+
+impl ReevalEntry {
+    /// Wraps a core [`ReevalEntry`](atune_facade::study::ReevalEntry).
+    pub(crate) const fn new(entry: &atune_facade::study::ReevalEntry) -> Self {
+        Self {
+            number: entry.number.get(),
+            tune_value: entry.tune_value,
+            test_value: entry.test_value,
+            overfit_gap: entry.overfit_gap,
+        }
+    }
+}
+
+#[pymethods]
+impl ReevalEntry {
+    /// A short repr naming the trial number and its two aggregates.
+    fn __repr__(&self) -> String {
+        format!(
+            "<atune.ReevalEntry number={} tune_value={} test_value={} overfit_gap={}>",
+            self.number, self.tune_value, self.test_value, self.overfit_gap
+        )
+    }
+}
+
+/// The held-out-seed re-evaluation report ([`Study.reevaluate`](crate::study)).
+#[pyclass(name = "ReevalReport", frozen, module = "atune")]
+pub(crate) struct ReevalReport {
+    /// The study's single objective direction, `"minimize"` or `"maximize"`.
+    #[pyo3(get)]
+    direction: &'static str,
+    /// The **test-seed-ranked** best trial's per-study number, or `None` if
+    /// nothing was re-evaluated or every re-evaluation diverged.
+    #[pyo3(get)]
+    best: Option<u64>,
+    /// One [`ReevalEntry`] per re-evaluated configuration, in tune-ranked order.
+    #[pyo3(get)]
+    entries: Py<pyo3::types::PyList>,
+}
+
+impl ReevalReport {
+    /// Builds the report from a core
+    /// [`FinalReport`](atune_facade::study::FinalReport).
+    pub(crate) fn new(py: Python<'_>, report: &atune_facade::study::FinalReport) -> PyResult<Self> {
+        let direction = crate::convert::direction_label(report.direction);
+        let entries = pyo3::types::PyList::empty(py);
+        for entry in &report.entries {
+            entries.append(Bound::new(py, ReevalEntry::new(entry))?)?;
+        }
+        Ok(Self {
+            direction,
+            best: report.best.map(atune_facade::id::TrialNumber::get),
+            entries: entries.unbind(),
+        })
+    }
+}
+
+#[pymethods]
+impl ReevalReport {
+    /// A short repr naming the direction and test-ranked best.
+    fn __repr__(&self) -> String {
+        match self.best {
+            Some(best) => format!(
+                "<atune.ReevalReport direction={} best={best}>",
+                self.direction
+            ),
+            None => format!(
+                "<atune.ReevalReport direction={} best=None>",
+                self.direction
+            ),
+        }
+    }
+}
+
+/// One trial's place in the fork genealogy, an entry of [`Study.lineage`].
+#[pyclass(name = "LineageNode", frozen, module = "atune")]
+pub(crate) struct LineageNode {
+    /// The trial's per-study number.
+    #[pyo3(get)]
+    number: u64,
+    /// The **number** of the trial this one forked from, or `None` for a root.
+    #[pyo3(get)]
+    parent: Option<u64>,
+    /// Whether this trial is a fork of another.
+    #[pyo3(get)]
+    is_fork: bool,
+    /// The trial's single objective value, or `None` (multi-objective or
+    /// unfinished).
+    #[pyo3(get)]
+    value: Option<f64>,
+}
+
+impl LineageNode {
+    /// Wraps a core [`LineageEntry`](atune_facade::study::LineageEntry), with the
+    /// parent [`TrialId`](atune_facade::id::TrialId) already resolved to a number.
+    pub(crate) const fn new(
+        entry: &atune_facade::study::LineageEntry,
+        parent_number: Option<u64>,
+    ) -> Self {
+        Self {
+            number: entry.number.get(),
+            parent: parent_number,
+            is_fork: entry.is_fork(),
+            value: entry.value,
+        }
+    }
+}
+
+#[pymethods]
+impl LineageNode {
+    /// A short repr naming the trial number and its parent.
+    fn __repr__(&self) -> String {
+        match self.parent {
+            Some(parent) => format!("<atune.LineageNode number={} parent={parent}>", self.number),
+            None => format!("<atune.LineageNode number={} parent=None>", self.number),
+        }
+    }
+}

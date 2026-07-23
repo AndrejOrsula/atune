@@ -221,23 +221,29 @@ impl<'a> TrialCtx<'a> {
     }
 
     /// `true` once a scheduler has answered
-    /// [`Decision::Prune`](crate::scheduler::Decision::Prune) for this trial.
+    /// [`Decision::Prune`] for this trial.
     ///
     /// The study loop consults this rather than trusting the objective's return
     /// value: `let _ = ctx.report(step, &[loss]);` discards the sentinel, and a
     /// trial whose fate the scheduler has already decided must not be recorded
-    /// as `Complete` merely because the user's loop kept going.
-    pub(crate) const fn is_pruned(&self) -> bool {
+    /// as `Complete` merely because the user's loop kept going. An out-of-tree
+    /// driver (the `atune_py` bindings run their own ask/tell loop) must consult
+    /// it for the same reason — a Python objective that catches `atune.Pruned`
+    /// and returns a value has still been pruned.
+    #[must_use]
+    pub const fn is_pruned(&self) -> bool {
         self.run.pruned
     }
 
     /// `true` once a scheduler has answered
-    /// [`Decision::Pause`](crate::scheduler::Decision::Pause) for this trial.
+    /// [`Decision::Pause`] for this trial.
     ///
-    /// Consulted by the study loop like [`is_pruned`](TrialCtx::is_pruned): the
-    /// pause is authoritative whether or not the objective propagated the
+    /// Consulted by the study loop (and any out-of-tree driver such as the
+    /// `atune_py` bindings) like [`is_pruned`](TrialCtx::is_pruned): the pause is
+    /// authoritative whether or not the objective propagated the
     /// [`Error::TrialPaused`] sentinel.
-    pub(crate) const fn is_paused(&self) -> bool {
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
         self.run.paused
     }
 

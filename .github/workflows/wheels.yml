@@ -1,0 +1,124 @@
+name: Wheels
+
+# Builds the `atune` Python wheels (crate `atune_py`). Not part of the
+# per-push gate — the embedded-Python Rust tests in `rust.yml` already exercise
+# the bindings on every push. This workflow builds the distributable artifacts,
+# so it runs on demand and on a published release.
+#
+# The primary artifact is a single **abi3-py310** wheel per platform: one
+# wheel covers CPython >= 3.10 because `pyo3`'s `abi3-py310` feature links only
+# the stable ABI. The manifest keeps `extension-module` off by default (so the
+# gate can link libpython for the embedded tests); maturin turns it on through
+# `[tool.maturin] features` in `crates/atune_py/pyproject.toml`.
+#
+# A second, forward-looking job builds a free-threaded **cp314t** wheel: abi3
+# does not cover free-threaded builds (planning-pass
+# amendment), so that wheel is version-specific and non-abi3. It is
+# `continue-on-error` until the free-threaded toolchain settles and PEP 803
+# `abi3t` can replace it — tracked, not yet a release blocker.
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  MANIFEST: crates/atune_py/Cargo.toml
+
+jobs:
+  # -------------------------------------------------------------------------
+  # The real deliverable: one abi3-py310 wheel per platform + arch.
+  # -------------------------------------------------------------------------
+  abi3-wheels:
+    name: abi3 wheel (${{ matrix.platform.os }} ${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { runner: ubuntu-latest,  os: linux,   target: x86_64,  manylinux: auto }
+          - { runner: ubuntu-latest,  os: linux,   target: aarch64, manylinux: auto }
+          - { runner: macos-13,       os: macos,   target: x86_64,  manylinux: "" }
+          - { runner: macos-14,       os: macos,   target: aarch64, manylinux: "" }
+          - { runner: windows-latest, os: windows, target: x64,     manylinux: "" }
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          # `--release` for the artifact; `--manifest-path` because the crate is
+          # not at the repo root. The abi3 feature comes from the crate manifest.
+          args: --release --out dist --manifest-path ${{ env.MANIFEST }}
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          sccache: "true"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-abi3-${{ matrix.platform.os }}-${{ matrix.platform.target }}
+          path: dist
+
+  # -------------------------------------------------------------------------
+  # The source distribution.
+  # -------------------------------------------------------------------------
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path ${{ env.MANIFEST }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  # -------------------------------------------------------------------------
+  # Forward-looking: a free-threaded cp314t wheel. abi3 cannot express a
+  # free-threaded build, so this is a version-specific wheel and requires an
+  # abi3-off build variant of the crate. Left `continue-on-error` until the
+  # toolchain settles (PEP 803 abi3t).
+  # -------------------------------------------------------------------------
+  free-threaded:
+    name: cp314t wheel (linux x86_64, forward-looking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14t"
+
+      - name: Build free-threaded wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          # `-i python3.14t` targets the free-threaded interpreter; the crate's
+          # abi3 pin must be disabled for a version-specific build once the
+          # abi3-off variant lands. Best-effort today.
+          args: --release --out dist -i python3.14t --manifest-path ${{ env.MANIFEST }}
+          target: x86_64
+          manylinux: auto
+          sccache: "true"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-cp314t-linux-x86_64
+          path: dist
+        continue-on-error: true

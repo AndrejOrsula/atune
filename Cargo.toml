@@ -13,6 +13,10 @@ members = [
     # in the normal test gate, plus a program that speaks kurobako's solver
     # protocol so kurobako can drive atune as a solver.
     "crates/atune_bench",
+    # The Python package `atune` (maturin + pyo3 abi3-py310). Hand-written
+    # bindings over the facade; `publish = false` (published to PyPI as a wheel,
+    # not to crates.io). Its `.so` is named `atune` so Python does `import atune`.
+    "crates/atune_py",
     # `atune_macros` is not a workspace member.
     # DSL earns its existence).
 ]

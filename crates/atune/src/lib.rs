@@ -195,6 +195,33 @@ pub use atune_core::{Error, Result};
 /// ```
 pub use atune_derive::Space;
 
+// The shared "open a backend by spec string" front door. A private module with
+// a single re-export: the CLI, the Python bindings and `atune serve` all route
+// through it, so lists it as a facade helper.
+mod open_storage;
+
+/// Open a storage backend named by a spec string.
+///
+/// The one-call front door every tool and binding shares: `":memory:"` for the
+/// ephemeral [`MemStorage`], a `*.atj` path for the flagship
+/// [`JournalStorage`](storage::JournalStorage) (needs `system`), and a
+/// `*.db`/`*.sqlite`/`*.sqlite3` path for the
+/// [`SqliteStorage`](storage) (needs `sqlite`). The extension match is
+/// case-insensitive; `":memory:"` is matched exactly, before any extension
+/// check. A spec that names a backend this build was compiled without, or one
+/// in no recognized form, is a typed [`Error`].
+///
+/// ```
+/// use atune::storage::Storage;
+/// use atune::study::StudyConfig;
+///
+/// let storage = atune::open_storage(":memory:")?;
+/// let id = storage.create_study(StudyConfig::new("demo"))?;
+/// assert_eq!(storage.study_config(id)?.name(), "demo");
+/// # Ok::<(), atune::Error>(())
+/// ```
+pub use open_storage::open_storage;
+
 /// Everything an objective needs, for `use atune::prelude::*;`.
 ///
 /// Deliberately the *author of an objective*'s working set — the study handle,
