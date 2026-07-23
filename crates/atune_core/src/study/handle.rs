@@ -40,6 +40,17 @@ use std::sync::{Arc, Mutex};
 /// broken backend, and looping forever would hide it.
 const MAX_CONSECUTIVE_LOST_RACES: u32 = 64;
 
+/// The largest test-seed replicate count to **preallocate** for in one call.
+///
+/// `test_seeds` is an unbounded user `u32` (`--test-seeds`, `with_test_seeds`),
+/// and sizing a [`Vec::with_capacity`] by it directly lets an absurd value abort
+/// the process on the speculative reservation *before a single evaluation runs*
+/// — the [`Vec::with_capacity`] allocation limit names by hand. The
+/// vector still grows past this cap to hold every replicate as the loop fills it
+/// (each element is one real, expensive evaluation); the cap only bounds the
+/// up-front hint, so realistic counts (a handful of seeds) are unaffected.
+const TEST_SEED_PREALLOC_CAP: usize = 1024;
+
 /// One entry of the template queue.
 ///
 /// What to fix, which attempt it is, and — for a retry — which trial's failure
@@ -478,10 +489,29 @@ impl Study {
     ///
     /// As [`trial_checkpoints`](Study::trial_checkpoints).
     pub fn latest_checkpoint(&self, trial: TrialId) -> Result<Option<String>> {
+        Ok(self
+            .latest_checkpoint_at(trial)?
+            .map(|(_, reference)| reference))
+    }
+
+    /// A trial's most advanced checkpoint as `(step, reference)`, if it recorded
+    /// one.
+    ///
+    /// The step-preserving sibling of [`latest_checkpoint`](Study::latest_checkpoint):
+    /// the study loop needs the *step* as well as the reference so a fork child or
+    /// a resumed trial can continue the resource axis from where its predecessor
+    /// left off ([`TrialCtx::parent_step`](crate::objective::TrialCtx::parent_step)),
+    /// rather than restart it at zero. Kept crate-internal — the public accessor
+    /// stays reference-only.
+    ///
+    /// # Errors
+    ///
+    /// As [`trial_checkpoints`](Study::trial_checkpoints).
+    pub(crate) fn latest_checkpoint_at(&self, trial: TrialId) -> Result<Option<(u64, String)>> {
         Ok(self.trial_checkpoints(trial)?.and_then(|checkpoints| {
             checkpoints
                 .latest()
-                .map(|(_, reference)| reference.to_owned())
+                .map(|(step, reference)| (step, reference.to_owned()))
         }))
     }
 
@@ -818,10 +848,16 @@ impl Study {
 
         // A forked child starts from its parent's latest checkpoint reference
         // resolve it now so the objective (and the subprocess it
-        // launches) can restore from it. `None` for an ordinary trial.
-        let parent_checkpoint = match template.as_ref().and_then(|t| t.parent) {
-            Some(parent) => self.latest_checkpoint(parent)?,
-            None => None,
+        // launches) can restore from it, and keep the *step* it was recorded at
+        // so a resuming objective can continue the resource axis rather than
+        // restart it at zero (`TrialCtx::parent_step`). Both `None` for an
+        // ordinary trial.
+        let (parent_checkpoint, parent_step) = match template.as_ref().and_then(|t| t.parent) {
+            Some(parent) => match self.latest_checkpoint_at(parent)? {
+                Some((step, reference)) => (Some(reference), Some(step)),
+                None => (None, None),
+            },
+            None => (None, None),
         };
 
         // ---- 5. infer and sample the relative space ------------------------
@@ -901,6 +937,7 @@ impl Study {
                 paused: false,
                 forks: Vec::new(),
                 parent_checkpoint,
+                parent_step,
                 fan: None,
                 constraints_recorded: &self.constraints_recorded,
                 writes: WriteScope::Full,
@@ -1301,6 +1338,7 @@ impl Study {
                 paused: false,
                 forks: Vec::new(),
                 parent_checkpoint: None,
+                parent_step: None,
                 fan: None,
                 constraints_recorded: &self.constraints_recorded,
                 // The trial being replayed is finished, so nothing this context
@@ -1309,7 +1347,7 @@ impl Study {
             },
         );
 
-        let mut replicates = Vec::with_capacity(test_seeds as usize);
+        let mut replicates = Vec::with_capacity((test_seeds as usize).min(TEST_SEED_PREALLOC_CAP));
         for replicate in 0..test_seeds {
             let seed = self
                 .protocol
@@ -1905,7 +1943,10 @@ impl Study {
         let view = self.view()?;
         let record = self.storage.get_trial(target)?;
         let meta = record.meta(self.config.seed());
-        let checkpoint = self.latest_checkpoint(target)?;
+        let (checkpoint, checkpoint_step) = match self.latest_checkpoint_at(target)? {
+            Some((step, reference)) => (Some(reference), Some(step)),
+            None => (None, None),
+        };
         Ok(TrialCtx::new(
             meta,
             self.config.seed(),
@@ -1927,6 +1968,7 @@ impl Study {
                 paused: false,
                 forks: Vec::new(),
                 parent_checkpoint: checkpoint,
+                parent_step: checkpoint_step,
                 fan: None,
                 constraints_recorded: &self.constraints_recorded,
                 // A resumed trial is live, not finished: only its *parameters*

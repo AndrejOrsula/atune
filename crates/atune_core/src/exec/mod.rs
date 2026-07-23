@@ -567,6 +567,87 @@ impl Objective for Subprocess {
     }
 }
 
+/// The captured result of [`run_capped`]: the child exited, or it overran its
+/// deadline and was killed.
+///
+/// The same shape [`Subprocess`] uses internally, exposed so another crate that
+/// spawns its own child processes — `another crate`, which chains `specialized workloads`
+/// invocations directly rather than through the executor — can reuse the
+/// bounded-wait + process-group-kill machinery instead of reimplementing it and
+/// risking a wedged child hanging the whole study.
+#[derive(Debug)]
+pub enum CappedRun {
+    /// The child exited on its own; its status and captured output (each the last
+    /// `cap` bytes).
+    Exited {
+        /// The exit status.
+        status: ExitStatus,
+        /// Captured stdout.
+        stdout: Vec<u8>,
+        /// Captured stderr.
+        stderr: Vec<u8>,
+    },
+    /// The child overran the `timeout` and its whole process group was killed;
+    /// its captured stderr up to the kill.
+    TimedOut {
+        /// Captured stderr up to the kill.
+        stderr: Vec<u8>,
+    },
+}
+
+/// Runs `command` to completion under an optional wall-clock `timeout`, capturing
+/// stdout and stderr, and never hanging past a bounded margin of the child's exit
+/// no matter what it spawned.
+///
+/// This is the [`Subprocess`] executor's own `wait_capped` machinery made
+/// public for a caller that spawns its *own* child processes rather than going
+/// through the executor: it puts the child in its own process group (Unix), drains
+/// both pipes on their own threads into `cap`-bounded buffers, and — if `timeout`
+/// elapses — kills the whole group (reaching a grandchild the child spawned) with
+/// the same bounded drain, so a wedged process becomes a `TimedOut` result rather
+/// than an unbounded block.
+///
+/// The child's stdio is overridden to captured pipes and, on Unix, its process
+/// group is set to itself, regardless of how `command` was configured; everything
+/// else about `command` (program, args, env, working dir) is used as given. Pass
+/// `cap = 0` to keep *all* output, or a byte bound (e.g. 64 KiB) to retain only
+/// the most recent bytes of each stream.
+///
+/// # Errors
+///
+/// [`std::io::Error`] only for a genuine spawn or wait failure; a non-zero exit or
+/// a fatal signal is reported through [`CappedRun::Exited`]'s status, not as an
+/// error, and a timeout is [`CappedRun::TimedOut`], not an error.
+pub fn run_capped(
+    mut command: Command,
+    timeout: Option<Duration>,
+    cap: usize,
+) -> io::Result<CappedRun> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Own process group so a timeout kills the whole tree (see `build_command`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    match wait_capped(&mut child, timeout, cap)? {
+        Wait::Exited {
+            status,
+            stdout,
+            stderr,
+        } => Ok(CappedRun::Exited {
+            status,
+            stdout,
+            stderr,
+        }),
+        Wait::TimedOut { stderr } => Ok(CappedRun::TimedOut { stderr }),
+    }
+}
+
 /// The result of waiting for a child: it exited, or it was killed on timeout.
 enum Wait {
     /// The child exited on its own; its status and captured output.

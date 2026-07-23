@@ -324,6 +324,30 @@ impl<'a> TrialCtx<'a> {
         self.run.parent_checkpoint.as_deref()
     }
 
+    /// The resource **step** the [`parent_checkpoint`](TrialCtx::parent_checkpoint)
+    /// was recorded at, if this trial starts from one.
+    ///
+    /// `Some(step)` in exactly the two cases
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint) is `Some` — a **forked**
+    /// child (the parent's latest checkpoint step) or a **resumed** trial (its own
+    /// latest checkpoint step) — and `None` for an ordinary trial, both resolved
+    /// by the study loop at ask time from the very `(step, reference)` pair the
+    /// checkpoint reference itself came from.
+    ///
+    /// An objective that reports intermediate values against a resource axis uses
+    /// this to **continue** that axis across the boundary. A fork child inherits
+    /// its parent's carried training, so its first report must land at
+    /// `parent_step + its own progress` — not back at zero, where a
+    /// successive-halving scheduler
+    /// ([`Pbt`](crate::scheduler::Pbt)/[`AshaPruner`](crate::scheduler::AshaPruner))
+    /// would rank it against a rung cohort it has already outgrown
+    /// (the PBT depth contract). An ordinary trial
+    /// reads `None` and reports from zero, exactly as before.
+    #[must_use]
+    pub fn parent_step(&self) -> Option<u64> {
+        self.run.parent_step
+    }
+
     /// Records a checkpoint **reference** for this trial at `step`.
     ///
     /// atune stores the reference and never reads its bytes

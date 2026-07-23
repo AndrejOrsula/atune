@@ -78,6 +78,18 @@ pub(crate) struct TrialRuntime<'a> {
     /// and, for a subprocess trial, handed down as the
     /// [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT) environment variable.
     pub(crate) parent_checkpoint: Option<String>,
+    /// The resource **step** the [`parent_checkpoint`](Self::parent_checkpoint)
+    /// was recorded at, resolved from the same `(step, reference)` pair at ask
+    /// time.
+    ///
+    /// `Some(step)` alongside every `Some(parent_checkpoint)` (a fork child reads
+    /// its parent's latest step; a resumed trial reads its own), and `None`
+    /// whenever `parent_checkpoint` is `None`. It is what lets a resuming
+    /// objective **continue** the resource axis — reporting at
+    /// `step + progress` rather than restarting at zero and colliding with a rung
+    /// cohort it has already outgrown — through
+    /// [`TrialCtx::parent_step`](crate::objective::TrialCtx::parent_step).
+    pub(crate) parent_step: Option<u64>,
     /// The current replicate of a multi-seed fan, if the study loop is driving
     /// one.
     ///

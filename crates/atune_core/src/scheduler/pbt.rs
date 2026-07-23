@@ -19,6 +19,7 @@ use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
+use std::collections::BTreeSet;
 
 /// The default **exploit** quantile: the bottom 20% of the population exploit
 /// (Jaderberg et al., 2017).
@@ -68,7 +69,7 @@ impl Perturb {
     }
 
     /// Builds the fork **mutation**: the perturbed **scalar** parameters of
-    /// `parent`.
+    /// `parent`, minus anything `frozen` names.
     ///
     /// Only [`F64`](ParamValue::F64) and [`I64`](ParamValue::I64) parameters are
     /// perturbed. [`Cat`](ParamValue::Cat)/[`Bool`](ParamValue::Bool) parameters
@@ -77,10 +78,22 @@ impl Perturb {
     /// always accepts the result. Each perturbed
     /// value is clamped to the parameter's recorded
     /// [`Distribution`](crate::space::Distribution) bounds.
+    ///
+    /// A name in `frozen` ([`Pbt::with_frozen`]) is skipped **before** its
+    /// perturbation draw, so it is likewise absent from the mutation and the
+    /// child inherits the parent's value verbatim.
     #[must_use]
-    fn mutate(self, parent: &FrozenTrial, rng: &mut ChaCha8Rng) -> Assignment {
+    fn mutate(
+        self,
+        parent: &FrozenTrial,
+        frozen: &BTreeSet<String>,
+        rng: &mut ChaCha8Rng,
+    ) -> Assignment {
         let mut mutation = Assignment::new();
         for (name, value) in &parent.params {
+            if frozen.contains(name) {
+                continue;
+            }
             if let Some(perturbed) = self.perturb_one(*value, parent.distributions.get(name), rng) {
                 mutation.insert(name.clone(), perturbed);
             }
@@ -161,6 +174,35 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 ///   checkpoint would not load into a differently-shaped model
 /// which is why the loop refuses a shape
 ///   mutation.
+///
+/// # Frozen parameters — the scalar shape trap
+///
+/// "Shape parameter" and "categorical" are **not** the same set, and conflating
+/// them is a live footgun. The skip rule above is typed: `Cat`/`Bool` are never
+/// perturbed. But a network width is usually declared as an **integer**
+/// (`int(64, 512)`), and PBT perturbs integers — so a fork would hand the child
+/// a different architecture and the parent checkpoint would refuse to load into
+/// it (oniro fails the resume with `checkpoint load incomplete`).
+/// The loop's scalar-only guard does not catch
+/// this: the mutation *is* scalar.
+///
+/// [`with_frozen`](Pbt::with_frozen) is the fix — an explicit list of parameter
+/// names PBT must never perturb:
+///
+/// ```
+/// use atune_core::scheduler::Pbt;
+///
+/// // `sac.hidden` is an Int, so it would otherwise be perturbed; freezing it
+/// // makes every fork child inherit the parent's width verbatim.
+/// let pbt = Pbt::new(1_000)?.with_frozen(["sac.hidden"]);
+/// assert_eq!(pbt.frozen().collect::<Vec<_>>(), ["sac.hidden"]);
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+///
+/// Freezing is deliberately *not* the same as removing the parameter from the
+/// search space: the sampler still tunes it **across** trials, which is sound
+/// (one trial's segments all share one configuration); only perturbing it **on a
+/// fork**, where a checkpoint crosses the boundary, is not.
 ///
 /// A trial **above** the exploit quantile just [continues](Decision::Continue).
 /// PBT thereby learns a hyperparameter **schedule**: a lineage can carry one
@@ -252,6 +294,9 @@ pub struct Pbt {
     top_fraction: f64,
     /// How the exploited scalar hyperparameters are perturbed.
     perturb: Perturb,
+    /// Parameter names the explore step must never perturb (see
+    /// [the type docs](Pbt#frozen-parameters--the-scalar-shape-trap)).
+    frozen: BTreeSet<String>,
     /// Which objective dimension to rank by.
     obj: usize,
 }
@@ -279,6 +324,7 @@ impl Pbt {
             bottom_fraction: DEFAULT_BOTTOM_FRACTION,
             top_fraction: DEFAULT_TOP_FRACTION,
             perturb: Perturb::default(),
+            frozen: BTreeSet::new(),
             obj: 0,
         })
     }
@@ -304,6 +350,41 @@ impl Pbt {
     pub const fn with_perturb(mut self, perturb: Perturb) -> Self {
         self.perturb = perturb;
         self
+    }
+
+    /// Names parameters the explore step must **never** perturb, so a fork child
+    /// inherits the parent's value for them verbatim.
+    ///
+    /// This is the escape hatch for a **scalar shape parameter** — a network
+    /// width declared as `int(64, 512)`, a layer count — which the typed
+    /// `Cat`/`Bool` skip rule cannot recognise and which makes the parent
+    /// checkpoint unloadable in the child
+    /// (see [the type docs](Pbt#frozen-parameters--the-scalar-shape-trap)). Names
+    /// are matched exactly against the parameter names the trial recorded; a name
+    /// that no trial carries is simply inert.
+    ///
+    /// Calling it twice **adds** to the set rather than replacing it, so a caller
+    /// may combine a hand-written name with a list a helper computed.
+    ///
+    /// # Determinism
+    ///
+    /// A frozen parameter is skipped *before* its perturbation draw, so freezing
+    /// one shifts the (still fully deterministic, still seed-derived) draw
+    /// sequence of the parameters after it. The empty default therefore leaves
+    /// every pre-existing study byte-identical.
+    #[must_use]
+    pub fn with_frozen<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.frozen.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// The parameter names the explore step never perturbs, in sorted order.
+    pub fn frozen(&self) -> impl Iterator<Item = &str> {
+        self.frozen.iter().map(String::as_str)
     }
 
     /// Selects which objective dimension PBT ranks by (default `0`).
@@ -415,7 +496,7 @@ impl Pbt {
         // entropy.
         let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
         let parent = top[rng.random_range(0..top.len())];
-        let mutation = self.perturb.mutate(parent, &mut rng);
+        let mutation = self.perturb.mutate(parent, &self.frozen, &mut rng);
         Decision::Fork {
             parent: parent.id,
             mutation,
@@ -495,6 +576,7 @@ mod tests {
     use crate::space::{Distribution, ParamValue};
     use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+    use std::collections::BTreeSet;
 
     const STUDY: StudyId = StudyId::new(1);
 
@@ -659,7 +741,7 @@ mod tests {
         parent.params.insert("use_gae", ParamValue::Bool(true));
 
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
-        let mutation = Perturb::default().mutate(&parent, &mut rng);
+        let mutation = Perturb::default().mutate(&parent, &BTreeSet::new(), &mut rng);
 
         // Only the three scalars are perturbed; the two shape params are absent.
         assert_eq!(mutation.len(), 3, "shape parameters are not perturbed");
@@ -686,6 +768,137 @@ mod tests {
         assert!(
             clip == 1.0 * 0.8 || clip == 1.0,
             "0.8 stays in-range, 1.2 clamps to 1.0"
+        );
+    }
+
+    /// A **scalar** shape parameter — the case the `Cat`/`Bool` skip rule cannot
+    /// see — is perturbed by default and left alone once frozen.
+    ///
+    /// This is the `sac.hidden` trap: an integer network width is a shape
+    /// parameter, the loop's scalar-only fork guard accepts its mutation, and the
+    /// resume then fails with `checkpoint load incomplete`
+    ///, which the first half of the test reproduces;
+    /// the second half is the fix.
+    #[test]
+    fn a_frozen_scalar_shape_parameter_is_not_perturbed() {
+        use rand::SeedableRng;
+        let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        parent.params.insert("lr", ParamValue::F64(0.5));
+        parent
+            .distributions
+            .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+        parent.params.insert("sac.hidden", ParamValue::I64(256));
+        parent
+            .distributions
+            .insert("sac.hidden".into(), Distribution::int(64, 512).unwrap());
+
+        // Unfrozen: an integer width IS perturbed — the trap.
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
+        let unfrozen = Perturb::default().mutate(&parent, &BTreeSet::new(), &mut rng);
+        let hidden = unfrozen.get("sac.hidden").unwrap().as_i64().unwrap();
+        assert_ne!(
+            hidden, 256,
+            "an Int shape parameter is perturbed by default"
+        );
+
+        // Frozen: absent from the mutation entirely, so the fork child inherits
+        // the parent's width verbatim and the checkpoint still loads.
+        let frozen: BTreeSet<String> = ["sac.hidden".to_owned()].into_iter().collect();
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
+        let mutated = Perturb::default().mutate(&parent, &frozen, &mut rng);
+        assert!(mutated.get("sac.hidden").is_none());
+        assert!(
+            mutated.get("lr").is_some(),
+            "freezing one name must not disable the others"
+        );
+    }
+
+    /// Freezing a parameter skips its perturbation draw **before** the draw is
+    /// taken, so a *later* parameter's value shifts to what it gets when the
+    /// frozen one is genuinely skipped — not drawn-then-discarded.
+    ///
+    /// The determinism contract on [`Pbt::with_frozen`] says the `continue` sits
+    /// *before* `perturb_one`. The only other frozen test freezes a name that
+    /// sorts LAST, so moving the `continue` to after the draw would still pass it;
+    /// this one freezes a name that sorts FIRST and asserts the follower's exact
+    /// value, so inverting the skip (draw-then-discard) fails it.
+    #[test]
+    fn freezing_a_parameter_skips_its_draw_before_the_follower() {
+        use rand::{RngExt, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+        // Two scalars; the `Assignment` iterates sorted, so `a_lr` precedes `z_lr`.
+        let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        for name in ["a_lr", "z_lr"] {
+            parent.params.insert(name, ParamValue::F64(0.5));
+            parent
+                .distributions
+                .insert(name.into(), Distribution::float(1e-4, 1.0).unwrap());
+        }
+
+        // A seed whose first two `bool` draws DIFFER, so skipping vs
+        // drawing-then-discarding the frozen parameter genuinely changes the
+        // follower's factor — without that, the test could not discriminate.
+        let seed = (0_u64..1_000)
+            .find(|&s| {
+                let mut r = ChaCha8Rng::seed_from_u64(s);
+                let first: bool = r.random();
+                let second: bool = r.random();
+                first != second
+            })
+            .expect("some seed in 0..1000 has two differing initial bool draws");
+
+        // With `a_lr` frozen, `z_lr` is the FIRST parameter to draw, so it takes
+        // the first bool. (Drawn-then-discarded, it would take the second.)
+        let mut reference = ChaCha8Rng::seed_from_u64(seed);
+        let z_factor = if reference.random::<bool>() {
+            DEFAULT_PERTURB_UP
+        } else {
+            DEFAULT_PERTURB_DOWN
+        };
+        let expected = 0.5 * z_factor;
+
+        let frozen: BTreeSet<String> = ["a_lr".to_owned()].into_iter().collect();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mutation = Perturb::default().mutate(&parent, &frozen, &mut rng);
+
+        assert!(mutation.get("a_lr").is_none(), "the frozen name is skipped");
+        assert_eq!(
+            mutation.get("z_lr").unwrap().as_f64().unwrap(),
+            expected,
+            "the follower uses the factor from the FIRST draw (frozen skipped before its \
+             draw), not the second (drawn-then-discarded)"
+        );
+    }
+
+    /// The builder accumulates names, exposes them sorted, and reaches the real
+    /// decision path.
+    #[test]
+    fn the_frozen_list_accumulates_and_reaches_the_decision() {
+        let pbt = Pbt::new(10)
+            .unwrap()
+            .with_frozen(["sac.hidden"])
+            .with_frozen(["ppo.hidden".to_owned()]);
+        assert_eq!(
+            pbt.frozen().collect::<Vec<_>>(),
+            ["ppo.hidden", "sac.hidden"],
+            "names accumulate and are exposed in sorted order"
+        );
+        assert!(Pbt::new(10).unwrap().frozen().next().is_none());
+
+        // Through `on_report`: the population carries a scalar `lr`, and the
+        // frozen scheduler must leave it out of the exploit mutation.
+        let v = population(Direction::Minimize);
+        let Decision::Fork { mutation, .. } = Pbt::new(10)
+            .unwrap()
+            .with_frozen(["lr"])
+            .on_report(&v, &reporter(5), 10, &[99.0])
+            .unwrap()
+        else {
+            panic!("an underperformer must still fork");
+        };
+        assert!(
+            mutation.get("lr").is_none(),
+            "the frozen scalar must not be perturbed by the real decision path"
         );
     }
 

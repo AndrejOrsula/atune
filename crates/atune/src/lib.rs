@@ -373,8 +373,8 @@ pub mod storage {
 pub mod exec {
     #[cfg(feature = "system")]
     pub use atune_core::exec::{
-        CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED, ENV_STUDY, ENV_TRIAL,
-        ENV_TRIAL_NUMBER, PRUNE_EXIT_CODE, Subprocess, SubprocessError,
+        CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED, ENV_STUDY,
+        ENV_TRIAL, ENV_TRIAL_NUMBER, PRUNE_EXIT_CODE, Subprocess, SubprocessError, run_capped,
     };
 }
 

@@ -2056,6 +2056,9 @@ impl Scheduler for PauseThenResume {
 fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
     let runs: Arc<Mutex<BTreeMap<TrialId, u32>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let resume_had_checkpoint = Arc::new(AtomicBool::new(false));
+    // The step the resumed run was told its checkpoint sits at (`u64::MAX` = it
+    // saw `None`), so the resume can continue the resource axis (fix: parent_step).
+    let resume_saw_step = Arc::new(AtomicU64::new(u64::MAX));
 
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
@@ -2066,6 +2069,7 @@ fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
 
     let runs_obj = Arc::clone(&runs);
     let had_ckpt_obj = Arc::clone(&resume_had_checkpoint);
+    let saw_step_obj = Arc::clone(&resume_saw_step);
     study
         .optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
             let run = {
@@ -2075,14 +2079,16 @@ fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
                 *count
             };
             if run == 1 {
-                // First run: record a checkpoint reference, then report (which
-                // may pause this trial).
-                ctx.record_checkpoint(0, format!("ckpt/{}", ctx.meta().id.get()))?;
+                // First run: record a checkpoint reference at step 7, then report
+                // (which may pause this trial).
+                ctx.record_checkpoint(7, format!("ckpt/{}", ctx.meta().id.get()))?;
                 ctx.report(1, &[0.5])?;
                 Ok(0.5.into())
             } else {
-                // Resumed run: the trial was handed its own checkpoint back.
+                // Resumed run: the trial was handed its own checkpoint back, at
+                // the step it was recorded at, so it can continue from there.
                 had_ckpt_obj.store(ctx.parent_checkpoint().is_some(), Ordering::SeqCst);
+                saw_step_obj.store(ctx.parent_step().unwrap_or(u64::MAX), Ordering::SeqCst);
                 ctx.report(2, &[0.4])?;
                 Ok(0.4.into())
             }
@@ -2107,6 +2113,12 @@ fn a_paused_trial_is_resumed_from_its_checkpoint_and_completes() {
     assert!(
         resume_had_checkpoint.load(Ordering::SeqCst),
         "the resumed trial was handed its own checkpoint reference"
+    );
+    assert_eq!(
+        resume_saw_step.load(Ordering::SeqCst),
+        7,
+        "the resumed trial was told the step its checkpoint sits at, so it can \
+         continue the resource axis rather than restart at zero"
     );
     // Trial 1 (which triggered the resume) ran once and completed.
     assert_eq!(trial1.state, TrialState::Complete);
