@@ -34,7 +34,7 @@ pub use view::StudyView;
 pub use crate::storage::Cursor;
 
 use crate::error::{Error, Result};
-use crate::seed_protocol::SeedProtocol;
+use crate::seed_protocol::{Aggregate, SeedProtocol};
 use crate::space::SpaceSchema;
 use serde::{Deserialize, Serialize};
 
@@ -351,8 +351,13 @@ impl StudyConfig {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidSpace`] if there is no direction, or if the metric
-    /// names do not match the directions one for one.
+    /// [`Error::InvalidSpace`] if there is no direction, if the metric names do
+    /// not match the directions one for one, or if the seed protocol's
+    /// [`MeanMinusStd`](Aggregate::MeanMinusStd) risk-aversion λ is not finite
+    /// (`with_aggregate` is an unvalidated `const fn`, so a `NaN`/`±inf` λ can
+    /// reach here — it is never meaningful data and, left unchecked, serializes
+    /// to JSON `null`, breaking the remote round-trip; every backend rejects it
+    /// identically).
     pub fn validate(&self) -> Result<()> {
         if self.directions.is_empty() {
             return Err(Error::InvalidSpace(
@@ -366,6 +371,13 @@ impl StudyConfig {
                 "{} metric names for {} directions",
                 names.len(),
                 self.directions.len()
+            )));
+        }
+        if let Aggregate::MeanMinusStd(lambda) = self.seed_protocol.aggregate()
+            && !lambda.is_finite()
+        {
+            return Err(Error::InvalidSpace(format!(
+                "the MeanMinusStd risk-aversion λ must be finite, got {lambda}"
             )));
         }
         Ok(())
@@ -531,6 +543,26 @@ mod tests {
 
         let bad = r#"{"name":"s","directions":[],"seed":0,"resource_unit":"Steps","space":null,"metric_names":null}"#;
         assert!(serde_json::from_str::<StudyConfig>(bad).is_err());
+    }
+
+    /// A non-finite `MeanMinusStd` risk-aversion λ is rejected by `validate`, so
+    /// every backend refuses it identically and it never reaches the wire as a
+    /// JSON `null` (FIX B). A finite λ is unaffected.
+    #[test]
+    fn a_non_finite_risk_aversion_lambda_is_rejected() {
+        let good = StudyConfig::new("s")
+            .with_seed_protocol(SeedProtocol::new().with_aggregate(Aggregate::MeanMinusStd(0.5)));
+        assert!(good.validate().is_ok(), "a finite λ is valid");
+
+        for lambda in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad = StudyConfig::new("s").with_seed_protocol(
+                SeedProtocol::new().with_aggregate(Aggregate::MeanMinusStd(lambda)),
+            );
+            assert!(
+                matches!(bad.validate(), Err(Error::InvalidSpace(_))),
+                "a non-finite λ ({lambda}) must be InvalidSpace"
+            );
+        }
     }
 
     #[test]

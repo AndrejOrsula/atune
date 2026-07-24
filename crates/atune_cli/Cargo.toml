@@ -24,8 +24,14 @@ doc = false
 # the binary opts back into what it needs: it is a native CLI and always wants
 # the OS facilities, plus the Optuna interop — `optuna-compat` for the
 # journal-file export/import writers and `optuna-rdb` (which implies `sqlite`) for
-# `atune export --optuna-rdb`, the Optuna RDB-sqlite database writer.
-atune = { workspace = true, features = ["system", "optuna-compat", "optuna-rdb"] }
+# `atune export --optuna-rdb`, the Optuna RDB-sqlite database writer — and
+# `remote` for `atune serve` + the `atune://` storage spec.
+atune = { workspace = true, features = [
+    "system",
+    "optuna-compat",
+    "optuna-rdb",
+    "remote",
+] }
 # Argument parsing. `derive` gives the declarative `#[derive(Parser)]` surface;
 # the crate is host-only (a CLI never targets `wasm32`), so it does not touch
 # `atune_core`'s wasm cleanliness.

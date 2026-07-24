@@ -60,6 +60,15 @@ async = []
 # dependency-free and `atune_core` stays untouched (this is a facade-only
 # feature).
 optuna-compat = ["dep:serde_json"]
+# The network storage backend: `RemoteStorage` (a `Storage` client) and
+# the `atune serve` loop, speaking a thin newline-delimited-JSON wire protocol
+# over `std::net` TCP. It is host-only by nature (TCP is OS code) and **off by
+# default**, so the wasm and `--no-default-features` gates never compile
+# `std::net` and stay green. It needs **no new dependency**: `std::net` is in
+# `std`, and the frames are rendered/parsed with `serde_json` (already in the
+# graph via `atune_core`; `float_roundtrip` makes that parse bit-exact and the
+# module mirrors the journal's non-finite-float string encoding).
+remote = ["dep:serde", "dep:serde_json"]
 # Optuna **RDB-sqlite** export: `atune export --optuna-rdb <file.db>`
 # writes Optuna's relational on-disk form (the `sqlite:///…` `RDBStorage`
 # database), schema mirrored from what the installed Optuna 4.9.0 actually

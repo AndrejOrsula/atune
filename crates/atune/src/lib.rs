@@ -113,6 +113,14 @@
 //!   "sqlite"]`): `atune export --optuna-rdb` writes Optuna's relational
 //!   `sqlite:///…` `RDBStorage` database, its schema mirrored from Optuna 4.9.0's
 //!   own output.
+//! - **`remote`** — the network storage backend, in the [`remote`]
+//!   module, re-exported as [`storage::RemoteStorage`](storage). A thin
+//!   newline-delimited-JSON wire protocol over `std::net` TCP: `atune serve`
+//!   wraps any storage and [`RemoteStorage`](storage) is a fourth backend that
+//!   passes the same conformance suite. Host-only by nature and **off by
+//!   default**, so the wasm / `--no-default-features` builds never see
+//!   `std::net`. Needs no new dependency (only `serde_json`, already in the
+//!   graph).
 //!
 //! The following names are reserved and currently no-ops (see `Cargo.toml`):
 //! `gp`,
@@ -373,6 +381,11 @@ pub mod pareto {
 
 /// The persistence seam and the in-memory backend.
 pub mod storage {
+    /// The network backend that talks to an `atune serve` process (`remote`
+    /// feature). The LAN/tailscale multi-workstation counterpart to the
+    /// shared-filesystem journal — see [`crate::remote`].
+    #[cfg(feature = "remote")]
+    pub use crate::remote::RemoteStorage;
     /// The SQL backend for many-worker single-host studies and tooling queries
     /// (`sqlite` feature). It lives in the facade, not in `atune_core`, because
     /// bundled `rusqlite` is the heaviest edge in the graph — see
@@ -448,6 +461,13 @@ pub mod cmaes;
 // above for the missing outer doc comment: the module documents itself.
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+
+// The network storage backend (the `remote` feature): `RemoteStorage` + the
+// `atune serve` loop. Same reason as `cmaes`/`sqlite` above for the missing
+// outer doc comment — the module documents itself, and an outer `///` here
+// would break its intra-doc links.
+#[cfg(feature = "remote")]
+pub mod remote;
 
 /// Optuna interoperability (the `optuna-compat` feature).
 ///

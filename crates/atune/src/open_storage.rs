@@ -8,10 +8,11 @@
 //!
 //! Every arm is feature-gated so that **every** feature combination compiles:
 //! the `:memory:` arm is always present ([`MemStorage`] lives in `atune_core`
-//! and is `wasm32`-clean), the `*.atj` arm needs `system`, and the `SQLite` arm
-//! needs `sqlite`. A spec that names a backend this build was compiled without
-//! is a *typed* error naming the missing feature, not a compile error — the
-//! wasm gate never sees `JournalStorage` or `SqliteStorage`.
+//! and is `wasm32`-clean), the `*.atj` arm needs `system`, the `SQLite` arm
+//! needs `sqlite`, and the `atune://host:port` arm needs `remote`. A spec that
+//! names a backend this build was compiled without is a *typed* error naming
+//! the missing feature, not a compile error — the wasm gate never sees
+//! `JournalStorage`, `SqliteStorage` or `RemoteStorage`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,6 +26,10 @@ use atune_core::storage::{MemStorage, Storage};
 ///
 /// - `":memory:"` (matched **literally**, exact) → an ephemeral [`MemStorage`],
 ///   available in every feature combination.
+/// - a spec beginning `atune://` → a [`RemoteStorage`](crate::storage) client
+///   connected to the `host:port` that follows (needs the `remote` feature).
+///   Matched by prefix, before any extension check, since an `atune://` address
+///   has no meaningful file extension.
 /// - a path ending `.atj` → the flagship
 ///   [`JournalStorage`](crate::storage::JournalStorage), opened create-or-open
 ///   (needs the `system` feature).
@@ -32,7 +37,8 @@ use atune_core::storage::{MemStorage, Storage};
 ///   [`SqliteStorage`](crate::storage), opened create-or-open (needs the
 ///   `sqlite` feature).
 ///
-/// The extension match is ASCII case-insensitive; `":memory:"` is not.
+/// The extension match is ASCII case-insensitive; `":memory:"` and the
+/// `atune://` prefix are not.
 ///
 /// # Errors
 ///
@@ -45,6 +51,13 @@ pub fn open_storage(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     // the in-memory backend, never a file.
     if spec == ":memory:" {
         return Ok(Arc::new(MemStorage::new()));
+    }
+
+    // A network address, by prefix, before the extension check: `atune://host:port`
+    // has no meaningful file extension. `open_remote` connects (or, without the
+    // feature, names it).
+    if spec.starts_with("atune://") {
+        return open_remote(spec);
     }
 
     // The extension selects the file backend, ASCII case-insensitively. Using
@@ -96,19 +109,41 @@ fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     ))
 }
 
+/// The `atune://` arm, when `remote` is available: connect a client to the
+/// `host:port` that follows the scheme.
+#[cfg(feature = "remote")]
+fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    let addr = spec.strip_prefix("atune://").unwrap_or(spec);
+    Ok(Arc::new(crate::remote::RemoteStorage::connect(addr)?))
+}
+
+/// The `atune://` arm, when `remote` is off: a typed error naming the feature.
+#[cfg(not(feature = "remote"))]
+fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    Err(feature_unavailable(
+        "remote",
+        "a remote `atune://host:port` server",
+        spec,
+    ))
+}
+
 /// The error for a spec in no recognized form: it lists the accepted forms and
 /// echoes the offending spec so the caller can see exactly what was rejected.
 fn unknown_spec(spec: &str) -> Error {
     Error::Storage(format!(
-        "unrecognized storage spec `{spec}`: expected `:memory:`, an `.atj` journal file, \
-         or a `.db`/`.sqlite`/`.sqlite3` SQLite database file"
+        "unrecognized storage spec `{spec}`: expected `:memory:`, an `atune://host:port` server, \
+         an `.atj` journal file, or a `.db`/`.sqlite`/`.sqlite3` SQLite database file"
     ))
 }
 
 /// The error for a spec whose backend this build lacks: it names the missing
 /// feature and echoes the spec. Compiled only in the builds that can reach a
-/// disabled arm (one, or both, features off).
-#[cfg(any(not(feature = "system"), not(feature = "sqlite")))]
+/// disabled arm (any of the features off).
+#[cfg(any(
+    not(feature = "system"),
+    not(feature = "sqlite"),
+    not(feature = "remote")
+))]
 fn feature_unavailable(feature: &str, kind: &str, spec: &str) -> Error {
     Error::Storage(format!(
         "storage spec `{spec}` names {kind}, which needs the `{feature}` feature; \
@@ -252,5 +287,34 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("sqlite"), "names the feature: {message}");
         assert!(message.contains("study.db"), "echoes the spec: {message}");
+    }
+
+    #[cfg(not(feature = "remote"))]
+    #[test]
+    fn atune_url_without_remote_names_the_feature() {
+        let err = open_storage("atune://127.0.0.1:9999")
+            .err()
+            .expect("`atune://` needs `remote`");
+        let message = err.to_string();
+        assert!(message.contains("remote"), "names the feature: {message}");
+        assert!(
+            message.contains("atune://127.0.0.1:9999"),
+            "echoes the spec: {message}"
+        );
+    }
+
+    // With the feature on, the `atune://` arm is wired: a connect to a port
+    // nothing is listening on is a typed [`Error::Storage`], never a panic.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn atune_url_with_remote_is_wired_and_fails_cleanly() {
+        use atune_core::error::Error;
+        let err = open_storage("atune://127.0.0.1:1")
+            .err()
+            .expect("nothing is listening on port 1");
+        assert!(
+            matches!(err, Error::Storage(_)),
+            "a failed connect is a typed storage error: {err:?}"
+        );
     }
 }

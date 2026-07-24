@@ -17,9 +17,11 @@
 //! - `import` — read an Optuna journal file into an atune storage
 //!   reverse of `export`);
 //! - `top` — a live terminal view of a study (ratatui), read-only, no server;
-//! - `report` — a self-contained static HTML report of a study.
-//!
-//! `serve` is a planned releases and is deliberately not present.
+//! - `report` — a self-contained static HTML report of a study;
+//! - `serve` — expose a study over TCP so remote workers share it through
+//!  `RemoteStorage`; the one subcommand that *is* a server, and the only
+//!   one whose default (loopback) and non-loopback-opt-in warning are a security
+//!  posture.
 //!
 //! Every fallible path returns a value: a bad argument or a failed child is a
 //! [`CliError`](common::CliError) and a non-zero exit, never a panic. Argument
@@ -34,6 +36,7 @@ mod import;
 mod report;
 mod report_html;
 mod run;
+mod serve;
 mod summary;
 mod top;
 
@@ -68,5 +71,6 @@ fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Import(args) => import::import(args),
         Command::Top(args) => top::top(args),
         Command::Report(args) => report_html::report(args),
+        Command::Serve(args) => serve::serve(args),
     }
 }

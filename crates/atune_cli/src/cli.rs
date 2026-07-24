@@ -4,10 +4,9 @@
 //! one-shot tuner), the scripted `ask`/`tell` handshake, the `best`/`trials`
 //! porcelain, `export` (the Optuna-journal writer — the
 //! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal
-//! reader), and the viewers `top` (a live terminal
-//! view) and `report` (a self-contained static HTML report). `serve`
-//! is a later milestone and is deliberately absent — it is not stubbed
-//! here.
+//! reader), the viewers `top` (a live terminal view) and `report` (a
+//! self-contained static HTML report), and `serve` (expose a study over
+//! TCP so remote workers can share it through `RemoteStorage`).
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -43,6 +42,8 @@ pub(crate) enum Command {
     Top(TopArgs),
     /// Write a study as a self-contained static HTML report.
     Report(ReportArgs),
+    /// Serve a study over TCP so remote workers can share it (`RemoteStorage`).
+    Serve(ServeArgs),
 }
 
 /// `atune run` — the one-shot subprocess tuner.
@@ -278,6 +279,31 @@ pub(crate) struct ReportArgs {
     /// Write the HTML report to this path (omit for standard output).
     #[arg(long, value_name = "PATH")]
     pub(crate) out: Option<PathBuf>,
+}
+
+/// `atune serve` — expose a study over TCP for remote workers.
+///
+/// Wraps any storage (`:memory:`, a `*.atj` journal, a `*.db` database) and
+/// answers the `RemoteStorage` wire protocol, so workers on other machines share
+/// one study without a shared filesystem.
+/// There is no authentication and no encryption — identity is the network's job
+/// (tailscale / VPN / trusted LAN) — which is why the bind defaults to loopback.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ServeArgs {
+    /// The backing storage to serve, as a spec: `:memory:`, a `*.atj` journal,
+    /// or a `*.db`/`*.sqlite` database. Created if it does not exist.
+    #[arg(long, value_name = "SPEC")]
+    pub(crate) storage: String,
+
+    /// The address to bind. Defaults to `127.0.0.1:7878` (loopback only).
+    ///
+    /// A non-loopback address (`0.0.0.0:PORT`, a tailscale/LAN IP) EXPOSES the
+    /// store with NO authentication and NO encryption: anyone who can reach the
+    /// address can read and modify every study in it. Only bind non-loopback on
+    /// a network that supplies the transport identity atune deliberately does
+    /// not — tailscale, a VPN, or a private LAN.
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) bind: Option<String>,
 }
 
 /// `atune best` / `atune trials` — read a study back.
