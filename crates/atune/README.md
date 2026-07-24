@@ -22,16 +22,22 @@ Implemented so far. What exists is what is exported:
   sorting, crowding distance, feasibility-first typed constraints, exact
   2-D/3-D hypervolume) and `Study::pareto_front` — the answer `best_trial`
   correctly refuses to give when a study has more than one direction;
-- `MemStorage` and `JournalStorage`, plus **`SqliteStorage`** behind the
-  `sqlite` feature; the multi-seed `SeedProtocol`, the string DSL and
-  `#[derive(Space)]`;
+- `MemStorage` and `JournalStorage`, plus **`SqliteStorage`** (`sqlite`) and the
+  network **`RemoteStorage`** + `atune serve` (`remote`); the multi-seed
+  `SeedProtocol`, the string DSL and `#[derive(Space)]`;
 - the define-by-run `suggest_*` API on `TrialCtx`;
+- **Optuna interoperability** (`optuna-compat` / `optuna-rdb`): import an Optuna
+  journal, export to an Optuna journal or RDB-sqlite that optuna-dashboard reads;
+- **PED-ANOVA hyperparameter importance** (`importance`), deterministic and
+  closed-form;
+- a **Python package** (`atune` on PyPI, built from the `atune_py` crate) with an
+  Optuna-familiar API — the multi-seed fan and PBT lineage work through it;
 - runs that reproduce exactly from a fixed seed — trial-number-indexed for the
   stateless samplers on any number of threads, and single-worker-plus-replayable
   for the history-dependent ones (TPE, DEHB, CMA-ES, NSGA-II).
 
-The Python package and the GUI arrive later (see the roadmap). No API is
-stable yet.
+The egui/wasm GUI and frontier samplers are not implemented yet.
+No API is stable yet.
 
 ## Quickstart
 
@@ -69,6 +75,9 @@ The same program is runnable as
 | `atune::{clock, error, id, objective, pareto, sampler, scheduler, seed, space, storage, study, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
 | `atune::cmaes` | the in-house CMA-ES sampler and its constants (`cmaes` feature) |
 | `atune::sqlite` | the `SqliteStorage` backend, its options and its schema version (`sqlite` feature) |
+| `atune::storage::RemoteStorage`, `atune::remote` | the network storage backend and `serve` loop (`remote` feature) |
+| `atune::importance` | PED-ANOVA hyperparameter importance (`importance` feature) |
+| `atune::optuna_compat` | Optuna journal/RDB import & export (`optuna-compat` / `optuna-rdb` features) |
 | `atune::atune_core` | the escape hatch — everything, uncurated |
 
 ## Features
@@ -79,7 +88,10 @@ The same program is runnable as
 | `conformance` | no | Re-exports the storage conformance suite as `atune::storage::conformance` |
 | `cmaes` | no | **`atune::cmaes::Cmaes`** — the in-house CMA-ES sampler. Pulls [`faer`](https://crates.io/crates/faer) (pure Rust, no BLAS, no GPU) for the one thing it needs a decomposition for: the symmetric eigendecomposition of the covariance. Gated so `atune_core` never gains a `faer` edge in any feature combination and stays `wasm32`-clean by construction |
 | `sqlite` | no | **`atune::storage::SqliteStorage`** — a study in one SQLite database. Pulls [`rusqlite`](https://crates.io/crates/rusqlite) with `bundled`, so a build needs a C compiler but **no system libsqlite3**. Implies `system`. WAL mode, `BEGIN IMMEDIATE` transactions and a busy timeout make many workers on one host safe; the schema is versioned, migrated forward and refuses a newer one; floats live in `REAL` columns and round-trip bit for bit. The `SELECT`-it-yourself counterpart to the shared-filesystem journal |
-| `optuna-compat` | no | Optuna journal **export** (`atune export --optuna`); import and RDB support are not implemented yet |
+| `importance` | no | **`atune::importance`** — in-house **PED-ANOVA** hyperparameter importance: closed-form, deterministic, per-objective; matches Optuna's `PedAnovaImportanceEvaluator`. Powers `atune importance` and the report's importance table |
+| `optuna-compat` | no | Optuna interoperability: journal **export** (`atune export --optuna`) **and import** (`atune import`) — an atune study opens in optuna-dashboard, and an Optuna journal imports into any atune backend |
+| `optuna-rdb` | no | Optuna **RDB-sqlite export** (`atune export --optuna-rdb`): writes Optuna's own sqlite schema so `optuna.load_study(storage="sqlite:///…")` reads it. Implies `optuna-compat` + `sqlite` |
+| `remote` | no | **`atune::storage::RemoteStorage`** + `atune serve`: a network `Storage` backend over TCP (newline-delimited JSON, loopback default), so workers on several machines share one study. Passes the storage conformance suite over the wire unchanged. std-net only, no new dependency |
 
 Without `system` the facade is `wasm32`-compatible, and `optimize` refuses a
 `parallelism` above 1 rather than silently running sequentially.

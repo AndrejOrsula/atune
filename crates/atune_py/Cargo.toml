@@ -25,10 +25,12 @@ doc = false
 # name = "atune"`. Rename it so Rust code refers to it as `atune_facade::…`.
 # `system` and `sqlite` enable file-backed storage;
 # `cmaes` enables the `CmaEs` sampler; `importance` powers `Study.param_importance`.
+# powers `Study.param_importance` (in-house PED-ANOVA).
 atune_facade = { package = "atune", path = "../atune", version = "0.1.0", features = [
     "system",
     "cmaes",
     "sqlite",
+    "importance",
 ] }
 # abi3-py310: one wheel for CPython ≥ 3.10. `extension-module` is
 # **deliberately not** enabled here — it suppresses linking `libpython`, which

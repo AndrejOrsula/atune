@@ -1,0 +1,326 @@
+//! Log Expected Improvement — the numerically-stable acquisition (the mandate).
+//!
+//! Expected Improvement is the standard Bayesian-optimization acquisition:
+//! `EI(x) = σ·h(u)`, where `h(u) = φ(u) + u·Φ(u)`, `φ`/`Φ` are the standard
+//! normal pdf/cdf, and `u` is the standardized improvement of the GP posterior
+//! `N(μ, σ²)` over the incumbent `f*`. Maximizing `EI` is maximizing
+//! `log EI = ln σ + log h(u)`, and it is `log h` — not `EI` — that must be
+//! computed, because **`h(u)` underflows to exactly `0` for `u ≲ −10`** (a
+//! configuration much worse than the incumbent), so a naive `ln(EI)` is `ln(0) =
+//! −∞` and the acquisition optimizer gets **zero gradient in exactly the
+//! low-improvement regions that dominate a real search at scale**. The stable
+//! analytic form (Ament et al. 2023, *Unexpected Improvements to Expected
+//! Improvement for Bayesian Optimization*, `BoTorch`'s default) keeps `log h`
+//! finite there.
+//!
+//! # `log_h`, in three branches
+//!
+//! ```text
+//! if u > -1:                  h = φ(u) + u·Φ(u);  ln(h)                      (safe)
+//! else if u > NEG_INV_SQRT_EPS: log_phi(u) + log1mexp(ln(erfcx(-u/√2)·|u|) + ½ln(π/2))   (middle)
+//! else:                        log_phi(u) + (-2·ln|u|)                        (asymptote)
+//! ```
+//!
+//! - **safe** (`u > -1`) — `h(u)` is `Θ(1)`, so `ln(φ(u) + u·Φ(u))` is evaluated
+//!   directly.
+//! - **middle** (`-1e6 < u ≤ -1`) — `h(u)` is tiny but positive. Writing
+//!   `h(u) = φ(u)·(1 − |u|·√(π/2)·erfcx(|u|/√2))` (an exact identity via
+//!   `Φ(u)/φ(u) = √(π/2)·erfcx(-u/√2)` for `u < 0`) turns the catastrophic
+//!   cancellation in `φ(u) + u·Φ(u)` into a `log1mexp` of a well-conditioned
+//!   quantity. This is the branch that needs the in-house
+//!   [`erfcx`](super::erfcx), and the branch that keeps `log_h(-1000) ≈ -500014`
+//!   finite where `EI` itself underflows to `0`.
+//! - **asymptote** (`u ≤ -1e6`, [`NEG_INV_SQRT_EPS`]) — `h(u) ~ φ(u)/u²`, so
+//!   `log_h ≈ log φ(u) − 2·ln|u|`; the `erfcx` term has by then rounded to a
+//!   quantity `log1mexp` cannot resolve, and the closed-form asymptote is exact
+//!   to `f64`.
+//!
+//! `log1mexp(x) = ln(1 − eˣ)` for `x < 0` uses Mächler's (2012) two-branch form,
+//! and `log_phi(u) = ln φ(u) = -u²/2 - ½ln(2π)`.
+//!
+//! # Direction
+//!
+//! `u = (μ − f*)/σ` when **maximizing** (improvement is `μ` above the best) and
+//! `u = (f* − μ)/σ` when **minimizing** (improvement is `μ` below the best),
+//! with `f*` the best observed objective. Everything here operates in whatever
+//! space the caller standardized into — GP-EI works in the GP's zero-mean
+//! unit-variance target space, where an overall objective-scale factor drops out
+//! of every `argmax` (it adds the same `ln(scale)` to every candidate's
+//! `log EI`).
+//!
+//! Cross-checked against a 60-digit `mpmath` evaluation of `ln(φ(u) + u·Φ(u))` in
+//! the `gp` golden: injecting the classic
+//! errors — the wrong sign of `u`, a dropped `ln σ`, or `ln(naive EI)` — reddens
+//! it, and the golden confirms `EI` underflows to exactly `0` at `u ≈ -1000`
+//! while `log_h` stays finite.
+
+use super::erfcx::erfcx;
+use atune_core::study::Direction;
+
+/// `½·ln(2π)`, the additive constant of `ln φ`.
+pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+/// `½·ln(π/2)`, the additive constant of the middle branch's `erfcx` term.
+pub const HALF_LN_PI_2: f64 = 0.225_791_352_644_727_4;
+/// `√2`.
+const SQRT2: f64 = std::f64::consts::SQRT_2;
+/// `ln 2`, the split point of [`log1mexp`].
+const LN2: f64 = std::f64::consts::LN_2;
+
+/// The lower edge of the middle branch: below it, the `erfcx` term has rounded
+/// away and `log_h` uses the closed-form asymptote `log φ(u) − 2·ln|u|`.
+///
+/// `-1e6` follows the reference (Ament et al. 2023 / BoTorch): by `u = -1e6` the
+/// `log1mexp` argument is within a rounding of `0`, so the middle branch loses
+/// all precision, while the asymptote `h(u) ~ φ(u)/u²` is already exact to `f64`.
+pub const NEG_INV_SQRT_EPS: f64 = -1e6;
+
+/// `ln φ(u)`, the log standard-normal density: `-u²/2 - ½·ln(2π)`.
+#[must_use]
+pub fn log_std_normal_pdf(u: f64) -> f64 {
+    (-0.5 * u).mul_add(u, -HALF_LN_2PI)
+}
+
+/// `Φ(u)`, the standard-normal cdf, via `libm`'s `erfc`: `½·erfc(-u/√2)`.
+#[must_use]
+pub fn std_normal_cdf(u: f64) -> f64 {
+    0.5 * libm::erfc(-u / SQRT2)
+}
+
+/// `ln(1 − eˣ)` for `x < 0` (Mächler 2012).
+///
+/// Splits at `-ln 2` so that each side keeps full precision: nearer `0` the
+/// `-expm1` form dominates, further out the `ln1p(-exp)` form does. Returns
+/// `f64::NEG_INFINITY` at `x = 0` (`ln(1 − 1) = ln 0`) and is only defined for
+/// `x ≤ 0`; a positive `x` (where `1 − eˣ < 0`) yields `NaN`, which the callers
+/// never produce because the middle branch's argument is `ln(h/φ) < 0` by
+/// construction.
+#[must_use]
+pub fn log1mexp(x: f64) -> f64 {
+    if x > -LN2 {
+        (-x.exp_m1()).ln()
+    } else {
+        (-x.exp()).ln_1p()
+    }
+}
+
+/// `log h(u) = ln(φ(u) + u·Φ(u))`, evaluated stably in three branches.
+///
+/// Finite for every finite `u`, including the very-negative regime where
+/// `φ(u) + u·Φ(u)` underflows to `0`. See the [module documentation](crate::gp) for
+/// the branches and the identities.
+///
+/// ```
+/// use atune::gp::log_h;
+///
+/// // Safe branch: log_h(1) = ln(φ(1) + Φ(1)) ≈ 0.0800262.
+/// assert!((log_h(1.0) - 0.080_026_218_849_306_94).abs() < 1e-12);
+/// // Very-negative: h(-1000) underflows to 0, but log_h stays finite.
+/// assert!(log_h(-1000.0).is_finite());
+/// ```
+#[must_use]
+pub fn log_h(u: f64) -> f64 {
+    if u > -1.0 {
+        // Safe: h(u) is Θ(1). φ(u) = exp(log φ(u)).
+        let h = log_std_normal_pdf(u).exp() + u * std_normal_cdf(u);
+        h.ln()
+    } else if u > NEG_INV_SQRT_EPS {
+        // Middle: h(u) = φ(u)·(1 − |u|·√(π/2)·erfcx(|u|/√2)); for u ≤ -1 the
+        // parenthesized quantity is in (0, 1), so its log is a valid log1mexp.
+        // `-u = |u|` here, so erfcx sees a positive argument ≥ 1/√2.
+        let inner = (erfcx(-u / SQRT2) * u.abs()).ln() + HALF_LN_PI_2;
+        log_std_normal_pdf(u) + log1mexp(inner)
+    } else {
+        // Asymptote: h(u) ~ φ(u)/u², so log_h ~ log φ(u) − 2·ln|u|.
+        (-2.0_f64).mul_add(u.abs().ln(), log_std_normal_pdf(u))
+    }
+}
+
+/// `log EI = ln σ + log_h(u)` for a posterior `N(mean, σ²)` against incumbent
+/// `best`, directed by `direction`.
+///
+/// Returns [`f64::NEG_INFINITY`] when `sigma ≤ 0` (a point the GP already knows
+/// exactly offers no improvement in expectation, and its `log EI` is `-∞`),
+/// which is a legal, finite-comparable sentinel for the acquisition `argmax`.
+/// See the [module documentation](crate::gp) for the direction convention.
+///
+/// ```
+/// use atune::gp::log_ei;
+/// use atune::study::Direction;
+///
+/// // Maximizing, posterior mean 1 above the best, unit sigma: u = 1.
+/// let lei = log_ei(1.0, 1.0, 0.0, Direction::Maximize);
+/// assert!((lei - 0.080_026_218_849_306_94).abs() < 1e-12);
+/// ```
+#[must_use]
+pub fn log_ei(mean: f64, sigma: f64, best: f64, direction: Direction) -> f64 {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let improvement = match direction {
+        Direction::Maximize => mean - best,
+        Direction::Minimize => best - mean,
+    };
+    let u = improvement / sigma;
+    sigma.ln() + log_h(u)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::excessive_precision,
+    clippy::float_cmp,
+    reason = "tests may compare exact constants and unwrap"
+)]
+mod tests {
+    use super::{
+        HALF_LN_2PI, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_pdf, log1mexp, std_normal_cdf,
+    };
+    use atune_core::study::Direction;
+
+    fn close(got: f64, want: f64, tol: f64, what: &str) {
+        let bound = tol + tol * want.abs();
+        assert!(
+            (got - want).abs() <= bound,
+            "{what}: got {got:.18e}, want {want:.18e}, |diff| {:.3e} > {bound:.3e}",
+            (got - want).abs()
+        );
+    }
+
+    /// THE logEI GOLDEN.
+    ///
+    /// Reference `log_h(u) = ln(φ(u) + u·Φ(u))` at 60 decimal digits with
+    /// `mpmath`, transcribed as constants. The cases span all three branches:
+    /// safe (`u > -1`), middle (`-1e6 < u ≤ -1`, which uses `erfcx`), and the
+    /// asymptote (`u ≤ -1e6`). `u = -1` sits on the boundary and exercises the
+    /// middle branch. The very-negative `u = -1000` case is the whole point of
+    /// the mandate — see [`naive_ei_underflows_where_logei_stays_finite`].
+    #[test]
+    fn log_h_matches_the_reference_across_all_three_branches() {
+        // (u, log_h(u) from mpmath at 60 dps)
+        let cases: &[(f64, f64)] = &[
+            (3.0, 1.098_739_665_327_71),        // safe
+            (1.0, 0.080_026_218_849_306_94),    // safe
+            (0.5, -0.359_827_683_745_063_82),   // safe
+            (-0.5, -1.620_516_264_387_319_9),   // safe (u > -1)
+            (-1.0, -2.485_121_025_712_641_3),   // middle (u = -1, not > -1)
+            (-2.0, -4.768_783_523_917_114_2),   // middle
+            (-5.0, -16.744_301_162_660_990),    // middle (erfcx)
+            (-8.0, -37.122_364_261_692_633),    // middle (erfcx)
+            (-1000.0, -500_014.734_452_091_16), // middle, deep in the tail
+        ];
+        for &(u, want) in cases {
+            close(log_h(u), want, 1e-9, &format!("log_h({u})"));
+        }
+
+        // Third branch (u ≤ -1e6): the value is ~-5e11, so assert relatively.
+        // mpmath: log_h(-2e6) = -2.000000000029940e12.
+        close(log_h(-2e6), -2.000_000_000_029_940e12, 1e-12, "log_h(-2e6)");
+        // Continuity across the -1e6 cutoff (middle vs asymptote): the two forms
+        // agree to a rounding, which is why -1e6 is a sound switch point.
+        let middle = log_h(NEG_INV_SQRT_EPS + 0.1);
+        let asymptote = log_h(NEG_INV_SQRT_EPS - 0.1);
+        assert!(
+            (middle - asymptote).abs() / asymptote.abs() < 1e-6,
+            "branch discontinuity at -1e6: {middle} vs {asymptote}"
+        );
+    }
+
+    /// The mandate, demonstrated: at `u ≈ -1000` the naive `EI = σ·(φ + uΦ)`
+    /// underflows to **exactly 0** in `f64` (so `ln(EI) = -∞`), while `log_h`
+    /// (and hence `log_ei`) stays finite. This is why the acquisition optimizer
+    /// needs logEI rather than `ln(EI)`.
+    #[test]
+    fn naive_ei_underflows_where_logei_stays_finite() {
+        let u = -1000.0_f64;
+        // Naive EI kernel in f64: φ(u) + u·Φ(u).
+        let phi = log_std_normal_pdf(u).exp();
+        let cdf = std_normal_cdf(u);
+        let naive_h = phi + u * cdf;
+        assert_eq!(naive_h, 0.0, "naive h(u) must underflow to exactly 0");
+        assert_eq!(naive_h.ln(), f64::NEG_INFINITY, "so ln(EI) is -∞");
+
+        // logEI stays finite and matches the reference (minimize: u = (f*-μ)/σ,
+        // μ=1000, f*=0, σ=1 → u=-1000). log_ei = ln(1) + log_h(-1000).
+        let lei = log_ei(1000.0, 1.0, 0.0, Direction::Minimize);
+        assert!(lei.is_finite(), "logEI must be finite where ln(EI) is not");
+        close(lei, -500_014.734_452_091_16, 1e-9, "log_ei(-1000)");
+    }
+
+    /// The classic errors each redden the golden — the discipline.
+    #[test]
+    fn injected_errors_break_the_golden() {
+        // Correct: maximizing, μ=1, best=0, σ=1 → u=+1 → log_ei = ln(1)+log_h(1).
+        let correct = log_ei(1.0, 1.0, 0.0, Direction::Maximize);
+        close(correct, 0.080_026_218_849_306_94, 1e-12, "correct");
+
+        // 1) Wrong sign of u (treating a maximize as a minimize): u=-1, a very
+        //    different value.
+        let wrong_sign = log_ei(1.0, 1.0, 0.0, Direction::Minimize);
+        assert!(
+            (wrong_sign - correct).abs() > 1.0,
+            "flipping the direction must change logEI"
+        );
+
+        // 2) Dropped `ln σ`: at σ=2 the term ln(2)=0.693 is not optional.
+        let with_sigma = log_ei(2.0, 2.0, 0.0, Direction::Maximize); // u=1, +ln2
+        let dropped_lnsigma = log_h(1.0); // the bug: forgot + ln σ
+        assert!(
+            (with_sigma - dropped_lnsigma - std::f64::consts::LN_2).abs() < 1e-12,
+            "logEI must carry + ln σ"
+        );
+
+        // 3) `ln(naive EI)` instead of logEI is -∞ deep in the tail (case 2),
+        //    where logEI is finite — asserted above.
+    }
+
+    /// `log1mexp` matches `ln(1 − eˣ)` on both sides of its `-ln 2` split.
+    ///
+    /// The references are a 50-dps `mpmath` `ln(1 − eˣ)`, **not** the naive f64
+    /// form: near `x = 0` (`x = -1e-8`) and near `x → -∞` (`x = -20`) the naive
+    /// `(1.0 - x.exp()).ln()` loses all precision to cancellation — which is the
+    /// exact failure Mächler's two-branch `log1mexp` exists to avoid, so testing
+    /// against it would test the bug, not the fix.
+    #[test]
+    fn log1mexp_is_correct_on_both_branches() {
+        // (x, ln(1 − eˣ) from mpmath at 50 dps)
+        let cases: &[(f64, f64)] = &[
+            (-1e-8, -18.420_680_748_952_365), // near 0: -expm1 branch
+            (-0.1, -2.352_168_461_044_090_8),
+            (-0.6, -0.795_870_368_346_319_6),   // just above -ln2
+            (-0.693, -0.693_294_382_785_196_6), // ≈ -ln2 boundary
+            (-0.7, -0.686_341_002_808_385_2),   // just below -ln2: ln1p branch
+            (-2.0, -0.145_413_457_868_859_06),
+            (-20.0, -2.061_153_624_562_735e-9), // far tail
+        ];
+        for &(x, want) in cases {
+            close(log1mexp(x), want, 1e-12, &format!("log1mexp({x})"));
+        }
+    }
+
+    /// `log φ` and `Φ` match their definitions (a guard on the constants).
+    #[test]
+    fn density_and_cdf_helpers_are_correct() {
+        // log φ(0) = -½ln(2π).
+        close(log_std_normal_pdf(0.0), -HALF_LN_2PI, 1e-15, "log φ(0)");
+        // Φ(0) = 0.5; Φ(∞)→1, Φ(-∞)→0.
+        close(std_normal_cdf(0.0), 0.5, 1e-15, "Φ(0)");
+        close(std_normal_cdf(6.0), 1.0, 1e-8, "Φ(6)");
+    }
+
+    /// `sigma ≤ 0` yields the finite-comparable `-∞` sentinel, not a `NaN`.
+    #[test]
+    fn nonpositive_sigma_is_negative_infinity() {
+        assert_eq!(
+            log_ei(1.0, 0.0, 0.0, Direction::Maximize),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            log_ei(1.0, -1.0, 0.0, Direction::Minimize),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            log_ei(1.0, f64::NAN, 0.0, Direction::Maximize),
+            f64::NEG_INFINITY
+        );
+    }
+}

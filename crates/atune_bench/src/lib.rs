@@ -112,14 +112,72 @@
 //! records the honest comparisons (including the ones NSGA-II loses).
 //!
 //! [`Curve`]: crate::problem::Curve
+//!
+//! # The fANOVA ranking-agreement cross-check
+//!
+//! An eighth surface guards the in-house **PED-ANOVA** importance evaluator
+//! Its correctness gate is not a
+//! quality curve but an **independent estimator**: forest-fANOVA (the `fanova`
+//! crate) and PED-ANOVA are different algorithms — a random-forest variance
+//! decomposition versus a closed-form Parzen-density divergence — so their
+//! importance *values* differ by construction, but on a study with a knowable
+//! answer they must **agree on the ranking**. [`fanova_bench`] builds the
+//! column-major fANOVA input from a study's completed trials and returns the
+//! forest ranking; the `fanova_oracle` integration test runs both estimators on
+//! the same analytic studies (`y = a·x1 + b·x2 + …`, `a ≫ b ≫ …`) and asserts
+//! the *robust* agreement — both put the dominant parameter first — while
+//! printing both importance vectors so the divergence in the values is visible.
+//! The
+//! `fanova` crate is bench-only and appears nowhere on the shipped path.
+//!
+//! # The `FreezeThaw` oracle
+//!
+//! A ninth surface guards [`FreezeThaw`](atune_core::scheduler::FreezeThaw), the
+//! first scheduler that emits [`Decision::Pause`](atune_core::scheduler::Decision::Pause)
+//! and [`Command::ResumeTrial`](atune_core::scheduler::Command::ResumeTrial).
+//! Where the scheduler oracle asks "does the
+//! pruner stop the right trials", this asks "does the freeze-thaw scheduler
+//! **freeze the right trials and thaw the right ones**" — a mechanism that is
+//! only real if the Pause/Resume seam the study loop wired at actually
+//! executes end to end. [`freeze_thaw_bench`] drives the real
+//! [`Study`](atune_core::study::Study) loop over deceptive and slow-blooming
+//! learning curves, wrapping the scheduler so it records the **exact set** of
+//! trials paused and the **exact set** resumed, and honours a resume by
+//! continuing the trial from its checkpoint step. The `freeze_thaw_oracle`
+//! integration test asserts those exact sets (the "exact set, not just 'it
+//! paused'" discipline), that a paused trial ends `Paused` keeping its checkpoint
+//! and a resumed trial continues past its pause step, and — over a **seed sweep**
+//! — the honest claim that freeze-thaw spends fewer resource-units than
+//! running every trial to completion, printing the quality margin.
+//!
+//! # The online-tuner ablation
+//!
+//! A tenth surface guards the in-loop [`OnlineTuner`](atune_core::online::OnlineTuner),
+//! the real-time tuner that adapts hyperparameters *inside* one training run
+//!; its claim is a different shape again:
+//! not "a better point per trial" but "**tracks a moving optimum a fixed choice
+//! cannot**". So [`online_bench`] builds a deliberately *non-stationary* in-loop
+//! problem — the best knob value drifts across three regimes — and drives three
+//! strategies over the same reward realizations: the clustered-UCB online tuner,
+//! the best fixed arm **in hindsight** (the strongest static baseline), and a
+//! PBT-lite continuous-knob tuner. The `online_oracle` integration test leads
+//! with the **mechanical, seed-free** claim (on the noise-free instance the
+//! online tuner tracks each regime's optimum and so beats the best fixed arm),
+//! then over a **64-seed sweep** asserts the robust win-rate of online over
+//! static — with headroom below the measured value — and prints the full
+//! ablation table (online vs static vs pbt-lite), the in-repo artifact.
 
 pub mod cmaes_bench;
 pub mod crowdless_nsga2;
 pub mod dehb_bench;
+pub mod fanova_bench;
+pub mod freeze_thaw_bench;
 pub mod harness;
 pub mod isotropic_es;
 pub mod kurobako;
 pub mod nsga2_bench;
+pub mod online_bench;
+pub mod pb2_bench;
 pub mod pbt_bench;
 pub mod problem;
 pub mod sampler;
@@ -133,14 +191,19 @@ pub use crowdless_nsga2::CrowdlessNsga2;
 pub use dehb_bench::{
     DeKnobs, MfReport, MultiFidelity, run_dehb, run_full_fidelity, run_on_ladder,
 };
+pub use fanova_bench::{FOREST_SEED, fanova_ranking};
 pub use harness::optimize;
 pub use isotropic_es::IsotropicEs;
 pub use nsga2_bench::{
     MoProblem, MoReport, MoSearcher, POPULATION, run as run_multi_objective,
     run_with_population as run_multi_objective_with_population,
 };
+pub use online_bench::{
+    ARMS, AblationRow, N_ROUNDS, OnlineReport, REGIME_LEN, ablation_row, optimal_arm, reward,
+    run_online, run_pbt_lite, run_static_best,
+};
 pub use pbt_bench::{Member, PbtReport, ScheduleProblem, random_search_best, run_pbt, tuned_pbt};
-pub use problem::{Curve, Problem};
+pub use problem::{CostProblem, Curve, Problem};
 pub use sampler::SamplerKind;
 pub use scheduler_bench::{BenchReport, TrialOutcome, run as run_scheduler};
 pub use synthetic::{LabeledCurve, LearningCurve};

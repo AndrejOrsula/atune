@@ -52,6 +52,7 @@
 //! pruners above are available, as is [`Pbt`], the first fork-capable population scheduler.
 
 mod asha;
+mod freeze_thaw;
 mod hyperband;
 mod median;
 mod nop;
@@ -60,6 +61,10 @@ mod rung;
 mod wrappers;
 
 pub use asha::{AshaPruner, DEFAULT_REDUCTION_FACTOR};
+pub use freeze_thaw::{
+    DEFAULT_FREEZE_FACTOR, DEFAULT_KAPPA, DEFAULT_MIN_POINTS, FREEZE_THAW_BLOB_KIND,
+    FREEZE_THAW_BLOB_VERSION, FreezeThaw, MIN_ALPHA, Pow3Fit, REMAINING_FACTOR, fit_pow3,
+};
 pub use hyperband::HyperbandPruner;
 pub use median::{Dispersion, MedianPruner};
 pub use nop::NopScheduler;
@@ -204,6 +209,37 @@ pub trait Scheduler: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Paused trials worth waking on a **freed work slot**, in priority order.
+    ///
+    /// The slot-driven companion to [`on_trial_end`](Scheduler::on_trial_end)'s
+    /// resume: the study loop consults this in [`ask`](crate::study::Study::ask)
+    /// each time it is about to start fresh work, *before* creating a new trial.
+    /// [`on_trial_end`](Scheduler::on_trial_end) only fires on a **terminal**
+    /// completion, so a scheduler
+    /// that pauses trials which no later completion ever thaws (freeze-thaw's
+    /// exact regime — a slot is freed by a *pause*, not a finish) would otherwise
+    /// strand its frozen winners: the paused pool is never drained. Returning the
+    /// paused trial it would thaw here drains it on the next freed slot.
+    ///
+    /// A returned [`Command::ResumeTrial`] whose target is no longer
+    /// [`Paused`](crate::trial::TrialState::Paused) — another worker won the wake
+    /// under [`parallelism`](crate::study::StudyBuilder::parallelism) — is a safe
+    /// no-op in the loop, so this may be called concurrently and need not
+    /// re-check liveness itself.
+    ///
+    /// The default returns nothing, correct for every scheduler that never emits
+    /// [`Decision::Pause`] ([`NopScheduler`], the pruners, [`Pbt`]): with no
+    /// paused trials to drain there is nothing to wake on a freed slot, and the
+    /// loop's fresh-trial path is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Scheduler`](crate::error::Error::Scheduler) on failure.
+    fn resume_candidates(&self, study: &StudyView) -> Result<Vec<Command>> {
+        let _ = study;
+        Ok(Vec::new())
+    }
+
     /// The scheduler's persistable state, if it has any.
     ///
     /// Written to [`Scope::Scheduler`](crate::storage::Scope). ASHA's rung
@@ -294,6 +330,10 @@ mod tests {
                 .is_empty()
         );
         assert!(scheduler.state().unwrap().is_none());
+        // The default `resume_candidates` is inert: a scheduler that never pauses
+        // offers no slot-driven resume, so the loop's fresh-trial path is
+        // unchanged (ASHA/Median/Hyperband/PBT/Nop all inherit this).
+        assert!(scheduler.resume_candidates(&view).unwrap().is_empty());
         // The default `restore_state` is inert: a stateless scheduler ignores
         // any blob without erroring.
         scheduler

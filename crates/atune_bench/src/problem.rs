@@ -223,6 +223,53 @@ impl Problem {
         problem
     }
 
+    /// The **ill-scaled ellipsoid**, `f(x) = Σ 10^(2i/(d−1))·(xᵢ − cᵢ)²`, over
+    /// `[-5.12, 5.12]^dim` with the minimizer shifted **off** the Sobol grid.
+    ///
+    /// A smooth convex bowl like the [`sphere`](Problem::sphere), but **badly
+    /// anisotropic**: the per-axis curvature spans a factor of `100` (condition
+    /// number `10^2` for `dim ≥ 2`), so the correlation length of the objective
+    /// is genuinely different along each axis. A single median-heuristic
+    /// lengthscale — the default — is a poor compromise for such a surface,
+    /// whereas an **MLE-fitted** lengthscale (and noise) adapts to it. This is the
+    /// problem marginal-likelihood fit is meant to help on, and the
+    /// `HyperFit::Mle`-vs-`HyperFit::MedianHeuristic` ablation runs here
+    ///
+    /// The offset `cᵢ` alternates `+1.234 / −2.345` exactly as
+    /// [`shifted_sphere`](Problem::shifted_sphere), so the optimum is not a Sobol
+    /// warmup node.
+    /// Minimum `0` at `c`.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the dimension count and index are tiny; casting to f64 is exact"
+    )]
+    pub fn ill_scaled_ellipsoid(dim: usize) -> Self {
+        let mut problem = Self::build(
+            &format!("ill_scaled_ellipsoid{dim}d"),
+            Self::boxed(dim, -5.12, 5.12),
+            |x| {
+                let n = x.len();
+                x.iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let weight = if n <= 1 {
+                            1.0
+                        } else {
+                            10.0_f64.powf(2.0 * i as f64 / (n as f64 - 1.0))
+                        };
+                        weight * v * v
+                    })
+                    .sum()
+            },
+            0.0,
+        );
+        problem.offsets = (0..dim)
+            .map(|i| if i % 2 == 0 { 1.234 } else { -2.345 })
+            .collect();
+        problem
+    }
+
     /// The **Rastrigin** function over `[-5.12, 5.12]^dim`.
     ///
     /// `f(x) = 10·dim + Σ (xᵢ² − 10·cos(2π·xᵢ))`. Highly multimodal (a
@@ -302,6 +349,137 @@ impl Problem {
     }
 }
 
+/// A **cost-varying** two-objective problem for the CARBS oracle: a bowl in the
+/// tuning parameters whose loss is bought down by a **resource** knob that also
+/// makes each evaluation more expensive.
+///
+/// The point is that **cost varies across the space and cost-awareness pays**
+///; concretely, over tuning parameters
+/// `x0..x{d-1} ∈ [-5, 5]` and a resource `r ∈ [0, 1]`:
+///
+/// - **performance loss** (minimize): `f(x, r) = Σ (xᵢ − cᵢ)² − gain·r`. The bowl
+///   is shifted **off the Sobol grid** (`cᵢ` alternating `+1.234 / −2.345`, the
+/// vacuous-oracle guard, and more resource lowers the loss — so the
+///   *global* optimum sits at the **most expensive** corner `r = 1`.
+/// - **cost** (minimize): `cost(r) = exp(cost_rate·r)`, independent of `x`,
+///   growing from `1` at `r = 0` to `exp(cost_rate)` at `r = 1`.
+///
+/// A **cost-blind** optimizer chases the global loss optimum and is drawn to the
+/// expensive `r → 1` corner; a **cost-aware** one (CARBS) discovers that a
+/// well-tuned `x` at *small* `r` is nearly as good for a fraction of the cost, and
+/// concentrates there. The efficiency metric that separates them is
+/// [`capped_best_perf`](Self::capped_best_perf): the best loss reached among
+/// trials whose cost stays under [`cost_cap`](Self::cost_cap) (here the cost at
+/// `r = 0.25`). A cost-aware search fills the cheap region with well-tuned points
+/// and wins it; a cost-blind search wastes its budget above the cap.
+#[derive(Debug, Clone)]
+pub struct CostProblem {
+    /// The number of tuning dimensions (the resource `r` is one more axis).
+    tuning_dims: usize,
+    /// The per-tuning-axis off-grid optimum offsets `cᵢ`.
+    offsets: Vec<f64>,
+    /// The resource gain: how much a full resource lowers the loss.
+    gain: f64,
+    /// The exponential cost rate: `cost(r) = exp(cost_rate·r)`.
+    cost_rate: f64,
+    /// The resource level the affordability cap sits at.
+    cap_resource: f64,
+}
+
+impl CostProblem {
+    /// The tuning bound: `xᵢ ∈ [−TUNING_BOUND, TUNING_BOUND]`.
+    const TUNING_BOUND: f64 = 5.0;
+
+    /// The canonical resource-bowl instance: `tuning_dims` tuning axes, a gain of
+    /// `5`, a cost rate of `ln(20)` (cost ranges `1..20`), and an affordability cap
+    /// at `r = 0.25`.
+    #[must_use]
+    pub fn resource_bowl(tuning_dims: usize) -> Self {
+        let offsets = (0..tuning_dims)
+            .map(|i| if i % 2 == 0 { 1.234 } else { -2.345 })
+            .collect();
+        Self {
+            tuning_dims,
+            offsets,
+            gain: 5.0,
+            cost_rate: 20.0_f64.ln(),
+            cap_resource: 0.25,
+        }
+    }
+
+    /// The number of driven axes: the tuning dimensions plus the resource.
+    #[must_use]
+    pub fn dimension(&self) -> usize {
+        self.tuning_dims + 1
+    }
+
+    /// The search space: one linear float per tuning axis (`x0..`), then the
+    /// resource `r ∈ [0, 1]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if a bound is not
+    /// finite — which never happens for the built-in instance.
+    pub fn schema(&self) -> Result<SpaceSchema> {
+        let mut specs = Vec::with_capacity(self.tuning_dims + 1);
+        for i in 0..self.tuning_dims {
+            specs.push(ParamSpec::new(
+                format!("x{i}"),
+                Distribution::float(-Self::TUNING_BOUND, Self::TUNING_BOUND)?,
+            )?);
+        }
+        specs.push(ParamSpec::new("r", Distribution::float(0.0, 1.0)?)?);
+        SpaceSchema::new(specs)
+    }
+
+    /// Evaluates the problem at `assignment`, returning `(performance loss, cost)`
+    /// — both **minimized**.
+    ///
+    /// A missing or non-float coordinate yields a `NaN` performance for that trial
+    /// (which never improves any best-so-far metric), exactly as
+    /// [`Problem::eval`] does.
+    #[must_use]
+    pub fn eval(&self, assignment: &Assignment) -> (f64, f64) {
+        let resource = assignment
+            .get("r")
+            .and_then(ParamValue::as_f64)
+            .unwrap_or(f64::NAN);
+        let loss: f64 = (0..self.tuning_dims)
+            .map(|i| {
+                let x = assignment
+                    .get(&format!("x{i}"))
+                    .and_then(ParamValue::as_f64)
+                    .unwrap_or(f64::NAN);
+                let centered = x - self.offsets.get(i).copied().unwrap_or(0.0);
+                centered * centered
+            })
+            .sum();
+        let perf = self.gain.mul_add(-resource, loss);
+        let cost = (self.cost_rate * resource).exp();
+        (perf, cost)
+    }
+
+    /// The affordability cap on cost: the cost at the [`cap_resource`](Self)
+    /// level. A trial is "cheap" iff its cost does not exceed this.
+    #[must_use]
+    pub fn cost_cap(&self) -> f64 {
+        (self.cost_rate * self.cap_resource).exp()
+    }
+
+    /// The best (lowest) performance loss among `(perf, cost)` records whose cost
+    /// is within [`cost_cap`](Self::cost_cap) — the performance-per-cost metric the
+    /// CARBS ablation is scored on. `f64::INFINITY` if no record is affordable.
+    #[must_use]
+    pub fn capped_best_perf(&self, records: &[(f64, f64)]) -> f64 {
+        let cap = self.cost_cap();
+        records
+            .iter()
+            .filter(|(perf, cost)| perf.is_finite() && *cost <= cap)
+            .map(|(perf, _)| *perf)
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -309,7 +487,7 @@ impl Problem {
     reason = "tests may panic and compare exact constants"
 )]
 mod tests {
-    use super::{Curve, Problem};
+    use super::{CostProblem, Curve, Problem};
     use atune_core::space::{Assignment, ParamValue};
 
     /// Sets `x0..x{n-1}` to `coords`.
@@ -353,6 +531,45 @@ mod tests {
         a.insert("x0", ParamValue::I64(3)); // wrong kind
         // x1 missing entirely.
         assert!(Problem::branin().eval(&a).is_nan());
+    }
+
+    #[test]
+    fn the_cost_problem_is_cheap_at_low_resource_and_rewards_tuning() {
+        let problem = CostProblem::resource_bowl(2);
+        // The schema is x0, x1, then the resource r.
+        assert_eq!(
+            problem.schema().unwrap().names().collect::<Vec<_>>(),
+            ["x0", "x1", "r"]
+        );
+        // The tuned optimum at r = 0 has loss 0 and cost 1 (the cheapest point).
+        let mut tuned = Assignment::new();
+        tuned.insert("x0", ParamValue::F64(1.234));
+        tuned.insert("x1", ParamValue::F64(-2.345));
+        tuned.insert("r", ParamValue::F64(0.0));
+        let (perf, cost) = problem.eval(&tuned);
+        assert!(perf.abs() < 1e-12, "tuned loss at r=0 is 0, got {perf}");
+        assert!((cost - 1.0).abs() < 1e-12, "cost at r=0 is 1, got {cost}");
+
+        // Full resource lowers the loss by the gain but costs the most.
+        let mut full = tuned.clone();
+        full.insert("r", ParamValue::F64(1.0));
+        let (perf_full, cost_full) = problem.eval(&full);
+        assert!((perf_full + 5.0).abs() < 1e-12, "loss at r=1 is -gain");
+        assert!(
+            (cost_full - 20.0).abs() < 1e-9,
+            "cost at r=1 is 20, got {cost_full}"
+        );
+
+        // The cap sits at r = 0.25 (cost 20^0.25 ≈ 2.11); a cheap well-tuned trial
+        // beats an expensive poorly-tuned one on the capped metric.
+        let cheap_tuned = (-1.25, problem.cost_cap() - 0.01); // r≈0.25, x tuned
+        let expensive_tuned = (-5.0, 20.0); // the global optimum, disqualified
+        let cheap_untuned = (8.0, 1.5); // cheap but badly tuned
+        assert_eq!(
+            problem.capped_best_perf(&[cheap_tuned, expensive_tuned, cheap_untuned]),
+            -1.25,
+            "the capped metric ignores the over-budget global optimum"
+        );
     }
 
     #[test]

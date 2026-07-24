@@ -348,6 +348,40 @@ impl Study {
         Ok(view.all().cloned().map(FrozenTrial::new).collect())
     }
 
+    /// Hyperparameter importance as a `dict[str, float]`, most important first.
+    ///
+    /// The in-house **PED-ANOVA** evaluator: a closed-form, fully
+    /// deterministic score over the study's completed trials answering "which
+    /// hyperparameters mattered for reaching the good trials?". `objective`
+    /// selects the objective for a multi-objective study (`0` = the usual
+    /// single-objective case). With `normalize=True` (the default) the values
+    /// sum to one and the dict is insertion-ordered most-important-first, exactly
+    /// as Optuna's `get_param_importances` returns; `normalize=False` yields the
+    /// raw PED-ANOVA values in the same order.
+    #[pyo3(signature = (objective=0, *, normalize=true))]
+    fn param_importance<'py>(
+        &self,
+        py: Python<'py>,
+        objective: usize,
+        normalize: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let view = self.inner.view().map_err(err_to_py)?;
+        let raw =
+            atune_facade::importance::param_importances(&view, objective).map_err(err_to_py)?;
+        let importances = if normalize {
+            atune_facade::normalized(&raw)
+        } else {
+            raw
+        };
+        // A Python dict preserves insertion order, so inserting in the returned
+        // descending-importance order matches Optuna's most-important-first dict.
+        let dict = PyDict::new(py);
+        for (name, value) in importances {
+            dict.set_item(name, value)?;
+        }
+        Ok(dict)
+    }
+
     /// The fork genealogy as a `list[LineageNode]`, in trial-number order.
     ///
     /// Each node exposes its `number`, its `parent` (the parent trial's **number**,

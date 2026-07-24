@@ -353,7 +353,11 @@ pub fn run_pbt(problem: &ScheduleProblem, pbt: &Pbt, budget: u64, seed: u64) -> 
 }
 
 /// Reads the population back from storage and assembles the [`PbtReport`].
-fn report_from_study(problem: &ScheduleProblem, study: &Study) -> Result<PbtReport> {
+///
+/// `pub(crate)` so the PB2 driver ([`crate::pb2_bench`]) assembles the identical
+/// report from a PB2 study — the two share one report shape so the ablation
+/// compares like with like.
+pub(crate) fn report_from_study(problem: &ScheduleProblem, study: &Study) -> Result<PbtReport> {
     let view = study.view()?;
     // trial number -> (parent number, lr, progress).
     let mut by_number: HashMap<u64, (Option<u64>, f64, f64)> = HashMap::new();

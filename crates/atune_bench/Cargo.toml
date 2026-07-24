@@ -43,7 +43,15 @@ doc = false
 # never quietly grows a clock/thread/fs dependency.
 atune_core = { workspace = true }
 # The CMA-ES benchmark oracle uses the facade's optional `cmaes` feature.
-atune = { workspace = true, features = ["cmaes"] }
+atune = { workspace = true, features = ["cmaes", "gp", "importance", "pb2", "carbs"] }
+# The forest-fANOVA oracle cross-checks importance rankings against an
+# INDEPENDENT importance estimator the in-house PED-ANOVA is cross-checked
+# against for ranking agreement. This is the one place the `fanova` crate
+# appears — a bench-only oracle, never a runtime dependency (the design
+# deliberately re-implements PED-ANOVA rather than depend on it). Heavy
+# transitive deps (`rand` 0.10 + `rayon`) are acceptable here: `publish = false`
+# The sampler-quality oracle and kurobako adapter are host-only.
+fanova = "0.3.0"
 # The pinned RNG required by the determinism contract, for the covariance-free
 # CMA-ES ablation the oracle's regression sentinel runs (`isotropic_es`). Same
 # workspace pins the samplers use; nothing here ever seeds from ambient entropy.

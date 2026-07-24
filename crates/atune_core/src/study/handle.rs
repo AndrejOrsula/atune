@@ -748,11 +748,12 @@ impl Study {
         if self.budget.deadline_millis.is_some_and(|at| now >= at) {
             return Ok(None);
         }
-        // ---- 1a′. a paused trial to resume outranks creating a new one -----
+        // ---- 1a′. a paused trial already queued to resume outranks new work -
         // A resume wakes an *existing* trial from its checkpoint, so it neither
         // claims a fresh `max_trials` slot nor is blocked by a spent one: the
         // trial was counted when it was first created. It does respect the
-        // deadline, which is why it sits just below that check.
+        // deadline, which is why it sits just below that check. This drains the
+        // queue `on_trial_end` populated on a terminal completion.
         if let Some(ctx) = self.try_resume(now)? {
             return Ok(Some(ctx));
         }
@@ -770,6 +771,20 @@ impl Study {
 
         // ---- 2. the single sync of this decision point ---------------------
         let view = self.view()?;
+
+        // ---- 1a″. a slot-driven resume precedes creating a brand-new trial ---
+        // The budget allows new work, but the scheduler may hold a paused trial
+        // worth this freed slot that no terminal completion will ever thaw —
+        // freeze-thaw's regime, where a slot is freed by a *pause* rather than a
+        // finish, so `on_trial_end` never fires for it (FIX B). Waking it reuses
+        // the sync just taken and claims no fresh `max_trials` slot (the trial was
+        // counted when first created), so it is consulted here, before the slot
+        // claim below, and resumed in preference to starting fresh work that may
+        // only freeze again. The default `resume_candidates` is empty, so a
+        // scheduler that never pauses reaches this with no extra cost.
+        if let Some(ctx) = self.try_scheduler_resume(&view, now)? {
+            return Ok(Some(ctx));
+        }
 
         // ---- 1b. fidelity, from the snapshot just taken --------------------
         if self
@@ -1803,23 +1818,88 @@ impl Study {
         Ok(())
     }
 
-    /// Queues a paused trial to be resumed — the execution of
+    /// Queues a paused trial to be resumed — the execution of a terminal-path
     /// [`Command::ResumeTrial`](crate::scheduler::Command::ResumeTrial).
     ///
-    /// The target must genuinely be [`Paused`](TrialState::Paused); resuming a
-    /// trial in any other state is a scheduler error, refused loudly rather than
-    /// silently. The wake itself (the `Paused -> Running` transition) happens in
+    /// The wake itself (the `Paused -> Running` transition) happens in
     /// [`try_resume`](Study::try_resume) when a worker claims the work, so it is
-    /// atomic with picking the trial up.
+    /// atomic with picking the trial up; this only records the intent.
+    ///
+    /// # Idempotent under parallelism (FIX D)
+    ///
+    /// [`decide_resume`](crate::scheduler::FreezeThaw) is a pure function of the
+    /// [`StudyView`], so two workers finishing near-simultaneously can both name
+    /// the same best paused trial. The dispatch is therefore idempotent:
+    ///
+    /// - **[`Paused`](TrialState::Paused)** — the trial is queued, but only if it
+    ///   is not queued already, so a doubled command cannot enqueue it twice.
+    /// - **[`Running`](TrialState::Running)** — another worker has already woken it
+    ///   (`Paused -> Running`) between the pure decision and here. This is a
+    ///   benign race, skipped cleanly — not an error — exactly as a lost
+    ///   `try_transition` yields `Ok(false)` rather than failing
+    ///; [`try_resume`](Study::try_resume)'s
+    ///   atomic CAS already guarantees the wake happens exactly once.
+    /// - **any other state** (terminal, or still `Waiting`) — the trial was never
+    ///   resumable, which is a scheduler *bug* rather than a race, so it is
+    ///   refused loudly.
     fn resume_command(&self, target: TrialId) -> Result<()> {
-        let state = self.storage.get_trial(target)?.state;
-        if state != TrialState::Paused {
-            return Err(Error::Scheduler(format!(
-                "Command::ResumeTrial({target}) names a trial in {state:?}, not Paused; only a \
+        match self.storage.get_trial(target)?.state {
+            TrialState::Paused => self.push_resume_deduped(target),
+            TrialState::Running => Ok(()),
+            other => Err(Error::Scheduler(format!(
+                "Command::ResumeTrial({target}) names a trial in {other:?}, not Paused; only a \
                  paused trial can be resumed"
-            )));
+            ))),
         }
-        self.lock_resume_queue()?.push_back(target);
+    }
+
+    /// Consults the scheduler for a paused trial to wake on a **freed work slot**
+    /// and resumes it if one is offered (FIX B) — the slot-driven companion to the
+    /// `on_trial_end` resume [`ask`](Study::ask) runs before it would start fresh
+    /// work.
+    ///
+    /// Each offered target came from the scheduler's read of the *paused* trials
+    /// in this very view, so a target that is no longer paused by the time it is
+    /// enqueued is only a concurrent wake by another worker — skipped silently
+    /// (via [`enqueue_resume_if_paused`](Study::enqueue_resume_if_paused)) rather
+    /// than refused, since the scheduler did nothing wrong. Whatever is genuinely
+    /// still paused is then drained by [`try_resume`](Study::try_resume). Returns
+    /// the resumed trial's context, or `Ok(None)` when the scheduler offers
+    /// nothing (the default and the common case) or every offer lost its wake.
+    fn try_scheduler_resume(&self, view: &StudyView, now: u64) -> Result<Option<TrialCtx<'_>>> {
+        for command in self.scheduler.resume_candidates(view)? {
+            match command {
+                Command::ResumeTrial(target) => self.enqueue_resume_if_paused(target)?,
+            }
+        }
+        self.try_resume(now)
+    }
+
+    /// Queues `target` for resume only if it is still [`Paused`](TrialState::Paused),
+    /// deduped — the lenient enqueue the slot-driven path (FIX B) uses.
+    ///
+    /// Unlike [`resume_command`](Study::resume_command) a non-paused target is
+    /// never an error here: the slot-driven candidate is read from a live view of
+    /// the paused set, so a target that has since been woken or finished is a
+    /// benign race, not a scheduler bug.
+    fn enqueue_resume_if_paused(&self, target: TrialId) -> Result<()> {
+        if self.storage.get_trial(target)?.state == TrialState::Paused {
+            self.push_resume_deduped(target)?;
+        }
+        Ok(())
+    }
+
+    /// Pushes `target` onto the resume queue unless it is already queued.
+    ///
+    /// The de-duplication half of the idempotent resume dispatch (FIX D): a trial
+    /// named for resume more than once — a doubled command, or two workers'
+    /// decisions — is enqueued once, so [`try_resume`](Study::try_resume) never
+    /// pops a stale second copy.
+    fn push_resume_deduped(&self, target: TrialId) -> Result<()> {
+        let mut queue = self.lock_resume_queue()?;
+        if !queue.contains(&target) {
+            queue.push_back(target);
+        }
         Ok(())
     }
 
@@ -2616,5 +2696,107 @@ mod carryover_tests {
         }
         assert_eq!(errors, 5, "each injected fault surfaced once");
         assert_eq!(completed, 3, "the budget survived every fault");
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::float_cmp,
+    reason = "tests may panic and compare exact constants"
+)]
+mod resume_dispatch_tests {
+    //! FIX D — the resume dispatch is idempotent and de-duplicated, so two
+    //! workers finishing near-simultaneously (whose pure `decide_resume` both
+    //! name the same best paused trial) resume it **exactly once**, never as a
+    //! double run and never as a spurious error.
+
+    use super::Study;
+    use crate::clock::ManualClock;
+    use crate::error::Error;
+    use crate::study::{Budget, Direction, StudyConfig};
+    use std::sync::Arc;
+
+    fn study() -> Study {
+        Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(4))
+            .create(
+                StudyConfig::new("resume-idem")
+                    .with_seed(1)
+                    .with_directions([Direction::Maximize])
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_double_resume_wakes_a_paused_trial_exactly_once() {
+        let study = study();
+
+        // Create a trial and pause it (as a scheduler's Decision::Pause would).
+        let ctx = study.ask().unwrap().expect("a fresh trial");
+        let paused = ctx.meta().id;
+        study.tell_paused(ctx).unwrap();
+
+        // Two ResumeTrial commands for the same paused trial — the doubled command
+        // a TOCTOU race produces — enqueue it once, not twice (the FIX D dedup).
+        study.resume_command(paused).unwrap();
+        study.resume_command(paused).unwrap();
+        assert_eq!(
+            study.lock_resume_queue().unwrap().len(),
+            1,
+            "the doubled resume command is de-duplicated to a single queue entry"
+        );
+
+        // The wake is a single atomic Paused -> Running transition.
+        let resumed = study
+            .try_resume(0)
+            .unwrap()
+            .expect("the paused trial is resumed");
+        assert_eq!(
+            resumed.meta().id,
+            paused,
+            "the queued trial is the one woken"
+        );
+
+        // A further resume command for the now-Running trial is the benign
+        // double-resume race: a clean no-op, not an error, and it does not
+        // re-enqueue (so no double run).
+        study.resume_command(paused).unwrap();
+        assert!(
+            study.lock_resume_queue().unwrap().is_empty(),
+            "a resume for an already-running target is skipped, not re-enqueued"
+        );
+
+        study.tell(resumed, 0.5.into()).unwrap();
+
+        // A resume naming the now-Complete trial — a scheduler *bug*, not a race —
+        // is still refused loudly (the contract the loop tests pin).
+        let err = study.resume_command(paused).unwrap_err();
+        assert!(
+            matches!(err, Error::Scheduler(ref m) if m.contains("ResumeTrial") && m.contains("not Paused")),
+            "a terminal resume target is refused: {err:?}"
+        );
+    }
+
+    #[test]
+    fn the_lenient_slot_driven_enqueue_never_errors_on_a_non_paused_target() {
+        let study = study();
+
+        // A completed trial is not a valid resume target, but the slot-driven path
+        // reads its candidates from a live view of the paused set, so a target that
+        // has since finished is a benign race — skipped silently, never an error
+        // (unlike the strict on_trial_end resume_command).
+        let ctx = study.ask().unwrap().expect("a fresh trial");
+        let done = ctx.meta().id;
+        study.tell(ctx, 0.5.into()).unwrap();
+
+        study.enqueue_resume_if_paused(done).unwrap();
+        assert!(
+            study.lock_resume_queue().unwrap().is_empty(),
+            "a non-paused slot-driven candidate is skipped, not queued"
+        );
     }
 }

@@ -86,7 +86,59 @@ pub(crate) fn open_journal(path: &Path) -> CliResult<Arc<JournalStorage>> {
 ///
 /// [`CliError::Atune`] if the file cannot be read or is not a journal.
 pub(crate) fn open_journal_read_only(path: &Path) -> CliResult<Arc<JournalStorage>> {
-    Ok(Arc::new(JournalStorage::open_read_only(path)?))
+    match JournalStorage::open_read_only(path) {
+        Ok(storage) => Ok(Arc::new(storage)),
+        // The read/porcelain commands open a journal file directly; `import` and
+        // `serve` are the multi-backend commands (`.db`/`atune://` via
+        // `open_storage`). If a journal open fails on what is plainly a
+        // different backend, say so instead of misdiagnosing a valid SQLite
+        // database as a corrupt journal.
+        Err(err) => Err(non_journal_read_target(path).unwrap_or_else(|| CliError::Atune(err))),
+    }
+}
+
+/// A friendly usage error when a read command is pointed at a study that is not
+/// a journal file — a `SQLite` database or an `atune://` remote spec — which
+/// these commands cannot open (they read `*.atj` journals only).
+fn non_journal_read_target(path: &Path) -> Option<CliError> {
+    let shown = path.display().to_string();
+    let ext_is_sqlite = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "db" | "sqlite" | "sqlite3"
+            )
+        });
+    let is_sqlite = ext_is_sqlite || file_has_sqlite_magic(path);
+    if shown.starts_with("atune://") {
+        return Some(CliError::usage(format!(
+            "`{shown}` is a remote (`atune://`) study, which the read commands cannot open — \
+             they read a local journal file (`*.atj`). Use the `RemoteStorage` library API for \
+             remote reads."
+        )));
+    }
+    if is_sqlite {
+        return Some(CliError::usage(format!(
+            "`{shown}` is a SQLite database, which the read commands cannot open — they read a \
+             journal file (`*.atj`). `atune import`/`serve` accept `.db` via the storage spec, \
+             but `best`/`trials`/`report`/`importance`/`export`/`top` are journal-only; export or \
+             import into a `*.atj` file to inspect it here."
+        )));
+    }
+    None
+}
+
+/// Whether `path`'s first bytes are the `SQLite` file header (`SQLite format
+/// 3\0`).
+fn file_has_sqlite_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut header = [0_u8; 16];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && &header == b"SQLite format 3\0"
 }
 
 /// Loads the study a **read-only** viewer (`top`, `report`) points at.
@@ -102,6 +154,11 @@ pub(crate) fn open_journal_read_only(path: &Path) -> CliResult<Arc<JournalStorag
 /// [`CliError::Usage`] if the file is absent or holds no study yet;
 /// [`CliError::Atune`] on a backend fault.
 pub(crate) fn load_study_read_only(path: &Path) -> CliResult<Study> {
+    // A remote / SQLite target the read path cannot open earns an actionable
+    // message, not a misleading "no study yet".
+    if let Some(err) = non_journal_read_target(path) {
+        return Err(err);
+    }
     if !path.exists() {
         return Err(no_study_yet(path));
     }
@@ -274,4 +331,33 @@ pub(crate) fn write_session(study: &Path, trial: TrialId) -> CliResult<()> {
 /// Clears the current-trial pointer (best effort — a stale pointer is harmless).
 pub(crate) fn clear_session(study: &Path) {
     let _ = std::fs::remove_file(session_path(study));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read command pointed at a non-journal study gets an actionable hint,
+    /// not a cryptic "corrupt journal" error; a real journal path is untouched.
+    #[test]
+    fn non_journal_targets_get_an_actionable_hint() {
+        let db = non_journal_read_target(Path::new("run.db"));
+        assert!(
+            db.is_some_and(|err| err.to_string().contains("SQLite")),
+            "a `.db` study should surface the SQLite hint"
+        );
+        let remote = non_journal_read_target(Path::new("atune://host:9000"));
+        assert!(
+            remote.is_some_and(|err| err.to_string().contains("atune://")),
+            "an `atune://` spec should surface the remote hint"
+        );
+        assert!(
+            non_journal_read_target(Path::new("study.atj")).is_none(),
+            "a journal path is not diverted"
+        );
+        assert!(
+            non_journal_read_target(Path::new("does_not_exist.atj")).is_none(),
+            "a missing journal path is not diverted (nothing to sniff)"
+        );
+    }
 }

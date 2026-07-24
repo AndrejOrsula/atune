@@ -18,6 +18,7 @@
 //!   reverse of `export`);
 //! - `top` — a live terminal view of a study (ratatui), read-only, no server;
 //! - `report` — a self-contained static HTML report of a study;
+//! - `importance` — rank a study's parameters by in-house PED-ANOVA importance;
 //! - `serve` — expose a study over TCP so remote workers share it through
 //!  `RemoteStorage`; the one subcommand that *is* a server, and the only
 //!   one whose default (loopback) and non-loopback-opt-in warning are a security
@@ -33,6 +34,7 @@ mod common;
 mod export;
 mod handshake;
 mod import;
+mod importance;
 mod report;
 mod report_html;
 mod run;
@@ -71,6 +73,7 @@ fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Import(args) => import::import(args),
         Command::Top(args) => top::top(args),
         Command::Report(args) => report_html::report(args),
+        Command::Importance(args) => importance::importance(args),
         Command::Serve(args) => serve::serve(args),
     }
 }

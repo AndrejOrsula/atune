@@ -42,6 +42,8 @@ pub(crate) enum Command {
     Top(TopArgs),
     /// Write a study as a self-contained static HTML report.
     Report(ReportArgs),
+    /// Rank a study's parameters by PED-ANOVA importance.
+    Importance(ImportanceArgs),
     /// Serve a study over TCP so remote workers can share it (`RemoteStorage`).
     Serve(ServeArgs),
 }
@@ -279,6 +281,31 @@ pub(crate) struct ReportArgs {
     /// Write the HTML report to this path (omit for standard output).
     #[arg(long, value_name = "PATH")]
     pub(crate) out: Option<PathBuf>,
+}
+
+/// `atune importance` — rank a study's parameters by hyperparameter importance.
+///
+/// The in-house **PED-ANOVA** evaluator:
+/// a closed-form, fully deterministic score over the study's completed trials
+/// answering "which hyperparameters mattered for reaching the good trials?".
+/// It reads the journal **read-only** (no create, no lock, exactly as
+/// `best`/`trials`/`report` do). The default output is the sum-to-one normalized
+/// importances (as Optuna's `get_param_importances`); `--raw` prints the
+/// un-normalized PED-ANOVA values instead.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ImportanceArgs {
+    /// The journal file the study lives in.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) study: PathBuf,
+
+    /// Which objective to assess, for a multi-objective study (`0` = the first).
+    #[arg(long, default_value_t = 0)]
+    pub(crate) objective: usize,
+
+    /// Print the raw (un-normalized) PED-ANOVA values instead of the sum-to-one
+    /// normalized importances.
+    #[arg(long)]
+    pub(crate) raw: bool,
 }
 
 /// `atune serve` — expose a study over TCP for remote workers.

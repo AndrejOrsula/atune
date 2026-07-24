@@ -40,6 +40,7 @@
 //! | [`sampler`] | the sampling seam |
 //! | [`scheduler`] | the pruning/pause/fork seam |
 //! | [`objective`] | the user-code seam and [`TrialCtx`](objective::TrialCtx) |
+//! | [`online`] | the in-loop real-time tuner ([`OnlineTuner`](online::OnlineTuner)) |
 //! | `exec` | the subprocess executor (`system` feature) — run any program as a trial |
 //! | [`study`] | study configuration, budgets, [`StudyView`](study::StudyView) |
 //!
@@ -96,6 +97,7 @@ pub mod error;
 pub mod exec;
 pub mod id;
 pub mod objective;
+pub mod online;
 pub mod pareto;
 pub mod sampler;
 pub mod scheduler;
@@ -119,6 +121,7 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
     pub use crate::objective::{Objective, Outcome, TrialCtx};
+    pub use crate::online::{Choice, Mabc, OnlineTuner, PbtLite};
     pub use crate::sampler::{Sampler, SamplerState};
     pub use crate::scheduler::{Command, Decision, Scheduler, SchedulerState};
     pub use crate::seed::{Stream, rng_for, rng_from_seed, seed_for};

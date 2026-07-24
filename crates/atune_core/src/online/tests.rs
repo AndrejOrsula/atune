@@ -1,0 +1,533 @@
+//! Unit tests for the online tuner: the UCB golden (with error injection,
+//! determinism, the allocation-free hot path, snapshot/restore round-trips and
+//! the `drive_round` callback shape.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::float_cmp,
+    reason = "unit tests may panic and compare exact reproduced constants"
+)]
+
+use super::{Mabc, OnlineTuner, PbtLite};
+use crate::study::Direction;
+
+// ---------------------------------------------------------------------------
+// — the exact UCB golden, checked against an independent reimplementation
+// ---------------------------------------------------------------------------
+
+/// The documented UCB rule, reimplemented **in the test body** from the
+/// equations in `bandit.rs` — never calling the production selector. This is the
+/// independent oracle requires.
+fn ref_ucb_select(counts: &[u32], sums: &[f64], c: f64) -> usize {
+    let total: u32 = counts.iter().sum();
+    let ln_t = f64::from(total.max(1)).ln();
+    let mut best = 0_usize;
+    let mut best_val = f64::NEG_INFINITY;
+    for (i, (&n, &s)) in counts.iter().zip(sums).enumerate() {
+        let ucb = if n == 0 {
+            f64::INFINITY
+        } else {
+            let n = f64::from(n);
+            s / n + c * (ln_t / n).sqrt()
+        };
+        if ucb > best_val {
+            best_val = ucb;
+            best = i;
+        }
+    }
+    best
+}
+
+/// The reward each arm yields whenever it is pulled (constant per arm), for the
+/// golden. Arm 0 is best, then 1, then 2.
+const GOLDEN_REWARDS: [f64; 3] = [1.0, 0.6, 0.2];
+/// The candidate values, distinct from the arm rewards so the test also proves
+/// `suggest()` maps the chosen *arm index* back to the chosen *value*.
+const GOLDEN_VALUES: [f64; 3] = [10.0, 20.0, 30.0];
+/// The exploration constant used for the golden (a clean, non-default value).
+const GOLDEN_C: f64 = 2.0;
+
+/// Simulates the reference selector over `rounds` and returns the arm sequence.
+fn ref_sequence(
+    rounds: usize,
+    c: f64,
+    mut ucb: impl FnMut(&[u32], &[f64], f64) -> usize,
+) -> Vec<usize> {
+    let mut counts = [0_u32; 3];
+    let mut sums = [0.0_f64; 3];
+    let mut seq = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let arm = ucb(&counts, &sums, c);
+        seq.push(arm);
+        counts[arm] += 1;
+        sums[arm] += GOLDEN_REWARDS[arm];
+    }
+    seq
+}
+
+/// Drives the real tuner over `rounds` and returns the arm sequence it selected.
+fn production_sequence(rounds: usize) -> Vec<usize> {
+    let mut tuner = OnlineTuner::builder()
+        .cluster("x", &GOLDEN_VALUES)
+        .policy(Mabc::ucb(64).exploration(GOLDEN_C)) // window ≫ rounds: no eviction
+        .direction(Direction::Maximize)
+        .build()
+        .unwrap();
+    let mut seq = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let value = {
+            let choice = tuner.suggest();
+            choice.value_at(0).unwrap()
+        };
+        let arm = GOLDEN_VALUES.iter().position(|&v| v == value).unwrap();
+        seq.push(arm);
+        tuner.observe(GOLDEN_REWARDS[arm]);
+    }
+    seq
+}
+
+/// — the exact UCB1 selection sequence, hand-derived and machine-checked.
+///
+/// With rewards `[1.0, 0.6, 0.2]`, `c = 2`, and a window larger than the run (so
+/// this is plain UCB1, no eviction), the longhand derivation is:
+///
+/// - **r0**: all arms unpulled → `+∞` each → lowest index → **arm 0**. (n=[1,0,0])
+/// - **r1**: arm 0 pulled, arms 1,2 unpulled → **arm 1**. (n=[1,1,0])
+/// - **r2**: arm 2 unpulled → **arm 2**. (n=[1,1,1], sums=[1,.6,.2], t=3, ln3≈1.0986)
+/// - **r3**: all n=1, exploration term equal, so max reward wins → **arm 0**.
+/// - **r4**: t=4, ln4≈1.3863. UCB0=1+2√(1.3863/2)=2.665, UCB1=0.6+2√1.3863=2.955,
+///   UCB2=0.2+2√1.3863=2.555 → **arm 1**. (n=[2,2,1])
+/// - **r5**: t=5, ln5≈1.6094. UCB0=1+2√(1.6094/2)=2.794, UCB1=0.6+2√(0.8047)=2.394,
+///   UCB2=0.2+2√1.6094=2.737 → **arm 0**. (n=[3,2,1])
+///
+/// i.e. the run opens `[0, 1, 2, 0, 1, 0, …]`. The full 12-round sequence is
+/// checked against the independent reimplementation.
+#[test]
+fn ucb_selection_matches_the_hand_derived_golden() {
+    let production = production_sequence(12);
+
+    // The hand-derived opening.
+    assert_eq!(
+        &production[..6],
+        &[0, 1, 2, 0, 1, 0],
+        "hand-derived opening"
+    );
+
+    // The whole sequence matches the independent reference implementation.
+    let reference = ref_sequence(12, GOLDEN_C, ref_ucb_select);
+    assert_eq!(
+        production, reference,
+        "matches the independent UCB reference"
+    );
+}
+
+/// — the golden **bites**: three classic errors each change the sequence, so
+/// a subtly-wrong bandit could not pass `ucb_selection_matches_the_hand_derived_golden`.
+#[test]
+fn the_golden_bites_the_classic_ucb_errors() {
+    let correct = production_sequence(12);
+
+    // (1) Wrong sign on the exploration term (`− c·√…` instead of `+`): it never
+    // re-explores the good-but-less-pulled arms, so the sequence differs.
+    let wrong_sign = ref_sequence(12, GOLDEN_C, |counts, sums, c| {
+        let total: u32 = counts.iter().sum();
+        let ln_t = f64::from(total.max(1)).ln();
+        let mut best = 0;
+        let mut best_val = f64::NEG_INFINITY;
+        for (i, (&n, &s)) in counts.iter().zip(sums).enumerate() {
+            let ucb = if n == 0 {
+                f64::INFINITY
+            } else {
+                let n = f64::from(n);
+                s / n - c * (ln_t / n).sqrt() // BUG: minus
+            };
+            if ucb > best_val {
+                best_val = ucb;
+                best = i;
+            }
+        }
+        best
+    });
+    assert_ne!(correct, wrong_sign, "wrong exploration sign must redden");
+
+    // (2) Unpulled arms treated as mean 0 instead of `+∞`: the initialization is
+    // wrong (arm 0's reward beats a 0-valued unpulled arm), so arms 1 and 2 are
+    // not tried first.
+    let wrong_init = ref_sequence(12, GOLDEN_C, |counts, sums, c| {
+        let total: u32 = counts.iter().sum();
+        let ln_t = f64::from(total.max(1)).ln();
+        let mut best = 0;
+        let mut best_val = f64::NEG_INFINITY;
+        for (i, (&n, &s)) in counts.iter().zip(sums).enumerate() {
+            let ucb = if n == 0 {
+                0.0 // BUG: not +∞
+            } else {
+                let n = f64::from(n);
+                s / n + c * (ln_t / n).sqrt()
+            };
+            if ucb > best_val {
+                best_val = ucb;
+                best = i;
+            }
+        }
+        best
+    });
+    assert_ne!(
+        correct, wrong_init,
+        "wrong unpulled-arm handling must redden"
+    );
+
+    // (3) `ln(n_i)` instead of `ln(total)` in the exploration term.
+    let wrong_log = ref_sequence(12, GOLDEN_C, |counts, sums, c| {
+        let mut best = 0;
+        let mut best_val = f64::NEG_INFINITY;
+        for (i, (&n, &s)) in counts.iter().zip(sums).enumerate() {
+            let ucb = if n == 0 {
+                f64::INFINITY
+            } else {
+                let n = f64::from(n);
+                s / n + c * (n.ln() / n).sqrt() // BUG: ln(n_i), not ln(total)
+            };
+            if ucb > best_val {
+                best_val = ucb;
+                best = i;
+            }
+        }
+        best
+    });
+    assert_ne!(correct, wrong_log, "wrong log argument must redden");
+}
+
+// ---------------------------------------------------------------------------
+// Determinism
+// ---------------------------------------------------------------------------
+
+#[test]
+fn suggestions_are_deterministic_across_two_runs() {
+    assert_eq!(
+        production_sequence(50),
+        production_sequence(50),
+        "the same reward stream yields identical suggestions"
+    );
+}
+
+#[test]
+fn pbt_lite_is_deterministic() {
+    let run = || {
+        let mut tuner = OnlineTuner::builder()
+            .cluster("lr", &[3e-4, 1e-5, 1e-2])
+            .policy(PbtLite::new(4))
+            .build()
+            .unwrap();
+        let mut trace = Vec::new();
+        for round in 0..40_u64 {
+            let value = {
+                let choice = tuner.suggest();
+                choice.value_at(0).unwrap()
+            };
+            trace.push(value.to_bits());
+            // A reward that improves then plateaus, driving both perturb branches.
+            tuner.observe(f64::from(u32::try_from(round % 7).unwrap()));
+        }
+        trace
+    };
+    assert_eq!(run(), run(), "PBT-lite replays identically");
+}
+
+// ---------------------------------------------------------------------------
+// The allocation-free hot path
+// ---------------------------------------------------------------------------
+
+/// The `suggest`/`observe` hot path allocates nothing after `build()`.
+///
+/// A counting global allocator is impossible here — the whole crate is
+/// `#![forbid(unsafe_code)]` and `GlobalAlloc` requires `unsafe`. Instead this
+/// proves the stronger, allocator-agnostic fact the hot path is really
+/// about: **no internal buffer is ever reallocated**. Every heap buffer the hot
+/// path writes (the choice buffer, each cluster's arm table and ring buffer, the
+/// PBT knob table) keeps its exact address and capacity across 10 000 rounds — a
+/// `Vec` that never reallocates never grew, `push`ed, `Box`ed or `format!`ed. The
+/// module docs and code carry the rest (no such call exists on the path).
+#[test]
+fn the_hot_path_reallocates_nothing() {
+    let mut mabc = OnlineTuner::builder()
+        .cluster("lr", &[1e-4, 3e-4, 1e-3])
+        .cluster("ent", &[0.0, 0.01, 0.02])
+        .cluster("epochs", &[1.0, 4.0, 10.0])
+        .policy(Mabc::ucb(16))
+        .build()
+        .unwrap();
+    let mut pbt = OnlineTuner::builder()
+        .cluster("lr", &[3e-4, 1e-5, 1e-2])
+        .policy(PbtLite::new(4))
+        .build()
+        .unwrap();
+
+    let mabc_before = mabc.buffer_fingerprint();
+    let pbt_before = pbt.buffer_fingerprint();
+
+    let mut sink = 0.0_f64;
+    for round in 0..10_000_u64 {
+        let (a, b) = {
+            let choice = mabc.suggest();
+            (
+                choice.value_at(0).unwrap_or(0.0),
+                choice.get("ent").unwrap_or(0.0),
+            )
+        };
+        mabc.observe(a - b + f64::from(u32::try_from(round % 3).unwrap()));
+        sink += a + b;
+
+        let p = {
+            let choice = pbt.suggest();
+            choice.value_at(0).unwrap_or(0.0)
+        };
+        pbt.observe(p);
+        sink += p;
+
+        // The combined callback shape too.
+        mabc.drive_round(|c| c.value_at(2).unwrap_or(0.0));
+    }
+
+    assert_eq!(
+        mabc_before,
+        mabc.buffer_fingerprint(),
+        "the UCB hot path reallocated a buffer"
+    );
+    assert_eq!(
+        pbt_before,
+        pbt.buffer_fingerprint(),
+        "the PBT-lite hot path reallocated a buffer"
+    );
+    assert!(
+        sink.is_finite(),
+        "keep the work observable so it is not elided"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The replayable-study path: snapshot / restore off the hot path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_restore_round_trips_and_continues_identically() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("lr", &[1e-4, 3e-4, 1e-3])
+            .cluster("ent", &[0.0, 0.01])
+            .policy(Mabc::ucb(8))
+            .flush_every(10)
+            .build()
+            .unwrap()
+    };
+
+    // Run a reference tuner for 25 rounds; along the way snapshot at round 10.
+    let rewards: Vec<f64> = (0..25).map(|r| f64::from((r * 7) % 5) / 4.0).collect();
+    let mut reference = build();
+    let mut snapshot = None;
+    let mut reference_tail = Vec::new();
+    for (round, &reward) in rewards.iter().enumerate() {
+        let value = {
+            let choice = reference.suggest();
+            choice.value_at(0).unwrap()
+        };
+        if round >= 10 {
+            reference_tail.push(value.to_bits());
+        }
+        reference.observe(reward);
+        if reference.is_flush_boundary() && snapshot.is_none() {
+            assert_eq!(reference.rounds(), 10, "first flush boundary at round 10");
+            snapshot = Some(reference.snapshot().unwrap());
+        }
+    }
+
+    // A fresh tuner restored from the round-10 snapshot must replay the tail
+    // (rounds 10..25) bit-identically.
+    let mut restored = build();
+    restored
+        .restore(&snapshot.expect("a snapshot was taken"))
+        .unwrap();
+    assert_eq!(
+        restored.rounds(),
+        10,
+        "restored to the snapshot's round count"
+    );
+    let mut restored_tail = Vec::new();
+    for &reward in &rewards[10..] {
+        let value = {
+            let choice = restored.suggest();
+            choice.value_at(0).unwrap()
+        };
+        restored_tail.push(value.to_bits());
+        restored.observe(reward);
+    }
+    assert_eq!(
+        reference_tail, restored_tail,
+        "a restored tuner continues the run identically"
+    );
+}
+
+#[test]
+fn restore_refuses_a_mismatched_shape() {
+    let mut tuner = OnlineTuner::builder()
+        .cluster("lr", &[1e-4, 3e-4, 1e-3])
+        .policy(Mabc::ucb(8))
+        .build()
+        .unwrap();
+    let blob = tuner.snapshot().unwrap();
+
+    // Different cluster name.
+    let mut other = OnlineTuner::builder()
+        .cluster("lr2", &[1e-4, 3e-4, 1e-3])
+        .policy(Mabc::ucb(8))
+        .build()
+        .unwrap();
+    assert!(other.restore(&blob).is_err(), "name mismatch is refused");
+
+    // Different policy.
+    let mut pbt = OnlineTuner::builder()
+        .cluster("lr", &[1e-4, 3e-4, 1e-3])
+        .policy(PbtLite::new(4))
+        .build()
+        .unwrap();
+    assert!(pbt.restore(&blob).is_err(), "policy mismatch is refused");
+
+    // Same shape restores fine (idempotent), leaving the tuner usable.
+    assert!(tuner.restore(&blob).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Builder validation and the callback shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn builder_rejects_malformed_configurations() {
+    assert!(
+        OnlineTuner::builder().policy(Mabc::ucb(8)).build().is_err(),
+        "no clusters"
+    );
+    assert!(
+        OnlineTuner::builder().cluster("x", &[]).build().is_err(),
+        "empty value set"
+    );
+    assert!(
+        OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .cluster("x", &[2.0])
+            .build()
+            .is_err(),
+        "duplicate cluster name"
+    );
+    assert!(
+        OnlineTuner::builder()
+            .cluster("x", &[1.0, f64::NAN])
+            .build()
+            .is_err(),
+        "non-finite value"
+    );
+    assert!(
+        OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .policy(Mabc::ucb(0))
+            .build()
+            .is_err(),
+        "zero window"
+    );
+    assert!(
+        OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .policy(PbtLite::new(0))
+            .build()
+            .is_err(),
+        "zero period"
+    );
+    // A valid minimal build works, and an unset policy defaults to Mabc.
+    let tuner = OnlineTuner::builder()
+        .cluster("x", &[1.0, 2.0])
+        .build()
+        .unwrap();
+    assert_eq!(tuner.clusters(), 1);
+    assert_eq!(tuner.direction(), Direction::Maximize);
+}
+
+#[test]
+fn drive_round_equals_manual_suggest_observe() {
+    let rewards = [0.3_f64, 0.9, 0.1, 0.7, 0.5, 0.8];
+
+    let mut manual = OnlineTuner::builder()
+        .cluster("x", &[10.0, 20.0, 30.0])
+        .policy(Mabc::ucb(8))
+        .build()
+        .unwrap();
+    let mut driven = OnlineTuner::builder()
+        .cluster("x", &[10.0, 20.0, 30.0])
+        .policy(Mabc::ucb(8))
+        .build()
+        .unwrap();
+
+    for (round, &reward) in rewards.iter().enumerate() {
+        let manual_value = {
+            let choice = manual.suggest();
+            choice.value_at(0).unwrap()
+        };
+        manual.observe(reward);
+
+        let mut driven_value = 0.0;
+        driven.drive_round(|choice| {
+            driven_value = choice.value_at(0).unwrap();
+            reward
+        });
+        assert_eq!(
+            manual_value, driven_value,
+            "round {round} chose the same value"
+        );
+    }
+    assert_eq!(manual.rounds(), driven.rounds());
+}
+
+/// A `PbtLite` cluster seeded at exactly `0.0` (its first value) is rejected at
+/// `build()` — multiplicative perturbation cannot move a zero knob, so it would
+/// silently freeze; the natural ascending ordering of an entropy/weight-decay
+/// knob (`[0.0, …]`) hits this. A non-zero start (even on a range that includes
+/// 0) is accepted and actually moves.
+#[test]
+fn pbt_lite_rejects_a_zero_start() {
+    // Starts at 0.0 → a clear error, not a silently dead knob.
+    let frozen = OnlineTuner::builder()
+        .cluster("ent", &[0.0, 0.01, 0.02])
+        .policy(PbtLite::new(4))
+        .build();
+    assert!(
+        frozen.is_err(),
+        "a PbtLite knob starting at 0.0 must be refused, not silently frozen"
+    );
+
+    // A NON-zero start on a range that includes 0 is fine (it drifts within one
+    // sign) — this is exactly what the ablation bench uses.
+    assert!(
+        OnlineTuner::builder()
+            .cluster("x", &[0.5, 0.0, 1.0])
+            .policy(PbtLite::new(4))
+            .build()
+            .is_ok()
+    );
+
+    // A strictly-positive range builds and the knob actually explores.
+    let mut ok = OnlineTuner::builder()
+        .cluster("ent", &[0.01, 0.02, 0.04])
+        .policy(PbtLite::new(2))
+        .build()
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 0..40 {
+        let value = ok.suggest().value_at(0).unwrap();
+        seen.insert(value.to_bits());
+        ok.observe(if round % 2 == 0 { 1.0 } else { 0.0 });
+    }
+    assert!(
+        seen.len() > 1,
+        "a strictly-positive PbtLite knob must move, saw {} distinct values",
+        seen.len()
+    );
+}

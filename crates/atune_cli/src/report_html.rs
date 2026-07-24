@@ -19,6 +19,8 @@ use core::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 
+use atune::id::StudyId;
+use atune::study::StudyView;
 use atune::trial::{FrozenTrial, TrialState};
 
 use crate::cli::ReportArgs;
@@ -122,6 +124,7 @@ pub(crate) fn render_html(summary: &StudySummary) -> String {
     push_best(&mut out, summary);
     push_history(&mut out, summary);
     push_parameters(&mut out, summary);
+    push_importance(&mut out, summary);
     push_trials(&mut out, summary);
 
     out.push_str(
@@ -313,6 +316,95 @@ fn param_points(summary: &StudySummary, name: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// The PED-ANOVA hyperparameter-importance table.
+///
+/// The report is a pure function of the [`StudySummary`], and so is this
+/// section: it rebuilds a [`StudyView`] from the summary's trials (a lossless
+/// round-trip — the summary already carries every trial's params,
+/// distributions, value and state) and runs the deterministic
+/// [`param_importances`](atune::importance::param_importances), so the output
+/// stays golden-testable.
+///
+/// Single-objective only: a multi-objective study skips the section with a note,
+/// exactly as the history and per-parameter sections do (there is no one
+/// objective to rank against without picking one silently). A study with fewer
+/// than three completed trials, or no parameters shared across them, also shows
+/// a note rather than a table of zeros.
+fn push_importance(out: &mut String, summary: &StudySummary) {
+    out.push_str("<h2>Parameter importance</h2>\n");
+    if summary.is_multi_objective() {
+        out.push_str(
+            "<p class=\"empty\">Hyperparameter importance is reported for single-objective \
+             studies.</p>\n",
+        );
+        return;
+    }
+    // Count only the trials `param_importances` will actually use, not every
+    // `Complete` one. The algorithm drops completed trials whose objective is
+    // non-finite (its `objective_value(..).filter(is_finite)` gate), so a study
+    // with three `Complete` trials but fewer than three *finite-objective* ones
+    // would clear a naive state-only guard, then fall into the algorithm's own
+    // `n_trials <= 2` early-out — which returns all-zeros and renders as a
+    // misleading uniform `1/n` importance table. Mirror the filter here so the
+    // "needs at least three" note fires when there are <3 usable trials.
+    let usable = summary
+        .trials
+        .iter()
+        .filter(|trial| trial.state == TrialState::Complete)
+        .filter(|trial| trial.single_objective_value().is_some_and(f64::is_finite))
+        .count();
+    if usable < 3 {
+        out.push_str(
+            "<p class=\"empty\">Not enough completed trials to assess importance (needs at \
+             least three).</p>\n",
+        );
+        return;
+    }
+    // A bad objective index cannot happen here (objective 0 of a
+    // single-objective study), so any error is a genuine backend fault; the
+    // report must still render, so note it rather than abort the document.
+    let Ok(importances) = importance_of(summary) else {
+        out.push_str(
+            "<p class=\"empty\">Parameter importance is unavailable for this study.</p>\n",
+        );
+        return;
+    };
+    if importances.is_empty() {
+        out.push_str(
+            "<p class=\"empty\">No parameters are shared across the completed trials.</p>\n",
+        );
+        return;
+    }
+    out.push_str("<div class=\"tablewrap\"><table>\n<thead><tr><th>parameter</th><th>importance</th></tr></thead>\n<tbody>\n");
+    for (name, value) in &importances {
+        let _ = writeln!(
+            out,
+            "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>",
+            esc(name),
+            esc(&format!("{value:.4}")),
+        );
+    }
+    out.push_str("</tbody>\n</table></div>\n");
+    out.push_str(
+        "<p class=\"caption\">PED-ANOVA importance, normalized to sum to one (most important \
+         first)</p>\n",
+    );
+}
+
+/// The normalized PED-ANOVA importances for objective 0, computed from a
+/// [`StudyView`] rebuilt out of the summary's trials.
+fn importance_of(summary: &StudySummary) -> atune::Result<Vec<(String, f64)>> {
+    // The study id is irrelevant to the computation (importance reads only the
+    // trials and directions), so any id serves; the CLI's one-study-per-file
+    // convention numbers it zero.
+    let mut view = StudyView::new(StudyId::new(0), summary.directions.clone(), None);
+    for trial in &summary.trials {
+        view.upsert(trial.clone());
+    }
+    let raw = atune::importance::param_importances(&view, 0)?;
+    Ok(atune::normalized(&raw))
+}
+
 /// The full trials table, in trial-number order.
 fn push_trials(out: &mut String, summary: &StudySummary) {
     let _ = writeln!(out, "<h2>Trials ({})</h2>", summary.trials.len());
@@ -479,6 +571,75 @@ mod tests {
         trial
     }
 
+    /// A trial carrying two parameters — a log-float `lr` and a linear-int
+    /// `units` — for the multi-parameter importance-table golden.
+    fn trial2(
+        number: u64,
+        state: TrialState,
+        value: Option<f64>,
+        lr: f64,
+        units: i64,
+    ) -> FrozenTrial {
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+        trial.state = state;
+        trial.values = value.map(|v| vec![v]);
+        trial.params.insert("lr", ParamValue::F64(lr));
+        trial.distributions.insert(
+            "lr".to_owned(),
+            Distribution::float_log(1e-5, 1e-1).unwrap(),
+        );
+        trial.params.insert("units", ParamValue::I64(units));
+        trial
+            .distributions
+            .insert("units".to_owned(), Distribution::int(1, 512).unwrap());
+        trial
+    }
+
+    /// A maximizing two-parameter study where the objective tracks `lr` and
+    /// `units` is noise — so `lr` is the more important parameter.
+    fn two_param_summary() -> StudySummary {
+        let config = StudyConfig::new("two-param")
+            .with_seed(7)
+            .with_directions([Direction::Maximize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Maximize], None);
+        view.upsert(trial2(0, TrialState::Complete, Some(1.0), 1e-5, 256));
+        view.upsert(trial2(1, TrialState::Complete, Some(2.0), 1e-4, 1));
+        view.upsert(trial2(2, TrialState::Complete, Some(3.0), 1e-3, 512));
+        view.upsert(trial2(3, TrialState::Complete, Some(4.0), 1e-2, 128));
+        view.upsert(trial2(4, TrialState::Complete, Some(5.0), 3e-2, 64));
+        view.upsert(trial2(5, TrialState::Complete, Some(6.0), 1e-1, 400));
+        StudySummary::from_view(&config, &view)
+    }
+
+    /// The `(parameter, importance)` cells of the rendered importance table, in
+    /// render order. Panics if the section is not a table (e.g. shows a note).
+    fn importance_rows(html: &str) -> Vec<(String, String)> {
+        let after = html
+            .split_once("Parameter importance</h2>")
+            .expect("importance section")
+            .1;
+        let tbody = after
+            .split_once("<tbody>")
+            .expect("importance table body")
+            .1
+            .split_once("</tbody>")
+            .expect("importance table body end")
+            .0;
+        tbody
+            .split("<tr>")
+            .filter_map(|row| {
+                let cells: Vec<&str> = row.split("<code>").skip(1).collect();
+                if cells.len() != 2 {
+                    return None;
+                }
+                let cell = |raw: &str| raw.split_once("</code>").expect("cell").0.to_owned();
+                Some((cell(cells[0]), cell(cells[1])))
+            })
+            .collect()
+    }
+
     fn demo_summary() -> StudySummary {
         let config = StudyConfig::new("demo-study")
             .with_seed(42)
@@ -525,6 +686,93 @@ mod tests {
         let a = render_html(&demo_summary());
         let b = render_html(&demo_summary());
         assert_eq!(a, b, "the same study must produce byte-identical HTML");
+    }
+
+    #[test]
+    fn report_shows_parameter_importance() {
+        // A multi-parameter study pins the actual rendered table, not just a
+        // substring: `lr` drives the objective and `units` is noise, so the
+        // deterministic PED-ANOVA ranks `lr` first. The header columns are
+        // `parameter` then `importance`, one `<tr>` per parameter in
+        // descending-importance order, each value in the documented `{:.4}`
+        // format. Pinning name-then-value per row means swapping the two `<td>`
+        // columns, reversing the rows, or widening the format all fail here.
+        let html = render_html(&two_param_summary());
+        assert!(html.contains("PED-ANOVA"), "importance caption");
+        assert!(
+            html.contains("<thead><tr><th>parameter</th><th>importance</th></tr></thead>"),
+            "the columns are `parameter` then `importance`, in that order"
+        );
+
+        let rows = importance_rows(&html);
+        assert_eq!(rows.len(), 2, "one row per parameter, and no more");
+        // The first column holds the parameter *name*, the second its *value*:
+        // if the two `<td>`s were swapped, the name cell would be numeric and
+        // the value cell would be `lr`/`units`, failing both checks below.
+        assert_eq!(rows[0].0, "lr", "the dominant parameter is named first");
+        assert_eq!(rows[1].0, "units", "the noise parameter is named second");
+        assert_eq!(rows[0].1, "0.9941", "lr's importance, in `{{:.4}}` form");
+        assert_eq!(rows[1].1, "0.0059", "units's importance, in `{{:.4}}` form");
+
+        // Each value cell is a finite number in exactly the `{:.4}` format the
+        // section documents, and the rows are in strictly descending order.
+        let mut previous = f64::INFINITY;
+        for (name, cell) in &rows {
+            let value: f64 = cell.parse().expect("importance cell is numeric");
+            assert_eq!(
+                format!("{value:.4}"),
+                *cell,
+                "`{name}` importance is rendered with four decimals"
+            );
+            assert!(
+                value < previous,
+                "`{name}` breaks the descending-importance order"
+            );
+            previous = value;
+        }
+    }
+
+    #[test]
+    fn a_non_finite_objective_does_not_count_toward_the_importance_floor() {
+        // Three `Complete` trials clear a state-only guard, but one carries a
+        // non-finite (`+inf`) objective, which `param_importances` drops before
+        // its own `n_trials <= 2` early-out. Only two usable trials remain, so
+        // the report must show the floor note — never a misleading uniform
+        // `1/n` importance table.
+        let config = StudyConfig::new("mixed-finite")
+            .with_seed(1)
+            .with_directions([Direction::Maximize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Maximize], None);
+        view.upsert(trial(0, TrialState::Complete, Some(100.0), 1e-3));
+        view.upsert(trial(1, TrialState::Complete, Some(f64::INFINITY), 3e-3));
+        view.upsert(trial(2, TrialState::Complete, Some(250.0), 5e-3));
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        assert!(
+            html.contains("Not enough completed trials to assess importance"),
+            "a non-finite-objective trial must not count toward the floor"
+        );
+        assert!(
+            !html.contains("PED-ANOVA importance, normalized"),
+            "no misleading uniform importance table is rendered"
+        );
+    }
+
+    #[test]
+    fn importance_needs_three_completed_trials() {
+        // Two completed trials is below the floor: a note, not a table of zeros.
+        let config = StudyConfig::new("thin")
+            .with_seed(1)
+            .with_directions([Direction::Minimize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        view.upsert(trial(0, TrialState::Complete, Some(1.0), 1e-3));
+        view.upsert(trial(1, TrialState::Complete, Some(2.0), 3e-3));
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        assert!(
+            html.contains("Not enough completed trials to assess importance"),
+            "a study with two completed trials shows the importance floor note"
+        );
     }
 
     #[test]
@@ -600,6 +848,48 @@ mod tests {
             html.contains("multi-objective")
                 || html.contains("multiple objectives")
                 || html.contains("2 objectives")
+        );
+        // Importance is single-objective only: the section shows its guard note,
+        // not a table and not an objective-0 ranking.
+        assert!(
+            html.contains("Hyperparameter importance is reported for single-objective studies"),
+            "a multi-objective study shows the single-objective-only importance note"
+        );
+        assert!(
+            !html.contains("PED-ANOVA importance, normalized"),
+            "a multi-objective study renders no importance table"
+        );
+    }
+
+    #[test]
+    fn importance_notes_when_no_parameters_are_shared() {
+        // Three completed, finite-objective trials that share no parameter: the
+        // intersection search space is empty, so `param_importances` returns an
+        // empty ranking and the report shows the "no shared parameters" note
+        // rather than an empty table.
+        let config = StudyConfig::new("disjoint")
+            .with_seed(1)
+            .with_directions([Direction::Minimize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        for (number, name, value) in [(0u64, "a", 1.0), (1, "b", 2.0), (2, "c", 3.0)] {
+            let mut t =
+                FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+            t.state = TrialState::Complete;
+            t.values = Some(vec![value]);
+            t.params.insert(name, ParamValue::F64(0.5));
+            t.distributions
+                .insert(name.to_owned(), Distribution::float(0.0, 1.0).unwrap());
+            view.upsert(t);
+        }
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        assert!(
+            html.contains("No parameters are shared across the completed trials"),
+            "disjoint parameter sets show the empty-intersection note"
+        );
+        assert!(
+            !html.contains("PED-ANOVA importance, normalized"),
+            "no importance table is rendered when nothing is shared"
         );
     }
 }

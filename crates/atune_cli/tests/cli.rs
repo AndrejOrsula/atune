@@ -619,6 +619,82 @@ fn a_read_command_works_in_a_read_only_directory() {
     );
 }
 
+/// `atune importance` ranks a study's parameters most-important-first, and a
+/// bad `--objective` is a clean non-zero exit — the two ends of the handler.
+#[test]
+fn importance_ranks_the_dominant_parameter_first() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "importance.atj");
+
+    // Two declared parameters, but the child's objective `(x - 0.3)^2` depends
+    // only on `x`; `noise` is recorded on every trial yet never reaches the
+    // child, so it is pure noise. Random sampling keeps `x` spread across the
+    // region, so PED-ANOVA sees `x` as decisive and `noise` as irrelevant. A
+    // fixed seed, a single worker, and a history-free sampler make it
+    // deterministic.
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "24",
+            "--parallel",
+            "1",
+            "--seed",
+            "1",
+            "--sampler",
+            "random",
+            "--param",
+            "x=uniform(0,1)",
+            "--param",
+            "noise=uniform(0,1)",
+            "--",
+            &child(),
+            "--x={x}",
+        ])
+        .assert()
+        .success();
+
+    // The table is two columns, headed, ranking the dominant `x` above `noise`.
+    let output = atune()
+        .args(["importance", "--study", &study])
+        .output()
+        .expect("run atune importance");
+    assert!(
+        output.status.success(),
+        "importance failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table.contains("parameter") && table.contains("importance"),
+        "a header naming the two columns:\n{table}"
+    );
+    let lines: Vec<&str> = table.lines().collect();
+    let x_row = lines
+        .iter()
+        .position(|line| line.starts_with('x'))
+        .expect("a row for x");
+    let noise_row = lines
+        .iter()
+        .position(|line| line.starts_with("noise"))
+        .expect("a row for noise");
+    assert!(
+        x_row < noise_row,
+        "the dominant `x` must rank above `noise`:\n{table}"
+    );
+
+    // An out-of-range `--objective` is a clean non-zero exit carrying the
+    // backend's message, not a panic: this study has only objective 0.
+    atune()
+        .args(["importance", "--study", &study, "--objective", "5"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("out of range"))
+        .stderr(predicates::str::contains("objective"));
+}
+
 /// `tell` with no resolvable trial is a usage error (exit 2), not a panic.
 #[test]
 fn tell_without_a_current_trial_is_a_usage_error() {

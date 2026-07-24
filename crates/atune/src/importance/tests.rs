@@ -1,0 +1,961 @@
+//! PED-ANOVA goldens.
+//!
+//! The load-bearing tests are the three exact goldens computed from the
+//! documented closed forms, not from the production function:
+//!
+//! - [`hand_derived_categorical_golden`] — the 8-trial two-categorical study,
+//!   derived longhand in the test body (top set of 4, `pdf_top = [0.7, 0.3]`,
+//!   `pdf_local = [0.5, 0.5]`, `pearson = 0.16`, `importance = 0.25^2 * 0.16 =
+//!   0.04`), so a wrong quantile, kernel, or Pearson form fails it.
+//! - [`numeric_path_golden`] — the 10-trial single-float study, whose importance
+//!   Optuna computes as `0.13399993908456437`; exercises the whole numeric
+//!   pipeline (linspace grid, `searchsorted`, Scott bandwidth, discrete
+//!   truncated-normal mixture).
+//! - [`realistic_golden`] — a 40-trial three-parameter study (linear float,
+//!   log-float, categorical) whose raw and normalized importances match the
+//!   values Optuna 4.9.0 produced.
+//!
+//! [`cross_check_against_live_optuna`] is the strongest evidence the whole
+//! reimplementation is faithful: on a freshly generated mixed-kind study it runs
+//! both `atune`'s evaluator and Optuna's `PedAnovaImportanceEvaluator` on the
+//! *same* trials and asserts agreement. It is skipped (with a notice) when
+//! Optuna is not importable, exactly like the export round-trip.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::float_cmp,
+    clippy::unreadable_literal,
+    clippy::too_many_lines,
+    clippy::map_unwrap_or,
+    clippy::items_after_statements,
+    clippy::doc_markdown,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "tests may panic, compare exact constants, embed verbatim Optuna golden data, and cast small test quantities"
+)]
+
+use super::{evaluate, normalized, param_importances};
+use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::space::{Assignment, Distribution, ParamValue};
+use atune_core::study::{Direction, StudyView};
+use atune_core::trial::{FrozenTrial, TrialState};
+use std::collections::BTreeMap;
+
+const STUDY: StudyId = StudyId::new(1);
+
+// ---------------------------------------------------------------- helpers
+
+/// A completed single-objective trial carrying `params`, `distributions` and
+/// `value`.
+fn complete(
+    number: u64,
+    params: Assignment,
+    distributions: BTreeMap<String, Distribution>,
+    value: f64,
+) -> FrozenTrial {
+    let mut trial = FrozenTrial::new(
+        TrialId::new(1000 + number),
+        TrialNumber::new(number),
+        STUDY,
+        0,
+    );
+    trial.state = TrialState::Complete;
+    trial.params = params;
+    trial.distributions = distributions;
+    trial.values = Some(vec![value]);
+    trial
+}
+
+/// A minimizing single-objective view over the given trials.
+fn view_of(trials: Vec<FrozenTrial>) -> StudyView {
+    let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+    for trial in trials {
+        view.upsert(trial);
+    }
+    view
+}
+
+/// Look a parameter's importance up by name.
+fn get(importances: &[(String, f64)], name: &str) -> f64 {
+    importances
+        .iter()
+        .find(|(param, _)| param == name)
+        .map(|(_, value)| *value)
+        .unwrap_or_else(|| panic!("missing importance for `{name}`; got {importances:?}"))
+}
+
+// --------------------------------------------------- 1. categorical golden
+
+/// The hand-derived closed-form golden.
+///
+/// Eight trials, two two-choice categoricals: `c1 in {a, b}` decides the
+/// objective (`a -> 0`, `b -> 1`), `c2 in {x, y}` is irrelevant. Four `a` and
+/// four `b`, with `c2` split evenly inside each.
+///
+/// Longhand derivation for `c1` (minimize):
+/// - Losses sorted: `[0,0,0,0,1,1,1,1]`, `n = 8`. `cutoff_index = ceil(0.1*8) -
+///   1 = 0`; `cutoff = max(sorted[1], sorted[0]) = 0`. Keep all with `loss <=
+///   0`: the four `c1 = a` trials. `quantile = 4 / 8 = 0.5`.
+/// - Top-set `c1` counts `[4, 0]`. Aitchison–Aitken: one occupied kernel
+///   `[0.75, 0.25]` (`[0.5,0.5] + 1 on choice 0`, normalized) with mixture
+///   weight `4/5`, plus the uniform prior `[0.5, 0.5]` with weight `1/5` ->
+///   `pdf_top = [0.7, 0.3]`.
+/// - Region `c1` counts `[4, 4]` -> `pdf_local = [0.5, 0.5]`.
+/// - `pearson = 0.5*(0.7/0.5 - 1)^2 + 0.5*(0.3/0.5 - 1)^2 = 0.5*0.16 + 0.5*0.16
+///   = 0.16`. `importance = 0.5^2 * 0.16 = 0.04`.
+///
+/// `c2`'s top and region distributions are both `[0.5, 0.5]`, so its Pearson
+/// divergence is zero.
+#[test]
+fn hand_derived_categorical_golden() {
+    let c1 = Distribution::cat_labels(["a", "b"]).unwrap();
+    let c2 = Distribution::cat_labels(["x", "y"]).unwrap();
+    // (c1 index, c2 index) for the eight enqueued trials.
+    let rows = [
+        (0, 0),
+        (0, 1),
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+        (1, 0),
+        (1, 1),
+    ];
+    let trials = rows
+        .iter()
+        .enumerate()
+        .map(|(number, &(a, b))| {
+            let mut params = Assignment::new();
+            params.insert("c1", ParamValue::Cat(a));
+            params.insert("c2", ParamValue::Cat(b));
+            let dists =
+                BTreeMap::from([("c1".to_owned(), c1.clone()), ("c2".to_owned(), c2.clone())]);
+            let value = if a == 0 { 0.0 } else { 1.0 };
+            complete(number as u64, params, dists, value)
+        })
+        .collect();
+
+    let raw = param_importances(&view_of(trials), 0).unwrap();
+
+    // 0.04 up to the `+1e-12` density floor (Optuna reports 0.03999999999992).
+    assert!(
+        (get(&raw, "c1") - 0.04).abs() < 1e-9,
+        "c1 = {}",
+        get(&raw, "c1")
+    );
+    assert!(get(&raw, "c2").abs() < 1e-9, "c2 = {}", get(&raw, "c2"));
+
+    // The irrelevant parameter never outranks the decisive one.
+    assert_eq!(raw[0].0, "c1");
+
+    // Normalized: c1 takes essentially all the mass.
+    let norm = normalized(&raw);
+    assert!((get(&norm, "c1") - 1.0).abs() < 1e-9);
+    assert!(get(&norm, "c2").abs() < 1e-9);
+}
+
+// -------------------------------------------------------- 2. numeric golden
+
+/// The single-float numeric-path golden: `x` in `[0, 10]`, objective `== x`
+/// (minimize), ten trials. Optuna computes `importance = 0.13399993908456437`.
+#[test]
+fn numeric_path_golden() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
+    let trials = xs
+        .iter()
+        .enumerate()
+        .map(|(number, &x)| {
+            let mut params = Assignment::new();
+            params.insert("x", ParamValue::F64(x));
+            let dists = BTreeMap::from([("x".to_owned(), dist.clone())]);
+            complete(number as u64, params, dists, x)
+        })
+        .collect();
+
+    let raw = param_importances(&view_of(trials), 0).unwrap();
+    let expected = 0.133_999_939_084_564_37;
+    assert!(
+        (get(&raw, "x") - expected).abs() < 1e-9,
+        "x = {}, expected {expected}",
+        get(&raw, "x")
+    );
+}
+
+// ------------------------------------------------------ 3. realistic golden
+
+/// The 40-trial three-parameter study (`x1` linear float, `x2` log-float, `c`
+/// categorical) dumped from Optuna 4.9.0 with a TPE sampler. Raw and normalized
+/// importances must match Optuna's to 1e-6.
+#[test]
+fn realistic_golden() {
+    // (x1, x2, c-label, value) for the 40 completed trials.
+    let rows: [(f64, f64, &str, f64); 40] = [
+        (-2.50919762305275, 506.1576888752306, "a", 6.334846350772088),
+        (
+            -6.880109593275947,
+            0.002231010801867922,
+            "a",
+            47.37318270994954,
+        ),
+        (-9.588310114083951, 659.871107205407, "a", 91.97783748594406),
+        (
+            -6.331909802931324,
+            0.06690421166498801,
+            "a",
+            40.10039603678773,
+        ),
+        (
+            2.23705789444759,
+            0.006870101665590026,
+            "c",
+            5.031234164131243,
+        ),
+        (
+            5.703519227860273,
+            0.01577766363058246,
+            "b",
+            32.548347111554804,
+        ),
+        (
+            2.1508970380287664,
+            0.010547383621352036,
+            "c",
+            4.649077656500644,
+        ),
+        (
+            6.167946962329221,
+            0.06724850206557247,
+            "b",
+            38.05185627740346,
+        ),
+        (
+            -7.5592353031044235,
+            0.9355380606452179,
+            "b",
+            57.14304280771678,
+        ),
+        (
+            3.2504456870796403,
+            0.07417652034871831,
+            "b",
+            10.573163965968915,
+        ),
+        (
+            9.263338914054566,
+            15.821587577190892,
+            "c",
+            85.81907303023945,
+        ),
+        (
+            0.47631206668593995,
+            0.001188394209212073,
+            "c",
+            0.27423546120170145,
+        ),
+        (
+            -0.9272863194743737,
+            0.0011590153236468656,
+            "c",
+            0.9075600126674288,
+        ),
+        (
+            -2.4079151315955314,
+            0.0011253148677829138,
+            "c",
+            5.846155203853503,
+        ),
+        (
+            -1.2438348461390563,
+            0.0014759421610345497,
+            "c",
+            1.591615428813061,
+        ),
+        (
+            -0.3999346492722655,
+            0.6445804700882846,
+            "c",
+            0.16214058133637638,
+        ),
+        (
+            -3.893378419598051,
+            2.0519059010204037,
+            "c",
+            15.16091214716645,
+        ),
+        (
+            0.5555778606006391,
+            46.81880870979291,
+            "c",
+            0.3254606676269176,
+        ),
+        (5.438480247601424, 0.700964616369399, "c", 29.57919364012667),
+        (
+            -4.2989497868668245,
+            8.055542977719291,
+            "c",
+            18.487322169817546,
+        ),
+        (
+            0.9439096042000934,
+            0.299457642173075,
+            "c",
+            0.894419251855927,
+        ),
+        (
+            0.03831335367822597,
+            72.02338190884893,
+            "c",
+            0.021760563501929044,
+        ),
+        (
+            0.053031818434147115,
+            124.13973214764198,
+            "c",
+            0.02805834697234337,
+        ),
+        (
+            4.173891365493222,
+            122.36947556764702,
+            "c",
+            17.446476812151335,
+        ),
+        (
+            -0.3676708167988985,
+            124.34003361887704,
+            "c",
+            0.16044335163136386,
+        ),
+        (
+            -2.8799884113816585,
+            141.18057430384704,
+            "c",
+            8.320836143118674,
+        ),
+        (
+            -5.046854024755942,
+            26.26145189818871,
+            "c",
+            25.483416038901815,
+        ),
+        (2.374307667888341, 160.1870206416787, "c", 5.665106150012485),
+        (
+            -1.4775583102022798,
+            6.8676918070164925,
+            "a",
+            2.186891226452483,
+        ),
+        (7.589166920837887, 546.042898658785, "b", 57.6361785486413),
+        (
+            -2.925513188572069,
+            241.85580712556563,
+            "a",
+            8.588749311237589,
+        ),
+        (
+            -0.5048636049738738,
+            88.26274540367216,
+            "c",
+            0.27696050998704663,
+        ),
+        (
+            0.9856365555479942,
+            48.92224732378741,
+            "c",
+            0.988613326579913,
+        ),
+        (
+            -0.16502327176977344,
+            977.2762018590889,
+            "c",
+            0.07663272876208832,
+        ),
+        (
+            3.8406172539228534,
+            323.78571665794374,
+            "a",
+            14.78375023823185,
+        ),
+        (
+            -2.206899842954789,
+            550.6884316918974,
+            "c",
+            4.912237773372316,
+        ),
+        (
+            1.3964521419733313,
+            647.3923303880914,
+            "c",
+            1.993977698819666,
+        ),
+        (
+            2.2400294492568005,
+            926.6162783194479,
+            "a",
+            5.064401866032832,
+        ),
+        (-9.13598300918038, 56.80164025773095, "c", 83.48450363106258),
+        (
+            -5.916340272792091,
+            22.966564097670464,
+            "b",
+            35.01390442656869,
+        ),
+    ];
+
+    let x1 = Distribution::float(-10.0, 10.0).unwrap();
+    let x2 = Distribution::float_log(1e-3, 1e3).unwrap();
+    let c = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let choice = |label: &str| match label {
+        "a" => 0,
+        "b" => 1,
+        "c" => 2,
+        other => panic!("unexpected choice {other}"),
+    };
+
+    let trials = rows
+        .iter()
+        .enumerate()
+        .map(|(number, &(v1, v2, label, value))| {
+            let mut params = Assignment::new();
+            params.insert("x1", ParamValue::F64(v1));
+            params.insert("x2", ParamValue::F64(v2));
+            params.insert("c", ParamValue::Cat(choice(label)));
+            let dists = BTreeMap::from([
+                ("x1".to_owned(), x1.clone()),
+                ("x2".to_owned(), x2.clone()),
+                ("c".to_owned(), c.clone()),
+            ]);
+            complete(number as u64, params, dists, value)
+        })
+        .collect();
+
+    let raw = param_importances(&view_of(trials), 0).unwrap();
+    assert!(
+        (get(&raw, "x1") - 0.059_625_983_461_711_156).abs() < 1e-6,
+        "x1 = {}",
+        get(&raw, "x1")
+    );
+    assert!(
+        (get(&raw, "x2") - 0.007_602_130_822_185_499).abs() < 1e-6,
+        "x2 = {}",
+        get(&raw, "x2")
+    );
+    assert!(
+        (get(&raw, "c") - 6.778_031_120_062_32e-5).abs() < 1e-6,
+        "c = {}",
+        get(&raw, "c")
+    );
+
+    // Descending order: x1 dominates, then x2, then c.
+    assert_eq!(
+        raw.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["x1", "x2", "c"]
+    );
+
+    let norm = normalized(&raw);
+    assert!((get(&norm, "x1") - 0.886_027_057_377_956_2).abs() < 1e-6);
+    assert!((get(&norm, "x2") - 0.112_965_744_313_611_34).abs() < 1e-6);
+    assert!((get(&norm, "c") - 0.001_007_198_308_432_342_5).abs() < 1e-6);
+    assert!((norm.iter().map(|(_, v)| v).sum::<f64>() - 1.0).abs() < 1e-12);
+}
+
+/// The `evaluate_on_local = false` variant of the realistic golden — the
+/// importance measured against a uniform search-space reference rather than the
+/// region density. Optuna reports `x1 = 0.11497558651155407`, `x2 =
+/// 0.016798203565856446`, `c = 0.0020480000000000003`.
+#[test]
+fn realistic_golden_global_reference() {
+    // Same 40 trials, condensed: reuse the builder from the local golden by
+    // reconstructing the view here.
+    let x1 = Distribution::float(-10.0, 10.0).unwrap();
+    let x2 = Distribution::float_log(1e-3, 1e3).unwrap();
+    let c = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let rows: [(f64, f64, u32, f64); 40] = [
+        (-2.50919762305275, 506.1576888752306, 0, 6.334846350772088),
+        (
+            -6.880109593275947,
+            0.002231010801867922,
+            0,
+            47.37318270994954,
+        ),
+        (-9.588310114083951, 659.871107205407, 0, 91.97783748594406),
+        (
+            -6.331909802931324,
+            0.06690421166498801,
+            0,
+            40.10039603678773,
+        ),
+        (2.23705789444759, 0.006870101665590026, 2, 5.031234164131243),
+        (
+            5.703519227860273,
+            0.01577766363058246,
+            1,
+            32.548347111554804,
+        ),
+        (
+            2.1508970380287664,
+            0.010547383621352036,
+            2,
+            4.649077656500644,
+        ),
+        (6.167946962329221, 0.06724850206557247, 1, 38.05185627740346),
+        (
+            -7.5592353031044235,
+            0.9355380606452179,
+            1,
+            57.14304280771678,
+        ),
+        (
+            3.2504456870796403,
+            0.07417652034871831,
+            1,
+            10.573163965968915,
+        ),
+        (9.263338914054566, 15.821587577190892, 2, 85.81907303023945),
+        (
+            0.47631206668593995,
+            0.001188394209212073,
+            2,
+            0.27423546120170145,
+        ),
+        (
+            -0.9272863194743737,
+            0.0011590153236468656,
+            2,
+            0.9075600126674288,
+        ),
+        (
+            -2.4079151315955314,
+            0.0011253148677829138,
+            2,
+            5.846155203853503,
+        ),
+        (
+            -1.2438348461390563,
+            0.0014759421610345497,
+            2,
+            1.591615428813061,
+        ),
+        (
+            -0.3999346492722655,
+            0.6445804700882846,
+            2,
+            0.16214058133637638,
+        ),
+        (-3.893378419598051, 2.0519059010204037, 2, 15.16091214716645),
+        (0.5555778606006391, 46.81880870979291, 2, 0.3254606676269176),
+        (5.438480247601424, 0.700964616369399, 2, 29.57919364012667),
+        (
+            -4.2989497868668245,
+            8.055542977719291,
+            2,
+            18.487322169817546,
+        ),
+        (0.9439096042000934, 0.299457642173075, 2, 0.894419251855927),
+        (
+            0.03831335367822597,
+            72.02338190884893,
+            2,
+            0.021760563501929044,
+        ),
+        (
+            0.053031818434147115,
+            124.13973214764198,
+            2,
+            0.02805834697234337,
+        ),
+        (4.173891365493222, 122.36947556764702, 2, 17.446476812151335),
+        (
+            -0.3676708167988985,
+            124.34003361887704,
+            2,
+            0.16044335163136386,
+        ),
+        (
+            -2.8799884113816585,
+            141.18057430384704,
+            2,
+            8.320836143118674,
+        ),
+        (-5.046854024755942, 26.26145189818871, 2, 25.483416038901815),
+        (2.374307667888341, 160.1870206416787, 2, 5.665106150012485),
+        (
+            -1.4775583102022798,
+            6.8676918070164925,
+            0,
+            2.186891226452483,
+        ),
+        (7.589166920837887, 546.042898658785, 1, 57.6361785486413),
+        (-2.925513188572069, 241.85580712556563, 0, 8.588749311237589),
+        (
+            -0.5048636049738738,
+            88.26274540367216,
+            2,
+            0.27696050998704663,
+        ),
+        (0.9856365555479942, 48.92224732378741, 2, 0.988613326579913),
+        (
+            -0.16502327176977344,
+            977.2762018590889,
+            2,
+            0.07663272876208832,
+        ),
+        (3.8406172539228534, 323.78571665794374, 0, 14.78375023823185),
+        (-2.206899842954789, 550.6884316918974, 2, 4.912237773372316),
+        (1.3964521419733313, 647.3923303880914, 2, 1.993977698819666),
+        (2.2400294492568005, 926.6162783194479, 0, 5.064401866032832),
+        (-9.13598300918038, 56.80164025773095, 2, 83.48450363106258),
+        (-5.916340272792091, 22.966564097670464, 1, 35.01390442656869),
+    ];
+    let trials = rows
+        .iter()
+        .enumerate()
+        .map(|(number, &(v1, v2, ci, value))| {
+            let mut params = Assignment::new();
+            params.insert("x1", ParamValue::F64(v1));
+            params.insert("x2", ParamValue::F64(v2));
+            params.insert("c", ParamValue::Cat(ci));
+            let dists = BTreeMap::from([
+                ("x1".to_owned(), x1.clone()),
+                ("x2".to_owned(), x2.clone()),
+                ("c".to_owned(), c.clone()),
+            ]);
+            complete(number as u64, params, dists, value)
+        })
+        .collect();
+
+    let raw = evaluate(&view_of(trials), 0, false).unwrap();
+    assert!(
+        (get(&raw, "x1") - 0.114_975_586_511_554_07).abs() < 1e-6,
+        "x1 = {}",
+        get(&raw, "x1")
+    );
+    assert!(
+        (get(&raw, "x2") - 0.016_798_203_565_856_446).abs() < 1e-6,
+        "x2 = {}",
+        get(&raw, "x2")
+    );
+    assert!(
+        (get(&raw, "c") - 0.002_048_000_000_000_000_3).abs() < 1e-6,
+        "c = {}",
+        get(&raw, "c")
+    );
+}
+
+// -------------------------------------------------------- 5. determinism
+
+/// The same trials evaluated twice produce bit-identical importances.
+#[test]
+fn is_deterministic() {
+    let (trials, _) = mixed_study(64, 20_240_724);
+    let view = view_of(trials);
+    let first = param_importances(&view, 0).unwrap();
+    let second = param_importances(&view, 0).unwrap();
+    assert_eq!(first, second);
+}
+
+// ---------------------------------------------------------- 6. edge cases
+
+/// Two or fewer trials cannot carve out a top set: every importance is 0.0.
+#[test]
+fn few_trials_are_all_zero() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let one = |number: u64, x: f64| {
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(x));
+        complete(
+            number,
+            params,
+            BTreeMap::from([("x".to_owned(), dist.clone())]),
+            x,
+        )
+    };
+
+    for count in 0..=2u64 {
+        let trials: Vec<FrozenTrial> = (0..count).map(|n| one(n, f64::from(n as u32))).collect();
+        let raw = param_importances(&view_of(trials), 0).unwrap();
+        // 0 trials -> no intersection -> empty; 1-2 trials -> the one param at 0.0.
+        if count == 0 {
+            assert!(raw.is_empty());
+        } else {
+            assert_eq!(raw, vec![("x".to_owned(), 0.0)]);
+        }
+    }
+}
+
+/// A single-valued parameter contributes exactly 0.0 and never crowds out a
+/// real one.
+#[test]
+fn single_valued_param_is_zero() {
+    let x = Distribution::float(0.0, 10.0).unwrap();
+    let pinned = Distribution::cat_labels(["only"]).unwrap(); // one choice -> single-valued
+    let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
+    let trials = xs
+        .iter()
+        .enumerate()
+        .map(|(number, &v)| {
+            let mut params = Assignment::new();
+            params.insert("x", ParamValue::F64(v));
+            params.insert("pinned", ParamValue::Cat(0));
+            let dists = BTreeMap::from([
+                ("x".to_owned(), x.clone()),
+                ("pinned".to_owned(), pinned.clone()),
+            ]);
+            complete(number as u64, params, dists, v)
+        })
+        .collect();
+
+    let raw = param_importances(&view_of(trials), 0).unwrap();
+    assert_eq!(get(&raw, "pinned"), 0.0);
+    assert!(
+        get(&raw, "x") > 0.0,
+        "the varying param carries the importance"
+    );
+}
+
+/// A define-by-run parameter present in only some trials is dropped from the
+/// intersection — handled without a panic, never mis-encoded.
+#[test]
+fn define_by_run_param_is_excluded_without_panic() {
+    let x = Distribution::float(0.0, 10.0).unwrap();
+    let extra = Distribution::float(0.0, 1.0).unwrap();
+    let xs = [0.1, 0.5, 0.9, 1.3, 2.0, 3.5, 5.0, 6.5, 8.0, 9.7];
+    let trials = xs
+        .iter()
+        .enumerate()
+        .map(|(number, &v)| {
+            let mut params = Assignment::new();
+            params.insert("x", ParamValue::F64(v));
+            let mut dists = BTreeMap::from([("x".to_owned(), x.clone())]);
+            // `extra` appears only in the even-numbered trials.
+            if number % 2 == 0 {
+                params.insert("extra", ParamValue::F64(v / 10.0));
+                dists.insert("extra".to_owned(), extra.clone());
+            }
+            complete(number as u64, params, dists, v)
+        })
+        .collect();
+
+    let raw = param_importances(&view_of(trials), 0).unwrap();
+    assert!(
+        raw.iter().all(|(name, _)| name == "x"),
+        "extra must be excluded: {raw:?}"
+    );
+    assert!(get(&raw, "x") > 0.0);
+}
+
+/// An out-of-range objective index is a typed error, not a panic.
+#[test]
+fn objective_out_of_range_errors() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let mut params = Assignment::new();
+    params.insert("x", ParamValue::F64(1.0));
+    let trial = complete(0, params, BTreeMap::from([("x".to_owned(), dist)]), 1.0);
+    let err = param_importances(&view_of(vec![trial]), 3).unwrap_err();
+    assert!(
+        matches!(err, atune_core::error::Error::OutOfRange { .. }),
+        "got {err:?}"
+    );
+}
+
+// ------------------------------------------ mixed-kind study generator
+
+/// A deterministic mixed-kind study: `x` linear float, `lr` log-float, `depth`
+/// integer, `opt` categorical. Returns the trials plus the categorical labels.
+///
+/// The objective is minimized and dominated by `x`, with the other parameters
+/// contributing progressively less, so the importances are non-degenerate.
+fn mixed_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3]) {
+    let x_dist = Distribution::float(-5.0, 5.0).unwrap();
+    let lr_dist = Distribution::float_log(1e-4, 1e-1).unwrap();
+    let depth_dist = Distribution::int(1, 12).unwrap();
+    let opts = ["adam", "sgd", "rmsprop"];
+    let opt_dist = Distribution::cat_labels(opts).unwrap();
+    let opt_bonus = [0.0, 0.3, 0.6];
+
+    let mut rng = SplitMix64::new(seed);
+    let ln_lo = 1e-4_f64.ln();
+    let ln_hi = 1e-1_f64.ln();
+
+    let trials = (0..n)
+        .map(|number| {
+            let x = rng.unit().mul_add(10.0, -5.0);
+            let lr = rng.unit().mul_add(ln_hi - ln_lo, ln_lo).exp();
+            let depth = 1 + (rng.unit() * 12.0).floor() as i64;
+            let depth = depth.clamp(1, 12);
+            let opt = ((rng.unit() * 3.0).floor() as usize).min(2);
+
+            let value = 0.1_f64.mul_add((lr.ln() + 7.0).powi(2), x.mul_add(x, 0.0))
+                + 0.05 * depth as f64
+                + opt_bonus[opt];
+
+            let mut params = Assignment::new();
+            params.insert("x", ParamValue::F64(x));
+            params.insert("lr", ParamValue::F64(lr));
+            params.insert("depth", ParamValue::I64(depth));
+            params.insert("opt", ParamValue::Cat(opt as u32));
+            let dists = BTreeMap::from([
+                ("x".to_owned(), x_dist.clone()),
+                ("lr".to_owned(), lr_dist.clone()),
+                ("depth".to_owned(), depth_dist.clone()),
+                ("opt".to_owned(), opt_dist.clone()),
+            ]);
+            complete(number, params, dists, value)
+        })
+        .collect();
+    (trials, opts)
+}
+
+/// A tiny deterministic PRNG (SplitMix64) — the study generator only needs
+/// reproducible, well-spread values, not statistical rigor.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A float in `[0, 1)` with 53 bits of resolution.
+    #[allow(clippy::cast_precision_loss, reason = "53-bit mantissa fill is exact")]
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+// ----------------------------------------- 4. live-Optuna cross-check
+
+/// `true` if `python3 -c "import optuna"` succeeds — the gate for the
+/// cross-check, matching the export round-trip's probe-and-skip.
+fn optuna_importable() -> bool {
+    std::process::Command::new("python3")
+        .args(["-c", "import optuna"])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// The strongest proof of faithfulness: on a freshly generated mixed-kind study,
+/// `atune`'s `param_importances` and Optuna's `PedAnovaImportanceEvaluator`
+/// (fed the *same* trials) must agree to 1e-6. Skipped, with a notice, when
+/// Optuna is not importable.
+#[test]
+fn cross_check_against_live_optuna() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    if !optuna_importable() {
+        eprintln!("skipping PED-ANOVA cross-check: `python3 -c import optuna` failed");
+        return;
+    }
+
+    let (trials, opts) = mixed_study(64, 0xA71E_5EED);
+
+    // Build the exchange document: parameter specs plus every trial, with the
+    // categorical value rendered as its label (Optuna keys categoricals by
+    // label; `atune` keys them by index — the same trials, both ways).
+    let mut trial_docs = Vec::new();
+    for trial in &trials {
+        let value = trial.values.as_ref().unwrap()[0];
+        let opt_index = trial.params.get("opt").unwrap().as_cat().unwrap() as usize;
+        trial_docs.push(serde_json::json!({
+            "value": value,
+            "params": {
+                "x": trial.params.get("x").unwrap().as_f64().unwrap(),
+                "lr": trial.params.get("lr").unwrap().as_f64().unwrap(),
+                "depth": trial.params.get("depth").unwrap().as_i64().unwrap(),
+                "opt": opts[opt_index],
+            }
+        }));
+    }
+    let doc = serde_json::json!({
+        "directions": ["MINIMIZE"],
+        "params": [
+            {"name": "x", "kind": "float", "low": -5.0, "high": 5.0, "log": false},
+            {"name": "lr", "kind": "float", "low": 1e-4, "high": 1e-1, "log": true},
+            {"name": "depth", "kind": "int", "low": 1, "high": 12, "log": false},
+            {"name": "opt", "kind": "cat", "choices": opts},
+        ],
+        "trials": trial_docs,
+    });
+
+    const SCRIPT: &str = r#"
+import optuna, json, sys
+optuna.logging.set_verbosity(optuna.logging.CRITICAL)
+from optuna.distributions import FloatDistribution, IntDistribution, CategoricalDistribution
+from optuna.trial import create_trial
+from optuna.importance import PedAnovaImportanceEvaluator
+
+data = json.load(sys.stdin)
+
+def make_dist(spec):
+    kind = spec["kind"]
+    if kind == "float":
+        return FloatDistribution(low=spec["low"], high=spec["high"], log=spec["log"])
+    if kind == "int":
+        return IntDistribution(low=spec["low"], high=spec["high"], log=spec.get("log", False))
+    if kind == "cat":
+        return CategoricalDistribution(choices=spec["choices"])
+    raise ValueError(kind)
+
+dists = {p["name"]: make_dist(p) for p in data["params"]}
+trials = [
+    create_trial(value=t["value"], params=t["params"],
+                 distributions={n: dists[n] for n in t["params"]})
+    for t in data["trials"]
+]
+study = optuna.create_study(direction=data["directions"][0].lower())
+study.add_trials(trials)
+imp = PedAnovaImportanceEvaluator().evaluate(study)
+print(json.dumps(dict(imp)))
+"#;
+
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(SCRIPT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3");
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(doc.to_string().as_bytes())
+        .expect("write study to python");
+    let output = child.wait_with_output().expect("wait for python");
+    assert!(
+        output.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let optuna_imp: BTreeMap<String, f64> =
+        serde_json::from_slice(&output.stdout).expect("optuna emitted JSON");
+
+    let atune_imp = param_importances(&view_of(trials), 0).unwrap();
+    eprintln!("atune : {atune_imp:?}");
+    eprintln!("optuna: {optuna_imp:?}");
+
+    assert_eq!(atune_imp.len(), optuna_imp.len(), "same parameter set");
+    for (name, atune_value) in &atune_imp {
+        let optuna_value = optuna_imp
+            .get(name)
+            .unwrap_or_else(|| panic!("optuna missing `{name}`"));
+        assert!(
+            (atune_value - optuna_value).abs() < 1e-6,
+            "`{name}`: atune {atune_value}, optuna {optuna_value}"
+        );
+    }
+}

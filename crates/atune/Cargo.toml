@@ -21,12 +21,41 @@ system = ["atune_core/system"]
 conformance = ["atune_core/conformance"]
 
 # ---------------------------------------------------------------------------
-# Reserved feature names. Each is a deliberate no-op today so that downstream
-# feature wiring can be written against the final names.
+# Optional, heavier-dependency features. Most now ship
+# (cmaes/sqlite/importance below, plus gp/pb2/carbs, optuna-compat/optuna-rdb/remote
+# further down); one remains a reserved no-op so downstream wiring can name the
+# final feature — `async`.
+# Every gated dependency stays OUT of `atune_core`, which must remain tiny and
+# `wasm32`-clean in every feature combination.
 # ---------------------------------------------------------------------------
-# In-house GP-EI sampler (pulls `faer` for Cholesky/eigendecomposition).
-# PB2 is its only dependent.
-gp = []
+# In-house GP-EI (logEI) sampler. A Matérn-5/2 Gaussian process over the
+# `[0, 1]^d` unit hypercube with a `faer` Cholesky and the numerically-stable
+# analytic Log Expected Improvement (Ament et al. 2023). Gated, and in the
+# facade rather than in `atune_core`, for the same reason `cmaes` is: `faer` is
+# the heaviest edge in the graph and `atune_core` must stay tiny and
+# `wasm32`-clean in EVERY feature combination. PB2
+# is its only dependent.
+gp = ["dep:faer", "dep:libm", "dep:rand", "dep:rand_chacha", "dep:serde"]
+# In-house PB2 — Population-Based Bandit: the first facade
+# `Scheduler`. A time-varying GP-bandit variant of PBT that replaces PBT's random
+# hyperparameter perturbation with the perturbation that maximizes a time-varying
+# GP-UCB acquisition, and emits `Decision::Fork`. It reuses the `gp` feature's
+# `faer` Cholesky for its bespoke time-varying GP (a temporal forgetting factor ×
+# the in-house Matérn-5/2 spatial kernel), so it `implies gp` and pulls NO new
+# dependency of its own — and, like every heavy-dep algorithm, lives in the
+# facade so `atune_core` never learns the word `faer`.
+pb2 = ["gp"]
+# In-house CARBS — Cost-Aware pareto-Regional Bayesian Search: a
+# cost-aware Bayesian-optimization facade `Sampler`. A CARBS study is
+# two-objective — `[<performance>, Minimize(cost)]` — and the sampler reads
+# performance and a user-returned cost scalar, fitting a performance GP, a
+# log-cost GP and a 1-D per-cost Pareto-baseline GP, then doing Gaussian-ball
+# local search around the cost-vs-performance frontier scored by EI over that
+# baseline. It reuses the `gp` feature's `faer` Cholesky / Matérn / logEI for all
+# three GPs, so it `implies gp` and pulls NO new dependency of its own — and, like
+# every heavy-dep algorithm, lives in the facade so `atune_core` never learns the
+# word `faer`.
+carbs = ["gp"]
 # In-house CMA-ES sampler. `faer` is the linalg floor: it does the
 # covariance eigendecomposition and nothing else. Gated because that dependency
 # tree is the heaviest thing in the graph and `atune_core` must stay tiny and
@@ -45,8 +74,16 @@ cmaes = ["dep:faer", "dep:rand", "dep:rand_chacha", "dep:serde"]
 # `atune_core` gates the same way. A `--no-default-features` (wasm) build never
 # sees it.
 sqlite = ["system", "dep:rusqlite", "dep:serde", "dep:serde_json"]
-# fANOVA hyperparameter-importance analysis.
-fanova = []
+# In-house PED-ANOVA hyperparameter-importance analysis: the
+# `atune::importance` module, computing closed-form, deterministic importances
+# over completed trials. It lives in the facade, not `atune_core`, only because
+# it wants a high-accuracy `erf`; `libm` supplies it (a Rust port of the same
+# FDLIBM routine C's `math.erf` reduces to, which is what makes the importances
+# match Optuna's `PedAnovaImportanceEvaluator` to floating-point precision).
+# `libm` is pure Rust with no further edges and is pulled in only by this
+# feature, so a default or `--no-default-features` build never compiles it and
+# `atune_core` never learns the word.
+importance = ["dep:libm"]
 # Tokio adapter wrapping ask/tell for async objectives (not yet scheduled).
 async = []
 
@@ -88,13 +125,22 @@ atune_derive.workspace = true
 # ever. `default-features = false` deliberately drops `rayon` (a parallel
 # reduction would make the eigendecomposition's rounding thread-count
 # dependent, and CMA-ES state must be reproducible), `npy`, `sparse-linalg` and
-# `rand`. Only the `cmaes` feature pulls it.
+# `rand`. The `cmaes` (eigendecomposition) and `gp` (Cholesky) features pull it.
 faer = { version = "0.24.4", optional = true, default-features = false }
-# The pinned RNG for the CMA-ES offspring draws (the determinism contract).
-# Same workspace pins `atune_core` uses; `cmaes`-gated.
+# The high-accuracy `erf`/`erfc` behind the in-house PED-ANOVA `importance`
+# feature and the GP-EI `gp` feature (logEI's `Φ`/`erfcx` are built on `erfc`): a
+# pure-Rust port of the FreeBSD/SunPro `s_erf.c` FDLIBM routine (sub-ULP, the
+# same algorithm C's `math.erf` uses), with no dependencies of its own. Already
+# in the lock as a transitive dependency, so this edge adds no new crate to the
+# resolved graph; `importance`/`gp`-gated, so a default build never compiles it.
+libm = { version = "0.2", optional = true }
+# The pinned RNG for the CMA-ES offspring draws and the GP-EI acquisition
+# candidate set (the determinism contract). Same workspace pins
+# `atune_core` uses; `cmaes`/`gp`-gated.
 rand = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }
-# `#[derive(Serialize, Deserialize)]` on the CMA-ES state blob.
+# `#[derive(Serialize, Deserialize)]` on the CMA-ES state blob and the GP-EI
+# configuration.
 serde = { workspace = true, optional = true }
 # The `optuna-compat` export writer (float rendering + its tests) and the
 # `sqlite` backend (study configurations, per-trial distributions and state

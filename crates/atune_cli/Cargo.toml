@@ -25,12 +25,14 @@ doc = false
 # the OS facilities, plus the Optuna interop — `optuna-compat` for the
 # journal-file export/import writers and `optuna-rdb` (which implies `sqlite`) for
 # `atune export --optuna-rdb`, the Optuna RDB-sqlite database writer — and
-# `remote` for `atune serve` + the `atune://` storage spec.
+# `remote` for `atune serve` + the `atune://` storage spec. `importance`
+# powers `atune importance` and the report's importance section.
 atune = { workspace = true, features = [
     "system",
     "optuna-compat",
     "optuna-rdb",
     "remote",
+    "importance",
 ] }
 # Argument parsing. `derive` gives the declarative `#[derive(Parser)]` surface;
 # the crate is host-only (a CLI never targets `wasm32`), so it does not touch

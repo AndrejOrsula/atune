@@ -1,0 +1,906 @@
+//! GP-EI — the in-house Gaussian-process sampler with log expected improvement.
+//!
+//! GP-EI is the classical model-based optimizer: it fits a **Gaussian process**
+//! to the trials seen so far and proposes the point that maximizes an
+//! **acquisition function** over that posterior. Where [`Tpe`](crate::Tpe) models
+//! a density ratio and [`Cmaes`](crate::cmaes::Cmaes) evolves a search
+//! distribution, GP-EI models the objective *surface itself* — a posterior mean
+//! and a calibrated posterior variance at every point — and trades exploitation
+//! (low mean) against exploration (high variance) analytically.
+//!
+//! # Where it lives, and why
+//!
+//! In the **facade**, behind the `gp` feature — not in `atune_core` — exactly as
+//! [`Cmaes`](crate::cmaes::Cmaes) is. The Cholesky
+//! factorization pulls [`faer`], the heaviest edge in the graph, so keeping GP-EI
+//! here is what lets `atune_core` stay tiny and `wasm32`-green in **every**
+//! feature combination — the wasm gate
+//! (`cargo check -p atune_core --target wasm32-unknown-unknown
+//! --no-default-features`) holds by construction rather than by inspection. All
+//! `faer` use is isolated in the `linalg` submodule.
+//!
+//! # The Gaussian process, precisely
+//!
+//! Everything happens in the transform layer's **unit hypercube** `[0, 1]^d`
+//! (as [`Cmaes`](crate::cmaes::Cmaes) and [`Dehb`](crate::Dehb) do): every
+//! parameter — float, log-float, int, categorical, boolean — is mapped there
+//! with [`Distribution::to_unit`], so **one Matérn kernel covers every kind**,
+//! and the acquisition winner is mapped back with
+//! [`Distribution::from_unit`], always landing on a legal support point.
+//!
+//! - **Kernel** — the Matérn-5/2 ([`Matern52`]) covariance
+//!   `k(r) = σ_f²·(1 + √5·r/ℓ + 5r²/(3ℓ²))·exp(−√5·r/ℓ)` over the Euclidean
+//!   distance `r = ‖x − x'‖` in unit space, with a single shared lengthscale `ℓ`
+//!   (isotropic; ARD is a later refinement).
+//! - **Heuristic hyperparameters (v1)** — no marginal-likelihood fitting (that is
+//! ****, and the split is deliberate. The objective is
+//!   **standardized** (subtract the mean, divide by the standard deviation) so the
+//!   GP sees zero-mean unit-variance targets; the lengthscale `ℓ` is the **median
+//!   pairwise distance** of the training inputs (the median heuristic, with the
+//!   degenerate 0-/1-point and all-coincident cases guarded); the signal variance
+//!   `σ_f²` is `1` (the variance of the standardized targets by construction); and
+//!   the noise `σ_n²` is a small fixed `1e-6·σ_f²` jitter. Every step is a closed
+//!   form, so the fit is **fully deterministic** — no optimizer, no seed.
+//! - **Posterior** — form `K = k(X, X) + σ_n²·I`, take its Cholesky
+//!   `K = L·Lᵀ` (increasing the jitter and retrying on a non-PD failure, the
+//!   standard GP robustness step), and answer
+//!   `μ(x*) = k(x*, X)·α` with `α = K⁻¹·y`, and
+//!   `σ²(x*) = k(x*, x*) − vᵀv` with `v = L⁻¹·k(x*, X)`. The posterior mean is
+//!   un-standardized back into the objective's own units.
+//!
+//! # logEI — the numerically-stable acquisition (the mandate)
+//!
+//! GP-EI maximizes **Log Expected Improvement**, not Expected Improvement, from
+//! day one. `EI = σ·(φ(u) + u·Φ(u))` and its gradient underflow to **exactly
+//! zero** for `u ≲ −10` — the low-improvement regions that dominate a real search
+//! at scale — so a naive `ln(EI)` hands the acquisition optimizer `−∞` with no
+//! gradient exactly where it needs one. The stable analytic form (Ament et al.
+//! 2023, `BoTorch`'s default) computes `log EI = ln σ + log_h(u)` with a
+//! three-branch `log_h` and an in-house [`erfcx`] (the one special function
+//! neither `std` nor `libm` provides). See [`log_h`] for the branches and the
+//! identities.
+//!
+//! # Acquisition optimization (deterministic)
+//!
+//! logEI is maximized over `[0, 1]^d` by a **seeded** candidate search: a
+//! [`ChaCha8Rng`] keyed on the trial's
+//! [`sampler_seed`](atune_core::trial::TrialMeta::sampler_seed) (never ambient
+//! entropy) draws a candidate set, the incumbent best point is
+//! added, logEI is evaluated at each, and the winner is polished with a few
+//! rounds of deterministic coordinate refinement. Below the GP's **warmup floor**
+//! (too few trials to fit — `max(`[`MIN_WARMUP`]`, 2·d)` by default), the sampler
+//! falls back to the space-filling quasi-random [`Qmc`] draw, exactly as
+//! [`Tpe`](crate::Tpe) starts on random draws before its density model has data.
+//!
+//! # Determinism
+//!
+//! GP-EI is **stateless-by-recomputation**, like [`Tpe`](crate::Tpe): it keeps no
+//! hidden mutable state, recomputes the whole GP from the [`StudyView`]'s
+//! completed trials on every decision, and [`state`](Sampler::state) returns
+//! `None`. It is therefore **history-dependent** — what it samples depends on
+//! which trials have *completed* — so it does **not** get trial-number determinism
+//! under parallelism. It gets
+//!
+//! - **single-worker + fixed seed → fully reproducible** (tested), and
+//! - **parallel → replayable, not pre-determined**.
+//!
+//! The only randomness is the acquisition candidate set, and it is seeded from
+//! the trial seed, so a resume reproduces it bit for bit. v1's heuristic
+//! hyperparameters keep even the fit deterministic; the MLE must seed its
+//! multi-start the same way.
+//!
+//! # Single-objective, and the mixed-space stance
+//!
+//! Expected Improvement is a scalar acquisition, so GP-EI targets a
+//! **single-objective** study; a multi-objective study (or a define-by-run study
+//! with no declared space, or a study still under its warmup floor) falls back to
+//! the [`Qmc`] draw rather than pretending EI is defined. Unlike
+//! [`Cmaes`](crate::cmaes::Cmaes), GP-EI drives **every** parameter kind through
+//! the one unit-space kernel; a categorical or integer axis is modeled as its
+//! unit encoding and the winner snapped back through
+//! [`from_unit`](Distribution::from_unit), which is a coarse but honest v1 (a
+//! kind-aware kernel is future work).
+//!
+//! [`Distribution::to_unit`]: atune_core::space::Distribution::to_unit
+//! [`Distribution::from_unit`]: atune_core::space::Distribution::from_unit
+//! [`from_unit`]: atune_core::space::Distribution::from_unit
+//! [`ChaCha8Rng`]: rand_chacha::ChaCha8Rng
+
+mod erfcx;
+mod kernel;
+// `pub(crate)` (not `pub`) so the sibling `pb2` facade scheduler can reuse the
+// `faer` Cholesky (`factor`/`solve`/`solve_lower`/`log_det`) for its own
+// time-varying GP without re-implementing it — the public API is unchanged.
+pub(crate) mod linalg;
+mod logei;
+mod mle;
+
+pub use erfcx::{ASYMPTOTIC_THRESHOLD, erfcx};
+pub use kernel::{Matern52, SQRT5, euclidean_distance, matern52, matern52_dlengthscale};
+pub use logei::{
+    HALF_LN_2PI, HALF_LN_PI_2, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_pdf, log1mexp,
+    std_normal_cdf,
+};
+pub use mle::HyperFit;
+
+use atune_core::error::{Error, Result};
+use atune_core::sampler::{Qmc, Random, Sampler, SamplerState};
+use atune_core::seed::{rng_from_seed, seed_for_name};
+use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+use atune_core::study::{Direction, StudyView};
+use atune_core::trial::{FrozenTrial, TrialMeta};
+use kernel::Matern52 as Kernel;
+use linalg::Cholesky;
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+
+/// The default number of random acquisition candidates evaluated per trial.
+pub const DEFAULT_CANDIDATES: usize = 512;
+
+/// The default number of deterministic coordinate-refinement rounds applied to
+/// the best candidate.
+pub const DEFAULT_REFINEMENT_ROUNDS: usize = 8;
+
+/// The smallest warmup floor: below this many completed trials the GP is not fit
+/// and the sampler draws from [`Qmc`] instead.
+///
+/// The default floor is `max(MIN_WARMUP, 2·d)`; this constant is its lower bound,
+/// so a 1-D study still collects a handful of space-filling points before the GP
+/// takes over.
+pub const MIN_WARMUP: usize = 5;
+
+/// The largest acquisition candidate set [`GpEi::with_candidates`] accepts.
+pub const MAX_CANDIDATES: usize = 8192;
+
+/// The largest number of refinement rounds [`GpEi::with_refinement_rounds`]
+/// accepts.
+pub const MAX_REFINEMENT_ROUNDS: usize = 64;
+
+/// The largest number of completed trials the GP is fit on.
+///
+/// The Cholesky is `O(n³)` in the training-set size, so an unbounded study would
+/// make each suggestion pathologically slow and size an `O(n²)` covariance
+/// allocation by the trial count. Above the cap the **most
+/// recent** [`MAX_TRAIN`] completed trials are used — an unbiased sliding window,
+/// not the best-`n` (which would starve exploration).
+pub const MAX_TRAIN: usize = 512;
+
+/// The signal variance `σ_f²` after standardization (the variance of zero-mean
+/// unit-variance targets is `1` by construction).
+///
+/// Crate-visible so the [`mle`] fitter can pin the heuristic multi-start to the
+/// exact same `σ_f²` [`Gp::fit`] uses (the monotonic guarantee).
+pub(crate) const SIGNAL_VARIANCE: f64 = 1.0;
+
+/// The noise `σ_n²` as a fraction of `σ_f²` — a small fixed jitter.
+///
+/// Crate-visible for the same reason as [`SIGNAL_VARIANCE`].
+pub(crate) const NOISE_FRACTION: f64 = 1e-6;
+
+/// The lengthscale used when the median heuristic is degenerate (a single point,
+/// or all inputs coincident).
+const DEFAULT_LENGTHSCALE: f64 = 1.0;
+
+/// The smallest lengthscale the median heuristic may return before falling back
+/// to [`DEFAULT_LENGTHSCALE`].
+const LENGTHSCALE_FLOOR: f64 = 1e-6;
+
+/// The smallest target standard deviation treated as non-degenerate; below it the
+/// surface is flat and standardization uses `1.0` (the GP then explores).
+const STD_FLOOR: f64 = 1e-12;
+
+/// The initial half-width of the coordinate-refinement search, in unit
+/// coordinates; halved each round.
+const INITIAL_REFINE_STEP: f64 = 0.2;
+
+/// The named stream the acquisition RNG is derived on (never shared with the
+/// objective or any other consumer).
+const ACQ_STREAM: &str = "gp-ei-acquisition";
+
+/// The default warmup floor for a `d`-dimensional space: `max(`[`MIN_WARMUP`]`, 2·d)`.
+fn default_warmup(dim: usize) -> usize {
+    dim.saturating_mul(2).max(MIN_WARMUP)
+}
+
+/// `n` as an `f64`, without a lossy `as` cast (`n` is capped at [`MAX_TRAIN`]).
+fn count_as_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The dot product of two equal-length vectors (the shorter length if they
+/// differ, which the callers never let happen).
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// The median of the pairwise Euclidean distances of the training inputs — the
+/// median-heuristic lengthscale.
+///
+/// `None` when there are fewer than two points (no pairs to measure).
+fn median_pairwise_distance(inputs: &[Vec<f64>]) -> Option<f64> {
+    let n = inputs.len();
+    if n < 2 {
+        return None;
+    }
+    let mut distances = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
+    for (i, xi) in inputs.iter().enumerate() {
+        for xj in inputs.iter().skip(i + 1) {
+            distances.push(euclidean_distance(xi, xj));
+        }
+    }
+    if distances.is_empty() {
+        return None;
+    }
+    distances.sort_by(f64::total_cmp);
+    let mid = distances.len() / 2;
+    if distances.len() % 2 == 1 {
+        distances.get(mid).copied()
+    } else {
+        let lower = distances.get(mid.saturating_sub(1)).copied()?;
+        let upper = distances.get(mid).copied()?;
+        Some(f64::midpoint(lower, upper))
+    }
+}
+
+/// Standardizes `targets` to zero mean and unit variance, returning
+/// `(mean, std, standardized)`.
+///
+/// A degenerate (flat, or non-finite) spread falls back to a `std` of `1.0` so a
+/// flat surface standardizes to zeros rather than dividing by zero. This is the
+/// exact transform [`Gp::fit`] and [`Gp::fit_mle`] share, extracted so the two
+/// cannot drift apart.
+fn standardize(targets: &[f64]) -> (f64, f64, Vec<f64>) {
+    let n = targets.len();
+    let mean = targets.iter().sum::<f64>() / count_as_f64(n);
+    let variance = targets
+        .iter()
+        .map(|t| {
+            let centered = t - mean;
+            centered * centered
+        })
+        .sum::<f64>()
+        / count_as_f64(n);
+    let raw_std = variance.sqrt();
+    let std = if raw_std.is_finite() && raw_std > STD_FLOOR {
+        raw_std
+    } else {
+        1.0
+    };
+    let standardized: Vec<f64> = targets.iter().map(|t| (t - mean) / std).collect();
+    (mean, std, standardized)
+}
+
+/// The median-heuristic lengthscale of `inputs`, with the degenerate case
+/// (fewer than two points, all coincident, or a non-finite median) falling back
+/// to [`DEFAULT_LENGTHSCALE`]. Shared by [`Gp::fit`] and [`Gp::fit_mle`] so the
+/// MLE's heuristic multi-start matches [`Gp::fit`] exactly.
+fn heuristic_lengthscale(inputs: &[Vec<f64>]) -> f64 {
+    median_pairwise_distance(inputs)
+        .filter(|l| l.is_finite() && *l > LENGTHSCALE_FLOOR)
+        .unwrap_or(DEFAULT_LENGTHSCALE)
+}
+
+/// A fitted Gaussian process over the unit hypercube: a posterior mean and
+/// variance at any point, and the logEI acquisition over it.
+///
+/// This is the model behind [`GpEi`], exposed so the posterior can be inspected
+/// and pinned by an exact golden ([`Gp::with_hyperparameters`]) and so the
+/// marginal-likelihood fitting has a seam to plug into. Construct it either with
+/// the v1 heuristic hyperparameters ([`Gp::fit`]) or with explicit ones
+/// ([`Gp::with_hyperparameters`]). See the [module documentation](self) for the
+/// kernel and the posterior equations.
+#[derive(Debug)]
+pub struct Gp {
+    /// The training inputs, in unit space (one row per completed trial).
+    inputs: Vec<Vec<f64>>,
+    /// The (standardized) training targets, one per input.
+    targets: Vec<f64>,
+    /// The Matérn-5/2 kernel with its fixed hyperparameters.
+    kernel: Kernel,
+    /// The observation noise `σ_n²`.
+    noise_variance: f64,
+    /// The Cholesky factor of `K = k(X, X) + σ_n²·I`.
+    chol: Cholesky,
+    /// `α = K⁻¹·y`, the posterior weight vector.
+    alpha: Vec<f64>,
+    /// The mean subtracted during standardization (added back on un-standardize).
+    target_mean: f64,
+    /// The standard deviation divided out during standardization.
+    target_std: f64,
+    /// The input dimension.
+    dim: usize,
+}
+
+impl Gp {
+    /// Fits a GP with the **v1 heuristic hyperparameters** — standardized targets,
+    /// a median-heuristic lengthscale, `σ_f² = 1` and `σ_n² = 1e-6` — over the
+    /// given unit-space `inputs` and objective `targets`.
+    ///
+    /// Fully deterministic: every hyperparameter is a closed form of the data.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
+    /// length, or its covariance cannot be made positive definite even after the
+    /// jitter escalation.
+    pub fn fit(inputs: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
+        let n = targets.len();
+        if n == 0 {
+            return Err(Error::Sampler(
+                "gp fit needs at least one observation".into(),
+            ));
+        }
+        let (mean, std, standardized) = standardize(targets);
+        let lengthscale = heuristic_lengthscale(inputs);
+        Self::build(
+            inputs.to_vec(),
+            standardized,
+            Kernel::new(lengthscale, SIGNAL_VARIANCE),
+            NOISE_FRACTION * SIGNAL_VARIANCE,
+            mean,
+            std,
+        )
+    }
+
+    /// Fits a GP with **marginal-likelihood-optimized** hyperparameters:
+    /// standardizes exactly as [`Gp::fit`] does, then chooses `(ℓ, σ_f², σ_n²)`
+    /// by maximizing the log marginal likelihood of the standardized data with a
+    /// seeded multi-start (`mle::fit_hyperparameters`), and builds the posterior
+    /// with them.
+    ///
+    /// `seed` is the trial's sampler seed; the fit is fully deterministic in
+    /// `(inputs, targets, seed)`. Because the
+    /// multi-start always includes — and floors the search at — the exact
+    /// median-heuristic point, the fitted hyperparameters never score a *lower*
+    /// marginal likelihood than [`Gp::fit`]'s.
+    ///
+    /// # Errors
+    ///
+    /// Never fails where [`Gp::fit`] would succeed: on a degenerate covariance it
+    /// falls back to the heuristic [`Gp::fit`] rather than returning an error,
+    /// and only propagates [`Error::Sampler`] when even that cannot fit (an empty
+    /// or mismatched `inputs`/`targets`).
+    pub fn fit_mle(inputs: &[Vec<f64>], targets: &[f64], seed: u64) -> Result<Self> {
+        let n = targets.len();
+        if n == 0 {
+            return Err(Error::Sampler(
+                "gp fit needs at least one observation".into(),
+            ));
+        }
+        let (mean, std, standardized) = standardize(targets);
+        let median = heuristic_lengthscale(inputs);
+        let hyper = mle::fit_hyperparameters(inputs, &standardized, median, seed);
+        Self::build(
+            inputs.to_vec(),
+            standardized,
+            Kernel::new(hyper.lengthscale, hyper.signal_variance),
+            hyper.noise_variance,
+            mean,
+            std,
+        )
+        // A pathological fit must never fail a trial: fall back to the heuristic
+        // (which escalates jitter of its own), exactly as the sampler would.
+        .or_else(|_| Self::fit(inputs, targets))
+    }
+
+    /// Fits a GP with **explicit** hyperparameters and **no** standardization —
+    /// the targets are the GP's targets verbatim, so the posterior is returned in
+    /// the same units.
+    ///
+    /// This is the "bypass the median heuristic" entry the exact posterior golden
+    /// pins, and the seam the fitted
+    /// hyperparameters plug into.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
+    /// length, or its covariance cannot be made positive definite even after the
+    /// jitter escalation.
+    pub fn with_hyperparameters(
+        inputs: &[Vec<f64>],
+        targets: &[f64],
+        lengthscale: f64,
+        signal_variance: f64,
+        noise_variance: f64,
+    ) -> Result<Self> {
+        Self::build(
+            inputs.to_vec(),
+            targets.to_vec(),
+            Kernel::new(lengthscale, signal_variance),
+            noise_variance,
+            0.0,
+            1.0,
+        )
+    }
+
+    /// The shared construction: build `K`, factor it, solve for `α`.
+    fn build(
+        inputs: Vec<Vec<f64>>,
+        targets: Vec<f64>,
+        kernel: Kernel,
+        noise_variance: f64,
+        target_mean: f64,
+        target_std: f64,
+    ) -> Result<Self> {
+        let n = inputs.len();
+        if n == 0 {
+            return Err(Error::Sampler(
+                "gp needs at least one training point".into(),
+            ));
+        }
+        if targets.len() != n {
+            return Err(Error::Sampler(
+                "gp inputs and targets disagree in length".into(),
+            ));
+        }
+        let dim = inputs.first().map_or(0, Vec::len);
+        let mut covariance = vec![0.0; n.saturating_mul(n)];
+        for (i, xi) in inputs.iter().enumerate() {
+            for (j, xj) in inputs.iter().enumerate() {
+                let mut entry = kernel.eval(xi, xj);
+                if i == j {
+                    entry += noise_variance;
+                }
+                if let Some(slot) = covariance.get_mut(i * n + j) {
+                    *slot = entry;
+                }
+            }
+        }
+        let chol = Cholesky::factor(&covariance, n, 0.0).ok_or_else(|| {
+            Error::Sampler("gp covariance is not positive definite even after jitter".into())
+        })?;
+        let alpha = chol.solve(&targets);
+        Ok(Self {
+            inputs,
+            targets,
+            kernel,
+            noise_variance,
+            chol,
+            alpha,
+            target_mean,
+            target_std,
+            dim,
+        })
+    }
+
+    /// The posterior mean and variance at unit-space point `x`, in the
+    /// **objective's own units** (the standardization is undone).
+    ///
+    /// The variance is clamped at `0` — a rounding error near a training point can
+    /// make the raw `k(x*, x*) − vᵀv` marginally negative.
+    #[must_use]
+    pub fn posterior(&self, x: &[f64]) -> (f64, f64) {
+        let (mean, variance) = self.posterior_standardized(x);
+        (
+            mean.mul_add(self.target_std, self.target_mean),
+            variance * self.target_std * self.target_std,
+        )
+    }
+
+    /// The posterior mean and variance in **standardized** space (zero-mean,
+    /// unit-variance targets) — the space the acquisition works in.
+    fn posterior_standardized(&self, x: &[f64]) -> (f64, f64) {
+        let cross: Vec<f64> = self
+            .inputs
+            .iter()
+            .map(|xi| self.kernel.eval(x, xi))
+            .collect();
+        let mean = dot(&cross, &self.alpha);
+        let whitened = self.chol.solve_lower(&cross);
+        let variance = (self.kernel.signal_variance() - dot(&whitened, &whitened)).max(0.0);
+        (mean, variance)
+    }
+
+    /// The logEI acquisition at unit-space point `x`, against the best observed
+    /// (standardized) target, directed by `direction`.
+    #[must_use]
+    pub fn log_ei(&self, x: &[f64], direction: Direction) -> f64 {
+        let (mean, variance) = self.posterior_standardized(x);
+        log_ei(
+            mean,
+            variance.sqrt(),
+            self.best_target(direction),
+            direction,
+        )
+    }
+
+    /// The best observed (standardized) target for `direction`.
+    fn best_target(&self, direction: Direction) -> f64 {
+        match direction {
+            Direction::Minimize => self.targets.iter().copied().fold(f64::INFINITY, f64::min),
+            Direction::Maximize => self
+                .targets
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+
+    /// The unit-space input of the best observed trial, the incumbent seed for
+    /// the acquisition search.
+    fn best_input(&self, direction: Direction) -> Option<Vec<f64>> {
+        let mut best: Option<(usize, f64)> = None;
+        for (index, &target) in self.targets.iter().enumerate() {
+            let better = match (best, direction) {
+                (None, _) => true,
+                (Some((_, incumbent)), Direction::Minimize) => target < incumbent,
+                (Some((_, incumbent)), Direction::Maximize) => target > incumbent,
+            };
+            if better {
+                best = Some((index, target));
+            }
+        }
+        best.and_then(|(index, _)| self.inputs.get(index).cloned())
+    }
+
+    /// The number of training points.
+    #[must_use]
+    pub fn n_train(&self) -> usize {
+        self.inputs.len()
+    }
+
+    /// The input dimension.
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// The kernel lengthscale `ℓ`.
+    #[must_use]
+    pub const fn lengthscale(&self) -> f64 {
+        self.kernel.lengthscale()
+    }
+
+    /// The kernel signal variance `σ_f²`.
+    #[must_use]
+    pub const fn signal_variance(&self) -> f64 {
+        self.kernel.signal_variance()
+    }
+
+    /// The observation noise `σ_n²`.
+    #[must_use]
+    pub const fn noise_variance(&self) -> f64 {
+        self.noise_variance
+    }
+
+    /// The diagonal jitter the Cholesky needed (`0.0` on a well-conditioned `K`).
+    #[must_use]
+    pub fn jitter(&self) -> f64 {
+        self.chol.jitter()
+    }
+}
+
+/// The Gaussian-process sampler with the numerically-stable logEI acquisition.
+///
+/// A **stateless-by-recomputation** [`Sampler`]: it refits the GP from the
+/// study's completed trials on every decision and persists nothing
+/// ([`state`](Sampler::state) is `None`). See the [module documentation](self)
+/// for the model, the heuristic hyperparameters, the acquisition and the
+/// determinism statement.
+///
+/// ```
+/// use atune::sampler::GpEi;
+///
+/// let gp = GpEi::new().with_candidates(1024).with_refinement_rounds(6);
+/// assert_eq!(gp.candidates(), 1024);
+/// assert_eq!(gp.refinement_rounds(), 6);
+/// ```
+#[derive(Debug, Clone)]
+pub struct GpEi {
+    /// The immutable configuration.
+    config: Config,
+}
+
+/// The knobs a caller may set before the search starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Config {
+    /// The number of random acquisition candidates evaluated per trial.
+    candidates: usize,
+    /// The number of deterministic coordinate-refinement rounds.
+    refinement_rounds: usize,
+    /// An explicit warmup floor, or `None` for `max(MIN_WARMUP, 2·d)`.
+    warmup: Option<usize>,
+    /// Where the GP hyperparameters come from — MLE (default) or the
+    /// median heuristic.
+    hyper_fit: HyperFit,
+}
+
+impl Default for GpEi {
+    /// [`GpEi::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpEi {
+    /// A GP-EI sampler with the standard defaults ([`DEFAULT_CANDIDATES`],
+    /// [`DEFAULT_REFINEMENT_ROUNDS`], and the `max(`[`MIN_WARMUP`]`, 2·d)` warmup
+    /// floor).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            config: Config {
+                candidates: DEFAULT_CANDIDATES,
+                refinement_rounds: DEFAULT_REFINEMENT_ROUNDS,
+                warmup: None,
+                hyper_fit: HyperFit::Mle,
+            },
+        }
+    }
+
+    /// Sets the number of random acquisition candidates, clamped to
+    /// `1..=`[`MAX_CANDIDATES`].
+    #[must_use]
+    pub const fn with_candidates(mut self, candidates: usize) -> Self {
+        self.config.candidates = if candidates < 1 {
+            1
+        } else if candidates > MAX_CANDIDATES {
+            MAX_CANDIDATES
+        } else {
+            candidates
+        };
+        self
+    }
+
+    /// Sets the number of deterministic refinement rounds, clamped to
+    /// `0..=`[`MAX_REFINEMENT_ROUNDS`].
+    #[must_use]
+    pub const fn with_refinement_rounds(mut self, rounds: usize) -> Self {
+        self.config.refinement_rounds = if rounds > MAX_REFINEMENT_ROUNDS {
+            MAX_REFINEMENT_ROUNDS
+        } else {
+            rounds
+        };
+        self
+    }
+
+    /// Overrides the warmup floor: below this many completed trials the sampler
+    /// draws from [`Qmc`] rather than fitting a GP. At least `2` (a GP needs two
+    /// points for the median heuristic).
+    #[must_use]
+    pub const fn with_warmup(mut self, warmup: usize) -> Self {
+        self.config.warmup = Some(if warmup < 2 { 2 } else { warmup });
+        self
+    }
+
+    /// Selects the GP hyperparameter source: [`HyperFit::Mle`] (the default —
+    /// marginal-likelihood fitting) or [`HyperFit::MedianHeuristic`] (the
+    /// exact closed-form heuristics, kept for A/B comparison and as the
+    /// fitter's own fallback).
+    #[must_use]
+    pub const fn with_hyperparameter_fit(mut self, hyper_fit: HyperFit) -> Self {
+        self.config.hyper_fit = hyper_fit;
+        self
+    }
+
+    /// The configured hyperparameter source.
+    #[must_use]
+    pub const fn hyperparameter_fit(&self) -> HyperFit {
+        self.config.hyper_fit
+    }
+
+    /// The configured number of acquisition candidates.
+    #[must_use]
+    pub const fn candidates(&self) -> usize {
+        self.config.candidates
+    }
+
+    /// The configured number of refinement rounds.
+    #[must_use]
+    pub const fn refinement_rounds(&self) -> usize {
+        self.config.refinement_rounds
+    }
+
+    /// The warmup floor for a `d`-dimensional space (the explicit override, or
+    /// `max(`[`MIN_WARMUP`]`, 2·d)`).
+    #[must_use]
+    pub fn warmup(&self, dim: usize) -> usize {
+        self.config.warmup.unwrap_or_else(|| default_warmup(dim))
+    }
+
+    /// Maximizes logEI over `[0, 1]^d`: a seeded random candidate set plus the
+    /// incumbent, followed by deterministic coordinate refinement.
+    fn maximize_acquisition(
+        &self,
+        gp: &Gp,
+        dim: usize,
+        direction: Direction,
+        seed: u64,
+    ) -> Vec<f64> {
+        let mut rng = rng_from_seed(seed_for_name(seed, ACQ_STREAM));
+        let mut best_x = gp.best_input(direction).unwrap_or_else(|| vec![0.5; dim]);
+        let mut best_acq = gp.log_ei(&best_x, direction);
+
+        for _ in 0..self.config.candidates {
+            let candidate: Vec<f64> = (0..dim).map(|_| rng.random::<f64>()).collect();
+            let acq = gp.log_ei(&candidate, direction);
+            if acq > best_acq {
+                best_acq = acq;
+                best_x = candidate;
+            }
+        }
+
+        // Deterministic coordinate refinement: shrink the step each round, try
+        // ±step on each axis, keep any improvement. No randomness, so a resume
+        // reproduces it exactly.
+        let mut step = INITIAL_REFINE_STEP;
+        for _ in 0..self.config.refinement_rounds {
+            for axis in 0..dim {
+                for &delta in &[step, -step] {
+                    let mut candidate = best_x.clone();
+                    if let Some(slot) = candidate.get_mut(axis) {
+                        *slot = (*slot + delta).clamp(0.0, 1.0);
+                    }
+                    let acq = gp.log_ei(&candidate, direction);
+                    if acq > best_acq {
+                        best_acq = acq;
+                        best_x = candidate;
+                    }
+                }
+            }
+            step *= 0.5;
+        }
+        best_x
+    }
+}
+
+/// The space-filling fallback used below the warmup floor and for any study
+/// GP-EI does not model (multi-objective, define-by-run): the deterministic
+/// [`Qmc`] draw.
+fn warmup_draw(study: &StudyView, trial: &TrialMeta, space: &SpaceSchema) -> Result<Assignment> {
+    Qmc::new().sample_relative(study, trial, space)
+}
+
+/// Collects the completed trials as `(unit-space input, objective)` training
+/// pairs, keeping only trials that recorded every declared parameter with a
+/// finite objective, capped at the most recent [`MAX_TRAIN`].
+fn training_data(study: &StudyView, space: &SpaceSchema) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let mut inputs: Vec<Vec<f64>> = Vec::new();
+    let mut targets: Vec<f64> = Vec::new();
+    for trial in study.completed() {
+        let Some(value) = trial.single_objective_value() else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        let mut point = Vec::with_capacity(space.len());
+        let mut complete = true;
+        for spec in space {
+            let Some(recorded) = trial.params.get(spec.name()) else {
+                complete = false;
+                break;
+            };
+            let Ok(coord) = spec.distribution().to_unit(recorded) else {
+                complete = false;
+                break;
+            };
+            point.push(coord);
+        }
+        if complete {
+            inputs.push(point);
+            targets.push(value);
+        }
+    }
+    if inputs.len() > MAX_TRAIN {
+        let drop = inputs.len() - MAX_TRAIN;
+        inputs.drain(0..drop);
+        targets.drain(0..drop);
+    }
+    (inputs, targets)
+}
+
+impl Sampler for GpEi {
+    /// The study's declared space, verbatim; an empty space for a define-by-run
+    /// study (every parameter then routes through
+    /// [`sample_independent`](Sampler::sample_independent)).
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+        Ok(study.space().cloned().unwrap_or_else(SpaceSchema::empty))
+    }
+
+    /// Proposes the logEI-maximizing point of the refitted GP posterior, or the
+    /// space-filling [`Qmc`] draw below the warmup floor (or for a study GP-EI
+    /// does not model).
+    ///
+    /// Every returned value lies in its declared support: the acquisition winner
+    /// is a unit coordinate mapped through
+    /// [`Distribution::from_unit`](atune_core::space::Distribution::from_unit), so
+    /// [`contains`](atune_core::space::Distribution::contains) holds for every
+    /// kind.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if a declared distribution is malformed;
+    /// [`Error::Sampler`] propagated from the [`Qmc`] fallback.
+    fn sample_relative(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        if space.is_empty() {
+            return Ok(Assignment::new());
+        }
+        // Expected Improvement is a scalar acquisition: a multi-objective study
+        // is not modeled, and falls back to the space-filling draw.
+        let [direction] = study.directions() else {
+            return warmup_draw(study, trial, space);
+        };
+        let direction = *direction;
+        let dim = space.len();
+
+        let (inputs, targets) = training_data(study, space);
+        if inputs.len() < self.warmup(dim).max(2) {
+            return warmup_draw(study, trial, space);
+        }
+
+        let fit = match self.config.hyper_fit {
+            // MLE seeds its multi-start from the trial seed — deterministic,
+            // never ambient entropy — and floors at the heuristic.
+            HyperFit::Mle => Gp::fit_mle(&inputs, &targets, trial.sampler_seed),
+            HyperFit::MedianHeuristic => Gp::fit(&inputs, &targets),
+        };
+        let Ok(gp) = fit else {
+            // A pathological covariance: fall back rather than fail the trial.
+            return warmup_draw(study, trial, space);
+        };
+
+        let winner = self.maximize_acquisition(&gp, dim, direction, trial.sampler_seed);
+
+        let mut assignment = Assignment::new();
+        for (axis, spec) in space.into_iter().enumerate() {
+            let coord = winner.get(axis).copied().unwrap_or(0.5);
+            assignment.insert(spec.name(), spec.distribution().from_unit(coord)?);
+        }
+        Ok(assignment)
+    }
+
+    /// The uniform [`Random`] draw for a parameter the relative space did not
+    /// cover — keyed on `(sampler seed, name)`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if `dist` is malformed.
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        Random::new().draw(trial.sampler_seed, name, dist)
+    }
+
+    /// A no-op: GP-EI recomputes the whole model from the [`StudyView`] each
+    /// decision, so there is nothing to update on trial end.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+        Ok(())
+    }
+
+    /// `None`: GP-EI is stateless-by-recomputation and persists nothing, exactly
+    /// as [`Tpe`](crate::Tpe) does.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    fn state(&self) -> Result<Option<SamplerState>> {
+        Ok(None)
+    }
+
+    /// A no-op: GP-EI's only randomness is the acquisition candidate set, keyed on
+    /// [`TrialMeta::sampler_seed`](atune_core::trial::TrialMeta::sampler_seed), so
+    /// there is no auxiliary stream for a reseed to move — the same argument
+    /// [`Tpe`](crate::Tpe) documents.
+    fn reseed(&self, _seed: u64) {}
+}
+
+#[cfg(test)]
+mod tests;

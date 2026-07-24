@@ -646,6 +646,54 @@ steps = [step for (step, value) in inter]
     });
 }
 
+/// 21. `param_importance()` ranks a dominating parameter first and (normalized)
+///  its values sum to one — the PED-ANOVA binding.
+///
+/// The objective is `x*x + 0.001*y*y`, so `x`'s contribution dwarfs `y`'s; the
+/// returned dict is insertion-ordered most-important-first (Optuna-shaped), so
+/// its first key must be `x`.
+#[test]
+fn param_importance_ranks_the_dominant_parameter_first() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"param_importance",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    y = trial.suggest_float("y", -5.0, 5.0)
+    return x * x + 0.001 * y * y   # x dominates
+study.optimize(objective, n_trials=64)
+imp = study.param_importance()
+keys = list(imp.keys())
+top = keys[0]
+n = len(imp)
+total = sum(imp.values())
+x_gt_y = imp["x"] > imp["y"]
+# raw values are un-normalized and need not sum to one
+raw = study.param_importance(normalize=False)
+raw_top = list(raw.keys())[0]
+"#,
+        );
+        let top: String = module.getattr("top").unwrap().extract().unwrap();
+        let n: usize = module.getattr("n").unwrap().extract().unwrap();
+        let total: f64 = module.getattr("total").unwrap().extract().unwrap();
+        let x_gt_y: bool = module.getattr("x_gt_y").unwrap().extract().unwrap();
+        let raw_top: String = module.getattr("raw_top").unwrap().extract().unwrap();
+        assert_eq!(n, 2, "both tuned parameters are assessed");
+        assert_eq!(top, "x", "the dominating parameter ranks first");
+        assert!(x_gt_y, "x must score above y");
+        assert!(
+            (total - 1.0).abs() < 1e-9,
+            "normalized importances sum to one, got {total}"
+        );
+        assert_eq!(raw_top, "x", "the raw ranking agrees on the top parameter");
+    });
+}
+
 /// 7. A `Trial` stashed by the objective and touched after `optimize` returns
 ///    raises `AtuneError` (the liveness guard), rather than crashing.
 #[test]

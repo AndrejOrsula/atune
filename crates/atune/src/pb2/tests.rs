@@ -1,0 +1,507 @@
+//! Unit tests for the [`Pb2`](super::Pb2) scheduler's decision path: the
+//! exploit/continue ranking (inherited from PBT), the GP-UCB explore step and its
+//! warmup fallback, the scalar-only/frozen mutation contract, and single-worker
+//! determinism. The exact TV-kernel/TV-GP/UCB numbers are pinned by the goldens in
+//! [`kernel`](super::kernel) and [`gp`](super::gp); the beats-random-PBT ablation
+//! lives in `atune_bench`'s `pb2_oracle`.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    reason = "unit tests may panic, compare exact constants and cast tiny counts"
+)]
+
+use super::Pb2;
+use crate::scheduler::{Decision, Scheduler};
+use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::space::{Distribution, ParamValue};
+use atune_core::study::{Direction, StudyView};
+use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+
+const STUDY: StudyId = StudyId::new(1);
+
+/// A population member reporting `value` at `step` with a scalar `lr`, optionally
+/// forked from `parent`.
+fn member(number: u64, step: u64, value: f64, lr: f64, parent: Option<u64>) -> FrozenTrial {
+    let mut trial = FrozenTrial::new(
+        TrialId::new(100 + number),
+        TrialNumber::new(number),
+        STUDY,
+        0,
+    );
+    trial.state = TrialState::Complete;
+    trial.intermediates = vec![(step, vec![value])];
+    trial.params.insert("lr", ParamValue::F64(lr));
+    trial
+        .distributions
+        .insert("lr".into(), Distribution::float(1e-4, 1.0).unwrap());
+    trial.parent = parent.map(|p| TrialId::new(100 + p));
+    trial
+}
+
+fn view(direction: Direction) -> StudyView {
+    StudyView::new(STUDY, vec![direction], None)
+}
+
+fn reporter(number: u64) -> TrialMeta {
+    TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 42)
+}
+
+/// A two-level lineage population: three roots at step 1 and three forked children
+/// at step 2 (each with a distinct `lr`), so `collect_observations` finds several
+/// `(t, θ) → y` improvement rows and the GP path activates. Values at step 2 span
+/// `10..50` so the field is well-ordered.
+fn lineage_population(direction: Direction) -> StudyView {
+    let mut v = view(direction);
+    // Roots at step 1.
+    for (n, lr) in [(0_u64, 0.05), (1, 0.10), (2, 0.20)] {
+        v.upsert(member(n, 1, 5.0, lr, None));
+    }
+    // Children at step 2, each forked from a root, distinct lr and value.
+    for (n, (value, lr, parent)) in [
+        (10.0, 0.04, 0_u64),
+        (20.0, 0.08, 1),
+        (30.0, 0.15, 2),
+        (40.0, 0.30, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        v.upsert(member(3 + n as u64, 2, value, lr, Some(parent)));
+    }
+    v
+}
+
+// ---- the exploit / continue decision ---------------------------------------
+
+/// An underperformer at the interval forks from a top performer with a scalar-only
+/// mutation whose `lr` lies within the declared bounds.
+#[test]
+fn an_underperformer_forks_with_a_scalar_mutation() {
+    let pb2 = Pb2::new(2).unwrap();
+    let v = lineage_population(Direction::Minimize); // best = small value
+    // Reporter value 99 at step 2 (worst of the field): must fork.
+    let decision = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
+    let Decision::Fork { parent, mutation } = decision else {
+        panic!("an interval-boundary underperformer must fork, got {decision:?}");
+    };
+    // The parent is one of the step-2 members (a real trial), never the reporter.
+    assert_ne!(parent, TrialId::new(9));
+    // Exactly the scalar `lr` is mutated, in-bounds.
+    assert_eq!(mutation.len(), 1, "only the scalar lr is perturbed");
+    let lr = mutation.get("lr").unwrap().as_f64().unwrap();
+    assert!(
+        (1e-4..=1.0).contains(&lr),
+        "child lr {lr} within declared bounds"
+    );
+    assert!(lr.is_finite());
+}
+
+/// A trial above the exploit quantile just continues.
+#[test]
+fn a_top_performer_continues() {
+    let pb2 = Pb2::new(2).unwrap();
+    let v = lineage_population(Direction::Minimize);
+    assert_eq!(
+        pb2.on_report(&v, &reporter(9), 2, &[1.0]).unwrap(),
+        Decision::Continue,
+        "the best value of the field does not exploit"
+    );
+}
+
+/// Between intervals nothing is a decision point.
+#[test]
+fn between_intervals_is_never_a_decision_point() {
+    let pb2 = Pb2::new(2).unwrap();
+    let v = lineage_population(Direction::Minimize);
+    for step in [1, 3, 5] {
+        assert_eq!(
+            pb2.on_report(&v, &reporter(9), step, &[999.0]).unwrap(),
+            Decision::Continue,
+            "step {step} is not a multiple of the interval 2"
+        );
+    }
+    assert!(matches!(
+        pb2.on_report(&v, &reporter(9), 2, &[999.0]).unwrap(),
+        Decision::Fork { .. }
+    ));
+}
+
+/// A diverged (NaN) reporter is always an underperformer and exploits.
+#[test]
+fn a_diverged_reporter_exploits() {
+    let pb2 = Pb2::new(2).unwrap();
+    let v = lineage_population(Direction::Minimize);
+    assert!(matches!(
+        pb2.on_report(&v, &reporter(9), 2, &[f64::NAN]).unwrap(),
+        Decision::Fork { .. }
+    ));
+}
+
+// ---- determinism -----------------------------------------------------------
+
+/// The same view, reporter and step decide identically down to the **bits** of the
+/// chosen `lr` — single-worker reproducibility, GP path included.
+#[test]
+fn the_decision_is_deterministic_to_the_bit() {
+    let pb2 = Pb2::new(2).unwrap();
+    let v = lineage_population(Direction::Minimize);
+    let first = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
+    let second = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
+    assert_eq!(first, second, "same inputs → same fork parent and mutation");
+
+    let bits = |d: &Decision| -> (u64, u64) {
+        let Decision::Fork { parent, mutation } = d else {
+            panic!("expected a fork");
+        };
+        (
+            parent.get(),
+            mutation.get("lr").unwrap().as_f64().unwrap().to_bits(),
+        )
+    };
+    assert_eq!(
+        bits(&first),
+        bits(&second),
+        "identical parent id and lr bits"
+    );
+}
+
+/// THE MINIMIZE-ORIENTATION GUARD. A Maximize study on values
+/// `v` and a Minimize study on `−v` describe the *same* optimization, so PB2 must
+/// choose a **bit-identical** Fork: [`oriented`](super::oriented) folds both frames
+/// into one higher-is-better space (making the improvement `y` invariant) and
+/// `is_better` ranks the same trials, so the whole decision — parent and perturbed
+/// `lr` — is frame-invariant. A flipped `oriented(_, Minimize)` (or a
+/// `v_parent − v_child` slip) negates the GP's `y` targets under Minimize only,
+/// moving the GP-UCB argmax and diverging the `lr` bits. Without this, a wrong
+/// Minimize sign would steer PB2 toward *worsening* configs on every minimize study
+/// while the whole gate — whose quality oracles all run Maximize — stayed green.
+#[test]
+fn the_minimize_frame_mirrors_maximize_to_the_bit() {
+    // The same lineage both ways; the Minimize frame negates every reported value.
+    let build = |direction: Direction| -> StudyView {
+        let s = match direction {
+            Direction::Maximize => 1.0,
+            Direction::Minimize => -1.0,
+        };
+        let mut v = view(direction);
+        for (n, lr) in [(0_u64, 0.05), (1, 0.10), (2, 0.20)] {
+            v.upsert(member(n, 1, s * 5.0, lr, None));
+        }
+        for (n, (value, lr, parent)) in [
+            (10.0, 0.04, 0_u64),
+            (20.0, 0.08, 1),
+            (30.0, 0.15, 2),
+            (40.0, 0.30, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v.upsert(member(3 + n as u64, 2, s * value, lr, Some(parent)));
+        }
+        v
+    };
+    let bits = |d: &Decision| -> (u64, u64) {
+        let Decision::Fork { parent, mutation } = d else {
+            panic!("expected a fork, got {d:?}");
+        };
+        (
+            parent.get(),
+            mutation.get("lr").unwrap().as_f64().unwrap().to_bits(),
+        )
+    };
+    let pb2 = Pb2::new(2).unwrap();
+    // The reporter is the worst of the field in each frame — `1.0` is the smallest
+    // (worst for Maximize), `−1.0` the largest (worst for Minimize) — so both frames
+    // exploit, and the frames are exact mirrors.
+    let max = pb2
+        .on_report(&build(Direction::Maximize), &reporter(9), 2, &[1.0])
+        .unwrap();
+    let min = pb2
+        .on_report(&build(Direction::Minimize), &reporter(9), 2, &[-1.0])
+        .unwrap();
+    assert_eq!(
+        bits(&max),
+        bits(&min),
+        "a Maximize study on v and a Minimize study on −v must fork identically; \
+         a flipped Minimize orientation would diverge the lr bits"
+    );
+}
+
+/// THE DEFAULT UCB-β SCHEDULE GOLDEN. `Pb2::new(n)` without an
+/// explicit [`with_beta`](super::Pb2::with_beta) uses
+/// [`auto_beta`](super::auto_beta) = `√(max(BETA_FLOOR, c₁·ln(c₂·N)))`
+/// (`pb2.py`: `beta_t = c₁·ln(c₂·N); κ = √beta_t`, floored so `N < 2.5` never
+/// yields `NaN`). The quality oracles all override β with a fixed `2.0`, so the
+/// production-default schedule is otherwise unpinned — a swapped `c₁`/`c₂` or a
+/// dropped `√` would ship green. Pinned here against independently hand-computed
+/// values.
+#[test]
+fn auto_beta_matches_the_pb2_schedule() {
+    let close = |got: f64, want: f64, what: &str| {
+        assert!(
+            (got - want).abs() <= 1e-12 + 1e-12 * want.abs(),
+            "{what}: got {got:.17e}, want {want:.17e}"
+        );
+    };
+    // √(0.2·ln(0.4·10)) = √(0.2·ln 4) = √0.277258872223978… (independent Python).
+    close(
+        super::auto_beta(10),
+        0.526_553_769_546_831_9,
+        "auto_beta(10)",
+    );
+    // √(0.2·ln(0.4·100)) = √(0.2·ln 40) = √0.737775890822787… (independent Python).
+    close(
+        super::auto_beta(100),
+        0.858_938_816_693_475_2,
+        "auto_beta(100)",
+    );
+    // 0.4·1 = 0.4, ln 0.4 < 0 ⇒ the BETA_FLOOR (0.01) floor ⇒ √0.01 = 0.1 exactly.
+    close(super::auto_beta(1), 0.1, "auto_beta(1) floors");
+    assert_eq!(
+        super::BETA_FLOOR.sqrt(),
+        super::auto_beta(1),
+        "floor is √BETA_FLOOR"
+    );
+}
+
+/// The GP-off control arm (`with_gp_exploit(false)`) still forks with a scalar
+/// mutation, and is itself deterministic — the ablation's regression-bite is
+/// reachable through the real decision path.
+#[test]
+fn the_gp_off_control_arm_forks_deterministically() {
+    let pb2 = Pb2::new(2).unwrap().with_gp_exploit(false);
+    assert!(!pb2.gp_exploit());
+    let v = lineage_population(Direction::Minimize);
+    let a = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
+    let b = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap();
+    assert_eq!(a, b);
+    let Decision::Fork { mutation, .. } = a else {
+        panic!("the control arm must still fork");
+    };
+    let lr = mutation.get("lr").unwrap().as_f64().unwrap();
+    assert!((1e-4..=1.0).contains(&lr));
+}
+
+// ---- the mutation contract -------------------------------------------------
+
+/// The fork mutation is scalar-only, so the loop's scalar-only fork guard always
+/// accepts it — a categorical shape parameter is never perturbed.
+#[test]
+fn the_fork_mutation_is_scalar_only() {
+    let pb2 = Pb2::new(2).unwrap();
+    let mut v = view(Direction::Minimize);
+    for n in 0..3 {
+        v.upsert(member(n, 1, 5.0, 0.05 * (n as f64 + 1.0), None));
+    }
+    // Four children at step 2 so the quantile names someone (n = 5, n_bottom = 1).
+    for (i, (value, parent)) in [(10.0, 0_u64), (20.0, 1), (30.0, 2), (40.0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut m = member(
+            3 + i as u64,
+            2,
+            value,
+            0.04 * (i as f64 + 1.0),
+            Some(parent),
+        );
+        // A shape parameter carried alongside the scalar.
+        m.params.insert("opt", ParamValue::Cat(0));
+        v.upsert(m);
+    }
+    let Decision::Fork { mutation, .. } = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap()
+    else {
+        panic!("expected a fork");
+    };
+    for (name, value) in &mutation {
+        assert!(
+            matches!(value, ParamValue::F64(_) | ParamValue::I64(_)),
+            "mutation of `{name}` must be scalar, got {value:?}"
+        );
+    }
+    assert!(
+        mutation.get("opt").is_none(),
+        "a categorical is never perturbed"
+    );
+}
+
+/// A frozen scalar is left out of the mutation entirely, so the child inherits the
+/// parent's value verbatim.
+#[test]
+fn a_frozen_scalar_is_not_perturbed() {
+    let pb2 = Pb2::new(2).unwrap().with_frozen(["lr"]);
+    assert_eq!(pb2.frozen().collect::<Vec<_>>(), ["lr"]);
+    let v = lineage_population(Direction::Minimize);
+    let Decision::Fork { mutation, .. } = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap()
+    else {
+        panic!("an underperformer must still fork");
+    };
+    assert!(
+        mutation.get("lr").is_none(),
+        "the only tunable axis is frozen, so the mutation is empty (a pure exploit)"
+    );
+}
+
+// ---- FIRE-PBT variance-aware exploit ----------------------------------------
+
+/// With the variance-aware exploit on, a reporter whose deficit relative to the
+/// field's *mean* is within the field's fitness noise is left to continue rather
+/// than forced to copy a possibly-lucky best — the FIRE-PBT critique, off by
+/// default. A reporter that is genuinely, reliably worse still exploits.
+#[test]
+fn variance_aware_declines_a_within_noise_exploit() {
+    // A field with one lucky outlier (40) over a low cluster (10, 12, 13):
+    // members-only mean ≈ 18.75, std ≈ 12.3. A wide exploit fraction so a
+    // near-cluster reporter still counts as an underperformer.
+    let faithful = Pb2::new(2).unwrap().with_bottom_fraction(0.75);
+    let cautious = Pb2::new(2)
+        .unwrap()
+        .with_bottom_fraction(0.75)
+        .with_variance_aware(true);
+    assert!(!faithful.variance_aware() && cautious.variance_aware());
+
+    let mut v = view(Direction::Maximize); // best = large value
+    for (n, (value, lr)) in [(10.0, 0.1), (12.0, 0.2), (13.0, 0.3), (40.0, 0.4)]
+        .into_iter()
+        .enumerate()
+    {
+        v.upsert(member(n as u64, 2, value, lr, None));
+    }
+
+    // Reporter 11: an underperformer (below three of four members), but only
+    // ~0.6·std below the field mean — within the noise.
+    let within = 11.0;
+    assert!(
+        matches!(
+            faithful.on_report(&v, &reporter(9), 2, &[within]).unwrap(),
+            Decision::Fork { .. }
+        ),
+        "faithful PB2 exploits any underperformer"
+    );
+    assert_eq!(
+        cautious.on_report(&v, &reporter(9), 2, &[within]).unwrap(),
+        Decision::Continue,
+        "a within-noise deficit is not exploited under the FIRE-PBT guard"
+    );
+
+    // A reporter far below the field mean (deficit ≫ std) still exploits under the
+    // guard — FIRE declines only within-noise deficits, not genuine ones.
+    let genuine = -30.0;
+    assert!(
+        matches!(
+            cautious.on_report(&v, &reporter(9), 2, &[genuine]).unwrap(),
+            Decision::Fork { .. }
+        ),
+        "a reliably-worse reporter still exploits under the FIRE-PBT guard"
+    );
+}
+
+// ---- degenerate cases (clean, never a panic) -------------------------------
+
+/// A population too small for a quantile, an all-equal field, and an all-NaN field
+/// all continue cleanly.
+#[test]
+fn degenerate_populations_continue_cleanly() {
+    let pb2 = Pb2::new(2).unwrap();
+
+    let empty = view(Direction::Minimize);
+    assert_eq!(
+        pb2.on_report(&empty, &reporter(0), 2, &[5.0]).unwrap(),
+        Decision::Continue
+    );
+
+    let mut equal = view(Direction::Minimize);
+    for n in 0..5 {
+        equal.upsert(member(n, 2, 7.0, 0.1, None));
+    }
+    assert_eq!(
+        pb2.on_report(&equal, &reporter(9), 2, &[7.0]).unwrap(),
+        Decision::Continue,
+        "an all-equal field prunes nobody"
+    );
+
+    let mut all_nan = view(Direction::Minimize);
+    for n in 0..5 {
+        all_nan.upsert(member(n, 2, f64::NAN, 0.1, None));
+    }
+    assert_eq!(
+        pb2.on_report(&all_nan, &reporter(9), 2, &[f64::NAN])
+            .unwrap(),
+        Decision::Continue,
+        "no finite top performer to exploit"
+    );
+}
+
+/// A multi-objective study is never forked.
+#[test]
+fn multi_objective_is_never_forked() {
+    let pb2 = Pb2::new(2).unwrap();
+    let mut v = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
+    for n in 0..5 {
+        let mut m = member(n, 2, 9.0, 0.1, None);
+        m.intermediates = vec![(2, vec![9.0, 9.0])];
+        v.upsert(m);
+    }
+    assert_eq!(
+        pb2.on_report(&v, &reporter(9), 2, &[100.0, 100.0]).unwrap(),
+        Decision::Continue
+    );
+}
+
+// ---- config / builder -------------------------------------------------------
+
+#[test]
+fn a_zero_interval_is_rejected_and_config_is_exposed() {
+    assert!(
+        Pb2::new(0).is_err(),
+        "an interval of 0 gates before any run"
+    );
+    let pb2 = Pb2::new(5)
+        .unwrap()
+        .with_bottom_fraction(2.0)
+        .with_top_fraction(-1.0)
+        .with_candidates(9000)
+        .with_beta(1.5);
+    assert_eq!(pb2.interval(), 5);
+    assert_eq!(
+        pb2.bottom_fraction(),
+        1.0,
+        "fractions are clamped to [0, 1]"
+    );
+    assert_eq!(pb2.top_fraction(), 0.0);
+    assert_eq!(
+        pb2.candidates(),
+        super::MAX_CANDIDATES,
+        "candidates clamped"
+    );
+    assert!(
+        pb2.state().unwrap().is_none(),
+        "PB2 recomputes from the view — no persistent state"
+    );
+}
+
+/// The GP warmup fallback: too few `(t, θ) → y` observations (a flat one-step
+/// field) still forks — via the random perturbation, never a panic.
+#[test]
+fn a_field_with_no_improvements_falls_back_and_forks() {
+    // All members report at the SAME step, so there is no cross-step improvement
+    // to model — the GP has zero observations and PB2 falls back.
+    let pb2 = Pb2::new(2).unwrap();
+    let mut v = view(Direction::Minimize);
+    for (n, (value, lr)) in [(10.0, 0.1), (20.0, 0.2), (30.0, 0.3), (40.0, 0.4)]
+        .into_iter()
+        .enumerate()
+    {
+        v.upsert(member(n as u64, 2, value, lr, None));
+    }
+    let Decision::Fork { mutation, .. } = pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap()
+    else {
+        panic!("a warmup underperformer must still fork via the fallback");
+    };
+    let lr = mutation.get("lr").unwrap().as_f64().unwrap();
+    assert!((1e-4..=1.0).contains(&lr));
+}

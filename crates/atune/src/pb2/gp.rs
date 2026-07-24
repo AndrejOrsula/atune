@@ -1,0 +1,600 @@
+//! The bespoke **time-varying Gaussian process** PB2 fits over `(t, θ) → y`
+//! observations.
+//!
+//! [`GpEi`](crate::gp::GpEi)'s [`Gp`](crate::gp::Gp) is hard-wired to a stationary
+//! Matérn kernel and cannot express the temporal forgetting factor PB2 needs, so
+//! PB2 carries its own GP here. It is otherwise the same machinery — assemble
+//! `K + σ_n²·I`, factor it with the reused [`faer` Cholesky](crate::gp::Gp)
+//! (`Par::Seq`, deterministic), solve for
+//! `α = K⁻¹y`, and answer a posterior mean and variance at a query `(t*, θ)` —
+//! but over the augmented input `(t, θ)` and through the [`TvKernel`].
+//!
+//! # What `t`, `θ` and `y` are, and the fit
+//!
+//! `θ` is a point of the `[0, 1]^d` unit hypercube (a trial's scalar
+//! hyperparameters, [`Distribution::to_unit`](atune_core::space::Distribution::to_unit)-encoded);
+//! `t` is the (normalized) training time; `y` is the per-unit-time **improvement**
+//! the observation earned — exactly PB2's `df['y'] = Δreward / Δt` (`pb2.py`
+//! `explore`). The scheduler assembles those triples from the population's
+//! learning curves ([`Pb2`](super::Pb2)); this module only fits and predicts.
+//!
+//! Two constructors:
+//!
+//! - [`TvGp::with_hyperparameters`] — explicit `(ε, ℓ, σ_f², σ_n²)` and **no**
+//! standardization (targets used verbatim. This is the seam the exact
+//!   goldens pin.
+//! - [`TvGp::fit`] — the deterministic heuristic fit the scheduler uses:
+//!   standardize `y` to zero mean / unit variance, take `ℓ` as the **median
+//!   pairwise distance** of the `θ` (the same median heuristic
+//!   [`Gp::fit`](crate::gp::Gp) uses), fix `σ_f² = 1` and `σ_n² = 1e-6`, and
+//!   choose the forgetting rate `ε` from a fixed grid by **maximizing the log
+//!   marginal likelihood** — the deterministic stand-in for PB2's
+//!   `m.optimize()` (which fits `ε` by marginal likelihood too), with no ambient
+//!   entropy and no seed.
+
+use super::kernel::{MAX_EPSILON, TvKernel};
+use crate::gp::linalg::Cholesky;
+use crate::gp::{HALF_LN_2PI, euclidean_distance};
+use atune_core::error::{Error, Result};
+
+/// The signal variance `σ_f²` after standardization (unit-variance targets).
+const SIGNAL_VARIANCE: f64 = 1.0;
+
+/// The observation noise `σ_n²` as a fraction of `σ_f²` — a small fixed jitter,
+/// matching [`Gp`](crate::gp::Gp)'s `NOISE_FRACTION`.
+const NOISE_VARIANCE: f64 = 1e-6;
+
+/// The lengthscale used when the median heuristic is degenerate (a single point,
+/// or all `θ` coincident).
+const DEFAULT_LENGTHSCALE: f64 = 1.0;
+
+/// The smallest lengthscale the median heuristic may return before falling back
+/// to [`DEFAULT_LENGTHSCALE`].
+const LENGTHSCALE_FLOOR: f64 = 1e-6;
+
+/// The smallest target standard deviation treated as non-degenerate.
+const STD_FLOOR: f64 = 1e-12;
+
+/// The `ε` grid the heuristic fit maximizes the log marginal likelihood over.
+///
+/// Six equally-spaced points spanning `[0, `[`MAX_EPSILON`]`]` (PB2 caps `ε` at
+/// `0.5`). A grid keeps the fit closed-form and deterministic — no optimizer, no
+/// seed — which is the property the whole determinism story rests on
+const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
+
+/// `n` as an `f64`, without a lossy `as` cast (`n` is bounded by the population).
+fn count_as_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The dot product of two equal-length vectors (walks the shorter one — the
+/// callers never pass a mismatch).
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Standardizes `targets` to zero mean and unit variance, returning
+/// `(mean, std, standardized)`; a flat/non-finite spread falls back to `std = 1`.
+/// The same transform [`Gp`](crate::gp::Gp) uses, re-implemented so PB2 does not
+/// have to widen a private helper.
+fn standardize(targets: &[f64]) -> (f64, f64, Vec<f64>) {
+    let n = targets.len();
+    let mean = targets.iter().sum::<f64>() / count_as_f64(n);
+    let variance = targets
+        .iter()
+        .map(|t| {
+            let c = t - mean;
+            c * c
+        })
+        .sum::<f64>()
+        / count_as_f64(n);
+    let raw_std = variance.sqrt();
+    let std = if raw_std.is_finite() && raw_std > STD_FLOOR {
+        raw_std
+    } else {
+        1.0
+    };
+    let standardized = targets.iter().map(|t| (t - mean) / std).collect();
+    (mean, std, standardized)
+}
+
+/// The median-heuristic lengthscale over the `θ` (spatial) inputs, with the
+/// degenerate case falling back to [`DEFAULT_LENGTHSCALE`].
+fn heuristic_lengthscale(thetas: &[Vec<f64>]) -> f64 {
+    let n = thetas.len();
+    if n < 2 {
+        return DEFAULT_LENGTHSCALE;
+    }
+    let mut distances = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
+    for (i, xi) in thetas.iter().enumerate() {
+        for xj in thetas.iter().skip(i + 1) {
+            distances.push(euclidean_distance(xi, xj));
+        }
+    }
+    if distances.is_empty() {
+        return DEFAULT_LENGTHSCALE;
+    }
+    distances.sort_by(f64::total_cmp);
+    let mid = distances.len() / 2;
+    let median = if distances.len() % 2 == 1 {
+        distances.get(mid).copied().unwrap_or(DEFAULT_LENGTHSCALE)
+    } else {
+        let lower = distances.get(mid.saturating_sub(1)).copied();
+        let upper = distances.get(mid).copied();
+        match (lower, upper) {
+            (Some(a), Some(b)) => f64::midpoint(a, b),
+            _ => DEFAULT_LENGTHSCALE,
+        }
+    };
+    if median.is_finite() && median > LENGTHSCALE_FLOOR {
+        median
+    } else {
+        DEFAULT_LENGTHSCALE
+    }
+}
+
+/// A fitted time-varying Gaussian process over augmented `(t, θ)` inputs.
+///
+/// Construct with [`TvGp::with_hyperparameters`] (explicit hyperparameters, no
+/// standardization — the golden seam) or [`TvGp::fit`] (the scheduler's
+/// deterministic heuristic fit). See the [module documentation](self).
+#[derive(Debug)]
+pub struct TvGp {
+    /// The training times (normalized), one per observation.
+    times: Vec<f64>,
+    /// The training `θ` inputs (unit space), one per observation.
+    thetas: Vec<Vec<f64>>,
+    /// The **standardized** training targets actually fed to the GP.
+    std_targets: Vec<f64>,
+    /// The time-varying kernel with its fixed hyperparameters.
+    kernel: TvKernel,
+    /// The observation noise `σ_n²`.
+    noise_variance: f64,
+    /// The Cholesky factor of `K = k(X, X) + σ_n²·I`.
+    chol: Cholesky,
+    /// `α = K⁻¹·y`, the posterior weight vector.
+    alpha: Vec<f64>,
+    /// The mean subtracted during standardization (added back on un-standardize).
+    target_mean: f64,
+    /// The standard deviation divided out during standardization.
+    target_std: f64,
+}
+
+impl TvGp {
+    /// Fits a TV-GP with **explicit** hyperparameters and **no** standardization —
+    /// the targets are used verbatim, so the posterior is returned in the same
+    /// units. The seam the exact goldens pin.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when the inputs are empty, disagree in length, or the
+    /// covariance cannot be made positive definite even after the jitter
+    /// escalation.
+    pub fn with_hyperparameters(
+        times: &[f64],
+        thetas: &[Vec<f64>],
+        targets: &[f64],
+        epsilon: f64,
+        lengthscale: f64,
+        signal_variance: f64,
+        noise_variance: f64,
+    ) -> Result<Self> {
+        Self::build(
+            times.to_vec(),
+            thetas.to_vec(),
+            targets.to_vec(),
+            TvKernel::new(epsilon, lengthscale, signal_variance),
+            noise_variance,
+            0.0,
+            1.0,
+        )
+    }
+
+    /// Fits a TV-GP with the deterministic **heuristic** hyperparameters:
+    /// standardized targets, a median-heuristic spatial lengthscale, `σ_f² = 1`,
+    /// `σ_n² = 1e-6`, and the forgetting rate `ε` chosen from the `EPSILON_GRID` by
+    /// maximizing the log marginal likelihood. Fully deterministic — no optimizer,
+    /// no seed (see the [module documentation](self)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when the inputs are empty, disagree in length, or the
+    /// covariance is non-PD for **every** grid `ε` even after jitter.
+    pub fn fit(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
+        if targets.is_empty() {
+            return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
+        }
+        let (mean, std, standardized) = standardize(targets);
+        let lengthscale = heuristic_lengthscale(thetas);
+        let epsilon = Self::select_epsilon(times, thetas, &standardized, lengthscale);
+        Self::build(
+            times.to_vec(),
+            thetas.to_vec(),
+            standardized,
+            TvKernel::new(epsilon, lengthscale, SIGNAL_VARIANCE),
+            NOISE_VARIANCE,
+            mean,
+            std,
+        )
+    }
+
+    /// The grid `ε` that maximizes the log marginal likelihood of the
+    /// (already-standardized) data, or `0.0` (a stationary kernel) if none can be
+    /// evaluated — the deterministic stand-in for PB2's marginal-likelihood
+    /// `ε` fit.
+    fn select_epsilon(
+        times: &[f64],
+        thetas: &[Vec<f64>],
+        std_targets: &[f64],
+        lengthscale: f64,
+    ) -> f64 {
+        let mut best = (0.0, f64::NEG_INFINITY);
+        for &epsilon in &EPSILON_GRID {
+            let kernel = TvKernel::new(epsilon, lengthscale, SIGNAL_VARIANCE);
+            if let Some(lml) =
+                log_marginal_likelihood(times, thetas, std_targets, &kernel, NOISE_VARIANCE)
+                && lml > best.1
+            {
+                best = (epsilon, lml);
+            }
+        }
+        best.0
+    }
+
+    /// The shared construction: assemble `K`, factor it, solve for `α`.
+    fn build(
+        times: Vec<f64>,
+        thetas: Vec<Vec<f64>>,
+        std_targets: Vec<f64>,
+        kernel: TvKernel,
+        noise_variance: f64,
+        target_mean: f64,
+        target_std: f64,
+    ) -> Result<Self> {
+        let n = times.len();
+        if n == 0 {
+            return Err(Error::Sampler(
+                "pb2 tv-gp needs at least one training point".into(),
+            ));
+        }
+        if thetas.len() != n || std_targets.len() != n {
+            return Err(Error::Sampler(
+                "pb2 tv-gp times, thetas and targets disagree in length".into(),
+            ));
+        }
+        let covariance = covariance_matrix(&times, &thetas, &kernel, noise_variance);
+        let chol = Cholesky::factor(&covariance, n, 0.0).ok_or_else(|| {
+            Error::Sampler("pb2 tv-gp covariance is not positive definite even after jitter".into())
+        })?;
+        let alpha = chol.solve(&std_targets);
+        Ok(Self {
+            times,
+            thetas,
+            std_targets,
+            kernel,
+            noise_variance,
+            chol,
+            alpha,
+            target_mean,
+            target_std,
+        })
+    }
+
+    /// A sibling TV-GP that adds `pending` `θ` observations **at the query time**
+    /// `query_time`, with a standardized target of `0` each — PB2's pending-point
+    /// handling (`pb2.py`: `m1` pads the already-chosen batch points with
+    /// `ypad = zeros` and predicts *variance* from it). It reuses this GP's fitted
+    /// hyperparameters, so only the **variance** it reports is affected (the extra
+    /// points shrink it near an already-chosen `θ`, repelling a duplicate
+    /// suggestion).
+    ///
+    /// Returns `None` when `pending` is empty (the caller should use this GP itself
+    /// for the variance) **or** the padded covariance cannot be factored — both
+    /// resolve to "use the pending-free variance", so the caller need not
+    /// distinguish them.
+    #[must_use]
+    pub fn with_pending(&self, query_time: f64, pending: &[Vec<f64>]) -> Option<Self> {
+        if pending.is_empty() {
+            return None;
+        }
+        let mut times = self.times.clone();
+        let mut thetas = self.thetas.clone();
+        let mut std_targets = self.std_targets.clone();
+        for theta in pending {
+            times.push(query_time);
+            thetas.push(theta.clone());
+            std_targets.push(0.0);
+        }
+        Self::build(
+            times,
+            thetas,
+            std_targets,
+            self.kernel,
+            self.noise_variance,
+            self.target_mean,
+            self.target_std,
+        )
+        .ok()
+    }
+
+    /// The posterior mean and variance at `(t, theta)` in the objective's own
+    /// units (the standardization is undone).
+    #[must_use]
+    pub fn posterior(&self, t: f64, theta: &[f64]) -> (f64, f64) {
+        let (mean, variance) = self.posterior_standardized(t, theta);
+        (
+            mean.mul_add(self.target_std, self.target_mean),
+            variance * self.target_std * self.target_std,
+        )
+    }
+
+    /// The posterior mean and variance in **standardized** space — the space the
+    /// UCB acquisition works in.
+    #[must_use]
+    pub fn posterior_standardized(&self, t: f64, theta: &[f64]) -> (f64, f64) {
+        let cross: Vec<f64> = self
+            .times
+            .iter()
+            .zip(self.thetas.iter())
+            .map(|(&ti, thi)| self.kernel.eval(t, theta, ti, thi))
+            .collect();
+        let mean = dot(&cross, &self.alpha);
+        let whitened = self.chol.solve_lower(&cross);
+        let variance = (self.kernel.signal_variance() - dot(&whitened, &whitened)).max(0.0);
+        (mean, variance)
+    }
+
+    /// The **GP-UCB** acquisition `μ(t, θ) + β·σ(t, θ)` in standardized space,
+    /// using `variance`'s model for the variance (PB2's `m1`) — pass `self` for
+    /// the pending-free case.
+    ///
+    /// `β` weights exploration: PB2 uses the TV-GP-UCB schedule `β_t =
+    /// √(c₁·ln(c₂·N))`; this takes an already-computed `β` so the caller owns that
+    /// policy. The standardized frame is monotone in the objective's units
+    /// (`σ > 0`), so the `argmax` over `θ` is identical either way.
+    #[must_use]
+    pub fn ucb(&self, variance_model: &Self, t: f64, theta: &[f64], beta: f64) -> f64 {
+        let (mean, _) = self.posterior_standardized(t, theta);
+        let (_, variance) = variance_model.posterior_standardized(t, theta);
+        beta.mul_add(variance.max(0.0).sqrt(), mean)
+    }
+
+    /// The number of training observations.
+    #[must_use]
+    pub fn n_train(&self) -> usize {
+        self.times.len()
+    }
+
+    /// The fitted forgetting rate `ε`.
+    #[must_use]
+    pub const fn epsilon(&self) -> f64 {
+        self.kernel.epsilon()
+    }
+
+    /// The fitted spatial lengthscale `ℓ`.
+    #[must_use]
+    pub const fn lengthscale(&self) -> f64 {
+        self.kernel.lengthscale()
+    }
+}
+
+/// The row-major `n × n` covariance `K = k(X, X) + σ_n²·I` for the TV kernel over
+/// the augmented `(times, thetas)` inputs.
+fn covariance_matrix(
+    times: &[f64],
+    thetas: &[Vec<f64>],
+    kernel: &TvKernel,
+    noise_variance: f64,
+) -> Vec<f64> {
+    let n = times.len();
+    let mut covariance = vec![0.0; n.saturating_mul(n)];
+    for i in 0..n {
+        for j in 0..n {
+            let (Some(&ti), Some(thi), Some(&tj), Some(thj)) =
+                (times.get(i), thetas.get(i), times.get(j), thetas.get(j))
+            else {
+                continue;
+            };
+            let mut entry = kernel.eval(ti, thi, tj, thj);
+            if i == j {
+                entry += noise_variance;
+            }
+            if let Some(slot) = covariance.get_mut(i * n + j) {
+                *slot = entry;
+            }
+        }
+    }
+    covariance
+}
+
+/// The log marginal likelihood `−½·yᵀK⁻¹y − ½·ln|K| − (n/2)·ln(2π)` of the
+/// standardized `targets` under the TV kernel; `None` when `K` is non-factorable.
+///
+/// The same closed form [`mle`](crate::gp) uses for the stationary GP, over the
+/// TV kernel — the objective the [`EPSILON_GRID`] search maximizes.
+fn log_marginal_likelihood(
+    times: &[f64],
+    thetas: &[Vec<f64>],
+    targets: &[f64],
+    kernel: &TvKernel,
+    noise_variance: f64,
+) -> Option<f64> {
+    let n = targets.len();
+    if n == 0 || times.len() != n || thetas.len() != n {
+        return None;
+    }
+    let covariance = covariance_matrix(times, thetas, kernel, noise_variance);
+    let chol = Cholesky::factor(&covariance, n, 0.0)?;
+    let alpha = chol.solve(targets);
+    let quad = dot(targets, &alpha);
+    let logdet = chol.log_det();
+    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - count_as_f64(n) * HALF_LN_2PI)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::excessive_precision,
+    clippy::float_cmp,
+    reason = "tests may compare exact constants and unwrap"
+)]
+mod tests {
+    use super::TvGp;
+
+    fn close(got: f64, want: f64, tol: f64, what: &str) {
+        assert!(
+            (got - want).abs() <= tol + tol * want.abs(),
+            "{what}: got {got:.18e}, want {want:.18e}, |diff| {:.3e}",
+            (got - want).abs()
+        );
+    }
+
+    /// The three golden training points shared by the posterior/UCB goldens.
+    fn golden_gp() -> TvGp {
+        // (t, θ, y): (0,[0.2],1.0), (1,[0.8],-0.5), (2,[0.5],0.3); ε=0.2, ℓ=0.4,
+        // σ_f²=1.0, σ_n²=1e-6. Explicit hyperparameters, no standardization.
+        TvGp::with_hyperparameters(
+            &[0.0, 1.0, 2.0],
+            &[vec![0.2], vec![0.8], vec![0.5]],
+            &[1.0, -0.5, 0.3],
+            0.2,
+            0.4,
+            1.0,
+            1e-6,
+        )
+        .unwrap()
+    }
+
+    /// THE TV-GP posterior GOLDEN: mean and
+    /// variance at two fixed queries, against an INDEPENDENT 60-dps `mpmath`
+    /// reference (Cholesky solve done in `mpmath`). A temporal-factor sign slip or
+    /// a Cholesky misuse reddens this.
+    #[test]
+    fn tv_gp_posterior_matches_the_independent_oracle() {
+        let gp = golden_gp();
+
+        // Query exactly on a training point (t=2, θ=0.5): mean recovers y₂=0.3 and
+        // variance collapses to ≈ σ_n². mpmath: 0.2999997139257536656,
+        // 9.9999789200134233119e-7.
+        let (mean, var) = gp.posterior(2.0, &[0.5]);
+        close(
+            mean,
+            0.299_999_713_925_753_665_6,
+            1e-9,
+            "posterior mean (on point)",
+        );
+        close(
+            var,
+            9.999_978_920_013_423_311_9e-7,
+            1e-9,
+            "posterior var (on point)",
+        );
+
+        // A genuine interpolation query (t=1.5, θ=0.35) — discriminating in the
+        // temporal factor. mpmath: 0.65785731462410857507, 0.15029881443130252661.
+        let (mean2, var2) = gp.posterior(1.5, &[0.35]);
+        close(
+            mean2,
+            0.657_857_314_624_108_575_07,
+            1e-9,
+            "posterior mean (interp)",
+        );
+        close(
+            var2,
+            0.150_298_814_431_302_526_61,
+            1e-9,
+            "posterior var (interp)",
+        );
+    }
+
+    /// THE GP-UCB GOLDEN: `μ + β·σ` at the
+    /// interpolation query with `β = 2`, against the `mpmath` reference. With
+    /// `with_hyperparameters` (no standardization) the standardized UCB equals the
+    /// raw one.
+    #[test]
+    fn tv_gp_ucb_matches_the_independent_oracle() {
+        let gp = golden_gp();
+        // mpmath μ+2σ at (t=1.5, θ=0.35): 1.4332251355486102558.
+        let ucb = gp.ucb(&gp, 1.5, &[0.35], 2.0);
+        close(ucb, 1.433_225_135_548_610_255_8, 1e-9, "ucb (interp, β=2)");
+
+        // And at the on-point query (β=2): 0.30199971181775389701.
+        close(
+            gp.ucb(&gp, 2.0, &[0.5], 2.0),
+            0.301_999_711_817_753_897_01,
+            1e-9,
+            "ucb (on point, β=2)",
+        );
+    }
+
+    /// A sign flip in the temporal exponent (forgetting the *future* instead of
+    /// the past, i.e. `(1-ε)^(-|Δt|/2)`) genuinely moves the interpolation
+    /// posterior — the guard the golden's 1e-9 tolerance enforces. Here we prove
+    /// the query is temporally sensitive at all: the same `θ` at a different `t`
+    /// gives a different mean.
+    #[test]
+    fn the_posterior_is_time_sensitive() {
+        let gp = golden_gp();
+        let (m_early, _) = gp.posterior(0.5, &[0.35]);
+        let (m_late, _) = gp.posterior(1.9, &[0.35]);
+        assert_ne!(
+            m_early, m_late,
+            "a time-varying GP must give a θ a different mean at a different time"
+        );
+    }
+
+    /// `with_pending` only shrinks the variance (repels a duplicate) and leaves
+    /// the mean untouched — PB2's `m`/`m1` split.
+    #[test]
+    fn pending_points_shrink_variance_without_moving_the_mean() {
+        let gp = golden_gp();
+        let query_theta = [0.35];
+        let (mean, base_var) = gp.posterior_standardized(1.5, &query_theta);
+
+        // A pending suggestion right at the query θ, at the query time.
+        let padded = gp.with_pending(1.5, &[query_theta.to_vec()]).unwrap();
+        let (mean_m, _) = gp.posterior_standardized(1.5, &query_theta);
+        let (_, padded_var) = padded.posterior_standardized(1.5, &query_theta);
+
+        assert_eq!(mean, mean_m, "the mean model is unchanged");
+        assert!(
+            padded_var < base_var,
+            "a pending point at the query must shrink the variance there: {padded_var} < \
+             {base_var}"
+        );
+        // Empty pending returns `None` — the caller then uses the pending-free
+        // variance (this GP itself).
+        assert!(gp.with_pending(1.5, &[]).is_none());
+    }
+
+    /// The heuristic fit is deterministic and picks a grid `ε` — same data, same
+    /// fit, bit-for-bit.
+    #[test]
+    fn the_heuristic_fit_is_deterministic() {
+        let times = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let thetas = [vec![0.1], vec![0.3], vec![0.5], vec![0.7], vec![0.9]];
+        let targets = [0.2, 0.5, 0.9, 0.6, 0.1];
+        let a = TvGp::fit(&times, &thetas, &targets).unwrap();
+        let b = TvGp::fit(&times, &thetas, &targets).unwrap();
+        assert_eq!(a.epsilon(), b.epsilon());
+        assert_eq!(a.lengthscale(), b.lengthscale());
+        assert_eq!(
+            a.posterior(0.5, &[0.5]),
+            b.posterior(0.5, &[0.5]),
+            "same data → identical posterior"
+        );
+        // ε is one of the grid points.
+        assert!(super::EPSILON_GRID.contains(&a.epsilon()));
+    }
+
+    /// Degenerate inputs are refused cleanly, never a panic.
+    #[test]
+    fn degenerate_inputs_are_refused() {
+        assert!(TvGp::fit(&[], &[], &[]).is_err());
+        assert!(
+            TvGp::with_hyperparameters(&[0.0], &[vec![0.5]], &[1.0, 2.0], 0.1, 0.4, 1.0, 1e-6)
+                .is_err(),
+            "length mismatch is refused"
+        );
+    }
+}

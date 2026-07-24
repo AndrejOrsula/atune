@@ -67,7 +67,7 @@
 //! |---|---|
 //! | [`prelude`] | what writing an *objective* needs, and nothing else |
 //! | crate root | the same handful of names, for callers who dislike glob imports |
-//! | [`clock`], [`error`], [`id`], [`objective`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`space`], [`storage`], [`study`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
+//! | [`clock`], [`error`], [`id`], [`objective`], [`online`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`space`], [`storage`], [`study`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
 //! | [`atune_core`] | the escape hatch — everything, uncurated |
 //!
 //! A few `atune_core` items are deliberately **not** re-exported, because they
@@ -122,28 +122,47 @@
 //!   `std::net`. Needs no new dependency (only `serde_json`, already in the
 //!   graph).
 //!
-//! The following names are reserved and currently no-ops (see `Cargo.toml`):
-//! `gp`,
-//! `fanova`, `async`.
+//! - **`importance`** — in-house **PED-ANOVA** hyperparameter importance,
+//!   in the [`importance`] module: a closed-form, fully deterministic
+//!   [`param_importances`] over completed trials,
+//!   matching Optuna's `PedAnovaImportanceEvaluator` to floating-point
+//!   precision. In the facade rather than `atune_core` only because it wants a
+//!   high-accuracy `erf` (`libm`); a default or `--no-default-features` build
+//!   compiles neither.
+//! - **`gp`** — the in-house **GP-EI** sampler, in the `atune::gp` module
+//!   (only present with the feature, which is why this is not a link),
+//!   re-exported as [`sampler::GpEi`](sampler). A Matérn-5/2 Gaussian process over
+//!   the `[0, 1]^d` unit hypercube with a `faer` Cholesky and the numerically
+//!   stable analytic **logEI** acquisition (Ament et al. 2023). Here rather than in
+//!   `atune_core` for the same reason `cmaes` is: it pulls `faer`, so keeping it in
+//!   the facade is what lets `atune_core` stay tiny and `wasm32`-green in every
+//!   feature combination.
+//!
+//! The following name is reserved and currently a no-op (see `Cargo.toml`):
+//! `async` (later).
 //!
 //! # Status
 //!
-//! Implemented so far: atune is RL-first. What exists is what is exported:
-//! the domain model; [`MemStorage`] and the flagship
+//! Implemented so far: atune is RL-first. What exists is
+//! what is exported: the domain model; [`MemStorage`], the flagship
 //! [`JournalStorage`](storage::JournalStorage) (resume-by-replay, shared-fs
-//! safe); the [`Random`], [`Grid`], [`Tpe`], [`Qmc`], the stateful
-//! differential-evolution-Hyperband [`Dehb`], (behind the `cmaes`
-//! feature) the in-house `Cmaes` and the multi-objective [`Nsga2`]
-//! samplers with the [`pareto`] comparison layer; the
+//! safe), the `SqliteStorage` backend and (`remote`) the
+//! network [`RemoteStorage`](storage) + `atune serve`; the [`Random`], [`Grid`],
+//! [`Tpe`], [`Qmc`], the stateful differential-evolution-Hyperband
+//! [`Dehb`], the in-house `Cmaes` and the multi-objective
+//! [`Nsga2`] samplers with the [`pareto`] comparison layer; the
 //! [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
 //! [`scheduler::HyperbandPruner`] schedulers and the
 //! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
 //! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
-//! `#[derive(Space)]` and the string DSL; the ask/tell study loop and
-//! subprocess executor; (behind the `sqlite` feature) the
-//! `SqliteStorage` backend; and the `run`/`ask`/`tell`/`best`/`trials`/
-//! `export`/`top`/`report` CLI with `optuna-compat` export. No API is stable
-//! yet.
+//! `#[derive(Space)]` and the string DSL; the ask/tell study loop and subprocess
+//! executor; Optuna journal import + journal
+//! and RDB-sqlite export; in-house PED-ANOVA
+//! [`param_importances`]; the in-loop real-time
+//! [`OnlineTuner`]; the [`open_storage`] spec front door
+//! (`:memory:`/`*.atj`/`*.db`/`atune://`); the `run`/`ask`/`tell`/`best`/`trials`/
+//! `export`/`import`/`serve`/`importance`/`top`/`report` CLI; and a Python
+//! package (`atune_py`). The public API may still evolve.
 
 pub use atune_core;
 
@@ -151,10 +170,11 @@ pub use atune_core;
 // callers who prefer `atune::Study` to a glob import. Anything larger belongs
 // in a module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
+pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{
-    AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt, Scheduler,
-    WilcoxonPruner,
+    AshaPruner, Decision, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt,
+    Scheduler, WilcoxonPruner,
 };
 pub use atune_core::seed::Stream;
 pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
@@ -252,10 +272,11 @@ pub mod prelude {
 
     pub use crate::{Error, Result};
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
+    pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
     pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{
-        AshaPruner, Decision, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt, Scheduler,
-        WilcoxonPruner,
+        AshaPruner, Decision, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler, Patient,
+        Pbt, Scheduler, WilcoxonPruner,
     };
     pub use atune_core::seed::Stream;
     pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
@@ -290,13 +311,40 @@ pub mod objective {
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 }
 
+/// In-loop online tuning: a real-time tuner that runs *inside* one training run
+///
+/// [`OnlineTuner`] adapts hyperparameters mid-run from the per-round return — the
+/// clustered sliding-window UCB [`Mabc`] bandit or the [`PbtLite`]
+/// scalar-perturbation policy — on an `O(clusters)`, allocation-free,
+/// deadline-safe hot path. The honest ablation (online vs static vs PBT-lite over
+/// a seed sweep) lives in `atune_bench`'s `online_oracle`.
+pub mod online {
+    pub use atune_core::online::{
+        Choice, DEFAULT_EXPLORATION, DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_WINDOW,
+        MAX_WINDOW, Mabc, ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION, OnlineTuner, OnlineTunerBuilder,
+        PbtLite, Policy,
+    };
+}
+
 /// The sampling seam and the built-in samplers.
 pub mod sampler {
+    /// The in-house CARBS cost-aware Bayesian-optimization sampler (needs the
+    /// `carbs` feature, which implies `gp`). It lives in the facade rather than in
+    /// `atune_core` because it pulls `faer` through the shared [`crate::gp`] core;
+    /// see [`crate::carbs`].
+    #[cfg(feature = "carbs")]
+    pub use crate::carbs::Carbs;
     /// The in-house CMA-ES sampler (needs the `cmaes` feature). It lives in the
     /// facade rather than in `atune_core` because it pulls `faer`; see
     /// [`crate::cmaes`].
     #[cfg(feature = "cmaes")]
     pub use crate::cmaes::Cmaes;
+    /// The in-house GP-EI (logEI) sampler (needs the `gp` feature). It lives in
+    /// the facade rather than in `atune_core` because it pulls `faer`; see
+    /// [`crate::gp`]. [`HyperFit`] selects its hyperparameter source (MLE by
+    /// default, or the median heuristic).
+    #[cfg(feature = "gp")]
+    pub use crate::gp::{GpEi, HyperFit};
     pub use atune_core::sampler::{
         DEFAULT_CROSSOVER_ETA, DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_ETA,
         DEFAULT_MUTATION_FACTOR, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB, Dehb, Grid,
@@ -316,6 +364,11 @@ pub mod sampler {
 /// population scheduler: an underperformer copies and perturbs a top performer's
 /// checkpoint via [`Decision::Fork`] (exploit + explore).
 pub mod scheduler {
+    /// The in-house PB2 (Population-Based Bandit) scheduler — the first *facade*
+    /// scheduler (needs the `pb2` feature). It lives in the facade rather than in
+    /// `atune_core` because its time-varying GP pulls `faer`; see [`crate::pb2`].
+    #[cfg(feature = "pb2")]
+    pub use crate::pb2::Pb2;
     pub use atune_core::scheduler::{
         AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_MIN_PAIRS,
         DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION,
@@ -457,6 +510,26 @@ pub mod trial {
 #[cfg(feature = "cmaes")]
 pub mod cmaes;
 
+// The in-house GP-EI (logEI) sampler (the `gp` feature). Same reason as `cmaes`
+// above for the plain `//` here: the module carries its own `//!` documentation
+// with intra-doc links that an outer `///` would concatenate and misresolve in
+// this scope.
+#[cfg(feature = "gp")]
+pub mod gp;
+
+// The in-house PB2 (Population-Based Bandit) scheduler (the `pb2` feature). Same
+// reason as `cmaes`/`gp` above for the plain `//` here: the module documents
+// itself with intra-doc links an outer `///` would misresolve in this scope.
+#[cfg(feature = "pb2")]
+pub mod pb2;
+
+// The in-house CARBS cost-aware Bayesian-optimization sampler (the `carbs`
+// feature). Same reason as `cmaes`/`gp`/`pb2` above for the plain `//` here: the
+// module documents itself with intra-doc links an outer `///` would misresolve in
+// this scope.
+#[cfg(feature = "carbs")]
+pub mod carbs;
+
 // The `SQLite` storage backend (the `sqlite` feature). Same reason as `cmaes`
 // above for the missing outer doc comment: the module documents itself.
 #[cfg(feature = "sqlite")]
@@ -483,3 +556,16 @@ pub mod remote;
 /// [`export_study`]: optuna_compat::export_study
 #[cfg(feature = "optuna-compat")]
 pub mod optuna_compat;
+
+// In-house PED-ANOVA hyperparameter importance (the `importance` feature).
+// Same reason as `cmaes`/`sqlite`/`remote` above for the plain `//` here: the
+// module carries its own `//!` documentation with intra-doc links that an outer
+// `///` would concatenate and misresolve in this scope.
+#[cfg(feature = "importance")]
+pub mod importance;
+
+// The two importance entry points, lifted to the crate root alongside the other
+// feature-gated surfaces so `atune::param_importances` resolves without a glob
+// (the `importance` module is their home; this is the convenience path).
+#[cfg(feature = "importance")]
+pub use importance::{normalized, param_importances};
