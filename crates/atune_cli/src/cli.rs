@@ -3,9 +3,10 @@
 //! The subcommands: `run` (the headline
 //! one-shot tuner), the scripted `ask`/`tell` handshake, the `best`/`trials`
 //! porcelain, `export` (the Optuna-journal writer — the
-//! optuna-dashboard on-ramp), and the viewers `top` (a live terminal
-//! view) and `report` (a self-contained static HTML report). `import`/`serve`
-//! are later milestones and are deliberately absent — they are not stubbed
+//! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal
+//! reader), and the viewers `top` (a live terminal
+//! view) and `report` (a self-contained static HTML report). `serve`
+//! is a later milestone and is deliberately absent — it is not stubbed
 //! here.
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -36,6 +37,8 @@ pub(crate) enum Command {
     Trials(StudyQuery),
     /// Export a study to an Optuna journal file (for optuna-dashboard).
     Export(ExportArgs),
+    /// Import an Optuna journal file into an atune storage.
+    Import(ImportArgs),
     /// Watch a study live in the terminal (a read-only viewer, no server).
     Top(TopArgs),
     /// Write a study as a self-contained static HTML report.
@@ -208,10 +211,40 @@ pub(crate) struct ExportArgs {
 
     /// Write the Optuna journal to this path (omit, or `-`, for stdout).
     ///
-    /// The Optuna journal file is the only export format today; `--optuna PATH`
-    /// selects it and names the output. Import and the RDB-sqlite writer are not available yet.
+    /// `--optuna PATH` selects Optuna's journal-file format and names the output.
+    /// With neither `--optuna` nor `--optuna-rdb`, the journal goes to stdout; if
+    /// only `--optuna-rdb` is given, nothing goes to stdout.
     #[arg(long, value_name = "PATH")]
     pub(crate) optuna: Option<PathBuf>,
+
+    /// Also write an Optuna **RDB-sqlite** database to this path.
+    ///
+    /// Optuna's relational on-disk form: `optuna-dashboard sqlite:///<PATH>` or
+    /// `optuna.load_study(storage="sqlite:///<PATH>")` opens it. An existing file
+    /// at `PATH` is replaced. May be combined with `--optuna` (each names its own
+    /// output). Unlike `--optuna`, it has no stdout form — a database needs a path.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) optuna_rdb: Option<PathBuf>,
+}
+
+/// `atune import` — read an Optuna journal file into an atune storage.
+///
+/// The reverse of `export`: replay an Optuna journal-file op log (whatever
+/// `optuna.optimize` or `study.add_trial` wrote) into an atune storage named by
+/// a spec string, so an Optuna study can be read, resumed and tuned by atune
+///; lossy or foreign entries
+/// (sampler system attrs, arbitrary user attrs) are skipped and reported, never
+/// fatal.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ImportArgs {
+    /// The Optuna journal file to read.
+    #[arg(value_name = "INPUT")]
+    pub(crate) input: PathBuf,
+
+    /// The destination storage, as a spec: `:memory:`, a `*.atj` journal, or a
+    /// `*.db`/`*.sqlite` database.
+    #[arg(long, value_name = "SPEC")]
+    pub(crate) storage: String,
 }
 
 /// `atune top` — a live terminal view of a study, read from its journal.

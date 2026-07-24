@@ -1,0 +1,71 @@
+//! `atune import` — read an Optuna journal file into an atune storage.
+//!
+//! The reverse of `atune export --optuna` (
+//! decision: open the destination storage from its spec string, replay
+//! the Optuna journal op log into it, and print what was imported and what was
+//! skipped. The translation itself — the two `CREATE_TRIAL` shapes, the
+//! distribution/state mapping, the non-finite-token handling and the honest
+//! lossiness accounting — lives in [`atune::optuna_compat`]; this module is the
+//! CLI shell around it.
+
+use std::fs::File;
+use std::io::BufReader;
+
+use atune::optuna_compat;
+
+use crate::cli::ImportArgs;
+use crate::common::{CliError, CliResult};
+
+/// Runs `atune import`.
+///
+/// Opens the destination `--storage` by spec (`:memory:`, a `*.atj` journal, a
+/// `*.db` database), replays the Optuna journal at `input` into it, and prints
+/// the [`ImportReport`](optuna_compat::ImportReport). The honesty caveats — that
+/// imported trials carry import-time timestamps, and that Optuna
+/// `RUNNING`/paused trials import unfinished — are printed alongside the counts.
+///
+/// # Errors
+///
+/// [`CliError::Usage`] if the journal file does not exist; [`CliError::Atune`]
+/// if the storage spec is unrecognized or the destination backend faults;
+/// [`CliError::Io`] if the journal cannot be read.
+pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
+    if !args.input.exists() {
+        return Err(CliError::usage(format!(
+            "no Optuna journal at `{}` to import",
+            args.input.display()
+        )));
+    }
+
+    let storage = atune::open_storage(&args.storage)?;
+    let reader = BufReader::new(File::open(&args.input)?);
+    let report = optuna_compat::import_journal(reader, storage.as_ref())?;
+
+    println!(
+        "imported {} stud{} and {} trial{} from `{}` into `{}`",
+        report.studies,
+        if report.studies == 1 { "y" } else { "ies" },
+        report.trials,
+        if report.trials == 1 { "" } else { "s" },
+        args.input.display(),
+        args.storage,
+    );
+
+    let skipped = report.skipped_total();
+    if skipped > 0 {
+        println!(
+            "{skipped} entr{} skipped (not representable in atune):",
+            if skipped == 1 { "y" } else { "ies" }
+        );
+        for note in report.skipped_notes() {
+            println!("  - {note}");
+        }
+    }
+
+    // The two fidelity caveats a caller must know (`optuna_compat::import`).
+    println!(
+        "note: imported trials carry import-time timestamps (Optuna's datetimes are not \
+         settable through the storage seam), and Optuna RUNNING/paused trials import unfinished."
+    );
+    Ok(())
+}

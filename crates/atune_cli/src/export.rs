@@ -17,17 +17,24 @@ use atune::study::Study;
 use crate::cli::ExportArgs;
 use crate::common::{CliError, CliResult, STUDY_ID, open_journal_read_only, study_exists};
 
-/// Runs `atune export --optuna`.
+/// Runs `atune export` (`--optuna` and/or `--optuna-rdb`).
 ///
 /// Opens the study **read-only** (a pure query must neither create nor lock the
-/// journal, exactly as `best`/`trials` do), then writes the Optuna journal to
-/// the `--optuna` path — or to standard output when it is omitted or `-`.
+/// journal, exactly as `best`/`trials` do), then writes:
+///
+/// - the Optuna **journal** to the `--optuna` path, or to standard output when it
+///   is omitted or `-` — unless only `--optuna-rdb` was given, in which case the
+///   journal is not written at all (the user asked for the database, not a
+///   stdout dump);
+/// - the Optuna **RDB-sqlite** database to the `--optuna-rdb` path, when given.
+///
+/// The two outputs are independent; giving both writes both.
 ///
 /// # Errors
 ///
 /// [`CliError::Usage`] if the study file is absent or holds no study;
 /// [`CliError::Atune`] on a backend or export fault; [`CliError::Io`] if the
-/// output file cannot be written.
+/// journal output file cannot be written.
 pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
     if !args.study.exists() {
         return Err(no_study(args));
@@ -38,19 +45,28 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
     }
     let study = Study::builder().storage(storage).load(STUDY_ID)?;
 
-    match args.optuna.as_deref() {
-        Some(path) if path != Path::new("-") => {
+    // The RDB-sqlite database (a file; never stdout).
+    if let Some(path) = args.optuna_rdb.as_deref() {
+        optuna_compat::export_study_rdb(&study, path)?;
+    }
+
+    // The journal. Written unless the invocation asked *only* for the database.
+    match (args.optuna.as_deref(), args.optuna_rdb.is_some()) {
+        (Some(path), _) if path != Path::new("-") => {
             let mut writer = BufWriter::new(File::create(path)?);
             optuna_compat::export_study(&study, &mut writer)?;
             writer.flush()?;
         }
-        _ => {
-            // Omitted or `-`: stream to stdout.
+        // Explicit `-`, or no journal path while no database was requested either:
+        // stream the journal to stdout (the historical default).
+        (Some(_), _) | (None, false) => {
             let stdout = io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
             optuna_compat::export_study(&study, &mut writer)?;
             writer.flush()?;
         }
+        // Only `--optuna-rdb`: the database is the whole output.
+        (None, true) => {}
     }
     Ok(())
 }

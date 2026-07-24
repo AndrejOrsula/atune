@@ -1,13 +1,21 @@
-//! Optuna journal-file **export** — a GUI with zero GUI code.
+//! Optuna journal-file interop — a GUI with zero GUI code.
 //!
-//! This is the writer half of the `optuna-compat` feature
-//! (the two-way Optuna bridge).
-//! It turns an atune study into an **Optuna journal file**: the
-//! append-only op-code log that
-//! [`optuna.storages.JournalStorage`](https://optuna.readthedocs.io) reads. An
-//! existing `optuna-dashboard` (or `optuna.load_study`, `optuna best-trial`, the
-//! whole Optuna viz stack) then opens an atune study directly — so the first real
-//! study is viewable without atune shipping a single line of dashboard code.
+//! The `optuna-compat` feature
+//! is a two-way bridge to
+//! Optuna's **journal file**: the append-only op-code log that
+//! [`optuna.storages.JournalStorage`](https://optuna.readthedocs.io) reads and
+//! writes.
+//!
+//! - [`export_study`] is the **writer** half: it turns an atune study
+//!   into an Optuna journal file, so an existing `optuna-dashboard` (or
+//!   `optuna.load_study`, the whole Optuna viz stack) opens an atune study
+//!   directly — the first real study is viewable without atune shipping a single
+//!   line of dashboard code.
+//! - [`import_journal`](crate::optuna_compat::import_journal) is the **reader**
+//!  half: it replays an Optuna journal op log into any atune
+//!   [`Storage`](atune_core::storage::Storage), so a study produced by
+//!   `optuna.optimize` (or `study.add_trial`) can be read, resumed and tuned by
+//!  atune (`atune import`). It closes.
 //!
 //! ```no_run
 //! use atune::optuna_compat;
@@ -20,8 +28,12 @@
 //! # }
 //! ```
 //!
-//! This module is **export only**. Optuna-journal *import* and the RDB-sqlite
-//! writer are not implemented yet.
+//! The other half — the RDB-sqlite writer `export_study_rdb` (`atune export
+//! --optuna-rdb`) — ships behind the `optuna-rdb` feature (`= ["optuna-compat",
+//! "sqlite"]`): it writes Optuna's *relational* on-disk form (the `sqlite:///…`
+//! `RDBStorage` database) instead of the journal, mirrored from Optuna 4.9.0's
+//! own schema. Its exact
+//! mapping lives on the (feature-gated) `rdb` module.
 //!
 //! # The op log this writes
 //!
@@ -98,8 +110,11 @@
 //!   — Optuna has no multi-seed concept to receive it.
 
 mod datetime;
+mod import;
 mod json;
 mod mapping;
+#[cfg(feature = "optuna-rdb")]
+mod rdb;
 
 use std::io::{self, Write};
 
@@ -115,7 +130,10 @@ use mapping::{
     internal_repr, state_code,
 };
 
+pub use import::{ImportReport, import_journal};
 pub use mapping::EXPORT_WORKER_ID;
+#[cfg(feature = "optuna-rdb")]
+pub use rdb::export_study_rdb;
 
 /// One trial to export, paired with its multi-seed fan (if it has one).
 ///

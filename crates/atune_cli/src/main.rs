@@ -14,10 +14,12 @@
 //! - `best` / `trials` — read a study back, as text or JSON;
 //! - `export` — write a study as an Optuna journal file (`--optuna`), so it
 //!   opens in optuna-dashboard with zero atune GUI code;
+//! - `import` — read an Optuna journal file into an atune storage
+//!   reverse of `export`);
 //! - `top` — a live terminal view of a study (ratatui), read-only, no server;
 //! - `report` — a self-contained static HTML report of a study.
 //!
-//! `import`/`serve` are planned releases and are deliberately not present.
+//! `serve` is a planned releases and is deliberately not present.
 //!
 //! Every fallible path returns a value: a bad argument or a failed child is a
 //! [`CliError`](common::CliError) and a non-zero exit, never a panic. Argument
@@ -28,6 +30,7 @@ mod cli;
 mod common;
 mod export;
 mod handshake;
+mod import;
 mod report;
 mod report_html;
 mod run;
@@ -62,6 +65,7 @@ fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Best(query) => report::best(query),
         Command::Trials(query) => report::trials(query),
         Command::Export(args) => export::export(args),
+        Command::Import(args) => import::import(args),
         Command::Top(args) => top::top(args),
         Command::Report(args) => report_html::report(args),
     }

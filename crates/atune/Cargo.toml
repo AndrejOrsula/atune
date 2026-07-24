@@ -50,13 +50,24 @@ fanova = []
 # Tokio adapter wrapping ask/tell for async objectives (not yet scheduled).
 async = []
 
-# Optuna journal/RDB interop. The **export** half — `atune export --optuna`, an
+# Optuna journal interop. The **export** half — `atune export --optuna`, an
 # Optuna journal-file writer so an atune study opens in optuna-dashboard with
-# zero GUI code — comes first; import and the RDB-sqlite writer follow.
-# It pulls `serde_json` (already in the graph via `atune_core`) only to render
-# shortest round-tripping floats; the writer is otherwise dependency-free and
-# `atune_core` stays untouched (this is a facade-only feature).
+# zero GUI code — and the **import** half (`atune import`, an Optuna-journal
+# reader). Both are journal-file only; the RDB-sqlite writer is the separate
+# `optuna-rdb` feature below (it needs the sqlite dependency the journal path
+# does not). This feature pulls `serde_json` (already in the graph via
+# `atune_core`) only to render shortest round-tripping floats; it is otherwise
+# dependency-free and `atune_core` stays untouched (this is a facade-only
+# feature).
 optuna-compat = ["dep:serde_json"]
+# Optuna **RDB-sqlite** export: `atune export --optuna-rdb <file.db>`
+# writes Optuna's relational on-disk form (the `sqlite:///…` `RDBStorage`
+# database), schema mirrored from what the installed Optuna 4.9.0 actually
+# writes. It is `optuna-compat` (the shared distribution/state/attr mapping) plus
+# `sqlite` (the bundled `rusqlite` this writer opens the fresh database with), so
+# the heavy `rusqlite` edge only enters when this feature is on — the plain
+# journal export stays dependency-light.
+optuna-rdb = ["optuna-compat", "sqlite"]
 
 [dependencies]
 atune_core.workspace = true

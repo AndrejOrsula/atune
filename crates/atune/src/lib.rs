@@ -104,10 +104,15 @@
 //!   a file-backed database is OS code. The many-worker-single-host, long-study,
 //!   `SELECT`-it-yourself counterpart to the shared-filesystem journal.
 //! - **`optuna-compat`** — the Optuna interoperability facade
-//!   ([`optuna_compat`]). This slice ships the **export** half: an Optuna
-//!   journal-file writer (`atune export --optuna`) so an atune study opens in
-//!   optuna-dashboard and the whole Optuna viz stack with zero atune GUI code
-//! The import path and RDB-sqlite writer are not implemented yet.
+//!   ([`optuna_compat`]). Ships both journal-file directions: the **export** half
+//!   (`atune export --optuna`) so an atune study opens in optuna-dashboard and the
+//!   whole Optuna viz stack with zero atune GUI code, and the **import** half
+//!   (`atune import`, an Optuna-journal reader) so an Optuna study is read,
+//!  resumed and tuned by atune. The
+//!   RDB-sqlite writer is the separate **`optuna-rdb`** feature (`= ["optuna-compat",
+//!   "sqlite"]`): `atune export --optuna-rdb` writes Optuna's relational
+//!   `sqlite:///…` `RDBStorage` database, its schema mirrored from Optuna 4.9.0's
+//!   own output.
 //!
 //! The following names are reserved and currently no-ops (see `Cargo.toml`):
 //! `gp`,
@@ -450,8 +455,10 @@ pub mod sqlite;
 /// atune study as an Optuna journal-file op log, so an existing `optuna-dashboard`
 /// (or `optuna.load_study`, the whole Optuna viz stack) reads atune studies
 /// directly (
-/// differentiator 5). This slice is **export only**; Optuna-journal import
-/// and the RDB-sqlite writer are planned.
+/// differentiator 5). Both journal directions ship — [`export_study`] and the
+/// [`import_journal`](optuna_compat::import_journal) reader — and the RDB-sqlite
+/// writer `export_study_rdb` ships behind the extra `optuna-rdb` feature (`atune
+/// export --optuna-rdb`, Optuna's relational `sqlite:///…` store).
 ///
 /// [`export_study`]: optuna_compat::export_study
 #[cfg(feature = "optuna-compat")]
