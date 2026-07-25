@@ -1,0 +1,278 @@
+//! View 2 — per-seed band curves (the unique multi-seed view).
+//!
+//! A multi-seed trial evaluates one configuration under several seeds; each seed
+//! reports its own learning curve. This view draws every seed's curve plus the
+//! **min/max band** across seeds — the spread the trial-level aggregate hides.
+//! Data is the trial's replicate fan
+//! ([`FrozenTrial::replicates`](atune_core::trial::FrozenTrial::replicates), each
+//! a [`ReplicateResult`](atune_core::seed_protocol::ReplicateResult) with its own
+//! `intermediates`), which the app fills from
+//! [`Study::trial_with_fan`](atune_core::study::Study::trial_with_fan) for a
+//! loaded study and the demo sets directly.
+
+use super::{P, norm};
+use atune_core::trial::FrozenTrial;
+
+/// One seed's learning curve for objective `obj`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SeedCurve {
+    /// The seed this replicate ran under.
+    pub seed: u64,
+    /// `(step, value)` reports in step order. Falls back to a single point at
+    /// the replicate's final value when it reported no intermediates.
+    pub points: Vec<(f64, f64)>,
+}
+
+/// The per-seed curves of a trial's replicate fan, for objective `obj`.
+///
+/// Empty when the trial carries no fan (a single-seed trial) or reports nothing
+/// for `obj`.
+pub(crate) fn seed_curves(trial: &FrozenTrial, obj: usize) -> Vec<SeedCurve> {
+    trial
+        .replicates
+        .iter()
+        .filter_map(|rep| {
+            let mut points: Vec<(f64, f64)> = rep
+                .intermediates
+                .iter()
+                .filter_map(|(step, values)| values.get(obj).map(|v| (as_f64(*step), *v)))
+                .filter(|(_, v)| v.is_finite())
+                .collect();
+            if points.is_empty() {
+                let final_value = rep.value(obj).filter(|v| v.is_finite())?;
+                points.push((0.0, final_value));
+            }
+            Some(SeedCurve {
+                seed: rep.seed,
+                points,
+            })
+        })
+        .collect()
+}
+
+/// The min / max / mean band across seeds at one step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BandStat {
+    /// The step this statistic is taken at.
+    pub step: f64,
+    /// The lowest current value across the seeds that have started by `step`.
+    pub lo: f64,
+    /// The highest current value across the seeds that have started by `step`.
+    pub hi: f64,
+    /// The mean current value across the seeds that have started by `step`.
+    pub mean: f64,
+}
+
+/// The min/max/mean envelope of a set of seed curves, one [`BandStat`] per step at
+/// which any seed reported, in ascending step order.
+///
+/// The seeds are overlaid on the **union** of their step grids, and at each step
+/// every seed that has started (reported at or before that step) contributes its
+/// most-recent value, **carried forward**. So a seed that reported on a coarser
+/// grid still contributes at the finer steps in between, and a step where only one
+/// seed happens to report no longer collapses the band to a false zero-width line.
+/// On an aligned grid — every seed reporting at every step, the common case and
+/// what the demo's fans use — carry-forward is exactly the per-step min/max/mean.
+pub(crate) fn band_envelope(curves: &[SeedCurve]) -> Vec<BandStat> {
+    // Collect every reported step (sorted, deduplicated by bit pattern).
+    let mut steps: Vec<f64> = curves
+        .iter()
+        .flat_map(|c| c.points.iter().map(|(s, _)| *s))
+        .collect();
+    steps.sort_by(f64::total_cmp);
+    steps.dedup();
+
+    steps
+        .into_iter()
+        .filter_map(|step| {
+            let values: Vec<f64> = curves
+                .iter()
+                .filter_map(|c| value_at_or_before(c, step))
+                .collect();
+            if values.is_empty() {
+                return None;
+            }
+            let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mean = values.iter().sum::<f64>() / as_f64_len(values.len());
+            Some(BandStat { step, lo, hi, mean })
+        })
+        .collect()
+}
+
+/// A seed curve's most-recent value at or before `step` (carry-forward), or `None`
+/// if the seed has not yet reported by `step`.
+fn value_at_or_before(curve: &SeedCurve, step: f64) -> Option<f64> {
+    curve
+        .points
+        .iter()
+        .filter(|(s, _)| *s <= step)
+        .max_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, v)| *v)
+}
+
+/// The screen-independent geometry of the band view.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BandsGeometry {
+    /// One polyline per seed curve.
+    pub curves: Vec<Vec<P>>,
+    /// The mean polyline across seeds.
+    pub mean: Vec<P>,
+    /// The lower edge of the min/max band, one point per step, left→right.
+    pub lo: Vec<P>,
+    /// The upper edge of the min/max band, one point per step, left→right
+    /// (aligned with [`Self::lo`], so consecutive `(lo, hi)` pairs form the
+    /// quads the app fills the band with).
+    pub hi: Vec<P>,
+    /// The min/max band as a closed polygon (lo left→right, then hi right→left).
+    pub band: Vec<P>,
+    /// The step range spanned, `(lo, hi)`.
+    pub x_range: (f64, f64),
+    /// The value range spanned, `(lo, hi)`.
+    pub y_range: (f64, f64),
+}
+
+/// Maps seed curves and their envelope into the normalized plot box.
+pub(crate) fn bands_geometry(curves: &[SeedCurve]) -> BandsGeometry {
+    let envelope = band_envelope(curves);
+    let (x_lo, x_hi) = super::bounds(curves.iter().flat_map(|c| c.points.iter().map(|(s, _)| *s)));
+    let (y_lo, y_hi) = super::bounds(curves.iter().flat_map(|c| c.points.iter().map(|(_, v)| *v)));
+    let map = |step: f64, value: f64| P::new(norm(step, x_lo, x_hi), norm(value, y_lo, y_hi));
+
+    let curve_lines = curves
+        .iter()
+        .map(|c| c.points.iter().map(|(s, v)| map(*s, *v)).collect())
+        .collect();
+    let mean = envelope.iter().map(|b| map(b.step, b.mean)).collect();
+    let lo: Vec<P> = envelope.iter().map(|b| map(b.step, b.lo)).collect();
+    let hi: Vec<P> = envelope.iter().map(|b| map(b.step, b.hi)).collect();
+
+    let mut band: Vec<P> = lo.clone();
+    band.extend(hi.iter().rev().copied());
+
+    BandsGeometry {
+        curves: curve_lines,
+        mean,
+        lo,
+        hi,
+        band,
+        x_range: (x_lo, x_hi),
+        y_range: (y_lo, y_hi),
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "resource steps and small replicate counts are exactly representable in f64"
+)]
+fn as_f64(step: u64) -> f64 {
+    step as f64
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the number of replicates in a fan is tiny"
+)]
+fn as_f64_len(len: usize) -> f64 {
+    len as f64
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::float_cmp,
+    clippy::expect_used,
+    reason = "geometry maps exact hand-computed constants; tests may panic"
+)]
+mod tests {
+    use super::{band_envelope, bands_geometry, seed_curves};
+    use crate::demo;
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::seed_protocol::ReplicateResult;
+    use atune_core::trial::{FrozenTrial, TrialState};
+
+    fn fan_trial() -> FrozenTrial {
+        let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
+        t.state = TrialState::Complete;
+        // Two seeds, three aligned steps.
+        let mut a = ReplicateResult::new(0, 100, vec![0.2]);
+        a.intermediates = vec![(1, vec![1.0]), (2, vec![0.6]), (3, vec![0.2])];
+        let mut b = ReplicateResult::new(1, 200, vec![0.4]);
+        b.intermediates = vec![(1, vec![1.4]), (2, vec![0.8]), (3, vec![0.4])];
+        t.replicates = vec![a, b];
+        t
+    }
+
+    #[test]
+    fn envelope_is_the_min_max_mean_across_seeds_per_step() {
+        let curves = seed_curves(&fan_trial(), 0);
+        assert_eq!(curves.len(), 2);
+        let env = band_envelope(&curves);
+        assert_eq!(env.len(), 3, "three aligned steps");
+        // Step 1: seeds 1.0 and 1.4.
+        assert_eq!(env[0].lo, 1.0);
+        assert_eq!(env[0].hi, 1.4);
+        assert_eq!(env[0].mean, 1.2);
+        // Step 3: seeds 0.2 and 0.4.
+        assert_eq!(env[2].lo, 0.2);
+        assert_eq!(env[2].hi, 0.4);
+    }
+
+    #[test]
+    fn geometry_closes_the_band_polygon() {
+        let curves = seed_curves(&fan_trial(), 0);
+        let geo = bands_geometry(&curves);
+        // One polyline per seed, and the band polygon has 2 points per step.
+        assert_eq!(geo.curves.len(), 2);
+        assert_eq!(geo.band.len(), 6);
+        assert_eq!(geo.y_range, (0.2, 1.4));
+        assert_eq!(geo.x_range, (1.0, 3.0));
+    }
+
+    #[test]
+    fn a_replicate_without_intermediates_falls_back_to_its_final_value() {
+        let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
+        t.state = TrialState::Complete;
+        t.replicates = vec![ReplicateResult::new(0, 7, vec![0.9])];
+        let curves = seed_curves(&t, 0);
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].points, vec![(0.0, 0.9)]);
+    }
+
+    /// RAGGED per-seed step grids do not pinch the band to a false zero-width line.
+    /// Seed A reports at 1,2,3; seed B only at 1,3. At step 2 the old
+    /// exact-step envelope collapsed to A alone (zero spread, implying agreement);
+    /// carry-forward keeps B's step-1 value, so the band still spans both seeds.
+    #[test]
+    fn ragged_grids_do_not_pinch_the_band() {
+        let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
+        t.state = TrialState::Complete;
+        let mut a = ReplicateResult::new(0, 100, vec![0.5]);
+        a.intermediates = vec![(1, vec![0.5]), (2, vec![0.5]), (3, vec![0.5])];
+        let mut b = ReplicateResult::new(1, 200, vec![0.9]);
+        b.intermediates = vec![(1, vec![0.9]), (3, vec![0.9])]; // no step 2
+        t.replicates = vec![a, b];
+
+        let env = band_envelope(&seed_curves(&t, 0));
+        assert_eq!(env.len(), 3, "union grid {{1,2,3}}");
+        let step2 = env.iter().find(|s| s.step == 2.0).expect("step 2 present");
+        // Carry-forward: A=0.5 (reported), B=0.9 (carried from step 1) → real spread.
+        assert_eq!(step2.lo, 0.5);
+        assert_eq!(
+            step2.hi, 0.9,
+            "the band must not pinch to a false zero width"
+        );
+    }
+
+    #[test]
+    fn the_demo_has_a_trial_with_a_multi_seed_fan() {
+        let data = &demo::demo_studies()[0];
+        let with_fan = data
+            .view
+            .all()
+            .find(|t| t.replicates.len() >= 2)
+            .expect("the demo bundles a multi-seed fan for the band view");
+        let curves = seed_curves(with_fan, 0);
+        assert!(curves.len() >= 2, "several seeds to draw a band across");
+        assert!(!band_envelope(&curves).is_empty());
+    }
+}

@@ -12,8 +12,10 @@ sampler):
 
 A set of standard problems (`sphere`, `shifted_sphere`, `rastrigin`, `ackley`,
 `branin`) run against each built-in sampler (`Random`, Sobol/`Qmc`, `Tpe`) for a
-fixed budget and seed, producing best-value curves. This is what runs *in this
-repository*, because kurobako is not installed here.
+fixed budget and seed, producing best-value curves. This is the face that runs
+*in this repository*: it needs nothing installed, so it can be a normal test.
+The kurobako face below is the external cross-check, and needs a kurobako
+binary that CI does not have.
 
 - **`cargo test -p atune_bench`** — the regression gate: determinism
   (byte-identical repeats), the quality **ordering** that must always hold, and
@@ -54,19 +56,148 @@ Review the diff; that file is the record of the sampler's quality.
 
 `atune-solver` speaks [kurobako](https://github.com/optuna/kurobako)'s
 newline-delimited JSON *solver* protocol on stdin/stdout, so Optuna's kurobako
-benchmark harness can drive atune as a solver on a machine that has kurobako:
-
-```console
-kurobako solver command atune-solver --sampler tpe
-```
-
-`--sampler` accepts `random`, `sobol` (alias `qmc`) or `tpe` (default `tpe`).
+benchmark harness can drive atune as a solver on a machine that has kurobako.
 kurobako `ask` becomes an atune sampler suggestion, kurobako `tell` becomes an
 atune observation; the parameter domain is translated through atune's transform
 layer (`CONTINUOUS`/`DISCRETE`/`CATEGORICAL`, `UNIFORM`/`LOG_UNIFORM`). See the
 `kurobako` module docs for the exact message flow and translation table.
 
-kurobako is not installed in this repository's CI, so this face is guarded by
-protocol-shape and end-to-end message-cycle tests (`--test solver_cli` drives
-the actual binary), and by a best-effort nightly CI step that installs kurobako
-and runs it if it can.
+### Flags
+
+- `--sampler <random|sobol|qmc|tpe|gp|cmaes|auto>` (default `tpe`; `qmc` is an
+  alias of `sobol`). `gp` is the GP-EI sampler, `cmaes` the CMA-ES one,
+  and `auto` the rule-based picker — three newer algorithm choices, reachable
+  here so an *external* benchmark can rank them next to Optuna's own solvers.
+  They are deliberately not part of the in-tree quality gate above, which keeps
+  measuring exactly `Random`/`Sobol`/`Tpe`. `auto` can resolve to a sampler with
+  no flag of its own; see *Reading an `auto` result* below.
+- `--budget <trials>` (default 100). kurobako **never transmits its budget to a
+  solver** — the protocol has no field for it; kurobako simply stops calling
+  `ask`. Only `--sampler auto` reads it (its rule ladder is budget-dependent),
+  so a recipe that runs `kurobako studies --budget 200` must repeat
+  `--budget 200` here or `auto` decides for the wrong study. For every other
+  sampler the flag is inert.
+
+`carbs` is deliberately **not** an arm: CARBS needs a declared cost objective
+that no kurobako problem can express, so it would error on every `ask`.
+
+### Reading an `auto` result: the exhausted-space substitution
+
+`auto` is a *pick*, and its rule ladder can land on an exhaustive `Grid` (a
+finite space of ≤ 256 points the declared budget covers) or, for a
+multi-objective study, `Nsga2`. `Grid` **runs out**: once it has handed out every
+point it reports `SpaceExhausted`, which atune's own study loop treats as a
+normal stop but kurobako has no message for — a solver can only answer or send
+an error, and kurobako treats an error as fatal for the **whole run**, discarding
+every completed study of every other solver and problem in the recipe.
+
+So the adapter keeps answering: on exhaustion the session permanently
+substitutes uniform `Random` for the remainder of that study and writes one line
+to stderr —
+
+```text
+atune-solver: the sampler exhausted the search space after 9 trials; the rest of
+this study is answered with uniform Random draws (...)
+```
+
+This is a benchmark-harness accommodation, not a sampler. An `atune-auto` score
+on a small finite domain is therefore a **mixture** of `auto`'s pick and random
+search past that trial, and the stderr line is where the boundary is recorded.
+The substitution deliberately happens *at exhaustion*, never at construction:
+swapping `Grid` out up front would benchmark a sampler `auto` did not choose.
+
+### Verified against kurobako 0.2.10 (2026-07-25)
+
+This adapter has been run end to end against the real binary. `atune-tpe`
+reached best **2.941616 ± 0.155291** against kurobako's own `random` at
+**9.592990 ± 2.185300** on `sigopt` Ackley(dim=2), budget 40 × 3 repeats,
+**`--seed 7`** — the exact invocation is in *Reproducing the live run* below.
+The seed is part of the claim: every arm is reseeded from it, so seeds 3 and
+20260725 give different (still TPE-favouring) numbers. What that run
+established:
+
+- **Continuous `UNIFORM`**, the create/ask/tell/drop flow, the id counter and
+  the line framing — a full session runs and optimizes.
+- **`LOG_UNIFORM` is exactly right.** kurobako's `problem ln` wrapper converts a
+  `UNIFORM [a, b]` domain into `LOG_UNIFORM [eᵃ, eᵇ]` and evaluates `f(ln x)`.
+  Running the same solver and seed on the plain and the wrapped problem produced
+  **byte-identical objective values for every trial**, with the suggested
+  parameters differing by exactly `exp` (`3.974182045260828` ↔
+  `53.20657852888938`). Only a log transform that is the exact inverse of
+  kurobako's does that.
+- **`DISCRETE` is translated with the right off-by-one.** kurobako sends
+  `{"type":"DISCRETE","low":-5,"high":2}` (half-open) and the adapter maps it to
+  `Int(low, high - 1)`; the live session stayed in `[-5, 1]` and reached both
+  ends.
+- **Multi-objective is refused by kurobako itself** — `Error: Incapable (cause;
+  assertion failed: incapables=[MultiObjective])` — because the solver spec does
+  not advertise the capability. That refusal is the protection: a capability
+  advertised without being implemented would not fail, it would report plausible
+  wrong numbers.
+- **The stateful arm adapts.** `atune-cmaes` reached **0.001012 ± 0.000584**
+  against `atune-random` at **0.155862 ± 0.208828** on `sigopt` Sphere(dim=2),
+  budget 100 × 3 repeats, `--seed 7`. The adapter runs the sampler's
+  `after_trial` callback exactly where the real study loop does; without it
+  CMA-ES's covariance never adapts and the same comparison is a tie (measured
+  0.132 vs 0.161 before the callback was wired).
+- **An exhausted search space does not abort the run** — see the substitution
+  note under *Flags*. `--sampler auto --budget 100` on the 49-point
+  `sigopt` Sphere(dim=2, int=[0,1]) completes, where it previously ended the
+  whole recipe with `Error: Other (cause; search space exhausted)`.
+
+**Not covered live**, and honest about it:
+
+- **`CATEGORICAL`.** No kurobako *built-in* problem offers a categorical domain
+  without a multi-gigabyte dataset (`nasbench`, `hpobench`), so this row of the
+  translation table rests on the in-tree protocol tests alone.
+- **`DISCRETE` + `LOG_UNIFORM`.** No built-in emits the pair either. The `ln`
+  wrapper looks like the way to get one, but it converts only *continuous*
+  variables: `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0
+  --int=1 --int=2 sphere)"` still transmits `DISCRETE` + `UNIFORM`. The row is
+  implemented because the wire format allows a third-party problem to pair them,
+  not because we have seen it arrive.
+- **Concurrency** (the adapter does not advertise `CONCURRENT`), **conditionals**
+  (`CONDITIONAL`), and **multi-step / pruning problems** — the solver always asks
+  for evaluation to the last step.
+
+CI has no kurobako binary, so what the live run proved is held in place by data
+rather than prose: `tests/fixtures/kurobako-0.2.10/` stores the exact bytes
+kurobako sent (its `README.md` records the version, recipes and date), and
+`--test kurobako_wire` replays them through the real binary — asserting the
+message-for-message answers, the `exp` invariance between the plain and
+`ln`-wrapped captures, the half-open discrete boundary, and byte-identical
+replay for every `--sampler` arm. The same file also **closes the loop**
+(ask → evaluate the point that came back → tell), which a replayed capture
+cannot do and which is the only way to see a stateful sampler learn: it pins
+CMA-ES's dependence on the values it is told and the exhausted-space
+substitution above. `--test solver_cli` covers the binary's own argument
+handling and framing.
+
+### Reproducing the live run
+
+```console
+$ cargo build --release -p atune_bench --bin atune-solver
+
+# kurobako needs an absolute path, and the target directory is configurable
+# (`CARGO_TARGET_DIR`, `.cargo/config.toml`), so ask cargo where it put the
+# binary rather than assuming `./target`.
+$ TARGET=$(cargo metadata --format-version 1 --no-deps \
+    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+
+# The `--` is required, or kurobako parses `--sampler tpe` as its own flags.
+$ SOLVER=$(kurobako solver --name atune-tpe command -- \
+    "$TARGET/release/atune-solver" --sampler tpe)
+$ ACKLEY=$(kurobako problem sigopt --dim 2 ackley)
+# The `--int=` form is required: `--int 0 1 2 sphere` lets the multi-value flag
+# swallow the `sphere` subcommand.
+$ SPHERE=$(kurobako problem sigopt --dim 3 --int=0 --int=1 --int=2 sphere)
+$ LN_ACKLEY=$(kurobako problem ln "$ACKLEY")
+
+$ kurobako studies --solvers "$SOLVER" "$(kurobako solver random)" \
+    --problems "$ACKLEY" --budget 40 --repeats 3 --seed 7 \
+  | kurobako run --quiet > result.json
+$ cat result.json | kurobako report
+```
+
+Swap `"$ACKLEY"` for `"$LN_ACKLEY"` or `"$SPHERE"` for the log-uniform and
+discrete runs; `kurobako problem zdt 1` is the multi-objective refusal.

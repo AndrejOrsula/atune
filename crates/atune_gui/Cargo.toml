@@ -1,0 +1,80 @@
+[package]
+name = "atune_gui"
+description = "egui/eframe study-visualization GUI for the atune hyperparameter optimization framework (native + WebAssembly)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# The GUI is a demo / visualization surface, not a published library API — like
+
+publish = false
+
+# Two entry points from one crate: a `cdylib` the browser mounts (wasm) and an
+# `rlib` the native binary (and the headless geometry tests) link against.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# The native desktop viewer. On `wasm32` its `main` is an empty stub (the browser
+# entry is the `cdylib`'s `start`), so `cargo check --target wasm32` still builds.
+[[bin]]
+name = "atune_gui"
+path = "src/main.rs"
+
+[features]
+default = ["system"]
+# Native desktop shell: load studies from files / servers through the facade's
+# system-gated `open_storage`. Off = the wasm / embedded-demo build, which reads
+# only the bundled deterministic demo study and pulls no OS code.
+system = ["atune/system"]
+
+[dependencies]
+# The wasm-clean model layer: `StudyView`, `FrozenTrial`, `ReplicateFan`,
+# `fork_lineage`. The GUI reads these directly — `egui` never reaches
+# `atune_core`.
+atune_core.workspace = true
+# The facade, for PED-ANOVA importance (the wasm-clean `importance` feature,
+# which pulls only `libm`) and — under `system` — `open_storage` for native file
+# loading. `default-features` stays off (the workspace pin), so a wasm build
+# pulls no `faer`, no `rusqlite`, no `std::net`.
+atune = { workspace = true, features = ["importance"] }
+# The immediate-mode GUI toolkit. `default-features = false` keeps it lean; every
+# chart is hand-drawn with `egui::Painter`, so there is no `egui_plot` edge and
+# each chart's geometry stays a pure, headless-testable function.
+egui = { version = "0.35", default-features = false }
+
+# Native windowing + the glow / OpenGL backend. `x11` + `wayland` so the Linux
+# binary can open a window under either display server; both are loaded
+# dynamically, so no system dev libraries are needed to build or link.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.35", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "x11",
+    "wayland",
+] }
+
+# The browser build: eframe on glow → WebGL2, `default_fonts`, no winit/glutin.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.35", default-features = false, features = [
+    "glow",
+    "default_fonts",
+] }
+# The `#[wasm_bindgen(start)]` entry point + the async `WebRunner::start` future.
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+# Reaching the `#egui_canvas` element and turning panics into readable console
+# messages instead of an opaque `unreachable`.
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "Window",
+] }
+console_error_panic_hook = "0.1"
+
+[lints]
+workspace = true

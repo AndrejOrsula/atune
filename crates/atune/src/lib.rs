@@ -255,6 +255,23 @@ mod open_storage;
 /// ```
 pub use open_storage::open_storage;
 
+// Transfer / warm-start: seed a fresh study from a prior study's
+// completed trials. A pure facade helper over the raw `Storage` seam — plain
+// `//` (not `///`) for the same reason as `cmaes`/`gp` below, since the module
+// carries its own `//!` docs with intra-doc links an outer `///` would
+// concatenate and misresolve in this scope.
+pub mod transfer;
+
+// The rule-based AutoSampler: a public module (its `//!` docs carry the
+// rule ladder and the `SamplerChoice` discriminant), with the headline
+// `auto_sampler` entry point also lifted to the crate root so a caller writes
+// `atune::auto_sampler(...)` — the same "module plus a lifted front door" shape
+// as `open_storage`. Pure facade code; the `GpEi`/`Cmaes` arms are
+// feature-gated so it compiles in every feature combination. Plain `//` (not
+// `///`) because the module carries its own `//!` docs, as `cmaes`/`gp` do.
+pub mod auto_sampler;
+pub use auto_sampler::auto_sampler;
+
 /// Everything an objective needs, for `use atune::prelude::*;`.
 ///
 /// Deliberately the *author of an objective*'s working set — the study handle,

@@ -3,8 +3,10 @@
 //! The [`kurobako`](atune_bench::kurobako) unit tests cover the message logic;
 //! this covers the *binary* — argument parsing, the startup spec, and the
 //! newline-delimited framing on stdin/stdout — end to end, without needing the
-//! kurobako binary itself. It is the closest we can get to a live run in an
-//! environment where kurobako is not installed.
+//! kurobako binary itself. The sessions here are hand-written, so they can probe
+//! shapes a real run happens not to produce (a categorical domain, an
+//! unevaluable `tell`); `kurobako_wire.rs` is the complement, replaying the
+//! exact bytes kurobako 0.2.10 really sent.
 
 #![allow(
     clippy::unwrap_used,

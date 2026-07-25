@@ -1,0 +1,14 @@
+{"type":"CREATE_SOLVER_CAST","solver_id":0,"random_seed":15502951449190938183,"problem":{"name":"sigopt/evalset/Ackley(dim=2)","attrs":{"github":"https://github.com/sigopt/evalset","paper":"Dewancker, Ian, et al. \"A strategy for ranking optimization methods using multiple criteria.\" Workshop on Automatic Machine Learning. 2016.","version":"kurobako_problems=0.1.14"},"params_domain":[{"name":"p0","range":{"type":"CONTINUOUS","low":-10.0,"high":30.0},"distribution":"UNIFORM"},{"name":"p1","range":{"type":"CONTINUOUS","low":-10.0,"high":30.0},"distribution":"UNIFORM"}],"values_domain":[{"name":"Objective Value","range":{"type":"CONTINUOUS"},"distribution":"UNIFORM"}],"steps":1}}
+{"type":"ASK_CALL","solver_id":0,"next_trial_id":0}
+{"type":"TELL_CALL","solver_id":0,"trial":{"id":0,"values":[14.807110139514231],"current_step":1}}
+{"type":"ASK_CALL","solver_id":0,"next_trial_id":1}
+{"type":"TELL_CALL","solver_id":0,"trial":{"id":1,"values":[20.151536926470644],"current_step":1}}
+{"type":"ASK_CALL","solver_id":0,"next_trial_id":2}
+{"type":"TELL_CALL","solver_id":0,"trial":{"id":2,"values":[21.524551201636076],"current_step":1}}
+{"type":"ASK_CALL","solver_id":0,"next_trial_id":3}
+{"type":"TELL_CALL","solver_id":0,"trial":{"id":3,"values":[16.4241860740799],"current_step":1}}
+{"type":"ASK_CALL","solver_id":0,"next_trial_id":4}
+{"type":"TELL_CALL","solver_id":0,"trial":{"id":4,"values":[21.07166669423301],"current_step":1}}
+{"type":"ASK_CALL","solver_id":0,"next_trial_id":5}
+{"type":"TELL_CALL","solver_id":0,"trial":{"id":5,"values":[15.04270800281356],"current_step":1}}
+{"type":"DROP_SOLVER_CAST","solver_id":0}

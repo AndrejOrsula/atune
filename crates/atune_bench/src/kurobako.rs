@@ -22,8 +22,35 @@
 //!      positionally as `Vec<f64>` in the domain's variable order.
 //!    - [`TellCall`](SolverMessage::TellCall) — reply
 //!      [`TellReply`](SolverMessage::TellReply): fold the evaluated objective
-//!      back into the session's history.
+//!      back into the session's history **and run the sampler's
+//!      [`after_trial`](atune_core::sampler::Sampler::after_trial) callback**
+//!      (see *Learning* below).
 //!    - [`DropSolverCast`](SolverMessage::DropSolverCast) — drop the session.
+//!
+//! # Learning: this adapter is a driver, not a seam oracle
+//!
+//! [`crate::harness`] drives the [`Sampler`](atune_core::sampler::Sampler) seam
+//! and *deliberately* stops at `suggest`/`record`, because a seam oracle should
+//! measure the seam. This module is not that: it is a **driver**, standing where
+//! [`Study`](atune_core::study::Study) stands in a real run, so it owes the
+//! sampler the same callbacks the real loop makes.
+//!
+//! The load-bearing one is
+//! [`after_trial`](atune_core::sampler::Sampler::after_trial). It is the *only*
+//! channel through which a stateful sampler learns: [`Cmaes`](atune::cmaes::Cmaes)
+//! releases the trial's in-flight offspring there and folds its loss into the
+//! weighted recombination, so a driver that skips it runs a CMA-ES whose
+//! covariance never adapts — a sampler that looks alive (it answers every ask,
+//! in range, deterministically) and scores at uniform-random level. The real
+//! loop's ordering is mirrored exactly (`atune_core::study::handle`'s `finish`):
+//! the trial is folded into the view **first**, so the snapshot the sampler sees
+//! already contains the finished trial, and the callback then runs on that
+//! view plus the finished trial itself. Every terminal state gets the call —
+//! `Complete` *and* `Failed` — because the real loop calls it from
+//! `tell_complete`, `tell_pruned` and `tell_failed` alike, and because a
+//! stateful sampler needs the failure to release the pending entry it recorded
+//! at ask time. A failure reported by the callback becomes an
+//! [`ErrorReply`](SolverMessage::ErrorReply) rather than being swallowed.
 //!
 //! # Trial ids
 //!
@@ -50,6 +77,22 @@
 //! zero, so it is mapped directly — the only faithful choice given closed atune
 //! ranges, and documented here rather than hidden.
 //!
+//! Three of the five rows have been observed on real kurobako wire traffic (see
+//! *Verified against kurobako 0.2.10* below): `CONTINUOUS`+`UNIFORM`,
+//! `CONTINUOUS`+`LOG_UNIFORM` and `DISCRETE`+`UNIFORM`. The other two are
+//! covered by the in-tree tests only, and for different reasons:
+//!
+//! - `CATEGORICAL` — no kurobako **built-in** problem offers a categorical
+//!   domain without a multi-gigabyte dataset (`nasbench`, `hpobench`).
+//! - `DISCRETE` + `LOG_UNIFORM` — no built-in **emits** it. The obvious
+//!   candidate is the `ln` wrapper, but it only converts *continuous* variables:
+//!   `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0 --int=1
+//!   --int=2 sphere)"` still transmits `DISCRETE`+`UNIFORM` (checked against
+//!   kurobako 0.2.10). The row is implemented because the wire format allows it
+//!   — `Range::Discrete` and `LOG_UNIFORM` are independent fields, so a
+//!   third-party problem can pair them and would otherwise hit an unreachable
+//!   translation — not because we have seen it arrive.
+//!
 //! # Fidelity is not modelled
 //!
 //! These samplers do not prune or do multi-fidelity, so every `ask` requests
@@ -58,13 +101,111 @@
 //! advertised [`Capability`] therefore omit `Concurrent`, `MultiObjective`
 //! and `Conditional`; the internal history model already tracks in-flight
 //! (`Running`) trials, so enabling `Concurrent` later is a one-line capability
-//! change — but it is left off because it cannot be verified without the
-//! kurobako binary, which is not installed here.
+//! change — but it stays off until a live concurrent run has actually been
+//! driven through this adapter. That reticence is what protects the numbers:
+//! kurobako refuses to *start* a study whose solver lacks a capability the
+//! problem needs (`Error: Incapable … incapables=[MultiObjective]` on a ZDT
+//! problem), so an un-implemented capability that we do not advertise costs a
+//! benchmark run, while one we advertise falsely would produce plausible,
+//! wrong numbers. What is advertised is therefore asserted by equality, not by
+//! spot checks, in
+//! `the_spec_message_advertises_exactly_the_verified_capabilities`.
+//!
+//! # Verified against kurobako 0.2.10 (2026-07-25)
+//!
+//! This adapter has been driven end to end by the real kurobako binary
+//! (`kurobako 0.2.10`, `kurobako_problems=0.1.14`). What that run established,
+//! and how each fact is now held in place without the binary:
+//!
+//! - **It optimizes.** `atune-tpe` reached best `2.941616 ± 0.155291` against
+//!   kurobako's own `random` at `9.592990 ± 2.185300` on `sigopt` Ackley(dim=2),
+//!   budget 40 × 3 repeats. Those are **seed-specific** numbers — every arm of a
+//!   kurobako study is reseeded from `--seed`, so a different seed moves both
+//!   columns — and they reproduce only from exactly this invocation:
+//!
+//!   ```console
+//!   $ SOLVER=$(kurobako solver --name atune-tpe command -- \
+//!       "$(cargo metadata --format-version 1 --no-deps \
+//!          | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/atune-solver" \
+//!       --sampler tpe)
+//!   $ ACKLEY=$(kurobako problem sigopt --dim 2 ackley)
+//!   $ kurobako studies --solvers "$SOLVER" "$(kurobako solver random)" \
+//!       --problems "$ACKLEY" --budget 40 --repeats 3 --seed 7 \
+//!     | kurobako run --quiet | kurobako report
+//!   ```
+//!
+//!   `--seed 7` is part of the claim, not decoration: seeds 3 and 20260725 give
+//!   different (still TPE-favouring) numbers.
+//! - **Continuous `UNIFORM`, `DISCRETE`, the message flow and the framing** are
+//!   pinned by the captured sessions in
+//!   `tests/fixtures/kurobako-0.2.10/*.jsonl` (the exact bytes kurobako sent),
+//!   replayed through the real binary by `tests/kurobako_wire.rs`.
+//! - **`LOG_UNIFORM` is the exact inverse of kurobako's own log transform.**
+//!   kurobako's `problem ln` wrapper turns a `UNIFORM [a, b]` domain into
+//!   `LOG_UNIFORM [eᵃ, eᵇ]` and evaluates `f(ln x)`. Running the same sampler
+//!   and the same `random_seed` on both produced **byte-identical objective
+//!   values** for every trial, with the suggested parameters differing by
+//!   exactly `exp` (`3.974182045260828` ↔ `53.20657852888938`). Nothing but a
+//!   correct log transform on both sides does that, and the invariant is
+//!   asserted from the captured pair.
+//! - **Multi-objective is refused by kurobako itself**, because this solver does
+//!   not advertise the capability (see above).
+//! - **The stateful arm really adapts.** `atune-cmaes` reached
+//!   `0.001012 ± 0.000584` against `atune-random` at `0.155862 ± 0.208828` on
+//!   `sigopt` Sphere(dim=2), budget 100 × 3 repeats, `--seed 7` — a 154× gap on a
+//!   convex bowl. This is the live counterpart of the *Learning* section above:
+//!   before `after_trial` was wired, the same comparison came out a tie
+//!   (`0.132` vs `0.161` at budget 100 × 20 repeats), which is what a CMA-ES with
+//!   a frozen covariance looks like from outside.
+//! - **An exhausted search space no longer aborts the run.**
+//!   `--sampler auto --budget 100` on `sigopt` `Sphere(dim=2, int=[0,1])` — a
+//!   49-point domain — used to end the whole recipe with
+//!   `Error: Other (cause; search space exhausted)` after 50 asks. It now
+//!   completes, with one stderr line naming the switch at trial 49 (see *A
+//!   search space that runs out*).
+//!
+//! Concurrency, conditionals and multi-step (pruning) problems remain
+//! unexercised live, as do `CATEGORICAL` and `DISCRETE`+`LOG_UNIFORM` (see
+//! *Domain translation* for why neither is reachable from a built-in problem).
+//!
+//! # A search space that runs out
+//!
+//! [`SamplerKind::Auto`] can resolve to
+//! [`Grid`](atune_core::sampler::Grid) — its rule 3 picks exhaustive enumeration
+//! for a finite space of at most 256 points when the declared budget covers it —
+//! and `Grid` reports [`Error::SpaceExhausted`](atune_core::Error::SpaceExhausted)
+//! once every point has been handed out. atune's own study loop treats that as a
+//! *normal stop*. kurobako's protocol has no way to say it: a solver can only
+//! answer an `ask` or send an [`ErrorReply`](SolverMessage::ErrorReply), and
+//! kurobako treats an error as **fatal for the whole run** — it aborts, throwing
+//! away every completed study of every *other* solver and problem in the same
+//! recipe. A three-point grid could therefore delete an hour of someone else's
+//! benchmark.
+//!
+//! So this adapter keeps answering. On the first `SpaceExhausted` the session
+//! **permanently substitutes uniform [`Random`]**
+//! for the rest of that study, writes exactly one explanatory line to stderr,
+//! and carries on. What that means for reading a result:
+//!
+//! - **It is a harness accommodation, not a sampler.** The `atune-auto` arm's
+//!   score past the exhaustion point measures uniform random search, not
+//!   `auto`'s pick. A run whose stderr carries that line is reporting a
+//!   *mixture*, and the trial at which it switched is the boundary.
+//! - **The arm stays faithful to what `auto_sampler` actually picked.** The
+//!   substitution happens at exhaustion, never at construction: swapping `Grid`
+//!   out up front would benchmark a sampler `auto` did not choose and quietly
+//!   hide the rule that produced it.
+//! - **It cannot move the headline number.** Exhaustion means the grid has
+//!   already handed out *every* point of a finite space, so the domain's optimum
+//!   is in the history before the first substituted draw. The substitution can
+//!   therefore only re-evaluate ground already covered: `Best` is settled, and
+//!   only a rate metric like kurobako's `AUC` sees the tail at all.
 
 use crate::harness::{record, suggest};
 use crate::sampler::SamplerKind;
+use atune_core::sampler::Random;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
-use atune_core::study::{Direction, StudyView};
+use atune_core::study::{Budget, Direction, StudyView};
 use atune_core::trial::TrialState;
 use serde::de::Deserializer;
 use serde::ser::Serializer;
@@ -74,6 +215,25 @@ use std::sync::Arc;
 
 /// The synthetic study id every session's view uses.
 const STUDY: atune_core::id::StudyId = atune_core::id::StudyId::new(0);
+
+/// The objectives every session declares.
+///
+/// Always exactly one, minimized: kurobako's `values` are a vector, but the
+/// solver does not advertise the `MULTI_OBJECTIVE` capability, so kurobako
+/// refuses to start a multi-objective study against it and every session that
+/// *does* start is single-objective by construction.
+const DIRECTIONS: &[Direction] = &[Direction::Minimize];
+
+/// The trial budget an [`Adapter`] assumes when the caller does not say.
+///
+/// **kurobako never transmits its budget to a solver** — the protocol has no
+/// field for it, because kurobako simply stops calling `ask` when the study is
+/// over. Only [`SamplerKind::Auto`] cares (its rule ladder is budget-dependent),
+/// so the number is a *declaration* the benchmark recipe has to keep in step
+/// with its own `--budget`, not something that can be discovered. 100 is a
+/// middling benchmark budget: comfortably past the 8-trial floor below which
+/// `auto` prefers a space-filling design.
+pub const DEFAULT_BUDGET_TRIALS: u64 = 100;
 
 // ---------------------------------------------------------------- wire format
 
@@ -355,19 +515,35 @@ impl<'de> Deserialize<'de> for NullableF64Vec {
 pub struct Adapter {
     /// Which sampler every session runs.
     kind: SamplerKind,
+    /// The budget every session assumes, for the one kind that needs it
+    /// ([`SamplerKind::Auto`]); see [`DEFAULT_BUDGET_TRIALS`].
+    budget: Budget,
     /// Live sessions, keyed by kurobako `solver_id`.
     sessions: BTreeMap<u64, Session>,
 }
 
 impl Adapter {
     /// A fresh adapter that will run `kind` for every session it is asked to
-    /// create.
+    /// create, assuming [`DEFAULT_BUDGET_TRIALS`].
     #[must_use]
     pub fn new(kind: SamplerKind) -> Self {
         Self {
             kind,
+            budget: Budget::trials(DEFAULT_BUDGET_TRIALS),
             sessions: BTreeMap::new(),
         }
+    }
+
+    /// Declares the trial budget kurobako will actually run each study for.
+    ///
+    /// Only [`SamplerKind::Auto`] reads it, and only when a session is created;
+    /// live sessions keep the budget they were created with, so this is
+    /// meaningless after the first `CREATE_SOLVER_CAST` and is therefore a
+    /// construction-time builder step rather than a setter.
+    #[must_use]
+    pub const fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// The startup message announcing this solver to kurobako.
@@ -411,7 +587,7 @@ impl Adapter {
                 random_seed,
                 problem,
             } => {
-                match Session::new(self.kind, random_seed, &problem) {
+                match Session::new(self.kind, &self.budget, random_seed, &problem) {
                     Ok(session) => {
                         self.sessions.insert(solver_id, session);
                     }
@@ -459,6 +635,11 @@ impl Adapter {
     }
 
     /// Serves a `TellCall`.
+    ///
+    /// A sampler that fails its `after_trial` callback is reported, not
+    /// swallowed: the callback is where a stateful sampler learns, so a silent
+    /// failure there is the difference between benchmarking CMA-ES and
+    /// benchmarking random search under CMA-ES's name.
     fn tell(&mut self, solver_id: u64, trial: &EvaluatedTrial) -> SolverMessage {
         let Some(session) = self.sessions.get_mut(&solver_id) else {
             return error(
@@ -466,8 +647,10 @@ impl Adapter {
                 format!("no solver with id {solver_id}"),
             );
         };
-        session.tell(trial);
-        SolverMessage::TellReply
+        match session.tell(trial) {
+            Ok(()) => SolverMessage::TellReply,
+            Err(err) => error(ErrorKind::Other, err),
+        }
     }
 }
 
@@ -509,6 +692,15 @@ struct Session {
     id_to_number: BTreeMap<u64, u64>,
     /// The problem's last evaluable step (every ask requests evaluation to it).
     last_step: u64,
+    /// Whether [`sampler`](Session::sampler) has already been replaced by
+    /// uniform [`Random`] after reporting the search space exhausted (see the
+    /// module docs).
+    ///
+    /// Replacing the sampler would be enough to make the substitution permanent
+    /// — `Random` never exhausts — but the flag is what makes "exactly one
+    /// stderr line, and at most one retry" true *structurally* rather than by an
+    /// argument about which sampler is in the field.
+    substituted: bool,
 }
 
 impl core::fmt::Debug for Session {
@@ -518,6 +710,7 @@ impl core::fmt::Debug for Session {
             .field("seed", &self.seed)
             .field("next_number", &self.next_number)
             .field("last_step", &self.last_step)
+            .field("substituted", &self.substituted)
             .finish_non_exhaustive()
     }
 }
@@ -525,15 +718,26 @@ impl core::fmt::Debug for Session {
 impl Session {
     /// Creates a session by translating `problem`'s parameter domain.
     ///
+    /// The sampler is built *here* rather than once per adapter because
+    /// [`SamplerKind::Auto`]'s pick is a function of the translated space —
+    /// which only exists once kurobako has sent the problem — together with the
+    /// declared `budget` and the session's (always single-objective)
+    /// directions.
+    ///
     /// # Errors
     ///
     /// A human-readable message if any variable's range/distribution cannot be
     /// represented (an unbounded continuous range, or a name collision).
-    fn new(kind: SamplerKind, seed: u64, problem: &ProblemSpec) -> Result<Self, String> {
+    fn new(
+        kind: SamplerKind,
+        budget: &Budget,
+        seed: u64,
+        problem: &ProblemSpec,
+    ) -> Result<Self, String> {
         let (schema, encodings) = translate(&problem.params_domain)?;
-        let view = StudyView::new(STUDY, vec![Direction::Minimize], Some(schema.clone()));
+        let view = StudyView::new(STUDY, DIRECTIONS.to_vec(), Some(schema.clone()));
         Ok(Self {
-            sampler: kind.build(),
+            sampler: kind.build_for(&schema, budget, DIRECTIONS),
             schema,
             encodings,
             seed,
@@ -541,14 +745,14 @@ impl Session {
             next_number: 0,
             id_to_number: BTreeMap::new(),
             last_step: problem.steps.last(),
+            substituted: false,
         })
     }
 
     /// Samples the next trial, recording it as in-flight.
     fn ask(&mut self, kurobako_id: u64) -> Result<NextTrial, String> {
         let number = self.next_number;
-        let assignment =
-            suggest(&*self.sampler, &self.view, self.seed, number).map_err(|e| e.to_string())?;
+        let assignment = self.suggest_or_substitute(number)?;
         let params = self.encode(&assignment);
 
         // A `Running` trial with its params is visible to the sampler's
@@ -571,17 +775,65 @@ impl Session {
         })
     }
 
-    /// Folds an evaluated trial into the history.
+    /// Samples trial `number`, substituting uniform [`Random`] for the rest of
+    /// the session if the sampler reports the search space exhausted.
+    ///
+    /// See the module docs for why exhaustion cannot be reported to kurobako:
+    /// an [`ErrorReply`](SolverMessage::ErrorReply) aborts the whole run and
+    /// discards every other arm's completed studies, so answering with a
+    /// uniform draw is the lesser distortion. The substitution is announced once
+    /// on stderr, because a result read without knowing it happened is a result
+    /// read wrong.
+    ///
+    /// The retry can only run once (`substituted` gates it), so a sampler that
+    /// exhausted *and* a `Random` that somehow failed produce an error, never a
+    /// loop.
+    fn suggest_or_substitute(&mut self, number: u64) -> Result<Assignment, String> {
+        match suggest(&*self.sampler, &self.view, self.seed, number) {
+            Err(atune_core::Error::SpaceExhausted) if !self.substituted => {
+                self.substituted = true;
+                self.sampler = Arc::new(Random::new());
+                eprintln!(
+                    "atune-solver: the sampler exhausted the search space after {number} trials; \
+                     the rest of this study is answered with uniform Random draws \
+                     (kurobako's protocol cannot express `no points left`, and an ERROR_REPLY \
+                     would abort the whole run)"
+                );
+                suggest(&*self.sampler, &self.view, self.seed, number).map_err(|e| e.to_string())
+            }
+            other => other.map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Folds an evaluated trial into the history and runs the sampler's
+    /// end-of-trial callback.
     ///
     /// An unknown id is ignored (kurobako never tells a trial it did not ask
     /// for); an empty/non-finite objective marks the trial `Failed`.
-    fn tell(&mut self, trial: &EvaluatedTrial) {
+    ///
+    /// The order mirrors the real study loop
+    /// (`atune_core::study::handle`'s `finish`): the trial is folded into the
+    /// view **first**, so the snapshot handed to
+    /// [`after_trial`](atune_core::sampler::Sampler::after_trial) already
+    /// contains it, and the callback then receives that view together with the
+    /// finished trial as recorded. `Failed` gets the call too, exactly as
+    /// `tell_failed` does — a stateful sampler registered this trial at ask time
+    /// and must be told to release it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the sampler's callback reports, stringified. Skipping this call
+    /// (or swallowing its error) is what turns a stateful sampler into an
+    /// expensive random search, so it is propagated to an
+    /// [`ErrorReply`](SolverMessage::ErrorReply).
+    fn tell(&mut self, trial: &EvaluatedTrial) -> Result<(), String> {
         let Some(&number) = self.id_to_number.get(&trial.id) else {
             eprintln!("atune-solver: tell for unknown trial id {}", trial.id);
-            return;
+            return Ok(());
         };
-        let Some(existing) = self.view.get(atune_core::id::TrialNumber::new(number)) else {
-            return;
+        let key = atune_core::id::TrialNumber::new(number);
+        let Some(existing) = self.view.get(key) else {
+            return Ok(());
         };
         let params = existing.params.clone();
         let value = trial.single_value();
@@ -591,6 +843,17 @@ impl Session {
             TrialState::Failed
         };
         record(&mut self.view, &self.schema, number, params, state, value);
+
+        // `record` upserted the finished trial, so this cannot miss — but a
+        // `get` that returned `None` would silently drop the callback, which is
+        // the failure mode this whole method exists to prevent, so say so.
+        let finished = self
+            .view
+            .get(key)
+            .ok_or_else(|| format!("trial {number} vanished from the history after recording"))?;
+        self.sampler
+            .after_trial(&self.view, finished)
+            .map_err(|e| e.to_string())
     }
 
     /// Encodes an assignment into a kurobako parameter vector, in domain order.
@@ -685,8 +948,8 @@ fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), S
 )]
 mod tests {
     use super::{
-        Adapter, Domain, EvaluatedTrial, KurobakoDistribution, NextTrial, NullableF64Vec,
-        ProblemSpec, Range, SolverMessage, Steps, Variable, translate,
+        Adapter, Capability, Domain, EvaluatedTrial, KurobakoDistribution, NextTrial,
+        NullableF64Vec, ProblemSpec, Range, SolverMessage, Steps, Variable, translate,
     };
     use crate::sampler::SamplerKind;
 
@@ -707,16 +970,51 @@ mod tests {
 
     /// The spec message serializes with the tag and screaming-snake names
     /// kurobako expects.
+    ///
+    /// *Which* capabilities are advertised is a separate question, asserted by
+    /// equality in
+    /// [`the_spec_message_advertises_exactly_the_verified_capabilities`]; what
+    /// this test adds is the **encoding** — a capability reaches the wire as a
+    /// `SCREAMING_SNAKE_CASE` string, which a typed comparison cannot see.
     #[test]
     fn the_spec_message_matches_the_wire_shape() {
         let adapter = Adapter::new(SamplerKind::Tpe);
         let json = serde_json::to_string(&adapter.spec_message()).unwrap();
         assert!(json.contains(r#""type":"SOLVER_SPEC_CAST""#), "{json}");
         assert!(json.contains(r#""name":"atune-tpe""#), "{json}");
-        assert!(json.contains("UNIFORM_CONTINUOUS"), "{json}");
-        // The capabilities we deliberately do NOT advertise.
-        assert!(!json.contains("CONCURRENT"), "{json}");
-        assert!(!json.contains("MULTI_OBJECTIVE"), "{json}");
+        assert!(json.contains(r#""UNIFORM_CONTINUOUS""#), "{json}");
+    }
+
+    /// The advertised capability set is **exactly** the five that have been
+    /// implemented and (all but `CATEGORICAL`) verified live — no more.
+    ///
+    /// An exact set, not a "does not contain" spot check: kurobako's own
+    /// capability check is what stands between us and garbage numbers. It
+    /// refuses to start a study whose problem needs something the solver did not
+    /// claim (`Error: Incapable … incapables=[MultiObjective]`, observed against
+    /// kurobako 0.2.10 on a ZDT problem), so advertising `MULTI_OBJECTIVE` or
+    /// `CONCURRENT` before implementing them would not fail loudly — it would
+    /// let the study run and report plausible, wrong results. Any new capability
+    /// must therefore land together with the code that honours it and a test
+    /// that proves it, which is what makes this assertion equality rather than
+    /// containment.
+    #[test]
+    fn the_spec_message_advertises_exactly_the_verified_capabilities() {
+        let adapter = Adapter::new(SamplerKind::Tpe);
+        let SolverMessage::SolverSpecCast { spec } = adapter.spec_message() else {
+            panic!("spec_message must be a SOLVER_SPEC_CAST");
+        };
+        assert_eq!(
+            spec.capabilities,
+            vec![
+                Capability::UniformContinuous,
+                Capability::UniformDiscrete,
+                Capability::LogUniformContinuous,
+                Capability::LogUniformDiscrete,
+                Capability::Categorical,
+            ],
+            "the advertised capability set changed"
+        );
     }
 
     /// A real kurobako `AskCall`/`CreateSolverCast`/`TellCall` line decodes into
@@ -883,6 +1181,69 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(missing, SolverMessage::ErrorReply { .. }));
+    }
+
+    /// An unevaluable trial takes the same `tell` path a completed one does,
+    /// callback included.
+    ///
+    /// The real study loop reaches `after_trial` from `tell_complete`,
+    /// `tell_pruned` **and** `tell_failed` alike, so a driver that ran the
+    /// callback only for successes would leave a stateful sampler holding the
+    /// in-flight entry it registered at ask time — the pending-map leak the
+    /// review found in DEHB, reintroduced one layer up. This drives a CMA-ES
+    /// session (the sampler that actually keeps that map) with every other trial
+    /// reported unevaluable — kurobako's empty `values`, and its `null` encoding
+    /// of a non-finite objective — and asserts every `tell` is acknowledged
+    /// rather than turned into an `ErrorReply`.
+    #[test]
+    fn an_unevaluable_trial_takes_the_same_tell_path() {
+        let mut adapter = Adapter::new(SamplerKind::Cmaes);
+        adapter.handle(SolverMessage::CreateSolverCast {
+            solver_id: 0,
+            random_seed: 11,
+            problem: ProblemSpec {
+                params_domain: Domain(vec![
+                    var("x", continuous(-5.0, 5.0), KurobakoDistribution::Uniform),
+                    var("y", continuous(-5.0, 5.0), KurobakoDistribution::Uniform),
+                ]),
+                steps: Steps::Max(1),
+            },
+        });
+
+        for round in 0..24u64 {
+            let SolverMessage::AskReply { trial, .. } = adapter
+                .handle(SolverMessage::AskCall {
+                    solver_id: 0,
+                    next_trial_id: round,
+                })
+                .expect("ask has a reply")
+            else {
+                panic!("expected ASK_REPLY at round {round}");
+            };
+            // Alternate the two shapes kurobako uses for "no usable objective":
+            // an empty vector, and a `null` that decodes to NaN.
+            let values = if round % 3 == 0 {
+                NullableF64Vec(Vec::new())
+            } else if round % 3 == 1 {
+                NullableF64Vec(vec![f64::NAN])
+            } else {
+                NullableF64Vec(vec![trial.params.0.iter().map(|v| v * v).sum()])
+            };
+            let reply = adapter
+                .handle(SolverMessage::TellCall {
+                    solver_id: 0,
+                    trial: EvaluatedTrial {
+                        id: trial.id,
+                        values,
+                        current_step: 1,
+                    },
+                })
+                .expect("tell has a reply");
+            assert!(
+                matches!(reply, SolverMessage::TellReply),
+                "round {round}: an unevaluable trial must still be acknowledged, got {reply:?}"
+            );
+        }
     }
 
     /// An `ask` for an unknown solver id is a clean `ErrorReply`.

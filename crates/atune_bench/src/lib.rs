@@ -18,9 +18,12 @@
 //! - **The kurobako solver adapter** ([`kurobako`]). A program (`atune-solver`)
 //!   that speaks kurobako's JSON solver protocol on stdin/stdout, so Optuna's
 //!   `kurobako` benchmark harness can drive atune as a solver on a machine that
-//!   has kurobako installed. kurobako is *not* installed here, so this half is
-//!   guarded by protocol-shape and end-to-end message-cycle unit tests rather
-//!   than a live run.
+//!   has kurobako installed. It has been verified end to end against **kurobako
+//!   0.2.10** (2026-07-25; see the [`kurobako`] module docs for what that run
+//!   proved). CI has no kurobako binary, so the evidence is kept as data: the
+//!   captured wire traffic in `tests/fixtures/kurobako-0.2.10/` is replayed
+//!   through the real binary by `tests/kurobako_wire.rs`, alongside the
+//!   protocol-shape and message-cycle tests.
 //!
 //! Both faces drive the real `atune_core` samplers at the sampler seam
 //! nothing here re-implements a sampler, and

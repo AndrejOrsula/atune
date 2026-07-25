@@ -1,0 +1,277 @@
+//! The bundled deterministic demo studies.
+//!
+//! Both entry points need something to render with no file present — native so
+//! the app opens to a populated window, wasm because a browser has no filesystem
+//! — and the headless tests need fixed data. [`demo_studies`] builds two studies
+//! **entirely from constants** (no RNG, no clock, no I/O), so it is byte-for-byte
+//! reproducible on every machine and every run:
+//!
+//! - a single-objective **PBT** study that exercises the history, per-seed band,
+//!   parallel-coordinates, importance, lineage and slice views — a fork tree,
+//!   multi-seed replicate fans with learning curves, running trials, and an
+//!   objective that `lr` dominates (so PED-ANOVA ranks it first); and
+//! - a two-objective study whose completed trials form a clear **Pareto** front
+//!   plus a dominated cloud.
+//!
+//! Nothing here is an approximation of a *real* run — it is a fixture chosen to
+//! light up every view, and it is labelled as a demo in the UI.
+
+use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::seed_protocol::ReplicateResult;
+use atune_core::space::{Distribution, ParamValue};
+use atune_core::study::{Direction, StudyView};
+use atune_core::trial::{FrozenTrial, TrialState};
+
+use crate::data::StudyData;
+
+/// The two bundled demo studies: `[single-objective PBT, two-objective Pareto]`.
+///
+/// Deterministic: two calls return equal [`StudyData`], which the app and the
+/// determinism test both rely on.
+pub(crate) fn demo_studies() -> Vec<StudyData> {
+    vec![pbt_demo(), pareto_demo()]
+}
+
+// --------------------------------------------------------------------- PBT ---
+
+/// One completed PBT-demo trial:
+/// `(number, parent, lr, momentum, adam, dropout, loss)`.
+type PbtRow = (u64, Option<u64>, f64, f64, bool, f64, f64);
+
+/// One running PBT-demo trial:
+/// `(number, parent, lr, momentum, adam, dropout, reports)`.
+type RunningRow = (u64, u64, f64, f64, bool, f64, &'static [(u64, f64)]);
+
+/// The completed trials of the PBT demo. The best two losses (`0.20`, `0.22`)
+/// sit in a narrow `lr` band while the other knobs stay spread, which is what
+/// makes `lr` the dominant PED-ANOVA importance.
+const PBT_TRIALS: &[PbtRow] = &[
+    (0, None, 0.010, 0.80, true, 0.0, 0.20),
+    (1, None, 0.030, 0.85, false, 0.1, 0.66),
+    (2, None, 0.003, 0.90, true, 0.2, 0.74),
+    (3, Some(0), 0.100, 0.95, false, 0.3, 2.20),
+    (4, Some(1), 0.001, 0.99, true, 0.4, 2.20),
+    (5, Some(0), 0.0001, 0.80, false, 0.5, 8.20),
+    (6, Some(3), 0.050, 0.85, true, 0.0, 1.18),
+    (7, Some(4), 0.006, 0.90, false, 0.1, 0.30),
+    (8, Some(5), 0.015, 0.95, true, 0.2, 0.27),
+    (9, Some(6), 0.008, 0.99, false, 0.3, 0.22),
+    (10, Some(8), 0.002, 0.80, true, 0.4, 1.18),
+    (11, Some(9), 0.040, 0.85, false, 0.5, 0.92),
+];
+
+/// The running trials of the PBT demo — no final value yet, only intermediate
+/// progress.
+const PBT_RUNNING: &[RunningRow] = &[
+    (
+        12,
+        9,
+        0.012,
+        0.90,
+        true,
+        0.1,
+        &[(10, 0.90), (20, 0.50), (30, 0.35)],
+    ),
+    (13, 8, 0.005, 0.88, false, 0.2, &[(10, 1.10), (20, 0.70)]),
+];
+
+/// Trials that carry a multi-seed replicate fan (for the band view): the best
+/// trials plus a couple across the tree.
+const PBT_FANNED: &[u64] = &[0, 6, 8, 9];
+
+fn pbt_demo() -> StudyData {
+    let study = StudyId::new(0);
+    let mut view = StudyView::new(study, vec![Direction::Minimize], None);
+
+    for &(number, parent, lr, momentum, adam, dropout, loss) in PBT_TRIALS {
+        let mut trial = base_trial(study, number, parent);
+        trial.state = TrialState::Complete;
+        set_pbt_params(&mut trial, lr, momentum, adam, dropout);
+        trial.values = Some(vec![loss]);
+        if PBT_FANNED.contains(&number) {
+            trial.replicates = fan(loss);
+        }
+        view.upsert(trial);
+    }
+
+    for &(number, parent, lr, momentum, adam, dropout, reports) in PBT_RUNNING {
+        let mut trial = base_trial(study, number, Some(parent));
+        trial.state = TrialState::Running;
+        set_pbt_params(&mut trial, lr, momentum, adam, dropout);
+        trial.intermediates = reports.iter().map(|(step, v)| (*step, vec![*v])).collect();
+        view.upsert(trial);
+    }
+
+    let raw = atune::importance::param_importances(&view, 0).unwrap_or_default();
+    let importances = atune::importance::normalized(&raw);
+
+    StudyData {
+        name: "demo · PBT (single-objective)".to_owned(),
+        view,
+        importances,
+    }
+}
+
+/// The four hyperparameters of the PBT demo, with distributions set identically
+/// on every trial (so PED-ANOVA's intersection space keeps them).
+fn set_pbt_params(trial: &mut FrozenTrial, lr: f64, momentum: f64, adam: bool, dropout: f64) {
+    trial.params.insert("lr", ParamValue::F64(lr));
+    trial.params.insert("momentum", ParamValue::F64(momentum));
+    trial.params.insert("use_adam", ParamValue::Bool(adam));
+    trial.params.insert("dropout", ParamValue::F64(dropout));
+
+    // Hand-built variants (the pub fields) so construction is infallible — no
+    // `unwrap` on a fallible constructor of a known-valid constant.
+    trial.distributions.insert(
+        "lr".to_owned(),
+        Distribution::Float {
+            low: 1e-4,
+            high: 1e-1,
+            log: true,
+            step: None,
+        },
+    );
+    trial.distributions.insert(
+        "momentum".to_owned(),
+        Distribution::Float {
+            low: 0.80,
+            high: 0.99,
+            log: false,
+            step: None,
+        },
+    );
+    trial
+        .distributions
+        .insert("use_adam".to_owned(), Distribution::Bool);
+    trial.distributions.insert(
+        "dropout".to_owned(),
+        Distribution::Float {
+            low: 0.0,
+            high: 0.5,
+            log: false,
+            step: None,
+        },
+    );
+}
+
+/// A three-seed replicate fan whose per-seed learning curves converge to `loss`
+/// with a fixed ±spread — data for the per-seed band view.
+fn fan(loss: f64) -> Vec<ReplicateResult> {
+    const SEED_FACTOR: [f64; 3] = [0.82, 1.0, 1.18];
+    (0..3u32)
+        .map(|seed| {
+            let factor = SEED_FACTOR[seed as usize];
+            let intermediates = (1..=5u64)
+                .map(|step| {
+                    let gap = 1.6 * step_gap(step);
+                    (step, vec![loss + gap * factor])
+                })
+                .collect();
+            let mut rep = ReplicateResult::new(seed, 1000 + u64::from(seed), vec![loss]);
+            rep.intermediates = intermediates;
+            rep
+        })
+        .collect()
+}
+
+/// The remaining fraction of the learning gap at `step` of five (`1.0` at step
+/// one, `0.0` at step five).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "steps 1..=5 are exactly representable in f64"
+)]
+fn step_gap(step: u64) -> f64 {
+    (5 - step) as f64 / 4.0
+}
+
+// ------------------------------------------------------------------ Pareto ---
+
+/// `(number, error, latency, dominated)` for the two-objective demo. Both
+/// objectives are minimized; the non-dominated rows form the front.
+const PARETO_TRIALS: &[(u64, f64, f64, bool)] = &[
+    (0, 0.10, 50.0, false),
+    (1, 0.14, 30.0, false),
+    (2, 0.20, 20.0, false),
+    (3, 0.30, 12.0, false),
+    (4, 0.50, 8.0, false),
+    (5, 0.25, 45.0, true),
+    (6, 0.40, 25.0, true),
+    (7, 0.60, 20.0, true),
+];
+
+fn pareto_demo() -> StudyData {
+    let study = StudyId::new(1);
+    let mut view = StudyView::new(study, vec![Direction::Minimize, Direction::Minimize], None);
+    for &(number, error, latency, _) in PARETO_TRIALS {
+        let mut trial = base_trial(study, number, None);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![error, latency]);
+        view.upsert(trial);
+    }
+    StudyData {
+        name: "demo · error vs latency (two-objective)".to_owned(),
+        view,
+        importances: Vec::new(),
+    }
+}
+
+// ------------------------------------------------------------------ shared ---
+
+/// A fresh trial with identity and an optional fork parent set, nothing else.
+fn base_trial(study: StudyId, number: u64, parent: Option<u64>) -> FrozenTrial {
+    let mut trial = FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), study, 0);
+    trial.parent = parent.map(|p| TrialId::new(p + 1));
+    trial
+}
+
+#[cfg(test)]
+#[allow(clippy::float_cmp, reason = "the demo is built from exact constants")]
+mod tests {
+    use super::{PBT_TRIALS, demo_studies};
+    use atune_core::study::Direction;
+
+    #[test]
+    fn the_demo_is_deterministic() {
+        assert!(
+            demo_studies() == demo_studies(),
+            "constants only — byte-identical"
+        );
+    }
+
+    #[test]
+    fn the_two_studies_have_the_expected_shape() {
+        let studies = demo_studies();
+        assert_eq!(studies.len(), 2);
+
+        // Single-objective PBT study: completed + running trials, a fork tree.
+        let pbt = &studies[0];
+        assert_eq!(pbt.view.directions(), [Direction::Minimize]);
+        assert_eq!(pbt.view.completed().count(), PBT_TRIALS.len());
+        assert_eq!(pbt.view.running().count(), 2);
+        assert!(pbt.view.all().any(|t| t.parent.is_some()), "it forks");
+        assert!(
+            !pbt.importances.is_empty(),
+            "PED-ANOVA importances are computed"
+        );
+
+        // Two-objective study for the Pareto view.
+        let pareto = &studies[1];
+        assert_eq!(pareto.view.directions().len(), 2);
+        assert_eq!(
+            pareto.view.pareto_front().len(),
+            5,
+            "five non-dominated trials"
+        );
+    }
+
+    #[test]
+    fn importances_sum_to_one_and_rank_lr_first() {
+        let pbt = &demo_studies()[0];
+        let total: f64 = pbt.importances.iter().map(|(_, v)| v).sum();
+        assert!(
+            (total - 1.0).abs() < 1e-9,
+            "normalized importances sum to one"
+        );
+        assert_eq!(pbt.importances[0].0, "lr", "lr dominates the objective");
+    }
+}

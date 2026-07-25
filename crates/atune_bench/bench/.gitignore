@@ -1,0 +1,10 @@
+# A raw kurobako run: tens of megabytes, fully regenerable from `run_suite.sh`.
+# The committed record of a run is `summary.json` (+ RESULTS.md, benchmark.html).
+kurobako-out/
+result.json
+studies.json
+run.err
+report.md
+
+# Python bytecode from running the tooling in place.
+__pycache__/

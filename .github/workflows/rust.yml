@@ -149,6 +149,14 @@ jobs:
       - name: cargo check (wasm32-unknown-unknown)
         run: cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features
 
+      # The GUI ships its OWN wasm target: the browser build is a `cdylib`
+      # that mounts eframe on glow → WebGL2 and reads the embedded demo study,
+      # depending on `atune_core` + the facade's wasm-clean `importance` feature
+      # only (no `system`, no `faer`, no `rusqlite`). The `atune_core`-only check
+      # above never compiles it, so `atune_gui` needs a gate of its own.
+      - name: cargo check atune_gui (wasm32-unknown-unknown)
+        run: cargo check -p atune_gui --target wasm32-unknown-unknown --no-default-features
+
   deny:
     runs-on: ubuntu-latest
 

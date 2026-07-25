@@ -64,15 +64,24 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # Best-effort: install kurobako and drive atune as a real solver against a
-  # small standard problem set. kurobako is not guaranteed to build/install on
-  # the CI toolchain, so every step here is continue-on-error and logs clearly;
-  # this job NEVER gates — the in-repo `regression` job above is the gate.
+  # Best-effort: install kurobako and drive atune as a real solver over the
+  # suite script. kurobako is not guaranteed to build/install on the CI
+  # toolchain, so the *install* is continue-on-error and the job never gates the
+  # workflow — the in-repo `regression` job above is the gate. But once kurobako
+  # IS installed, the run itself is allowed to fail: a job that cannot go red is
+  # a job nobody reads, and that is precisely how the protocol bugs fixed in
+  # the adapter survived here unseen.
   # ---------------------------------------------------------------------------
   kurobako:
     runs-on: ubuntu-latest
-    # A failure here is informational, never a red build.
-    continue-on-error: true
+    # NOT `continue-on-error` at the job level. That setting lets the workflow
+    # run conclude green while this job fails, and a scheduled workflow only
+    # notifies on the run's conclusion — so the failure reaches nobody, which is
+    # the state the bugs survived in. The install step below is still
+    # best-effort (kurobako is an external crate that may stop building), and
+    # every later step is gated on it, so an unbuildable kurobako skips the job
+    # rather than reddening it. Anything after a successful install is a real
+    # finding and is allowed to fail the run.
 
     steps:
       - uses: actions/checkout@v5
@@ -91,39 +100,52 @@ jobs:
         continue-on-error: true
         run: |
           echo "Attempting to install kurobako (Optuna's benchmark harness)."
-          if cargo install kurobako --locked; then
+          # Pinned: kurobako's scheduling, seeding and problem definitions are
+          # part of the measurement, so an unpinned harness is a different
+          # experiment. The committed results were produced with 0.2.10.
+          if cargo install kurobako --version 0.2.10 --locked; then
             echo "installed=true" >> "$GITHUB_OUTPUT"
           else
             echo "installed=false" >> "$GITHUB_OUTPUT"
             echo "::warning::kurobako failed to install; skipping the live benchmark. The in-repo regression job is the authoritative gate."
           fi
 
-      - name: run atune as a kurobako solver (best-effort)
+      # The Optuna reference arm is the most drift-prone thing in the suite: the
+      # bridge neutralizes a *private* Optuna method whose signature already
+      # changed once, and it leans on `suggest_uniform`, deprecated in Optuna 3
+      # and scheduled for removal in 6. Installing Optuna here is what makes this
+      # job notice — a suite run without a Python silently drops those arms and
+      # stays green.
+      - name: install the Optuna reference arm (best-effort)
+        id: optuna
         if: steps.install.outputs.installed == 'true'
         continue-on-error: true
         run: |
-          set -x
-          SOLVER="${GITHUB_WORKSPACE}/target/release/atune-solver"
+          python3 -m venv "$RUNNER_TEMP/bench-venv"
+          "$RUNNER_TEMP/bench-venv/bin/pip" install --quiet optuna kurobako cmaes scipy
+          "$RUNNER_TEMP/bench-venv/bin/python" -c "import optuna, kurobako, cmaes, scipy"
+          echo "python=$RUNNER_TEMP/bench-venv/bin/python" >> "$GITHUB_OUTPUT"
 
-          # Solvers: atune's TPE and Sobol, plus kurobako's own Random as a
-          # reference baseline.
-          kurobako solver --name atune-tpe   command "$SOLVER" --sampler tpe   > solver-tpe.json
-          kurobako solver --name atune-sobol command "$SOLVER" --sampler sobol > solver-sobol.json
-          kurobako solver random > solver-random.json
+      # Deliberately NOT continue-on-error: once kurobako is actually installed,
+      # a failure here is a real finding and must be visible. The previous
+      # version of this step hand-rolled its own recipe commands AND swallowed
+      # every error — so three wrong invocations (a missing `--`, `--dim` after
+      # the subcommand, and Rastrigin at a dimension it is not defined at) sat
+      # here failing silently, which is exactly why the adapter shipped
+      # having never met a real kurobako. Call the suite script instead: one
+      # source of truth for how the harness is invoked, so CI cannot drift from
+      # the run that produces the published page.
+      # The script distils its own run, so the artifact pipeline is guarded too:
+      # a suite that runs but cannot be turned into the page is still broken.
+      - name: run the kurobako suite (short)
+        if: steps.install.outputs.installed == 'true'
+        run: |
+          set -euxo pipefail
+          SOLVER="${GITHUB_WORKSPACE}/target/release/atune-solver" PYTHON="${{ steps.optuna.outputs.python }}" \
+          BUDGET=20 REPEATS=2 PARALLELISM=2 crates/atune_bench/bench/run_suite.sh "$PWD/kurobako-out"
 
-          # Problems: kurobako's built-in analytic sigopt/evalset functions need
-          # no data download.
-          kurobako problem sigopt sphere    --dim 2 > problem-sphere.json
-          kurobako problem sigopt ackley    --dim 2 > problem-ackley.json
-          kurobako problem sigopt rastrigin --dim 2 > problem-rastrigin.json
-
-          kurobako studies --solvers  "$(cat solver-tpe.json)" "$(cat solver-sobol.json)" "$(cat solver-random.json)" \
-            --problems "$(cat problem-sphere.json)" "$(cat problem-ackley.json)" "$(cat problem-rastrigin.json)" \
-            --repeats 5 --budget 100 | kurobako run --parallelism 1 > result.json
-
-          kurobako report < result.json > kurobako-report.md
           echo "----- kurobako report -----"
-          cat kurobako-report.md
+          cat kurobako-out/report.md
 
       - name: upload kurobako results (best-effort)
         if: steps.install.outputs.installed == 'true'
@@ -132,6 +154,7 @@ jobs:
         with:
           name: atune-kurobako-report
           path: |
-            result.json
-            kurobako-report.md
+            kurobako-out/report.md
+            kurobako-out/RESULTS.md
+            kurobako-out/benchmark.html
           if-no-files-found: warn

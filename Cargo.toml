@@ -17,6 +17,8 @@ members = [
     # bindings over the facade; `publish = false` (published to PyPI as a wheel,
     # not to crates.io). Its `.so` is named `atune` so Python does `import atune`.
     "crates/atune_py",
+    # The egui/eframe study GUI is a read-only layer over `Study` and `StudyView`; its dependencies stay out of `atune_core`.
+    "crates/atune_gui",
     # `atune_macros` is not a workspace member.
     # DSL earns its existence).
 ]
