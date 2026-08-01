@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! `atune` — Rust-native hyperparameter optimization, built for reinforcement
 //! learning.
 //!
@@ -48,9 +49,9 @@
 //! The seed is the whole reproducibility story: the parameters of trial number
 //! *n* are a pure function of `(study seed, n, space)` for the stateless
 //! samplers ([`Random`], [`Grid`]), so the run above evaluates the same 256
-//! configurations whether it runs on four threads or one
-//! (as required by the determinism contract). `tests/determinism.rs` asserts
-//! exactly that, through this facade.
+//! configurations whether it runs on four threads or one (the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+//! `tests/determinism.rs` asserts exactly that, through this facade.
 //!
 //! That promise has one precondition, and it is worth stating next to the
 //! claim: it holds for a stateless sampler **with an empty template queue**.
@@ -108,7 +109,8 @@
 //!   (`atune export --optuna`) so an atune study opens in optuna-dashboard and the
 //!   whole Optuna viz stack with zero atune GUI code, and the **import** half
 //!   (`atune import`, an Optuna-journal reader) so an Optuna study is read,
-//!  resumed and tuned by atune. The
+//!   resumed and tuned by atune ([interoperate with
+//!   Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)). The
 //!   RDB-sqlite writer is the separate **`optuna-rdb`** feature (`= ["optuna-compat",
 //!   "sqlite"]`): `atune export --optuna-rdb` writes Optuna's relational
 //!   `sqlite:///…` `RDBStorage` database, its schema mirrored from Optuna 4.9.0's
@@ -189,9 +191,10 @@ pub use atune_core::{Error, Result};
 /// The derive lives in `atune_derive`; the facade re-exports it (and the
 /// [`Space` trait](space::Space) it implements) so a caller depends only on
 /// `atune`. The generated impl lowers to the same
-/// [`SpaceSchema`]/[`Distribution`] engine as the string DSL — see
-/// the `atune_derive` crate docs for the
-/// full `#[space(...)]` attribute grammar.
+/// [`SpaceSchema`]/[`Distribution`] engine as the string DSL — see [search
+/// spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)
+/// and the `atune_derive` crate docs for the full `#[space(...)]` attribute
+/// grammar.
 ///
 /// ```
 /// use atune::prelude::*;
@@ -242,7 +245,8 @@ mod open_storage;
 /// [`SqliteStorage`](storage) (needs `sqlite`). The extension match is
 /// case-insensitive; `":memory:"` is matched exactly, before any extension
 /// check. A spec that names a backend this build was compiled without, or one
-/// in no recognized form, is a typed [`Error`].
+/// in no recognized form, is a typed [`Error`] ([the four
+/// backends](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
 ///
 /// ```
 /// use atune::storage::Storage;
@@ -328,7 +332,8 @@ pub mod objective {
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 }
 
-/// In-loop online tuning: a real-time tuner that runs *inside* one training run
+/// In-loop online tuning: a real-time tuner that runs *inside* one training
+/// run.
 ///
 /// [`OnlineTuner`] adapts hyperparameters mid-run from the per-round return — the
 /// clustered sliding-window UCB [`Mabc`] bandit or the [`PbtLite`]
@@ -386,12 +391,20 @@ pub mod scheduler {
     /// `atune_core` because its time-varying GP pulls `faer`; see [`crate::pb2`].
     #[cfg(feature = "pb2")]
     pub use crate::pb2::Pb2;
+    // Mirrors `atune_core::scheduler`'s public surface exactly, `FreezeThaw`'s
+    // whole group included. That group used to be missing here while
+    // `FreezeThaw` was exported at the crate root and from the prelude, so
+    // `atune::FreezeThaw` resolved and `atune::scheduler::FreezeThaw` did not
+    // generator now fails on that shape of divergence rather than documenting
+    // whichever list happens to be longer, so it cannot come back silently.
     pub use atune_core::scheduler::{
-        AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_MIN_PAIRS,
-        DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION,
-        Decision, Dispersion, HyperbandPruner, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler,
-        Patient, Pbt, Perturb, RungLadder, RungOccupancy, RungTable, Scheduler, SchedulerState,
-        WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, is_promotable,
+        AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_FREEZE_FACTOR,
+        DEFAULT_KAPPA, DEFAULT_MIN_PAIRS, DEFAULT_MIN_POINTS, DEFAULT_PERTURB_DOWN,
+        DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION, Decision, Dispersion,
+        FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FreezeThaw, HyperbandPruner, MIN_ALPHA,
+        MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient, Pbt, Perturb, Pow3Fit,
+        REMAINING_FACTOR, RungLadder, RungOccupancy, RungTable, Scheduler, SchedulerState,
+        WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3, is_promotable,
         wilcoxon_signed_rank, wilcoxon_worse,
     };
 }
@@ -402,8 +415,9 @@ pub mod seed {
 }
 
 /// The RL multi-seed protocol: trial fans, paired common-random-numbers seeds
-/// and the interquartile-mean family of aggregates (
-/// for robust evaluation). Attach a [`SeedProtocol`] with
+/// and the interquartile-mean family of aggregates ([use a multi-seed
+/// evaluation protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
+/// Attach a [`SeedProtocol`] with
 /// [`StudyBuilder::seed_protocol`](study::StudyBuilder::seed_protocol) and drive
 /// the final held-out-seed stage with
 /// [`Study::reevaluate`](study::Study::reevaluate).
@@ -479,8 +493,9 @@ pub mod storage {
 
 /// The subprocess executor: run any program, in any language, as a trial.
 ///
-/// The any-language path (and the one Oniro drives):
-/// each trial becomes a child process fed the sampled parameters through
+/// The any-language path ([tune any
+/// program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)): each trial
+/// becomes a child process fed the sampled parameters through
 /// its argument vector and environment, with the objective read back from the
 /// child's output. Needs `system` (spawning a process is OS code); the module
 /// path exists on every target but is empty without the feature, exactly as
@@ -498,7 +513,8 @@ pub mod exec {
 /// A trial records a checkpoint reference (a run-dir path, an artifact id) with
 /// [`TrialCtx::record_checkpoint`](objective::TrialCtx::record_checkpoint); a
 /// [`Fork`](scheduler::Decision::Fork) child or a resumed trial then starts from
-/// it. Read a trial's references back with
+/// it ([population-based
+/// training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)). Read a trial's references back with
 /// [`Study::trial_checkpoints`](study::Study::trial_checkpoints).
 pub mod checkpoint {
     pub use atune_core::checkpoint::{
@@ -564,8 +580,9 @@ pub mod remote;
 /// The GUI strategy that needs zero GUI code: [`export_study`] writes an
 /// atune study as an Optuna journal-file op log, so an existing `optuna-dashboard`
 /// (or `optuna.load_study`, the whole Optuna viz stack) reads atune studies
-/// directly (
-/// differentiator 5). Both journal directions ship — [`export_study`] and the
+/// directly ([interoperate with
+/// Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)).
+/// Both journal directions ship — [`export_study`] and the
 /// [`import_journal`](optuna_compat::import_journal) reader — and the RDB-sqlite
 /// writer `export_study_rdb` ships behind the extra `optuna-rdb` feature (`atune
 /// export --optuna-rdb`, Optuna's relational `sqlite:///…` store).

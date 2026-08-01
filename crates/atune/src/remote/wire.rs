@@ -7,8 +7,8 @@
 //! literal newline bytes (a `'\n'` inside a string is escaped as `\n`), so a
 //! bare `'\n'` is an unambiguous frame terminator. Every read is
 //! **length-capped** at [`MAX_FRAME_BYTES`] before it can grow an allocation —
-//! the network is untrusted input (safety rule
-//! 3), so a peer must never be able to size a buffer.
+//! the network is untrusted input, so a peer must never be
+//! able to size a buffer.
 //!
 //! # Why the floats are special
 //!
@@ -23,7 +23,6 @@
 //! plain JSON number. The `*Repr` types below apply it to every float-bearing
 //! payload; [`StateBlob`] ships as-is because its `serde_json::Value` already
 //! carries non-finite values as strings (its producer encoded them).
-
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::seed_protocol::ReplicateResult;
@@ -53,7 +52,8 @@ pub(crate) const WIRE_VERSION: u32 = 1;
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// The default address `atune serve` binds when `--bind` is omitted: loopback
-/// only, so the store is not exposed off the machine unless asked
+/// only, so the store is not exposed off the machine unless asked ([add
+/// workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)).
 pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
 
 /// The read/write timeout applied to every remote socket, on both the client

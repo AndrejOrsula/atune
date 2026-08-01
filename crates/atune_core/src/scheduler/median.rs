@@ -17,7 +17,6 @@
 //! are of the order of that dispersion, never prunes. Set it when the objective
 //! is a single noisy sample per step; leave it off when each report already
 //! averages many episodes.
-
 use super::rung::value_at_step;
 use super::{Decision, Scheduler, SchedulerState};
 use crate::error::Result;
@@ -73,8 +72,9 @@ pub enum Dispersion {
 /// The decision is a pure function of the [`StudyView`] the trial was handed at
 /// ask time, so it depends on *which other trials had completed by then* — which
 /// under parallelism is completion-order dependent. A median-scheduled study is
-/// therefore **replayable, not pre-determined**, exactly like a history-dependent
-/// sampler. Under a single worker with a fixed
+/// therefore **replayable, not pre-determined**, exactly like a
+/// history-dependent sampler ([where determinism
+/// stops](https://andrejorsula.github.io/atune/latest/concepts/determinism/)). Under a single worker with a fixed
 /// seed the completion order is fixed, so the pruning is fully reproducible.
 ///
 /// ```

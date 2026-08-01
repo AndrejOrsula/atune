@@ -1,5 +1,4 @@
 //! The reference in-memory [`Storage`] backend — see [`MemStorage`].
-
 use crate::clock::{Clock, ManualClock};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber};
@@ -54,7 +53,7 @@ struct Inner {
 ///
 /// This is the default backend, the one tests use, the one a `wasm32` build
 /// uses, and — because it is the simplest thing that can uphold every
-/// invariant — the **oracle** the journal
+/// invariant the seam states — the **oracle** the journal
 /// sqlite and remote backends are compared against through the
 /// shared conformance suite (`atune_core`'s `conformance` feature).
 ///

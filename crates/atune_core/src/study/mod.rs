@@ -76,7 +76,8 @@ impl Direction {
 /// What the `step` of an intermediate report counts.
 ///
 /// Declaring the unit is what makes multi-fidelity scheduling explicit instead
-/// of "whatever `step` meant to the caller":
+/// of "whatever `step` meant to the caller" ([report intermediate
+/// values](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)):
 /// a budget of 1e6 *steps* and a budget of 1e6 *episodes* are wildly different
 /// runs, and a scheduler that rations fidelity has to know which it is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -110,7 +111,8 @@ impl ResourceUnit {
 /// Every field is optional; `None` means unbounded. Budgets are enforced at
 /// ask time and exposed to objectives through
 /// [`TrialCtx::budget`](crate::objective::TrialCtx::budget), because an RL run
-/// legitimately needs to know how many environment steps it may use
+/// legitimately needs to know how many environment steps it may use ([the
+/// budget](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
     /// Maximum number of trials to create.
@@ -247,7 +249,8 @@ impl StudyConfig {
     /// Attaches a statically declared search space.
     ///
     /// When a space is attached, the relative (joint) space is exact rather
-    /// than inferred from history.
+    /// than inferred from history ([two ways to write a
+    /// space](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)).
     #[must_use]
     pub fn with_space(mut self, space: SpaceSchema) -> Self {
         self.space = Some(space);
@@ -268,7 +271,8 @@ impl StudyConfig {
     /// split) records it here, so a later resume — even a plain one that passes
     /// no seed flags — evaluates its trials under the *same* protocol rather than
     /// silently reverting to single-seed draws and mixing two objective
-    /// semantics in one study. The default
+    /// semantics in one study ([multi-seed
+    /// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)). The default
     /// is [`SeedProtocol::new`] (single-seed, no fan), which serializes to
     /// nothing and leaves a non-RL study's on-disk form unchanged.
     #[must_use]

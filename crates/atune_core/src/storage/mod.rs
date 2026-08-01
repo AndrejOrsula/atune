@@ -3,7 +3,8 @@
 //! There is no coordinator process in `atune`. Every worker — a thread, a
 //! process launched by `atune worker`, a SLURM array task — talks to one
 //! [`Storage`] and to nothing else. Everything that makes that safe is a
-//! property of this trait:
+//! property of this trait — the guide's [Storage](https://andrejorsula.github.io/atune/latest/concepts/storage/)
+//! is the prose version:
 //!
 //! - trial **numbers are contiguous and race-safe**, so seeds derived from
 //!   them are too;
@@ -105,8 +106,8 @@ pub enum Scope {
 
 /// A typed, versioned piece of state persisted through storage.
 ///
-/// This is the replacement for Optuna's `system_attrs` junk drawer
-/// sampler and scheduler state is **data**,
+/// This is the replacement for Optuna's `system_attrs` junk drawer: sampler
+/// and scheduler state is **data**,
 /// not object innards. It is serializable, so it survives a process restart
 /// and works across machines; it carries a `kind` and a `version`, so a
 /// backend can refuse to hand a v1 blob to code expecting v2 instead of
@@ -239,7 +240,8 @@ pub trait Storage: Send + Sync {
     /// - The returned [`TrialNumber`](crate::id::TrialNumber) is **contiguous
     ///   within the study**: the *n*-th successful call returns *n - 1*.
     /// - Numbering is **race-safe**: concurrent callers never receive the same
-    ///   number and never leave a gap. This is what makes seed derivation
+    ///   number and never leave a gap. This is what makes [seed
+    ///   derivation](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
     ///   sound under parallelism.
     /// - Numbering is **per study**: two studies both start at 0 and never
     ///   interleave. [`TrialId`]s, by contrast, are distinct storage-wide.
@@ -388,7 +390,8 @@ pub trait Storage: Send + Sync {
     /// The failure path is *write the message, then transition to*
     /// [`TrialState::Failed`] — in that order, because a finished trial is
     /// immutable and the error would otherwise be unrecordable. That the text
-    /// survives is an invariant of the model, not a nicety
+    /// survives is an invariant of the model, not a nicety ([the states a trial
+    /// moves through](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/)):
     /// failed trials are invisible to
     /// samplers, but their record, parameters **and error text** survive,
     /// because losing them throws away the most interesting data a tuning run
@@ -413,8 +416,8 @@ pub trait Storage: Send + Sync {
     /// Records that the trial's owner is still alive at `now_millis`.
     ///
     /// The timestamp is passed in rather than read, because
-    /// `atune_core` never touches the system clock directly
-    /// itself. Another worker may fail a trial over
+    /// `atune_core` never touches the system clock directly. Another worker may
+    /// fail a trial over
     /// once its heartbeat is stale by the study's grace period.
     ///
     /// # Invariants

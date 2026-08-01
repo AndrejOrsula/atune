@@ -1,7 +1,7 @@
 //! The command template: a program and its arguments, with `{token}` holes.
 //!
-//! Substitution is **argv-level and shell-free** (
-//! each argument is a template string in which `{name}` is replaced by the
+//! Substitution is **argv-level and shell-free**: each argument is a template
+//! string in which `{name}` is replaced by the
 //! rendered value of the parameter called `name`, and the result becomes one
 //! element of the child's `argv`. A `{token}` therefore occupies exactly one
 //! argument position (`{lr}`) or is spliced into one argument string
@@ -15,7 +15,6 @@
 //! A literal brace is written doubled: `{{` renders `{` and `}}` renders `}`.
 //! An unbalanced or unterminated brace is a parse error, never a silent
 //! truncation — the parse is total.
-
 use crate::error::{Error, Result};
 use crate::space::{Distribution, ParamValue};
 use std::collections::BTreeMap;

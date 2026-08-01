@@ -67,7 +67,7 @@
 //!    metric that describes the **searcher** rather than the archive: the last
 //!    quarter of its trials sits `1.29×` closer to the true front. This mirrors
 //!  the finding that full-budget TPE beats DEHB on cheap synthetic
-//!  surfaces: the unflattering result is recorded and the
+//!    surfaces (`earlier design notes`): the unflattering result is recorded and the
 //!    gate asserts the property that *is* robust.
 //! 2. **The spread of an archive front does not separate NSGA-II from random
 //!    search** (0.535 on ZDT1, 0.453 on ZDT2) — uniform random search is
@@ -693,7 +693,7 @@ fn assert_ablation_loses(problem: &MoProblem, budget: u64) {
 /// population that is still converging; covering a 2-D manifold needs a
 /// population that grows quadratically with resolution, and 24 generations of 16
 /// individuals is not that. The honest result is recorded here rather than
-/// replaced with a friendlier fixture (the DEHB precedent).
+/// replaced with a friendlier fixture (`earlier design notes`, the DEHB precedent).
 #[test]
 fn a_three_objective_front_is_a_surface_and_the_population_converges() {
     let problem = MoProblem::dtlz2(DTLZ2_DIM).unwrap();

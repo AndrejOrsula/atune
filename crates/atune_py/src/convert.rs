@@ -76,8 +76,8 @@ pub(crate) const fn state_label(state: TrialState) -> &'static str {
 /// `suggest_categorical` accepts native Python scalars (`str`/`int`/`float`/
 /// `bool`) and stores each as its `str(x)`. The stored label only has to be
 /// stable and distinct within a study — the *original* Python object is handed
-/// back to the caller by index, so the label never has to round-trip.
-/// Two choices that stringify identically
+/// back to the caller by index, so the label never has to round-trip. Two
+/// choices that stringify identically
 /// collide, and the core categorical constructor rejects the duplicate.
 ///
 /// # Errors

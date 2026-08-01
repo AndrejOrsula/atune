@@ -1,5 +1,5 @@
 //! CMA-ES — the Covariance Matrix Adaptation Evolution Strategy, in-house, on
-//! [`faer`] ( 3.
+//! [`faer`].
 //!
 //! CMA-ES is the reference continuous black-box optimizer: it maintains a
 //! multivariate normal search distribution `N(m, σ²C)` and, generation by
@@ -182,8 +182,7 @@
 //! `B`/`D`, both evolution paths, the generation counter, the current
 //! generation's scored offspring and the in-flight offspring map;
 //! [`restore_state`](Sampler::restore_state) rebuilds all of it. Two traps that
-//! DEHB found the hard way (notes) are closed here by
-//! construction:
+//! DEHB found the hard way are closed here by construction:
 //!
 //! 1. **No non-finite float ever enters the blob.** `serde_json` writes a
 //!    non-finite `f64` as `null`, which restores as garbage — and the generic
@@ -212,7 +211,9 @@
 //! Every random draw — the `z_k` normals and the independent draws for the
 //! discrete parameters — comes from a [`ChaCha8Rng`] seeded from the study seed
 //! through [`seed_for_name`], never from ambient entropy
-//! (the determinism contract). CMA-ES is **history-dependent**:
+//! (the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+//! CMA-ES is **history-dependent**:
 //! what it samples depends on which results have arrived, so like
 //! [`Tpe`](crate::Tpe), [`Dehb`](crate::Dehb) and every scheduled study it does
 //! **not** get trial-number-indexed determinism under parallelism. It gets

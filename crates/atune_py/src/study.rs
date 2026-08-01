@@ -21,8 +21,8 @@
 //! The GIL is released around the whole core run (`py.detach`), and
 //! [`PyObjective::evaluate`] re-attaches for each objective call — so under
 //! `n_jobs > 1` core's worker threads get real parallel ask/tell bookkeeping
-//! while the Python objectives serialize on the GIL.
-//! A raised `atune.Pruned`/`Paused` maps to
+//! while the Python objectives serialize on the GIL. A raised
+//! `atune.Pruned`/`Paused` maps to
 //! the core prune/pause sentinel; any other exception is captured and re-raised
 //! verbatim after the run unwinds. Core's `run_trial` also consults
 //! `ctx.is_pruned()`/`is_paused()` itself, so a Python objective that *catches*
@@ -410,7 +410,8 @@ impl Study {
             .collect())
     }
 
-    /// The held-out-seed re-evaluation stage.
+    /// The held-out-seed re-evaluation stage (see [Re-evaluate on held-out
+    /// seeds](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
     ///
     /// Re-runs `objective` under the disjoint **test** seeds for the top `top_k`
     /// tune-ranked trials and returns a report whose `best` is the *test*-ranked

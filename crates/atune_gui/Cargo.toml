@@ -18,11 +18,20 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# The native desktop viewer. On `wasm32` its `main` is an empty stub (the browser
-# entry is the `cdylib`'s `start`), so `cargo check --target wasm32` still builds.
+# The native desktop viewer. `required-features = ["system"]` is what makes the
+# browser build possible at all: the bin and the `cdylib` are both named
+# `atune_gui`, so both emit `atune_gui.wasm` and `trunk` cannot tell which is the
+# entry point — `error: found more than one target artifact: ["atune_gui",
+# "atune_gui"]`. Gating the bin on `system`, which it genuinely needs (it loads
+# studies through the facade's system-gated `open_storage`), removes it from the
+# `--no-default-features` build the browser uses and leaves exactly one artefact.
+# The wasm `main` stub in `src/main.rs` is therefore no longer load-bearing for
+# `cargo check --target wasm32 --no-default-features`, which now skips this target
+# rather than compiling a stub.
 [[bin]]
 name = "atune_gui"
 path = "src/main.rs"
+required-features = ["system"]
 
 [features]
 default = ["system"]

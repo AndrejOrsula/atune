@@ -3,7 +3,8 @@
 //! An [`InProcess` objective](crate::objective) is a Rust closure the study
 //! loop calls on a thread. A [`Subprocess`] objective is a **child process**
 //! the study loop launches, feeds a trial's sampled parameters, and reads a
-//! result back. It is the any-language path
+//! result back from ([tune any
+//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). It is the any-language path
 //! — the program can be a shell script, a Python trainer, a compiled binary —
 //! and it is the path oniro drives today, because a process-global RNG cannot
 //! share an address space with other trials.
@@ -48,7 +49,8 @@
 //!
 //! # The command template and the environment handshake
 //!
-//! Both channels are supported and may be used together
+//! Both channels are supported and may be used together ([tune any
+//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)).
 //!
 //! - **Template.** [`CommandTemplate`] holds a program and argument templates
 //!   in which `{name}` is replaced by the rendered value of the parameter
@@ -122,7 +124,8 @@
 //! The executor adds **no** randomness. The parameters a child receives for
 //! trial number *n* are exactly what the sampler decided for *n*, obtained by
 //! suggesting each declared parameter through the trial's context — the same
-//! priority chain every objective walks. The
+//! [priority chain](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)
+//! every objective walks. The
 //! child's own randomness comes from [`ENV_SEED`], which is the trial's
 //! [`replicate_seed`](crate::objective::TrialCtx::replicate_seed) — outside a
 //! multi-seed fan that is `seed_for(study_seed, number, Stream::Objective)`, a
@@ -182,7 +185,8 @@ pub const ENV_SEED: &str = "ATUNE_SEED";
 /// The environment variable carrying a **checkpoint reference** for the child
 /// to resume from.
 ///
-/// Set only for a forked or resumed trial: it is
+/// Set only for a forked or resumed trial ([population-based
+/// training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)): it is
 /// the parent's — or, on a resume, the trial's own — latest checkpoint
 /// reference, a run-directory path or artifact id the child restores from (e.g.
 /// oniro's `run_training_resume`). atune never reads what it points at; it is a

@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// (`NotFound`, `Conflict`, `Incompatible { param }`) and non-finite floats are
 /// preserved across the wire.
 ///
-/// **Threat model**: the protocol has no
+/// **Threat model** ([add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)):
+/// the protocol has no
 /// authentication and no encryption. Transport identity comes from the network
 /// (tailscale, a VPN, a trusted LAN), which is why `atune serve` binds loopback
 /// by default and a non-loopback bind is an explicit, warned opt-in.

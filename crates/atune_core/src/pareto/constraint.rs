@@ -7,7 +7,7 @@
 //! column and not a new [`Storage`](crate::storage::Storage) operation — the
 //! trait is frozen, and the design's answer to "somewhere to put structured
 //! side-data" is a versioned [`StateBlob`] in a
-//! [`Scope`] ("no `system_attrs` junk drawer").
+//! [`Scope`] — "no `system_attrs` junk drawer".
 //! Concretely:
 //!
 //! - an objective calls

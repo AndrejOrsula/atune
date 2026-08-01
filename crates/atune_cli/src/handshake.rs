@@ -1,7 +1,7 @@
 //! `atune ask` and `atune tell` — the scripted handshake half.
 //!
 //! No daemon and no RPC: the journal file *is* the coordination point
-//! between calls. `ask` samples one parameter for a
+//! `ask` samples one parameter for a
 //! trial and prints its value on stdout, so a shell can capture it
 //! (`lr=$(atune ask lr 'loguniform(1e-4,1e-1)')`); `tell` records that trial's
 //! objective.
@@ -35,7 +35,6 @@
 //! This does not run a sampler's `after_trial` or a scheduler's `on_trial_end`
 //! callback — inert for the stateless TPE and the no-op scheduler, and noted
 //! here rather than hidden.
-
 use atune::id::TrialId;
 use atune::space::{Distribution, dsl};
 use atune::storage::{JournalStorage, Storage};

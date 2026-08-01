@@ -4,7 +4,9 @@
 //! The fan-out is a **pure function** of three inputs — the study seed, the
 //! [`TrialNumber`](crate::id::TrialNumber), and a [`Stream`] tag — so a trial
 //! draws the same randomness no matter which worker runs it, in which order,
-//! or at what time, as guaranteed by the determinism contract.
+//! or at what time. The [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
+//! states the promise this keeps, and how a seed becomes a draw.
 //!
 //! ```
 //! use atune_core::seed::{Stream, seed_for};
@@ -19,8 +21,8 @@
 //!
 //! The exact bits produced by [`seed_for`] and [`seed_for_name`] are a
 //! **public commitment**. They are golden-tested by value; changing either
-//! algorithm changes every study's results and is therefore a breaking change
-//! that requires an entry.
+//! algorithm changes every study's results and is therefore a breaking
+//! change.
 //!
 //! The same applies to the RNG: [`rng_for`] returns a
 //! [`ChaCha8Rng`] and nothing else. `StdRng` and
@@ -51,9 +53,9 @@ pub enum Stream {
     /// Scheduler decisions that need randomness (bracket assignment,
     /// tie-breaking, PBT exploration).
     Scheduler,
-    /// One repetition of a trial evaluated under several seeds — the RL
-    /// multi-seed protocol. The payload is the
-    /// replicate index.
+    /// One repetition of a trial evaluated under several seeds — the [RL
+    /// multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/).
+    /// The payload is the replicate index.
     Replicate(u32),
     /// A caller-defined stream. The payload namespaces it; `atune` never
     /// derives from `Custom` itself.
@@ -202,8 +204,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// # Stability
 ///
 /// The output values are frozen exactly as [`seed_for`]'s are: they are
-/// golden-tested by value, and changing them is a breaking change that needs an
-/// entry. See the [module documentation](self).
+/// golden-tested by value, and changing them is a breaking change. See the
+/// [module documentation](self).
 #[must_use]
 pub fn seed_for_name(base: u64, name: &str) -> u64 {
     let h = mix(base ^ GOLDEN_GAMMA);
@@ -246,11 +248,10 @@ mod tests {
     /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
     ///
     /// These bits are a public stability commitment
-    /// under the determinism contract. If a change to
+    /// If a change to
     /// [`seed_for`] makes this test fail, the change is a **breaking change**:
     /// every existing study would resample differently. It must be released as
-    /// a breaking change before the constants below may be
-    /// updated.
+    /// a breaking change before the constants below may be updated.
     #[test]
     fn seed_for_golden_values() {
         // (study_seed, trial_number, stream, expected)
@@ -281,7 +282,7 @@ mod tests {
     ///
     /// Same commitment as [`seed_for_golden_values`]: these bits decide what
     /// every named parameter of every study is sampled to, so changing them
-    /// resamples the world and needs a entry first.
+    /// resamples the world and needs a decisions-log entry first.
     #[test]
     fn seed_for_name_golden_values() {
         // (base, name, expected)

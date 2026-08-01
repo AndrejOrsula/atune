@@ -1,5 +1,5 @@
 //! Optuna **RDB-sqlite** interop — the export half of `optuna-compat`'s second
-//! format (Optuna's relational database storage).
+//! format (decisions /).
 //!
 //! Where [`export_study`](super::export_study) writes Optuna's append-only
 //! *journal* file, [`export_study_rdb`] writes Optuna's other on-disk form: the
@@ -100,7 +100,6 @@
 //!   the `atune:original_state` / `atune:objective_not_finite` user attrs (see
 //!   [`nan_objective_degrade`]). A `NaN` **intermediate** is not lossy: it uses
 //!   Optuna's native `NAN` variant and loads back as `nan`.
-
 use std::path::Path;
 
 use atune_core::error::{Error, Result};

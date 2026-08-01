@@ -3,6 +3,7 @@
 //! Every storage backend in the ecosystem — the in-memory reference
 //! ([`MemStorage`](super::MemStorage), the journal sqlite remote
 //! and anything you write out of tree — must uphold the same invariants
+//! ([writing your own backend](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
 //! Those invariants are subtle, mostly
 //! concurrent, and easy to *almost* get right, so they are not re-tested per
 //! backend: they are asserted **once**, here, against a factory.
@@ -464,7 +465,8 @@ pub fn check_unknown_ids_are_not_found(new_storage: &dyn Fn() -> Box<dyn Storage
 /// Trial numbers are contiguous from 0 within a study, and identifiers are
 /// unique.
 ///
-/// This is the determinism key: seeds are derived from the *number*
+/// This is the determinism key: [seeds are derived from the
+/// *number*](https://andrejorsula.github.io/atune/latest/concepts/determinism/),
 /// so a gap or a duplicate would silently
 /// change which configurations a study evaluates.
 pub fn check_contiguous_trial_numbers(new_storage: &dyn Fn() -> Box<dyn Storage>) {
@@ -1374,8 +1376,8 @@ pub fn check_set_values_matches_the_direction_count(new_storage: &dyn Fn() -> Bo
 /// unfinished trial, and it is still there after the trial is failed.
 ///
 /// The model's rule is that failed trials are invisible to samplers but their
-/// record, parameters *and error text* survive
-/// intact. Since finished trials are immutable, the only order that can uphold
+/// record, parameters *and error text* survive. Since finished trials are
+/// immutable, the only order that can uphold
 /// it is *write the message, then transition* — so that is the order this check
 /// walks, and it is the one the study loop uses.
 pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> Box<dyn Storage>) {
@@ -1608,7 +1610,8 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
 
 /// A multi-seed trial's **per-seed sub-results round-trip through the backend**.
 ///
-/// The replicate fan is the RL protocol's
+/// The [replicate fan](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)
+/// is the RL protocol's
 /// per-seed data, and it must survive a store/load cycle on any conformant
 /// backend or the protocol silently loses the very numbers it exists to keep.
 /// It is not a new storage *operation* — the fan rides the existing typed state

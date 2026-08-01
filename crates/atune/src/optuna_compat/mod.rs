@@ -1,7 +1,7 @@
 //! Optuna journal-file interop — a GUI with zero GUI code.
 //!
-//! The `optuna-compat` feature
-//! is a two-way bridge to
+//! The `optuna-compat` feature ([interoperate with
+//! Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)) is a two-way bridge to
 //! Optuna's **journal file**: the append-only op-code log that
 //! [`optuna.storages.JournalStorage`](https://optuna.readthedocs.io) reads and
 //! writes.
@@ -13,9 +13,9 @@
 //!   line of dashboard code.
 //! - [`import_journal`](crate::optuna_compat::import_journal) is the **reader**
 //!  half: it replays an Optuna journal op log into any atune
-//!   [`Storage`](atune_core::storage::Storage), so a study produced by
-//!   `optuna.optimize` (or `study.add_trial`) can be read, resumed and tuned by
-//!  atune (`atune import`). It closes.
+//!   [`Storage`], so a study produced by `optuna.optimize` (or
+//!   `study.add_trial`) can be read, resumed and tuned by atune
+//!  (`atune import`). It closes.
 //!
 //! ```no_run
 //! use atune::optuna_compat;
@@ -57,7 +57,10 @@
 //! drift), so the template form preserves every trial's own recorded
 //! distribution verbatim.
 //!
-//! # Exact mapping
+//! # The exact mapping
+//!
+//! The guide's [what does not survive the round trip](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)
+//! is the reader-facing summary; this is the table it is drawn from.
 //!
 //! **Distributions** (the `distribution_to_json` shape Optuna stores):
 //!
@@ -89,8 +92,8 @@
 //! `user_attrs` under `atune:`-prefixed keys:
 //!
 //! - the **multi-seed fan** — per-seed sub-results have no Optuna equivalent
-//!   (the trial *value* is the [`Aggregate`](atune_core::seed_protocol::Aggregate)
-//!   over the fan, and that is what Optuna sees). The per-seed tune replicates
+//!   (the trial *value* is the [`Aggregate`] over the fan, and that is what
+//!   Optuna sees). The per-seed tune replicates
 //!   (and, once the re-evaluation stage has run, the held-out test replicates),
 //!   each with its seed, value(s) and own intermediate curve, are flattened into
 //!   `atune:tune_replicates` / `atune:test_replicates`;

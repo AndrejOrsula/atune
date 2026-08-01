@@ -17,7 +17,6 @@
 //! space, mapped there through
 //! [`Distribution::to_unit`](atune_core::space::Distribution::to_unit), so one
 //! kernel covers every distribution kind.
-
 /// `√5`, the Matérn-5/2 shape constant.
 pub const SQRT5: f64 = 2.236_067_977_499_79;
 

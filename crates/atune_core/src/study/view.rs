@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 /// calls [`Storage::sync`](crate::storage::Storage::sync) once, folds the
 /// deltas in with [`apply`](StudyView::apply), and hands the result to the
 /// sampler and the scheduler. That is what removes Optuna's per-suggest
-/// chattiness and its N+1 re-reads by construction
+/// chattiness and its N+1 re-reads by construction.
 ///
 /// # Visibility rules (architecture invariants, not preferences)
 ///
@@ -149,6 +149,7 @@ impl StudyView {
     /// and satisfies them beats one that violates them whatever their objectives
     /// say, and two infeasible trials are ranked by total violation. That is what
     /// "typed constraints, feasibility-first best" means
+    /// ([Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)):
     /// a constrained study whose `best` was an
     /// illegal configuration would be reporting an answer the user cannot use.
     /// A study where **no** trial recorded constraints is ranked by the objective
@@ -203,8 +204,8 @@ impl StudyView {
     ///
     /// The multi-objective answer to [`best`](StudyView::best), which returns
     /// `None` for a multi-objective study on purpose — there is no total order
-    /// on a front, so the honest answer is a *set*
-    ///, and trials come back in **trial-number
+    /// on a front, so the honest answer is a *set* ([read the front, not the
+    /// best](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)). Trials come back in **trial-number
     /// order**, so the answer does not depend on completion order.
     ///
     /// Candidates are [`visible`](StudyView::visible) trials with an objective

@@ -32,8 +32,7 @@
 //! factorization and the triangular solves run sequentially and their rounding
 //! cannot depend on how many threads happen to be available. Bit-identical
 //! results are promised for a given machine and build — the scope every
-//! recompute-from-history sampler already lives in (
-
+//! recompute-from-history sampler already lives in.
 use faer::linalg::solvers::Llt;
 use faer::{Mat, Side};
 

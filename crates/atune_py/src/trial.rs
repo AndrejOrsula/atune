@@ -21,8 +21,8 @@
 //! 2. **A liveness guard** — a shared `Rc<Cell<bool>>` the owner flips to
 //!    `false` *before* the `TrialCtx` is moved or dropped. Every method checks
 //!    it first (see [`Trial::ctx_mut`]); a stashed, expired handle therefore
-//!    raises `AtuneError` cleanly instead of dereferencing freed memory
-//! ( 0 the expired trial guard.
+//!    raises `AtuneError` cleanly instead of dereferencing freed memory (the
+//!    expired-trial guard).
 //!
 //! The single hand-written `unsafe` in this file is the pointer dereference in
 //! [`Trial::ctx_mut`]; its `// SAFETY:` comment carries the proof.
@@ -189,6 +189,8 @@ impl Trial {
     ///
     /// Raises `atune.Pruned` (or `atune.Paused`) when the scheduler decides to
     /// stop the trial — the sentinel is meant to propagate out of the objective
+    /// (see [Prune and
+    /// schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
     fn report(&self, step: u64, value: f64) -> PyResult<()> {
         self.ctx_mut()?.report(step, &[value]).map_err(err_to_py)
     }

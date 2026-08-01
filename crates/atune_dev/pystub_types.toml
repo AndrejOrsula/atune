@@ -1,0 +1,266 @@
+# The type annotations pyo3 cannot supply, for `crates/atune_py/atune.pyi`.
+#
+# the *live* `atune` module for the symbol set, the parameter names and defaults
+# (pyo3's derived `__text_signature__`) and the docstrings (pyo3's `__doc__`,
+# from the `///` comments). It cannot read types — the Rust signature says
+# `Option<u64>`, and only a human knows that is `int | None` rather than, say, a
+# seed newtype. That is what this file is.
+#
+# **Fail-closed, both ways.** A binding with no entry here fails
+# `cargo dev generate-all` with a message naming the symbol and this file; it is
+# never emitted as `Any`. An entry here that matches no binding fails too, so a
+# removed binding cannot leave a stale annotation to be silently reused.
+#
+# **Adding a binding costs one entry.** Nothing else: not the stub, not the
+# generator.
+#
+# Keys are the symbol's dotted path in the live module. `returns` is required;
+# `params` names every parameter except `self`, and both `*`-separated groups
+# are written the same way — pyo3 already told the generator which are
+# keyword-only.
+
+[stub]
+# Emitted verbatim at the top of the stub, in this order.
+imports = [
+  "from collections.abc import Callable, Sequence",
+  "from types import ModuleType",
+  "from typing import Any, TypeVar",
+  "",
+  "import numpy.typing",
+]
+# Emitted after the imports. `_T` makes `suggest_categorical` return the very
+# object the caller passed in, which is what the binding does (it stores the
+# `str(x)` label and hands back `choices[index]`) and what an `Any` would hide.
+prelude = ["_T = TypeVar(\"_T\")"]
+
+# Module members that are themselves modules. `ModuleType` is honest about what
+# they are; their *contents* are annotated under `[symbols]` below but cannot be
+# rendered into this single file — see the banner the generator writes.
+[submodules]
+samplers = "ModuleType"
+schedulers = "ModuleType"
+
+# ---------------------------------------------------------------------------
+# atune
+# ---------------------------------------------------------------------------
+
+[symbols."atune.create_study"]
+returns = "Study"
+# `sampler`/`scheduler` are the opaque handles `atune.samplers` and
+# `atune.schedulers` produce. Their classes live in those submodules, which a
+# single-file package stub cannot name (the same limitation the banner records),
+# so the annotation is `Any` **by decision recorded here** rather than by the
+# generator degrading an unannotated symbol — which it never does.
+params = { direction = "str | Sequence[str] | None", sampler = "Any", scheduler = "Any", storage = "str | None", seed = "int", name = "str", metric_names = "Sequence[str] | None", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float" }
+
+# --- atune.Study -----------------------------------------------------------
+
+[symbols."atune.Study.ask"]
+returns = "Trial"
+
+[symbols."atune.Study.best_trial"]
+returns = "FrozenTrial | None"
+
+[symbols."atune.Study.best_trials"]
+returns = "list[FrozenTrial]"
+
+[symbols."atune.Study.lineage"]
+returns = "list[LineageNode]"
+
+[symbols."atune.Study.optimize"]
+returns = "None"
+params = { objective = "Callable[[Trial], float | Sequence[float]]", n_trials = "int", n_jobs = "int" }
+
+[symbols."atune.Study.param_importance"]
+returns = "dict[str, float]"
+params = { objective = "int", normalize = "bool" }
+
+[symbols."atune.Study.pareto_front"]
+returns = "list[FrozenTrial]"
+
+[symbols."atune.Study.reevaluate"]
+returns = "ReevalReport"
+params = { objective = "Callable[[Trial], float | Sequence[float]]", top_k = "int" }
+
+[symbols."atune.Study.tell"]
+returns = "None"
+params = { trial = "Trial", values = "float | Sequence[float] | None", state = "str | None" }
+
+[symbols."atune.Study.trials"]
+returns = "list[FrozenTrial]"
+
+# One numpy array per column, all of equal length. numpy is a hard runtime
+# dependency of the wheel (`pyproject.toml`), so naming its types costs a type
+# checker nothing it does not already have.
+[symbols."atune.Study.trials_dataframe"]
+returns = "dict[str, numpy.typing.NDArray[Any]]"
+
+# --- atune.Trial -----------------------------------------------------------
+
+[symbols."atune.Trial.parent_checkpoint"]
+returns = "str | None"
+
+[symbols."atune.Trial.parent_step"]
+returns = "int | None"
+
+[symbols."atune.Trial.record_checkpoint"]
+returns = "None"
+params = { step = "int", reference = "str" }
+
+[symbols."atune.Trial.replicate_index"]
+returns = "int | None"
+
+[symbols."atune.Trial.replicate_seed"]
+returns = "int"
+
+[symbols."atune.Trial.report"]
+returns = "None"
+params = { step = "int", value = "float" }
+
+[symbols."atune.Trial.seed"]
+returns = "int"
+params = { stream = "str" }
+
+[symbols."atune.Trial.should_stop"]
+returns = "bool"
+
+[symbols."atune.Trial.suggest_bool"]
+returns = "bool"
+params = { name = "str" }
+
+# The binding returns `choices[index]` — the caller's own object — so the stub
+# is generic rather than `Any`.
+[symbols."atune.Trial.suggest_categorical"]
+returns = "_T"
+params = { name = "str", choices = "Sequence[_T]" }
+
+[symbols."atune.Trial.suggest_float"]
+returns = "float"
+params = { name = "str", low = "float", high = "float", log = "bool", step = "float | None" }
+
+[symbols."atune.Trial.suggest_int"]
+returns = "int"
+params = { name = "str", low = "int", high = "int", log = "bool", step = "int" }
+
+# --- atune.FrozenTrial -----------------------------------------------------
+
+[symbols."atune.FrozenTrial.error"]
+returns = "str | None"
+
+# `(step, value)` for a single-objective trial, `(step, [value, …])` when any
+# report carried more than one value — the list has one shape, chosen per trial.
+[symbols."atune.FrozenTrial.intermediates"]
+returns = "list[tuple[int, float]] | list[tuple[int, list[float]]]"
+
+[symbols."atune.FrozenTrial.number"]
+returns = "int"
+
+[symbols."atune.FrozenTrial.params"]
+returns = "dict[str, float | int | bool | str]"
+
+[symbols."atune.FrozenTrial.state"]
+returns = "str"
+
+[symbols."atune.FrozenTrial.value"]
+returns = "float | None"
+
+[symbols."atune.FrozenTrial.values"]
+returns = "list[float] | None"
+
+# --- atune.ReevalReport / ReevalEntry / LineageNode ------------------------
+
+[symbols."atune.ReevalReport.best"]
+returns = "int | None"
+
+[symbols."atune.ReevalReport.direction"]
+returns = "str"
+
+[symbols."atune.ReevalReport.entries"]
+returns = "list[ReevalEntry]"
+
+[symbols."atune.ReevalEntry.number"]
+returns = "int"
+
+[symbols."atune.ReevalEntry.overfit_gap"]
+returns = "float"
+
+[symbols."atune.ReevalEntry.test_value"]
+returns = "float"
+
+[symbols."atune.ReevalEntry.tune_value"]
+returns = "float"
+
+[symbols."atune.LineageNode.is_fork"]
+returns = "bool"
+
+[symbols."atune.LineageNode.number"]
+returns = "int"
+
+[symbols."atune.LineageNode.parent"]
+returns = "int | None"
+
+[symbols."atune.LineageNode.value"]
+returns = "float | None"
+
+# ---------------------------------------------------------------------------
+# atune.samplers
+#
+# Checked on every run, not rendered: see the banner in `atune.pyi`. `seed` is
+# accepted for Optuna familiarity and ignored — determinism is the *study* seed
+# and the docstrings pyo3 lifts from the `///` comments say so.
+# ---------------------------------------------------------------------------
+
+[symbols."atune.samplers.CmaEs"]
+returns = "Sampler"
+params = { initial_sigma = "float", population_size = "int | None" }
+
+[symbols."atune.samplers.Dehb"]
+returns = "Sampler"
+params = { min_fidelity = "int", max_fidelity = "int", eta = "int", mutation_factor = "float", crossover_prob = "float" }
+
+[symbols."atune.samplers.Nsga2"]
+returns = "Sampler"
+params = { population_size = "int", crossover_eta = "float", mutation_eta = "float", swapping_prob = "float", mutation_rate = "float | None" }
+
+[symbols."atune.samplers.Qmc"]
+returns = "Sampler"
+
+[symbols."atune.samplers.Random"]
+returns = "Sampler"
+params = { seed = "int | None" }
+
+[symbols."atune.samplers.Tpe"]
+returns = "Sampler"
+params = { seed = "int | None", n_startup_trials = "int", n_ei_candidates = "int", gamma = "float", prior_weight = "float", constant_liar = "bool" }
+
+# ---------------------------------------------------------------------------
+# atune.schedulers
+# ---------------------------------------------------------------------------
+
+[symbols."atune.schedulers.Asha"]
+returns = "Scheduler"
+params = { min_resource = "int", max_resource = "int", reduction_factor = "int" }
+
+[symbols."atune.schedulers.Hyperband"]
+returns = "Scheduler"
+params = { min_resource = "int", max_resource = "int", reduction_factor = "int" }
+
+[symbols."atune.schedulers.Median"]
+returns = "Scheduler"
+params = { percentile = "float | None", n_startup_trials = "int", n_warmup_steps = "int", min_trials = "int", variance_aware = "bool", kappa = "float" }
+
+[symbols."atune.schedulers.Patient"]
+returns = "Scheduler"
+params = { patience = "int", scheduler = "Scheduler" }
+
+[symbols."atune.schedulers.Pbt"]
+returns = "Scheduler"
+params = { interval = "int", bottom_fraction = "float", top_fraction = "float", perturb_down = "float", perturb_up = "float", frozen = "Sequence[str] | None" }
+
+[symbols."atune.schedulers.Percentile"]
+returns = "Scheduler"
+params = { percentile = "float", n_startup_trials = "int", n_warmup_steps = "int", min_trials = "int", variance_aware = "bool", kappa = "float" }
+
+[symbols."atune.schedulers.Wilcoxon"]
+returns = "Scheduler"
+params = { alpha = "float", min_pairs = "int" }

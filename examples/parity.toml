@@ -1,0 +1,73 @@
+# examples/parity.toml — the single source of what must agree.
+#
+# `cargo dev check-parity` runs each `[[pair]]`'s two arms and requires their
+# `atune-parity/1` blocks to match **bit for bit**: the same keys in the same
+# order, string fields byte-equal, float fields equal as `f64::to_bits` after
+# parsing. That is atune's determinism contract, asserted across the binding
+#
+# Every example under examples/rust/ and examples/python/ must appear here, in a
+# `[[pair]]` or an `[[unpaired]]` entry with a reason. A file in neither is a
+# parse error — silent exclusion is forbidden: an incomplete gate must go
+# red visibly.
+#
+# Two rules a parity objective must obey:
+#
+#   1. No fused multiply-add, and the same operation order in both arms. Rust's
+#      `f64::mul_add` has no counterpart before Python 3.13, and where the fused
+#      and unfused spellings happen to agree that is a property of the inputs,
+#      not of the expression.
+#   2. Both arms run on the same machine. `f64::cos` and `math.cos` both defer to
+#      the platform libm, which is not required to be correctly rounded, so a
+#      cross-platform comparison would be a statement about the C library.
+
+[[pair]]
+name = "rastrigin"       # required. Unique. Names the golden file too.
+rust = "rastrigin"       # required. `cargo run -p atune --example rastrigin`.
+python = "rastrigin.py"  # required. `python examples/python/rastrigin.py`.
+compare = "parity-block" # optional, this is the default: every field bit-equal.
+
+[[pair]]
+name = "pruning"
+rust = "pruning"
+python = "pruning.py"
+compare = "parity-block"
+
+[[pair]]
+name = "multiseed"
+rust = "multiseed"
+python = "multiseed.py"
+compare = "parity-block"
+
+[[pair]]
+name = "pbt"
+rust = "pbt"
+python = "pbt.py"
+compare = "parity-block"
+
+[[pair]]
+name = "multiobjective"
+rust = "multiobjective"
+python = "multiobjective.py"
+compare = "parity-block"
+
+# `resume` is unpaired for a different reason than `custom_sampler` below, and
+# the difference matters enough to state: this one is a **gap**, not a nature.
+# Reopening a study needs `open_storage(path)` followed by `builder().load(id)`,
+# and the Python binding exposes neither — `create_study` is its only entry point
+# and always creates, so two runs against one journal file produce two studies
+# (`"study":0` then `"study":1`, trial numbering restarting) rather than a resume.
+# Give the binding a `load_study` and this becomes a `[[pair]]`.
+[[unpaired]]
+rust = "resume"
+reason = "the Python binding has no load_study, so a resume has no Python arm to compare against — a gap in the binding, not a property of the example"
+
+# `custom_sampler` is Rust by nature, which is the third thing this file records:
+# not "paired" and not "broken", but *one-language on purpose*. `atune.samplers`
+# hands out opaque handles to samplers implemented in Rust; a Python object cannot
+# implement the `Sampler` trait, so there is no Python arm to compare against and
+# never will be. The site labels the example unpaired rather than implying
+# coverage, and `cargo dev run-examples` still runs it — an unpaired example is
+# exempt from the *comparison*, not from being executed.
+[[unpaired]]
+rust = "custom_sampler"
+reason = "implementing the Sampler trait is a Rust-only exercise: the Python bindings expose sampler handles, not the trait"

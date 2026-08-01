@@ -8,7 +8,6 @@
 //! **deterministically and without any shared state** by
 //! `crc32(study, trial) mod n_brackets`, and it
 //! only ever competes against the other trials in its own bracket.
-
 use super::asha::AshaPruner;
 use super::rung::{RungLadder, bracket_of};
 use super::{Decision, Scheduler, SchedulerState};
@@ -51,7 +50,8 @@ use crate::trial::TrialMeta;
 /// Bracket assignment is pre-determined (a pure function of `(study, number)`),
 /// but the promotion decision, like [`AshaPruner`]'s, reads the ask-time
 /// [`StudyView`] and so depends on which same-bracket trials had filled the rung
-/// — replayable, not pre-determined, under parallelism.
+/// — replayable, not pre-determined, under parallelism ([where determinism
+/// stops](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 /// Single-worker with a fixed seed is fully reproducible.
 ///
 /// ```

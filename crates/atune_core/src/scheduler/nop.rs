@@ -20,8 +20,7 @@ use crate::trial::TrialMeta;
 /// # Status
 ///
 /// The real schedulers — median stopping, ASHA, Hyperband, and the
-/// pause/fork-capable PBT family — arrive in later releases.
-/// They are what
+/// pause/fork-capable PBT family — arrive in later releases. They are what
 /// [`Decision::Pause`](super::Decision::Pause) and
 /// [`Decision::Fork`](super::Decision::Fork) were declared for; `NopScheduler`
 /// never produces either.

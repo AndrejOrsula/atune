@@ -1,14 +1,16 @@
 # `atune_cli`
 
-The `atune` binary — intended to be the zero-code path for tuning any program
-that reads a config file or command-line flags.
+The `atune` binary — the zero-code path for tuning any program that takes its
+knobs as command-line flags or environment variables and prints a number.
 
-## Implementation status
+## What this crate is
 
-A thin shell over the [`atune`](https://crates.io/crates/atune) library: the
-study lives in a single [`JournalStorage`](https://crates.io/crates/atune) file
-(the `--study` path), and the CLI is the zero-code path onto it — no daemon, no
-server, the file *is* the coordination point.
+A thin shell over the [`atune`](https://crates.io/crates/atune) library. A study
+lives in a single append-only journal file (the `--study` path): the read and
+porcelain commands open that file directly, so the file *is* the coordination
+point between however many workers you start, with no daemon in the middle.
+(`import` and `serve` are the two commands that take a `--storage` spec instead
+— `:memory:`, a journal, or a SQLite database.)
 
 ```console
 # Tune any program through its flags: 30 subprocess trials, 2 at a time, TPE.
@@ -25,23 +27,38 @@ $ atune tell --study s.atj "$score"
 ```
 
 A trial's exit status maps to its state (0 → complete with the last stdout
-line as the objective; the sentinel `42` → pruned; other nonzero → failed).
-`--seed`, `--sampler {random|tpe|qmc|grid}`, `--retry`, `--timeout` and
-`--maximize` wire the core policies through. A `--timeout` kills the child's
-whole process group, so a wrapper script's grandchildren die with it.
+line as the objective; the sentinel `42`, changeable with `--prune-exit-code` →
+pruned; other nonzero → failed). `--seed`,
+`--sampler {random|tpe|qmc|grid}`, `--retry`, `--timeout` and `--maximize` wire
+the core policies through, and `--seeds`/`--test-seeds`/`--aggregate`/`--pairing`
+wire the multi-seed protocol. A `--timeout` kills the child's whole process
+group, so a wrapper script's grandchildren die with it.
 
 ## Subcommands
 
-| Status | Subcommand | Purpose |
-|---|---|---|
-| Implemented | `run` | tune any program through its flags or config file |
-| Implemented | `ask` / `tell` | shell-worker handshake against a study |
-| Implemented | `best` / `trials` | inspect a study |
-| Implemented | `export` | export to an Optuna journal (for optuna-dashboard) |
-| Implemented | `top` | watch a study live in a terminal UI (read-only, no server) |
-| Implemented | `report` | write a self-contained static HTML report of a study |
-| Planned | `serve` | expose a study to remote workers over the network |
+Eleven, paired below where they are two halves of one job:
 
+| Subcommand | Purpose |
+|---|---|
+| `run` | tune any program through its argument list |
+| `ask` / `tell` | shell-worker handshake against a study |
+| `best` / `trials` | inspect a study |
+| `top` | watch a study live in a terminal UI (read-only, no server) |
+| `report` | write a self-contained static HTML report of a study |
+| `importance` | rank the parameters by PED-ANOVA importance |
+| `export` | export to an Optuna journal or RDB-SQLite (for optuna-dashboard) |
+| `import` | import an Optuna journal into any atune backend |
+| `serve` | expose a study to remote workers over the network |
+
+Every flag of every one of them, with its default and its allowed values, is on
+the [CLI reference](https://andrejorsula.github.io/atune/latest/reference/cli/),
+which is generated from the argument parser and so cannot fall behind it.
+
+## Status
+
+**Pre-release.** No version has been published to crates.io and no interface is
+stable. The guide, the reference and the changelog live in the
+[atune repository](https://github.com/AndrejOrsula/atune).
 
 ## License
 

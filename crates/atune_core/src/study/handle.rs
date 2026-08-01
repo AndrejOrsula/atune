@@ -6,7 +6,6 @@
 //! convenience loop over [`ask`](Study::ask) and [`tell`](Study::tell), which
 //! is what keeps in-process threads, CLI workers and (later) remote workers on
 //! one code path.
-
 use crate::checkpoint::{
     CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
 };
@@ -77,7 +76,8 @@ const RETRY_BLOB_VERSION: u32 = 1;
 ///
 /// # Determinism: a retrying study is replayable, not pre-determined
 ///
-/// Trial-number-indexed determinism
+/// [Trial-number-indexed
+/// determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
 /// holds for a stateless sampler **with an empty template queue**. A non-zero
 /// retry policy empties that precondition: the failed configuration is pushed
 /// onto the queue at the moment the failure is *observed*, and under
@@ -199,7 +199,8 @@ pub struct ReevalEntry {
 ///
 /// A handle is **one worker**. Several handles — threads, processes, machines —
 /// may drive the same study through the same storage at the same time; they
-/// coordinate through storage alone and never through each other
+/// coordinate through storage alone and never through each other ([several
+/// workers, one study](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
 ///
 /// ```
 /// use atune_core::clock::ManualClock;
@@ -257,8 +258,8 @@ pub struct Study {
     /// [`Command::ResumeTrial`](crate::scheduler::Command::ResumeTrial).
     ///
     /// [`ask`](Study::ask) drains this **before** creating a fresh trial, so a
-    /// resumed trial is re-driven from its checkpoint
-    /// rather than starting anew, and it never claims a fresh `max_trials`
+    /// resumed trial is re-driven from its checkpoint rather than starting
+    /// anew, and it never claims a fresh `max_trials`
     /// slot (the trial already exists and was counted).
     resume_queue: Mutex<VecDeque<TrialId>>,
     /// Trial slots this handle has claimed, for the `max_trials` budget.
@@ -351,7 +352,8 @@ impl Study {
     /// Syncs once — incrementally, from the handle's cursor — and returns the
     /// folded view. This is the read path every convenience method below goes
     /// through, and the one a caller should use too: re-reading the whole
-    /// study per question is exactly the chattiness the cursor exists to kill
+    /// study per question is exactly the chattiness the cursor exists to
+    /// kill.
     ///
     /// # Errors
     ///
@@ -461,7 +463,8 @@ impl Study {
     /// The checkpoint references a trial recorded, if any.
     ///
     /// atune stores checkpoint **references**, never bytes
-    /// each entry maps a resource
+    /// ([population-based
+    /// training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)): each entry maps a resource
     /// [`step`](crate::study::ResourceUnit) to an opaque reference string that an
     /// objective wrote through
     /// [`TrialCtx::record_checkpoint`](crate::objective::TrialCtx::record_checkpoint).
@@ -540,7 +543,8 @@ impl Study {
     ///
     /// The multi-objective analogue of [`best_trial`](Study::best_trial), which
     /// correctly answers `None` for a multi-objective study because a front has
-    /// no total order. Trials are returned in
+    /// no total order ([read the front, not the
+    /// best](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)). Trials are returned in
     /// **trial-number order**, so the answer does not depend on completion
     /// order, and a single-objective study gets the (possibly tied) best trials
     /// — the degenerate case, not a special case.
@@ -637,8 +641,9 @@ impl Study {
     ///
     /// Syncs the view once and reconstructs, per trial, its parent and the
     /// recovered explore perturbation (the parameter difference from its parent).
-    /// This is the inspectable lineage the design calls the headline PBT artifact
-    /// and the tree the GUI renders; the pure
+    /// This is the inspectable lineage the design calls the headline PBT
+    /// artifact and the tree the GUI renders ([read the
+    /// genealogy](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)); the pure
     /// reconstruction is [`fork_lineage`](crate::study::fork_lineage). Entries are
     /// in trial-number order, so the answer does not depend on completion order.
     ///
@@ -660,7 +665,8 @@ impl Study {
     ///
     /// # Determinism: an enqueued study is replayable, not pre-determined
     ///
-    /// Trial-number-indexed determinism
+    /// [Trial-number-indexed
+    /// determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
     /// holds for a stateless sampler **with an empty template
     /// queue**. Enqueuing makes the number-to-template mapping order-dependent:
     /// which trial number a template lands on is decided by which
@@ -1096,8 +1102,8 @@ impl Study {
 
     /// Runs trials until the budget is spent.
     ///
-    /// A convenience loop over ask/tell and nothing more
-    /// — anything it can do, a caller can do by
+    /// A convenience loop over ask/tell and nothing more — anything it can do,
+    /// a caller can do by
     /// hand with [`ask`](Study::ask) and [`tell`](Study::tell).
     ///
     /// Sequential by default. With
@@ -1129,7 +1135,8 @@ impl Study {
     ///
     /// # Determinism
     ///
-    /// Trial-number-indexed determinism
+    /// [Trial-number-indexed
+    /// determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
     /// — trial *n* gets the same parameters however many workers ran
     /// — holds for a **stateless sampler with an empty template queue**. Both
     /// [`enqueue`](Study::enqueue) and a non-zero [`RetryPolicy`] make the
@@ -1183,7 +1190,8 @@ impl Study {
     // ---------------------------------------------------------- reevaluation
 
     /// The final re-evaluation stage: re-rank the top configurations on the
-    /// held-out **test seeds**.
+    /// held-out **test seeds** ([re-evaluate on held-out
+    /// seeds](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
     ///
     /// This is the guard against the ICML-2023 failure mode — configurations
     /// that overfit their tuning seeds. After the optimization budget is spent,
@@ -1808,6 +1816,7 @@ impl Study {
     /// and nothing is written — no blob, no cost, no behaviour change. This is
     /// what makes a stateful sampler survive a study torn down and resumed, and
     /// its restore exact through a journal state blob carrying floats
+    /// state.
     fn persist_seam_state(&self) -> Result<()> {
         if let Some(blob) = self.sampler.state()? {
             self.storage.put_state(Scope::Sampler(self.id), blob)?;
@@ -1837,7 +1846,7 @@ impl Study {
     ///   (`Paused -> Running`) between the pure decision and here. This is a
     ///   benign race, skipped cleanly — not an error — exactly as a lost
     ///   `try_transition` yields `Ok(false)` rather than failing
-    ///; [`try_resume`](Study::try_resume)'s
+    ///   [`try_resume`](Study::try_resume)'s
     ///   atomic CAS already guarantees the wake happens exactly once.
     /// - **any other state** (terminal, or still `Waiting`) — the trial was never
     ///   resumable, which is a scheduler *bug* rather than a race, so it is
@@ -2100,7 +2109,7 @@ impl Study {
                     "fork mutation for `{name}` is {value:?}, which is not a scalar: a fork may \
                      only perturb continuous hyperparameters — a shape (categorical/boolean) \
                      parameter is resume-blocked because the parent checkpoint would not load \
-                     "
+                     (https://andrejorsula.github.io/atune/latest/howto/population-based-training/)"
                 )));
             }
         }
@@ -2159,6 +2168,7 @@ impl Study {
 /// are scalar. A categorical or boolean value selects a *shape* — an
 /// architecture, whether a component exists — which a fork must not change,
 /// because the parent checkpoint the child resumes from would not load
+/// into it.
 const fn is_scalar_mutation(value: &ParamValue) -> bool {
     matches!(value, ParamValue::F64(_) | ParamValue::I64(_))
 }
@@ -2407,7 +2417,8 @@ impl StudyBuilder {
     /// the ordinary one-evaluation-per-trial path. A protocol with a fan width
     /// above one turns a trial into `k` replicates of the same configuration
     /// under `k` seeds, aggregated into the sampler-visible objective
-    ///; see
+    /// ([multi-seed
+    /// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)). See
     /// [`Study::reevaluate`] for the final held-out-seed stage.
     ///
     /// # This applies only when [`create`](StudyBuilder::create)-ing

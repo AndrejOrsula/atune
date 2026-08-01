@@ -8,7 +8,8 @@ use std::collections::btree_map::{Iter, Keys, Values};
 /// The parameters of one trial: names to typed values.
 ///
 /// Backed by a [`BTreeMap`], so iteration is **sorted by parameter name** —
-/// not a style preference but a determinism requirement
+/// not a style preference but a [determinism
+/// requirement](https://andrejorsula.github.io/atune/latest/concepts/determinism/):
 /// a sampler that walks an assignment, a
 /// journal that serializes one, and a hash computed over one must all see the
 /// same order on every machine and every run.

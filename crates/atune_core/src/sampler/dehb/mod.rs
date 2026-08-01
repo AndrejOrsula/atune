@@ -22,8 +22,7 @@
 //! In `atune` DEHB is a [`Sampler`] — it *generates configurations* — designed
 //! to be **paired with a
 //! [`HyperbandPruner`](crate::scheduler::HyperbandPruner)** that does the actual
-//! multi-fidelity gating over the same ladder (that pairing reuses the
-//! Hyperband rungs and the fork decision). Each `atune` trial is
+//! multi-fidelity gating over the same ladder. Each `atune` trial is
 //! one DEHB *job*: one configuration bred for one target fidelity.
 //!
 //! # The algorithm, precisely
@@ -103,7 +102,7 @@
 //!
 //! A promotion to a higher fidelity is a warm restart of a config at a bigger
 //! budget. On an executor that supports it this is the fork/checkpoint
-//! resume; on one that does not (oniro today
+//! resume; on one that does not (oniro today)
 //! it is a fresh higher-budget evaluation. `Dehb` generates the *configuration*
 //! and records each job's target fidelity ([`Dehb::target_fidelity`]); wiring an
 //! executor to run each job to its budget — and to warm-continue promotions — is
@@ -119,10 +118,11 @@
 //! and the first real exercise of the state seam:
 //! [`state`](Sampler::state) serializes the whole machine and
 //! [`restore_state`](Sampler::restore_state) rebuilds it, so a study torn down
-//! and reopened continues **identically**. The
+//! and reopened continues **identically** — see [determinism,
+//! honestly](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/). The
 //! populations hold only unit coordinates in `[0, 1]` and their fitness as
 //! `Option<f64>` — and a non-finite loss is refused at selection — so nothing
-//! non-finite ever reaches the JSON state blob (the `StateBlob`-`null` trap of
+//! non-finite ever reaches the JSON state blob (the `StateBlob`-`null` trap,
 //! where a `Some(±∞)` would come back as `None` and silently
 //! turn an evaluated individual into an unevaluated one; the journal float-exactness
 //! path round-trips the coordinates bit for bit, which a reopen test proves.
@@ -147,9 +147,8 @@
 //! [`parallelism`](crate::study::StudyBuilder::parallelism) the order in which
 //! trials finish — and therefore how the populations evolve — depends on thread
 //! scheduling, so a parallel DEHB study is **replayable, not pre-determined**,
-//! exactly the standing of every history-dependent seam here.
-//! It does **not** get trial-number-indexed determinism,
-//! and this documents it.
+//! exactly the standing of every history-dependent seam here. It does **not**
+//! get the trial-number-indexed promise, and this documents it.
 //!
 //! ## Where a resume is exact, and where it is not
 //!
@@ -164,7 +163,6 @@
 //! populations stay consistent and an orphaned job is simply ignored by
 //! [`after_trial`](Sampler::after_trial) — but the trace is then the replayable,
 //! not the pre-determined, one.
-
 pub mod de;
 
 use crate::error::{Error, Result};
@@ -806,7 +804,7 @@ impl Schedule {
 }
 
 /// The successive-halving spacing of Hyperband bracket iteration `it` over
-/// `n_fid` fidelities and reduction factor `eta`
+/// `n_fid` fidelities and reduction factor `eta`.
 ///
 /// Returns the fidelity indices this bracket touches (ascending) and the number
 /// of configurations at each, all counts clamped to
@@ -905,7 +903,7 @@ struct SubPop {
     vectors: Vec<Vec<f64>>,
     /// Each individual's fitness (a loss, smaller better); `None` = unevaluated.
     /// `Option<f64>` rather than a `f64::INFINITY` sentinel keeps the JSON state
-    /// blob free of the non-finite values that would round-trip as `null`
+    /// blob free of the non-finite values that would round-trip as `null`.
     fitness: Vec<Option<f64>>,
 }
 

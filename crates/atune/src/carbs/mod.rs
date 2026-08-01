@@ -1,5 +1,5 @@
-//! CARBS — Cost-Aware pareto-Regional Bayesian Search,
-//! a **cost-aware** Bayesian-optimization
+//! CARBS — Cost-Aware pareto-Regional Bayesian Search, a **cost-aware**
+//! Bayesian-optimization
 //! [`Sampler`] in the facade behind the `carbs` feature (which implies `gp`).
 //!
 //! CARBS (Fetterman et al. 2023) is Bayesian optimization that treats **cost** as
@@ -105,7 +105,9 @@
 //! keeps no hidden mutable state, refits all three GPs from the [`StudyView`]'s
 //! completed trials on every decision, and [`state`](Sampler::state) returns
 //! `None`. It is **history-dependent** (what it samples depends on which trials
-//! have completed), so it does **not** get trial-number determinism under parallelism.
+//! have completed), so it does **not** get the trial-number-indexed promise of
+//! the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 //! The only randomness is the acquisition's
 //! Gaussian-ball candidate set, seeded from the trial's
 //! [`sampler_seed`](atune_core::trial::TrialMeta::sampler_seed) (never ambient

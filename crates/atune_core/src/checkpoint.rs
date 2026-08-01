@@ -1,13 +1,15 @@
 //! Checkpoint *references* — atune moves references, never bytes.
 //!
-//! The checkpoint contract is deliberately
-//! narrow: **atune never interprets checkpoint bytes.** A trial records a
+//! The checkpoint contract is deliberately narrow: **atune never interprets
+//! checkpoint bytes.** The guide shows it in use under [population-based
+//! training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
+//! A trial records a
 //! *reference* — a run-directory path, an artifact id, whatever string its
 //! objective wrote — at a resource [`step`](crate::study::ResourceUnit), and the
 //! framework only ever stores that reference and later hands it back to a
 //! [`Fork`](crate::scheduler::Decision::Fork) or a
 //! [`resume`](crate::scheduler::Command::ResumeTrial) of the trial. oniro's
-//! run-dir checkpoints plug in as references without conversion
+//! run-dir checkpoints plug in as references without conversion.
 //!
 //! # Where the reference lives
 //!
@@ -51,9 +53,9 @@ pub fn checkpoint_scope(study: StudyId, trial: TrialId) -> Scope {
 
 /// The checkpoint references a trial has recorded, keyed by resource step.
 ///
-/// Each entry maps a [`step`](crate::study::ResourceUnit) to an opaque reference
-/// string that atune stores but never reads.
-/// The map is ordered by step, so
+/// Each entry maps a [`step`](crate::study::ResourceUnit) to an opaque
+/// reference string that atune stores but never reads. The map is ordered by
+/// step, so
 /// [`latest`](TrialCheckpoints::latest) is the most advanced checkpoint — the
 /// one a fork or resume starts from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

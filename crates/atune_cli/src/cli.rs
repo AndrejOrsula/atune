@@ -1,6 +1,7 @@
 //! The command-line surface, as `clap` derive types.
 //!
-//! The subcommands: `run` (the headline
+//! The subcommands ([CLI reference](https://andrejorsula.github.io/atune/latest/reference/cli/)):
+//! `run` (the headline
 //! one-shot tuner), the scripted `ask`/`tell` handshake, the `best`/`trials`
 //! porcelain, `export` (the Optuna-journal writer — the
 //! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal
@@ -15,15 +16,15 @@ use std::path::PathBuf;
 /// ask/tell loop. The study lives in one journal file; there is no daemon.
 #[derive(Debug, Parser)]
 #[command(name = "atune", version, about, long_about = None)]
-pub(crate) struct Cli {
+pub struct Cli {
     /// The subcommand to run.
     #[command(subcommand)]
-    pub(crate) command: Command,
+    pub command: Command,
 }
 
 /// The subcommands.
 #[derive(Debug, Subcommand)]
-pub(crate) enum Command {
+pub enum Command {
     /// Tune a program: run N subprocess trials, substituting sampled parameters.
     Run(RunArgs),
     /// Sample one parameter and print its value (the scripted-handshake half).
@@ -50,38 +51,38 @@ pub(crate) enum Command {
 
 /// `atune run` — the one-shot subprocess tuner.
 #[derive(Debug, clap::Args)]
-pub(crate) struct RunArgs {
+pub struct RunArgs {
     /// The journal file the study lives in (created if it does not exist).
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: PathBuf,
+    pub study: PathBuf,
 
     /// How many trials to run in total (counts the trials already in the study).
     #[arg(long, value_name = "N")]
-    pub(crate) trials: u64,
+    pub trials: u64,
 
     /// How many child processes to run at once.
     #[arg(long, default_value_t = 1, value_name = "K")]
-    pub(crate) parallel: usize,
+    pub parallel: usize,
 
     /// A parameter to tune, written `name=<dsl-spec>` (repeatable).
     #[arg(long = "param", value_name = "NAME=SPEC")]
-    pub(crate) param: Vec<String>,
+    pub param: Vec<String>,
 
     /// The study seed — only used when the study is first created.
     #[arg(long, default_value_t = 0)]
-    pub(crate) seed: u64,
+    pub seed: u64,
 
     /// Maximize the objective instead of minimizing it (first-create only).
     #[arg(long)]
-    pub(crate) maximize: bool,
+    pub maximize: bool,
 
     /// Which sampler chooses the parameters.
     #[arg(long, default_value_t = SamplerKind::Tpe)]
-    pub(crate) sampler: SamplerKind,
+    pub sampler: SamplerKind,
 
     /// Re-run a failed configuration up to this many extra times.
     #[arg(long, default_value_t = 0, value_name = "N")]
-    pub(crate) retry: u32,
+    pub retry: u32,
 
     /// Evaluate each trial under this many tune seeds (a multi-seed fan).
     ///
@@ -97,7 +98,7 @@ pub(crate) struct RunArgs {
     /// otherwise mix aggregate and raw objectives). Start a new study to change
     /// the protocol.
     #[arg(long, value_name = "K")]
-    pub(crate) seeds: Option<u32>,
+    pub seeds: Option<u32>,
 
     /// After tuning, re-evaluate the top configurations on this many disjoint
     /// held-out test seeds and report the tune-vs-test gap.
@@ -105,18 +106,18 @@ pub(crate) struct RunArgs {
     /// `0` (the default) disables the final re-evaluation stage. Part of the
     /// persisted seed protocol — see `--seeds` for the create-vs-resume rules.
     #[arg(long, value_name = "M")]
-    pub(crate) test_seeds: Option<u32>,
+    pub test_seeds: Option<u32>,
 
     /// How many top configurations the `--test-seeds` stage re-evaluates.
     #[arg(long, default_value_t = 3, value_name = "N")]
-    pub(crate) test_top_k: usize,
+    pub test_top_k: usize,
 
     /// How the per-seed values of a fan collapse into the sampler's objective.
     ///
     /// Defaults to `iqm`. Part of the persisted seed protocol — see `--seeds`
     /// for the create-vs-resume rules.
     #[arg(long)]
-    pub(crate) aggregate: Option<AggregateKind>,
+    pub aggregate: Option<AggregateKind>,
 
     /// How a replicate's seed depends on the trial (paired = common random
     /// numbers).
@@ -124,80 +125,80 @@ pub(crate) struct RunArgs {
     /// Defaults to `paired`. Part of the persisted seed protocol — see `--seeds`
     /// for the create-vs-resume rules.
     #[arg(long)]
-    pub(crate) pairing: Option<PairingKind>,
+    pub pairing: Option<PairingKind>,
 
     /// The dispersion weight for `--aggregate mean-minus-std` (ignored otherwise).
     ///
     /// Defaults to `1.0`. Part of the persisted seed protocol — see `--seeds`
     /// for the create-vs-resume rules.
     #[arg(long, value_name = "LAMBDA")]
-    pub(crate) std_lambda: Option<f64>,
+    pub std_lambda: Option<f64>,
 
     /// Kill and fail a child that runs longer than this many seconds.
     #[arg(long, value_name = "SECONDS")]
-    pub(crate) timeout: Option<f64>,
+    pub timeout: Option<f64>,
 
     /// The child exit code that means "prune this trial" (1..=255; default 42).
     #[arg(long, value_name = "CODE")]
-    pub(crate) prune_exit_code: Option<i32>,
+    pub prune_exit_code: Option<i32>,
 
     /// Also export each sampled parameter to the child as `ATUNE_PARAM_<name>`.
     #[arg(long)]
-    pub(crate) export_params: bool,
+    pub export_params: bool,
 
     /// A name for the study — only used when the study is first created.
     #[arg(long, value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    pub name: Option<String>,
 
     /// The program and its argument templates, given after `--`.
     ///
     /// The first element is the program; the rest are its arguments, in which
     /// `{param}` is replaced by that parameter's sampled value.
     #[arg(last = true, required = true, value_name = "PROGRAM [ARG]...")]
-    pub(crate) command: Vec<String>,
+    pub command: Vec<String>,
 }
 
 /// `atune ask` — sample one parameter for the current (or a fresh) trial.
 #[derive(Debug, clap::Args)]
-pub(crate) struct AskArgs {
+pub struct AskArgs {
     /// The journal file (defaults to `$ATUNE_JOURNAL`).
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: Option<PathBuf>,
+    pub study: Option<PathBuf>,
 
     /// The parameter name.
-    pub(crate) name: String,
+    pub name: String,
 
     /// The distribution, as a DSL spec — e.g. `loguniform(1e-4,1e-1)`.
-    pub(crate) spec: String,
+    pub spec: String,
 
     /// The study seed — only used when the study is first created.
     #[arg(long, default_value_t = 0)]
-    pub(crate) seed: u64,
+    pub seed: u64,
 
     /// Maximize (first-create only; matters for `best`, not for sampling).
     #[arg(long)]
-    pub(crate) maximize: bool,
+    pub maximize: bool,
 
     /// Which sampler chooses the value.
     #[arg(long, default_value_t = SamplerKind::Random)]
-    pub(crate) sampler: SamplerKind,
+    pub sampler: SamplerKind,
 
     /// A name for the study — only used when the study is first created.
     #[arg(long = "study-name", value_name = "NAME")]
-    pub(crate) study_name: Option<String>,
+    pub study_name: Option<String>,
 }
 
 /// `atune tell` — complete the current trial with its objective value(s).
 #[derive(Debug, clap::Args)]
 #[command(allow_negative_numbers = true)]
-pub(crate) struct TellArgs {
+pub struct TellArgs {
     /// The journal file (defaults to `$ATUNE_JOURNAL`).
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: Option<PathBuf>,
+    pub study: Option<PathBuf>,
 
     /// The objective value(s) — one per study direction.
     #[arg(required = true, num_args = 1.., value_name = "VALUE")]
-    pub(crate) values: Vec<f64>,
+    pub values: Vec<f64>,
 }
 
 /// `atune export --optuna` — write a study as an Optuna journal file.
@@ -205,12 +206,13 @@ pub(crate) struct TellArgs {
 /// The dashboard entry point, with zero GUI code: the exported file is an Optuna
 /// journal-file op log, so `optuna-dashboard <out.log>` — or
 /// `optuna.load_study(storage=JournalStorage(JournalFileBackend("<out.log>")))`
-/// — opens the atune study directly.
+/// — opens the atune study directly. See
+/// [interoperating with Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/).
 #[derive(Debug, clap::Args)]
-pub(crate) struct ExportArgs {
+pub struct ExportArgs {
     /// The atune journal file to read.
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: PathBuf,
+    pub study: PathBuf,
 
     /// Write the Optuna journal to this path (omit, or `-`, for stdout).
     ///
@@ -218,7 +220,7 @@ pub(crate) struct ExportArgs {
     /// With neither `--optuna` nor `--optuna-rdb`, the journal goes to stdout; if
     /// only `--optuna-rdb` is given, nothing goes to stdout.
     #[arg(long, value_name = "PATH")]
-    pub(crate) optuna: Option<PathBuf>,
+    pub optuna: Option<PathBuf>,
 
     /// Also write an Optuna **RDB-sqlite** database to this path.
     ///
@@ -227,7 +229,7 @@ pub(crate) struct ExportArgs {
     /// at `PATH` is replaced. May be combined with `--optuna` (each names its own
     /// output). Unlike `--optuna`, it has no stdout form — a database needs a path.
     #[arg(long, value_name = "PATH")]
-    pub(crate) optuna_rdb: Option<PathBuf>,
+    pub optuna_rdb: Option<PathBuf>,
 }
 
 /// `atune import` — read an Optuna journal file into an atune storage.
@@ -235,19 +237,20 @@ pub(crate) struct ExportArgs {
 /// The reverse of `export`: replay an Optuna journal-file op log (whatever
 /// `optuna.optimize` or `study.add_trial` wrote) into an atune storage named by
 /// a spec string, so an Optuna study can be read, resumed and tuned by atune
-///; lossy or foreign entries
+/// (see [interoperating with Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)).
+/// Lossy or foreign entries
 /// (sampler system attrs, arbitrary user attrs) are skipped and reported, never
 /// fatal.
 #[derive(Debug, clap::Args)]
-pub(crate) struct ImportArgs {
+pub struct ImportArgs {
     /// The Optuna journal file to read.
     #[arg(value_name = "INPUT")]
-    pub(crate) input: PathBuf,
+    pub input: PathBuf,
 
     /// The destination storage, as a spec: `:memory:`, a `*.atj` journal, or a
     /// `*.db`/`*.sqlite` database.
     #[arg(long, value_name = "SPEC")]
-    pub(crate) storage: String,
+    pub storage: String,
 }
 
 /// `atune top` — a live terminal view of a study, read from its journal.
@@ -256,31 +259,32 @@ pub(crate) struct ImportArgs {
 /// refreshes on a timer, so it can watch a study another process is writing. It
 /// is not an editor — `q` (or `Esc`, or `Ctrl-C`) quits.
 #[derive(Debug, clap::Args)]
-pub(crate) struct TopArgs {
+pub struct TopArgs {
     /// The journal file the study lives in.
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: PathBuf,
+    pub study: PathBuf,
 
     /// How often to re-read the study, in milliseconds (floored at 100).
     #[arg(long, default_value_t = 1000, value_name = "MS")]
-    pub(crate) interval: u64,
+    pub interval: u64,
 }
 
 /// `atune report` — write a study as a self-contained static HTML report.
 ///
-/// The pre-GUI visualization: one HTML file
+/// The pre-GUI visualization (see
+/// [inspecting a study](https://andrejorsula.github.io/atune/latest/howto/inspect-a-study/)): one HTML file
 /// with the study summary, the best trial, a trials table, an optimization-history
 /// chart and a per-parameter view — all inline (no external assets), so it opens
 /// straight in a browser. The output is deterministic for a given study.
 #[derive(Debug, clap::Args)]
-pub(crate) struct ReportArgs {
+pub struct ReportArgs {
     /// The journal file the study lives in.
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: PathBuf,
+    pub study: PathBuf,
 
     /// Write the HTML report to this path (omit for standard output).
     #[arg(long, value_name = "PATH")]
-    pub(crate) out: Option<PathBuf>,
+    pub out: Option<PathBuf>,
 }
 
 /// `atune importance` — rank a study's parameters by hyperparameter importance.
@@ -293,34 +297,35 @@ pub(crate) struct ReportArgs {
 /// importances (as Optuna's `get_param_importances`); `--raw` prints the
 /// un-normalized PED-ANOVA values instead.
 #[derive(Debug, clap::Args)]
-pub(crate) struct ImportanceArgs {
+pub struct ImportanceArgs {
     /// The journal file the study lives in.
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: PathBuf,
+    pub study: PathBuf,
 
     /// Which objective to assess, for a multi-objective study (`0` = the first).
     #[arg(long, default_value_t = 0)]
-    pub(crate) objective: usize,
+    pub objective: usize,
 
     /// Print the raw (un-normalized) PED-ANOVA values instead of the sum-to-one
     /// normalized importances.
     #[arg(long)]
-    pub(crate) raw: bool,
+    pub raw: bool,
 }
 
 /// `atune serve` — expose a study over TCP for remote workers.
 ///
 /// Wraps any storage (`:memory:`, a `*.atj` journal, a `*.db` database) and
 /// answers the `RemoteStorage` wire protocol, so workers on other machines share
-/// one study without a shared filesystem.
+/// one study without a shared filesystem. See
+/// [resuming and scaling a study](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/).
 /// There is no authentication and no encryption — identity is the network's job
 /// (tailscale / VPN / trusted LAN) — which is why the bind defaults to loopback.
 #[derive(Debug, clap::Args)]
-pub(crate) struct ServeArgs {
+pub struct ServeArgs {
     /// The backing storage to serve, as a spec: `:memory:`, a `*.atj` journal,
     /// or a `*.db`/`*.sqlite` database. Created if it does not exist.
     #[arg(long, value_name = "SPEC")]
-    pub(crate) storage: String,
+    pub storage: String,
 
     /// The address to bind. Defaults to `127.0.0.1:7878` (loopback only).
     ///
@@ -328,26 +333,27 @@ pub(crate) struct ServeArgs {
     /// store with NO authentication and NO encryption: anyone who can reach the
     /// address can read and modify every study in it. Only bind non-loopback on
     /// a network that supplies the transport identity atune deliberately does
-    /// not — tailscale, a VPN, or a private LAN.
+    /// not — tailscale, a VPN, or a private LAN. See
+    /// [resuming and scaling a study](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/).
     #[arg(long, value_name = "ADDR")]
-    pub(crate) bind: Option<String>,
+    pub bind: Option<String>,
 }
 
 /// `atune best` / `atune trials` — read a study back.
 #[derive(Debug, clap::Args)]
-pub(crate) struct StudyQuery {
+pub struct StudyQuery {
     /// The journal file the study lives in.
     #[arg(long, value_name = "PATH")]
-    pub(crate) study: PathBuf,
+    pub study: PathBuf,
 
     /// How to render the output.
     #[arg(long, default_value_t = OutputFormat::Text)]
-    pub(crate) format: OutputFormat,
+    pub format: OutputFormat,
 }
 
 /// Which sampler a subcommand uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum SamplerKind {
+pub enum SamplerKind {
     /// Uniform independent draws, deterministic per trial number.
     Random,
     /// Tree-structured Parzen estimator — the headline sampler.
@@ -371,7 +377,7 @@ impl core::fmt::Display for SamplerKind {
 
 /// How the per-seed values of a multi-seed fan collapse into one objective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum AggregateKind {
+pub enum AggregateKind {
     /// The arithmetic mean.
     Mean,
     /// The median.
@@ -395,7 +401,7 @@ impl core::fmt::Display for AggregateKind {
 
 /// How a replicate's seed depends on the trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum PairingKind {
+pub enum PairingKind {
     /// Common random numbers: replicate j shares its seed across all trials.
     Paired,
     /// The trial number is folded in, so every replicate is a fresh draw.
@@ -413,7 +419,7 @@ impl core::fmt::Display for PairingKind {
 
 /// How to render a read command's output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum OutputFormat {
+pub enum OutputFormat {
     /// A compact human-readable table.
     Text,
     /// Machine-readable JSON.

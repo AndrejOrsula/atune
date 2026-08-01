@@ -19,6 +19,18 @@ members = [
     "crates/atune_py",
     # The egui/eframe study GUI is a read-only layer over `Study` and `StudyView`; its dependencies stay out of `atune_core`.
     "crates/atune_gui",
+    # The documentation generators. `publish = false`: it
+    # WRITES the repository's generated reference pages and, under
+    # `--mode check`, fails the gate when one has drifted from the code it
+    # describes. Driven by the `cargo dev` alias in `.cargo/config.toml`; every
+    # generator reads the code's own registries (clap's `CommandFactory`, the
+    # `[features]` tables, the `Error` enum), never a hand-written list.
+    "crates/atune_dev",
+    # Example sampler implemented against the public core interfaces.
+    # depends on `atune_core` alone with `default-features = false`, so the gate
+    # proves on every run that the seams are implementable from outside the
+    # against a crate written outside the repository and then thrown away.
+    "crates/atune_plugin_example",
     # `atune_macros` is not a workspace member.
     # DSL earns its existence).
 ]

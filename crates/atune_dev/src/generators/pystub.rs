@@ -1,0 +1,1113 @@
+//! `pystub` — `crates/atune_py/atune.pyi`, composed from the live module and an
+//! explicit annotation table.
+//!
+//! # Why a generator and not a hand-written stub
+//!
+//! The Python surface is 8 classes, 3 exception types and several dozen
+//! callables. A hand-written stub rots; a fully automatic one is impossible,
+//! because pyo3 knows the *names* of a binding's parameters but not their
+//! *types* — `experimental-inspect` marks a `#[pymodule]`-registered module
+//! `Incomplete` and hands back `def __getattr__(name: str) -> Incomplete`
+//! instead. So this generator composes two sources:
+//!
+//! - **the live module**, imported through the embedded interpreter
+//!   [`atune_python::init_python`] already gives the bindings' own tests — the
+//!   symbol set (each module's `__all__`), the parameter names and defaults
+//!   pyo3 derives into `__text_signature__` from the 21 `#[pyo3(signature =
+//!   …)]` attributes, and the docstrings pyo3 sets from `///`;
+//! - **`crates/atune_dev/pystub_types.toml`**, for the annotations pyo3 cannot
+//!   supply.
+//!
+//! No wheel is built: `append_to_inittab!` makes `import atune` resolve
+//! in-process, which is what keeps this generator inside the fast `rust.yml`
+//! gate.
+//!
+//! # Fail-closed, in both directions
+//!
+//! A symbol in the module with no table entry is an error naming the symbol and
+//! the file to edit — never an `Any`. A table entry that matches no symbol is
+//! *also* an error, so a removed binding cannot leave a stale annotation behind
+//! to be silently reused by the next binding of the same name.
+//!
+//! # What this file can and cannot cover
+//!
+//! `atune.pyi` is shipped by maturin as `atune/__init__.pyi` — the stub of the
+//! `atune` **package** (measured: maturin's pure-Rust layout writes
+//! `atune/__init__.py`, `atune/__init__.pyi`, `atune/py.typed` and
+//! `atune/atune.abi3.so`). A package stub describes a submodule with a *sibling
+//! file*, `atune/samplers.pyi`, and maturin auto-includes exactly one stub, so
+//! there is no way to ship one without a packaging change this slice does not
+//! own. The submodules' annotations are therefore held in the table and
+//! validated on every run, but rendered here only as their names — see the
+//! banner the generator writes into the file.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
+
+use crate::error::{Error, Result};
+use crate::generated_doc::{Framing, GeneratedDoc, repo_root};
+
+/// The generator's name, for error messages.
+const GENERATOR: &str = "pystub";
+
+/// The annotation table, relative to the repository root.
+const TABLE: &str = "crates/atune_dev/pystub_types.toml";
+
+/// The three modules the stub covers, parent first.
+const MODULES: [&str; 3] = ["atune", "atune.samplers", "atune.schedulers"];
+
+/// Attributes every `#[pyclass]` carries that the stub does not restate.
+///
+/// Deliberately short, and everything *not* on it is an error rather than a
+/// silent omission: a `__init__` appearing here would mean a binding grew a
+/// `#[new]` constructor, which is public API and must be typed.
+const SKIPPED_DUNDERS: [&str; 6] = [
+    "__doc__",
+    "__module__",
+    "__weakref__",
+    "__dict__",
+    "__repr__",
+    "__str__",
+];
+
+/// The Python type stub.
+#[derive(Debug)]
+pub struct PythonStub;
+
+impl GeneratedDoc for PythonStub {
+    fn path(&self) -> &'static str {
+        "crates/atune_py/atune.pyi"
+    }
+
+    fn label(&self) -> &'static str {
+        "pystub"
+    }
+
+    fn framing(&self) -> Framing {
+        // A `.pyi` cannot carry an HTML comment, so there is nowhere to put the
+        // `<!-- Begin auto-generated … -->` pair. The whole file is generated
+        // and the banner on its first line is the pragma's replacement.
+        Framing::WholeFile
+    }
+
+    fn render(&self) -> Result<String> {
+        let table = TypeTable::load()?;
+        let surfaces = introspect()?;
+        table.check_coverage(&surfaces)?;
+        render(&table, &surfaces)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The annotation table
+// ---------------------------------------------------------------------------
+
+/// The annotations pyo3 cannot supply, read from [`TABLE`].
+#[derive(Debug, Default)]
+struct TypeTable {
+    /// Verbatim lines emitted at the top of the stub, in order.
+    imports: Vec<String>,
+    /// Verbatim lines emitted after the imports (type variables, aliases).
+    prelude: Vec<String>,
+    /// Module members that are themselves modules, and the annotation to give
+    /// them.
+    submodules: BTreeMap<String, String>,
+    /// One entry per callable or property, keyed by its dotted path.
+    symbols: BTreeMap<String, SymbolTypes>,
+}
+
+/// One callable's (or property's) annotations.
+#[derive(Debug, Default)]
+struct SymbolTypes {
+    /// The return annotation.
+    returns: String,
+    /// One annotation per parameter, keyed by name.
+    params: BTreeMap<String, String>,
+}
+
+impl TypeTable {
+    /// Reads and validates [`TABLE`].
+    fn load() -> Result<Self> {
+        let path = repo_root().join(TABLE);
+        let text = std::fs::read_to_string(&path).map_err(|source| Error::io(TABLE, source))?;
+        let document: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|error| unclassifiable(format!("{TABLE} is not valid TOML: {error}")))?;
+
+        let mut table = Self::default();
+        for (key, item) in document.iter() {
+            match key {
+                "stub" => {
+                    table.imports = string_array(item, "stub.imports", "imports")?;
+                    table.prelude = string_array(item, "stub.prelude", "prelude")?;
+                }
+                "submodules" => {
+                    let entries = item.as_table().ok_or_else(|| {
+                        unclassifiable(format!("{TABLE}: `submodules` must be a table"))
+                    })?;
+                    for (name, annotation) in entries {
+                        table
+                            .submodules
+                            .insert(name.to_owned(), string_value(annotation, name)?);
+                    }
+                }
+                "symbols" => {
+                    let entries = item.as_table().ok_or_else(|| {
+                        unclassifiable(format!("{TABLE}: `symbols` must be a table"))
+                    })?;
+                    for (dotted, entry) in entries {
+                        table
+                            .symbols
+                            .insert(dotted.to_owned(), Self::symbol(dotted, entry)?);
+                    }
+                }
+                other => {
+                    return Err(unclassifiable(format!(
+                        "{TABLE}: unknown top-level key `{other}`; expected `stub`, `submodules` \
+                         or `symbols`"
+                    )));
+                }
+            }
+        }
+        Ok(table)
+    }
+
+    /// Reads one `[symbols."…"]` entry.
+    fn symbol(dotted: &str, entry: &toml_edit::Item) -> Result<SymbolTypes> {
+        let entry = entry.as_table_like().ok_or_else(|| {
+            unclassifiable(format!("{TABLE}: `symbols.\"{dotted}\"` must be a table"))
+        })?;
+        let returns = entry
+            .get("returns")
+            .ok_or_else(|| {
+                unclassifiable(format!(
+                    "{TABLE}: `symbols.\"{dotted}\"` has no `returns` annotation"
+                ))
+            })
+            .and_then(|item| string_value(item, dotted))?;
+        let mut params = BTreeMap::new();
+        if let Some(item) = entry.get("params") {
+            let listed = item.as_table_like().ok_or_else(|| {
+                unclassifiable(format!(
+                    "{TABLE}: `symbols.\"{dotted}\".params` must be a table"
+                ))
+            })?;
+            for (name, annotation) in listed.iter() {
+                params.insert(name.to_owned(), string_value(annotation, dotted)?);
+            }
+        }
+        for (key, _) in entry.iter() {
+            if key != "returns" && key != "params" {
+                return Err(unclassifiable(format!(
+                    "{TABLE}: `symbols.\"{dotted}\"` has an unknown key `{key}`; expected \
+                     `returns` and `params`"
+                )));
+            }
+        }
+        Ok(SymbolTypes { returns, params })
+    }
+
+    /// Fails on a symbol with no entry, and on an entry with no symbol.
+    fn check_coverage(&self, surfaces: &[ModuleSurface]) -> Result<()> {
+        let mut required: BTreeSet<String> = BTreeSet::new();
+        for surface in surfaces {
+            for member in &surface.members {
+                match &member.kind {
+                    MemberKind::Submodule => {
+                        if !self.submodules.contains_key(&member.name) {
+                            return Err(missing(
+                                &format!("{}.{}", surface.dotted, member.name),
+                                "submodules",
+                            ));
+                        }
+                    }
+                    MemberKind::Callable { .. } | MemberKind::Property => {
+                        required.insert(format!("{}.{}", surface.dotted, member.name));
+                    }
+                    MemberKind::Class { members, .. } => {
+                        for nested in members {
+                            required.insert(format!(
+                                "{}.{}.{}",
+                                surface.dotted, member.name, nested.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for dotted in &required {
+            let Some(entry) = self.symbols.get(dotted) else {
+                return Err(missing(dotted, "symbols"));
+            };
+            let _ = entry;
+        }
+        for dotted in self.symbols.keys() {
+            if !required.contains(dotted) {
+                return Err(unclassifiable(format!(
+                    "`{dotted}` is in {TABLE} but not in the live module; delete the entry (a \
+                     stale annotation would be silently reused by the next binding of that name)"
+                )));
+            }
+        }
+        for name in self.submodules.keys() {
+            let known = surfaces.iter().any(|surface| {
+                surface.members.iter().any(|member| {
+                    matches!(member.kind, MemberKind::Submodule) && &member.name == name
+                })
+            });
+            if !known {
+                return Err(unclassifiable(format!(
+                    "`{name}` is in {TABLE}'s `[submodules]` but no module exports it; delete the \
+                     entry"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The error a symbol with no table entry fails with.
+fn missing(dotted: &str, section: &str) -> Error {
+    Error::unclassifiable(
+        GENERATOR,
+        format!(
+            "`{dotted}` is in the live `atune` module but has no type annotation.\n\
+             hint: add it to {TABLE}, under `[{section}]`:\n\
+             hint:   [symbols.\"{dotted}\"]\n\
+             hint:   returns = \"…\"\n\
+             hint:   params = {{ … }}\n\
+             hint: an unannotated binding is never emitted as `Any` — that is the point of the \
+             table"
+        ),
+    )
+}
+
+/// Wraps a message as this generator's fail-closed error.
+fn unclassifiable(detail: String) -> Error {
+    Error::unclassifiable(GENERATOR, detail)
+}
+
+/// Reads a TOML string, or fails naming `context`.
+fn string_value(item: &toml_edit::Item, context: &str) -> Result<String> {
+    item.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+        unclassifiable(format!(
+            "{TABLE}: every annotation must be a string ({context})"
+        ))
+    })
+}
+
+/// Reads an array of TOML strings from `item[key]`.
+fn string_array(item: &toml_edit::Item, context: &str, key: &str) -> Result<Vec<String>> {
+    let Some(array) = item.get(key) else {
+        return Ok(Vec::new());
+    };
+    let array = array
+        .as_array()
+        .ok_or_else(|| unclassifiable(format!("{TABLE}: `{context}` must be an array")))?;
+    array
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| unclassifiable(format!("{TABLE}: `{context}` must hold strings")))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The live module
+// ---------------------------------------------------------------------------
+
+/// One module's public surface, as the live interpreter reports it.
+///
+/// Visible to the sibling `api_links` generator, which needs the same symbol set
+/// for the Python half of its map and reads it from the same live module rather
+/// than from a second, wheel-shaped source.
+#[derive(Debug)]
+pub(super) struct ModuleSurface {
+    /// The dotted module name.
+    pub(super) dotted: &'static str,
+    /// The module's own docstring, if it has one.
+    doc: Option<String>,
+    /// Its members, in `__all__` order.
+    pub(super) members: Vec<Member>,
+}
+
+/// One member of a module or class.
+#[derive(Debug)]
+pub(super) struct Member {
+    /// The attribute name.
+    pub(super) name: String,
+    /// Its docstring, if any.
+    doc: Option<String>,
+    /// What kind of thing it is.
+    pub(super) kind: MemberKind,
+}
+
+/// The shapes a member can take.
+#[derive(Debug)]
+pub(super) enum MemberKind {
+    /// A nested module (`atune.samplers`).
+    Submodule,
+    /// A class, with the members the stub must describe.
+    Class {
+        /// Base classes other than `object`, by name.
+        bases: Vec<String>,
+        /// Methods and properties.
+        members: Vec<Member>,
+    },
+    // The three variants below are read by name in this module only; the
+    // `api_links` generator matches on `Class` and ignores the rest.
+    /// A function or method, with its parsed `__text_signature__`.
+    Callable {
+        /// The parameters, `self` excluded.
+        params: Vec<Param>,
+        /// Whether the first parameter was `$self`.
+        is_method: bool,
+    },
+    /// A getter (`#[getter]` or `#[pyo3(get)]`).
+    Property,
+}
+
+/// One parameter of a callable.
+///
+/// `pub(super)` only because [`MemberKind::Callable`] names it and that variant is
+/// visible to the sibling `api_links` generator; its fields stay private, because
+/// nothing outside this module reads a signature.
+#[derive(Debug)]
+pub(super) struct Param {
+    /// Its name.
+    name: String,
+    /// Its default, as pyo3 rendered it, if it has one.
+    default: Option<String>,
+    /// Whether a bare `*` preceded it.
+    keyword_only: bool,
+}
+
+/// Imports the live module and reads the three surfaces out of it.
+///
+/// # Errors
+///
+/// [`Error::Unclassifiable`] for anything the embedded interpreter cannot be made
+/// to describe: a module that will not import, a missing `__all__`, a callable
+/// with no `__text_signature__`, a special method there is no rule for.
+pub(super) fn introspect() -> Result<Vec<ModuleSurface>> {
+    atune_python::init_python();
+    Python::attach(|py| {
+        MODULES
+            .iter()
+            .map(|dotted| module_surface(py, dotted))
+            .collect()
+    })
+}
+
+/// Reads one module's surface.
+fn module_surface(py: Python<'_>, dotted: &'static str) -> Result<ModuleSurface> {
+    let module = py.import(dotted).map_err(|error| {
+        unclassifiable(format!(
+            "cannot import `{dotted}` from the embedded interpreter: {error}"
+        ))
+    })?;
+    let names: Vec<String> = module
+        .getattr("__all__")
+        .and_then(|all| all.extract())
+        .map_err(|error| {
+            unclassifiable(format!(
+                "`{dotted}` has no readable `__all__`: {error}\nhint: pyo3 builds `__all__` from \
+                 the `add_class`/`add_function`/`add` calls in `crates/atune_py/src/lib.rs`; if a \
+                 pyo3 upgrade stopped doing that, this generator has lost its symbol registry"
+            ))
+        })?;
+
+    let mut members = Vec::with_capacity(names.len());
+    for name in names {
+        let value = module.getattr(name.as_str()).map_err(|error| {
+            unclassifiable(format!(
+                "`{dotted}.{name}` is in `__all__` but absent: {error}"
+            ))
+        })?;
+        let doc = docstring(&value)?;
+        let kind = if value.is_instance_of::<PyModule>() {
+            MemberKind::Submodule
+        } else if value.is_instance_of::<pyo3::types::PyType>() {
+            class_kind(&value, &format!("{dotted}.{name}"))?
+        } else {
+            callable_kind(&value, &format!("{dotted}.{name}"))?
+        };
+        members.push(Member { name, doc, kind });
+    }
+    Ok(ModuleSurface {
+        dotted,
+        doc: docstring(module.as_any())?,
+        members,
+    })
+}
+
+/// Reads a class's bases and members.
+fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
+    let bases: Vec<String> = value
+        .getattr("__bases__")
+        .and_then(|bases| bases.extract::<Vec<Bound<'_, PyAny>>>())
+        .map_err(|error| {
+            unclassifiable(format!("`{dotted}` has no readable `__bases__`: {error}"))
+        })?
+        .iter()
+        .map(|base| {
+            base.getattr("__name__")
+                .and_then(|name| name.extract::<String>())
+                .map_err(|error| {
+                    unclassifiable(format!("a base class of `{dotted}` has no name: {error}"))
+                })
+        })
+        .collect::<Result<Vec<String>>>()?
+        .into_iter()
+        .filter(|name| name != "object")
+        .collect();
+
+    // A type's `__dict__` is a `mappingproxy`, not a `dict`, so it cannot be
+    // extracted as one; `.items()` gives the same pairs and keeps the pyo3
+    // declaration order (which the sort below makes irrelevant anyway).
+    let own = value
+        .getattr("__dict__")
+        .and_then(|dict| dict.call_method0("items"))
+        .and_then(|items| {
+            items
+                .try_iter()?
+                .map(|pair| pair.and_then(|pair| pair.extract::<(String, Bound<'_, PyAny>)>()))
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .map_err(|error| {
+            unclassifiable(format!("`{dotted}` has no readable `__dict__`: {error}"))
+        })?;
+
+    let mut members = Vec::new();
+    for (name, attribute) in own {
+        if name.starts_with("__") && name.ends_with("__") {
+            if SKIPPED_DUNDERS.contains(&name.as_str()) {
+                continue;
+            }
+            return Err(unclassifiable(format!(
+                "`{dotted}.{name}` is a special method this generator has no rule for.\nhint: a \
+                 new `#[new]`, `__len__` or operator on a `#[pyclass]` is public API and must be \
+                 typed; add it to `SKIPPED_DUNDERS` in \
+                 `crates/atune_dev/src/generators/pystub.rs` only if the stub genuinely need not \
+                 describe it"
+            )));
+        }
+        let member_path = format!("{dotted}.{name}");
+        let doc = docstring(&attribute)?;
+        let kind = if attribute.hasattr("__text_signature__").unwrap_or(false)
+            && !attribute
+                .getattr("__text_signature__")
+                .is_ok_and(|s| s.is_none())
+        {
+            callable_kind(&attribute, &member_path)?
+        } else if is_descriptor(&attribute) {
+            MemberKind::Property
+        } else {
+            return Err(unclassifiable(format!(
+                "`{member_path}` is neither a callable nor a getter, and this generator has no \
+                 rule for it"
+            )));
+        };
+        members.push(Member { name, doc, kind });
+    }
+    members.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(MemberKind::Class { bases, members })
+}
+
+/// Whether `value` is one of the descriptor types pyo3 produces for a getter.
+fn is_descriptor(value: &Bound<'_, PyAny>) -> bool {
+    let Ok(kind) = value.get_type().getattr("__name__") else {
+        return false;
+    };
+    let Ok(kind) = kind.extract::<String>() else {
+        return false;
+    };
+    matches!(
+        kind.as_str(),
+        "getset_descriptor" | "member_descriptor" | "property"
+    )
+}
+
+/// Reads a callable's `__text_signature__`.
+fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
+    let signature: String = value
+        .getattr("__text_signature__")
+        .and_then(|signature| signature.extract())
+        .map_err(|error| {
+            unclassifiable(format!(
+                "`{dotted}` has no `__text_signature__`: {error}\nhint: pyo3 derives it from the \
+                 `#[pyo3(signature = …)]` attribute and from the Rust argument names; a callable \
+                 without one cannot be described"
+            ))
+        })?;
+    let (params, is_method) = parse_signature(&signature, dotted)?;
+    Ok(MemberKind::Callable { params, is_method })
+}
+
+/// Parses `($self, name, low, *, log=False)` into parameters.
+fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Param>, bool)> {
+    let inner = signature
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| {
+            unclassifiable(format!(
+                "`{dotted}`'s __text_signature__ is not parenthesised: {signature}"
+            ))
+        })?;
+
+    let mut params = Vec::new();
+    let mut is_method = false;
+    let mut keyword_only = false;
+    for (index, token) in split_top_level(inner).into_iter().enumerate() {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "$self" {
+            if index != 0 {
+                return Err(unclassifiable(format!(
+                    "`{dotted}`'s __text_signature__ has `$self` in position {index}: {signature}"
+                )));
+            }
+            is_method = true;
+            continue;
+        }
+        if token == "/" {
+            continue;
+        }
+        if token == "*" {
+            keyword_only = true;
+            continue;
+        }
+        if token.starts_with('*') {
+            return Err(unclassifiable(format!(
+                "`{dotted}` takes `{token}`, and this generator has no rule for a variadic \
+                 parameter: {signature}"
+            )));
+        }
+        let (name, default) = match token.split_once('=') {
+            Some((name, default)) => (name.trim(), Some(literal(default.trim(), dotted)?)),
+            None => (token, None),
+        };
+        params.push(Param {
+            name: name.to_owned(),
+            default,
+            keyword_only,
+        });
+    }
+    Ok((params, is_method))
+}
+
+/// Accepts a default only if it is a plain Python literal.
+///
+/// pyo3 renders the tokens of `#[pyo3(signature = …)]` verbatim, so a default
+/// that is an expression — or a `Default::default()` rendered as `<object at
+/// 0x…>` — would put an address in a committed file and break determinism. Such
+/// a default is an error, not something to paper over with `...`.
+fn literal(default: &str, dotted: &str) -> Result<String> {
+    let plain = matches!(default, "None" | "True" | "False")
+        || (default.starts_with('"') && default.ends_with('"') && default.len() >= 2)
+        || (default.starts_with('\'') && default.ends_with('\'') && default.len() >= 2)
+        || default
+            .strip_prefix('-')
+            .unwrap_or(default)
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+            && default.chars().any(|character| character.is_ascii_digit());
+    if plain {
+        return Ok(default.to_owned());
+    }
+    Err(unclassifiable(format!(
+        "`{dotted}` has the default `{default}`, which is not a plain Python literal; a stub \
+         cannot reproduce it and an address or an expression in a committed file would not be \
+         reproducible"
+    )))
+}
+
+/// Splits on commas that are not inside a bracket or a quote.
+fn split_top_level(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut quote: Option<char> = None;
+    let mut current = String::new();
+    for character in input.chars() {
+        match (quote, character) {
+            (Some(open), _) if character == open => {
+                quote = None;
+                current.push(character);
+            }
+            (None, '"' | '\'') => {
+                quote = Some(character);
+                current.push(character);
+            }
+            (None, '(' | '[' | '{') => {
+                depth += 1;
+                current.push(character);
+            }
+            (None, ')' | ']' | '}') => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            (None, ',') if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+            }
+            // Everything else is a literal character: an ordinary one outside a
+            // quote, or any character inside one. The arms above that could also
+            // match a quoted character all require `quote` to be `None`, so
+            // falling through to here is the in-quote path too.
+            _ => current.push(character),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// Puts the label of `[label](rust::path)` into a code span.
+///
+/// `markdown::strip_intra_doc_links` understands rustdoc's `` [`Item`](path) ``
+/// spelling and **fails closed** on any other label, which is right for the
+/// three Markdown generators: their prose is a handful of maintainer-written
+/// comments, and stopping the run is how a bad link gets fixed. `pystub` is
+/// different in kind — its input is every doc comment in `crates/atune_py/src`
+/// verbatim, and `crates/atune_py/src/study.rs` uses the plain-label spelling
+/// (`[pruned](atune_facade::trial::TrialState::Pruned)`, a file. does not
+/// own. Refusing to translate a legal
+/// rustdoc link would not be fail-closed, it would be stuck.
+///
+/// So this normalises the label into a code span and hands the result to the
+/// shared rewrite, which then applies its own rules unchanged — including its
+/// refusal of anything it still cannot classify. Only a target carrying `::` is
+/// touched, so an ordinary relative link is never disturbed.
+fn code_span_labels(doc: &str) -> String {
+    let mut out = String::with_capacity(doc.len());
+    let mut rest = doc;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let parsed = after.find("](").and_then(|close| {
+            let tail = &after[close + 2..];
+            tail.find(')').map(|end| (&after[..close], &tail[..end]))
+        });
+        match parsed {
+            Some((label, target))
+                if target.contains("::")
+                    && !target.contains('/')
+                    && !label.contains('`')
+                    && !label.contains('[') =>
+            {
+                let _ = write!(out, "[`{label}`]({target})");
+                rest = &after[label.len() + target.len() + 3..];
+            }
+            _ => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Reads `__doc__`, treating an empty string as absent.
+fn docstring(value: &Bound<'_, PyAny>) -> Result<Option<String>> {
+    let Ok(doc) = value.getattr("__doc__") else {
+        return Ok(None);
+    };
+    if doc.is_none() {
+        return Ok(None);
+    }
+    let doc: String = doc
+        .extract()
+        .map_err(|error| unclassifiable(format!("a `__doc__` is not a string: {error}")))?;
+    // `crates/atune_py/src/**` is Rust, so pyo3 copies rustdoc's intra-doc link
+    // syntax — `[`optimize_with`](atune_facade::Study::optimize_with)`, and the
+    // shortcut `[`ReevalEntry`]` — straight into `__doc__`. Published as-is
+    // those become relative links to pages that do not exist, and
+    // `mkdocs build --strict` rejects them (measured: four warnings, all from
+    // this). `markdown::strip_intra_doc_links` is the same fail-closed rewrite
+    // the three Markdown generators use, so all four treat a doc comment the
+    // same way.
+    let doc = crate::markdown::strip_intra_doc_links(GENERATOR, &code_span_labels(doc.trim_end()))?;
+    Ok((!doc.is_empty()).then_some(doc))
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/// Renders the whole stub.
+fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
+    let top = surfaces
+        .first()
+        .ok_or_else(|| unclassifiable("no module surfaces were read".to_owned()))?;
+
+    let mut out = String::new();
+    out.push_str(&banner(surfaces));
+    // The module docstring must be the file's first *statement* or it is only a
+    // stray string expression and `atune.__doc__` is not what it says. Comments
+    // do not count as statements, so it goes between the banner and the
+    // imports.
+    if let Some(doc) = &top.doc {
+        out.push_str(&docstring_block(doc, 0));
+        out.push('\n');
+    }
+    for line in &table.imports {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !table.imports.is_empty() {
+        out.push('\n');
+    }
+    for line in &table.prelude {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !table.prelude.is_empty() {
+        out.push('\n');
+    }
+
+    // Classes first, then module-level functions, then the submodule
+    // attributes: a stub is read as a lookup table, and alphabetical order
+    // within each group keeps a one-symbol change to a one-line diff.
+    let mut classes: Vec<&Member> = Vec::new();
+    let mut functions: Vec<&Member> = Vec::new();
+    let mut submodules: Vec<&Member> = Vec::new();
+    for member in &top.members {
+        match member.kind {
+            MemberKind::Class { .. } => classes.push(member),
+            MemberKind::Callable { .. } => functions.push(member),
+            MemberKind::Submodule => submodules.push(member),
+            MemberKind::Property => {
+                return Err(unclassifiable(format!(
+                    "`{}.{}` is a module-level property, which this generator has no rule for",
+                    top.dotted, member.name
+                )));
+            }
+        }
+    }
+    classes.sort_by(|left, right| left.name.cmp(&right.name));
+    functions.sort_by(|left, right| left.name.cmp(&right.name));
+    submodules.sort_by(|left, right| left.name.cmp(&right.name));
+
+    for member in classes {
+        out.push_str(&class_block(table, top.dotted, member)?);
+        out.push('\n');
+    }
+    for member in functions {
+        let dotted = format!("{}.{}", top.dotted, member.name);
+        out.push_str(&callable_block(table, &dotted, member, 0)?);
+        out.push('\n');
+    }
+    if !submodules.is_empty() {
+        for member in submodules {
+            let annotation = table
+                .submodules
+                .get(&member.name)
+                .ok_or_else(|| missing(&format!("{}.{}", top.dotted, member.name), "submodules"))?;
+            let _ = writeln!(out, "{}: {annotation}", member.name);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The banner every generated stub opens with.
+///
+/// It is this mode's pragma: the sentence that stops someone hand-editing the
+/// file, plus the list of submodule symbols whose annotations the table holds
+/// and this file cannot yet carry — so `--mode check` covers them by name even
+/// though they are not rendered.
+fn banner(surfaces: &[ModuleSurface]) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "# @generated by `cargo dev generate-all --mode write` — do not edit by hand.\n\
+         #\n\
+         # The names, defaults and docstrings come from the live `atune` module; the\n\
+         # type annotations come from `crates/atune_dev/pystub_types.toml`, which is\n\
+         # the one file to edit when a binding is added. Run\n\
+         # `cargo dev generate-all --mode check` to verify this stub against\n\
+         # the live module and annotation table.\n\
+         #\n\
+         # maturin ships this file as `atune/__init__.pyi` beside a generated\n\
+         # `atune/py.typed`, so `pip install atune` delivers it.\n\
+         #\n\
+         # A package stub describes a submodule with a sibling file\n\
+         # (`atune/samplers.pyi`), and maturin auto-includes exactly one stub. The\n\
+         # symbols below are therefore annotated in `pystub_types.toml` and checked on\n\
+         # every run, but not rendered here:\n",
+    );
+    for surface in surfaces.iter().skip(1) {
+        let names: Vec<&str> = surface
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        let _ = writeln!(out, "#   {}: {}", surface.dotted, names.join(", "));
+    }
+    out.push('\n');
+    out
+}
+
+/// Renders one class.
+fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<String> {
+    let MemberKind::Class { bases, members } = &member.kind else {
+        return Err(unclassifiable(format!("`{}` is not a class", member.name)));
+    };
+    let mut out = String::new();
+    let heading = if bases.is_empty() {
+        format!("class {}", member.name)
+    } else {
+        format!("class {}({})", member.name, bases.join(", "))
+    };
+    if member.doc.is_none() && members.is_empty() {
+        let _ = writeln!(out, "{heading}: ...");
+        return Ok(out);
+    }
+    let _ = writeln!(out, "{heading}:");
+    if let Some(doc) = &member.doc {
+        out.push_str(&docstring_block(doc, 4));
+    }
+    if members.is_empty() {
+        // A docstring alone is a legal body; nothing else is needed.
+        return Ok(out);
+    }
+    for nested in members {
+        out.push('\n');
+        let dotted = format!("{module}.{}.{}", member.name, nested.name);
+        match nested.kind {
+            MemberKind::Property => out.push_str(&property_block(table, &dotted, nested)?),
+            MemberKind::Callable { .. } => {
+                out.push_str(&callable_block(table, &dotted, nested, 4)?);
+            }
+            MemberKind::Class { .. } | MemberKind::Submodule => {
+                return Err(unclassifiable(format!(
+                    "`{dotted}` is a nested class or module, which this generator has no rule for"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Renders one `@property`.
+fn property_block(table: &TypeTable, dotted: &str, member: &Member) -> Result<String> {
+    let types = table
+        .symbols
+        .get(dotted)
+        .ok_or_else(|| missing(dotted, "symbols"))?;
+    if !types.params.is_empty() {
+        return Err(unclassifiable(format!(
+            "{TABLE}: `symbols.\"{dotted}\"` is a property and must have no `params`"
+        )));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "    @property");
+    let _ = writeln!(out, "    def {}(self) -> {}:", member.name, types.returns);
+    match &member.doc {
+        Some(doc) => out.push_str(&docstring_block(doc, 8)),
+        None => {
+            let _ = writeln!(out, "        ...");
+        }
+    }
+    Ok(out)
+}
+
+/// Renders one function or method.
+fn callable_block(
+    table: &TypeTable,
+    dotted: &str,
+    member: &Member,
+    indent: usize,
+) -> Result<String> {
+    let MemberKind::Callable { params, is_method } = &member.kind else {
+        return Err(unclassifiable(format!("`{dotted}` is not a callable")));
+    };
+    let types = table
+        .symbols
+        .get(dotted)
+        .ok_or_else(|| missing(dotted, "symbols"))?;
+
+    let mut rendered: Vec<String> = Vec::with_capacity(params.len() + 1);
+    if *is_method {
+        rendered.push("self".to_owned());
+    }
+    let mut star_written = false;
+    for param in params {
+        if param.keyword_only && !star_written {
+            rendered.push("*".to_owned());
+            star_written = true;
+        }
+        let annotation = types.params.get(&param.name).ok_or_else(|| {
+            unclassifiable(format!(
+                "`{dotted}` takes `{}`, which has no annotation.\nhint: add it to {TABLE}:\n\
+                 hint:   [symbols.\"{dotted}\"]\n\
+                 hint:   params = {{ {} = \"…\" }}",
+                param.name, param.name
+            ))
+        })?;
+        rendered.push(match &param.default {
+            Some(default) => format!("{}: {annotation} = {default}", param.name),
+            None => format!("{}: {annotation}", param.name),
+        });
+    }
+    for name in types.params.keys() {
+        if !params.iter().any(|param| &param.name == name) {
+            return Err(unclassifiable(format!(
+                "{TABLE}: `symbols.\"{dotted}\".params` annotates `{name}`, which the binding does \
+                 not take"
+            )));
+        }
+    }
+
+    let pad = " ".repeat(indent);
+    let mut out = String::new();
+    let signature = format!(
+        "{pad}def {}({}) -> {}:",
+        member.name,
+        rendered.join(", "),
+        types.returns
+    );
+    match &member.doc {
+        Some(doc) => {
+            let _ = writeln!(out, "{signature}");
+            out.push_str(&docstring_block(doc, indent + 4));
+        }
+        None => {
+            let _ = writeln!(out, "{signature} ...");
+        }
+    }
+    Ok(out)
+}
+
+/// Renders a docstring at `indent` columns.
+///
+/// Backslashes and embedded `"""` are escaped, so any `///` comment — a LaTeX
+/// fragment included — round-trips into a legal Python string literal.
+fn docstring_block(doc: &str, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    let escaped = doc.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
+    let mut out = String::new();
+    let mut lines = escaped.lines();
+    let first = lines.next().unwrap_or_default();
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        let _ = writeln!(out, "{pad}\"\"\"{first}\"\"\"");
+        return out;
+    }
+    let _ = writeln!(out, "{pad}\"\"\"{first}");
+    for line in rest {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            let _ = writeln!(out, "{pad}{line}");
+        }
+    }
+    let _ = writeln!(out, "{pad}\"\"\"");
+    out
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests may panic"
+)]
+mod tests {
+    use super::{code_span_labels, docstring_block, literal, parse_signature, split_top_level};
+
+    #[test]
+    fn a_plain_label_on_a_rust_path_becomes_a_code_span() {
+        assert_eq!(
+            code_span_labels("records it [pruned](atune_facade::trial::TrialState::Pruned) now"),
+            "records it [`pruned`](atune_facade::trial::TrialState::Pruned) now"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_link_and_an_existing_code_span_are_left_alone() {
+        let text = "see [the guide](tutorial/install.md) and [`Study`](atune_facade::Study)";
+        assert_eq!(
+            code_span_labels(text),
+            "see [the guide](tutorial/install.md) and [`Study`](atune_facade::Study)"
+        );
+    }
+
+    #[test]
+    fn a_method_signature_drops_self_and_keeps_the_keyword_marker() {
+        let (params, is_method) =
+            parse_signature("($self, name, low, high, *, log=False, step=None)", "probe").unwrap();
+        assert!(is_method);
+        let rendered: Vec<String> = params
+            .iter()
+            .map(|param| match &param.default {
+                Some(default) => format!(
+                    "{}{}={default}",
+                    param.name,
+                    if param.keyword_only { "*" } else { "" }
+                ),
+                None => param.name.clone(),
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            ["name", "low", "high", "log*=False", "step*=None"]
+        );
+    }
+
+    #[test]
+    fn a_function_signature_has_no_self() {
+        let (params, is_method) = parse_signature("(*, seed=None, gamma=0.25)", "probe").unwrap();
+        assert!(!is_method);
+        assert_eq!(params.len(), 2);
+        assert!(params.iter().all(|param| param.keyword_only));
+    }
+
+    #[test]
+    fn an_empty_signature_yields_no_parameters() {
+        let (params, is_method) = parse_signature("()", "probe").unwrap();
+        assert!(!is_method);
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn a_variadic_parameter_is_refused() {
+        let error = parse_signature("($self, *args)", "probe").unwrap_err();
+        assert!(format!("{error}").contains("variadic"), "{error}");
+    }
+
+    #[test]
+    fn a_comma_inside_a_string_default_does_not_split() {
+        assert_eq!(
+            split_top_level("a=\"x,y\", b"),
+            ["a=\"x,y\"", " b"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn a_non_literal_default_is_refused() {
+        let error = literal("<object at 0x7f>", "probe").unwrap_err();
+        assert!(
+            format!("{error}").contains("not a plain Python literal"),
+            "{error}"
+        );
+        assert!(literal("-1.5", "probe").is_ok());
+        assert!(literal("\"study\"", "probe").is_ok());
+        assert!(literal("None", "probe").is_ok());
+    }
+
+    #[test]
+    fn a_docstring_is_escaped_and_indented() {
+        let block = docstring_block("First line.\n\nA \\ and a \"\"\" inside.", 4);
+        assert_eq!(
+            block,
+            "    \"\"\"First line.\n\n    A \\\\ and a \\\"\\\"\\\" inside.\n    \"\"\"\n"
+        );
+    }
+}

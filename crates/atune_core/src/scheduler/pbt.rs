@@ -1,15 +1,14 @@
 //! PBT — population-based training.
 //!
 //! [`Pbt`] is the first scheduler with **fork rights**
-//! (: *a population is just N concurrent trials
-//! plus a scheduler with fork rights*): at a fixed interval each trial that
+//! (*a population is just N concurrent trials plus a scheduler with fork
+//! rights*): at a fixed interval each trial that
 //! reports is ranked against the population, and an underperformer **exploits** a top
 //! performer (copies its parameters and checkpoint via a [`Decision::Fork`]) and
 //! **explores** (perturbs the copied **scalar** hyperparameters). The whole
 //! public contract — the algorithm, the checkpoint contract the objective must
 //! honour, the execution model and its one honestly-reported seam limitation, the
 //! single-seed scope, and the determinism statement — lives on the [`Pbt`] type.
-
 use super::rung::value_at_step;
 use super::{Decision, Scheduler, SchedulerState};
 use crate::error::{Error, Result};
@@ -154,7 +153,9 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
     }
 }
 
-/// Population-based training: exploit-and-explore at a fixed interval
+/// Population-based training: exploit-and-explore at a fixed interval — the
+/// guide's [population-based training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)
+/// runs one end to end.
 ///
 /// A population of trials trains in parallel; at a fixed **interval** (in the
 /// study's [`ResourceUnit`](crate::study::ResourceUnit)) each trial that reports
@@ -165,15 +166,14 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// - **exploit** — copy a randomly chosen **top performer** (from the best
 ///   [`top_fraction`](Pbt::with_top_fraction)): its parameters *and* its
 ///   checkpoint reference. That is a [`Decision::Fork`] whose `parent` is the top
-///   trial, so the child resumes from the parent's checkpoint
+///   trial, so the child resumes from the parent's checkpoint;
 /// - **explore** — perturb the exploited **scalar** hyperparameters (a learning
 ///   rate, an entropy coefficient) by a documented factor
 ///   ([`Perturb`]); these become the fork
 ///   [`mutation`](Decision::Fork). **Shape** parameters (categorical/boolean) are
 ///   never perturbed — they change the model's architecture and the parent
-///   checkpoint would not load into a differently-shaped model
-/// which is why the loop refuses a shape
-///   mutation.
+///   checkpoint would not load into a differently-shaped model, which is why
+///   the loop refuses a shape mutation.
 ///
 /// # Frozen parameters — the scalar shape trap
 ///
@@ -182,8 +182,8 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// perturbed. But a network width is usually declared as an **integer**
 /// (`int(64, 512)`), and PBT perturbs integers — so a fork would hand the child
 /// a different architecture and the parent checkpoint would refuse to load into
-/// it (oniro fails the resume with `checkpoint load incomplete`).
-/// The loop's scalar-only guard does not catch
+/// it (oniro fails the resume with `checkpoint load incomplete`). The loop's
+/// scalar-only guard does not catch
 /// this: the mutation *is* scalar.
 ///
 /// [`with_frozen`](Pbt::with_frozen) is the fix — an explicit list of parameter
@@ -227,8 +227,8 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// # The execution model, and one seam limitation reported honestly
 ///
 /// PBT works against today's oniro through the chained
-/// `run_training(steps = interval)` → `run_training_resume` model
-/// a trial trains toward the interval,
+/// `run_training(steps = interval)` → `run_training_resume` model: a trial
+/// trains toward the interval,
 /// [`record_checkpoint`](crate::objective::TrialCtx::record_checkpoint)s and
 /// [`report`](crate::objective::TrialCtx::report)s there; PBT ranks it; the child
 /// it forks resumes the winner. The population is the set of concurrent trials —
@@ -237,23 +237,23 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 ///
 /// **The one limitation.** The frozen [`Decision`] cannot both *stop* the
 /// reporting underperformer **and** *fork* a replacement in a single answer: a
-/// [`Fork`](Decision::Fork) deliberately does **not** stop the trial that emitted
-/// it (it spawns a *sibling*). So `atune`'s PBT
+/// [`Fork`](Decision::Fork) deliberately does **not** stop the trial that
+/// emitted it — it spawns a *sibling*. So `atune`'s PBT
 /// does not overwrite an underperformer *in place* the way the canonical
 /// algorithm does; it adds the exploit child and lets the underperformer run out
 /// its own segment. Over a run the exploit children dominate the population (they
 /// carry the winning configurations forward), so the search is sound, but a true
 /// in-place replacement would want a small **additive** seam — a companion
 /// [`Command`](crate::scheduler::Command) that stops the parent, emitted
-/// alongside the fork. This is reported, not silently worked around
+/// alongside the fork. This is reported, not silently worked around.
 ///
 /// # Single-seed vs multi-seed
 ///
 /// This is **single-seed** PBT: it works directly on the
 /// [`Fork`](Decision::Fork)/checkpoint seam, where each trial is one evaluation
 /// and streams a value per [`report`](crate::objective::TrialCtx::report). A
-/// *fanned* population (PBT over multi-seed fans) needs fan×fork wiring, which remains
-/// deferred — during a fan the loop captures per-replicate
+/// *fanned* population (PBT over multi-seed fans) needs the fan×fork wiring
+/// remains unavailable: during a fan the loop captures per-replicate
 /// reports and does not stream them to [`on_report`](Scheduler::on_report), so
 /// PBT never sees a fan's intervals — and is left to later work.
 ///
@@ -265,7 +265,8 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// (never ambient entropy), and the perturbation draws from the same RNG. Under
 /// [`parallelism`](crate::study::StudyBuilder::parallelism) the population at each
 /// interval depends on completion order, so — exactly like every
-/// history-dependent scheduler — a PBT study is
+/// history-dependent scheduler ([where determinism
+/// stops](https://andrejorsula.github.io/atune/latest/concepts/determinism/)) — a PBT study is
 /// **replayable, not pre-determined**. The genealogy is fully **reconstructable
 /// from storage** (parent links + the recorded parameters, read through
 /// [`Study::lineage`](crate::study::Study::lineage)), so PBT keeps **no persistent
@@ -777,7 +778,7 @@ mod tests {
     /// This is the `sac.hidden` trap: an integer network width is a shape
     /// parameter, the loop's scalar-only fork guard accepts its mutation, and the
     /// resume then fails with `checkpoint load incomplete`
-    ///, which the first half of the test reproduces;
+    /// The first half of the test is the bug,
     /// the second half is the fix.
     #[test]
     fn a_frozen_scalar_shape_parameter_is_not_perturbed() {

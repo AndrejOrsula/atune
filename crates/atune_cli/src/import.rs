@@ -1,13 +1,12 @@
 //! `atune import` — read an Optuna journal file into an atune storage.
 //!
-//! The reverse of `atune export --optuna` (
-//! decision: open the destination storage from its spec string, replay
+//! The reverse of `atune export --optuna`: open the
+//! destination storage from its spec string, replay
 //! the Optuna journal op log into it, and print what was imported and what was
 //! skipped. The translation itself — the two `CREATE_TRIAL` shapes, the
 //! distribution/state mapping, the non-finite-token handling and the honest
 //! lossiness accounting — lives in [`atune::optuna_compat`]; this module is the
 //! CLI shell around it.
-
 use std::fs::File;
 use std::io::BufReader;
 

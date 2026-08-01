@@ -1,0 +1,534 @@
+//! The `journal` generator: `docs/reference/journal-format.md` from the record
+//! types and the committed byte golden.
+//!
+//! The on-disk format has two registries, and this page is both of them:
+//!
+//! - **the types.** `crates/atune_core/src/storage/journal/record.rs` declares
+//!   `Header`, `OpRecord` and the `Op` enum, one variant per mutating `Storage`
+//!   method. Their serde attributes *are* the wire names — `#[serde(tag = "kind",
+//!   rename_all = "kebab-case")]` is why a report line says
+//!   `"kind":"report"` — so the generator reads the attributes rather than a table
+//!   of names somebody kept in step by hand. A `syn` parse for the same reason the
+//!   `errors` generator needs one: a serde attribute is compile-time, and nothing
+//!   at run time can hand back the *rule* rather than one instance of its result.
+//! - **the bytes.** `crates/atune_core/tests/goldens/journal_full_study_v{N}.jsonl`
+//!   is a whole study's journal, byte-pinned by a test that replays it back to the
+//!   study that produced it. It is the worked example, quoted verbatim: a
+//!   hand-written sample would be a fourth copy of the format, and the one thing a
+//!   reader wants from a format reference is a file they can trust byte for byte.
+//!
+//! Two fail-closed checks tie the two together. The golden's own header must carry
+//! the `FORMAT_VERSION` the code writes — a page cannot show a v1 file as an
+//! example of a v2 format — and every `kind` in the golden must be a variant the
+//! enum declares, so the example can never contain a line the table above it does
+//! not explain.
+
+use crate::error::{Error, Result};
+use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::rust_source;
+use crate::{markdown, rust_source::SourceFile};
+use std::fmt::Write as _;
+use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, ItemStruct, Lit, Meta};
+
+/// This generator's name, for fail-closed error messages.
+const GENERATOR: &str = "journal";
+
+/// The file that owns the record format.
+const SOURCE: &str = "crates/atune_core/src/storage/journal/record.rs";
+
+/// The directory the byte goldens live in.
+const GOLDENS: &str = "crates/atune_core/tests/goldens";
+
+/// The command that regenerates the golden, for the page to cite.
+const BLESS: &str = "ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens";
+
+/// Generates the journal-format reference page.
+#[derive(Debug)]
+pub struct JournalFormat;
+
+impl GeneratedDoc for JournalFormat {
+    fn path(&self) -> &'static str {
+        "docs/reference/journal-format.md"
+    }
+
+    fn label(&self) -> &'static str {
+        "journal"
+    }
+
+    fn render(&self) -> Result<String> {
+        let source = std::fs::read_to_string(repo_root().join(SOURCE))
+            .map_err(|io| Error::io(SOURCE, io))?;
+        let parsed = SourceFile {
+            path: SOURCE.to_owned(),
+            file: syn::parse_file(&source).map_err(|error| {
+                Error::unclassifiable(GENERATOR, format!("{SOURCE} does not parse: {error}"))
+            })?,
+        };
+        let items = rust_source::items(&parsed.file);
+        let version = format_version(&items)?;
+        let operations = operations(&items)?;
+
+        let mut out = String::new();
+        render_envelope(&mut out, &items, version)?;
+        render_operations(&mut out, &operations);
+        render_floats(&mut out, &parsed)?;
+        render_golden(&mut out, version, &operations)?;
+        Ok(out)
+    }
+}
+
+/// One `Op` variant: its wire tag, its payload and its documentation.
+struct Operation {
+    /// The Rust variant name.
+    variant: String,
+    /// The `kind` the writer puts on the line.
+    tag: String,
+    /// The named fields, in declaration order, with their doc summaries.
+    fields: Vec<(String, Option<String>)>,
+    /// The variant's doc comment, as paragraphs.
+    documentation: Vec<String>,
+}
+
+/// The `FORMAT_VERSION` the code writes.
+fn format_version(items: &[&Item]) -> Result<u64> {
+    let value = items
+        .iter()
+        .find_map(|item| match item {
+            Item::Const(declaration) if declaration.ident == "FORMAT_VERSION" => {
+                Some(declaration.expr.as_ref())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "{SOURCE} declares no `FORMAT_VERSION`, so the page has no version to state"
+                ),
+            )
+        })?;
+    match value {
+        Expr::Lit(ExprLit {
+            lit: Lit::Int(number),
+            ..
+        }) => number.base10_parse::<u64>().map_err(|error| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("`FORMAT_VERSION` in {SOURCE} is not a plain integer: {error}"),
+            )
+        }),
+        _ => Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "`FORMAT_VERSION` in {SOURCE} is not an integer literal; the page will not guess at the on-disk version"
+            ),
+        )),
+    }
+}
+
+/// Writes the two line shapes and their common envelope.
+fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()> {
+    let header = named_struct(items, "Header")?;
+    let record = named_struct(items, "OpRecord")?;
+
+    let _ = writeln!(out, "## The file\n");
+    let _ = writeln!(
+        out,
+        "A journal is [JSON Lines](https://jsonlines.org): one JSON object per line, appended and \
+         never rewritten. The first line is a **header**; every line after it is one **operation**. \
+         Both carry a `record` field naming which they are, so `head -1` identifies a file and \
+         `grep` finds a record kind in it without a parser.\n"
+    );
+    let _ = writeln!(
+        out,
+        "This build writes **format version {version}** (`FORMAT_VERSION` in `{SOURCE}`). A journal \
+         whose header names a *higher* version is refused rather than guessed at; a lower one still \
+         opens.\n"
+    );
+
+    let _ = writeln!(out, "### The header line\n");
+    let _ = writeln!(out, "`\"record\": \"header\"`, then:\n");
+    render_fields(out, &header.fields)?;
+
+    let _ = writeln!(out, "### An operation line\n");
+    let _ = writeln!(out, "`\"record\": \"op\"`, then:\n");
+    render_fields(out, &record.fields)?;
+    Ok(())
+}
+
+/// Writes one struct's fields as a definition list of code spans.
+fn render_fields(out: &mut String, fields: &Fields) -> Result<()> {
+    for field in fields {
+        let Some(name) = field.ident.as_ref() else {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!("a record in {SOURCE} has an unnamed field, which has no wire name"),
+            ));
+        };
+        let summary = rust_source::doc_summary(GENERATOR, &field.attrs)?.ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("`{name}` in {SOURCE} has no doc comment, so the page cannot describe it"),
+            )
+        })?;
+        let _ = writeln!(out, "- `{name}` — {summary}");
+    }
+    out.push('\n');
+    Ok(())
+}
+
+/// Writes the operation catalogue.
+fn render_operations(out: &mut String, operations: &[Operation]) {
+    let _ = writeln!(out, "## The operations\n");
+    let _ = writeln!(
+        out,
+        "There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is \
+         that method's name — so `grep '\"kind\":\"transition\"'` is a complete audit of a study's \
+         state machine. {} of them:\n",
+        operations.len()
+    );
+    for operation in operations {
+        let _ = writeln!(out, "### `\"kind\": \"{}\"`\n", operation.tag);
+        for paragraph in &operation.documentation {
+            let _ = writeln!(out, "{paragraph}\n");
+        }
+        let _ = writeln!(out, "`Op::{}`. Fields:\n", operation.variant);
+        for (name, summary) in &operation.fields {
+            match summary {
+                Some(summary) => {
+                    let _ = writeln!(out, "- `{name}` — {summary}");
+                }
+                None => {
+                    let _ = writeln!(out, "- `{name}`");
+                }
+            }
+        }
+        out.push('\n');
+    }
+}
+
+/// Republishes the module's own explanation of the non-finite float encoding.
+fn render_floats(out: &mut String, parsed: &SourceFile) -> Result<()> {
+    const WANTED: &str = "Why the floats are special";
+    let documentation = rust_source::doc_lines(&parsed.file.attrs);
+    let (_, body) = markdown::sections(&documentation)
+        .into_iter()
+        .find(|(title, _)| title == WANTED)
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "{SOURCE} no longer documents a `# {WANTED}` section; the float encoding is \
+                     part of the format and the page publishes that section verbatim"
+                ),
+            )
+        })?;
+    let body = markdown::resolve_reference_links(&body);
+    let body = markdown::strip_intra_doc_links(GENERATOR, &body)?;
+    let _ = writeln!(out, "## {WANTED}\n");
+    let _ = writeln!(out, "{}\n", markdown::demote_headings(body.trim()));
+    Ok(())
+}
+
+/// Quotes the committed byte golden, and checks it against the types above.
+fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Result<()> {
+    let path = format!("{GOLDENS}/journal_full_study_v{version}.jsonl");
+    let golden =
+        std::fs::read_to_string(repo_root().join(&path)).map_err(|io| Error::io(&path, io))?;
+    let lines: Vec<&str> = golden.lines().collect();
+
+    let header = lines.first().ok_or_else(|| {
+        Error::unclassifiable(
+            GENERATOR,
+            format!("{path} is empty, so it is not a journal"),
+        )
+    })?;
+    let declared = field_of(header, "format").ok_or_else(|| {
+        Error::unclassifiable(
+            GENERATOR,
+            format!("{path}'s first line carries no `format`, so it is not a header"),
+        )
+    })?;
+    if declared != version.to_string() {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "{path} is a format-{declared} journal but the code writes format {version}; the \
+                 worked example on a format-{version} page must be a format-{version} file — \
+                 regenerate it with `{BLESS}`"
+            ),
+        ));
+    }
+    for (number, line) in lines.iter().enumerate().skip(1) {
+        let kind = operation_kind(line).ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{path} line {} carries no operation `kind`", number + 1),
+            )
+        })?;
+        if !operations.iter().any(|operation| operation.tag == kind) {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "{path} line {} is a `\"{kind}\"` record, which `Op` does not declare; the \
+                     page would show an example it cannot explain",
+                    number + 1
+                ),
+            ));
+        }
+    }
+
+    let _ = writeln!(out, "## A whole study, byte for byte\n");
+    let _ = writeln!(
+        out,
+        "`{path}` — the journal of a {}-trial study, committed and compared byte for byte by \
+         `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study \
+         that produced it. Regenerate it deliberately with `{BLESS}`; the only field normalised is \
+         the writer's `atune` version, which would otherwise force a regeneration on every release.\n",
+        lines
+            .iter()
+            .filter(|line| operation_kind(line).as_deref() == Some("create-trial"))
+            .count()
+    );
+    let _ = writeln!(out, "```json title=\"{path}\"");
+    for line in &lines {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "```\n");
+    Ok(())
+}
+
+/// The value of a top-level JSON field, as written.
+///
+/// A deliberate substring read rather than a JSON parse: the page quotes the file's
+/// *bytes*, so what matters is what the bytes say, and pulling in a JSON parser to
+/// read two fields would let the generator disagree with the file it publishes.
+fn field_of(line: &str, field: &str) -> Option<String> {
+    let at = line.find(&format!("\"{field}\":"))? + field.len() + 3;
+    let rest = &line[at..];
+    let end = rest
+        .find([',', '}'])
+        .unwrap_or_else(|| rest.len().saturating_sub(1));
+    Some(rest[..end].trim_matches('"').to_owned())
+}
+
+/// The `kind` of an operation line.
+///
+/// Anchored on `"op":{"kind":` rather than on `"kind":` alone: a `put-state`
+/// record's *blob* carries a `kind` of its own (`"tpe"`, a sampler's state), and a
+/// looser read would report the blob's kind as the record's.
+fn operation_kind(line: &str) -> Option<String> {
+    const ANCHOR: &str = "\"op\":{\"kind\":\"";
+    let at = line.find(ANCHOR)? + ANCHOR.len();
+    let rest = &line[at..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+/// The `Op` variants, in declaration order, with their wire tags.
+fn operations(items: &[&Item]) -> Result<Vec<Operation>> {
+    let declaration = items
+        .iter()
+        .find_map(|item| match item {
+            Item::Enum(declaration) if declaration.ident == "Op" => Some(declaration),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{SOURCE} declares no `enum Op`, so the operation catalogue has no source"),
+            )
+        })?;
+    require_serde(declaration, "kind")?;
+
+    let mut operations = Vec::with_capacity(declaration.variants.len());
+    for variant in &declaration.variants {
+        let mut fields = Vec::new();
+        for field in &variant.fields {
+            let Some(name) = field.ident.as_ref() else {
+                return Err(Error::unclassifiable(
+                    GENERATOR,
+                    format!(
+                        "`Op::{}` in {SOURCE} has an unnamed field, which has no wire name",
+                        variant.ident
+                    ),
+                ));
+            };
+            fields.push((
+                name.to_string(),
+                rust_source::doc_summary(GENERATOR, &field.attrs)?,
+            ));
+        }
+        let documentation = rust_source::doc_paragraphs(GENERATOR, &variant.attrs)?;
+        if documentation.is_empty() {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "`Op::{}` in {SOURCE} has no doc comment, so the page cannot say what the \
+                     record means",
+                    variant.ident
+                ),
+            ));
+        }
+        operations.push(Operation {
+            variant: variant.ident.to_string(),
+            tag: kebab_case(&variant.ident.to_string()),
+            fields,
+            documentation,
+        });
+    }
+    Ok(operations)
+}
+
+/// The struct `name`, which must have named fields.
+fn named_struct<'a>(items: &[&'a Item], name: &str) -> Result<&'a ItemStruct> {
+    items
+        .iter()
+        .find_map(|item| match *item {
+            Item::Struct(declaration) if declaration.ident == name => Some(declaration),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{SOURCE} declares no `struct {name}`, which the page documents"),
+            )
+        })
+}
+
+/// Requires the enum to be internally tagged on `tag`, and kebab-cased.
+///
+/// The generator derives every wire name from these two attributes. If they change,
+/// the derived names would be wrong in a way no reader could detect, so the run
+/// stops instead.
+fn require_serde(declaration: &ItemEnum, tag: &str) -> Result<()> {
+    let attributes = serde_arguments(&declaration.attrs);
+    let tagged = attributes
+        .iter()
+        .any(|argument| argument == &format!("tag = \"{tag}\""));
+    let kebab = attributes
+        .iter()
+        .any(|argument| argument == "rename_all = \"kebab-case\"");
+    if tagged && kebab {
+        return Ok(());
+    }
+    Err(Error::unclassifiable(
+        GENERATOR,
+        format!(
+            "`enum {}` in {SOURCE} is no longer `#[serde(tag = \"{tag}\", rename_all = \
+             \"kebab-case\")]` (found: {:?}); the wire names on the page are derived from those \
+             two attributes and would now be wrong",
+            declaration.ident, attributes
+        ),
+    ))
+}
+
+/// The arguments of every `#[serde(…)]` attribute on an item, as written.
+fn serde_arguments(attrs: &[Attribute]) -> Vec<String> {
+    let mut arguments = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+        let Ok(list) = attr
+            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        else {
+            continue;
+        };
+        for meta in list {
+            match &meta {
+                Meta::NameValue(pair) => {
+                    let path = pair
+                        .path
+                        .segments
+                        .last()
+                        .map_or_else(String::new, |last| last.ident.to_string());
+                    if let Expr::Lit(ExprLit {
+                        lit: Lit::Str(value),
+                        ..
+                    }) = &pair.value
+                    {
+                        arguments.push(format!("{path} = \"{}\"", value.value()));
+                    }
+                }
+                other => arguments.push(
+                    other
+                        .path()
+                        .segments
+                        .last()
+                        .map_or_else(String::new, |last| last.ident.to_string()),
+                ),
+            }
+        }
+    }
+    arguments
+}
+
+/// Serde's `rename_all = "kebab-case"` applied to a variant name.
+fn kebab_case(variant: &str) -> String {
+    let mut out = String::with_capacity(variant.len() + 2);
+    for (index, character) in variant.char_indices() {
+        if character.is_ascii_uppercase() {
+            if index != 0 {
+                out.push('-');
+            }
+            out.push(character.to_ascii_lowercase());
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests may panic"
+)]
+mod tests {
+    use super::{JournalFormat, field_of, kebab_case, operation_kind};
+    use crate::generated_doc::GeneratedDoc;
+
+    #[test]
+    fn the_wire_tags_are_serdes_own_spelling() {
+        assert_eq!(kebab_case("CreateStudy"), "create-study");
+        assert_eq!(kebab_case("ParamsBatch"), "params-batch");
+        assert_eq!(kebab_case("Report"), "report");
+    }
+
+    #[test]
+    fn a_blobs_kind_is_never_read_as_the_records_kind() {
+        // The one line of the golden that carries two `kind` fields.
+        let line = r#"{"record":"op","seq":1,"op":{"kind":"put-state","blob":{"kind":"tpe"}}}"#;
+        assert_eq!(operation_kind(line).unwrap(), "put-state");
+    }
+
+    #[test]
+    fn a_header_field_is_read_as_written() {
+        let line = r#"{"record":"header","format":2,"atune":"0.0.0-GOLDEN","created_by":0}"#;
+        assert_eq!(field_of(line, "format").unwrap(), "2");
+        assert_eq!(field_of(line, "atune").unwrap(), "0.0.0-GOLDEN");
+    }
+
+    #[test]
+    fn the_page_documents_every_operation_and_quotes_the_golden() {
+        let rendered = JournalFormat.render().unwrap();
+        for tag in [
+            "create-study",
+            "create-trial",
+            "transition",
+            "params-batch",
+            "report",
+            "set-values",
+            "set-error",
+            "heartbeat",
+            "put-state",
+        ] {
+            assert!(
+                rendered.contains(&format!("### `\"kind\": \"{tag}\"`")),
+                "{tag} missing"
+            );
+        }
+        assert!(rendered.contains("\"record\":\"header\""), "the golden");
+        assert!(rendered.contains("\"Infinity\""), "the non-finite floats");
+    }
+}

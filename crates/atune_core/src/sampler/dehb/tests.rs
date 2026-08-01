@@ -5,7 +5,6 @@
 //! population flow, the validity of every generated configuration, the state
 //! round-trip through the seam, single-worker determinism, and the
 //! degenerate cases.
-
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

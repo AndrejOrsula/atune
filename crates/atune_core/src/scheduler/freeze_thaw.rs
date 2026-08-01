@@ -3,8 +3,8 @@
 //!
 //! [`FreezeThaw`] is the **first built-in scheduler that emits
 //! [`Decision::Pause`] and [`Command::ResumeTrial`]**. Every other scheduler
-//! either prunes (
-//! [`AshaPruner`](super::AshaPruner)/[`MedianPruner`](super::MedianPruner)/[`HyperbandPruner`](super::HyperbandPruner)),
+//! either prunes
+//! ([`AshaPruner`](super::AshaPruner)/[`MedianPruner`](super::MedianPruner)/[`HyperbandPruner`](super::HyperbandPruner)),
 //! forks ([`Pbt`](super::Pbt)) or never acts ([`NopScheduler`](super::NopScheduler)).
 //! The pause/resume machinery — [`Decision::Pause`] transitioning a trial to
 //! [`Paused`](crate::trial::TrialState::Paused) (resumable, keeps its checkpoint
@@ -27,6 +27,7 @@
 //! fitted by an in-house Levenberg–Marquardt least squares
 //! ([`fit_pow3`]) — a small dense 3-parameter solve, no `faer`, no learned/PFN
 //! surrogate — so the whole scheduler stays wasm-clean and lives in `atune_core`
+//! without a heavy dependency.
 //!
 //! # Direction is handled by negation, so one fit serves both
 //!
@@ -93,7 +94,6 @@
 //! reads depends on completion order, so — like every history-dependent scheduler
 //! — a freeze-thaw study is **replayable, not
 //! pre-determined**.
-
 use super::rung::is_promotable;
 use super::{Command, Decision, Scheduler, SchedulerState};
 use crate::error::Result;
@@ -123,8 +123,8 @@ pub const DEFAULT_FREEZE_FACTOR: u32 = 2;
 /// The default acquisition exploration coefficient `κ` in `ĉ + κ·σ̂`.
 ///
 /// One residual standard deviation of optimism — the UCB member of the
-/// MFPI/UCB family the resume rule is drawn from.
-/// Larger `κ` thaws more uncertain trials; `0` thaws purely by predicted
+/// MFPI/UCB family the resume rule is drawn from. Larger `κ` thaws more
+/// uncertain trials; `0` thaws purely by predicted
 /// asymptote.
 pub const DEFAULT_KAPPA: f64 = 1.0;
 
@@ -221,7 +221,7 @@ impl Pow3Fit {
 /// exponent below [`MIN_ALPHA`], or an asymptote more than [`REMAINING_FACTOR`]×
 /// the observed range above the data) — so a caller that cannot model a curve, or
 /// that can only mirage one, declines to act on it rather than inventing a number
-/// — this is the fail-safe that keeps a still
+/// This is the fail-safe that keeps a still
 /// rising trial's inflated projection from freezing a genuinely-better plateaued
 /// one. `a` and `α` are kept strictly positive throughout.
 #[must_use]
@@ -365,7 +365,7 @@ fn sum_of_squares(points: &[(f64, f64)], a: f64, alpha: f64, c: f64) -> f64 {
 /// Solves the 3×3 system `matrix · x = rhs` by Cramer's rule, or `None` if the
 /// matrix is (numerically) singular.
 ///
-/// A tiny hand solve keeps the whole fit `faer`-free and wasm-clean
+/// A tiny hand solve keeps the whole fit `faer`-free and wasm-clean.
 fn solve3(matrix: [[f64; 3]; 3], rhs: [f64; 3]) -> Option<[f64; 3]> {
     let det = det3(matrix);
     if !det.is_finite() || det.abs() < 1e-18 {

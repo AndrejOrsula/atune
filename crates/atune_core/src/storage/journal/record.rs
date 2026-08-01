@@ -29,8 +29,7 @@ use std::collections::BTreeMap;
 /// The journal format version this build writes.
 ///
 /// Bumping it is a breaking change to the on-disk format; a journal whose
-/// entry; a journal whose header carries a *higher*
-/// version is refused rather than guessed at.
+/// header carries a *higher* version is refused rather than guessed at.
 ///
 /// # Version history
 ///

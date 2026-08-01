@@ -20,7 +20,6 @@
 //! both `atune`'s evaluator and Optuna's `PedAnovaImportanceEvaluator` on the
 //! *same* trials and asserts agreement. It is skipped (with a notice) when
 //! Optuna is not importable, exactly like the export round-trip.
-
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

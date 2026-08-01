@@ -4,7 +4,6 @@
 //! the shape Optuna's journal reader expects. They are the load-bearing half of
 //! the export: get these wrong and Optuna either refuses the file or shows the
 //! wrong numbers.
-
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::Direction;
 use atune_core::trial::TrialState;

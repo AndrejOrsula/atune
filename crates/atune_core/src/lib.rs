@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! Core model, traits and reference implementations for `atune`, a Rust-native
 //! hyperparameter optimization framework built for reinforcement learning.
 //!
@@ -46,8 +47,9 @@
 //!
 //! # Determinism
 //!
-//! Three promises, kept by construction: seed
-//! derivation is a stable, golden-tested pure function ([`seed::seed_for`]);
+//! Three promises, kept by construction (the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)):
+//! seed derivation is a stable, golden-tested pure function ([`seed::seed_for`]);
 //! the parameters of trial *n* under a stateless sampler depend only on
 //! `(study seed, n, space)`; and the RNG algorithm is pinned to `ChaCha8Rng`.
 //! Iteration orders are stable everywhere — [`Assignment`](space::Assignment)

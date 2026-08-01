@@ -11,13 +11,13 @@
 //!   the top `1/η` of the values that have reached a rung so far;
 //! - the storage-free, deterministic bracket assignment [`bracket_of`], the
 //!   `crc32(study, trial) mod n_brackets` trick that lets Hyperband place a
-//!  trial in a bracket without any shared state (
+//!   trial in a bracket without any shared state.
 //!
 //! # The rung table is *derived*, never a side-table of attr-string hacks
 //!
 //! Optuna records each trial's rung membership as `system_attrs` strings
-//! (`completed_rung_3 → 0.71`); `atune` does not.
-//! The frozen [`Scheduler::on_report`](super::Scheduler::on_report) seam
+//! (`completed_rung_3 → 0.71`); `atune` does not. The frozen
+//! [`Scheduler::on_report`](super::Scheduler::on_report) seam
 //! hands a [`StudyView`] — a read model of every trial and its typed
 //! intermediate reports — and *nothing else* (no storage handle). So a rung's
 //! occupants are recovered from that typed history with [`competitors_at_rung`]
@@ -29,7 +29,6 @@
 //! *store* it (round-trips through a [`StateBlob`](crate::storage::StateBlob) on
 //! [`Scope::Scheduler`](crate::storage::Scope::Scheduler)) — see
 //! [`AshaPruner::rung_table`](super::AshaPruner::rung_table).
-
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
 use crate::study::{Direction, StudyView};
@@ -379,8 +378,8 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 /// Which Hyperband bracket a trial belongs to — deterministic, storage-free.
 ///
 /// `crc32(study ‖ trial_number) mod n_brackets`, where the input is the 16 bytes
-/// of the study id followed by the trial number, each big-endian.
-/// Because it is a pure function of identifiers
+/// of the study id followed by the trial number, each big-endian. Because it
+/// is a pure function of identifiers
 /// every worker already has, no bracket-assignment state is shared or persisted:
 /// two processes place the same trial in the same bracket by computing, not by
 /// coordinating. `n_brackets <= 1` collapses to the single bracket `0`.

@@ -1,12 +1,11 @@
 # atune_bench
 
-The **sampler-quality gate**: a self-contained benchmark oracle plus a
-kurobako solver adapter. Internal tooling (`publish = false`), not part of the
-public API.
+Where atune's algorithms are held to a number. Internal tooling
+(`publish = false`), not part of the public API.
 
-It has two faces over one shared engine (the `harness` module, which drives the
-real `atune_core` samplers at the sampler seam — nothing here re-implements a
-sampler):
+It has three faces over one shared engine (the `harness` module, which drives the
+real samplers and schedulers at their own seams — nothing here re-implements
+one):
 
 ## 1. The self-contained oracle (runs in the normal test gate)
 
@@ -52,7 +51,31 @@ ATUNE_BENCH_BLESS=1 cargo test -p atune_bench --test regression
 
 Review the diff; that file is the record of the sampler's quality.
 
-## 2. The kurobako solver adapter (`atune-solver`)
+## 2. One oracle per algorithm (also in the normal test gate)
+
+The ordering gate above covers `Random`/`Sobol`/`Tpe` and deliberately nothing
+else. Every algorithm added after it brought its own oracle instead of being
+folded in, because "TPE beats Random on a bowl" cannot say whether a *scheduler*
+prunes the right trials or whether a **cost-aware** sampler is actually using the
+cost:
+
+`tests/scheduler_oracle.rs`, `pbt_oracle.rs`, `dehb_oracle.rs`,
+`cmaes_oracle.rs`, `nsga2_oracle.rs`, `fanova_oracle.rs`, `online_oracle.rs`,
+`freeze_thaw_oracle.rs`, `gp_oracle.rs`, `pb2_oracle.rs` and `carbs_oracle.rs`,
+over the problem families in `src/synthetic.rs` and `src/problem.rs`.
+
+Two rules they share, and they are the point of the file count:
+
+- **An exact assertion wherever one exists.** The scheduler oracle asserts the
+  precise pruned set and the budget saved, not a summary statistic — a weakened
+  scheduler fails it.
+- **An honest ablation, contrasted against the arm that has the feature turned
+  off**, on a problem chosen to punish its absence — and each one is
+  *bite-checked*: crippling the mechanism must collapse the two arms together.
+  An advantage that appears on every problem is a bug in the oracle, so where the
+  advantage genuinely vanishes the test says so instead of hiding it.
+
+## 3. The kurobako solver adapter (`atune-solver`)
 
 `atune-solver` speaks [kurobako](https://github.com/optuna/kurobako)'s
 newline-delimited JSON *solver* protocol on stdin/stdout, so Optuna's kurobako
@@ -201,3 +224,13 @@ $ cat result.json | kurobako report
 
 Swap `"$ACKLEY"` for `"$LN_ACKLEY"` or `"$SPHERE"` for the log-uniform and
 discrete runs; `kurobako problem zdt 1` is the multi-objective refusal.
+
+## The published benchmark suite
+
+The single-solver invocation above is the adapter's own smoke test. The *full*
+matrix — every atune arm against an Optuna reference arm on the same problems,
+budget and seeds, distilled into the published benchmark page — lives in
+[`bench/`](bench/README.md), with its own README, its reproduction script, and
+the committed `summary.json` / `RESULTS.md` / `benchmark.html` of the last run.
+Nothing in `bench/` is compiled by any crate or run by CI; it produces an
+artifact, on demand, from the binary this crate builds.

@@ -14,7 +14,6 @@
 //! golden-tested. It contains the study summary, the best trial and its
 //! parameters, a trials table, an optimization-history chart and a per-parameter
 //! scatter — the charts as inline SVG, so the file stands alone.
-
 use core::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};

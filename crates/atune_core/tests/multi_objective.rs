@@ -143,7 +143,7 @@ fn a_multi_objective_study_reports_a_pareto_front() {
 /// while random search scatters, and a scattered sample's *staircase* covers
 /// more area than a converging population's until the population has actually
 /// arrived. A genetic algorithm needs generations; twenty is not enough, forty
-/// is. This mirrors the DEHB finding that full-budget TPE
+/// is. This mirrors the DEHB finding (`earlier design notes`) that full-budget TPE
 /// beats DEHB on cheap synthetic surfaces — the honest result is recorded rather
 /// than replaced with a friendlier benchmark, and the gate asserts the property
 /// that *is* robust at gate-sized budgets.

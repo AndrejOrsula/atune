@@ -46,7 +46,6 @@
 //!
 //! Everything skipped is **counted** in the returned [`ImportReport`] with a
 //! human-readable note; import never fails on a lossy entry:
-//!
 //! - **Timestamps are import-time.** Optuna's `datetime_start` /
 //!   `datetime_complete` are not settable through the `Storage` seam
 //!   (`create_trial` stamps its own clock), so an imported trial carries the
@@ -76,7 +75,6 @@
 //! tokens — **only outside JSON strings** — to quoted sentinels before parsing
 //! and maps them back when reading a numeric field, so a diverged `NaN`/`±inf`
 //! objective value survives an atune → export → import round trip verbatim.
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -876,7 +874,7 @@ fn is_boolean_choices(choices: &[Value]) -> bool {
     matches!(choices, [Value::Bool(false), Value::Bool(true)])
 }
 
-/// A categorical choice as an atune label. atune categoricals are by label
+/// A categorical choice as an atune label. atune categoricals are by label,
 /// so a JSON scalar maps to its text; a
 /// non-scalar choice (array/object) is refused, naming why.
 fn scalar_label(choice: &Value) -> core::result::Result<String, String> {

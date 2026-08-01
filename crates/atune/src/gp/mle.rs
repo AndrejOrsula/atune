@@ -44,11 +44,10 @@
 //! (fixed max-iters, so reproducible). The starts come from a
 //! [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) keyed on the trial seed through
 //! [`seed_for_name`] — the same discipline the acquisition search uses, never
-//! ambient entropy, as required by the determinism contract. **The
+//! ambient entropy. **The
 //! median-heuristic point is always one of the starts**, and its LML is taken as
 //! the floor of the search, so the fit can never return a *worse* LML than the closed-form
 //! heuristic — an exact monotonic guarantee, tested.
-
 use super::kernel::{euclidean_distance, matern52, matern52_dlengthscale};
 use super::linalg::Cholesky;
 use super::logei::HALF_LN_2PI;

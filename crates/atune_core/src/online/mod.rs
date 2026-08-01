@@ -1,5 +1,5 @@
-//! In-loop online tuning — a real-time hyperparameter tuner that lives *inside*
-//! one training run.
+//! In-loop online tuning — a real-time hyperparameter tuner that lives
+//! *inside* one training run.
 //!
 //! This is the headline RL feature only a native tuner can offer: the ask/tell
 //! [`Study`](crate::study::Study) loop tunes *across* runs, but an
@@ -35,7 +35,7 @@
 //!
 //! - [`Mabc`] — the ULTHO-style clustered sliding-window UCB bandit over discrete
 //!   candidate values per cluster. The primary policy; the exact UCB rule is
-//!  pinned and golden-tested.
+//!   pinned and golden-tested.
 //! - [`PbtLite`] — a deterministic scalar-perturbation policy for *continuous*
 //!   knobs: periodic `×up`/`×down` explore steps, no forking, no RNG.
 //!
@@ -43,10 +43,12 @@
 //!
 //! Both policies are **deterministic by construction** — the UCB bandit needs no
 //! RNG at all, and PBT-lite's perturbation direction is a pure function of the
-//! reward stream — so a run is reproducible from its inputs alone
-//!; the module is `atune_core`, so it inherits
-//! the wasm floor and the safety rules: no `faer`, no `std::time`, no
-//! threads, and no allocation on the hot path.
+//! reward stream — so a run is reproducible from its inputs alone (the
+//! [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+//! The module is `atune_core`, so it inherits the wasm floor and the ground
+//! rules: no `faer`, no `std::time`, no threads, and no allocation on the hot
+//! path.
 //!
 //! # Still a replayable study
 //!
@@ -58,12 +60,11 @@
 //!
 //! # The oniro seam
 //!
-//! oniro consumes the tuner through a per-round callback, and atune stays
-//! oniro-agnostic, so
+//! oniro consumes the tuner through a per-round callback (the integration
+//! shape) — atune stays oniro-agnostic, so
 //! that integration is author-gated. [`drive_round`](OnlineTuner::drive_round) is
 //! the oniro-free shape of that callback: suggest → run one round → observe. The
 //! honest ablation lives in `atune_bench`.
-
 mod bandit;
 mod pbt;
 
@@ -78,8 +79,8 @@ pub const DEFAULT_WINDOW: u32 = 32;
 /// The default UCB exploration constant `c` (the classic UCB1 value `√2`).
 pub const DEFAULT_EXPLORATION: f64 = std::f64::consts::SQRT_2;
 
-/// The largest [`Mabc`] window accepted — bounds the ring-buffer allocation so a
-/// user-supplied window can never size an unbounded allocation.
+/// The largest [`Mabc`] window accepted — bounds the ring-buffer allocation so
+/// a user-supplied window can never size an unbounded allocation.
 pub const MAX_WINDOW: u32 = 1 << 20;
 
 /// The default PBT-lite *explore up* factor.
@@ -103,8 +104,8 @@ pub(crate) const fn direction_sign(direction: Direction) -> f64 {
     }
 }
 
-/// The ULTHO-style clustered UCB policy: a sliding-window UCB1 bandit over each
-/// cluster's discrete candidate values.
+/// The ULTHO-style clustered UCB policy: a sliding-window UCB1 bandit over
+/// each cluster's discrete candidate values.
 ///
 /// Build one with [`Mabc::ucb`] and hand it to
 /// [`OnlineTunerBuilder::policy`]. The exact selection rule is pinned by the
@@ -142,7 +143,8 @@ impl Mabc {
     }
 }
 
-/// The deterministic PBT-lite scalar-perturbation policy for continuous knobs
+/// The deterministic PBT-lite scalar-perturbation policy for continuous
+/// knobs.
 ///
 /// Build one with [`PbtLite::new`] and hand it to
 /// [`OnlineTunerBuilder::policy`]. Each cluster's declared values define the
@@ -347,8 +349,8 @@ impl OnlineTuner {
 
     /// Runs one round through the tuner: suggest, evaluate, observe.
     ///
-    /// The oniro-free shape of the per-round callback seam
-    /// `run` receives the round's
+    /// The oniro-free shape of the per-round callback seam: `run` receives the
+    /// round's
     /// [`Choice`] and returns the round's return, which is then observed. Exactly
     /// equivalent to a manual `suggest`/`observe` pair, but it keeps the borrow
     /// scoping correct for you.

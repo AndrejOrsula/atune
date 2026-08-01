@@ -1,7 +1,9 @@
 //! The Python exception hierarchy and the `atune_facade::Error` → `PyErr` map.
 //!
-//! `atune.Pruned` is the sentinel a pruning
-//! scheduler raises through `trial.report`. `Paused` is its resumable sibling,
+//! `atune.Pruned` is the sentinel a pruning scheduler raises through
+//! `trial.report` (see [Prune and
+//! schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
+//! `Paused` is its resumable sibling,
 //! and both derive from a single base `AtuneError` so a caller can `except
 //! atune.AtuneError` and catch everything the framework raises.
 
@@ -19,7 +21,7 @@ create_exception!(
     atune,
     Pruned,
     AtuneError,
-    "Raised when a scheduler prunes the running trial."
+    "Raised when a scheduler prunes the running trial. See [Prune and schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)."
 );
 create_exception!(
     atune,
@@ -34,8 +36,8 @@ create_exception!(
 /// The two `?`-able sentinels keep their identity across the FFI — a pruned
 /// trial raises [`Pruned`], a paused one [`Paused`] — and every other error
 /// becomes an [`AtuneError`] carrying the core message verbatim, so no failure
-/// mode is silently flattened (the "subtly
-/// lossy translation" failure mode).
+/// mode is silently flattened (the "subtly lossy translation" failure
+/// mode).
 #[allow(
     clippy::needless_pass_by_value,
     reason = "used as a `map_err` fn, which passes the error by value"

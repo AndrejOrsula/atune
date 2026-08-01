@@ -4,7 +4,7 @@
 //!
 //! The journal exists so that *N* workers can tune one study by pointing at one
 //! file on a shared filesystem, with no database, no server and no coordinator
-//! needed. This section is the operator's guide to
+//! This section is the operator's guide to
 //! running that on a cluster and recovering it when a node dies. The knobs it
 //! refers to are all on [`JournalOptions`]; the failure behaviour it describes
 //! is proven by the integration tests in `crates/atune_core/tests/journal_*.rs`.
@@ -111,7 +111,6 @@
 //! environment variable. If that passes, the journal's assumptions hold on your
 //! mount; if it does not, prefer a single-host backend (sqlite) or the
 //! remote backend over a shared-fs journal there.
-
 mod lock;
 mod log;
 mod record;
@@ -272,7 +271,7 @@ impl JournalOptions {
     /// The interval workers heartbeat at.
     ///
     /// Fail-over's grace period is twice this unless
-    /// [`stale_after_millis`](Self::stale_after_millis) overrides it
+    /// [`stale_after_millis`](Self::stale_after_millis) overrides it.
     #[must_use]
     pub const fn heartbeat_interval_millis(mut self, millis: u64) -> Self {
         self.heartbeat_interval_millis = millis;
@@ -328,7 +327,8 @@ struct Inner {
 /// A study in one append-only file: `grep`-able, resumable, and shared between
 /// processes with no server.
 ///
-/// This is the flagship backend. A journal is
+/// This is the flagship backend ([the four
+/// backends](https://andrejorsula.github.io/atune/latest/concepts/storage/)). A journal is
 /// **JSON Lines**: a versioned header record, then exactly one record per
 /// mutation, appended and never rewritten. That single design choice buys all
 /// of:

@@ -42,7 +42,6 @@
 //! Every produced value goes through [`Distribution::from_unit`], so it is
 //! always in its declared support, for every kind including log-scaled and
 //! stepped.
-
 use crate::error::Result;
 use crate::sampler::Random;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};

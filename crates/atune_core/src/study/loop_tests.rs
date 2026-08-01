@@ -1,8 +1,8 @@
 //! Behavioural tests for the study loop.
 //!
 //! Each test pins one invariant of the study loop; the doc comment on each
-//! says which.
-
+//! the doc comment on each says
+//! which.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,

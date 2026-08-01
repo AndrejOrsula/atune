@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is the explicit fix for Optuna's `f64` union, in which a boolean and
 /// the integer `1` are the same stored value and `True == 1` collapses
-/// categorical choices. Here a
+/// categorical choices ([the four kinds of
+/// parameter](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)). Here a
 /// [`ParamValue::Bool`] never compares equal to a [`ParamValue::I64`], and
 /// round-tripping through storage cannot change a parameter's type.
 ///

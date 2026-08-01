@@ -20,8 +20,8 @@
 //! # The write-path
 //!
 //! [`seed_study`] mirrors the raw [`Storage`] sequence the Optuna importer uses
-//! to replay a completed trial (`optuna_compat::import`):
-//! `create_trial` → `write_params` →
+//! to replay a completed trial (`optuna_compat::import`): `create_trial` →
+//! `write_params` →
 //! `report` (the intermediate curve) → `set_values` → `try_transition`
 //! (`Waiting → Running → Complete`). It never routes through `ask`/`tell`,
 //! which would re-sample the parameters and discard the ones the prior study
@@ -38,7 +38,7 @@
 //!   seeded.
 //! - **Stable order.** Trials are seeded in prior-trial-**number** order
 //!   (`completed()` iterates the view's number-keyed `BTreeMap`), so the seeded
-//!   study is replayable and seeding twice yields identical storage state
+//!   study is replayable and seeding twice yields identical storage state.
 //! - **Faithful values.** Each trial's parameters, the distribution each was
 //!   drawn from, its intermediate curve and its final objective vector are
 //!   carried verbatim; nothing is re-derived.

@@ -43,7 +43,6 @@
 //! [`Instant`](std::time::Instant): it is a local duration, not a value shared
 //! between processes, and measuring it with a caller-supplied clock would let
 //! a frozen test clock hang a worker forever.
-
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;

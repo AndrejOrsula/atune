@@ -2,6 +2,8 @@
 //!
 //! The ICML-2023 finding — reinforcement-learning configurations *overfit their
 //! tuning seeds*, sometimes catastrophically — is a type here, not a footnote
+//! ([use a multi-seed evaluation
+//! protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
 //! A [`SeedProtocol`] turns one trial into a
 //! **fan of replicates**: the same configuration evaluated under *k* seeds. The
 //! per-seed values are stored as sub-results and never lost; the sampler sees
@@ -44,8 +46,9 @@
 //! # The seed formulas (the load-bearing determinism detail)
 //!
 //! Every replicate seed is a pure function of the study seed and the pairing,
-//! built from the frozen [`seed_for`] mixing function and inherits the guarantee
-//! of the determinism contract:
+//! built from the frozen [`seed_for`] mixing function so it inherits the
+//! [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/):
 //!
 //! | Pairing | Tune seed of replicate *j* | Test seed of replicate *j* |
 //! |---|---|---|
@@ -101,9 +104,8 @@ pub enum Pairing {
     /// Common random numbers: replicate *j* uses the **same** seed in every
     /// trial, so two configurations are compared under identical randomness.
     ///
-    /// This is the cheap-to-offer variance reduction the design calls out
-    /// The seed does not depend on the trial
-    /// number.
+    /// This is the cheap-to-offer variance reduction the RL protocol calls
+    /// out. The seed does not depend on the trial number.
     #[default]
     Paired,
     /// Every replicate of every trial draws a fresh seed: the trial number is
@@ -255,8 +257,7 @@ fn population_std(values: &[f64], mean: f64) -> f64 {
 ///
 /// The default is single-seed — `tune_seeds = 1`, no fan — so a study that
 /// never touches this type behaves exactly as it did before the protocol
-/// existed. See the [module
-/// documentation](self) for the seed formulas.
+/// existed. See the [module documentation](self) for the seed formulas.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SeedProtocol {
     /// The fan width `k`: how many tune seeds each trial is evaluated under.

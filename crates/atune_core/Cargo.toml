@@ -13,15 +13,18 @@ categories.workspace = true
 
 [features]
 default = ["system"]
-# OS facilities: the system clock and thread-parallel `optimize` (and, later,
-# filesystem-backed storage). NOT called `std` on purpose — this crate always
-# links `std`; what this flag gates is the *operating system* surface that
-# `wasm32-unknown-unknown` does not have. The wasm gate is
+# OS facilities: the system clock, thread-parallel `optimize` and the
+# filesystem-backed journal. NOT called `std` on purpose — this crate always links
+# `std`; what this flag gates is the *operating system* surface that
+# `wasm32-unknown-unknown` does not have. On a Unix host it also pulls `rustix`,
+# which gives the subprocess executor a safe process-group kill for the
+# `--timeout` path (no `unsafe`, no `pre_exec`); a non-Unix build and every
+# `--no-default-features` build, wasm included, never see it.
+# --
+# The wasm gate is
 # `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`.
-# `dep:rustix` is target-gated to Unix below, so enabling `system` pulls it in
-# only on a Unix host; a non-Unix `system` build and every `--no-default-features`
-# build (wasm included) never see it. rustix gives the executor a SAFE
-# process-group kill for the `--timeout` path (no `unsafe`, no `pre_exec`).
+# `dep:rustix` is target-gated to Unix below, which is what makes the sentence
+# above true.
 system = ["dep:rustix"]
 # Exports the storage conformance suite so other crates and out-of-tree
 # storage backends can run it against their own implementations.
@@ -44,3 +47,9 @@ rustix = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+# Build docs with every feature (notably `conformance`) so the feature-gated
+# storage conformance suite — the "write your own Storage" guide — appears.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

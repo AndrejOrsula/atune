@@ -6,7 +6,6 @@
 //! `RemoteStorage` accept loop — which never returns. The security posture is
 //! deliberate: no auth, no TLS; identity is the
 //! network's (tailscale / VPN / trusted LAN).
-
 use std::net::TcpListener;
 
 use crate::cli::ServeArgs;
@@ -40,7 +39,7 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
             "atune serve: WARNING — {local} is not a loopback address. This store is \
              UNAUTHENTICATED and UNENCRYPTED: anyone who can reach it can read and modify every \
              study. Only expose it on a network that supplies the transport identity atune does \
-             not — tailscale, a VPN, or a private LAN."
+             not — tailscale, a VPN, or a private LAN. See https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/"
         );
     }
 

@@ -1,4 +1,4 @@
-//! GP-EI — the in-house Gaussian-process sampler with log expected improvement.
+//! GP-EI — the in-house Gaussian-process sampler with the logEI mandate.
 //!
 //! GP-EI is the classical model-based optimizer: it fits a **Gaussian process**
 //! to the trials seen so far and proposes the point that maximizes an
@@ -79,7 +79,8 @@
 //! completed trials on every decision, and [`state`](Sampler::state) returns
 //! `None`. It is therefore **history-dependent** — what it samples depends on
 //! which trials have *completed* — so it does **not** get trial-number determinism
-//! under parallelism. It gets
+//! under parallelism (the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)). It gets
 //!
 //! - **single-worker + fixed seed → fully reproducible** (tested), and
 //! - **parallel → replayable, not pre-determined**.
@@ -387,9 +388,8 @@ impl Gp {
     /// the targets are the GP's targets verbatim, so the posterior is returned in
     /// the same units.
     ///
-    /// This is the "bypass the median heuristic" entry the exact posterior golden
-    /// pins, and the seam the fitted
-    /// hyperparameters plug into.
+    /// This is the "bypass the median heuristic" entry the exact posterior
+    /// golden pins, and the seam fitted hyperparameters plug into.
     ///
     /// # Errors
     ///

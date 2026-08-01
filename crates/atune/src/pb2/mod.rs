@@ -1,5 +1,4 @@
-//! PB2 — Population-Based Bandit ( 3, the
-//! first **facade** [`Scheduler`].
+//! PB2 — Population-Based Bandit, the first **facade** [`Scheduler`].
 //!
 //! PB2 (Parker-Holder et al. 2020) is a time-varying **GP-bandit** variant of
 //! [`Pbt`](atune_core::scheduler::Pbt). It keeps PBT's whole population skeleton —
@@ -30,7 +29,8 @@
 //! PB2's `explore()` models the **per-unit-time improvement** a configuration
 //! earned as a function of the training time and the configuration:
 //! `df['y'] = Δreward / Δt`, `X = [T, hyperparams]`. atune runs a PBT population as
-//! a **chain of forked trials**, so a *lineage*
+//! a **chain of forked trials** ([population-based
+//! training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)), so a *lineage*
 //! plays the role of one long-running Ray trial and the improvement is read
 //! **along the lineage**: for a trial `c` with parent `p`, the observation is
 //!
@@ -49,8 +49,8 @@
 //!
 //! The exploit/explore ranking, the **scalar-only** mutation (`Cat`/`Bool` and
 //! [`with_frozen`](Pb2::with_frozen) names are never perturbed, so the loop's
-//! scalar-only fork guard always accepts the result),
-//! the checkpoint contract, the single-seed scope and the one honestly
+//! scalar-only fork guard always accepts the result), the checkpoint
+//! contract, the single-seed scope and the one honestly
 //! reported fork-does-not-stop-the-parent seam limitation are all inherited from
 //! [`Pbt`](atune_core::scheduler::Pbt) unchanged; read that type's docs for them.
 //!
@@ -63,7 +63,9 @@
 //! randomness is the exploit's parent choice and acquisition candidate set, both
 //! drawn from a [`ChaCha8Rng`] seeded from the reporting
 //! trial's derived seed and the step (`seed_for(..., Stream::Scheduler)`, never
-//! ambient entropy). So, like every
+//! ambient entropy — the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+//! So, like every
 //! history-dependent scheduler: **single-worker + fixed seed → reproducible
 //! bit-for-bit**; **parallel → replayable, not pre-determined**.
 //!
@@ -216,7 +218,8 @@ struct Observation {
     y: f64,
 }
 
-/// PB2: population-based training with a **time-varying GP-UCB** explore step
+/// PB2: population-based training with a **time-varying GP-UCB** explore
+/// step.
 ///
 /// The exploit/explore skeleton, the interval gate, the quantiles, the frozen-set
 /// scalar-shape trap and the checkpoint contract are all [`Pbt`](atune_core::scheduler::Pbt)'s;

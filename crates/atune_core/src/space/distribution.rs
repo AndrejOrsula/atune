@@ -13,7 +13,6 @@
 //! a schema entry. Errors raised here use the placeholder name `<unnamed>`;
 //! callers that know the name (the suggest API, the schema) are expected to
 //! re-map them.
-
 use crate::error::{Error, Result};
 use crate::space::value::{CatChoices, ParamValue, ValueKind};
 use serde::{Deserialize, Serialize};
@@ -396,8 +395,8 @@ impl Distribution {
     /// `true` if the support holds exactly one value.
     ///
     /// Single-valued parameters skip sampling entirely: the study loop assigns
-    /// the only legal value (the
-    /// *enqueued-fixed → single-valued → relative → independent* priority).
+    /// the only legal value — the
+    /// *enqueued-fixed → single-valued → relative → independent* priority.
     #[must_use]
     pub fn is_single_valued(&self) -> bool {
         self.cardinality() == Some(1)
@@ -639,7 +638,8 @@ impl Distribution {
 
     /// Whether two distributions may describe the same parameter of one study.
     ///
-    /// This is Optuna's compatibility gate, made explicit:
+    /// This is Optuna's compatibility gate, made explicit (see [when a space is
+    /// wrong](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)):
     ///
     /// - the **kind** must match — a parameter never changes from float to
     ///   categorical;

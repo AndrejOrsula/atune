@@ -1,13 +1,12 @@
 //! The [`Space`] trait: a typed configuration struct that *is* a search space.
 //!
-//! This is the static, well-lit half of the two-layer space design
-//! — its dynamic counterpart is the string DSL
+//! This is the static, well-lit half of the two-layer space design. Its
+//! dynamic counterpart is the string DSL
 //! ([`dsl`](crate::space::dsl)); its ergonomic front end is
 //! `#[derive(Space)]` (crate `atune_derive`, re-exported by the `atune`
 //! facade). All three lower to the *same* [`SpaceSchema`] / [`Distribution`]
 //! engine — this module invents no parallel model, it only names the seam a
 //! typed config plugs into.
-
 use crate::error::Result;
 use crate::space::{Assignment, SpaceSchema};
 
@@ -18,7 +17,8 @@ use crate::space::{Assignment, SpaceSchema};
 /// support, [`decode`](Space::decode) turns one sampled point (an
 /// [`Assignment`]) into a typed value, and [`encode`](Space::encode) turns a
 /// typed value back into a point (for warm-starting, enqueuing a known-good
-/// configuration, or recording one). The three are the exact sketch of
+/// configuration, or recording one). The guide covers the two-layer model
+/// under [two ways to write a space](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/).
 ///
 /// You rarely write this by hand: `#[derive(Space)]` generates it for a flat
 /// config struct. The manual implementation below is what the derive produces
@@ -55,11 +55,11 @@ use crate::space::{Assignment, SpaceSchema};
 ///
 /// It returns [`Result`] rather than a bare [`SpaceSchema`] because a schema is
 /// assembled from the fallible [`Distribution`](crate::space::Distribution) and
-/// [`SpaceSchema`] constructors, and a library path must not panic
-/// here. A malformed support (`low > high`, a
-/// logarithmic range with a non-positive lower bound, …) surfaces as a clean
-/// `Err`, never an `unwrap`. This is the one shape adjustment from the
-/// sketch, taken for exactly that reason.
+/// [`SpaceSchema`] constructors, and a library path must not panic. A
+/// malformed support (`low > high`, a logarithmic range with a non-positive
+/// lower bound, …) surfaces as a clean `Err`, never an `unwrap`. This is the
+/// one shape adjustment from the design's sketch of the trait, taken for
+/// exactly that reason.
 ///
 /// # Errors
 ///

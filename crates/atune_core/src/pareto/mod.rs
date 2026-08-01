@@ -2,8 +2,8 @@
 //! hypervolume.
 //!
 //! This is the arithmetic multi-objective optimization rests on, kept free of
-//! any sampler, study or storage state so every piece can be pinned by an exact
-//! golden computed by hand.
+//! any sampler, study or storage state so every piece can be pinned by an
+//! exact golden computed by hand.
 //! [`Nsga2`](crate::sampler::Nsga2) is its first consumer;
 //! [`StudyView::pareto_front`](crate::study::StudyView::pareto_front) is the
 //! second.
@@ -38,7 +38,8 @@
 //! propagates and simply cannot win). `±∞` is an ordinary float here and
 //! compares normally.
 //!
-//! **Constraints are feasibility-first** (
+//! **Constraints are feasibility-first**
+//! ([Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)):
 //! a feasible solution beats an infeasible one whatever
 //! their objectives say, and two infeasible ones are ranked by total violation.
 //! The sign convention is Optuna's — **`≤ 0` is satisfied, `> 0` is violated** —

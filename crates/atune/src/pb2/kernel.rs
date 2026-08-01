@@ -1,6 +1,5 @@
 //! The **time-varying** covariance kernel PB2's Gaussian-process bandit uses
-//! (adapted from PB2's `kernel.py`
-//! `TV_SquaredExp`).
+//! (adapted from PB2's `kernel.py` `TV_SquaredExp`).
 //!
 //! PB2 models a hyperparameter's payoff as a function of **both** the training
 //! time `t` **and** the hyperparameter vector `θ`, because on the non-stationary
@@ -30,7 +29,6 @@
 //! the analytic smoothness a squared-exponential does). Everything else — the
 //! product structure, the `(1 − ε)^(|Δt|/2)` forgetting factor, `θ` in the
 //! `[0, 1]^d` unit hypercube — follows the reference.
-
 use crate::gp::{euclidean_distance, matern52};
 
 /// The largest forgetting factor PB2 admits — its `kernel.py` clamps `ε` here so

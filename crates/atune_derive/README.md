@@ -8,7 +8,7 @@ Turns a flat configuration struct into a typed search space — the static,
 well-lit half of atune's two-layer space model (the string DSL is the dynamic
 half; both lower to the same `SpaceSchema`/`Distribution` engine).
 
-```rust,ignore
+```rust
 use atune::prelude::*;
 
 #[derive(Space, Default)]
@@ -22,15 +22,24 @@ struct Ppo {
 ```
 
 The generated `impl Space` provides `schema()` (name → `Distribution`, in
-declaration order), `decode(&Assignment)` and `encode(&self)`. See the crate
-docs for the full `#[space(...)]` attribute grammar and the list of
-compile-time errors.
+declaration order), `decode(&Assignment)` and `encode(&self)`.
+
+The full `#[space(...)]` grammar, the field-type mapping and the list of things
+that are a *compile* error rather than a runtime one are on the
+[search-space reference](https://andrejorsula.github.io/atune/latest/reference/space-dsl/),
+alongside the string DSL they lower to.
 
 ## Don't depend on this crate directly
 
 The facade re-exports the derive (and the `Space` trait); the generated code
 names `::atune::…`, so a `#[derive(Space)]` user depends on `atune`, not on
 `atune_derive`.
+
+## Status
+
+**Pre-release.** No version has been published to crates.io and no API is
+stable. The guide, the reference and the changelog live in the
+[atune repository](https://github.com/AndrejOrsula/atune).
 
 ## License
 

@@ -1,7 +1,7 @@
 //! The opaque sampler handle and its `atune.samplers` factories.
 //!
-//! `create_study(sampler=...)` takes an opaque [`Sampler`] handle.
-//! The define-by-run samplers are here:
+//! `create_study(sampler=...)` takes an opaque [`Sampler`] handle. The
+//! define-by-run samplers are here:
 //! `Random`/`Tpe` plus `Qmc`/`Dehb`/`Nsga2`/`CmaEs` each a
 //! factory returning the same handle type.
 //!
@@ -14,7 +14,8 @@
 //! objective suggests. That is a small, separable follow-up, not a rushed
 //! addition to a headline release.
 //!
-//! Every core sampler is **seedless**: determinism is the *study* seed,
+//! Every core sampler is **seedless**: determinism is the *study* seed (see
+//! [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)),
 //! from which each per-trial sampler
 //! seed is derived, so none of these factories takes a `seed` argument — the one
 //! `create_study(seed=...)` carries is the whole reproducibility story. `Random`
@@ -58,6 +59,7 @@ impl Sampler {
 /// `seed` is accepted for Optuna familiarity but is **not** the reproducibility
 /// knob: determinism is governed by the *study* seed passed to
 /// `create_study(seed=...)`, from which every per-trial sampler seed is derived.
+/// (see [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 /// It is recorded here so the
 /// argument is not silently dropped, and ignored by the stateless core sampler.
 #[pyfunction]
@@ -77,8 +79,8 @@ pub(crate) fn random(seed: Option<u64>) -> Sampler {
 /// The knobs map one-for-one onto the core `Tpe` builder; the defaults match
 /// Optuna's. `seed` is accepted for familiarity and ignored for the same reason
 /// as [`random`]'s: TPE here is seeded per trial number from the study seed, so
-/// it is single-worker deterministic and replayable (
-/// history-dependent-sampler clause.
+/// it is single-worker deterministic and replayable (the
+/// history-dependent-sampler clause).
 #[pyfunction]
 #[pyo3(
     name = "Tpe",
@@ -120,7 +122,8 @@ pub(crate) fn tpe(
 ///
 /// A low-discrepancy sequence that fills the space more evenly than uniform
 /// `Random`. Seedless: the point index is derived from the trial number, so the
-/// sequence is a pure function of the study seed (
+/// sequence is a pure function of the study seed (see
+/// [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 #[pyfunction]
 #[pyo3(name = "Qmc", signature = ())]
 pub(crate) fn qmc() -> Sampler {

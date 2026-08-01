@@ -93,7 +93,6 @@
 //!   none.
 //!
 //! Both are asserted by this module's tests.
-
 mod math;
 mod parzen;
 

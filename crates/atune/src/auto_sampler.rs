@@ -3,7 +3,8 @@
 //! [`auto_sampler`] answers "which built-in sampler should this study use?"
 //! from three cheap, static inputs — the [`SpaceSchema`], the [`Budget`] and
 //! the objective [`Direction`]s — with **no meta-learning, no ambient state and
-//! no RNG**: the same inputs always yield the same pick.
+//! no RNG**: the same inputs always yield the same pick (the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 //! It is **opt-in by construction**:
 //! the [`StudyBuilder`](crate::study::StudyBuilder) default stays
 //! [`Random`], so a caller that ignores this helper

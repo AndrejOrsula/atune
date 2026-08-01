@@ -7,12 +7,11 @@
 //! *explore* step, but with **no forking and no RNG**. The perturbation direction
 //! is deterministic: keep climbing the same way while a period improves, reverse
 //! when it does not. That is a reproducible hill-climb, not a random resample, so
-//! the whole trajectory is a pure function of the reward stream
+//! the whole trajectory is a pure function of the reward stream.
 //!
 //! Direction-aware through [`Direction::is_better`]; allocation-free on the hot
 //! path (fixed per-cluster scalars, a running period sum/count — no history
 //! buffer).
-
 use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 

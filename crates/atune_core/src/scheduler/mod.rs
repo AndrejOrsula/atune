@@ -2,7 +2,8 @@
 //!
 //! A scheduler is a **superset of a pruner**. Conflating the two — as Optuna
 //! does — makes pause, resume and fork inexpressible, which rules out the
-//! entire PBT/PASHA family. Here a pruner is
+//! entire PBT/PASHA family ([the
+//! scheduler](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)). Here a pruner is
 //! simply a scheduler that only ever answers [`Decision::Continue`] or
 //! [`Decision::Prune`].
 //!
@@ -28,7 +29,8 @@
 //!
 //! [`Pbt`] is the first scheduler that uses [`Decision::Fork`] rights — a
 //! population of trials in which an underperformer copies and perturbs a top
-//! performer's checkpoint.
+//! performer's checkpoint (the guide's [population-based
+//! training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/) walks it end to end).
 //!
 //! ASHA and Hyperband share a reusable rung core — the [`RungLadder`] of
 //! resource levels, the [`is_promotable`] promotion rule, and the storage-free
@@ -42,7 +44,8 @@
 //! That set is **completion-order dependent under parallelism**, so a scheduled
 //! study is *replayable* (its recorded history explains every prune) rather than
 //! *pre-determined* (computable from the seed before it runs) — exactly the
-//! standing of a history-dependent sampler.
+//! standing of a history-dependent sampler ([determinism,
+//! honestly](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)).
 //! Under a single worker with a fixed seed the completion order is fixed, so the
 //! pruning is fully reproducible. Each scheduler restates this in its own docs.
 //!
@@ -121,8 +124,8 @@ pub enum Decision {
     /// reference and whose parameters are the parent's with `mutation` applied,
     /// and the child starts from the parent's checkpoint reference. Only
     /// **scalar** perturbations are allowed in `mutation` — a shape/categorical
-    /// parameter is resume-blocked because the parent checkpoint would not load
-    /// — and one that is not is refused loudly.
+    /// parameter is resume-blocked because the parent checkpoint would not
+    /// load — and one that is not is refused loudly.
     Fork {
         /// The trial to copy the checkpoint from.
         parent: TrialId,

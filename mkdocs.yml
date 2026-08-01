@@ -1,0 +1,275 @@
+# The atune documentation site.
+# Build it without installing anything system-wide:
+#     uv run --with-requirements docs/requirements.txt mkdocs build --strict
+# That command needs the `atune` wheel importable, because `docs/api/python.md`
+# carries `::: atune` and `--strict` fails on a directive that cannot resolve
+# From a clean checkout it stops at `Could not collect 'atune'`; add
+# `--with <path to a maturin-built wheel>`, or run it inside an environment where
+# `pip install -e crates/atune_py` has been done. `docs.yml` builds a real wheel
+# and installs it into the one virtualenv the whole job uses.
+# Every option below is here for a stated reason. A maximal Material config is
+# a liability: each feature is a rendering behaviour someone must understand
+# before they can trust a page.
+
+site_name: atune
+# `mike` deploys under /atune/<version>/, and this is the base it
+# composes those URLs from. Canonical links use the version selected by
+# `mike`; it overwrites this value with
+# `urljoin(site_url, canonical_version or version)` before the build, and
+# `canonical_version: latest` is set below — so every version's canonical link and
+# every entry of every version's `sitemap.xml` reads `/atune/latest/…`,
+# whichever version is being built. See the `mike` plugin block for why that is
+# the intended answer for canonical links and an accepted cost for sitemaps.
+site_url: https://andrejorsula.github.io/atune/
+site_description: >-
+  Rust-native hyperparameter optimization built for reinforcement learning:
+  typed search spaces, deterministic seeded runs, a Python package and a CLI.
+site_author: Andrej Orsula
+repo_url: https://github.com/AndrejOrsula/atune
+repo_name: AndrejOrsula/atune
+# Enables the per-page "edit" pencil (theme feature `content.action.edit`).
+edit_uri: edit/main/docs/
+
+# CI runs `mkdocs build --strict`, so make strictness the file's default rather
+# than a flag someone can forget. `mkdocs serve --no-strict` still exists for
+# the write-a-page loop.
+strict: true
+
+exclude_docs: |
+  *
+  !*.md
+  design/**
+  _build/**
+
+# Five of the seven below default to `info`, i.e. invisible; `nav.not_found` and
+# `links.not_found` already default to `warn` in mkdocs 1.6 and are named anyway,
+# so the list reads as the whole policy rather than as a diff against a default
+# that can change. `strict: true` turns each into a build failure.
+validation:
+  nav:
+    # A nav line pointing at a file that does not exist.
+    not_found: warn
+    # The other half of the page validation policy: a page added to `docs/` and *not* to `nav`
+    # is as broken as a nav line with no page, and silent by default.
+    omitted_files: warn
+    # A nav entry written as a site-absolute path. It resolves under `mkdocs
+    # serve` at the root and 404s under every `mike` version prefix, which is the
+    # worst shape of link this site can carry.
+    absolute_links: warn
+  links:
+    # A Markdown link to a page that does not exist.
+    not_found: warn
+    # `[x](page.md#section)` where the heading was renamed.
+    anchors: warn
+    # `[x](/tutorial/install.md)` — same trap as the nav one above, and the form
+    # a writer reaches for most naturally.
+    absolute_links: warn
+    # A link mkdocs cannot classify at all, most often `[x](tutorial/install/)` —
+    # the *rendered* URL pasted back into a source page, which resolves on the
+    # built site and not in the source tree, so no other setting sees it.
+    unrecognized_links: warn
+
+theme:
+  name: material
+  palette:
+    # Follow the reader's OS preference first, with a manual toggle for both
+    # directions. A documentation site is read at 2am as often as at noon.
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep orange
+      accent: deep orange
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep orange
+      accent: deep orange
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    # A reader who chooses "Python" on the landing page gets that choice on
+    # every other page. Without it the whole
+    # dual-language premise degrades to clicking a tab thirty times. Requires
+    # `pymdownx.tabbed` with `alternate_style: true`.
+    - content.tabs.link
+    # Every code block on this site is a real, runnable file; copying it is the
+    # point.
+    - content.code.copy
+    # Pairs with `edit_uri`. A typo found by a reader should cost them one
+    # click, not a bug report.
+    - content.action.edit
+    # Nine top-level sections. As a sidebar they are a 38-entry
+    # accordion; as header tabs the sidebar only ever shows the section you are
+    # in.
+    - navigation.tabs
+    # `tutorial/` is explicitly *ordered*, so previous/next at the foot of
+    # a page is navigation, not decoration.
+    - navigation.footer
+    # The generated reference pages are long by nature (`reference/cli.md` is
+    # 346 lines today) even though prose pages are capped at 200.
+    - navigation.top
+    # Pairs with the above: on a 346-line reference page the sidebar's table of
+    # contents scrolls to follow the section being read, so "where am I" has an
+    # answer without scrolling back.
+    - toc.follow
+    # Search is the primary way anyone uses a reference section.
+    - search.highlight
+    - search.suggest
+
+plugins:
+  # Listing `plugins` at all overrides mkdocs' default of `[search]`, so search
+  # has to be named again or it disappears.
+  - search
+  # Hand-written pages contain no code, only `{{ code_block(...) }}`
+  # calls. The rule is scoped to hand-written directories and the generated
+  # reference pages are exempt by construction — `reference/cli.md` carries 12
+  # literal fences and `catalog.md`, `features.md` and `journal-format.md` one
+  # each, all emitted by `cargo dev` from the live API, which is a stronger
+  # guarantee than an example file, not a weaker one.
+  - macros:
+      module_name: docs/_build/macros
+      # Fail the build on a macro error instead of rendering the traceback into
+      # the page as if it were prose. The macros are deliberately full of
+      # raises (see docs/_build/macros.py); this is what makes them bite.
+      on_error_fail: true
+      # An undefined Jinja variable is a typo, not content. Default is to leave
+      # `{{ typo }}` in the output verbatim.
+      on_undefined: strict
+  # the Python API reference lives *inside* this site rather than in a
+  # second one. It is enabled once
+  # `import atune` works; `--strict` fails on a directive that cannot resolve
+  # Live in the docs: `docs/api/python.md` carries `::: atune`
+  # which is why this job needs the wheel installed in the environment it runs
+  # in.
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          options:
+            # The "source" of `atune.Study` is a Rust `#[pyclass]`. Griffe
+            # would show the generated `.pyi` stub and call it the source.
+            show_source: false
+            # `docs/api/python.md` carries one `::: atune`; the two submodule
+            # sections are hand-written because `#[pymodule]` gives `griffe` no
+            # file to find. The option is kept because a directive
+            # without its own heading merges into the prose above it, which is
+            # what would happen the moment a second one is added.
+            show_root_heading: true
+            # A reference is read by name. Alphabetical also makes the page
+            # independent of whatever order the `pystub` generator emits.
+            members_order: alphabetical
+  # Versioned from the first commit, because retrofitting `mike` later
+  # rewrites every published URL. Inert during a plain `mkdocs build`; it is
+  # `mike deploy` that uses it.
+  - mike:
+      # Every version's `<link rel="canonical">` points at `latest`, which is the
+      # reason this option exists: without it, N published versions of the same
+      # page are N competing URLs for one piece of content, and a search engine
+      # picks. With it they all name the copy a reader should land on.
+      # The cost, measured rather than assumed: `mike` applies this by rewriting
+      # `site_url` itself, so it also lands in the **sitemap** — `/atune/0.1/`
+      # will ship a `sitemap.xml` whose 38 entries all read `/atune/latest/…`,
+      # describing a different site than the one serving it. Accepted, because
+      # the alternative is competing canonicals; a per-version sitemap that
+      # disagrees with a per-version canonical would be worse. If this ever needs
+      # both, it is a `mike` upstream change, not a config one.
+      canonical_version: latest
+
+# `/api/rust/`, `/demo/` and `/bench/` are built by cargo, trunk and the
+# benchmark suite, not by mkdocs, and they are copied in by an `on_post_build`
+# hook rather than by a `cp` in the deploy job — because `mike deploy` runs its
+# own `mkdocs build` and publishes *that*, so anything copied into `site/`
+# afterwards is absent from every published version. See docs/_build/assemble.py.
+hooks:
+  - docs/_build/assemble.py
+
+extra:
+  # Renders the version selector in the header, fed by `mike`'s versions.json.
+  version:
+    provider: mike
+    alias: true
+
+markdown_extensions:
+  # The stub pages and any pre-1.0 banner.
+  - admonition
+  # Stable heading anchors, and the `¶` a reader copies to link a section.
+  # `validation.links.anchors` above only has something to check because of it.
+  - toc:
+      permalink: true
+  # Required for a fenced code block nested inside a content tab, which is
+  # every code block on this site.
+  - pymdownx.superfences
+  # The content tabs themselves. `alternate_style: true` is not cosmetic — it
+  # is the form `content.tabs.link` needs.
+  - pymdownx.tabbed:
+      alternate_style: true
+  # A page includes a file from `examples/`, which is *outside* `docs/`.
+  - pymdownx.snippets:
+      # The repository root, so a snippet path reads exactly like a path in a
+      # shell command (`examples/rust/rastrigin.rs`). `!relative $config_dir`
+      # ties it to this file rather than to the caller's working directory.
+      base_path: [!relative $config_dir]
+      # Fail the build on an include of a file that does not exist, instead of
+      # emitting nothing and leaving an empty code fence on the page. The other
+      # half of the fail-closed policy lives in docs/_build/macros.py, which
+      # catches what this cannot see: an empty file, and a `:region` suffix
+      # naming a region the file does not contain.
+      check_paths: true
+      # Region markers mostly sit inside function
+      # bodies. Set here rather than in the generator because it does not own this
+      # file, and without it every extracted region renders with its original
+      # indentation baked in.
+      dedent_subsections: true
+
+# Adding a page is one file plus one line here. Entries are bare
+# paths — the title comes from the page's own `#` heading, so it has one home,
+# not two. Navigation order is listed below.
+nav:
+  - index.md
+  - Tutorial:
+      - tutorial/install.md
+      - tutorial/first-study.md
+      - tutorial/tuning-an-rl-agent.md
+  - How-to:
+      - howto/tune-any-program.md
+      - howto/resume-and-scale.md
+      - howto/prune-and-schedule.md
+      - howto/multi-seed-rl-protocol.md
+      - howto/population-based-training.md
+      - howto/multi-objective-and-constraints.md
+      - howto/optuna-interop.md
+      - howto/inspect-a-study.md
+  - Concepts:
+      - concepts/study-and-trial.md
+      - concepts/search-spaces.md
+      - concepts/samplers-and-schedulers.md
+      - concepts/storage.md
+      - concepts/determinism.md
+  - Extending:
+      - extending/sampler.md
+      - extending/scheduler.md
+      - extending/storage.md
+      - extending/objective-and-executor.md
+      - extending/publishing-a-plugin-crate.md
+  - Reference:
+      - reference/cli.md
+      - reference/catalog.md
+      - reference/features.md
+      - reference/space-dsl.md
+      - reference/journal-format.md
+      - reference/errors.md
+      - reference/environment.md
+  - Explanation:
+      - explanation/why-atune.md
+      - explanation/rl-evidence.md
+      - explanation/prior-art.md
+      - explanation/benchmarks.md
+  - Project:
+      - project/changelog.md
+      - project/versioning-and-stability.md
+      - project/contributing.md
+  - API:
+      - api/python.md
+      - api/rust.md

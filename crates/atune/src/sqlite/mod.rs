@@ -26,7 +26,8 @@
 //!
 //! The journal is the HPC path (a SLURM array against one file on NFS, where a
 //! database's locking would be exactly the wrong tool). This is the
-//! **many-worker single-host, long-study, tooling-query** path
+//! **many-worker single-host, long-study, tooling-query** path ([choosing
+//! one](https://andrejorsula.github.io/atune/latest/concepts/storage/)):
 //! reads stay cheap as a study grows past the
 //! point where replaying an append-only log does not, and the study is a
 //! database anything can query.

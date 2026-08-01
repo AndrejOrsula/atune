@@ -5,12 +5,14 @@
 //! consumes. A scheduler is the superset of a pruner — the pruners
 //! (`Median`/`Percentile`/`Asha`/`Hyperband`/`Wilcoxon`), the `Patient`
 //! decorator that wraps another handle, and the fork-capable population scheduler
-//! `Pbt`.
+//! `Pbt` (see [Samplers and
+//! schedulers](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)).
 //!
 //! Every built-in scheduler decides from the ask-time study view and persists no
 //! state of its own, so — like the samplers — determinism is the study seed:
 //! single-worker with a fixed seed is reproducible, and under parallelism a
 //! scheduled study is *replayable*, not *pre-determined*.
+//! (see [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 //! None of these factories takes a seed.
 
 use std::sync::Arc;

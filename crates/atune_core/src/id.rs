@@ -10,8 +10,9 @@
 //! | [`TrialId`] | storage-global | opaque, may have gaps, order unspecified | addressing a trial |
 //! | [`TrialNumber`] | per study | contiguous from 0, race-safe | *seeding and ordering* |
 //!
-//! Sampling is keyed on the **number**, never on the id
-//! (the determinism contract): the parameters of trial number
+//! Sampling is keyed on the **number**, never on the id (the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)):
+//! the parameters of trial number
 //! *n* are a pure function of `(study_seed, n, space)` for stateless samplers,
 //! which is what makes a multithreaded study reproduce a single-threaded one.
 //! An id, by contrast, is whatever the backend handed out and may depend on

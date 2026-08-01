@@ -1,6 +1,6 @@
 name: Benchmark
 
-# Compare sampler quality.
+# The sampler-quality gate.
 #
 # Benchmarks are slow and noisy, so this workflow runs on a **schedule** and on
 # **manual dispatch only** — never on push or pull_request, mirroring how oniro
@@ -13,6 +13,15 @@ on:
   schedule:
     # 04:17 UTC daily — an odd minute so it does not pile onto the hour.
     - cron: "17 4 * * *"
+    # 03:17 UTC on Sundays — the published-page regeneration.
+    # Weekly rather than nightly because it runs the suite at its *publishing*
+    # budget (the script's own defaults, `BUDGET=100 REPEATS=20`, which is the
+    # 2840-study run the committed page came from) rather than the 20/2 smoke
+    # budget the protocol check above uses. A nightly run at the publishing
+    # budget would spend hours a day re-measuring code that did not change; a
+    # nightly run at the smoke budget would replace a good measurement with a
+    # worse one, which is the opposite of what asks for.
+    - cron: "17 3 * * 0"
   workflow_dispatch:
 
 concurrency:
@@ -25,6 +34,24 @@ permissions:
 env:
   MSRV: "1.92"
   CARGO_TERM_COLOR: always
+  # The Python half of the measurement, pinned for the same reason kurobako is:
+  # the Optuna arms are four of the eleven the published page compares, so an
+  # unpinned reference arm is a different experiment. These are the versions the
+  # committed `benchmark.html` cites — `summary.json`'s provenance records
+  # `optuna=4.9.0, kurobako-py=0.2.1` for every Optuna arm. Only kurobako was
+  # pinned before, while the comment beside it said the pin exists "because it is
+  # part of the measurement".
+  #
+  # `cmaes` is a going-forward pin, not a reproduction of the committed run:
+  # kurobako's provenance records Optuna and kurobako-py per arm and *not* the
+  # `cmaes` version, so what `optuna-cmaes` was measured with is unrecoverable.
+  # Pinning it is what makes the next regeneration comparable to the one after.
+  # `scipy` is deliberately unpinned: it is a transitive requirement of Optuna's
+  # samplers rather than an arm, and pinning it independently of the Optuna that
+  # asks for it is how a resolution conflict gets introduced.
+  OPTUNA_PIN: "4.9.0"
+  KUROBAKO_PY_PIN: "0.2.1"
+  CMAES_PIN: "0.13.0"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -32,7 +59,17 @@ jobs:
   # binary, so it must never be skipped or allowed to fail silently.
   # ---------------------------------------------------------------------------
   regression:
+    # Not on the weekly page-regeneration cron: that schedule exists to re-measure
+    # the published page, and the `page` job below runs the same suite at a much
+    # larger budget. Running this too would spend a second build to re-assert what
+    # every push already asserts.
+    if: github.event.schedule != '17 3 * * 0'
     runs-on: ubuntu-latest
+    # A bound, because the default is GitHub's six hours and this is a nightly
+    # schedule: a hung job holds a runner and reports nothing until then, and on a
+    # schedule nobody is watching for it. Generous against the observed cost — the
+    # smoke budget is minutes — so it fires on a hang rather than on a slow runner.
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v5
@@ -73,7 +110,14 @@ jobs:
   # the adapter survived here unseen.
   # ---------------------------------------------------------------------------
   kurobako:
+    # Same reason as `regression`: this is the nightly protocol smoke test at
+    # `BUDGET=20 REPEATS=2`, and the weekly cron's `page` job drives the same
+    # script at the publishing budget.
+    if: github.event.schedule != '17 3 * * 0'
     runs-on: ubuntu-latest
+    # `cargo install kurobako --locked` from source is the long pole; 90 minutes
+    # bounds it and the smoke suite together. Same reason as `regression`'s.
+    timeout-minutes: 90
     # NOT `continue-on-error` at the job level. That setting lets the workflow
     # run conclude green while this job fails, and a scheduled workflow only
     # notifies on the run's conclusion — so the failure reaches nobody, which is
@@ -116,13 +160,21 @@ jobs:
       # and scheduled for removal in 6. Installing Optuna here is what makes this
       # job notice — a suite run without a Python silently drops those arms and
       # stays green.
-      - name: install the Optuna reference arm (best-effort)
+      #
+      # NOT `continue-on-error`, and it used to be. The job's rule two steps up is
+      # "anything after a successful install is a real finding and is allowed to
+      # fail the run"; this step runs only after a successful kurobako install, so
+      # swallowing its failure restored the exact hole the comment above says the
+      # step exists to close — the suite would run with `PYTHON=` and drop the arms
+      # this job is here to exercise.
+      - name: install the Optuna reference arm
         id: optuna
         if: steps.install.outputs.installed == 'true'
-        continue-on-error: true
         run: |
+          set -euxo pipefail
           python3 -m venv "$RUNNER_TEMP/bench-venv"
-          "$RUNNER_TEMP/bench-venv/bin/pip" install --quiet optuna kurobako cmaes scipy
+          "$RUNNER_TEMP/bench-venv/bin/pip" install --quiet \
+            "optuna==$OPTUNA_PIN" "kurobako==$KUROBAKO_PY_PIN" "cmaes==$CMAES_PIN" scipy
           "$RUNNER_TEMP/bench-venv/bin/python" -c "import optuna, kurobako, cmaes, scipy"
           echo "python=$RUNNER_TEMP/bench-venv/bin/python" >> "$GITHUB_OUTPUT"
 
@@ -157,4 +209,136 @@ jobs:
             kurobako-out/report.md
             kurobako-out/RESULTS.md
             kurobako-out/benchmark.html
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # Regenerate the PUBLISHED benchmark page ("CI produces the
+  # published output").
+  #
+  # `/<version>/bench/` is deployed by `docs.yml` from the committed
+  # `crates/atune_bench/bench/benchmark.html`, so what a reader sees is only as
+  # fresh as that file. This job runs the suite at its publishing budget and
+  # produces the candidate replacement.
+  #
+  # **The gap, stated rather than papered over.** This job does not publish. It
+  # cannot: publishing means replacing a committed file, and a CI job that commits
+  # to `main` is a change to the repository's trust model, not a documentation
+  # decision — that is the author's call. So that rule is kept as far as a
+  # documentation change can keep it: the page is regenerated on a schedule, the
+  # candidate and a comparison against the committed page are published as
+  # artefacts, and refreshing what readers see is one `cp` plus one commit. The
+  # two ways to close it fully are (a) let this job commit the regenerated page to
+  # `main`, or (b) let it open a pull request with it; both need the author to
+  # widen what CI may write.
+  # ---------------------------------------------------------------------------
+  page:
+    # Only the weekly schedule and manual dispatch. The nightly cron above is the
+    # protocol check; this is the measurement.
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * 0'
+    runs-on: ubuntu-latest
+    # The suite is 2840 studies at the publishing budget, and 330 minutes is an
+    # estimate rather than a measurement — the only local run of this pipeline was
+    # 180 studies. On expiry the job is **cancelled**, not failed, so the two
+    # reporting steps below carry `if: always`: without them a timeout would
+    # discard a partial run *and* the summary explaining why, which is the
+    # opposite of a useful failure mode. The committed page stands either way.
+    timeout-minutes: 330
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build the atune-solver adapter
+        run: cargo build --release -p atune_bench --bin atune-solver
+
+      # Pinned for the same reason as the job above: kurobako's scheduling,
+      # seeding and problem definitions are part of the measurement, so an
+      # unpinned harness is a different experiment. NOT best-effort here — a page
+      # regenerated without the harness it claims to have used would be a false
+      # provenance line on a published page.
+      - name: install kurobako
+        run: cargo install kurobako --version 0.2.10 --locked
+
+      # The Optuna reference arm is part of the published comparison, so its
+      # absence changes what the page says. Also not best-effort: a suite run
+      # without a Python silently drops those arms, and a published page that
+      # quietly lost its reference arm is exactly the false-provenance failure.
+      - name: install the Optuna reference arm
+        id: optuna
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/bench-venv"
+          "$RUNNER_TEMP/bench-venv/bin/pip" install --quiet \
+            "optuna==$OPTUNA_PIN" "kurobako==$KUROBAKO_PY_PIN" "cmaes==$CMAES_PIN" scipy
+          "$RUNNER_TEMP/bench-venv/bin/python" -c "import optuna, kurobako, cmaes, scipy"
+          echo "python=$RUNNER_TEMP/bench-venv/bin/python" >> "$GITHUB_OUTPUT"
+
+      # No BUDGET/REPEATS override: the script's own defaults are the publishing
+      # budget, and naming them here would be a second place for them to drift
+      # from `bench/RESULTS.md`'s reproduction command.
+      - name: run the kurobako suite (publishing budget)
+        run: |
+          set -euxo pipefail
+          SOLVER="${GITHUB_WORKSPACE}/target/release/atune-solver" PYTHON="${{ steps.optuna.outputs.python }}" \
+            crates/atune_bench/bench/run_suite.sh "$PWD/page-out"
+
+      # What changed, in the job summary, so a person can see at a glance whether
+      # the regenerated page is worth committing.
+      # `if: always` means this runs in the case it was added for — the 330-minute
+      # timeout, which *cancels* the job — and in that case there is no candidate
+      # at all. The first version compared anyway: `cmp` against a missing file is
+      # non-zero, so it took the "Differs" branch and told the reader to `cp` a file
+      # that does not exist, at exit 0, in precisely the situation the `always`
+      # exists for. The absent case is now its
+      # own branch and says what happened.
+      - name: compare against the committed page
+        if: always()
+        run: |
+          set -euo pipefail
+          committed=crates/atune_bench/bench/benchmark.html
+          candidate=page-out/benchmark.html
+          {
+            echo "## Benchmark page regeneration"
+            echo
+            if [ ! -s "$candidate" ]; then
+              echo "**No page was produced.** \`$candidate\` is missing or empty, so the"
+              echo "suite did not finish — a cancelled run (the 330-minute timeout) or a"
+              echo "failure before \`summarize.py\`. The committed page stands; the"
+              echo "\`run the kurobako suite\` step above says why."
+            else
+              echo "| | committed | regenerated |"
+              echo "|---|---|---|"
+              echo "| bytes | $(wc -c < "$committed") | $(wc -c < "$candidate") |"
+              echo "| sha256 | \`$(sha256sum < "$committed" | cut -c1-16)\` | \`$(sha256sum < "$candidate" | cut -c1-16)\` |"
+              echo
+              if cmp -s "$committed" "$candidate"; then
+                echo "Byte-identical: nothing to publish."
+              else
+                echo "**Differs.** Publishing the refresh is one commit:"
+                echo
+                echo '```'
+                echo "cp page-out/benchmark.html crates/atune_bench/bench/benchmark.html"
+                echo "cp page-out/RESULTS.md    crates/atune_bench/bench/RESULTS.md"
+                echo '```'
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the regenerated page
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atune-benchmark-page
+          path: |
+            page-out/benchmark.html
+            page-out/RESULTS.md
+            page-out/summary.json
+            page-out/report.md
+          # `warn`, not `error`: on a cancelled or partial run some of these do
+          # not exist, and the point of `if: always` is to keep whatever does.
           if-no-files-found: warn

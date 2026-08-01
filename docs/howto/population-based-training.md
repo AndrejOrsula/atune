@@ -1,0 +1,105 @@
+# Run population-based training
+
+**Goal: let good configurations copy themselves mid-run, instead of running every
+configuration to completion in isolation.**
+
+Ordinary tuning treats a trial as atomic: pick a configuration, run it, score it,
+pick the next. Population-based training breaks that. Trials run concurrently as a
+*population*; periodically each is ranked against the others, and an
+underperformer **exploits** a winner — copying its hyperparameters *and its
+checkpoint* — then **explores** by perturbing what it copied.
+
+The consequence worth understanding before you use it: the answer PBT gives you is
+usually a fork of a fork, and the hyperparameters that produced it were never a
+single fixed configuration. They are a *schedule*, discovered while training.
+
+## Attach the scheduler
+
+{{ code_block("pbt", section="study") }}
+
+`Pbt::new(interval)` ranks the population every `interval` resource units. The
+rest are Jaderberg's defaults: the bottom fifth exploits a random member of the
+top fifth, and perturbation multiplies a copied scalar by 0.8 or 1.2.
+
+Nothing else about the study changes. PBT is a `Scheduler`, so it attaches exactly
+where a pruner would — the difference is what it may return. A pruner can say
+*stop*; PBT can also say *fork*, and the study loop then materialises a new trial
+whose parameters and checkpoint come from another one.
+
+## The objective has to be resumable
+
+This is the requirement that makes PBT different to configure, and it is not
+optional. Exploit copies a trial's **state**, not just its numbers. If your
+objective cannot start from another trial's checkpoint, exploiting a winner gives
+you its learning rate and none of its progress — which is strictly worse than
+leaving the trial alone, because you have discarded the work it had already done.
+
+So an objective under PBT does three things a plain objective does not:
+
+{{ code_block("pbt", section="objective") }}
+
+It looks for an inherited checkpoint and warm-starts from it; it reports at
+intervals, so the scheduler has something to rank; and it writes a checkpoint the
+next generation can inherit. In a real trainer that reference is a path to model
+weights. In the example it is deliberately small enough to read, so the mechanism
+is visible rather than buried in a framework.
+
+## Read the genealogy
+
+A flat list of trials is the wrong shape for a PBT study — it hides the only
+structure that matters. `study.lineage()` rebuilds the tree from storage: who
+forked from whom, at what step, and with which perturbation.
+
+PBT persists no scheduler state of its own. The tree **is** the record, which is
+also why a PBT study resumes correctly: reopen the storage and the population's
+history is all there.
+
+## Make the population actually pay
+
+Two ways a PBT study can run, report success, and demonstrate nothing.
+
+**The segment must be short enough that a warm start still matters.** If every
+trial reaches its floor before the first ranking, exploiting a winner inherits a
+finished job, and a fork becomes indistinguishable from a fresh trial with the
+same parameters. Measured on the example above: at eight steps with decay 0.6,
+about 1.7% of the initial gap survives to the ranking — which is exactly what makes
+a fork measurably better than a cold trial that drew the same learning rate.
+Longer segments erase the effect, not because PBT stopped working but because
+there was nothing left to inherit.
+
+**The population must be large enough to have a top and a bottom fifth.** With
+four trials in flight, "the bottom 20%" is less than one trial and no exploit ever
+fires. Population size here is `parallelism`, not the trial budget.
+
+## PB2, and when to reach for it
+
+`Pb2` replaces PBT's random perturbation with one chosen by a time-varying
+GP-bandit: instead of multiplying by 0.8 or 1.2, it proposes the perturbation its
+model expects to help most given what the population has done so far. It is behind
+the `pb2` feature, which implies `gp` — see the
+[feature reference](../reference/features.md).
+
+Reach for it when perturbation is the bottleneck: a population that exploits
+correctly but explores badly. It is not a drop-in improvement, because it adds a
+model whose own assumptions can be wrong.
+
+## What this costs you
+
+- **The result is a schedule, not a configuration.** You cannot hand someone "the
+  best hyperparameters" from a PBT study and expect them to reproduce your number
+  — they need the trajectory. Report the lineage alongside the winner.
+- **Forking is history-dependent.** Which trial sits in the bottom fifth at a
+  ranking depends on what has finished, so a PBT study with several workers is not
+  reproducible trial-for-trial. [Determinism](../concepts/determinism.md) states
+  what does still hold.
+- **Checkpoints cost storage.** A population that forks every interval writes a
+  checkpoint per trial per interval. That is a real disk budget, and the reason
+  checkpoint references are references rather than payloads.
+
+## Next
+
+- [Prune and schedule trials](prune-and-schedule.md) — the same seam, stopping
+  rather than forking.
+- [Samplers and schedulers](../concepts/samplers-and-schedulers.md) — what a
+  scheduler is allowed to decide.
+- [Storage](../concepts/storage.md) — where checkpoints and lineage live.

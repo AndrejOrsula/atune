@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! Procedural macros for `atune`.
 //!
 //! This crate provides `#[derive(Space)]`, which turns a flat configuration
-//! struct into a typed search space. It is the
+//! struct into a typed search space ([two ways to write a
+//! space](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)). It is the
 //! static, well-lit counterpart of the string DSL: both lower to the *same*
 //! `atune_core::space::{SpaceSchema, Distribution, Assignment}` engine — the
 //! derive invents no parallel model.
@@ -11,7 +13,7 @@
 //! facade (`::atune::…`), which re-exports both the [`Space`] trait and this
 //! derive, so a crate using `#[derive(Space)]` must have `atune` in scope.
 //!
-//! [`Space`]: https://docs.rs/atune
+//! [`Space`]: https://docs.rs/atune/latest/atune/trait.Space.html
 //!
 //! # The attribute grammar
 //!
@@ -81,7 +83,7 @@
 //! from [`Space::schema`], because they flow through the fallible
 //! `Distribution` constructors and a library path must not panic.
 //!
-//! [`Space::schema`]: https://docs.rs/atune
+//! [`Space::schema`]: https://docs.rs/atune/latest/atune/trait.Space.html#tymethod.schema
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -93,7 +95,7 @@ use syn::{
     RangeLimits, Type, parse_macro_input,
 };
 
-/// Derives [`Space`](https://docs.rs/atune) for a flat configuration struct.
+/// Derives [`Space`](https://docs.rs/atune/latest/atune/trait.Space.html) for a flat configuration struct.
 ///
 /// See the crate-level documentation for the full attribute grammar and the
 /// list of compile-time errors.

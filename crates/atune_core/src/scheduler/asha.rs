@@ -12,7 +12,6 @@
 //! Fidelity is the study's declared
 //! [`ResourceUnit`](crate::study::ResourceUnit) — env-steps by default — so a
 //! rung means what an RL practitioner expects it to mean.
-
 use super::rung::{RungLadder, RungTable, competitors_at_rung, is_promotable};
 use super::{Decision, Scheduler, SchedulerState};
 use crate::error::Result;
@@ -40,7 +39,8 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 ///    can form. Promote → [`Decision::Continue`]; otherwise [`Decision::Prune`].
 ///
 /// A trial pruned at a rung keeps its value there as its objective value (the
-/// pruned-adopts-last-intermediate rule), which
+/// pruned-adopts-last-intermediate rule — [why a pruning example's curve
+/// falls](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)), which
 /// is exactly what makes the rung comparison for *later* trials sound.
 ///
 /// # Multi-objective
@@ -54,7 +54,8 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 /// The decision is a pure function of the ask-time [`StudyView`], so it depends
 /// on which trials had filled the rung when this one was asked — completion-order
 /// dependent under parallelism. An ASHA-scheduled study is therefore
-/// **replayable, not pre-determined**; under a
+/// **replayable, not pre-determined** ([where determinism
+/// stops](https://andrejorsula.github.io/atune/latest/concepts/determinism/)); under a
 /// single worker with a fixed seed the pruning is fully reproducible.
 ///
 /// # Where the rung table lives

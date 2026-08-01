@@ -1,9 +1,10 @@
 //! The string DSL: a compact text notation for a [`Distribution`].
 //!
-//! This is the **zero-code path**: any
+//! This is the **zero-code path** ([two ways to write a space, and a third for
+//! configuration files](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)): any
 //! TOML-configured or CLI-driven program becomes tunable by writing a
 //! distribution as text, without a Rust type. The same notation is shared by
-//! the CLI (`atune run --set lr=loguniform(1e-5,1e-2)`) and the TOML overlay
+//! the CLI (`atune run --param lr=loguniform(1e-5,1e-2)`) and the TOML overlay
 //! (the oniro path), so it is **total** — every byte sequence maps to either a
 //! [`Distribution`] or a descriptive [`Error`], and nothing here can panic.
 //!
@@ -60,7 +61,7 @@
 //!
 //! - an integer literal `n` → [`Distribution::int(n, n)`](Distribution::int),
 //!   which is [single-valued](Distribution::is_single_valued) (the study loop
-//!  assigns it without sampling);.
+//!   assigns it without sampling);
 //! - a float literal `x` → [`Distribution::float(x, x)`](Distribution::float),
 //!   a degenerate *continuous* range. This is **not**
 //!   [`is_single_valued`](Distribution::is_single_valued) (a continuous float
@@ -84,7 +85,7 @@
 //! # Whole spaces
 //!
 //! [`parse_schema`] turns an ordered sequence of `(name, spec)` pairs (a TOML
-//! table, a map, CLI `--set` pairs) into a [`SpaceSchema`], preserving
+//! table, a map, CLI `--param` pairs) into a [`SpaceSchema`], preserving
 //! declaration order; [`parse_named`] parses a single `name = spec` line; and
 //! [`parse_schema_lines`] parses a block of such lines (blank and `#`-comment
 //! lines are skipped).
@@ -180,7 +181,7 @@ pub fn parse_named(entry: &str) -> Result<(String, Distribution)> {
 /// Parses an ordered sequence of `(name, spec)` pairs into a [`SpaceSchema`].
 ///
 /// This is the entry point the CLI and the TOML overlay call: a TOML table or a
-/// `--set name=spec` list is exactly a sequence of `(name, spec-string)` pairs.
+/// `--param name=spec` list is exactly a sequence of `(name, spec-string)` pairs.
 /// **Declaration order is preserved** (the schema keeps a `Vec` plus a name
 /// index), and duplicate names are rejected.
 ///

@@ -1,7 +1,6 @@
 //! Unit tests for the online tuner: the UCB golden (with error injection,
 //! determinism, the allocation-free hot path, snapshot/restore round-trips and
 //! the `drive_round` callback shape.
-
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

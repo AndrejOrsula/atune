@@ -31,7 +31,6 @@
 //!   marginal likelihood** — the deterministic stand-in for PB2's
 //!   `m.optimize()` (which fits `ε` by marginal likelihood too), with no ambient
 //!   entropy and no seed.
-
 use super::kernel::{MAX_EPSILON, TvKernel};
 use crate::gp::linalg::Cholesky;
 use crate::gp::{HALF_LN_2PI, euclidean_distance};
@@ -59,7 +58,7 @@ const STD_FLOOR: f64 = 1e-12;
 ///
 /// Six equally-spaced points spanning `[0, `[`MAX_EPSILON`]`]` (PB2 caps `ε` at
 /// `0.5`). A grid keeps the fit closed-form and deterministic — no optimizer, no
-/// seed — which is the property the whole determinism story rests on
+/// seed — which is the property the whole determinism story rests on.
 const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
 
 /// `n` as an `f64`, without a lossy `as` cast (`n` is bounded by the population).

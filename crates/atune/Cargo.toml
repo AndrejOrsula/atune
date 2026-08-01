@@ -30,89 +30,81 @@ conformance = ["atune_core/conformance"]
 # ---------------------------------------------------------------------------
 # In-house GP-EI (logEI) sampler. A Matérn-5/2 Gaussian process over the
 # `[0, 1]^d` unit hypercube with a `faer` Cholesky and the numerically-stable
-# analytic Log Expected Improvement (Ament et al. 2023). Gated, and in the
-# facade rather than in `atune_core`, for the same reason `cmaes` is: `faer` is
-# the heaviest edge in the graph and `atune_core` must stay tiny and
-# `wasm32`-clean in EVERY feature combination. PB2
-# is its only dependent.
+# analytic Log Expected Improvement (Ament et al. 2023). Off by default because
+# `faer`, the linear-algebra dependency it needs, is the heaviest thing in the
+# graph.
 gp = ["dep:faer", "dep:libm", "dep:rand", "dep:rand_chacha", "dep:serde"]
-# In-house PB2 — Population-Based Bandit: the first facade
-# `Scheduler`. A time-varying GP-bandit variant of PBT that replaces PBT's random
-# hyperparameter perturbation with the perturbation that maximizes a time-varying
-# GP-UCB acquisition, and emits `Decision::Fork`. It reuses the `gp` feature's
-# `faer` Cholesky for its bespoke time-varying GP (a temporal forgetting factor ×
-# the in-house Matérn-5/2 spatial kernel), so it `implies gp` and pulls NO new
-# dependency of its own — and, like every heavy-dep algorithm, lives in the
-# facade so `atune_core` never learns the word `faer`.
+# In-house PB2 — Population-Based Bandit: a time-varying GP-bandit variant of
+# PBT that replaces PBT's random hyperparameter perturbation with the perturbation
+# that maximizes a time-varying GP-UCB acquisition, and emits `Decision::Fork`. It
+# reuses the `gp` feature's `faer` Cholesky for its bespoke time-varying GP (a
+# temporal forgetting factor × the in-house Matérn-5/2 spatial kernel), so it
+# `implies gp` and pulls NO new dependency of its own.
 pb2 = ["gp"]
-# In-house CARBS — Cost-Aware pareto-Regional Bayesian Search: a
-# cost-aware Bayesian-optimization facade `Sampler`. A CARBS study is
-# two-objective — `[<performance>, Minimize(cost)]` — and the sampler reads
-# performance and a user-returned cost scalar, fitting a performance GP, a
-# log-cost GP and a 1-D per-cost Pareto-baseline GP, then doing Gaussian-ball
-# local search around the cost-vs-performance frontier scored by EI over that
-# baseline. It reuses the `gp` feature's `faer` Cholesky / Matérn / logEI for all
-# three GPs, so it `implies gp` and pulls NO new dependency of its own — and, like
-# every heavy-dep algorithm, lives in the facade so `atune_core` never learns the
-# word `faer`.
+# In-house CARBS — Cost-Aware pareto-Regional Bayesian Search: a cost-aware
+# Bayesian-optimization `Sampler`. A CARBS study is two-objective —
+# `[<performance>, Minimize(cost)]` — and the sampler reads performance and a
+# user-returned cost scalar, fitting a performance GP, a log-cost GP and a 1-D
+# per-cost Pareto-baseline GP, then doing Gaussian-ball local search around the
+# cost-vs-performance frontier scored by EI over that baseline. It reuses the `gp`
+# feature's `faer` Cholesky / Matérn / logEI for all three GPs, so it `implies gp`
+# and pulls NO new dependency of its own.
 carbs = ["gp"]
-# In-house CMA-ES sampler. `faer` is the linalg floor: it does the
-# covariance eigendecomposition and nothing else. Gated because that dependency
-# tree is the heaviest thing in the graph and `atune_core` must stay tiny and
-# `wasm32`-clean; a heavy-dep algorithm lives in the facade for exactly this
-# reason, so `atune_core` never learns the word `faer`.
+# In-house CMA-ES sampler. `faer` does the covariance eigendecomposition and
+# nothing else. Gated because that dependency tree is the heaviest thing in the
+# graph, and the sampler lives in the facade so that turning it off leaves
+# `atune_core` tiny and `wasm32`-clean.
 cmaes = ["dep:faer", "dep:rand", "dep:rand_chacha", "dep:serde"]
-# `SqliteStorage` backed by bundled rusqlite. `bundled` compiles the
-# SQLite amalgamation into the binary, so there is no system-sqlite dependency
-# and no version skew between machines. Gated, and in the facade rather than in
-# `atune_core`, for the same reason `cmaes` is: `atune_core` must stay tiny and
-# `wasm32`-clean, and it must never gain a `rusqlite`/`cc` edge in ANY feature
-# combination.
+# `SqliteStorage` backed by bundled rusqlite. `bundled` compiles the SQLite
+# amalgamation into the binary, so there is no system-sqlite dependency and no
+# version skew between machines — at the price of a C compiler at build time.
+# Gated, and in the facade rather than in `atune_core`, so that a build without it
+# never gains a `rusqlite`/`cc` edge.
 #
 # It implies `system`: a file-backed SQL database *is* OS code (fs + a system
 # clock for `created_at`/`finished_at`), exactly like `JournalStorage`, which
 # `atune_core` gates the same way. A `--no-default-features` (wasm) build never
 # sees it.
 sqlite = ["system", "dep:rusqlite", "dep:serde", "dep:serde_json"]
-# In-house PED-ANOVA hyperparameter-importance analysis: the
-# `atune::importance` module, computing closed-form, deterministic importances
-# over completed trials. It lives in the facade, not `atune_core`, only because
-# it wants a high-accuracy `erf`; `libm` supplies it (a Rust port of the same
-# FDLIBM routine C's `math.erf` reduces to, which is what makes the importances
-# match Optuna's `PedAnovaImportanceEvaluator` to floating-point precision).
-# `libm` is pure Rust with no further edges and is pulled in only by this
-# feature, so a default or `--no-default-features` build never compiles it and
-# `atune_core` never learns the word.
+# In-house PED-ANOVA hyperparameter-importance analysis: the `atune::importance`
+# module, computing closed-form, deterministic importances over completed trials.
+# It lives in the facade, not `atune_core`, only because it wants a high-accuracy
+# `erf`; `libm` supplies it (a Rust port of the same FDLIBM routine C's `math.erf`
+# reduces to, which is what makes the importances match Optuna's
+# `PedAnovaImportanceEvaluator` to floating-point precision). `libm` is pure Rust
+# with no further edges and is pulled in only by this feature, so a default or
+# `--no-default-features` build never compiles it.
 importance = ["dep:libm"]
-# Tokio adapter wrapping ask/tell for async objectives (not yet scheduled).
+# Reserved: a Tokio adapter wrapping ask/tell for async objectives. The name
+# exists so downstream wiring can already refer to it; nothing is implemented
+# behind it and enabling it changes nothing.
 async = []
 
-# Optuna journal interop. The **export** half — `atune export --optuna`, an
-# Optuna journal-file writer so an atune study opens in optuna-dashboard with
-# zero GUI code — and the **import** half (`atune import`, an Optuna-journal
-# reader). Both are journal-file only; the RDB-sqlite writer is the separate
-# `optuna-rdb` feature below (it needs the sqlite dependency the journal path
-# does not). This feature pulls `serde_json` (already in the graph via
-# `atune_core`) only to render shortest round-tripping floats; it is otherwise
-# dependency-free and `atune_core` stays untouched (this is a facade-only
-# feature).
+# Optuna journal interop, both directions. The **export** half is `atune export
+# --optuna`, an Optuna journal-file writer, so an atune study opens in
+# optuna-dashboard with no GUI code of ours; the **import** half is `atune import`,
+# an Optuna-journal reader. Both are journal-file only — the RDB-sqlite writer is
+# the separate `optuna-rdb` feature below, which needs the sqlite dependency the
+# journal path does not. This feature pulls `serde_json` (already in the graph)
+# only to render shortest round-tripping floats, and is otherwise
+# dependency-free.
 optuna-compat = ["dep:serde_json"]
-# The network storage backend: `RemoteStorage` (a `Storage` client) and
-# the `atune serve` loop, speaking a thin newline-delimited-JSON wire protocol
-# over `std::net` TCP. It is host-only by nature (TCP is OS code) and **off by
-# default**, so the wasm and `--no-default-features` gates never compile
-# `std::net` and stay green. It needs **no new dependency**: `std::net` is in
-# `std`, and the frames are rendered/parsed with `serde_json` (already in the
-# graph via `atune_core`; `float_roundtrip` makes that parse bit-exact and the
-# module mirrors the journal's non-finite-float string encoding).
+# The network storage backend: `RemoteStorage` (a `Storage` client) and the
+# `atune serve` loop, speaking a thin newline-delimited-JSON wire protocol over
+# `std::net` TCP. It is host-only by nature (TCP is OS code) and **off by
+# default**, so a wasm or `--no-default-features` build never compiles `std::net`.
+# It needs **no new dependency**: `std::net` is in `std`, and the frames are
+# rendered and parsed with `serde_json` (already in the graph; `float_roundtrip`
+# makes that parse bit-exact, and the module mirrors the journal's non-finite-float
+# string encoding).
 remote = ["dep:serde", "dep:serde_json"]
-# Optuna **RDB-sqlite** export: `atune export --optuna-rdb <file.db>`
-# writes Optuna's relational on-disk form (the `sqlite:///…` `RDBStorage`
-# database), schema mirrored from what the installed Optuna 4.9.0 actually
-# writes. It is `optuna-compat` (the shared distribution/state/attr mapping) plus
-# `sqlite` (the bundled `rusqlite` this writer opens the fresh database with), so
-# the heavy `rusqlite` edge only enters when this feature is on — the plain
-# journal export stays dependency-light.
+# Optuna **RDB-sqlite** export: `atune export --optuna-rdb <file.db>` writes
+# Optuna's relational on-disk form (the `sqlite:///…` `RDBStorage` database), with
+# the schema mirrored from what Optuna 4.9.0 actually writes. It is
+# `optuna-compat` (the shared distribution/state/attr mapping) plus `sqlite` (the
+# bundled `rusqlite` this writer opens the fresh database with), so the heavy
+# `rusqlite` edge only enters when this feature is on — the plain journal export
+# stays dependency-light.
 optuna-rdb = ["optuna-compat", "sqlite"]
 
 [dependencies]
@@ -176,3 +168,9 @@ atune_core = { workspace = true, features = ["conformance"] }
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+# Build docs with every feature (notably `cmaes`, `gp`, `sqlite`, `remote` and
+# the Optuna interop) so the optional samplers, backends and modules appear.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

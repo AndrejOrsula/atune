@@ -6,7 +6,6 @@
 //! stack) opens it with zero atune GUI code. The heavy lifting — the exact
 //! distribution/state/intermediate/attr mapping — lives in
 //! [`atune::optuna_compat`]; this module is the CLI shell around it.
-
 use std::fs::File;
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;

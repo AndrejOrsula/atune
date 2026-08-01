@@ -41,6 +41,28 @@ allow = [
     # dependency) is Zlib-licensed: a permissive, OSI-approved, FSF-free license
     # with no binary-attribution burden, in the same class as MIT/BSD.
     "Zlib", # https://spdx.org/licenses/Zlib.html
+    # The four below all arrive through `atune_gui` (`publish = false`), which
+    # landed without extending this list — so `cargo deny check licenses`,
+    # and therefore the whole `deny` CI job, has been red since then. Each is
+    # permissive and in the same class as the entries above.
+    #
+    # `libloading` (dlib → wayland-sys → glutin → eframe) is ISC: the two-clause
+    # BSD text with one redundant sentence removed, OSI-approved and FSF-free.
+    "ISC", # https://spdx.org/licenses/ISC.html
+    # `clipboard-win` and `error-code` (arboard → egui-winit → eframe) are
+    # BSL-1.0. Boost's licence is permissive and OSI-approved, and unlike MIT it
+    # does not even require attribution in a *binary* distribution. Both are
+    # `cfg(windows)` and are never compiled on the Linux CI host; cargo-deny
+    # evaluates every target, which is why they surface here at all.
+    "BSL-1.0", # https://spdx.org/licenses/BSL-1.0.html
+    # `epaint_default_fonts` (epaint → egui) is `(MIT OR Apache-2.0) AND OFL-1.1
+    # AND Ubuntu-font-1.0`: the code is dual MIT/Apache like everything else, and
+    # the two extra terms cover the *font data* it embeds. Both are the standard
+    # permissive font licences — they permit redistribution and embedding, and
+    # restrict only selling the fonts on their own and reusing the reserved
+    # names.
+    "OFL-1.1",         # https://spdx.org/licenses/OFL-1.1.html
+    "Ubuntu-font-1.0", # https://spdx.org/licenses/Ubuntu-font-1.0.html
 ]
 exceptions = []
 

@@ -1,0 +1,20 @@
+[package]
+name = "atune_plugin_example"
+description = "An out-of-tree sampler, as a plugin author would write it: the standing check that atune_core's seams are implementable from outside"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Never released: this crate exists to be *compiled*, as the workspace gate's
+# proof that a third party can implement the seams. Publishing it would suggest
+# it is a dependency to take.
+publish = false
+
+[dependencies]
+# The example uses only `atune_core` with defaults off, keeping facade and `system` dependencies out.
+atune_core = { path = "../atune_core", default-features = false }
+
+[lints]
+workspace = true

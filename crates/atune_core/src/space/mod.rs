@@ -9,7 +9,8 @@
 //! | [`Assignment`] | what a whole trial was set to (sorted by name) |
 //! | [`SpaceSchema`] | which parameters a study declares (in declaration order) |
 //!
-//! Two invariants run through all of them:
+//! Two invariants run through all of them — the guide states them under [the
+//! four kinds of parameter](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/):
 //!
 //! - **Parameters are identified by stable string names, values are typed.**
 //!   Nothing is keyed on declaration order (the footgun that global-counter

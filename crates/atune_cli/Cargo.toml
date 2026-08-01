@@ -11,6 +11,15 @@ readme = "README.md" # relative to this package, not the workspace root
 keywords.workspace = true
 categories = ["command-line-utilities", "science"]
 
+[lib]
+# documentation generator applies `clap::CommandFactory` to `atune_cli::Cli` to
+# write the CLI reference page, which is impossible while the clap types are
+# private to a binary. Scraping recursive `--help` text and a hidden
+# `--dump-docs` subcommand were the rejected alternatives. Name and path are the
+# defaults (`atune_cli`, `src/lib.rs`); this section exists to say why the target
+# does. It does not collide with the facade library the way the binary does — the
+# lib is `atune_cli`, not `atune` — so it is documented normally.
+
 [[bin]]
 name = "atune"
 path = "src/main.rs"
@@ -53,6 +62,20 @@ assert_cmd = "2"
 predicates = "3"
 # Each test gets an isolated directory for its journal and helper child.
 tempfile = "3"
+# the CLI how-to prose in `examples/cli/*.md` *is* the test. `trycmd` enumerates
+# each file's `console` blocks, runs every `$ atune …` line against this
+# package's own `atune` binary, and compares the transcript that follows it.
+# `TRYCMD=overwrite cargo test -p atune_cli --test cli_docs` rewrites the
+# expected output in place when the CLI legitimately changes. Licensed
+# `Apache-2.0 OR MIT`, which `deny.toml` already allows.
+trycmd = "1.2"
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+# The CLI declares no features of its own; `all-features` is set anyway so the
+# setting cannot go stale if one is added, and `--cfg docsrs` matches the rest
+# of the workspace.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

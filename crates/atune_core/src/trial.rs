@@ -1,7 +1,8 @@
 //! Trials: state, snapshots, handles and deltas.
 //!
 //! A trial is one evaluation of one configuration. Its life is a small state
-//! machine:
+//! machine — the guide walks it in [Studies and
+//! trials](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/):
 //!
 //! ```text
 //! Waiting ──ask──► Running ──tell──► Complete
@@ -103,8 +104,9 @@ impl TrialState {
 /// is a value: cloning one and holding it while other workers advance the
 /// study is safe and is the intended usage.
 ///
-/// Objective values are a `Vec<f64>` from day one — multi-objective is not a
-/// later bolt-on, and neither are intermediate
+/// Objective values are a `Vec<f64>` from day one — [multi-objective is not a
+/// later bolt-on](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)
+/// — and neither are intermediate
 /// values, which are keyed by the study's declared
 /// [`ResourceUnit`](crate::study::ResourceUnit).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,7 +172,8 @@ pub struct FrozenTrial {
     /// created, and the journal format would otherwise have to change to
     /// grow the field later.
     pub parent: Option<TrialId>,
-    /// The per-seed sub-results of a multi-seed fan (
+    /// The per-seed sub-results of a [multi-seed
+    /// fan](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/).
     ///
     /// A trial run under a [`SeedProtocol`](crate::seed_protocol::SeedProtocol)
     /// with a fan width above one evaluates the *same* configuration under
@@ -196,8 +199,8 @@ pub struct FrozenTrial {
     /// replicate (an empty fan).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replicates: Vec<ReplicateResult>,
-    /// The typed constraint values the trial recorded, if any
-    /// (the typed side tables).
+    /// The typed constraint values the trial recorded, if any — see
+    /// [Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/).
     ///
     /// **`≤ 0` is satisfied, `> 0` is violated** — the convention the whole
     /// feasibility-first machinery rests on
@@ -352,7 +355,8 @@ pub struct TrialRecord {
 /// Covers two cases:
 ///
 /// - **enqueued trials**: fixed parameters the user wants evaluated, which
-///  take priority over sampling;.
+///   take priority over sampling ([what a trial's parameters actually
+///   are](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/));
 /// - **forks**: a child of `parent`, used by PBT-style schedulers.
 /// Storage persists the reference onto [`FrozenTrial::parent`]; does
 ///   nothing else with it.
@@ -400,9 +404,10 @@ impl TrialTemplate {
 /// seeds [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) from this value and is
 /// automatically deterministic **per trial number**, regardless of which
 /// worker runs the trial, in which order trials complete, or how many threads
-/// exist. That is the determinism guarantee
-/// and it is what lets a multithreaded study
-/// evaluate exactly the configuration set a single-threaded one would.
+/// exist. That is the [determinism
+/// contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/),
+/// and it is what lets a multithreaded study evaluate exactly the
+/// configuration set a single-threaded one would.
 ///
 /// ```
 /// use atune_core::id::{TrialId, TrialNumber};

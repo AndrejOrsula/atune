@@ -6,7 +6,6 @@
 //! by injecting one genuine equation error at a time into the production code
 //! and confirming each is caught; the injections and the tests that caught them
 //! are listed on the individual tests.
-
 #![allow(
     clippy::unwrap_used,
     clippy::float_cmp,

@@ -3,7 +3,7 @@
 //! Everything here is **in-house**: the standard library's `f64::erf`
 //! is still unstable, and pulling a numerics crate for three special
 //! functions would violate the "core stays light" rule
-//! — all three functions are pure, total and
+//! for the core. All three functions are pure, total and
 //! finite on their documented domains — no input a TPE decision can produce
 //! makes them return NaN — which is what keeps the sampler off the panic
 //! paths safety rule forbids.
@@ -20,7 +20,6 @@
 //! the bias cancels to first order, and the quality oracle
 //! (`tpe::tests`) measures the end result empirically rather than trusting the
 //! constants.
-
 use core::f64::consts::{PI, SQRT_2};
 
 /// The Gauss error function, via Abramowitz–Stegun 7.1.26.

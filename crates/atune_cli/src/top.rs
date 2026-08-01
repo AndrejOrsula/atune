@@ -1,7 +1,7 @@
 //! `atune top` — a live terminal view of a study, read from its journal.
 //!
-//! The live viewer, which
-//! *renders a live study from storage without any server*. It opens the
+//! The viewer — *renders a live study from storage without any
+//! server*. It opens the
 //! journal **read-only** — no create, no lock — builds a [`Study`] over it, and
 //! refreshes on a timer by re-syncing that handle's [`StudyView`]; a study being
 //! written concurrently by an `atune run` therefore just shows its latest synced
@@ -26,7 +26,6 @@
 //! then assert the rendered text carries the right counts, the best trial and
 //! the recent-trials rows. The live loop is the only part that touches a real
 //! terminal, and it is a thin wrapper over the same [`draw`].
-
 use std::io::{self, Stdout};
 use std::time::Duration;
 

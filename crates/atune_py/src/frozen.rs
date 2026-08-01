@@ -9,8 +9,8 @@ use crate::convert::state_label;
 /// An immutable snapshot of a finished (or in-flight) trial, as Python sees it.
 ///
 /// Mirrors `atune_facade::trial::FrozenTrial`, resolving categorical values to
-/// their **labels** (categoricals cross the
-/// boundary by label, never by index).
+/// their **labels** — categoricals cross the boundary by label, never by index
+/// (see [Search spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)).
 #[pyclass(name = "FrozenTrial", frozen, module = "atune")]
 pub(crate) struct FrozenTrial {
     inner: atune_facade::trial::FrozenTrial,

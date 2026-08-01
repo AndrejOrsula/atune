@@ -2,11 +2,10 @@
 //!
 //! Every operator constant below is derived **in the test body** from the
 //! published formulas — never by calling the function under test
-//! independently. Where a random draw is involved the test
+//! Where a random draw is involved the test
 //! replays the *same* `ChaCha8Rng` stream (there is no closed form for `ChaCha`)
 //! but applies the formula to it independently, which is what the CMA-ES golden
 //! does and what makes an equation error visible.
-
 #![allow(
     clippy::unwrap_used,
     clippy::float_cmp,

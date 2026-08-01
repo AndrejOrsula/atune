@@ -228,7 +228,7 @@ impl MoProblem {
     /// (ZDT2) of 64 seeds under this generous reference, against `0.953` /
     /// `0.969` under the tight one — so the headline does not depend on the
     /// choice. It is the *less* converged regimes where a generous reference
-    /// flatters a scattered sample (the NSGA-II notes), which
+    /// flatters a scattered sample (`earlier design notes`, the NSGA-II notes), which
     /// is why the choice is documented rather than incidental.
     ///
     /// [`reference`]: MoProblem::reference

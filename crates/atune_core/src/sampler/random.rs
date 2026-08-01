@@ -1,5 +1,4 @@
 //! Uniform random sampling, keyed per parameter name.
-
 use crate::error::Result;
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -18,7 +17,8 @@ use std::collections::BTreeMap;
 /// # Determinism
 ///
 /// Each value is a pure function of `(trial.sampler_seed, parameter name,
-/// distribution)` — the determinism contract's guarantee.
+/// distribution)` — the [determinism
+/// contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 /// Concretely, one draw is
 ///
 /// ```text

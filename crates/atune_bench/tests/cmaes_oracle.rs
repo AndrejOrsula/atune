@@ -26,7 +26,7 @@
 //!
 //! A stochastic searcher does not beat another on every seed, and an oracle that
 //! says it does is a fixture pinned to the seeds it was written against — the
-//! DEHB lesson. Every quality claim below is a
+//!  lesson (`earlier design notes`, DEHB notes). Every quality claim below is a
 //! **win-rate** over [`SEEDS`] ([`assert_win_rate`]) or an **aggregate** (mean /
 //! median), never a per-seed universal. Structural properties (the condition
 //! number, the orthogonality of the rotation, the location of the optimum,

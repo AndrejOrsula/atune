@@ -1,0 +1,893 @@
+//! `cargo dev check-guide-links` — every guide citation names a live page.
+//!
+//! # Why this is a separate command
+//!
+//! The cleanup de-internalised the public rustdoc: it replaced `repository-only`
+//! citations with links to the guide. With no site deployed it had to use the
+//! repository form — a `github.com/…/blob/main/docs/<page>.md` URL — which resolves
+//! but points at the *source file* rather than at the published page, and pins a
+//! moving `main` rather than a version (the section. The cleanup removed all 131 of them —
+//! 127 in the six documented crates, 4 republished onto generated pages — to
+//! [`crate::markdown::SITE_PAGE_PREFIX`], and this command is what keeps them swept.
+//!
+//! It earns its place on the second check. Nothing in the tree notices today when a
+//! doc comment cites a guide page that has been renamed or deleted: rustdoc does
+//! not resolve URLs, `mkdocs build --strict` never sees a doc comment, and
+//! checks the API map rather than prose. A citation of `concepts/storage/` after
+//! that page is renamed is a link that looks right in every review and 404s for
+//! every reader.
+//!
+//! # The four checks
+//!
+//! 1. **No repository form survives.** No file outside `internal design directory/` spells any of
+//!    [`REPOSITORY_DOCS_PREFIXES`] — both of GitHub's, the file form and the
+//!    directory form. The sweep stays swept: a doc comment written next year cannot
+//!    quietly reintroduce a repository link, which is how the first 131 accumulated.
+//! 2. **Every site-absolute citation names `latest`, and a page that exists.** A
+//!    `…/latest/<section>/<page>/` URL is parsed back to `docs/<section>/<page>.md`
+//!    and the file is required. This is the check nothing else in the tree can make.
+//!
+//!    The scan keys on the site *root*, so it finds a citation naming **any**
+//!    version segment and then requires the segment to be
+//!    [`markdown::SITE_VERSION`]. Keying on the whole `…/latest/` literal — which is
+//!    what it did until the section was closed — meant it could only ever see the
+//!    citations that were already right: `…/atune/dev/concepts/nonexistent/` was not
+//!    a citation to it at all, and passed every check while naming nothing. The
+//!    exceptions are [`VERSION_EXEMPT`] and are printed on every green run.
+//! 3. **No generated page under `docs/` carries a site-absolute URL.** Rule (4)'s
+//!    invariant, checked over the files on disk rather than trusted:
+//!    [`crate::markdown::site_links_page_relative`]
+//!    is what makes such a URL page-relative, so one surviving means the rewrite did
+//!    not fire — the page was hand-edited, the citation arrived in a spelling the
+//!    rewrite refuses (an autolink or bare prose, neither of which has a
+//!    page-relative form), or the rewrite no longer runs at all. The list of
+//!    generated pages comes from [`generate_all::generators`], never from a constant
+//!    here, so a tenth generator is covered by existing.
+//! 4. **No doc comment of a registry crate cites the internal corpus.** The cleanup removed
+//!    341 such lines out of the five crates that reach crates.io or `PyPI` and nothing
+//!    stood guard over the result, so the invariant held only until somebody edited
+//!    a doc comment. See [`REGISTRY_CRATES`] — including for the half that is
+//!    *counted* rather than gated, and why.
+//!
+//! # What this command covers, and what it does not
+//!
+//! It reads every UTF-8 file in the repository except the directories in
+//! [`SKIPPED`], symbolic links included and each target walked once, so a citation
+//! in a doc comment, a README, a page, a workflow, a
+//! manifest comment or a runtime message string is all equally in scope. That
+//! breadth is the point: the 131 occurrences the sweep found lived in `.rs`, `.md`
+//! and `.pyi` files, and two of them were `format!` strings a reader sees at run
+//! time rather than doc comments at all.
+//!
+//! A site URL under one of [`NOT_A_PAGE`] is skipped by check 2, and that is a
+//! genuine gap rather than a tidy exclusion — see the constant.
+//!
+//! Three things it cannot see, each already owned elsewhere:
+//!
+//! - **whether a page-relative link resolves.** `mkdocs build --strict` with
+//!   `validation.links.not_found` and `validation.links.anchors` does that, on every
+//!   build, which is the whole reason rules (3) and (4) emit relative links at all.
+//! - **whether a generated page equals what its generator would write.**
+//! `generate-all --mode check` does that. This command reads the file on
+//! disk, so the two are a pair in the same sense and are: a hand-edited
+//!   page that reintroduced an absolute URL fails *here*, and a generator that would
+//!   emit one fails *there*.
+//! - **whether a `docs.rs` URL is right.** `atune_derive` cannot use an intra-doc
+//!   link — `atune` depends on it, so the reverse dependency does not exist — so its
+//!   three citations are hand-spelled `docs.rs` URLs and must stay absolute. Nothing
+//!   here or anywhere else resolves them; the anchor they name was verified against
+//! a real `cargo doc` tree by hand.
+
+use crate::error::{Error, Result};
+use crate::generate_all;
+use crate::generated_doc::repo_root;
+use crate::markdown::{self, SITE_PAGE_PREFIX};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// This command's name, for fail-closed error messages.
+const CHECKER: &str = "check-guide-links";
+
+///
+/// **Both of GitHub's spellings.** `blob/main/docs/<page>.md` is the one the sweep
+/// met, because it is what the "copy link" button gives for a file; `tree/main/docs/`
+/// is what it gives for a *directory*, is what the section names when it records the
+/// form, and is what a hand-written citation of a section — `…/tree/main/docs/howto/`
+/// — spells. Only the first was rejected, so the second was a repository link check 1
+/// existed to forbid and did not see (the section).
+///
+/// Spelled in two halves on purpose. This checker reads its own source like every
+/// other file in the tree, so a single literal here would make check 1 fail on the
+/// file that implements it — and exempting this file would be a hole in exactly the
+/// check whose value is that it has none. `concat!` resolves at compile time, so the
+/// strings the scan uses are whole prefixes while the source carries no half in a
+/// form the scan matches.
+///
+/// Each entry is the ref-and-kind segment, for quoting back the form actually
+/// found, and the whole prefix the scan matches.
+const REPOSITORY_DOCS_PREFIXES: [(&str, &str); 2] = [
+    (
+        "blob/main",
+        concat!("https://github.com/AndrejOrsula/atune/", "blob/main/docs/"),
+    ),
+    (
+        "tree/main",
+        concat!("https://github.com/AndrejOrsula/atune/", "tree/main/docs/"),
+    ),
+];
+
+/// Directory names never descended into.
+///
+/// `target` and `site` are build output; `.git` is the object store.
+/// The remaining entries in [`SKIPPED`] are tool caches.
+const SKIPPED: [&str; 8] = [
+    ".git",
+    "target",
+    "site",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".venv",
+];
+
+/// Files allowed to name a version segment other than `latest`, with the reason.
+///
+/// The macro-link test exercises both the pre-release `dev` URL and a released
+/// version URL, so it is exempt from the normal latest-version rule.
+const VERSION_EXEMPT: [(&str, &str); 1] = [(
+    "docs/_build/test_macros.py",
+    "it asserts what the Rust-link resolver emits, and both resolver branches are \
+     version segments — a test of the rule cannot be bound by the rule",
+)];
+
+/// The crates whose doc comments may not cite the internal corpus, and the crates
+/// whose doc comments still do.
+///
+/// The cleanup took the internal `repository-only` citations out of the five crates
+/// that reach a *package registry* — the four published to crates.io plus
+/// `atune_py`, whose docstrings become the `PyPI` page — and left 118 lines in
+
+/// crates are `publish = false` and "never reach `docs.rs`". Nothing stood guard
+/// over the result, so the invariant held only until somebody edited a doc comment.
+/// This is that guard, and it is the half that can be enforced today: the five must
+/// stay at zero, which they are.
+///
+/// **The premise is no longer true, and the other half is the section.** gives
+/// every crate a published reference at `/atune/<version>/api/rust/` *because* it
+/// never reaches docs.rs, so the same fact that excused those crates is what
+/// publishes them. Measured against the real `cargo doc --workspace` tree: 54 pages
+
+/// `atune_gui` 1 — which is the the section violation the sweep exists to prevent, on the
+/// pages created. `atune_dev` was added later and is not included in that count.
+/// Repairing them is prose work with a per-citation judgement (the section's rule table:
+/// a user-relevant fact becomes a guide link, a build note moves to a plain `//`),
+/// so the counts are printed on every green run rather than gated: a number that
+/// shows up on every run is a debt somebody can watch shrink.
+const REGISTRY_CRATES: [&str; 5] = [
+    "crates/atune_core/src",
+    "crates/atune/src",
+    "crates/atune_cli/src",
+    "crates/atune_derive/src",
+    "crates/atune_py/src",
+];
+
+/// The internal corpus, as a doc comment would spell it.
+///
+/// Two halves, for the reason [`REPOSITORY_DOCS_PREFIXES`] is: this file's own
+/// module documentation has to name the directory it exempts.
+const INTERNAL_CORPUS: &str = concat!("docs/", "design/");
+
+/// Where a guide page lives, for turning a site URL back into a file.
+const DOCS_DIR: &str = "docs";
+
+/// Site paths that are **not** published from a `docs/**.md` page, so check 2 has no
+/// file to look for.
+///
+/// the section's layout puts four subtrees under each version, and only `api/python/` among
+/// them is an mkdocs page (`docs/api/python.md`). The other three are copied in:
+/// `api/rust/` is `cargo doc --workspace --all-features`, `demo/` is the
+/// `atune_gui` wasm build, `bench/` is `benchmark.html`. Parsing one of those back to
+/// `docs/api/rust/atune/trait.Storage.html.md` and demanding the file is a question
+/// with no answer, so they are skipped here — **and skipping them is a real gap**,
+/// named rather than hidden: whether a page in the rustdoc tree exists is the
+/// question (`check-api-links`), and `/demo/` and `/bench/` arrive with the deploy
+/// work that provisions them. What none of the three has today is any check that
+/// *prose* naming one of them resolves. the section goes further and says prose should never
+/// spell such a URL at all — it names a symbol and `api_links.yml` resolves it — so
+/// the eventual right answer here is probably to reject rather than skip.
+const NOT_A_PAGE: [&str; 3] = ["api/rust/", "demo/", "bench/"];
+
+/// Runs the four checks, reporting every failure rather than the first.
+///
+/// Prints the number of citations it resolved, so a green run says what it looked
+/// at: a check that passes silently is indistinguishable from a check that found
+/// nothing to look at.
+///
+/// # Errors
+///
+/// One [`Error`] per offending link, each naming the file, the line and the link.
+/// Collected rather than short-circuited, for the reason `check-api-links` collects
+/// them: whoever has just renamed a page wants the whole list.
+pub fn run() -> core::result::Result<(), Vec<Error>> {
+    let root = repo_root();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Err(error) = collect_files(root, &mut files, &mut visited) {
+        return Err(vec![error]);
+    }
+    files.sort();
+
+    let mut failures: Vec<Error> = Vec::new();
+    let mut resolved = 0_usize;
+    let mut scanned = 0_usize;
+    let mut corpus_debt: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &files {
+        let Some(relative) = relative_to_root(root, path) else {
+            continue;
+        };
+        // A non-UTF-8 file is not documentation. Read failures on a file that was
+        // just listed are the same case (a race, a permission), and neither can
+        // carry a citation.
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        scanned += 1;
+        let registry = REGISTRY_CRATES.iter().any(|src| relative.starts_with(src));
+        let crate_name = crate_of(&relative);
+        for (number, line) in text.lines().enumerate() {
+            let line_number = number + 1;
+            failures.extend(check_repository_form(&relative, line_number, line));
+            match (registry, &crate_name) {
+                (true, _) => {
+                    failures.extend(check_internal_corpus(&relative, line_number, line));
+                }
+                // Not gated, counted: the published `/api/rust/` tree carries these
+                // and the number belongs on every run rather than in a fact nobody
+                // re-reads (the section).
+                (false, Some(name)) if cites_corpus(line) => {
+                    *corpus_debt.entry(name.clone()).or_default() += 1;
+                }
+                _ => {}
+            }
+            for (segment, citation) in site_citations(line) {
+                // Any version segment is found; only `latest` is a citation this
+                // tree may write (the section). Reported before the page test, because
+                // `/dev/concepts/storage/` names a page that *does* exist and would
+                // otherwise pass.
+                if segment != markdown::SITE_VERSION {
+                    if !VERSION_EXEMPT.iter().any(|(path, _)| *path == relative) {
+                        failures.push(wrong_version(&relative, line_number, segment, citation));
+                    }
+                    continue;
+                }
+                if NOT_A_PAGE.iter().any(|tree| citation.starts_with(tree)) {
+                    continue;
+                }
+                resolved += 1;
+                failures.extend(check_page_exists(root, &relative, line_number, citation));
+            }
+        }
+    }
+    failures.extend(check_generated_pages(root));
+
+    if failures.is_empty() {
+        println!("{resolved} guide citation(s) in {scanned} file(s) resolve to a page that exists");
+        println!(
+            "  not checked by design: a site URL under {} — copied into the site rather than \
+             published from a `docs/**.md` page",
+            NOT_A_PAGE.join(", ")
+        );
+        for (path, reason) in VERSION_EXEMPT {
+            println!(
+                "  may name a version other than `{}`: {path} — {reason}",
+                markdown::SITE_VERSION
+            );
+        }
+        report_internal_corpus(&corpus_debt);
+        return Ok(());
+    }
+    Err(failures)
+}
+
+/// Check 1: no repository form appears anywhere.
+fn check_repository_form(relative: &str, line: usize, text: &str) -> Vec<Error> {
+    let mut failures = Vec::new();
+    // The form found is quoted back rather than a canonical one, so a `tree/main`
+    // citation is not reported as a `blob/main` one the reader cannot find on the
+    // line.
+    for (form, prefix) in REPOSITORY_DOCS_PREFIXES {
+        for (at, _) in text.match_indices(prefix) {
+            let slug = markdown::url_slug(&text[at + prefix.len()..]);
+            let page = slug.trim_end_matches(".md").trim_end_matches('/');
+            failures.push(unclassifiable(format!(
+                "{relative}:{line} links the guide by its repository source \
+                 (`…/{form}/{DOCS_DIR}/{slug}`). That names the file rather than the published \
+                 page, and pins a moving `main` rather than a version. Write \
+                 `{SITE_PAGE_PREFIX}{page}/` — a doc comment needs the absolute form because \
+                 `docs.rs` renders the same text, and the generators rewrite it page-relative \
+                 wherever it is republished on this site."
+            )));
+        }
+    }
+    failures
+}
+
+/// Check 2: the page a site-absolute citation names exists.
+fn check_page_exists(root: &Path, relative: &str, line: usize, citation: &str) -> Option<Error> {
+    let page = page_source(citation);
+    if root.join(&page).is_file() {
+        return None;
+    }
+    Some(unclassifiable(format!(
+        "{relative}:{line} cites `{SITE_PAGE_PREFIX}{citation}`, and `{page}` does not exist. \
+         Nothing else in this tree can see that: rustdoc does not resolve a URL, \
+         `mkdocs build --strict` never reads a doc comment, and `check-api-links` checks the API map rather \
+         than prose. Either the page was renamed — cite the new one — or the citation was \
+         guessed"
+    )))
+}
+
+/// Check 3: no generated page under `docs/` publishes a site-absolute URL.
+///
+/// The list comes from the generator registry rather than from a constant, so it
+/// covers a page added after this command was written.
+///
+/// This is the check `generate-all --mode check` cannot make, and the bite test
+/// measured it: removing the rewrite call from
+/// [`run_one`](crate::generated_doc::run_one) and re-running `--mode write` leaves
+/// ** green** — the file on disk equals what the generator now produces — while
+/// four pages carry the absolute URL again. asks "is the page what the generator
+/// writes?"; this asks "is what the generator writes correct?", and a regression in
+/// the rewrite itself is only visible to the second question.
+fn check_generated_pages(root: &Path) -> Vec<Error> {
+    let mut failures = Vec::new();
+    for doc in generate_all::generators() {
+        let page = doc.path();
+        if !page.starts_with(DOCS_DIR) || !markdown::is_markdown(page) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(page)) else {
+            failures.push(unclassifiable(format!(
+                "the `{}` generator writes `{page}`, which cannot be read; run \
+                 `cargo dev generate-all --mode write`",
+                doc.label()
+            )));
+            continue;
+        };
+        for (number, line) in text.lines().enumerate() {
+            for (segment, citation) in site_citations(line) {
+                failures.push(unclassifiable(format!(
+                    "{page}:{line} publishes the absolute URL `{root}{segment}/{citation}` on a \
+                     *generated* page. A reader of `/0.1.0/` would be thrown to `/{segment}/`, \
+                     and `mkdocs build --strict` cannot check an external URL. \
+                     `markdown::site_links_page_relative` is what makes such a link \
+                     page-relative, so one of three things happened: the page was hand-edited \
+                     (run `cargo dev generate-all --mode write`); the citation reached it in a \
+                     spelling the rewrite refuses — an autolink `<…>` or bare prose, neither of \
+                     which has a page-relative form, so spell it `[text]({SITE_PAGE_PREFIX}…)` \
+                     in the doc comment it comes from; or the rewrite itself no longer runs, \
+                     which `--mode check` cannot see because it compares the page against \
+                     whatever the generator now produces",
+                    line = number + 1,
+                    root = markdown::SITE_ROOT,
+                )));
+            }
+        }
+    }
+    failures
+}
+
+/// Does this line cite the internal corpus from a rendered doc comment?
+fn cites_corpus(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    (trimmed.starts_with("///") || trimmed.starts_with("//!")) && text.contains(INTERNAL_CORPUS)
+}
+
+/// The crate a `crates/<name>/src/…` path belongs to.
+fn crate_of(relative: &str) -> Option<String> {
+    let rest = relative.strip_prefix("crates/")?;
+    let (name, tail) = rest.split_once('/')?;
+    tail.starts_with("src/").then(|| name.to_owned())
+}
+
+/// Prints what the published `/api/rust/` tree still carries, and from where.
+fn report_internal_corpus(debt: &BTreeMap<String, usize>) {
+    if debt.is_empty() {
+        return;
+    }
+    let listed: Vec<String> = debt
+        .iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    let total: usize = debt.values().sum();
+    println!(
+        "  not gated, counted: {total} doc-comment line(s) cite `{INTERNAL_CORPUS}…` in crates \
+         that reach no registry ({}) — they are published anyway, at \
+         `/<version>/api/rust/`, because the API site publishes every crate's Rust reference there \
+         including those not published on docs.rs.",
+        listed.join(", ")
+    );
+}
+
+/// Check 4: no doc comment of a registry crate cites the internal corpus.
+///
+/// A `///` or `//!` line only. A plain `//` was never in scope — draws the
+/// boundary at what the comment is *about* and who can act on it, and a comment
+/// rustdoc does not render reaches nobody who cannot open the file it cites.
+fn check_internal_corpus(relative: &str, line: usize, text: &str) -> Option<Error> {
+    let trimmed = text.trim_start();
+    if !(trimmed.starts_with("///") || trimmed.starts_with("//!")) {
+        return None;
+    }
+    if !text.contains(INTERNAL_CORPUS) {
+        return None;
+    }
+    Some(unclassifiable(format!(
+        "{relative}:{line} cites `{INTERNAL_CORPUS}…` in a doc comment. This crate's rustdoc is \
+         published to a package registry — `docs.rs` for the four crates.io crates, PyPI for \
+         `atune_py`'s docstrings — where the corpus is a plain-text reference to a file the \
+         reader cannot access. \
+         The rule is: if the fact is \
+         user-relevant, link the guide page that states it — `{SITE_PAGE_PREFIX}<page>/`; if it \
+         is a build note, move it to a plain `//` comment, out of the rendered docs; if the item \
+         is private or inside a test, it was never in scope and the comment shape is what says so"
+    )))
+}
+
+/// Every site-absolute citation on one line, as `(version segment, page path)`.
+///
+/// Keyed on the site *root*, so a citation naming any version is found. Keying on
+/// the whole `…/latest/` literal meant the scan could only see the citations that
+/// were already right — `…/atune/dev/concepts/nonexistent/` was not a citation to
+/// it at all (the section).
+fn site_citations(text: &str) -> Vec<(&str, &str)> {
+    text.match_indices(markdown::SITE_ROOT)
+        .filter_map(|(at, _)| {
+            markdown::site_version_segment(&text[at + markdown::SITE_ROOT.len()..])
+        })
+        .collect()
+}
+
+/// A citation naming a version segment this tree may not write.
+fn wrong_version(relative: &str, line: usize, segment: &str, citation: &str) -> Error {
+    unclassifiable(format!(
+        "{relative}:{line} cites `{}{segment}/{citation}`, whose version segment is `{segment}` \
+         and not `{}`. Prose names one version and one only: a doc comment is static text that \
+         `docs.rs` renders as well as this site, so it cannot be page-relative, and `{}` is the \
+         one alias that exists in every state of the project — before the first release it \
+         aliases `dev`, and after it follows the newest release. Any other segment \
+         pins the sentence to a version the release train has not chosen, and a reader of a \
+         different version follows it out of the documentation they are reading. Write \
+         `{SITE_PAGE_PREFIX}{citation}`",
+        markdown::SITE_ROOT,
+        markdown::SITE_VERSION,
+        markdown::SITE_VERSION,
+    ))
+}
+
+/// The `docs/` source file a site URL's path came from.
+///
+/// `concepts/storage/` is published from `docs/concepts/storage.md`; the version
+/// root is published from `docs/index.md`. Any `#anchor` is dropped — whether an
+/// anchor exists is `mkdocs build --strict`'s question, and it can only ask it about
+/// the relative links rule (4) emits.
+fn page_source(citation: &str) -> String {
+    let path = citation
+        .split('#')
+        .next()
+        .unwrap_or(citation)
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return format!("{DOCS_DIR}/index.md");
+    }
+    format!("{DOCS_DIR}/{path}.md")
+}
+
+/// Every file under `directory`, skipping [`SKIPPED`] directory names.
+///
+/// **Symbolic links are followed**, to files and to directories alike.
+/// [`std::fs::DirEntry::file_type`] does not follow one, so a linked page or source
+/// file was neither `is_dir()` nor `is_file()` and fell out of the scan with no
+/// diagnostic — including out of the file count that is a green run's only evidence
+/// it looked at anything (the section, the section). This tree has eleven such links: ten
+/// `LICENSE-*` files and `crates/atune/examples`, which is how cargo sees the
+/// examples runs.
+///
+/// `visited` holds the canonical path of every directory already walked, which does
+/// two jobs at once: a link cycle terminates instead of hanging, and a directory
+/// reachable by two routes — `crates/atune/examples` *is* `examples/rust` — is
+/// walked once, so its citations are counted once.
+fn collect_files(
+    directory: &Path,
+    into: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    // A directory that cannot be canonicalised is walked rather than skipped; the
+    // `read_dir` below is the authority on whether it can be read at all.
+    if let Ok(canonical) = directory.canonicalize()
+        && !visited.insert(canonical)
+    {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(directory)
+        .map_err(|io| Error::io(directory.to_string_lossy().into_owned(), io))?;
+    for entry in entries {
+        let entry = entry.map_err(|io| Error::io(directory.to_string_lossy().into_owned(), io))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if SKIPPED.contains(&name.as_str()) {
+            continue;
+        }
+        // `metadata` follows the link; `file_type` would not. A broken link resolves
+        // to nothing and is silently dropped, which is the one case that costs
+        // nothing: it carries no text and names no file.
+        let Ok(kind) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_files(&path, into, visited)?;
+        } else if kind.is_file() {
+            into.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// A path as the repository-relative, `/`-separated string a message should name.
+///
+/// [`repo_root`] is `…/crates/atune_dev/../..`, so a child path carries the `../..`
+/// in the middle and cannot simply be string-stripped; it is canonicalised on both
+/// sides first.
+fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    Some(
+        path.strip_prefix(&root)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/"),
+    )
+}
+
+/// Wraps a message as this command's fail-closed error.
+fn unclassifiable(detail: String) -> Error {
+    Error::unclassifiable(CHECKER, detail)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests may panic"
+)]
+mod tests {
+    use super::{
+        NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT, check_page_exists,
+        check_repository_form, page_source, run, site_citations,
+    };
+    use crate::generated_doc::repo_root;
+    use crate::markdown;
+
+    /// The file form, which is the one the sweep met and the tests quote.
+    const REPOSITORY_DOCS_PREFIX: &str = REPOSITORY_DOCS_PREFIXES[0].1;
+
+    /// The page paths of one line's citations, dropping the version segment the
+    /// scan now also returns.
+    fn pages(text: &str) -> Vec<&str> {
+        site_citations(text)
+            .into_iter()
+            .map(|(_, page)| page)
+            .collect()
+    }
+
+    #[test]
+    fn the_tree_passes_every_check() {
+        // The gate itself, as a test: a slice that reintroduces a repository link or
+        // renames a guide page out from under a citation fails `cargo test` too,
+        // rather than only in whichever job runs the command.
+        if let Err(failures) = run() {
+            let listed: Vec<String> = failures.iter().map(ToString::to_string).collect();
+            panic!(
+                "check-guide-links found {}:\n{}",
+                failures.len(),
+                listed.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn the_repository_form_is_rejected_with_the_site_form_to_use() {
+        let line = format!("//! see [storage]({REPOSITORY_DOCS_PREFIX}concepts/storage.md)");
+        let failures = check_repository_form("crates/atune/src/lib.rs", 12, &line);
+        assert_eq!(failures.len(), 1);
+        let message = failures[0].to_string();
+        assert!(message.contains("crates/atune/src/lib.rs:12"), "{message}");
+        assert!(
+            message.contains(&format!("{SITE_PAGE_PREFIX}concepts/storage/")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn two_repository_links_on_one_line_are_two_failures() {
+        let line = format!(
+            "[a]({REPOSITORY_DOCS_PREFIX}concepts/storage.md) [b]({REPOSITORY_DOCS_PREFIX}concepts/determinism.md)"
+        );
+        assert_eq!(check_repository_form("docs/index.md", 1, &line).len(), 2);
+    }
+
+    #[test]
+    fn githubs_directory_form_is_rejected_too_and_quoted_as_itself() {
+        // the section names `tree/main/docs/` explicitly and only `blob/main/docs/` was
+        // matched, so a citation of a *section* — which is what the "copy link"
+        // button gives for a directory — was a repository link check 1 could not see
+        // (the section).
+        let (form, prefix) = REPOSITORY_DOCS_PREFIXES[1];
+        assert_eq!(form, "tree/main");
+        let line = format!("//! the how-tos live at <{prefix}howto/>");
+        let failures = check_repository_form("crates/atune/src/lib.rs", 3, &line);
+        assert_eq!(failures.len(), 1);
+        let message = failures[0].to_string();
+        // Quoted back as the form actually written, not translated to the other one.
+        assert!(message.contains("tree/main/docs/howto/"), "{message}");
+        assert!(!message.contains("blob/main"), "{message}");
+        assert!(
+            message.contains(&format!("{SITE_PAGE_PREFIX}howto/")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_citation_naming_another_version_is_found_and_refused() {
+        // the section: the scan keyed on the whole `…/latest/` literal, so it could
+        // only see the citations that were already right. `…/atune/dev/…` was not a
+        // citation to it — check 2 never ran on it, check 3 never saw it on a
+        // generated page, and the rewrite left it verbatim. Nothing else in the
+        // tree can see an external URL either, so the page it names could simply
+        // not exist.
+        let dev = format!("{}dev/concepts/nonexistent/", markdown::SITE_ROOT);
+        assert_eq!(
+            site_citations(&format!("see [x]({dev})")),
+            vec![("dev", "concepts/nonexistent/")]
+        );
+        let pinned = format!("{}0.1.0/concepts/storage/", markdown::SITE_ROOT);
+        assert_eq!(
+            site_citations(&format!("see [x]({pinned})")),
+            vec![("0.1.0", "concepts/storage/")]
+        );
+        // `latest` is the one that passes through to the page test.
+        assert_eq!(
+            site_citations(&format!("[x]({SITE_PAGE_PREFIX}concepts/storage/)")),
+            vec![("latest", "concepts/storage/")]
+        );
+        // The site's own address is not a citation: no segment to check.
+        assert!(site_citations(markdown::SITE_ROOT).is_empty());
+
+        let message =
+            super::wrong_version("crates/atune/src/lib.rs", 9, "dev", "concepts/storage/")
+                .to_string();
+        assert!(message.contains("crates/atune/src/lib.rs:9"), "{message}");
+        assert!(message.contains("is `dev` and not `latest`"), "{message}");
+        // …and names the citation to write instead. `0.1.0` here would be a page
+        // that *does* exist, which is why the segment is checked before the file.
+        assert!(
+            message.contains(&format!("{SITE_PAGE_PREFIX}concepts/storage/")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_registry_crate_may_not_cite_the_corpus_from_a_doc_comment() {
+        // The cleanup removed 341 lines out of these five crates and nothing has stood guard
+        // over the result since; the invariant held only until somebody edited a doc
+        // comment (the section).
+        let corpus = format!("{}sample.md", super::INTERNAL_CORPUS);
+        let doc = format!("/// The seeding contract (`{corpus}`).");
+        let error = super::check_internal_corpus("crates/atune_core/src/lib.rs", 4, &doc).unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("crates/atune_core/src/lib.rs:4"),
+            "{message}"
+        );
+        assert!(
+            message.contains("published to a package registry"),
+            "{message}"
+        );
+        // Both doc-comment shapes, and the indentation a nested item has.
+        assert!(super::check_internal_corpus("x", 1, &format!("    //! see {corpus}")).is_some());
+        // A plain `//` was never in scope: draws the boundary at what the
+        // comment is about and who can act on it, and rustdoc renders none of it.
+        assert!(super::check_internal_corpus("x", 1, &format!("// see {corpus}")).is_none());
+        assert!(super::check_internal_corpus("x", 1, "/// no citation here").is_none());
+    }
+
+    #[test]
+    fn the_registry_crates_are_the_ones_that_reach_a_registry() {
+        // The list is the gate's whole scope, so it is measured against the
+        // manifests rather than trusted: a crate that becomes publishable and is not
+        // added here is swept by nothing.
+        use super::REGISTRY_CRATES;
+        for src in REGISTRY_CRATES {
+            let manifest = repo_root()
+                .join(src.trim_end_matches("/src"))
+                .join("Cargo.toml");
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            // `atune_py` is `publish = false` and still reaches PyPI through the
+            // wheel — the one entry the manifest cannot justify on its own.
+            let publishable = !text.contains("publish = false");
+            assert!(
+                publishable || src.contains("atune_py"),
+                "{src} is neither publishable nor `atune_py`"
+            );
+        }
+        // …and the crates the gate does NOT cover are exactly the ones whose
+        // citations the run reports as counted rather than gated.
+        assert_eq!(REGISTRY_CRATES.len(), 5);
+    }
+
+    #[test]
+    fn the_crate_a_source_path_belongs_to_is_read_from_the_path() {
+        assert_eq!(
+            super::crate_of("crates/atune_bench/src/lib.rs").as_deref(),
+            Some("atune_bench")
+        );
+        assert_eq!(
+            super::crate_of("crates/atune_bench/src/a/b.rs").as_deref(),
+            Some("atune_bench")
+        );
+        // Not source: a manifest, a README, a test fixture outside `src/`.
+        assert!(super::crate_of("crates/atune_bench/Cargo.toml").is_none());
+        assert!(super::crate_of("crates/atune_bench/tests/x.rs").is_none());
+        assert!(super::crate_of("docs/index.md").is_none());
+    }
+
+    #[test]
+    fn the_one_file_that_may_name_a_version_is_named_and_still_needed() {
+        // Measured, not asserted, exactly as the design-corpus exemption is: the
+        // exempt file really does contain what the check rejects everywhere else,
+        // so `the_tree_passes_every_check` cannot be passing vacuously.
+        assert_eq!(VERSION_EXEMPT.len(), 1);
+        let (path, _) = VERSION_EXEMPT[0];
+        let text = std::fs::read_to_string(repo_root().join(path)).unwrap();
+        let offending: Vec<_> = text
+            .lines()
+            .flat_map(site_citations)
+            .filter(|(segment, _)| *segment != markdown::SITE_VERSION)
+            .collect();
+        assert!(
+            !offending.is_empty(),
+            "{path} no longer needs its exemption"
+        );
+    }
+
+    #[test]
+    fn a_citation_ending_a_sentence_keeps_the_page_and_drops_the_full_stop() {
+        // The delimiter set stopped at `,` and not at `.`, so a bare citation closing
+        // a sentence resolved to a page named `storage/.` and was reported missing:
+        // a red on a citation that is correct, whose obvious repair is to break the
+        // link (the section). This `slug` and the rewrite's also disagreed about which
+        // delimiters those were; both are `markdown::url_slug` now.
+        let prose = format!("See {SITE_PAGE_PREFIX}concepts/storage/.");
+        assert_eq!(pages(&prose), vec!["concepts/storage/"]);
+        assert_eq!(page_source("concepts/storage/"), "docs/concepts/storage.md");
+        let quoted = format!("'{SITE_PAGE_PREFIX}concepts/storage/'");
+        assert_eq!(pages(&quoted), vec!["concepts/storage/"]);
+        let listed = format!("{SITE_PAGE_PREFIX}concepts/storage/; and");
+        assert_eq!(pages(&listed), vec!["concepts/storage/"]);
+        // …while a `.` *inside* the path is still part of it: the repository form
+        // carries `.md`, and the rustdoc tree carries `trait.Storage.html`.
+        let file = format!("[x]({REPOSITORY_DOCS_PREFIX}concepts/storage.md)");
+        let message = check_repository_form("docs/index.md", 1, &file)[0].to_string();
+        assert!(message.contains("concepts/storage.md"), "{message}");
+        let rustdoc = format!("{SITE_PAGE_PREFIX}api/rust/atune/trait.Storage.html");
+        assert_eq!(pages(&rustdoc), vec!["api/rust/atune/trait.Storage.html"]);
+    }
+
+    #[test]
+    fn a_site_path_that_is_not_a_page_is_skipped_rather_than_demanded() {
+        // `api/rust/`, `demo/` and `bench/` are copied into the site, not published
+        // from `docs/**.md`, so there is no file for check 2 to look for. The skip is
+        // stated in `NOT_A_PAGE` and printed on every green run.
+        for tree in NOT_A_PAGE {
+            assert!(
+                format!("{tree}atune/trait.Storage.html").starts_with(tree),
+                "{tree}"
+            );
+            // Without the skip the check would demand this, which nothing writes.
+            assert!(
+                !repo_root()
+                    .join(page_source(&format!("{tree}atune/trait.Storage.html")))
+                    .is_file()
+            );
+        }
+    }
+
+    #[test]
+    fn a_citation_of_a_missing_page_names_the_file_it_looked_for() {
+        let root = repo_root();
+        assert!(
+            check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/storage/").is_none()
+        );
+        let error =
+            check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/gone/").unwrap();
+        let message = error.to_string();
+        assert!(message.contains("docs/concepts/gone.md"), "{message}");
+        assert!(message.contains("crates/atune/src/lib.rs:7"), "{message}");
+    }
+
+    #[test]
+    fn a_citation_is_found_in_every_spelling_the_tree_uses() {
+        // The three the sweep met: an inline link, an autolink, and a bare URL in a
+        // runtime message string. Check 2 has to see all of them — a page rename
+        // breaks a citation regardless of the brackets around it.
+        let inline = format!("[x]({SITE_PAGE_PREFIX}howto/resume-and-scale/), and");
+        assert_eq!(pages(&inline), vec!["howto/resume-and-scale/"]);
+        let auto = format!("See <{SITE_PAGE_PREFIX}howto/resume-and-scale/>");
+        assert_eq!(pages(&auto), vec!["howto/resume-and-scale/"]);
+        let bare = format!("See {SITE_PAGE_PREFIX}howto/resume-and-scale/ for more");
+        assert_eq!(pages(&bare), vec!["howto/resume-and-scale/"]);
+        assert!(pages("nothing to see").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_followed_once_and_a_cycle_terminates() {
+        // `DirEntry::file_type` does not follow a link, so a symlinked page was
+        // neither `is_dir()` nor `is_file()` and left the scan silently — including
+        // the file count that is a green run's only evidence it read anything.
+        // Eleven links in this tree were outside the scan: ten `LICENSE-*` files and
+        // `crates/atune/examples` (the section).
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+
+        let root =
+            std::env::temp_dir().join(format!("atune-guide-links-symlinks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real/page.md"), "text\n").unwrap();
+        symlink(root.join("real/page.md"), root.join("linked.md")).unwrap();
+        symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        symlink(root.join("absent.md"), root.join("broken.md")).unwrap();
+        // The cycle: a directory that contains a link back to its own parent.
+        symlink(&root, root.join("real/loop")).unwrap();
+
+        let mut files = Vec::new();
+        let mut visited = BTreeSet::new();
+        super::collect_files(&root, &mut files, &mut visited).unwrap();
+        files.sort();
+
+        assert!(files.contains(&root.join("linked.md")), "{files:?}");
+        // A broken link carries no text and names no file: the one silent case.
+        assert!(!files.contains(&root.join("broken.md")), "{files:?}");
+        // `linked-dir` *is* `real`, so the page under it is reached once rather than
+        // twice — the same dedup that terminates the cycle above. Which of the two
+        // routes wins is `read_dir` order and does not matter; that there is exactly
+        // one does.
+        let pages: Vec<&PathBuf> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|name| name == "page.md"))
+            .collect();
+        assert_eq!(pages.len(), 1, "{files:?}");
+        assert_eq!(
+            pages[0].canonicalize().unwrap(),
+            root.join("real/page.md").canonicalize().unwrap()
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_url_maps_back_to_the_page_that_publishes_it() {
+        assert_eq!(page_source("concepts/storage/"), "docs/concepts/storage.md");
+        // mkdocs' directory URLs mean the trailing slash is optional in practice.
+        assert_eq!(page_source("concepts/storage"), "docs/concepts/storage.md");
+        assert_eq!(
+            page_source("concepts/storage/#backends"),
+            "docs/concepts/storage.md"
+        );
+        assert_eq!(page_source(""), "docs/index.md");
+    }
+}

@@ -10,7 +10,6 @@
 //! Parsing is **total**: any bytes at all resolve to either a vector of
 //! objective values or a descriptive error string. Garbage on an otherwise
 //! successful exit is a clean failure, never a panic.
-
 use serde::Deserialize;
 
 /// A JSON result object: `{"value": 0.37}` or `{"values": [0.37, 12.0]}`.

@@ -4,8 +4,7 @@
 //!
 //! Complete. [`TrialCtx`]'s signatures were frozen in so that samplers,
 //! schedulers and storage could be written against them; slice filled the
-//! bodies against the study loop. The
-//! plumbing a context needs lives in
+//! bodies against the study loop. The plumbing a context needs lives in
 //! [`study::runtime`](crate::study) and is deliberately not public, so it can
 //! keep growing without touching the methods an objective calls.
 
@@ -137,8 +136,9 @@ where
 ///
 /// # The sampling priority chain
 ///
-/// Every `suggest_*` resolves a name through exactly one chain
-/// in this order:
+/// Every `suggest_*` resolves a name through exactly one chain — the guide
+/// summarises it under [what a trial's parameters actually
+/// are](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/) — in this order:
 ///
 /// 1. **replay** — a name already suggested in this trial returns the recorded
 ///    value after a compatibility check, and is never resampled;
@@ -156,9 +156,9 @@ where
 /// under a *drifted* support is a different value, and for a define-by-run
 /// study which support the inferred space carries depends on what had completed
 /// when the trial was asked. Falling through to step 5 keeps the resolved value
-/// a pure function of `(sampler seed, name, distribution)`, as the
-/// determinism contract requires, instead of a function of thread
-/// interleaving.
+/// a pure function of `(sampler seed, name, distribution)` — the [determinism
+/// contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
+/// — instead of a function of thread interleaving.
 ///
 /// # Determinism
 ///
@@ -311,7 +311,8 @@ impl<'a> TrialCtx<'a> {
 
     /// The checkpoint reference this trial should start from, if any.
     ///
-    /// `Some` in exactly two cases, both resolved by the study loop at ask time:
+    /// `Some` in exactly two cases, both resolved by the study loop at ask
+    /// time (see [population-based training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)):
     ///
     /// - a **forked** child — the reference is the *parent's* latest checkpoint,
     ///   so the child continues the parent's run (PBT exploit);
@@ -346,9 +347,9 @@ impl<'a> TrialCtx<'a> {
     /// `parent_step + its own progress` — not back at zero, where a
     /// successive-halving scheduler
     /// ([`Pbt`](crate::scheduler::Pbt)/[`AshaPruner`](crate::scheduler::AshaPruner))
-    /// would rank it against a rung cohort it has already outgrown
-    /// (the PBT depth contract). An ordinary trial
-    /// reads `None` and reports from zero, exactly as before.
+    /// would rank it against a rung cohort it has already outgrown (the PBT
+    /// depth contract). An ordinary trial reads `None` and reports from zero,
+    /// exactly as before.
     #[must_use]
     pub fn parent_step(&self) -> Option<u64> {
         self.run.parent_step
@@ -356,8 +357,8 @@ impl<'a> TrialCtx<'a> {
 
     /// Records a checkpoint **reference** for this trial at `step`.
     ///
-    /// atune stores the reference and never reads its bytes
-    /// `reference` is whatever the objective
+    /// atune stores the reference and never reads its bytes: `reference` is
+    /// whatever the objective
     /// wrote — a run-directory path, an artifact id — and the framework only
     /// hands it back to a later [`Fork`](crate::scheduler::Decision::Fork) or
     /// [`resume`](crate::scheduler::Command::ResumeTrial) of the trial, through
@@ -404,7 +405,8 @@ impl<'a> TrialCtx<'a> {
     }
 
     /// Records this trial's **constraint values** — the feasibility-first
-    /// side-channel.
+    /// side-channel described under
+    /// [Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/).
     ///
     /// **`≤ 0` is satisfied, `> 0` is violated** (Optuna's convention, so a
     /// constraint function ported from there keeps its sign). The magnitude
@@ -554,7 +556,8 @@ impl<'a> TrialCtx<'a> {
     /// Suggests a float in `range`.
     ///
     /// The first call for a name samples and persists the value; a repeat call
-    /// replays the stored value after a compatibility check
+    /// replays the stored value after a [compatibility
+    /// check](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/).
     ///
     /// # Errors
     ///
@@ -776,8 +779,8 @@ impl<'a> TrialCtx<'a> {
     /// | `Pause` | the trial is marked paused and [`Error::TrialPaused`] is returned |
     /// | `Fork` | the fork is buffered for the study loop; `Ok(())` — a fork does not stop this trial |
     ///
-    /// **`Pause` and `Fork` are executed by the study loop.**
-    /// A `Pause` stops the trial and the study
+    /// **`Pause` and `Fork` are executed by the study loop.** A `Pause` stops the
+    /// trial and the study
     /// loop records it [`Paused`](crate::trial::TrialState::Paused) — a
     /// resumable, non-terminal state that keeps the trial's checkpoint
     /// reference. A `Fork` does **not** stop the reporting trial

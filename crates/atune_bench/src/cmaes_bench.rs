@@ -45,7 +45,7 @@
 //!
 //! Win-**rates** over a seed set, with thresholds taken from a measured 64-seed
 //! sweep, never per-seed universals — the lesson of the DEHB oracle, which
-//! once asserted a ~94 %-true property as
+//! (`earlier design notes`, DEHB notes: "the oracle asserted a ~94 %-true property as
 //! universal. Structural properties of the fixtures (the condition number, the
 //! orthogonality of the rotation, the location of the optimum) stay hard
 //! assertions, because those really are universal.

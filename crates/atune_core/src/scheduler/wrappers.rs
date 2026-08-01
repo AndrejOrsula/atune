@@ -24,8 +24,8 @@
 //!   monotone learning curve — for curves use [`AshaPruner`](super::AshaPruner)
 //!   or [`MedianPruner`](super::MedianPruner).
 //! - **Multi-seed fan study.** During a fan the loop **captures each replicate's
-//!  reports and does not stream them to the scheduler** (
-//!   notes): per-replicate reports never reach [`on_report`](Scheduler::on_report),
+//!   reports and does not stream them to the scheduler**: per-replicate
+//!   reports never reach [`on_report`](Scheduler::on_report),
 //!  so a *mid-fan* Wilcoxon prune is still not possible. Since the loop
 //!   *does* hand [`on_trial_end`](Scheduler::on_trial_end) the finishing trial's
 //!   fan — its per-seed [`replicates`](FrozenTrial::replicates) are populated for
@@ -38,7 +38,6 @@
 //!   and call [`wilcoxon_worse`]. The fan's paired common-random-numbers seeds
 //!   (replicate *j* shares a seed across trials) are exactly the paired structure
 //!   the signed-rank test wants — see the free function's docs.
-
 use super::rung::value_at_step;
 use super::{Command, Decision, Scheduler, SchedulerState};
 use crate::error::Result;
@@ -264,11 +263,12 @@ pub const DEFAULT_MIN_PAIRS: usize = 5;
 /// # Fanned vs single-seed — what this scheduler actually sees
 ///
 /// The design imagines a Wilcoxon prune over a **fan's per-seed samples**
-///, whereas in a **single-seed** study the objective
+/// ([multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
+/// In a **single-seed** study the objective
 /// streams a value per report, so the per-report paired test above is honestly
 /// wired. In a **multi-seed fan** study the loop *captures* each replicate's
-/// reports and does **not** stream them to the scheduler,
-/// so a *mid-fan* prune is still impossible. Since the finishing
+/// reports and does **not** stream them to the scheduler, so a *mid-fan*
+/// prune is still impossible. Since the finishing
 /// trial's fan *is* visible at [`on_trial_end`](Scheduler::on_trial_end) (its
 /// [`replicates`](FrozenTrial::replicates) are populated for a fanned study),
 /// but the *other* trials in the [`StudyView`] still have empty `replicates`, so
@@ -293,8 +293,9 @@ pub const DEFAULT_MIN_PAIRS: usize = 5;
 ///
 /// Never prunes a multi-objective study (no single "worse"). The decision reads
 /// the ask-time incumbent, so it is **replayable, not pre-determined** under
-/// parallelism; single-worker with a fixed seed
-/// is reproducible.
+/// parallelism ([where determinism
+/// stops](https://andrejorsula.github.io/atune/latest/concepts/determinism/));
+/// single-worker with a fixed seed is reproducible.
 pub struct WilcoxonPruner {
     /// Significance level.
     alpha: f64,
@@ -476,7 +477,8 @@ struct PatientTracker {
 ///
 /// This dampens the failure mode the design warns about — a noisy RL curve that
 /// dips for one report and is pruned by an over-eager inner rule even though it
-/// was about to recover. Compose it over any
+/// was about to recover ([prune and
+/// schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)). Compose it over any
 /// pruner: `Patient::new(3, Arc::new(AshaPruner::new(1, 27, 3)?))`.
 ///
 /// # Why it tracks per-trial state

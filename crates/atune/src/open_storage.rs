@@ -13,7 +13,6 @@
 //! names a backend this build was compiled without is a *typed* error naming
 //! the missing feature, not a compile error — the wasm gate never sees
 //! `JournalStorage`, `SqliteStorage` or `RemoteStorage`.
-
 use std::path::Path;
 use std::sync::Arc;
 

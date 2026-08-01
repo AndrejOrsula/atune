@@ -55,9 +55,9 @@
 //! The values reach this sampler through
 //! [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints), which
 //! the study loop fills at trial end from the trial's typed constraint blob —
-//! the same channel opened for the per-seed replicate fan
-//! (typed state, never an attribute junk
-//! drawer). See [`crate::pareto::constraint`] for the full recording mechanism.
+//! the same channel opened for the per-seed replicate fan (typed state,
+//! never an attribute junk drawer). See [`crate::pareto::constraint`] for the
+//! full recording mechanism.
 //!
 //! # State: NSGA-II is stateful
 //!
@@ -90,7 +90,8 @@
 //! fully reproducible, and a reopen restores the population exactly (an
 //! acceptance test pins it).
 //!
-//! It does **not** provide trial-number determinism.
+//! It does **not** get the trial-number-indexed promise of the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/):
 //! NSGA-II is population-based and therefore
 //! history-dependent — which children have been evaluated when a generation
 //! closes decides what survives, and under
@@ -100,7 +101,6 @@
 //! As with DEHB, a resume is exact when the previous handle stopped on a **trial
 //! boundary** (the loop persists seam state at trial end, not at ask); a handle
 //! torn down between an ask and its tell simply re-issues that job.
-
 pub mod variation;
 
 use crate::error::{Error, Result};
@@ -496,7 +496,7 @@ impl Sampler for Nsga2 {
     /// - the evaluated point **is** the bred point. The study loop samples every
     ///   trial, including one created from a
     ///   [`TrialTemplate`](crate::trial::TrialTemplate) (enqueued, retried or
-    ///   forked by PBT) whose fixed values then override the bred draw
+    ///   forked by PBT) whose fixed values then override the bred draw.
     ///   Admission re-derives the evaluated
     ///   configuration from the trial's recorded parameters and compares it to
     ///   the job's genome, so a template's objectives can never be recorded as
@@ -672,7 +672,7 @@ fn evaluated_the_bred_config(space: &SpaceSchema, params: &Assignment, genes: &[
 ///
 /// Only **evaluated** individuals are ever stored, so there is no `Option`
 /// fitness to mean "not yet run" — and therefore no way for a non-finite value
-/// to round-trip through JSON as `null` and silently change meaning
+/// to round-trip through JSON as `null` and silently change meaning.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Individual {
     /// The genome: one unit coordinate in `[0, 1]` per declared parameter.

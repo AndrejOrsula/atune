@@ -31,7 +31,6 @@
 //!
 //! Cross-checked against `scipy.special.erfcx` / `mpmath` in the `gp` golden
 //! injecting a wrong branch cutoff reddens it.
-
 /// The argument above which `exp(x²)·erfc(x)` is replaced by the asymptotic
 /// series.
 ///

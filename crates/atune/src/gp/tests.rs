@@ -8,7 +8,6 @@
 //! kernel-algebra reference, and the
 //! **sampler behaviour** (determinism, the warmup fallback, define-by-run, and
 //! `contains` for every kind).
-
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

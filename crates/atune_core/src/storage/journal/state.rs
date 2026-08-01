@@ -24,7 +24,6 @@
 //! and replay checks it — a mismatch means the file was edited or interleaved
 //! by something that was not holding the lock, and is reported rather than
 //! papered over.
-
 use super::record::{
     AssignmentRepr, JsonF64, Op, ParamEntry, ParamValueRepr, TrialTemplateRepr,
     assignment_from_repr, assignment_to_repr,
@@ -365,8 +364,7 @@ impl JournalState {
     /// `at` is the writer's clock reading (the record's `at_millis`), used
     /// wherever `MemStorage` would consult its injected clock, and `worker` is
     /// the writer — which is how [`FrozenTrial::worker`] finally gets a writer
-    /// (fail-over has to know whose trial a
-    /// stale heartbeat belongs to).
+    /// (fail-over has to know whose trial a stale heartbeat belongs to).
     ///
     /// # Errors
     ///

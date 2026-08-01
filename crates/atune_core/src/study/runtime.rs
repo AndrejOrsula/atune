@@ -5,7 +5,6 @@
 //! here — rather than in [`objective`](crate::objective) — is what lets the
 //! study loop grow its plumbing without touching the frozen public method
 //! signatures an objective calls.
-
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId};
@@ -203,8 +202,8 @@ pub(crate) struct ForkRequest {
 
 /// The only value of a single-valued distribution.
 ///
-/// Single-valued parameters skip sampling entirely (
-/// so the loop needs the value without asking a sampler for it. Finite
+/// Single-valued parameters skip sampling entirely, so the loop needs the
+/// value without asking a sampler for it. Finite
 /// supports answer from their grid; anything else falls back to the centre
 /// coordinate, which [`Distribution::from_unit`] maps to the same point.
 ///

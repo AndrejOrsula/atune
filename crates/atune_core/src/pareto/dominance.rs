@@ -262,7 +262,8 @@ pub fn non_domination_ranks(points: &[Point<'_>], directions: &[Direction]) -> V
 /// [`fast_non_dominated_sort`], ascending.
 ///
 /// The multi-objective analogue of "the best trial": a set, because a Pareto
-/// front has no total order.
+/// front has no total order ([read the front, not the
+/// best](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)).
 #[must_use]
 pub fn pareto_front_indices(points: &[Point<'_>], directions: &[Direction]) -> Vec<usize> {
     fast_non_dominated_sort(points, directions)

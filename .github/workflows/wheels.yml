@@ -35,6 +35,10 @@ jobs:
   abi3-wheels:
     name: abi3 wheel (${{ matrix.platform.os }} ${{ matrix.platform.target }})
     runs-on: ${{ matrix.platform.runner }}
+    # A bound, because the default is GitHub's six hours: a hung job holds a
+    # runner and reports nothing until then. Generous against the observed cost,
+    # so it fires on a hang rather than on a slow runner.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +78,10 @@ jobs:
   sdist:
     name: sdist
     runs-on: ubuntu-latest
+    # A bound, because the default is GitHub's six hours: a hung job holds a
+    # runner and reports nothing until then. Generous against the observed cost,
+    # so it fires on a hang rather than on a slow runner.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
@@ -98,6 +106,10 @@ jobs:
     name: cp314t wheel (linux x86_64, forward-looking)
     runs-on: ubuntu-latest
     continue-on-error: true
+    # A bound, because the default is GitHub's six hours: a hung job holds a
+    # runner and reports nothing until then. Generous against the observed cost,
+    # so it fires on a hang rather than on a slow runner.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 

@@ -1,9 +1,9 @@
 //! The crate-wide error type.
 //!
-//! `atune` never panics on library paths:
-//! every fallible operation returns [`Result`], and every failure mode that a
-//! caller might reasonably want to *distinguish* gets its own variant rather
-//! than being flattened into a string.
+//! `atune` never panics on library paths: every fallible operation returns
+//! [`Result`], and every failure mode that a caller might reasonably want to
+//! *distinguish* gets its own variant rather than being flattened into a
+//! string.
 //!
 //! Two variants carry special meaning:
 //!
@@ -107,7 +107,8 @@ pub enum Error {
     /// The requested operation contradicts durable state.
     ///
     /// The canonical case is mutating a finished trial: `Complete`, `Pruned`
-    /// and `Failed` trials are immutable.
+    /// and `Failed` trials are immutable — see [the states a trial moves
+    /// through](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/).
     #[error("conflict: {0}")]
     Conflict(String),
 
@@ -130,7 +131,7 @@ pub enum Error {
     /// The user's objective function failed.
     ///
     /// The original error is preserved as the source of the chain so that a
-    /// failed trial's record keeps the real cause
+    /// failed trial's record keeps the real cause.
     #[error("objective failed: {0}")]
     Objective(#[source] Box<dyn core::error::Error + Send + Sync>),
 }

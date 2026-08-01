@@ -3,8 +3,8 @@
 //!
 //! Hand-written bindings (a small, stable surface) over the `atune` facade,
 //! re-exported here as `atune_facade` to avoid a name clash with this crate's
-//! own `[lib] name = "atune"`. This crate
-//! delivers the **live objective path** end to
+//! own `[lib] name = "atune"`. This implementation delivers the **live objective
+//! path** end to
 //! end: `create_study`, `Study.optimize`/`ask`/`tell`, the `Trial` suggest API
 //! with `report`/`should_stop`/checkpoints, `best_trial`, `FrozenTrial`, the
 //! `Random`/`Tpe` samplers, and the `Pruned`/`Paused`/`AtuneError` exceptions.
@@ -20,8 +20,8 @@
 //!
 //! # A note on `unsafe`
 //!
-//! The no-unsafe rule is relaxed for this crate from `forbid` to `deny`
-//! the live-objective bridge needs two tiny,
+//! The no-unsafe rule is relaxed for this crate from `forbid` to `deny`: the
+//! live-objective bridge needs two tiny,
 //! isolated hand-written `unsafe` operations — a lifetime erasure
 //! (`study::erase_ctx_lifetime`) and one pointer dereference (`Trial::ctx_mut`),
 //! each carrying a `// SAFETY:` proof — and pyo3's own proc-macros expand to
@@ -61,9 +61,11 @@ use study::Study;
 /// prune nothing). `storage` is a spec string opened through the facade's
 /// `open_storage` (`":memory:"` by default, a `*.atj` journal or a `*.db`
 /// `SQLite` file otherwise). `seed` is the root of every derived seed and is the
-/// whole reproducibility story.
+/// whole reproducibility story (see
+/// [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 ///
-/// The multi-seed protocol is configured
+/// The [multi-seed
+/// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/) is configured
 /// inline: `n_seeds` tune replicates per trial, `n_test_seeds` disjoint held-out
 /// seeds for [`reevaluate`](study::Study::reevaluate), `aggregate` (`"mean"` /
 /// `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
@@ -205,7 +207,52 @@ fn build_seed_protocol(
         .with_aggregate(aggregate))
 }
 
+/// The dotted name the compiled module is imported under.
+///
+/// Hard-coded rather than read from `module.name()`, because the two are not
+/// the same string. maturin builds this crate under its *pure Rust* layout, so
+/// the wheel is a package — `atune/__init__.py` (`from .atune import *`) beside
+/// `atune/atune.abi3.so` — and the extension's own `__name__` is therefore
+/// `atune.atune`, while under the embedded interpreter the tests and the
+/// `pystub` generator use (`append_to_inittab!`) it is plain `atune`. The name a
+/// *user* imports is `atune` in both, and that is the prefix every submodule
+/// must be registered under.
+const PACKAGE: &str = "atune";
+
+/// Registers `submodule` so `import atune.<name>` works, not only
+/// `atune.<name>`.
+///
+/// `add_submodule` alone sets an *attribute* on the parent; it does not create
+/// an entry in `sys.modules`, and Python's import machinery consults
+/// `sys.modules` — which is why `atune.samplers.Tpe` resolved while `import
+/// atune.samplers` raised `ModuleNotFoundError`. The submodule is
+/// created with its **dotted** name so `__name__`, `repr()` and every
+/// `#[pyclass(module = "atune.samplers")]` agree, and the parent attribute is
+/// added explicitly under the bare `name` (`add_submodule` would derive the
+/// attribute from the dotted `__name__` and give the parent an attribute called
+/// `atune.samplers`).
+fn add_registered_submodule<'py>(
+    parent: &Bound<'py, PyModule>,
+    name: &str,
+    doc: &str,
+) -> PyResult<Bound<'py, PyModule>> {
+    let py = parent.py();
+    let dotted = format!("{PACKAGE}.{name}");
+    let submodule = PyModule::new(py, &dotted)?;
+    submodule.setattr("__doc__", doc)?;
+    parent.add(name, &submodule)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item(&dotted, &submodule)?;
+    Ok(submodule)
+}
+
 /// The `atune` Python module.
+///
+/// Rust-native, RL-first hyperparameter optimization: typed search spaces,
+/// deterministic seeded runs, pruning schedulers and a multi-seed protocol for
+/// reinforcement learning. Start with [`create_study`]; the samplers live in
+/// `atune.samplers` and the pruning/scheduling policies in `atune.schedulers`.
 #[pymodule]
 fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
@@ -222,7 +269,14 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<report::LineageNode>()?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
 
-    let samplers = PyModule::new(py, "samplers")?;
+    let samplers = add_registered_submodule(
+        module,
+        "samplers",
+        "Sampler factories.\n\nEach returns an opaque `Sampler` handle for \
+         `atune.create_study(sampler=...)`. Every core sampler is seedless: \
+         determinism comes from `create_study(seed=...)`, from which each \
+         per-trial sampler seed is derived.",
+    )?;
     samplers.add_class::<Sampler>()?;
     samplers.add_function(wrap_pyfunction!(sampler::random, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::tpe, &samplers)?)?;
@@ -230,9 +284,15 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     samplers.add_function(wrap_pyfunction!(sampler::dehb, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::nsga2, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::cmaes, &samplers)?)?;
-    module.add_submodule(&samplers)?;
 
-    let schedulers = PyModule::new(py, "schedulers")?;
+    let schedulers = add_registered_submodule(
+        module,
+        "schedulers",
+        "Pruning and scheduling policies.\n\nEach returns an opaque `Scheduler` \
+         handle for `atune.create_study(scheduler=...)`. A scheduler decides, \
+         from the intermediate values a trial reports, whether it keeps \
+         running, is pruned or is paused.",
+    )?;
     schedulers.add_class::<Scheduler>()?;
     schedulers.add_function(wrap_pyfunction!(scheduler::median, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::percentile, &schedulers)?)?;
@@ -241,22 +301,34 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     schedulers.add_function(wrap_pyfunction!(scheduler::patient, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::wilcoxon, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::pbt, &schedulers)?)?;
-    module.add_submodule(&schedulers)?;
 
     Ok(())
 }
 
-/// Registers the `atune` module and initializes the embedded interpreter for
-/// the crate's tests.
+/// Registers the `atune` module and initializes the embedded interpreter.
 ///
 /// `append_to_inittab!` makes `import atune` resolve inside the embedded
-/// interpreter, so the tests exercise the real FFI. It must run before the
-/// interpreter is initialized and only once; the `Once` guarantees both.
-/// `Python::initialize()` is pyo3 0.29's replacement for the
+/// interpreter, so a caller exercises the real FFI without a built wheel. It
+/// must run before the interpreter is initialized and only once; the `Once`
+/// guarantees both. `Python::initialize()` is pyo3 0.29's replacement for the
 /// `prepare_freethreaded_python()` named in older docs.
-#[cfg(test)]
+///
+/// Two callers, and the second is why this is `pub` rather than `#[cfg(test)]`:
+/// this crate's own embedded-Python tests, and `atune_dev`'s `pystub`
+/// generator, which reads the live module to write `atune.pyi`. Building the
+/// wheel first would push that generator out of the fast `rust.yml` gate,
+/// which is the one thing it must not need.
+///
+/// # Linking
+///
+/// Calling this requires `libpython`, so it only links when the
+/// `extension-module` feature is **off** — the crate's default, and the reason
+/// the feature is off by default (see `Cargo.toml`). Under
+/// `--all-features` `pyo3/extension-module` suppresses the link and any target
+/// that calls this fails to link; that was already true of this crate's own
+/// test binary before `atune_dev` existed.
 #[allow(unsafe_code)]
-pub(crate) fn init_python() {
+pub fn init_python() {
     use std::sync::Once;
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {

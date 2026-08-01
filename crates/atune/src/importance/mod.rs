@@ -7,7 +7,7 @@
 //! `PedAnovaImportanceEvaluator` (Watanabe et al., [*PED-ANOVA: Efficiently
 //! Quantifying Hyperparameter Importance in Arbitrary
 //! Subspaces*](https://arxiv.org/abs/2304.10255)) and matches it to
-//! floating-point precision, which is what the module's goldens assert
+//! floating-point precision, which is what the module's goldens assert.
 //!
 //! # The algorithm
 //!

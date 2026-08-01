@@ -22,7 +22,7 @@
 //! - **Seeds are handed in, not taken.** The framework precomputes
 //!   [`TrialMeta::sampler_seed`]; a stateless sampler that seeds
 //!   [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) from it is deterministic per
-//!  trial number by construction.
+//!   trial number by construction.
 //!
 //! # The built-in samplers
 //!
@@ -37,8 +37,9 @@
 //!
 //! [`Random`], [`Grid`] and [`Qmc`] are **stateless**: their draw is a pure
 //! function of the trial number and the space, so they carry the strongest
-//! determinism promise the framework offers.
-//! `Random` never draws sequentially from one per-trial RNG —
+//! promise the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
+//! offers. `Random` never draws sequentially from one per-trial RNG —
 //! each parameter gets its own stream, derived with
 //! [`seed_for_name`](crate::seed::seed_for_name), so a value is stable when the
 //! search space gains, loses or reorders a parameter, and
@@ -211,7 +212,7 @@ pub trait Sampler: Send + Sync {
     /// (CMA-ES, whose evolution path cannot be recomputed from history)
     /// overrides both methods together, and the pair must round-trip **exactly**
     /// — a study torn down and resumed must reproduce, bit for bit, what a
-    /// never-closed study would have sampled next (
+    /// never-closed study would have sampled next.
     ///
     /// # Errors
     ///

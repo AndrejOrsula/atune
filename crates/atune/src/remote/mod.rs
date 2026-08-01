@@ -3,7 +3,8 @@
 //! A thin wire protocol over blocking `std::net` TCP — newline-delimited compact
 //! JSON, one request per [`Storage`](atune_core::storage::Storage) method,
 //! opened by a version handshake — that lets workers on separate machines share
-//! one study without a shared filesystem.
+//! one study without a shared filesystem ([several workers, one
+//! study](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
 //! The server wraps *any* [`Storage`](atune_core::storage::Storage) (a journal, a
 //! database, or `:memory:`); the client is a fourth backend that passes the same
 //! conformance suite as the other three.
@@ -51,13 +52,14 @@
 //!   accepted (the non-loopback bind is a loud, explicit opt-in), with a
 //!   per-connection semaphore left as future hardening.
 //!
-//! # Security posture
+//! # Security posture (see [add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/))
 //!
 //! No authentication, no encryption: identity is the network's job (tailscale /
 //! VPN / trusted LAN). Consequences, all deliberate: [`serve`] binds
 //! [`DEFAULT_BIND`] (loopback) unless told otherwise; a non-loopback bind is an
 //! explicit opt-in the CLI warns about; and every frame read is capped (64 MiB)
-//! so a peer cannot size an allocation.
+//! so a peer cannot size an allocation (the no-unbounded-allocation ground
+//! rule, applied to the network).
 
 mod client;
 mod server;

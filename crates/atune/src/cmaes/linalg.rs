@@ -15,8 +15,8 @@
 //! A `dim × dim` matrix is a `Vec<f64>` in **row-major** order: entry `(i, j)`
 //! lives at `i * dim + j`. Every function here takes the dimension explicitly
 //! and reads through [`slice::get`], so a slice whose length disagrees with
-//! `dim` produces a wrong number, never an out-of-bounds panic (safety rule,
-//! enforced throughout). The callers construct every matrix at
+//! `dim` produces a wrong number, never an out-of-bounds panic.
+//! The callers construct every matrix at
 //! `dim * dim`, and the state validator re-checks that on restore, so the
 //! disagreement is unreachable — this is the belt, not the braces.
 //!
@@ -30,7 +30,6 @@
 //! build**, which is exactly the scope of the CMA-ES reopen guarantee (a study
 //! torn down and resumed continues bit for bit). Cross-architecture bit
 //! equality is not promised by `faer` and is not promised here.
-
 use faer::{Mat, Side};
 
 /// The largest condition number `κ = λ_max / λ_min` the covariance may carry.
@@ -156,8 +155,8 @@ pub(super) fn inv_sqrt(basis: &[f64], scales: &[f64], dim: usize) -> Vec<f64> {
 }
 
 /// `true` when every entry is finite — the invariant that keeps non-finite
-/// floats out of the JSON state blob (a non-finite `f64`
-/// serializes as `null` and restores as garbage).
+/// floats out of the JSON state blob (a non-finite `f64` serializes as `null`
+/// and restores as garbage).
 pub(super) fn all_finite(values: &[f64]) -> bool {
     values.iter().all(|v| v.is_finite())
 }

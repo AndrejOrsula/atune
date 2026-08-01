@@ -1,8 +1,8 @@
 //! The pure differential-evolution operators, in the unit hypercube `[0, 1]^d`.
 //!
 //! These are the arithmetic core of [`Dehb`](super::Dehb), kept free of any
-//! sampler or study state so they can be unit-tested on hand-computed vectors
-//!; every operator works on the
+//! sampler or study state so they can be unit-tested on hand-computed
+//! vectors. Every operator works on the
 //! transform-layer **unit** representation of a configuration — a coordinate per
 //! dimension in `[0, 1]` — so a single implementation covers every
 //! [`Distribution`](crate::space::Distribution) kind (log, stepped, categorical,
