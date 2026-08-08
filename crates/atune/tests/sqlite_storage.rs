@@ -24,10 +24,17 @@
     reason = "tests may panic, compare exact constants, and index with small literals"
 )]
 
+use atune::id::StudyId;
 use atune::prelude::*;
 use atune::space::Distribution;
-use atune::storage::{Cursor, Scope, SqliteOptions, SqliteStorage, StateBlob};
+use atune::storage::{
+    ClaimRequest, ClaimTarget, Cursor, FailoverPolicy, ReservationOutcome, ReserveAndCreateRequest,
+    Scope, SqliteOptions, SqliteStorage, StateBlob, Storage,
+};
+use atune_core::storage::StudyCreateOutcome;
+use atune_core::study::StudyLocator;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -159,6 +166,28 @@ mod conformance {
     atune_core::storage_conformance_tests!(fresh);
 }
 
+mod lifecycle_conformance {
+    //! The atomic trial-lifecycle suite against a fresh `SQLite` file per check.
+
+    use super::conformance_root;
+    use atune::storage::SqliteStorage;
+    use atune_core::storage::Storage;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fresh() -> Box<dyn Storage> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        Box::new(
+            SqliteStorage::open(conformance_root().join(format!("lifecycle-{n}.db")))
+                .expect("open a fresh lifecycle database"),
+        ) as Box<dyn Storage>
+    }
+
+    atune_core::lifecycle_conformance_tests!(fresh);
+    atune_core::lifecycle_state_conformance_tests!(fresh);
+    atune_core::outbox_conformance_tests!(fresh);
+}
+
 #[test]
 fn the_aggregate_conformance_runner_is_green() {
     let counter = AtomicU64::new(0);
@@ -205,9 +234,261 @@ fn the_gated_build_really_runs_the_concurrent_checks() {
     );
 }
 
+#[test]
+fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("sqlite-failover"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            atune::id::WorkerId::new(1),
+            10,
+        ))
+        .unwrap();
+
+    let policy = FailoverPolicy::new(1, atune::id::WorkerId::new(7)).with_requeue(true);
+    assert!(
+        atune::storage::fail_over_stale(&storage, study, 100, &policy)
+            .unwrap()
+            .is_empty()
+    );
+    let failed = atune::storage::fail_over_stale(&storage, study, 101, &policy).unwrap();
+    assert_eq!(failed.len(), 1);
+    let replacement = failed[0].replacement.expect("replacement is durable");
+    assert_eq!(
+        storage.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Failed
+    );
+    assert_eq!(storage.get_trial(replacement).unwrap().retries, 1);
+
+    let records = lifecycle.list_outbox().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.epoch(), token.epoch());
+    assert_eq!(records[0].completed_effects.len(), 1);
+
+    // The next sweep replays the effect key but creates no second trial.
+    assert!(
+        atune::storage::fail_over_stale(
+            &storage,
+            study,
+            100,
+            &FailoverPolicy::new(1, atune::id::WorkerId::new(7)).with_requeue(true),
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
 // =========================================================================
 // several handles, one file — the contention story
 // =========================================================================
+
+const CATALOG_RACE_WORKERS: usize = 8;
+
+#[test]
+fn sqlite_catalog_worker_child() {
+    let Ok(path) = std::env::var("ATUNE_SQLITE_CATALOG_PATH") else {
+        return;
+    };
+    let ready = PathBuf::from(std::env::var("ATUNE_SQLITE_CATALOG_READY").unwrap());
+    let start = PathBuf::from(std::env::var("ATUNE_SQLITE_CATALOG_START").unwrap());
+    let result = PathBuf::from(std::env::var("ATUNE_SQLITE_CATALOG_RESULT").unwrap());
+
+    std::fs::write(&ready, b"ready").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !start.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent did not release the catalog race"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let storage =
+        SqliteStorage::with_options(path, SqliteOptions::new().busy_timeout_millis(30_000))
+            .unwrap();
+    let outcome = StudyLocator::new(&storage)
+        .create_if_empty(StudyConfig::new("process-catalog"))
+        .unwrap();
+    let marker = match outcome {
+        StudyCreateOutcome::Created(id) => format!("created:{}", id.get()),
+        StudyCreateOutcome::Occupied => "occupied".to_owned(),
+    };
+    std::fs::write(result, marker).unwrap();
+}
+
+#[test]
+fn independent_processes_create_exactly_one_catalog_study() {
+    let dir = temp_dir("process-catalog");
+    let path = dir.join("study.db");
+    let start = dir.join("start");
+    let executable = std::env::current_exe().unwrap();
+    let mut ready_paths = Vec::with_capacity(CATALOG_RACE_WORKERS);
+    let mut result_paths = Vec::with_capacity(CATALOG_RACE_WORKERS);
+    let mut children = Vec::with_capacity(CATALOG_RACE_WORKERS);
+
+    for worker in 0..CATALOG_RACE_WORKERS {
+        let ready = dir.join(&format!("ready-{worker}"));
+        let result = dir.join(&format!("result-{worker}"));
+        ready_paths.push(ready.clone());
+        result_paths.push(result.clone());
+        children.push(
+            Command::new(&executable)
+                .args(["--exact", "sqlite_catalog_worker_child", "--quiet"])
+                .env("ATUNE_SQLITE_CATALOG_PATH", &path)
+                .env("ATUNE_SQLITE_CATALOG_READY", ready)
+                .env("ATUNE_SQLITE_CATALOG_START", &start)
+                .env("ATUNE_SQLITE_CATALOG_RESULT", result)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready_paths.iter().all(|path| path.exists()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not all catalog workers reached the barrier"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::fs::write(&start, b"go").unwrap();
+
+    for child in &mut children {
+        assert!(child.wait().unwrap().success());
+    }
+
+    let outcomes = result_paths
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+    let created = outcomes
+        .iter()
+        .filter(|outcome| outcome.starts_with("created:"))
+        .count();
+    let occupied = outcomes
+        .iter()
+        .filter(|outcome| outcome.as_str() == "occupied")
+        .count();
+    assert_eq!(created, 1, "outcomes: {outcomes:?}");
+    assert_eq!(occupied, CATALOG_RACE_WORKERS - 1, "outcomes: {outcomes:?}");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome == "occupied" || outcome == "created:1"),
+        "outcomes: {outcomes:?}"
+    );
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    let catalog = storage
+        .study_catalog()
+        .expect("SQLite exposes StudyCatalog");
+    let listed = catalog.list_studies().unwrap();
+    assert_eq!(listed.len(), 1, "durable catalog: {listed:?}");
+    assert_eq!(listed[0].id, StudyId::new(1));
+    assert_eq!(listed[0].name(), "process-catalog");
+    assert_eq!(
+        catalog.find_by_name("process-catalog").unwrap(),
+        atune_core::storage::StudyLoadOutcome::Loaded(StudyId::new(1))
+    );
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).unwrap();
+    let listed = reopened
+        .study_catalog()
+        .expect("SQLite exposes StudyCatalog")
+        .list_studies()
+        .unwrap();
+    assert_eq!(listed.len(), 1, "study must survive all child processes");
+    assert_eq!(
+        reopened.study_config(StudyId::new(1)).unwrap().name(),
+        "process-catalog"
+    );
+}
+
+const PROCESS_BUDGET: u64 = 19;
+const PROCESS_BUDGET_WORKERS: usize = 5;
+const PROCESS_BUDGET_ATTEMPTS: usize = 11;
+
+#[test]
+fn sqlite_budget_worker_child() {
+    let Ok(path) = std::env::var("ATUNE_SQLITE_BUDGET_PATH") else {
+        return;
+    };
+    let worker = std::env::var("ATUNE_SQLITE_BUDGET_WORKER")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let storage = SqliteStorage::with_options(
+        path,
+        SqliteOptions::new()
+            .worker(atune::id::WorkerId::new(worker))
+            .busy_timeout_millis(30_000),
+    )
+    .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    for _ in 0..PROCESS_BUDGET_ATTEMPTS {
+        match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(
+                StudyId::new(1),
+                Some(PROCESS_BUDGET),
+            ))
+            .unwrap()
+        {
+            ReservationOutcome::Created(_) | ReservationOutcome::Exhausted => {}
+        }
+    }
+}
+
+#[test]
+fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
+    let dir = temp_dir("process-budget");
+    let path = dir.join("study.db");
+    let storage = SqliteStorage::open(&path).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("process-budget"))
+        .unwrap();
+    assert_eq!(study, StudyId::new(1));
+    drop(storage);
+
+    let executable = std::env::current_exe().unwrap();
+    let mut children = (0..PROCESS_BUDGET_WORKERS)
+        .map(|worker| {
+            Command::new(&executable)
+                .args(["--exact", "sqlite_budget_worker_child", "--quiet"])
+                .env("ATUNE_SQLITE_BUDGET_PATH", &path)
+                .env("ATUNE_SQLITE_BUDGET_WORKER", worker.to_string())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for child in &mut children {
+        assert!(child.wait().unwrap().success());
+    }
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    let (trials, _) = storage.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(trials.len() as u64, PROCESS_BUDGET);
+    assert_eq!(
+        trials
+            .iter()
+            .map(|delta| delta.trial.number.get())
+            .collect::<Vec<_>>(),
+        (0..PROCESS_BUDGET).collect::<Vec<_>>()
+    );
+}
 
 /// *N* independent handles (each its own connection, the shape *N* processes
 /// have) creating *M* trials each on one database file must observe exactly
@@ -726,6 +1007,44 @@ fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
             && message.contains(&atune::storage::SCHEMA_VERSION.to_string()),
         "the refusal must name both versions: {message}"
     );
+}
+
+#[test]
+fn a_v3_database_migrates_to_the_outbox_schema_without_losing_records() {
+    let dir = temp_dir("v3-migration");
+    let path = dir.join("study.db");
+    let (study, trial) = {
+        let storage = SqliteStorage::open(&path).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("before-outbox"))
+            .unwrap();
+        let trial = storage.create_trial(study, None).unwrap();
+        (study, trial.id)
+    };
+
+    // Model the last released schema: the v4-only tables are absent and both
+    // version stamps still say v3. The migration must add only the new rung.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE outbox_replacement;
+         DROP TABLE outbox;
+         UPDATE atune_meta SET value = '3' WHERE key = 'schema_version';
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_eq!(SqliteStorage::schema_version(&path).unwrap(), Some(3));
+    let reopened = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        SqliteStorage::schema_version(&path).unwrap(),
+        Some(atune::storage::SCHEMA_VERSION)
+    );
+    assert_eq!(
+        reopened.study_config(study).unwrap().name(),
+        "before-outbox"
+    );
+    assert_eq!(reopened.get_trial(trial).unwrap().id, trial);
 }
 
 /// Stamps a `user_version` on a database without going through the backend —

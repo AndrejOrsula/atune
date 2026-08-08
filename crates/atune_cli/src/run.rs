@@ -7,17 +7,20 @@
 //! stdout/exit-status to the trial's outcome. All of that lives in
 //! `atune_core`; this module only assembles it from the command line.
 
+use atune::atune_core::scheduler::ScriptedSchedulerCapability;
 use atune::exec::{CommandTemplate, DEFAULT_PARAM_PREFIX, Subprocess};
 use atune::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune::space::SpaceSchema;
 use atune::storage::Storage;
-use atune::study::{Budget, FinalReport, RetryPolicy, Study, StudyConfig};
+use atune::study::{
+    Budget, FinalReport, RetryPolicy, Study, StudyConfig, StudyCreateOutcome, StudyLocator,
+};
 use std::time::Duration;
 
 use crate::cli::{AggregateKind, PairingKind, RunArgs};
 use crate::common::{
-    CliError, CliResult, STUDY_ID, build_sampler, direction, open_journal, parse_params,
-    study_exists, study_name,
+    CliError, CliResult, ENV_SAMPLER, build_sampler, direction, locate_study, open_journal,
+    parse_params, study_name,
 };
 use crate::report;
 
@@ -30,13 +33,22 @@ use crate::report;
 /// A *failing child* is not an error here — it is recorded as a failed trial
 /// and the run continues, exactly as it does through the library.
 pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
-    let parsed = parse_params(&args.param)?;
     let template = build_template(&args.command)?;
     let timeout = validate_timeout(args.timeout)?;
     let prune_code = validate_prune_code(args.prune_exit_code)?;
+    // Validate supplied DSL before opening the journal. Besides avoiding a
+    // duplicate parse on resume, this keeps an invalid invocation from leaving
+    // behind an empty-but-real storage file that read commands could mistake
+    // for an initialized study.
+    let supplied_space = if args.param.is_empty() {
+        None
+    } else {
+        Some(parse_params(&args.param)?)
+    };
 
     let storage = open_journal(&args.study)?;
-    let resuming = study_exists(&storage)?;
+    let existing_id = locate_study(&storage)?;
+    let resuming = existing_id.is_some();
 
     // Resolve, together: the config to create (fresh study) or the space to
     // sample against (resumed study, whose declared space is authoritative), and
@@ -45,19 +57,35 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     // resume path it is read back from the study and any flag that contradicts it
     // is a usage error — so a fanned study stays fanned across a plain resume
     // instead of silently mixing aggregate and raw objectives.
-    let (config, exec_schema, protocol) = if resuming {
-        let cfg = storage.study_config(STUDY_ID)?;
+    let (config, exec_schema, protocol) = if let Some(id) = existing_id {
+        let cfg = storage.study_config(id)?;
         let stored = cfg.seed_protocol();
         check_resumed_protocol_flags(args, stored)?;
-        let space = cfg.space().cloned().unwrap_or_else(|| parsed.clone());
+        let space = cfg.space().cloned().ok_or_else(|| {
+            CliError::usage(
+                "the stored study has no declared search space; it cannot be resumed with `atune run`",
+            )
+        })?;
+        if let Some(declared) = &supplied_space
+            && *declared != space
+        {
+            return Err(CliError::usage(format!(
+                "the supplied --param declarations conflict with the study's stored search space. \
+                 Resume without --param to reuse the stored space; supplied {declared:?}, stored {space:?}"
+            )));
+        }
         (None, space, stored)
     } else {
+        let parsed = supplied_space.ok_or_else(|| {
+            CliError::usage("no parameters to tune: pass at least one --param name=spec")
+        })?;
         let protocol = build_protocol(args)?;
         let cfg = StudyConfig::new(study_name(&args.study, args.name.as_deref()))
             .with_seed(args.seed)
             .with_directions([direction(args.maximize)])?
             .with_space(parsed.clone())
-            .with_seed_protocol(protocol);
+            .with_seed_protocol(protocol)
+            .with_scheduler_capability(ScriptedSchedulerCapability::Nop);
         (Some(cfg), parsed, protocol)
     };
 
@@ -71,8 +99,17 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         .budget(Budget::trials(args.trials))
         .retry_policy(RetryPolicy::times(args.retry));
     let study = match config {
-        Some(cfg) => builder.create(cfg)?,
-        None => builder.load(STUDY_ID)?,
+        Some(cfg) => match StudyLocator::new(&*storage).create_if_empty(cfg)? {
+            StudyCreateOutcome::Created(id) => builder.load(id)?,
+            StudyCreateOutcome::Occupied => {
+                return Err(CliError::usage(
+                    "another process created the study while this run was starting; rerun to resume its persisted configuration",
+                ));
+            }
+        },
+        None => builder.load(existing_id.ok_or_else(|| {
+            CliError::usage("the study disappeared while preparing its resume")
+        })?)?,
     };
 
     let executor = build_executor(exec_schema, template, timeout, prune_code, args)?;
@@ -337,6 +374,7 @@ fn build_executor(
     // usable from the parent's directory.
     let journal = std::fs::canonicalize(&args.study).unwrap_or_else(|_| args.study.clone());
     executor = executor.env("ATUNE_JOURNAL", journal);
+    executor = executor.env(ENV_SAMPLER, args.sampler.to_string());
     Ok(executor)
 }
 

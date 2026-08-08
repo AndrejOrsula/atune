@@ -15,7 +15,7 @@ use atune_core::sampler::Grid;
 use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, SeedProtocol};
 use atune_core::space::{Distribution, ParamSpec, Scale, SpaceSchema};
 use atune_core::storage::{MemStorage, Storage};
-use atune_core::study::{Budget, Direction, Study, StudyConfig};
+use atune_core::study::{Budget, Direction, FinalReport, Study, StudyConfig};
 use atune_core::trial::FrozenTrial;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -261,6 +261,157 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
     let fan = study.trial_fan(tune_best.id).unwrap().unwrap();
     assert_eq!(fan.tune.len(), 3);
     assert_eq!(fan.test.len(), 3);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HeldoutFault {
+    Failure,
+    Nan,
+    Infinity,
+    WrongArity,
+}
+
+/// Build a two-configuration held-out ranking where configuration 0 has a
+/// robustly maskable bad replicate and configuration 1 has a valid aggregate.
+fn heldout_eligibility_case(
+    aggregate: Aggregate,
+    fault: HeldoutFault,
+    all_ineligible: bool,
+) -> (Study, FinalReport) {
+    let protocol = SeedProtocol::new()
+        .with_tune_seeds(3)
+        .with_test_seeds(4)
+        .with_pairing(Pairing::Paired)
+        .with_aggregate(aggregate);
+    let test_seed_values: Vec<u64> = (0..4).map(|j| protocol.test_seed(7, 0, j)).collect();
+    let space =
+        SpaceSchema::new([ParamSpec::new("c", Distribution::int(0, 1).unwrap()).unwrap()]).unwrap();
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
+        .budget(Budget::trials(2))
+        .seed_protocol(protocol)
+        .create(
+            StudyConfig::new("heldout-eligibility")
+                .with_seed(7)
+                .with_directions([Direction::Maximize])
+                .unwrap()
+                .with_space(space),
+        )
+        .unwrap();
+
+    let objective = move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+        let c = ctx.suggest_int("c", 0..=1, Scale::Linear)?;
+        let test_index = test_seed_values
+            .iter()
+            .position(|seed| *seed == ctx.replicate_seed());
+        if let Some(index) = test_index {
+            if index == 0 && (c == 0 || all_ineligible) {
+                return match fault {
+                    HeldoutFault::Failure => {
+                        Err(atune_core::Error::Conflict("held-out failure".into()))
+                    }
+                    HeldoutFault::Nan => Ok(f64::NAN.into()),
+                    HeldoutFault::Infinity => Ok(f64::INFINITY.into()),
+                    HeldoutFault::WrongArity => Ok(vec![10.0, 11.0].into()),
+                };
+            }
+            if c == 0 {
+                return Ok(10.0.into());
+            }
+            return Ok([1.0, 3.0, 5.0, 7.0][index].into());
+        }
+
+        Ok(if c == 0 { 10.0 } else { 5.0 }.into())
+    };
+
+    study.optimize_with(&objective).unwrap();
+    let report = study.reevaluate_with(&objective, 2).unwrap();
+    (study, report)
+}
+
+/// Held-out eligibility is checked before robust aggregation: every bad
+/// replicate remains in the stored fan, but no Median/IQM result can certify
+/// that candidate.
+#[test]
+fn robust_heldout_aggregates_require_all_finite_expected_arity_replicates() {
+    for aggregate in [Aggregate::Median, Aggregate::Iqm] {
+        for fault in [
+            HeldoutFault::Failure,
+            HeldoutFault::Nan,
+            HeldoutFault::Infinity,
+            HeldoutFault::WrongArity,
+        ] {
+            let (study, report) = heldout_eligibility_case(aggregate, fault, false);
+
+            assert_eq!(
+                report.best,
+                Some(atune_core::id::TrialNumber::new(1)),
+                "{aggregate:?} must exclude {fault:?} from the test ranking"
+            );
+            assert_eq!(
+                report
+                    .entries
+                    .iter()
+                    .map(|entry| entry.number.get())
+                    .collect::<Vec<_>>(),
+                vec![0, 1],
+                "held-out entries retain deterministic tune ranking"
+            );
+            let invalid = report
+                .entries
+                .iter()
+                .find(|entry| entry.number.get() == 0)
+                .unwrap();
+            let valid = report
+                .entries
+                .iter()
+                .find(|entry| entry.number.get() == 1)
+                .unwrap();
+            assert!(invalid.test_value.is_nan());
+            assert_eq!(valid.test_value, 4.0, "valid {aggregate:?} aggregate");
+            assert_eq!(invalid.tune_value, 10.0);
+            assert_eq!(valid.tune_value, 5.0);
+            assert_eq!(
+                study.best_trial().unwrap().unwrap().number.get(),
+                0,
+                "held-out ranking must not change tune values"
+            );
+
+            let fan = study.trial_fan(invalid.trial).unwrap().unwrap();
+            assert_eq!(fan.test.len(), 4, "all held-out replicates are persisted");
+            assert_eq!(
+                fan.test
+                    .iter()
+                    .map(|replicate| replicate.replicate)
+                    .collect::<Vec<_>>(),
+                vec![0, 1, 2, 3]
+            );
+            if matches!(fault, HeldoutFault::WrongArity) {
+                assert_eq!(fan.test[0].values, vec![10.0, 11.0]);
+            }
+        }
+    }
+}
+
+/// A report with no eligible held-out candidate has no best, even though every
+/// replicate row is retained for inspection.
+#[test]
+fn an_all_ineligible_heldout_report_has_no_best() {
+    for aggregate in [Aggregate::Median, Aggregate::Iqm] {
+        let (study, report) = heldout_eligibility_case(aggregate, HeldoutFault::Nan, true);
+
+        assert_eq!(
+            report.best, None,
+            "{aggregate:?} must not pick an ineligible best"
+        );
+        assert_eq!(report.entries.len(), 2);
+        assert!(report.entries.iter().all(|entry| entry.test_value.is_nan()));
+        for entry in &report.entries {
+            let fan = study.trial_fan(entry.trial).unwrap().unwrap();
+            assert_eq!(fan.test.len(), 4);
+        }
+    }
 }
 
 /// k=0 is treated as a single seed (no fan), not an error or a panic.

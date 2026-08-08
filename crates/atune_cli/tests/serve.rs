@@ -223,7 +223,7 @@ fn a_malformed_request_is_a_clean_error_and_the_server_survives() {
     let mut reader = BufReader::new(stream);
 
     // A correct handshake first.
-    writer.write_all(b"{\"atune_wire\":1}\n").unwrap();
+    writer.write_all(b"{\"atune_wire\":3}\n").unwrap();
     writer.flush().unwrap();
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();

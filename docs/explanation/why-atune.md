@@ -13,7 +13,6 @@ comparison exists it is a measurement or a citation, and it lives on
 [Benchmarks](benchmarks.md) and [Prior art](prior-art.md) instead.
 
 !!! warning "Nothing is released yet"
-
     Every capability below is in the tree and gated by a test. None of it is on
     crates.io or PyPI — see [Install](../tutorial/install.md) for how to build
     from a clone.

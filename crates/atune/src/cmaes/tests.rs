@@ -1332,12 +1332,10 @@ fn the_discrete_parameters_are_the_independent_draw() {
 /// and a study that declares one runs to completion instead of aborting.
 ///
 /// `float(-1e308, 1e308)` validates and has finite bounds, but `high - low` is
-/// `+∞`, so `from_unit(u) = u·∞ + low` is `+∞` (clamped back to `high`) for
-/// every `u > 0` and `0·∞ = NaN` at `u = 0` — a constant with a hole, not a
-/// continuous map. Driving it used to abort the whole run: `draw_offspring`
-/// clamps an out-of-box coordinate to **exactly** `0.0`, so the `NaN` reached
-/// the assignment and the loop refused it, contradicting this module's promise
-/// that `contains` holds for every kind.
+/// `+∞`. The core transform now interpolates without forming that span and is
+/// total, but CMA-ES conservatively excludes an axis whose finite scale it
+/// cannot represent. Before the safe transform, driving it could feed a NaN
+/// into the assignment when `draw_offspring` clamped to coordinate `0.0`.
 #[test]
 fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     use crate::Random;
@@ -1357,13 +1355,14 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
         low.is_finite() && high.is_finite() && (high - low).is_infinite(),
         "finite bounds, infinite span — the case a bounds-only check misses"
     );
-    // Its transform is what is not usable.
-    assert_eq!(huge().from_unit(0.5).unwrap(), ParamValue::F64(1e308));
+    // The public transform is total after boundary hardening, including the exact
+    // coordinate `draw_offspring` clamps to.
+    assert_eq!(huge().from_unit(0.5).unwrap(), ParamValue::F64(0.0));
+    assert_eq!(huge().from_unit(0.0).unwrap(), ParamValue::F64(-1e308));
     assert!(
-        huge().from_unit(0.0).unwrap().as_f64().unwrap().is_nan(),
-        "the exact coordinate `draw_offspring` clamps to is the NaN"
+        !is_continuous(&huge()),
+        "CMA-ES still requires a representable finite span"
     );
-    assert!(!is_continuous(&huge()), "so CMA-ES must not drive it");
     // A log float can never trip the guard: both bounds are finite and
     // positive, so `high - low < high` is finite by construction.
     assert!(is_continuous(
@@ -1925,6 +1924,45 @@ fn an_unusable_trial_still_releases_its_offspring() {
     let state = cmaes.state.lock().unwrap();
     assert!(state.pending.is_empty(), "{} leaked", state.pending.len());
     assert!(state.population.is_empty());
+}
+
+/// At the in-flight cap the sampler refuses the draw rather than forgetting an
+/// older one: an evicted offspring is a trial whose result could never rejoin
+/// its generation, and the search would keep answering while learning less.
+#[test]
+fn the_in_flight_cap_is_typed_backpressure_rather_than_eviction() {
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let cmaes = Cmaes::new();
+    // Fill the map directly: sampling 4096 offspring here would only be a
+    // slower way to reach the same state.
+    {
+        let mut state = cmaes.state.lock().unwrap();
+        state.ensure_initialised(&cmaes.config, &["x".to_owned(), "y".to_owned()]);
+        for n in 0..u64::try_from(super::MAX_PENDING).unwrap() {
+            let offspring = state.draw_offspring(&mut rng_from_seed(n));
+            state.record_pending(n, offspring).unwrap();
+        }
+    }
+
+    let refused = cmaes
+        .sample_relative(
+            &v,
+            &meta(u64::try_from(super::MAX_PENDING).unwrap(), 21),
+            &space,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refused, atune_core::Error::Backpressure(_)),
+        "the cap must be typed, not silent: {refused:?}"
+    );
+
+    let state = cmaes.state.lock().unwrap();
+    assert_eq!(state.pending.len(), super::MAX_PENDING);
+    assert!(
+        state.pending.contains_key(&0),
+        "the oldest offspring must survive the refusal"
+    );
 }
 
 /// A multi-objective study contributes nothing (CMA-ES has no single loss) and

@@ -128,7 +128,11 @@ def best_so_far(study):
         evaluations = trial.get("evaluations") or []
         if evaluations:
             values = evaluations[-1].get("values") or []
-            if values and math.isfinite(values[0]) and (best is None or values[0] < best):
+            if (
+                values
+                and math.isfinite(values[0])
+                and (best is None or values[0] < best)
+            ):
                 best = values[0]
         curve.append(best)
     return curve
@@ -145,7 +149,9 @@ def elapsed_seconds(study):
     total = 0.0
     for trial in study["trials"]:
         for evaluation in trial.get("evaluations") or []:
-            total += evaluation.get("ask_elapsed", 0.0) + evaluation.get("tell_elapsed", 0.0)
+            total += evaluation.get("ask_elapsed", 0.0) + evaluation.get(
+                "tell_elapsed", 0.0
+            )
     return total
 
 
@@ -175,8 +181,12 @@ def distil(result_path: Path) -> dict:
         runs[key][seed] = (best_so_far(study), elapsed_seconds(study))
         budgets.add(study["budget"])
         solvers.add(solver)
-        solver_versions[solver] = study["solver"]["spec"].get("attrs", {}).get("version", "")
-        problem_versions.add(study["problem"]["spec"].get("attrs", {}).get("version", ""))
+        solver_versions[solver] = (
+            study["solver"]["spec"].get("attrs", {}).get("version", "")
+        )
+        problem_versions.add(
+            study["problem"]["spec"].get("attrs", {}).get("version", "")
+        )
         problems.setdefault(
             problem,
             {
@@ -201,9 +211,11 @@ def distil(result_path: Path) -> dict:
         kept_seeds = [s for s, _ in paired]
         kept_finals = [f for _, f in paired]
         mean_curve = [
-            statistics.fmean(v for v in (c[i] for c in curves) if v is not None)
-            if any(c[i] is not None for c in curves)
-            else None
+            (
+                statistics.fmean(v for v in (c[i] for c in curves) if v is not None)
+                if any(c[i] is not None for c in curves)
+                else None
+            )
             for i in range(width)
         ]
         cells[f"{solver}\t{problem}"] = {
@@ -286,9 +298,12 @@ def aggregate(summary):
 
     Returns `(per-solver stats, the problem set used, the problems left out)`.
     """
-    scored = [p for p, meta in summary["problems"].items() if meta.get("aggregate", True)]
+    scored = [
+        p for p, meta in summary["problems"].items() if meta.get("aggregate", True)
+    ]
     present = {
-        p: {c["solver"] for c in summary["cells"].values() if c["problem"] == p} for p in scored
+        p: {c["solver"] for c in summary["cells"].values() if c["problem"] == p}
+        for p in scored
     }
     everyone = set(summary["solvers"])
     common = sorted(p for p in scored if present[p] == everyone)
@@ -297,7 +312,9 @@ def aggregate(summary):
     }
     for label, meta in summary["problems"].items():
         if not meta.get("aggregate", True):
-            omitted[label] = meta.get("aggregate_excluded_because", "reparameterization")
+            omitted[label] = meta.get(
+                "aggregate_excluded_because", "reparameterization"
+            )
 
     normalized = defaultdict(list)
     ranks = defaultdict(list)
@@ -358,7 +375,9 @@ def aggregate(summary):
             c["sd_final"] for c in summary["cells"].values() if c["solver"] == solver
         ]
         out[solver] = {
-            "normalized": statistics.fmean(normalized[solver]) if normalized[solver] else None,
+            "normalized": (
+                statistics.fmean(normalized[solver]) if normalized[solver] else None
+            ),
             "mean_rank": statistics.fmean(ranks[solver]) if ranks[solver] else None,
             "win_rate": {
                 opponent: wins[solver][opponent] / counts[solver][opponent]
@@ -381,8 +400,16 @@ def baseline_arm(summary):
 # --- rendering --------------------------------------------------------------
 
 PALETTE = [
-    "#4c72b0", "#dd8452", "#55a868", "#c44e52", "#8172b3",
-    "#937860", "#da8bc3", "#8c8c8c", "#ccb974", "#64b5cd",
+    "#4c72b0",
+    "#dd8452",
+    "#55a868",
+    "#c44e52",
+    "#8172b3",
+    "#937860",
+    "#da8bc3",
+    "#8c8c8c",
+    "#ccb974",
+    "#64b5cd",
     "#4878cf",
 ]
 
@@ -474,7 +501,9 @@ def svg_curve(summary, problem, colors, width=520, height=260):
         )
     for solver, curve in sorted(series.items()):
         path = " ".join(
-            point(i, v) for i, v in enumerate(curve) if v is not None and math.isfinite(v)
+            point(i, v)
+            for i, v in enumerate(curve)
+            if v is not None and math.isfinite(v)
         )
         if path:
             parts.append(
@@ -557,7 +586,11 @@ def render_markdown(summary, agg, common, omitted, tied, meta) -> str:
         )
         if not cells:
             continue
-        tag = "" if summary["problems"][problem].get("aggregate", True) else "  *(not aggregated)*"
+        tag = (
+            ""
+            if summary["problems"][problem].get("aggregate", True)
+            else "  *(not aggregated)*"
+        )
         lines += [
             f"### {problem}{tag}",
             "",
@@ -607,7 +640,9 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.9em; 
 
 
 def render_html(summary, agg, common, omitted, tied, meta) -> str:
-    colors = {s: PALETTE[i % len(PALETTE)] for i, s in enumerate(sorted(summary["solvers"]))}
+    colors = {
+        s: PALETTE[i % len(PALETTE)] for i, s in enumerate(sorted(summary["solvers"]))
+    }
     base = baseline_arm(summary)
     atune_arms = sum(1 for s in summary["solvers"] if s.startswith("atune-"))
     optuna_arms = sorted(s for s in summary["solvers"] if s.startswith("optuna-"))
@@ -732,7 +767,11 @@ def build_meta(summary, args) -> dict:
     repeats = max((c["repeats"] for c in summary["cells"].values()), default=0)
     return {
         "repeats": repeats,
-        "seed_range": f"{seeds[0]}–{seeds[-1]}" if len(seeds) > 1 else (str(seeds[0]) if seeds else "?"),
+        "seed_range": (
+            f"{seeds[0]}–{seeds[-1]}"
+            if len(seeds) > 1
+            else (str(seeds[0]) if seeds else "?")
+        ),
         "budget": ", ".join(str(b) for b in summary["budget"]),
         "kurobako_version": args.kurobako_version,
         "problem_versions": ", ".join(provenance.get("problem_versions") or ["?"]),
@@ -743,8 +782,12 @@ def build_meta(summary, args) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--result", type=Path, help="raw kurobako run output")
-    parser.add_argument("--summary", type=Path, help="a previously distilled summary.json")
-    parser.add_argument("--out", type=Path, required=True, help="directory for the artifacts")
+    parser.add_argument(
+        "--summary", type=Path, help="a previously distilled summary.json"
+    )
+    parser.add_argument(
+        "--out", type=Path, required=True, help="directory for the artifacts"
+    )
     parser.add_argument(
         "--kurobako-version",
         default="0.2.10",
@@ -756,7 +799,9 @@ def main() -> None:
     written = ["RESULTS.md", "benchmark.html"]
     if args.result:
         summary = distil(args.result)
-        (args.out / "summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True))
+        (args.out / "summary.json").write_text(
+            json.dumps(summary, indent=1, sort_keys=True)
+        )
         written.insert(0, "summary.json")
     elif args.summary:
         summary = json.loads(args.summary.read_text())
@@ -765,14 +810,24 @@ def main() -> None:
 
     agg, common, omitted, tied = aggregate(summary)
     meta = build_meta(summary, args)
-    (args.out / "RESULTS.md").write_text(render_markdown(summary, agg, common, omitted, tied, meta))
-    (args.out / "benchmark.html").write_text(render_html(summary, agg, common, omitted, tied, meta))
+    (args.out / "RESULTS.md").write_text(
+        render_markdown(summary, agg, common, omitted, tied, meta)
+    )
+    (args.out / "benchmark.html").write_text(
+        render_html(summary, agg, common, omitted, tied, meta)
+    )
 
     provenance = summary.get("provenance", {})
     for label, count in (
-        ("studies with a duplicate seed", len(provenance.get("duplicate_seed_studies") or [])),
+        (
+            "studies with a duplicate seed",
+            len(provenance.get("duplicate_seed_studies") or []),
+        ),
         ("studies shorter than their peers", provenance.get("short_studies", 0)),
-        ("studies without a finite value", provenance.get("studies_without_a_finite_value", 0)),
+        (
+            "studies without a finite value",
+            provenance.get("studies_without_a_finite_value", 0),
+        ),
     ):
         if count:
             print(f"warning: {count} {label}")

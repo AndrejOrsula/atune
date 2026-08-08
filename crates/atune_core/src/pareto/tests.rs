@@ -301,17 +301,6 @@ fn a_fans_constraints_aggregate_to_the_worst_replicate() {
         vec![-0.5]
     );
 
-    // Degenerate shapes are total, never a panic: nothing recorded is not a
-    // declaration, and a ragged fan takes the longest width.
-    let nothing: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    assert!(worst_constraints(&nothing).is_empty());
-    assert!(worst_constraints::<Vec<f64>>(&[]).is_empty());
-    assert_eq!(
-        worst_constraints(&[vec![1.0], Vec::new(), vec![-5.0, 7.0]]),
-        vec![1.0, 7.0],
-        "a replicate that recorded nothing contributes nothing"
-    );
-
     // A NaN is maximally violated and must win the maximum whichever side it is
     // on — the plain `>` would answer `false` both ways and keep the finite one.
     assert!(worst_constraints(&[vec![f64::NAN], vec![-1.0]])[0].is_nan());
@@ -324,6 +313,100 @@ fn a_fans_constraints_aggregate_to_the_worst_replicate() {
     // It accepts borrowed rows too, which is how the study loop calls it.
     let rows: Vec<&[f64]> = fan.iter().map(Vec::as_slice).collect();
     assert_eq!(worst_constraints(&rows), vec![2.0, 0.5]);
+}
+
+/// Constraint shape is part of the aggregate's validity, not a padding rule.
+/// An empty fan remains unconstrained; once a width is declared, every
+/// replicate must provide that exact width or the aggregate becomes an
+/// unmistakable non-finite sink.
+#[test]
+fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
+    let assert_not_rankable = |label: &str, values: &[f64]| {
+        assert!(!values.is_empty(), "{label}: invalid aggregate was empty");
+        assert!(
+            !is_feasible(values),
+            "{label}: invalid aggregate was feasible"
+        );
+        assert_eq!(
+            total_violation(values),
+            f64::INFINITY,
+            "{label}: invalid aggregate did not have infinite violation"
+        );
+    };
+    let assert_shape_invalid = |label: &str, replicates: &[Vec<f64>], expected_width: usize| {
+        let aggregate = worst_constraints(replicates);
+        assert_eq!(
+            aggregate.len(),
+            expected_width,
+            "{label}: invalid marker width changed"
+        );
+        assert!(
+            aggregate.iter().all(|value| value.is_nan()),
+            "{label}: invalid aggregate must be all NaN, got {aggregate:?}"
+        );
+        assert_not_rankable(label, &aggregate);
+        aggregate
+    };
+
+    // No fan and an all-empty fan both mean that no constraint schema was
+    // declared, so they remain the unconstrained empty aggregate.
+    assert!(worst_constraints::<Vec<f64>>(&[]).is_empty());
+    let all_empty = vec![Vec::<f64>::new(), Vec::new(), Vec::new()];
+    assert!(worst_constraints(&all_empty).is_empty());
+
+    // Once width two is declared, an empty replicate is missing the whole
+    // declaration and cannot be treated as contributing no violations.
+    let missing = vec![vec![-2.0, -1.0], Vec::new(), vec![-3.0, 0.0]];
+    let missing_reversed = vec![vec![-3.0, 0.0], Vec::new(), vec![-2.0, -1.0]];
+    let missing_aggregate = assert_shape_invalid("missing", &missing, 2);
+    let missing_reversed_aggregate = assert_shape_invalid("missing/reversed", &missing_reversed, 2);
+    assert_eq!(
+        missing_aggregate.len(),
+        missing_reversed_aggregate.len(),
+        "missing-row marker shape depends on permutation"
+    );
+
+    // Both directions of raggedness fail closed. The marker uses the largest
+    // declared width, which is stable even when the longer row moves.
+    let shorter = vec![vec![-2.0, -1.0], vec![-3.0]];
+    let longer = vec![vec![-2.0, -1.0], vec![-3.0, 0.0, 1.0]];
+    assert_shape_invalid("shorter", &shorter, 2);
+    assert_shape_invalid("longer", &longer, 3);
+
+    // A NaN remains maximally violated in its component and cannot be made
+    // feasible by permutation or by a finite peer.
+    let nan_rows = vec![vec![f64::NAN, -2.0], vec![-1.0, 0.5]];
+    let nan_rows_reversed = vec![vec![-1.0, 0.5], vec![f64::NAN, -2.0]];
+    for (label, replicates) in [("NaN", nan_rows), ("NaN/reversed", nan_rows_reversed)] {
+        let aggregate = worst_constraints(&replicates);
+        assert!(aggregate[0].is_nan(), "{label}: NaN was averaged away");
+        assert_eq!(aggregate[1], 0.5, "{label}: finite maximum changed");
+        assert_not_rankable(label, &aggregate);
+    }
+
+    // Equal-width finite rows retain the componentwise maximum, independent
+    // of replicate order.
+    let equal_width = vec![vec![-1.0, 2.0], vec![3.0, -4.0], vec![0.0, 1.0]];
+    let expected = vec![3.0, 2.0];
+    assert_eq!(worst_constraints(&equal_width), expected);
+    for replicates in [
+        vec![
+            equal_width[2].clone(),
+            equal_width[0].clone(),
+            equal_width[1].clone(),
+        ],
+        vec![
+            equal_width[1].clone(),
+            equal_width[2].clone(),
+            equal_width[0].clone(),
+        ],
+    ] {
+        assert_eq!(
+            worst_constraints(&replicates),
+            expected,
+            "equal-width maximum depends on replicate order"
+        );
+    }
 }
 
 /// A hand-worked constrained-dominance comparison over every branch of the
@@ -386,6 +469,68 @@ fn constrained_dominance_is_feasibility_first() {
     let same_b = Point::new(&bad_objective, &heavy);
     assert!(!constrained_dominates(same_a, same_b, &dirs));
     assert!(!constrained_dominates(same_b, same_a, &dirs));
+}
+
+/// Objective validity is a gate, not another feasibility branch.
+#[test]
+fn constrained_dominance_rejects_invalid_objectives_before_constraints() {
+    let dirs = [Minimize, Maximize];
+    let valid = [100.0, -100.0];
+    let nan = [f64::NAN, -100.0];
+    let wrong_arity = [100.0];
+    let invalid: [&[f64]; 2] = [&nan, &wrong_arity];
+    let no_constraints: &[f64] = &[];
+    let feasible_constraints = [-1.0];
+    let infeasible_constraints = [1.0];
+    let constraint_statuses: [&[f64]; 3] = [
+        no_constraints,
+        &feasible_constraints,
+        &infeasible_constraints,
+    ];
+
+    // Exercise unconstrained, feasible and infeasible declarations on both
+    // sides. An invalid candidate must never win, including against an
+    // infeasible point whose objectives it would otherwise beat.
+    for bad_values in invalid {
+        for left_constraints in constraint_statuses {
+            for right_constraints in constraint_statuses {
+                assert!(
+                    !constrained_dominates(
+                        Point::new(bad_values, left_constraints),
+                        Point::new(&valid, right_constraints),
+                        &dirs,
+                    ),
+                    "invalid left objective won: values={bad_values:?}, left={left_constraints:?}, right={right_constraints:?}"
+                );
+                assert!(
+                    constrained_dominates(
+                        Point::new(&valid, left_constraints),
+                        Point::new(bad_values, right_constraints),
+                        &dirs,
+                    ),
+                    "valid right objective lost: left={left_constraints:?}, right={right_constraints:?}"
+                );
+            }
+        }
+    }
+
+    // Two invalid objectives are both sinks, even when their constraints are
+    // feasible and their shapes would otherwise choose a winner.
+    let nan_point = Point::new(invalid[0], &[-1.0]);
+    let wrong_point = Point::new(invalid[1], &[-1.0]);
+    assert!(!constrained_dominates(nan_point, wrong_point, &dirs));
+    assert!(!constrained_dominates(wrong_point, nan_point, &dirs));
+}
+
+/// A pure relation cannot infer a shared schema for ragged constraint vectors.
+#[test]
+fn constrained_dominance_does_not_compare_ragged_constraints() {
+    let dirs = [Minimize];
+    let feasible_one = Point::new(&[0.0], &[-1.0]);
+    let infeasible_two = Point::new(&[100.0], &[1.0, -100.0]);
+
+    assert!(!constrained_dominates(feasible_one, infeasible_two, &dirs));
+    assert!(!constrained_dominates(infeasible_two, feasible_one, &dirs));
 }
 
 /// A constrained population's fronts are the feasibility-first ones: the front

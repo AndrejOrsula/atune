@@ -14,21 +14,17 @@
 //!
 //! # What is pinned, and what is normalised
 //!
-//! Everything a reader parses is pinned verbatim: the versioned header line,
-//! every op record in sequence, the JSON field order, the `NaN`/`Infinity`
-//! spellings, and the sorted-by-name parameter maps. The **one** field that is
-//! deliberately normalised is the header's `atune` version string
-//! (`env!("CARGO_PKG_VERSION")`): it changes on every release without the format
-//! changing, so pinning it verbatim would force a golden regeneration on a
-//! version bump that touched nothing on disk. It is replaced with a fixed
-//! placeholder before the comparison and stored that way in the golden. Nothing
-//! else varies — the clock is manual, the worker id is fixed, every timestamp is
-//! caller-controlled, and no map is iterated in hash order.
+//! Everything a reader parses is pinned verbatim: every op record in sequence,
+//! the JSON field order, the `NaN`/`Infinity` spellings, and the sorted-by-name
+//! parameter maps. The volatile `atune` version string is compatibility-
+//! normalised. Nothing else varies — the
+//! clock is manual, the worker id is fixed, every timestamp is caller-controlled,
+//! and no map is iterated in hash order.
 //!
 //! # Regenerating the golden
 //!
-//! The current golden lives at `tests/goldens/journal_full_study_v2.jsonl`
-//! (format v2, the multi-seed protocol). When a **deliberate** format change
+//! The current golden lives at `tests/goldens/journal_full_study_v5.jsonl`
+//! (format v5, including portable user attributes). When a **deliberate** format change
 //! lands (which is a breaking change requiring a `FORMAT_VERSION` bump),
 //! regenerate it with:
 //!
@@ -42,14 +38,14 @@
 //!
 //! # Backward compatibility
 //!
-//! The previous-format golden `tests/goldens/journal_full_study_v1.jsonl` is
-//! **kept, unchanged**, as a compatibility fixture:
-//! [`a_v1_journal_opens_under_the_v2_reader`] replays it through this build to
-//! prove a v1 journal still opens under the v2 reader, with every trial reading
-//! back as a single implicit replicate (an empty fan). The v2 golden's *only*
-//! byte difference from it is the header's `format` field — the record grammar
-//! did not change (a replicate fan rides the existing `put-state` op), so a
-//! fan-free study serializes identically at both versions.
+//! The previous-format goldens `tests/goldens/journal_full_study_v1.jsonl`,
+//! `tests/goldens/journal_full_study_v2.jsonl`,
+//! `tests/goldens/journal_full_study_v3.jsonl`, and
+//! `tests/goldens/journal_full_study_v4.jsonl` are **kept, unchanged**, as
+//! compatibility fixtures: the compatibility tests replay all three fixtures
+//! through this build to prove older journals still open. The v4 golden is the
+//! same raw-CRUD trace with the v4 header; lifecycle ops are covered by focused
+//! tests in the journal module.
 
 #![allow(
     clippy::unwrap_used,
@@ -73,15 +69,24 @@ use std::sync::Arc;
 /// The placeholder the volatile `atune` version string is normalised to.
 const VERSION_PLACEHOLDER: &str = "0.0.0-GOLDEN";
 
-/// The committed golden (current on-disk format), relative to the crate
-/// manifest.
+/// The current committed golden, relative to the crate manifest.
 fn golden_path() -> PathBuf {
-    goldens_dir().join("journal_full_study_v2.jsonl")
+    goldens_dir().join("journal_full_study_v5.jsonl")
 }
 
 /// The previous-format compatibility fixture, kept verbatim.
 fn v1_golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v1.jsonl")
+}
+
+/// The immediately previous-format compatibility fixture, kept verbatim.
+fn v3_golden_path() -> PathBuf {
+    goldens_dir().join("journal_full_study_v3.jsonl")
+}
+
+/// The immediately previous-format compatibility fixture, kept verbatim.
+fn v4_golden_path() -> PathBuf {
+    goldens_dir().join("journal_full_study_v4.jsonl")
 }
 
 /// The goldens directory.
@@ -143,6 +148,9 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
         .with_metric_names(["loss", "reward"])
         .unwrap();
     let study = storage.create_study(cfg).unwrap();
+    storage
+        .set_study_user_attr(study, "team", serde_json::json!("control"))
+        .unwrap();
 
     // Trial 0 — the happy path, all four parameter kinds.
     let t0 = storage.create_trial(study, None).unwrap().id;
@@ -174,6 +182,13 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
                     ParamValue::Bool(true),
                 ),
             ],
+        )
+        .unwrap();
+    storage
+        .set_trial_user_attr(
+            t0,
+            "dataset",
+            serde_json::json!({"split": "train", "fold": 2}),
         )
         .unwrap();
     clock.advance(50);
@@ -258,10 +273,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
     drop(storage);
 }
 
-/// Replaces the volatile `atune` version field with a fixed placeholder.
-///
-/// This is the only normalisation applied, and it is applied identically to the
-/// freshly produced bytes and (implicitly) to what the golden already stores.
+/// Replaces the volatile package version with the golden placeholder.
 fn normalise(bytes: &[u8]) -> String {
     let text = String::from_utf8(bytes.to_vec()).expect("the journal is UTF-8");
     let from = format!("\"atune\":\"{}\"", env!("CARGO_PKG_VERSION"));
@@ -335,6 +347,10 @@ fn the_golden_is_a_replayable_journal() {
     // The golden study is fan-free, so its config carries (and its bytes omit)
     // the single-seed default protocol.
     assert_eq!(cfg.seed_protocol(), SeedProtocol::new());
+    assert_eq!(
+        resumed.study_user_attrs(study).unwrap().get("team"),
+        Some(&serde_json::json!("control"))
+    );
 
     let (deltas, _) = resumed
         .sync(study, atune_core::storage::Cursor::BEGIN)
@@ -349,6 +365,10 @@ fn the_golden_is_a_replayable_journal() {
     };
     assert_eq!(by_number[0].state, TrialState::Complete);
     assert_eq!(by_number[0].values, Some(vec![0.42, 0.58]));
+    assert_eq!(
+        by_number[0].user_attrs.get("dataset"),
+        Some(&serde_json::json!({"split": "train", "fold": 2}))
+    );
     assert_eq!(by_number[1].state, TrialState::Pruned);
     assert_eq!(by_number[1].objective_value(), Some(&[1.2, 0.05][..]));
     assert_eq!(by_number[2].state, TrialState::Failed);
@@ -387,17 +407,17 @@ fn the_build_is_reproducible_byte_for_byte() {
 }
 
 /// A v1 journal — written before the multi-seed protocol existed — still opens
-/// under this (v2) build and replays to the same study, with every trial reading
+/// under this (v5) build and replays to the same study, with every trial reading
 /// back as a single implicit replicate (an empty fan). This is the on-disk
-/// backward-compatibility promise of the `FORMAT_VERSION` 1 -> 2 bump.
+/// backward-compatibility promise of the `FORMAT_VERSION` 1 -> 5 bump.
 #[test]
-fn a_v1_journal_opens_under_the_v2_reader() {
+fn a_v1_journal_opens_under_the_v5_reader() {
     // Copy the committed v1 fixture into a temp dir, so nothing in the source
     // tree is touched, and replay it read-only.
     let dir = TempDir::new("v1-compat");
     let path = dir.join("v1.jsonl");
     std::fs::copy(v1_golden_path(), &path).expect("copy the v1 fixture");
-    // The header still says format:1; the v2 reader accepts anything it
+    // The header still says format:1; the v5 reader accepts anything it
     // understands (<= FORMAT_VERSION), so opening must succeed.
     assert!(
         std::fs::read_to_string(&path)
@@ -406,7 +426,7 @@ fn a_v1_journal_opens_under_the_v2_reader() {
         "the fixture must be a v1 journal"
     );
 
-    let resumed = JournalStorage::open_read_only(&path).expect("a v1 journal must open under v2");
+    let resumed = JournalStorage::open_read_only(&path).expect("a v1 journal must open under v5");
     let study = StudyId::new(0);
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.name(), "golden");
@@ -418,6 +438,7 @@ fn a_v1_journal_opens_under_the_v2_reader() {
         SeedProtocol::new(),
         "a v1 journal reads back as the single-seed default protocol"
     );
+    assert!(resumed.study_user_attrs(study).unwrap().is_empty());
 
     let (deltas, _) = resumed
         .sync(study, atune_core::storage::Cursor::BEGIN)
@@ -428,8 +449,60 @@ fn a_v1_journal_opens_under_the_v2_reader() {
             delta.trial.replicates.is_empty(),
             "a v1 trial reads back as a single implicit replicate (an empty fan)"
         );
+        assert!(delta.trial.user_attrs.is_empty());
     }
     // The v1 sampler state blob still reads back too.
     let blob = resumed.get_state(Scope::Sampler(study)).unwrap().unwrap();
     assert!(blob.is("tpe", 1));
+}
+
+#[test]
+fn a_v2_journal_opens_under_the_v5_reader() {
+    let dir = TempDir::new("v2-compat");
+    let path = dir.join("v2.jsonl");
+    std::fs::copy(goldens_dir().join("journal_full_study_v2.jsonl"), &path)
+        .expect("copy the v2 fixture");
+    let resumed = JournalStorage::open_read_only(&path).expect("a v2 journal must open under v5");
+    assert_eq!(
+        resumed.study_config(StudyId::new(0)).unwrap().name(),
+        "golden"
+    );
+    assert!(
+        resumed
+            .study_user_attrs(StudyId::new(0))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_v3_journal_opens_under_the_v5_reader() {
+    let dir = TempDir::new("v3-compat");
+    let path = dir.join("v3.jsonl");
+    std::fs::copy(v3_golden_path(), &path).expect("copy the v3 fixture");
+    let resumed = JournalStorage::open_read_only(&path).expect("a v3 journal must open under v5");
+    assert_eq!(
+        resumed.study_config(StudyId::new(0)).unwrap().name(),
+        "golden"
+    );
+    assert!(
+        resumed
+            .study_user_attrs(StudyId::new(0))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
+    let dir = TempDir::new("v4-compat");
+    let path = dir.join("v4.jsonl");
+    std::fs::copy(v4_golden_path(), &path).expect("copy the v4 fixture");
+    let resumed = JournalStorage::open_read_only(&path).expect("a v4 journal must open under v5");
+    let study = StudyId::new(0);
+    assert!(resumed.study_user_attrs(study).unwrap().is_empty());
+    let (deltas, _) = resumed
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert!(deltas.iter().all(|delta| delta.trial.user_attrs.is_empty()));
 }

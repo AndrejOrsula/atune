@@ -201,7 +201,9 @@ def test_the_rust_section_now_reaches_unpublished_crates() -> None:
     published = set(api_map["policy"]["published_crates"])
     unpublished = set(api_map["policy"]["unpublished_crates"])
     assert crates <= published | unpublished
-    assert crates & unpublished, "the docs.rs-versus-self-hosted branch needs both sides"
+    assert (
+        crates & unpublished
+    ), "the docs.rs-versus-self-hosted branch needs both sides"
     assert "atune_py" not in crates
 
 
@@ -316,7 +318,9 @@ def test_a_python_symbol_resolves_relative_to_the_page() -> None:
 def test_a_python_symbol_from_two_directories_deep_climbs_twice() -> None:
     """No page in `nav` is two deep today; the prefix is computed, not tabulated."""
     macros = macros_for(src_uri="howto/rl/tune-a-policy.md")
-    assert macros.api("atune.Study") == "[`atune.Study`](../../api/python.md#atune.Study)"
+    assert (
+        macros.api("atune.Study") == "[`atune.Study`](../../api/python.md#atune.Study)"
+    )
 
 
 def test_a_cli_symbol_resolves_relative_to_the_page() -> None:
@@ -523,7 +527,9 @@ def test_a_language_the_page_named_explicitly_must_exist(tmp_path: Path) -> None
     (tmp_path / "examples" / "rust").mkdir(parents=True)
     (tmp_path / "examples" / "rust" / "solo.rs").write_text("fn main() {}\n")
 
-    with pytest.raises(macros.MacroError, match="examples/python/solo.py does not exist"):
+    with pytest.raises(
+        macros.MacroError, match="examples/python/solo.py does not exist"
+    ):
         macros.code_block("solo", languages=["rust", "python"])
 
 
@@ -550,7 +556,9 @@ def _regioned(tmp_path: Path, body: str) -> str:
 def test_a_region_the_file_does_not_carry_is_an_error(tmp_path: Path) -> None:
     macros = macros_with_examples(tmp_path)
     (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "r.rs").write_text(_regioned(tmp_path, "let x = 1;\n"))
+    (tmp_path / "examples" / "rust" / "r.rs").write_text(
+        _regioned(tmp_path, "let x = 1;\n")
+    )
 
     with pytest.raises(macros.MacroError, match=r"0 `--8<-- \[start:absent\]` markers"):
         macros.code_block("r", section="absent")
@@ -631,7 +639,9 @@ def test_the_cli_arm_is_included_without_a_fence(tmp_path: Path) -> None:
     """`examples/cli/*.md` are `trycmd` cases carrying their own console fences."""
     macros = macros_with_examples(tmp_path)
     (tmp_path / "examples" / "cli").mkdir(parents=True)
-    (tmp_path / "examples" / "cli" / "c.md").write_text("```console\n$ atune --help\n```\n")
+    (tmp_path / "examples" / "cli" / "c.md").write_text(
+        "```console\n$ atune --help\n```\n"
+    )
 
     rendered = macros.code_block("c", languages=["cli"])
     assert '--8<-- "examples/cli/c.md"' in rendered
@@ -677,7 +687,9 @@ def test_a_version_segment_added_by_mike_still_passes() -> None:
         )
 
 
-def test_an_empty_version_variable_reads_as_unreleased(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_empty_version_variable_reads_as_unreleased(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """`ATUNE_DOCS_VERSION=` is what a skipped CI step leaves behind.
 
     `os.environ.get(key, default)` returns `""` for an exported-but-empty

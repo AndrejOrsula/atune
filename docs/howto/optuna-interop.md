@@ -6,6 +6,11 @@ Optuna is where most hyperparameter tuning happens, and "rewrite everything" is 
 a migration plan. atune reads and writes Optuna's own storage formats, so a study
 can cross in either direction without either tool knowing about the other.
 
+This page is about moving the **study**. If what you are moving is the *source code*
+— an objective, a sampler argument, a `trial.report` call — that is
+[Migrate from Optuna](migrate-from-optuna.md), which maps the two Python APIs onto
+each other and names the places where the same line means something else.
+
 Two formats, and the difference matters:
 
 | Format | What it is | atune direction |
@@ -80,6 +85,8 @@ pages carry that guarantee and which do not.
 
 ## Next
 
+- [Migrate from Optuna](migrate-from-optuna.md) — the other half: the Python API
+  mapping, and the six places a migrated line means something else.
 - [Inspect a study](inspect-a-study.md) — atune's own viewers, if the dashboard was
   the only reason for the round trip.
 - [Feature reference](../reference/features.md) — `optuna-compat` and `optuna-rdb`,

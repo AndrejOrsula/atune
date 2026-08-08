@@ -12,7 +12,6 @@ evaluation protocol** with a held-out test stage — and about reading its outpu
 honestly.
 
 !!! note "What you will actually run here"
-
     The program on this page is not an agent. It is a small, fast objective
     whose optimum *moves with the seed*, which is the property of an RL
     environment that matters here, and it runs in a second on any machine.

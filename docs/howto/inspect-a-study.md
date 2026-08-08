@@ -13,11 +13,31 @@ The transcript below is a file in
 [`examples/cli/`](https://github.com/AndrejOrsula/atune/tree/main/examples/cli)
 that the test suite runs, command by command, against the study file committed
 beside it — the very study that
-[Tune any program](tune-any-program.md#tune-a-program-that-knows-nothing-about-atune)
+[Tune any program](tune-any-program.md)
 produces. Its outputs are therefore what the CLI prints today, not what it printed
 when the page was written.
 
---8<-- "examples/cli/inspect_a_study.md"
+--8\<-- "examples/cli/inspect_a_study.md"
+
+## The same study, in a DataFrame
+
+Everything above is the shell. When the next question is one only a table can
+answer — a groupby, a join against your own run log, a plot — read the study from
+Python instead: `study.trials_dataframe()` hands back one `numpy` column per
+field, keyed by name (`number`, `state`, `value` or `values_0`…, and one
+`param_<name>` per parameter).
+
+That dict is not a `pandas.DataFrame`, because atune does not depend on pandas —
+but it is exactly what the `DataFrame` constructor takes, so the conversion is
+`pandas.DataFrame(study.trials_dataframe())` and nothing else. The columns arrive
+flat, so there is no index to unstack first; if you want Optuna's two-level
+frame, split the names yourself with
+`df.columns.str.split("_", n=1, expand=True)`.
+
+Per-trial detail that a table flattens away — a trial's `distributions`, its
+`intermediate_values`, its `datetime_start`/`duration` — is on each
+`FrozenTrial` in `study.trials`, and `study.get_trials(states=["complete"])`
+narrows that list to the states you care about.
 
 ## Where to go next
 

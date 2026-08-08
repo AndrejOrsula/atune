@@ -1,0 +1,969 @@
+//! Thread-aware ownership for live Python ask/tell trials.
+//!
+//! A core [`TrialCtx`] is borrowed from a core study, so it cannot simply be
+//! put in a Python object and forgotten. The parked path gives the context an
+//! owning `Arc` state, checks the creating thread before every operation, and
+//! keeps a thread-safe owner token for finalization. A Python reference may
+//! therefore be released on any thread without asking `PyO3` to dereference the
+//! context there.
+//!
+//! # Evidence for a cleanup that fails
+//!
+//! Releasing that reference runs [`ParkedTrial::drop`], which terminalizes the
+//! abandoned trial. `Drop` has no error return channel and must not panic, so
+//! when the durable side of that cleanup fails — a remote backend that
+//! disconnected mid-finalization is the motivating case — nothing can be
+//! returned to the Python caller, who has by then already let go of the handle.
+//! Rather than invent a fallible `Drop`, this module writes one structured
+//! `tracing` event per failure on the [`CLEANUP_TARGET`] target and leaves the
+//! decision about where it goes to the application, exactly as
+//! `atune_core::telemetry` does. Nothing here installs a subscriber; with no
+//! subscriber the emit site is a disabled-callsite check and a return, and the
+//! observable behaviour of a drop is identical either way.
+//!
+//! The event is deliberately thin. See [`report_cleanup_failure`] for the field
+//! set and for why an error's rendered message is never one of the fields.
+
+use std::collections::BTreeMap;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, ThreadId};
+
+use atune_facade::atune_core::telemetry::{OperationId, Outcome as TelemetryOutcome};
+use atune_facade::id::TrialId;
+use atune_facade::objective::{Outcome, TrialCtx};
+use atune_facade::storage::{TerminalOutcome, TrialOwnerToken};
+use pyo3::prelude::*;
+use pyo3::types::PyAny;
+use serde_json::Value;
+
+use crate::convert::outcome_from_py;
+use crate::errors::AtuneError;
+
+/// The `tracing` target every best-effort-cleanup failure event is emitted on.
+///
+/// Deliberately *not* `atune_core::telemetry::METRICS_TARGET`. That target's
+/// contract is a fixed four-field measurement whose `metric` label comes from a
+/// closed enum in `atune_core`; a cleanup failure is neither a measurement nor
+/// one of those metrics, and widening that field set on that target would break
+/// the exporters bound to it. Stable in the same sense the core's target is: an
+/// exporter filters on this string, so changing it silently disconnects a
+/// deployed filter instead of failing a build.
+pub(crate) const CLEANUP_TARGET: &str = "atune_py::cleanup";
+
+/// The core handle used by a dropped Python owner to finish its durable trial.
+///
+/// `atune_facade::Study` coordinates through thread-safe storage and scheduler
+/// seams, and its `finalize_owned` entry point is specifically the non-borrowed
+/// companion to ask/tell. Keeping it behind an `Arc` means cleanup does not
+/// need to access the borrowed `TrialCtx` from the finalizing thread.
+#[derive(Debug)]
+struct OwnerFinalizer {
+    study: Arc<atune_facade::Study>,
+}
+
+impl OwnerFinalizer {
+    fn finalize(&self, token: TrialOwnerToken) {
+        let outcome = TerminalOutcome::Failed("Python trial was dropped before tell()".to_owned());
+        let Err(error) = self.study.finalize_owned(token, outcome) else {
+            // The healthy path is silent. Deterministic cleanup is not news,
+            // and one event per dropped trial would bury the rare real one.
+            return;
+        };
+        // Finalization owns an idempotent durable outbox. If the callback
+        // phase failed after the terminal state was committed, replaying
+        // it here gives the next owner no Running record to inherit. Drop
+        // cannot report an error, so the normal public recovery path is
+        // also attempted as a best-effort second boundary.
+        let recovery = self.study.recover_finalizations();
+        // Both results are now known, so the caller's whole cleanup story fits
+        // in one event instead of two that a reader would have to correlate.
+        report_cleanup_failure(token, &error, recovery.as_ref().err());
+    }
+}
+
+/// Emits the one event a failed best-effort cleanup leaves behind.
+///
+/// This is the entire error channel for a `Drop` that cannot report one, so it
+/// has to answer two questions and no others: *which* durable trial may have
+/// been left behind, and *why* the two attempts to finish it did not. It is
+/// emitted at `WARN` because it means durable state may still read `Running`
+/// with nobody working on it — an operator wants that in an ordinary log — and
+/// it is rare by construction: at most one per abandoned trial, and only when
+/// the backend has already failed.
+///
+/// # Fields
+///
+/// | Field | Type | Role |
+/// |---|---|---|
+/// | `trial` | `u64` | the abandoned trial, from the owner token |
+/// | `worker` | `u64` | the worker that owned it, from the owner token |
+/// | `operation` | `u64` | correlation; always [`OperationId::NONE`] here |
+/// | `error` | `&'static str` | the *variant* of the finalization error |
+/// | `recovery` | `&'static str` | whether the replay second boundary worked |
+/// | `recovery_error` | `&'static str` | the *variant* of the replay error |
+///
+/// `recovery` uses `atune_core`'s [`TelemetryOutcome`] vocabulary so a reader
+/// filtering this event and a metric event reads the same words, and
+/// `recovery_error` is the string `none` exactly when `recovery` is `ok`.
+///
+/// # Why `operation` is always `NONE`
+///
+/// `atune_core` does track the operation this trial entered `Running` under —
+/// `Study::finalize_owned` reads it and puts it on the `StudyEvent` it emits —
+/// but that map is private to `atune_core::study` and no public accessor
+/// exposes it. Minting a fresh id here would produce a number nothing else in
+/// the trial's lifecycle shares, which correlates nothing while looking as if
+/// it does; `NONE` is the reserved honest gap for exactly this case. The join
+/// key that *is* real is `(trial, worker)`: the `StudyEvent::TrialStateChanged`
+/// this same path emits carries both of them alongside the true operation id,
+/// so a consumer that has the study's event stream can still stitch the two
+/// together.
+///
+/// # Privacy
+///
+/// Every field is an integer identifier or a compile-time constant string, and
+/// that is not an accident. No parameter value, objective value, command
+/// argument, environment value, storage specification, checkpoint reference or
+/// path can reach any of them, because none of those are ever in scope here and
+/// the one value that *could* carry them — the error's rendered message — is
+/// discarded by [`error_kind`] rather than logged. Trial and worker ids are
+/// per-study counters, not user data, and are values rather than label
+/// dimensions in the sense of `atune_core::telemetry::record`'s cardinality
+/// contract: nothing here may be used to slice a time series.
+fn report_cleanup_failure(
+    token: TrialOwnerToken,
+    error: &atune_facade::Error,
+    recovery_error: Option<&atune_facade::Error>,
+) {
+    tracing::warn!(
+        target: CLEANUP_TARGET,
+        trial = token.trial_id().get(),
+        worker = token.worker().get(),
+        operation = OperationId::NONE.get(),
+        error = error_kind(error),
+        recovery = if recovery_error.is_some() {
+            TelemetryOutcome::Failed.name()
+        } else {
+            TelemetryOutcome::Ok.name()
+        },
+        recovery_error = recovery_error.map_or("none", |error| error_kind(error)),
+    );
+}
+
+/// Names a core error's variant, discarding everything it renders.
+///
+/// The rendered message is not safe to log from here and never becomes one.
+/// `Error::Storage` carries whatever the backend said, which for the remote
+/// backend is an `atune://host:port` specification and for the journal and
+/// `sqlite` backends is a filesystem path; `NotFound`, `Conflict`, `Unsupported`
+/// and `Backpressure` carry free-form context assembled elsewhere; `Objective`
+/// wraps an arbitrary user error whose text is entirely outside this crate's
+/// control. A variant name is a closed, compile-time set, so it can be read by
+/// a log aggregator without any of that following it there. A coarse label that
+/// still identifies the failure mode is a cheap loss; a path in an aggregator
+/// is not one that can be taken back.
+///
+/// `atune_facade::Error` is `#[non_exhaustive]`, so a variant added upstream
+/// falls through to `other` rather than breaking the build. That default is the
+/// conservative direction: an unnamed failure mode is a diagnosis someone has
+/// to work harder for, whereas a default that rendered the message would turn
+/// every future variant into a potential leak.
+fn error_kind(error: &atune_facade::Error) -> &'static str {
+    use atune_facade::Error;
+    match error {
+        Error::TrialPruned => "trial_pruned",
+        Error::TrialPaused => "trial_paused",
+        Error::Incompatible { .. } => "incompatible",
+        Error::UnknownParam(_) => "unknown_param",
+        Error::OutOfRange { .. } => "out_of_range",
+        Error::InvalidSpace(_) => "invalid_space",
+        Error::SpaceExhausted => "space_exhausted",
+        Error::LostRace => "lost_race",
+        Error::Backpressure(_) => "backpressure",
+        Error::Unsupported(_) => "unsupported",
+        Error::LeaseLost => "lease_lost",
+        Error::Conflict(_) => "conflict",
+        Error::NotFound(_) => "not_found",
+        Error::Storage(_) => "storage",
+        Error::Sampler(_) => "sampler",
+        Error::Scheduler(_) => "scheduler",
+        Error::Objective(_) => "objective",
+        _ => "other",
+    }
+}
+
+/// A parked, owning ask/tell context.
+///
+/// The `ctx` field is declared before `finalizer`: Rust drops fields in
+/// declaration order, so the borrowed context is destroyed before the `Arc`
+/// that keeps its core study alive. The context is lifetime-erased only after
+/// that owning relationship has been installed.
+#[derive(Debug)]
+pub(crate) struct ParkedTrial {
+    ctx: Mutex<Option<Box<TrialCtx<'static>>>>,
+    finalizer: Arc<OwnerFinalizer>,
+    token: TrialOwnerToken,
+    owner_thread: ThreadId,
+    active: AtomicBool,
+}
+
+impl ParkedTrial {
+    /// Takes ownership of a context while retaining the core study it borrows.
+    pub(crate) fn new(
+        ctx: TrialCtx<'_>,
+        study: Arc<atune_facade::Study>,
+    ) -> atune_facade::Result<Arc<Self>> {
+        let token = ctx.handoff_token()?;
+        let ctx = Box::new(erase_ctx_lifetime(ctx));
+        Ok(Arc::new(Self {
+            ctx: Mutex::new(Some(ctx)),
+            finalizer: Arc::new(OwnerFinalizer { study }),
+            token,
+            owner_thread: thread::current().id(),
+            active: AtomicBool::new(true),
+        }))
+    }
+
+    /// Runs one live-context operation on the thread that created the ask.
+    pub(crate) fn with_ctx<R>(
+        &self,
+        f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>,
+    ) -> PyResult<R> {
+        self.ensure_active_on_owner()?;
+        let mut guard = self.lock_ctx();
+        let ctx = guard.as_deref_mut().ok_or_else(expired_trial)?;
+        f(ctx)
+    }
+
+    /// Reads the durable attrs for the still-live trial represented by this
+    /// owner. The live context owns writes; storage remains authoritative for
+    /// the read because the write may already have crossed the sync boundary.
+    pub(crate) fn user_attrs(&self) -> PyResult<BTreeMap<String, Value>> {
+        self.ensure_active_on_owner()?;
+        let id = self.with_ctx(|ctx| Ok(ctx.meta().id))?;
+        trial_user_attrs(&self.finalizer.study, id).map_err(crate::errors::err_to_py)
+    }
+
+    /// Whether this owner is the exact operation represented by `trial`.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Marks a successful tell as retired and releases the parked context.
+    pub(crate) fn retire(&self) {
+        if self.active.swap(false, Ordering::SeqCst) {
+            drop(self.take_ctx());
+        }
+    }
+
+    /// Terminalizes an abandoned ask/tell operation through the core's
+    /// thread-safe owner-token path, then releases its borrowed context.
+    pub(crate) fn close(&self) {
+        if self.active.swap(false, Ordering::SeqCst) {
+            self.finalizer.finalize(self.token);
+            drop(self.take_ctx());
+        }
+    }
+
+    fn ensure_active_on_owner(&self) -> PyResult<()> {
+        if thread::current().id() != self.owner_thread {
+            return Err(wrong_thread("Trial"));
+        }
+        if !self.is_active() {
+            return Err(expired_trial());
+        }
+        Ok(())
+    }
+
+    fn lock_ctx(&self) -> MutexGuard<'_, Option<Box<TrialCtx<'static>>>> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_ctx(&self) -> Option<Box<TrialCtx<'static>>> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Drop for ParkedTrial {
+    fn drop(&mut self) {
+        // This path is deliberately thread-agnostic. It never dereferences the
+        // context, and `close` uses only the copied owner token and the core
+        // handle's synchronized lifecycle state before dropping the context.
+        self.close();
+    }
+}
+
+/// A non-owning view of the worker-stack context used by `optimize`.
+///
+/// The pointer is only dereferenced after the creating-thread check. The
+/// wrapper is `Send` because Python may release its final reference elsewhere;
+/// moving the wrapper does not move or access the referent, and its only
+/// cross-thread action is an atomic liveness flip.
+#[derive(Debug)]
+pub(crate) struct BorrowedCtx {
+    ptr: NonNull<TrialCtx<'static>>,
+    owner_thread: ThreadId,
+    active: Arc<AtomicBool>,
+}
+
+// SAFETY: the pointer is never dereferenced unless `owner_thread` matches the
+// current thread. Cross-thread destruction only updates `active` atomically.
+#[allow(unsafe_code)]
+unsafe impl Send for BorrowedCtx {}
+
+// SAFETY: sharing the wrapper cannot create two mutable accesses: only the
+// unique creating thread passes the owner check and dereferences the pointer;
+// every other thread can only observe or clear the atomic liveness flag.
+#[allow(unsafe_code)]
+unsafe impl Sync for BorrowedCtx {}
+
+impl BorrowedCtx {
+    pub(crate) fn new(ctx: &mut TrialCtx<'_>) -> (Self, Arc<AtomicBool>) {
+        let ptr = NonNull::from(ctx).cast();
+        let active = Arc::new(AtomicBool::new(true));
+        (
+            Self {
+                ptr,
+                owner_thread: thread::current().id(),
+                active: Arc::clone(&active),
+            },
+            active,
+        )
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn with_ctx<R>(
+        &self,
+        f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>,
+    ) -> PyResult<R> {
+        if thread::current().id() != self.owner_thread {
+            return Err(wrong_thread("Trial"));
+        }
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(expired_trial());
+        }
+        // SAFETY: the owner-thread check above is the same thread contract as
+        // the core objective's `&mut TrialCtx` call, and `active` is cleared
+        // before the owning core stack context is returned or dropped.
+        f(unsafe { &mut *self.ptr.as_ptr() })
+    }
+
+    pub(crate) fn retire(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The terminal action parsed before a parked owner is touched.
+#[derive(Debug)]
+pub(crate) enum Term {
+    /// Complete with objective values.
+    Complete(Outcome),
+    /// Record a prune.
+    Pruned,
+    /// Record a failure with a message.
+    Failed(String),
+}
+
+/// Parses and validates the public `tell` terminal arguments.
+pub(crate) fn parse_term(
+    values: Option<&Bound<'_, PyAny>>,
+    state: Option<&str>,
+    expected_objectives: usize,
+) -> PyResult<Term> {
+    match state {
+        None => {
+            let values = values.ok_or_else(|| {
+                AtuneError::new_err("tell() needs a value unless a terminal state= is given")
+            })?;
+            let outcome = outcome_from_py(values).map_err(AtuneError::new_err)?;
+            if outcome.len() != expected_objectives {
+                return Err(AtuneError::new_err(format!(
+                    "terminal complete: study declares {expected_objectives} objective(s), got {}",
+                    outcome.len()
+                )));
+            }
+            Ok(Term::Complete(outcome))
+        }
+        Some("pruned") => Ok(Term::Pruned),
+        Some("failed") => {
+            let message = match values {
+                Some(value) => value.str()?.extract::<String>()?,
+                None => "trial failed".to_owned(),
+            };
+            Ok(Term::Failed(message))
+        }
+        Some(other) => Err(AtuneError::new_err(format!(
+            "unknown tell state {other:?}: expected \"pruned\" or \"failed\""
+        ))),
+    }
+}
+
+/// Error returned when a live handle is used after terminalization.
+pub(crate) fn expired_trial() -> PyErr {
+    AtuneError::new_err(
+        "this trial is no longer active: its objective has already returned to atune",
+    )
+}
+
+/// Error returned instead of dereferencing a live context from another thread.
+pub(crate) fn wrong_thread(kind: &str) -> PyErr {
+    AtuneError::new_err(format!(
+        "{kind} belongs to another thread and cannot be used from this thread"
+    ))
+}
+
+/// Reads one trial's durable JSON attrs through the study view.
+pub(crate) fn trial_user_attrs(
+    study: &atune_facade::Study,
+    id: TrialId,
+) -> atune_facade::Result<BTreeMap<String, Value>> {
+    study
+        .view()?
+        .all()
+        .find(|trial| trial.id == id)
+        .map(|trial| trial.user_attrs.clone())
+        .ok_or_else(|| atune_facade::Error::NotFound(format!("trial {id}")))
+}
+
+/// Erases the context borrow after the parked owner has retained the core
+/// `Study` in its finalizer. The context is dropped before that `Arc` field.
+#[allow(
+    unsafe_code,
+    clippy::useless_transmute,
+    clippy::missing_transmute_annotations
+)]
+fn erase_ctx_lifetime(ctx: TrialCtx<'_>) -> TrialCtx<'static> {
+    // SAFETY: `ParkedTrial::new` stores the returned context in a field that is
+    // dropped before `OwnerFinalizer::study`, which owns the core study borrowed
+    // by this context. The owner state is itself held by every live `Trial` and
+    // by the `Study`'s parked slot, so neither can outlive the borrowed core.
+    unsafe { core::mem::transmute::<TrialCtx<'_>, TrialCtx<'static>>(ctx) }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "small ownership helpers are tested directly, and a test may panic"
+)]
+mod tests {
+    //! The `Drop`-cleanup event is a *string* contract with a log aggregator:
+    //! its target, its field names and the vocabulary of its constant-string
+    //! values are what an exporter binds to, and its privacy guarantee is what
+    //! makes it safe to send there. Both are pinned here so that changing
+    //! either is a visible, deliberate edit rather than a silent break.
+
+    use super::{CLEANUP_TARGET, ParkedTrial, wrong_thread};
+    use atune_facade::atune_core::trial::{TrialDelta, TrialRecord, TrialTemplate};
+    use atune_facade::id::{StudyId, TrialId};
+    use atune_facade::storage::{
+        AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
+        FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage,
+        OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase,
+        OutboxRecord, RenewRequest, ReplacementOutcome, ReservationOutcome,
+        ReserveAndCreateRequest, Scope, StateBlob, Storage, StudyCatalog, TerminalRequest,
+        TrialLifecycleStorage, TrialOwnerToken,
+    };
+    use atune_facade::trial::{FrozenTrial, TrialState};
+    use atune_facade::{Distribution, ParamValue, Result, StudyConfig, UserAttrs};
+    use pyo3::prelude::Python;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Fault selector: the backend behaves exactly like the real thing.
+    const FAULT_NONE: u8 = 0;
+    /// The durable terminal commit fails; the outbox replay still succeeds.
+    const FAULT_TERMINAL: u8 = 1;
+    /// The terminal commit fails and so does the outbox replay behind it.
+    const FAULT_TERMINAL_AND_REPLAY: u8 = 2;
+
+    /// What a broken backend puts in `Error::Storage`, shaped like the real
+    /// thing.
+    ///
+    /// The remote backend renders its `atune://` endpoint into that variant and
+    /// the journal backend renders its file, which is precisely why the
+    /// variant's rendered message must never be logged. Injecting both shapes
+    /// at once gives the privacy assertions something concrete to hunt for
+    /// instead of asserting the absence of nothing in particular.
+    const LEAKY_BACKEND_MESSAGE: &str =
+        "atune://worker.invalid:7777 lost while writing /tmp/study.atj";
+
+    /// The substrings that must never appear anywhere in an emitted event.
+    const FORBIDDEN_FRAGMENTS: [&str; 5] = [
+        "atune://",
+        "worker.invalid",
+        "/tmp",
+        ".atj",
+        LEAKY_BACKEND_MESSAGE,
+    ];
+
+    /// One captured event: field names in emission order and their values.
+    #[derive(Debug, Default)]
+    struct CapturedEvent {
+        /// Field names, in the order the callsite declared them.
+        fields: Vec<String>,
+        /// Rendered field values, parallel to `fields`.
+        values: Vec<String>,
+    }
+
+    impl tracing::field::Visit for CapturedEvent {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+            self.fields.push(field.name().to_owned());
+            self.values.push(format!("{value:?}"));
+        }
+
+        // An aggregator stores a string field as the bare string, not as its
+        // `Debug` rendering; capturing it the same way keeps the privacy
+        // assertions honest about what would actually be shipped.
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields.push(field.name().to_owned());
+            self.values.push(value.to_owned());
+        }
+    }
+
+    /// A subscriber that keeps every cleanup event and ignores everything else.
+    ///
+    /// Modelled on the one in `atune_core::telemetry`'s own tests, which is
+    /// private to that crate; the field-capturing shape is small enough that
+    /// owning a copy costs less than a seam across a crate boundary would.
+    #[derive(Debug, Default)]
+    struct Capture {
+        /// Events seen on the cleanup target, in order.
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == CLEANUP_TARGET
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut captured = CapturedEvent::default();
+            event.record(&mut captured);
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(captured);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// [`MemStorage`], breakable on the finalization path only.
+    ///
+    /// `atune_py` had no way to simulate a failing backend before this, and the
+    /// failure under test — a backend that dies *during* finalization —
+    /// cannot be produced by driving the public Python surface, because every
+    /// public path either finalizes successfully or never starts. Injecting the
+    /// fault at the two storage calls `finalize_owned` and
+    /// `recover_finalizations` make is therefore the smallest honest way to
+    /// reach the emit site. The switch is armed after `ask`, so trial creation
+    /// and the claim run against an unbroken backend.
+    #[derive(Debug)]
+    struct FailingStorage {
+        /// The real backend everything delegates to.
+        inner: MemStorage,
+        /// Which fault is currently armed.
+        fault: Arc<AtomicU8>,
+    }
+
+    impl FailingStorage {
+        /// A backend that breaks whatever `fault` currently selects.
+        fn new(fault: &Arc<AtomicU8>) -> Self {
+            Self {
+                inner: MemStorage::new(),
+                fault: Arc::clone(fault),
+            }
+        }
+
+        /// The injected backend failure, shaped like a real one.
+        fn injected() -> atune_facade::Error {
+            atune_facade::Error::Storage(LEAKY_BACKEND_MESSAGE.to_owned())
+        }
+
+        /// Whether the durable terminal commit is currently broken.
+        fn breaks_terminal(&self) -> bool {
+            matches!(
+                self.fault.load(Ordering::SeqCst),
+                FAULT_TERMINAL | FAULT_TERMINAL_AND_REPLAY
+            )
+        }
+
+        /// Whether the outbox replay behind it is currently broken.
+        fn breaks_replay(&self) -> bool {
+            self.fault.load(Ordering::SeqCst) == FAULT_TERMINAL_AND_REPLAY
+        }
+    }
+
+    impl Storage for FailingStorage {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn study_user_attrs(&self, study: StudyId) -> Result<UserAttrs> {
+            self.inner.study_user_attrs(study)
+        }
+
+        fn set_study_user_attr(
+            &self,
+            study: StudyId,
+            key: &str,
+            value: serde_json::Value,
+        ) -> Result<()> {
+            self.inner.set_study_user_attr(study, key, value)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(
+            &self,
+            trial: TrialId,
+            batch: &[(String, Distribution, ParamValue)],
+        ) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn set_trial_user_attr(
+            &self,
+            trial: TrialId,
+            key: &str,
+            value: serde_json::Value,
+        ) -> Result<()> {
+            self.inner.set_trial_user_attr(trial, key, value)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            Some(self)
+        }
+
+        fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
+            self.inner.study_catalog()
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
+
+    impl TrialLifecycleStorage for FailingStorage {
+        fn reserve_and_create_if_budget(
+            &self,
+            request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            TrialLifecycleStorage::reserve_and_create_if_budget(&self.inner, request)
+        }
+
+        fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+            TrialLifecycleStorage::abandon(&self.inner, request)
+        }
+
+        fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+            TrialLifecycleStorage::observe(&self.inner, trial)
+        }
+
+        fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+            TrialLifecycleStorage::claim(&self.inner, request)
+        }
+
+        fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+            TrialLifecycleStorage::renew(&self.inner, request)
+        }
+
+        fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+            TrialLifecycleStorage::fail_stale(&self.inner, request)
+        }
+
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+            TrialLifecycleStorage::fenced_mutate(&self.inner, request)
+        }
+
+        fn terminal(&self, request: TerminalRequest) -> Result<()> {
+            TrialLifecycleStorage::terminal(&self.inner, request)
+        }
+
+        fn terminal_with_intent(
+            &self,
+            request: TerminalRequest,
+            intent: FinalizationIntent,
+        ) -> Result<OutboxKey> {
+            if self.breaks_terminal() {
+                return Err(Self::injected());
+            }
+            TrialLifecycleStorage::terminal_with_intent(&self.inner, request, intent)
+        }
+
+        fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
+            TrialLifecycleStorage::advance_outbox(&self.inner, request)
+        }
+
+        fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
+            TrialLifecycleStorage::get_outbox(&self.inner, key)
+        }
+
+        fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
+            if self.breaks_replay() {
+                return Err(Self::injected());
+            }
+            TrialLifecycleStorage::list_outbox(&self.inner)
+        }
+
+        fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
+            TrialLifecycleStorage::complete_outbox_effect(&self.inner, request)
+        }
+
+        fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
+            TrialLifecycleStorage::create_replacement(&self.inner, effect)
+        }
+
+        fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
+            TrialLifecycleStorage::put_finalized_state(&self.inner, request)
+        }
+    }
+
+    /// Asks for one trial, parks it the way the binding does, arms `fault`, and
+    /// drops the owner — the exact sequence a Python `Trial` released without
+    /// `tell()` produces.
+    ///
+    /// Returns the states the study's trials ended in, so a caller can assert
+    /// that the *behaviour* of the drop is unchanged by telemetry.
+    fn park_then_drop(fault: &Arc<AtomicU8>, armed: u8) -> Vec<TrialState> {
+        let storage = Arc::new(FailingStorage::new(fault));
+        let study = Arc::new(
+            atune_facade::Study::builder()
+                .storage(storage)
+                .create(StudyConfig::new("adp-04"))
+                .expect("the study is created against an unbroken backend"),
+        );
+        let owner = {
+            let ctx = study
+                .ask()
+                .expect("ask succeeds before any fault is armed")
+                .expect("the default budget yields a trial");
+            ParkedTrial::new(ctx, Arc::clone(&study)).expect("the context hands off its token")
+        };
+        fault.store(armed, Ordering::SeqCst);
+        drop(owner);
+        fault.store(FAULT_NONE, Ordering::SeqCst);
+        study
+            .view()
+            .expect("the view reads an unbroken backend")
+            .all()
+            .map(|trial| trial.state)
+            .collect()
+    }
+
+    /// Runs `body` with a capturing subscriber installed and returns what it saw.
+    fn captured(body: impl FnOnce()) -> Vec<CapturedEvent> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Capture {
+            events: Arc::clone(&events),
+        };
+        tracing::subscriber::with_default(subscriber, body);
+        let mut events = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        core::mem::take(&mut events)
+    }
+
+    #[test]
+    fn wrong_thread_error_is_explicit() {
+        crate::init_python();
+        Python::attach(|_| {
+            assert!(wrong_thread("Trial").to_string().contains("another thread"));
+        });
+    }
+
+    #[test]
+    fn a_failed_cleanup_on_drop_emits_exactly_one_event_with_the_contracted_fields() {
+        let fault = Arc::new(AtomicU8::new(FAULT_NONE));
+        let events = captured(|| {
+            park_then_drop(&fault, FAULT_TERMINAL);
+        });
+
+        assert_eq!(events.len(), 1, "one failed cleanup records one event");
+        assert_eq!(
+            events[0].fields,
+            [
+                "trial",
+                "worker",
+                "operation",
+                "error",
+                "recovery",
+                "recovery_error"
+            ],
+            "the cleanup field set is the aggregator's contract and is fixed"
+        );
+        assert_eq!(
+            events[0].values[2], "0",
+            "the operation id is the honest reserved NONE, never a minted one"
+        );
+        assert_eq!(
+            events[0].values[3], "storage",
+            "a backend failure is reported as its variant, not its message"
+        );
+        assert_eq!(
+            events[0].values[4], "ok",
+            "the outbox replay is the second boundary and it worked here"
+        );
+        assert_eq!(
+            events[0].values[5], "none",
+            "`none` is what a successful replay leaves in the error slot"
+        );
+        assert!(
+            events[0].values[0].parse::<u64>().is_ok()
+                && events[0].values[1].parse::<u64>().is_ok(),
+            "the trial and worker join keys are bare integers: {:?}",
+            events[0].values
+        );
+    }
+
+    #[test]
+    fn a_cleanup_event_never_carries_the_backend_message_that_caused_it() {
+        let fault = Arc::new(AtomicU8::new(FAULT_NONE));
+        for armed in [FAULT_TERMINAL, FAULT_TERMINAL_AND_REPLAY] {
+            let events = captured(|| {
+                park_then_drop(&fault, armed);
+            });
+            assert_eq!(events.len(), 1, "fault {armed} records one event");
+            let rendered = format!("{:?}{:?}", events[0].fields, events[0].values);
+            for fragment in FORBIDDEN_FRAGMENTS {
+                assert!(
+                    !rendered.contains(fragment),
+                    "fault {armed} leaked {fragment:?} into {rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_replay_that_also_fails_is_reported_as_a_failed_recovery() {
+        let fault = Arc::new(AtomicU8::new(FAULT_NONE));
+        let events = captured(|| {
+            park_then_drop(&fault, FAULT_TERMINAL_AND_REPLAY);
+        });
+
+        assert_eq!(
+            events.len(),
+            1,
+            "both boundaries failing is still one event"
+        );
+        assert_eq!(
+            events[0].values[4], "failed",
+            "a broken second boundary must not read as a recovery"
+        );
+        assert_eq!(
+            events[0].values[5], "storage",
+            "the replay failure is reported as its variant too"
+        );
+    }
+
+    #[test]
+    fn a_healthy_drop_emits_no_cleanup_event_at_all() {
+        let fault = Arc::new(AtomicU8::new(FAULT_NONE));
+        let states = Mutex::new(Vec::new());
+        let events = captured(|| {
+            *states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                park_then_drop(&fault, FAULT_NONE);
+        });
+
+        assert!(
+            events.is_empty(),
+            "deterministic cleanup is not news: {events:?}"
+        );
+        assert_eq!(
+            *states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![TrialState::Failed],
+            "the abandoned trial is still terminalized"
+        );
+    }
+
+    #[test]
+    fn dropping_behaves_identically_whether_or_not_a_subscriber_is_installed() {
+        let fault = Arc::new(AtomicU8::new(FAULT_NONE));
+        for armed in [FAULT_NONE, FAULT_TERMINAL, FAULT_TERMINAL_AND_REPLAY] {
+            let without = park_then_drop(&fault, armed);
+            let with = Mutex::new(Vec::new());
+            let events = captured(|| {
+                *with
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    park_then_drop(&fault, armed);
+            });
+            assert_eq!(
+                without,
+                *with
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                "fault {armed} must reach the same durable states either way"
+            );
+            assert_eq!(
+                events.len(),
+                usize::from(armed != FAULT_NONE),
+                "fault {armed} must emit only when the cleanup actually failed"
+            );
+        }
+    }
+}

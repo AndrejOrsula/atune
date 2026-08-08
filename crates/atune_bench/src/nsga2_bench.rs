@@ -1003,15 +1003,6 @@ impl MoReport {
             / count(tail.len())
     }
 
-    /// The worst (largest) distance from any front member to the true front.
-    #[must_use]
-    pub fn worst_convergence(&self, problem: &MoProblem) -> f64 {
-        self.front
-            .iter()
-            .map(|point| problem.distance_to_front(point))
-            .fold(0.0_f64, f64::max)
-    }
-
     /// The fraction of completed trials that were **feasible**.
     ///
     /// `1.0` for an unconstrained problem (a trial that declared no constraints

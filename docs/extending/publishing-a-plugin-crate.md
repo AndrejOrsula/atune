@@ -7,7 +7,6 @@ on its own schedule. This page is about that packaging step: what your crate sho
 depend on, what its manifest should declare, and what a user does to reach it.
 
 !!! warning "Nothing is published yet"
-
     No version of atune has been released, so the version numbers below are the
     ones a manifest *will* carry; until the first release a plugin crate depends on
     a path or a git revision. [Install](../tutorial/install.md) says which routes
@@ -43,7 +42,7 @@ lives in `atune_derive`.
 Beyond the usual name, description and license:
 
 - **`rust-version`.** atune's workspace is **1.92** and the crates are edition
-  2024. A plugin cannot be older than what it compiles against, and saying so
+  2024\. A plugin cannot be older than what it compiles against, and saying so
   turns a confusing mid-build failure into a clear refusal.
 - **Keywords and categories.** The dependency graph is the only registry there is
   (see below), so discovery is search. atune itself uses `hyperparameter`,

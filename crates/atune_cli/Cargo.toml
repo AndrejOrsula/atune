@@ -55,6 +55,7 @@ crossterm = "0.29"
 serde_json = { workspace = true }
 # The CLI error type: argument/usage faults and wrapped `atune`/IO errors.
 thiserror = { workspace = true }
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # End-to-end tests spawn the built `atune` binary and assert on its output.

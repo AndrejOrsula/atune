@@ -85,17 +85,47 @@ fn print_curve(label: &str, curve: &[f64]) {
     println!("    {label:<7} {}", cells.join("  "));
 }
 
+/// The usage line, printed with any argument complaint so the reader does not
+/// have to guess the shape from the error alone.
+const USAGE: &str = "usage: atune_bench [BUDGET] [SEEDS]   (both positive integers)";
+
+/// Parses one optional positional argument, or says exactly why it could not.
+///
+/// A *missing* argument keeps its documented default; a *malformed* one is an
+/// error. Silently substituting the default for nonsense was the real defect:
+/// `atune_bench 1e4` printed a full, plausible sweep at the default budget, and
+/// nothing in the output said the number the caller typed had been discarded.
+///
+/// # Errors
+///
+/// A message naming the argument, the value, and what was expected.
+fn positional<T>(raw: Option<String>, name: &str, default: T) -> Result<T, String>
+where
+    T: core::str::FromStr + PartialEq + From<u8>,
+    T::Err: core::fmt::Display,
+{
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.parse::<T>() {
+        Ok(value) if value == T::from(0) => {
+            Err(format!("{name} must be at least 1, got `{raw}`\n{USAGE}"))
+        }
+        Ok(value) => Ok(value),
+        Err(err) => Err(format!(
+            "{name} `{raw}` is not a positive integer: {err}\n{USAGE}"
+        )),
+    }
+}
+
 /// Runs the sweep and prints it.
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let budget = args
-        .next()
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(DEFAULT_BUDGET);
-    let seeds = args
-        .next()
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(DEFAULT_SEEDS);
+    let budget = positional(args.next(), "BUDGET", DEFAULT_BUDGET)?;
+    let seeds = positional(args.next(), "SEEDS", DEFAULT_SEEDS)?;
+    if let Some(extra) = args.next() {
+        return Err(format!("unexpected argument `{extra}`\n{USAGE}"));
+    }
 
     println!(
         "atune sampler benchmark — budget {budget} trials, mean of {seeds} seeds\n\
@@ -212,5 +242,63 @@ fn main() -> ExitCode {
             eprintln!("atune-bench: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
+mod tests {
+    use super::{DEFAULT_BUDGET, DEFAULT_SEEDS, positional};
+
+    #[test]
+    fn a_missing_argument_keeps_its_documented_default() {
+        assert_eq!(
+            positional(None, "BUDGET", DEFAULT_BUDGET).unwrap(),
+            DEFAULT_BUDGET
+        );
+        assert_eq!(
+            positional(None, "SEEDS", DEFAULT_SEEDS).unwrap(),
+            DEFAULT_SEEDS
+        );
+    }
+
+    #[test]
+    fn a_valid_argument_parses_to_exactly_that_value() {
+        assert_eq!(
+            positional(Some("300".to_owned()), "BUDGET", DEFAULT_BUDGET).unwrap(),
+            300
+        );
+        assert_eq!(
+            positional(Some("1".to_owned()), "SEEDS", DEFAULT_SEEDS).unwrap(),
+            1
+        );
+    }
+
+    /// The defect this closes: each of these used to print a full, plausible
+    /// sweep at the default budget, with nothing saying the typed number had
+    /// been thrown away.
+    #[test]
+    fn a_malformed_argument_is_an_error_naming_the_input_not_the_default() {
+        for raw in ["1e4", "abc", "-5", "3.5", "200 ", ""] {
+            let err = positional(Some(raw.to_owned()), "BUDGET", DEFAULT_BUDGET)
+                .expect_err("a malformed argument must not become the default");
+            assert!(
+                err.contains(raw) || raw.is_empty(),
+                "the message must quote the offending input: {err}"
+            );
+            assert!(
+                err.contains("BUDGET"),
+                "the message must name the argument: {err}"
+            );
+            assert!(err.contains("usage:"), "the message must show usage: {err}");
+        }
+    }
+
+    /// Zero is parseable and useless: a budget of zero runs nothing and a seed
+    /// count of zero averages nothing, so it is rejected rather than obeyed.
+    #[test]
+    fn zero_is_rejected_rather_than_silently_running_nothing() {
+        let err = positional(Some("0".to_owned()), "SEEDS", DEFAULT_SEEDS).unwrap_err();
+        assert!(err.contains("at least 1"), "{err}");
     }
 }

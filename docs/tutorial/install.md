@@ -5,7 +5,6 @@ to a `Cargo.toml`, a Python package you import, and a command-line binary called
 `atune`. Pick the one you will actually use — none of them needs the others.
 
 !!! warning "Nothing is published yet"
-
     No version of atune has been released. `cargo add atune` and
     `pip install atune` are the commands that *will* work; today neither index
     has anything to serve. Every route below therefore has two halves: the
@@ -71,11 +70,12 @@ crate, which is not at the repository root.
 Two things about the Python surface are worth knowing before you write against
 it, because both are deliberate and neither is guessable:
 
-- **Samplers accept a `seed` argument and ignore it.**
-  `atune.samplers.Tpe(seed=7)` is accepted, for familiarity with Optuna's
-  spelling, but determinism in atune belongs to the *study* seed —
-  `create_study(seed=42)`. A sampler's own seed does nothing, which is exactly
-  why a Python `Tpe(seed=7)` and a Rust `Tpe::new()` produce the same run. See
+- **A sampler `seed` argument raises.** `atune.samplers.Tpe(seed=7)` — the
+  Optuna spelling — is rejected with a message naming the knob that does work,
+  because determinism in atune belongs to the *study* seed,
+  `create_study(seed=42)`. The keyword is kept in the signature only so the
+  mistake can be answered rather than silently ignored, which is exactly why a
+  Python `Tpe()` and a Rust `Tpe::new()` produce the same run. See
   [Determinism](../concepts/determinism.md).
 - **The package is a compiled module with a type stub**, not Python source.
   `atune.samplers` and `atune.schedulers` are real importable submodules, and

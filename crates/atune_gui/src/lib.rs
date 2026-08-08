@@ -35,30 +35,47 @@ mod geometry;
 ///
 /// `spec` optionally names a study to load (an
 /// [`open_storage`](atune::open_storage) spec — a journal/SQLite path or an
-/// `atune://` server); `None`, or a spec that fails to load, opens the bundled
-/// deterministic demo so the window is never empty.
+/// `atune://` server). `None` opens the bundled deterministic demo. An
+/// explicitly supplied spec is authoritative: loading or analysis failure is
+/// returned instead of being replaced with demo data.
 ///
 /// # Errors
 ///
+/// Returns the storage/analysis error for an explicitly requested study, or
 /// [`eframe::Error`] if the windowing/GL backend cannot start.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_native(spec: Option<String>) -> eframe::Result<()> {
-    let studies = match spec {
-        Some(spec) => match data::StudyData::load(&spec) {
-            Ok(data) => vec![data],
-            Err(err) => {
-                eprintln!("atune_gui: could not load `{spec}`: {err}; opening the demo instead");
-                demo::demo_studies()
-            }
-        },
-        None => demo::demo_studies(),
-    };
+pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let studies = studies_for_spec(spec)?;
 
-    eframe::run_native(
+    Ok(eframe::run_native(
         "atune study viewer",
         eframe::NativeOptions::default(),
         Box::new(|_cc| Ok(Box::new(app::GuiApp::new(studies)) as Box<dyn eframe::App>)),
-    )
+    )?)
+}
+
+/// Resolves the native startup data without opening a window.
+#[cfg(not(target_arch = "wasm32"))]
+fn studies_for_spec(spec: Option<&str>) -> atune::Result<Vec<data::StudyData>> {
+    match spec {
+        Some(spec) => Ok(vec![data::StudyData::load(spec)?]),
+        None => Ok(demo::demo_studies()),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::studies_for_spec;
+
+    #[test]
+    fn explicit_storage_failure_is_not_replaced_with_demo_data() {
+        assert!(studies_for_spec(Some("unsupported.storage-kind")).is_err());
+    }
+
+    #[test]
+    fn absent_storage_spec_keeps_demo_mode() {
+        assert!(studies_for_spec(None).is_ok_and(|studies| !studies.is_empty()));
+    }
 }
 
 /// The browser entry point: mounts the eframe app on the `#egui_canvas` element

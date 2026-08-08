@@ -8,4 +8,4 @@ There are no releases yet. What a version number will mean, which surfaces
 commit to what, and the order the crates are published in are on
 [Versioning and stability](versioning-and-stability.md).
 
---8<-- "CHANGELOG.md:body"
+--8\<-- "CHANGELOG.md:body"

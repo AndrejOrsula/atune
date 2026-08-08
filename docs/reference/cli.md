@@ -341,6 +341,11 @@ Usage: atune serve [OPTIONS] --storage <SPEC>
 - `--bind <ADDR>` — The address to bind. Defaults to `127.0.0.1:7878` (loopback only).
 
     A non-loopback address (`0.0.0.0:PORT`, a tailscale/LAN IP) EXPOSES the store with NO authentication and NO encryption: anyone who can reach the address can read and modify every study in it. Only bind non-loopback on a network that supplies the transport identity atune deliberately does not — tailscale, a VPN, or a private LAN. See [resuming and scaling a study](../howto/resume-and-scale.md).
+- `--max-connections <N>` — How many workers may be connected at the same time.
+
+    Each connection costs one thread on the server, so this is the bound on what a crowd of workers — or a stuck one that never disconnects — can make the process hold. A worker that arrives when the limit is already reached is refused immediately with an error naming the limit, rather than queued or left waiting, and may retry once another disconnects.
+
+    Default: `128`.
 - `-h, --help` — Print help (see a summary with '-h')
 
 <!-- End auto-generated cli -->

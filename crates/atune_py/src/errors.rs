@@ -6,6 +6,14 @@
 //! `Paused` is its resumable sibling,
 //! and both derive from a single base `AtuneError` so a caller can `except
 //! atune.AtuneError` and catch everything the framework raises.
+//!
+//! `atune.TrialPruned` **is** `atune.Pruned` — the same class object, bound
+//! under Optuna's name as well. It is an alias rather than a subclass on
+//! purpose: `except atune.TrialPruned` has to catch what `report` raises, and
+//! `raise atune.TrialPruned()` has to be the sentinel `optimize` records as a
+//! prune rather than a failure, and only an identity gives both. The canonical
+//! name is atune's `Pruned`; `TrialPruned` is Optuna's spelling, accepted so a
+//! migrated objective needs no edit.
 
 use pyo3::PyErr;
 use pyo3::create_exception;

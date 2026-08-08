@@ -31,7 +31,7 @@ Every RL-oriented feature in atune is a response to one of those four.
 
 **Tuning works, and it is cheap relative to hand-tuning.** Eimer, Lindauer and
 Raileanu (*Hyperparameters in Reinforcement Learning and How To Tune Them*, ICML
-2023) report that a 64-run DEHB search beat an 810-run grid search — and that
+2023\) report that a 64-run DEHB search beat an 810-run grid search — and that
 multi-fidelity and population-based methods, not plain Bayesian optimisation, are
 what survive the noise. atune's response is that
 [DEHB](../reference/catalog.md) and the population methods are built in rather
@@ -85,7 +85,7 @@ compute of a population method. A tuner can only do that if a decision costs
 close to nothing, which is the requirement {{ api("atune::OnlineTuner") }} is built to.
 
 **Freeze-thaw needs pausing to exist first.** The DyHPO (2022) and ifBO (ICML
-2024) line of work resumes a paused trial when its extrapolated curve becomes
+2024\) line of work resumes a paused trial when its extrapolated curve becomes
 attractive again. The prerequisite is a scheduler that can pause with a
 checkpoint and resume with typed state — the same machinery population-based
 training needs.
@@ -93,7 +93,6 @@ training needs.
 ## One number, and what it is not
 
 !!! note "Illustrative, and not reproducible from this repository"
-
     A cheap soft actor-critic recipe on CartPole, at a fixed budget, returned
     mean scores of roughly **183, 86 and 119** on seeds 0, 1 and 2 — same code,
     same configuration, same budget.

@@ -23,17 +23,18 @@
 //! bit**. If the interruption changed anything at all, this example exits
 //! non-zero, and `cargo dev run-examples` reddens with it.
 //!
-//! # This example is Rust-only, and that is a gap rather than a design decision
+//! # The parity block
 //!
-//! There is no `examples/python/resume.py`. The Python surface's only entry point
-//! is `atune.create_study`, and it always **creates**: measured against a journal
-//! file, a second `create_study(storage=…, name=…)` with the same name writes a
-//! *second* study (`study: 1`) into the same file and starts its trial numbering
-//! again at 0, rather than resuming `study: 0`. There is no `load_study`, so the
-//! Python arm cannot express this example's first line. `examples/parity.toml`
-//! records that as the reason it is unpaired, and it is reported as a gap in the
-//! binding — an unpaired example should be one-language *by nature*, like
-//! `custom_sampler`, and this one is one-language by omission.
+//! `examples/python/resume.py` is this same program in Python — `atune.load_study`
+//! is that arm's second handle — and both versions end by printing the same
+//! `atune-parity/1` block. `cargo dev check-parity` runs both and compares the two
+//! blocks field by field, floats **bit for bit**, so "a study resumed from Python
+//! and a study resumed from Rust reach the same answer" is a test rather than a
+//! claim.
+//!
+//! The objective is a plain quadratic — no transcendental, so nothing here depends
+//! on the platform's libm — and the block's `best.*` fields are the *resumed*
+//! study's, which puts the whole reopen path upstream of every compared field.
 //!
 //! # The journal file
 //!
@@ -58,6 +59,13 @@ const SEGMENT: u64 = 20;
 
 /// The seed that makes both runs reproducible.
 const SEED: u64 = 42;
+
+/// The sampler this study runs under, for the parity block.
+///
+/// Written out rather than queried: building the study *without* `.sampler(…)` is
+/// what selects the default `Random`, and the `Sampler` trait exposes no name for
+/// a printer to ask for.
+const SAMPLER: &str = "Random";
 
 /// The study id every single-study journal file uses — the same convention
 /// `atune run` follows for a `.atj` file it owns.
@@ -213,6 +221,47 @@ fn journal_path() -> PathBuf {
     std::env::temp_dir().join(format!("atune-example-resume-{}.atj", std::process::id()))
 }
 
+/// Prints the `atune-parity/1` block: the last thing this program writes, and the
+/// only part `cargo dev check-parity` reads.
+///
+/// One `key: value` per line, one space after the colon, the fixed keys first and
+/// the `best.param.*` lines last — **sorted here, by name**, rather than left to
+/// the iteration order of whatever map holds the parameters.
+///
+/// `best` is the **resumed** study's best trial, which is the point: every field
+/// below is downstream of the file being closed and reopened. Floats print with
+/// `{:?}`, which is shortest-round-trip, so the text parses back to the same bits
+/// on the other side.
+fn print_parity_block(best: &FrozenTrial, value: f64) {
+    println!("atune-parity/1");
+    println!("study: {STUDY}");
+    println!("seed: {SEED}");
+    println!("trials: {TRIALS}");
+    println!("sampler: {SAMPLER}");
+    println!("best.number: {}", best.number.get());
+    println!("best.value: {value:?}");
+
+    let mut params: Vec<(&String, &ParamValue)> = best.params.iter().collect();
+    params.sort_by_key(|(name, _)| *name);
+    for (name, param) in params {
+        println!("best.param.{name}: {}", parity_value(*param));
+    }
+}
+
+/// One parameter value, spelled so that Python's `repr` of the same value is
+/// byte-identical.
+///
+/// `{}` on an `f64` prints `1` where Python's `repr` prints `1.0`, and both are
+/// shortest-round-trip; `{:?}` is the spelling the two languages share. This
+/// example's space is float-only, so the other kinds are here for completeness
+/// rather than exercised by the gate.
+fn parity_value(value: ParamValue) -> String {
+    match value {
+        ParamValue::F64(v) => format!("{v:?}"),
+        other => other.to_string(),
+    }
+}
+
 fn main() -> Result<()> {
     let path = journal_path();
     // Before, not only after: a crashed earlier run must not be resumed by this
@@ -241,5 +290,9 @@ fn main() -> Result<()> {
         println!("  {name} = {param}");
     }
     println!("uninterrupted control: identical trial, value and parameters, bit for bit");
+
+    // Last, always: the comparator starts at the header line and ignores
+    // everything a reader-friendly example prints above it.
+    print_parity_block(&resumed, value_of(&resumed)?);
     Ok(())
 }

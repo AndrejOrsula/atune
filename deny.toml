@@ -15,7 +15,15 @@ all-features = true
 # Considered when running `cargo deny check advisories`
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
-ignore = []
+ignore = [
+    # `paste` is a build-time proc-macro that expands identifiers and emits no
+    # runtime code, reached only through `faer` → `gemm` → `paste`. The advisory
+    # is `unmaintained`, not a vulnerability: there is nothing to exploit and
+    # nothing to patch, and the only way to drop it is to drop `faer`, which is
+    # the linear algebra the importance analysis is built on. Reviewed when
+    # `faer` is next upgraded — if it has moved off `paste` by then, delete this.
+    "RUSTSEC-2024-0436",
+]
 
 # Considered when running `cargo deny check bans`
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html

@@ -33,8 +33,7 @@ Storage is in memory by default — call `.storage(..)` for anything durable —
 and the closure needs no type annotation, because `optimize` is bound by a
 function trait. `optimize_with(&dyn Objective)` is the general form.
 
-That listing is this crate's own `//!` quickstart, so `cargo test --workspace
---doc` compiles and runs it; the repository `README.md` shows the same fifteen
+That listing is this crate's own `//!` quickstart, so `cargo test --workspace --doc` compiles and runs it; the repository `README.md` shows the same fifteen
 lines, which is as close to one shared source as Markdown on crates.io and GitHub
 allows.
 

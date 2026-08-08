@@ -43,7 +43,6 @@ edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/AndrejOrsula/atune"
-readme = "README.md"
 keywords = ["hyperparameter", "optimization", "tuning", "hpo", "search"]
 categories = ["science", "algorithms"]
 
@@ -86,6 +85,17 @@ serde = { version = "1.0.229", features = ["derive"] }
 # it, 0% with. Pure-Rust, no new deps.
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
 thiserror = "2.0"
+# Structured library events. Libraries install no subscriber; binaries decide
+# formatting and filtering. Keeping only `std` avoids proc-macro and OS edges,
+# so the wasm-clean core can emit disabled events without gaining `system`.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# Host-binary subscriber. With defaults disabled, applications explicitly opt
+# into text formatting and RUST_LOG-style filtering; reusable core/facade
+# libraries never depend on this crate.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+    "env-filter",
+    "fmt",
+] }
 # Correct process-group signalling for the subprocess executor. The
 # `--timeout`/kill path must reach a child's *descendants* (a `train.sh` that
 # spawns `python`), which means signalling the child's whole process group, not
@@ -98,12 +108,29 @@ thiserror = "2.0"
 # extras). Its licenses (rustix / linux-raw-sys / bitflags:
 # Apache-2.0/MIT/BSD-family) are already in deny.toml's allow set.
 rustix = { version = "1", features = ["process"], default-features = false }
+# Property-based testing, **dev-dependency only** — it never enters a shipped
+# dependency graph. It is pinned here rather than per crate because two members
+# use it (`atune_core`'s journal/storage properties and `atune`'s remote-wire
+# properties) and a version skew between them would mean two copies of the
+# engine in the test build and two shrinking behaviours to reason about.
+# `default-features = false` drops `fork` and `timeout`, which exist to run each
+# case in a subprocess with a watchdog: nothing here needs that isolation, and
+# leaving them on would pull `rusty-fork`, `wait-timeout` and `tempfile` into the
+# dev graph for no benefit. It also drops `regex-syntax`, so string strategies
+# must be built from explicit vocabularies rather than regexes — which is what
+# these properties want anyway, since an arbitrary Unicode study name tests
+# `serde_json`, not atune. `std` and `bit-set` are what the engine itself needs.
+proptest = { version = "1.11", default-features = false, features = [
+    "std",
+    "bit-set",
+] }
 
 # Lint policy. Applied to every member via
 # `[lints] workspace = true`. The release gate runs clippy with `-D warnings`,
 # so everything below that is a `warn` is effectively an error in CI.
 [workspace.lints.rust]
-# Unsafe code is forbidden by default.
+# Default policy inherited by workspace members. `atune_py` deliberately
+# overrides this to `deny` for its documented PyO3 lifetime/pointer bridge.
 unsafe_code = "forbid"
 # Public items should include documentation.
 missing_docs = "warn"

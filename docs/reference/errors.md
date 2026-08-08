@@ -25,7 +25,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated errors -->
 
-`atune_core::Error` — re-exported as `atune::Error` — has 14 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
+`atune_core::Error` — re-exported as `atune::Error` — has 17 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
 
 ### `Error::TrialPruned`
 
@@ -96,6 +96,26 @@ Returned by exhaustive samplers (`Grid`) once every point of the cartesian produ
 A concurrent worker won a race for the same resource.
 
 Callers should re-read state and retry rather than fail the study.
+
+### `Error::Backpressure`
+
+**Message:** `backpressure: {0}`
+
+A bounded internal buffer is full, so the operation was refused.
+
+This is deliberately *not* silence: the alternative — dropping the oldest entry to make room — loses the record that lets a finished trial be matched back to the work that produced it, and a search that has quietly stopped learning looks exactly like one that is working. Retrying after outstanding work drains is the intended response.
+
+### `Error::Unsupported`
+
+**Message:** `unsupported: {0}`
+
+The selected backend does not provide the requested atomic capability.
+
+### `Error::LeaseLost`
+
+**Message:** `trial lease lost`
+
+An ownership-fenced operation was attempted with a stale owner/epoch token or stale lease observation.
 
 ### `Error::Conflict`
 

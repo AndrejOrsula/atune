@@ -29,6 +29,11 @@ use atune_core::storage::{MemStorage, Storage};
 ///   connected to the `host:port` that follows (needs the `remote` feature).
 ///   Matched by prefix, before any extension check, since an `atune://` address
 ///   has no meaningful file extension.
+/// - one of Optuna's `SQLAlchemy` URLs (`sqlite:///…`, `postgresql://…`,
+///   `mysql://…`, with or without a `+driver` suffix) → a typed error naming
+///   what to write instead. Matched before the extension check, because
+///   `sqlite:///x.db` *has* the extension `db` (see the private `optuna_url`
+///   helper below).
 /// - a path ending `.atj` → the flagship
 ///   [`JournalStorage`](crate::storage::JournalStorage), opened create-or-open
 ///   (needs the `system` feature).
@@ -42,7 +47,9 @@ use atune_core::storage::{MemStorage, Storage};
 /// # Errors
 ///
 /// [`Error::Storage`] if the spec is in no recognized form (the message lists
-/// the accepted forms and echoes the offending spec), if it names a backend
+/// the accepted forms and echoes the offending spec), if it is one of Optuna's
+/// storage URLs (the message names the plain path, or the export route for a
+/// server), if it names a backend
 /// this build was compiled without (the message names the missing feature and
 /// the spec), or if the underlying backend fails to open the file.
 pub fn open_storage(spec: &str) -> crate::Result<Arc<dyn Storage>> {
@@ -57,6 +64,16 @@ pub fn open_storage(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     // feature, names it).
     if spec.starts_with("atune://") {
         return open_remote(spec);
+    }
+
+    // Optuna's SQLAlchemy URLs, recognized *before* the extension check, because
+    // `sqlite:///x.db` ends in `.db` and would otherwise be handed to the SQLite
+    // backend as a **path** — which fails with "unable to open database file:
+    // sqlite:///x.db", a message that is loud but teaches nothing. A migrating
+    // user's storage string is the first thing they carry over, so each of these
+    // forms gets an answer that names the next action.
+    if let Some(error) = optuna_url(spec) {
+        return Err(error);
     }
 
     // The extension selects the file backend, ASCII case-insensitively. Using
@@ -124,6 +141,59 @@ fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
         "a remote `atune://host:port` server",
         spec,
     ))
+}
+
+/// The error for one of Optuna's storage URLs, or `None` if `spec` is not one.
+///
+/// Optuna's `storage=` is a `SQLAlchemy` URL and atune's is a path, so the string
+/// a migrating user carries over is the first thing that breaks. Two families
+/// are recognized, and each is answered with the action rather than with a
+/// restatement of the failure:
+///
+/// - `sqlite:///x.db` (and the `sqlite+pysqlite://` driver spelling) — the same
+///   file atune opens, wearing a scheme. The message names the plain path.
+/// - `postgresql://…`, `mysql://…` and their relatives — a server atune has no
+/// backend will not grow one. The message names the
+///   export route instead of leaving the reader to guess there is one.
+///
+/// Matched on the scheme **before** the extension check, because
+/// `Path::new("sqlite:///x.db").extension()` is `db` and the `SQLite` arm would
+/// otherwise try to open the whole URL as a filename.
+fn optuna_url(spec: &str) -> Option<Error> {
+    let (scheme, rest) = spec.split_once("://")?;
+    // SQLAlchemy carries the DBAPI driver in the scheme (`postgresql+psycopg2`,
+    // `mysql+pymysql`), so the family is what precedes the `+`.
+    let family = scheme
+        .split('+')
+        .next()
+        .unwrap_or(scheme)
+        .to_ascii_lowercase();
+    match family.as_str() {
+        "sqlite" => {
+            // `sqlite:///relative.db` and `sqlite:////absolute.db`: SQLAlchemy's
+            // third slash separates the (empty) host from the path, so exactly
+            // one leading slash is the URL's and the rest is the path.
+            let path = rest.strip_prefix('/').unwrap_or(rest);
+            if path.is_empty() {
+                return Some(Error::Storage(format!(
+                    "storage spec `{spec}` is Optuna's URL for an in-memory database; atune spells \
+                     that `:memory:`"
+                )));
+            }
+            Some(Error::Storage(format!(
+                "storage spec `{spec}` is Optuna's SQLAlchemy URL for a SQLite file and atune \
+                 takes the plain path; drop the scheme and pass `{path}`"
+            )))
+        }
+        "postgresql" | "postgres" | "mysql" | "mariadb" | "mssql" | "oracle" | "cockroachdb" => {
+            Some(Error::Storage(format!(
+                "storage spec `{spec}` names an RDB server and atune has no RDB-server backend; \
+                 run the study against an `.atj` journal or a `.db` SQLite file and move it with \
+                 `atune export`/`atune import` (docs/howto/optuna-interop.md)"
+            )))
+        }
+        _ => None,
+    }
 }
 
 /// The error for a spec in no recognized form: it lists the accepted forms and
@@ -261,6 +331,66 @@ mod tests {
             message.contains(":memory:"),
             "lists the accepted forms: {message}"
         );
+    }
+
+    // Optuna's storage URLs are recognized before the extension check, so that a
+    // migrating user's `storage=` string is answered with the next action rather
+    // than with a filesystem error that echoes the URL back as a path.
+    //
+    // These BITE: `sqlite:///x.db` ends in `.db`, so without the check it reached
+    // the SQLite backend and failed with "unable to open database file:
+    // sqlite:///x.db" — loud, and teaching nothing.
+    #[test]
+    fn an_optuna_sqlite_url_names_the_plain_path() {
+        for (spec, path) in [
+            ("sqlite:///study.db", "study.db"),
+            ("sqlite:////var/lib/study.db", "/var/lib/study.db"),
+            ("sqlite+pysqlite:///study.db", "study.db"),
+        ] {
+            let message = open_storage(spec)
+                .err()
+                .expect("an Optuna SQLite URL is not a path")
+                .to_string();
+            assert!(
+                message.contains(&format!("`{path}`")),
+                "must name the plain path `{path}`: {message}"
+            );
+            assert!(
+                message.contains("drop the scheme"),
+                "must say what to do: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_optuna_rdb_url_names_the_export_route() {
+        for spec in [
+            "postgresql://user@localhost/optuna",
+            "postgresql+psycopg2://user@localhost/optuna",
+            "mysql://user@localhost/optuna",
+        ] {
+            let message = open_storage(spec)
+                .err()
+                .expect("atune has no RDB-server backend")
+                .to_string();
+            assert!(
+                message.contains("no RDB-server backend"),
+                "must say the backend does not exist: {message}"
+            );
+            assert!(
+                message.contains("atune export") && message.contains("optuna-interop"),
+                "must name the export route and where it is documented: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sqlite_url_with_no_path_names_the_memory_spec() {
+        let message = open_storage("sqlite://")
+            .err()
+            .expect("an empty SQLite URL is not a path")
+            .to_string();
+        assert!(message.contains(":memory:"), "{message}");
     }
 
     // The feature-off arms name the missing feature. These only compile — and

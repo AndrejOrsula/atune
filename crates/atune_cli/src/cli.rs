@@ -337,6 +337,16 @@ pub struct ServeArgs {
     /// [resuming and scaling a study](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/).
     #[arg(long, value_name = "ADDR")]
     pub bind: Option<String>,
+
+    /// How many workers may be connected at the same time.
+    ///
+    /// Each connection costs one thread on the server, so this is the bound on
+    /// what a crowd of workers — or a stuck one that never disconnects — can
+    /// make the process hold. A worker that arrives when the limit is already
+    /// reached is refused immediately with an error naming the limit, rather
+    /// than queued or left waiting, and may retry once another disconnects.
+    #[arg(long, value_name = "N", default_value_t = atune::remote::DEFAULT_MAX_CONNECTIONS)]
+    pub max_connections: usize,
 }
 
 /// `atune best` / `atune trials` — read a study back.

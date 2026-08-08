@@ -49,7 +49,9 @@ Reading it piece by piece:
   from it.
 - **The budget.** 256 trials. In Rust a budget is a property of the study —
   `Budget::trials(256)` — because a study may also be bounded by wall clock or
-  by total fidelity; in Python it is `n_trials`, passed to the loop.
+  by total fidelity; in Python it is `n_trials`, passed to the loop, alongside
+  `optimize(timeout=…)` for the wall-clock bound and `Study.stop()` for the
+  decision to end a run from inside it.
 - **The parallelism.** Four workers. This changes how long the run takes and
   nothing else: with the default sampler the parameters of trial *n* do not
   depend on how many threads are running.

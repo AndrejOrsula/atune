@@ -14,7 +14,7 @@ use atune::optuna_compat;
 use atune::study::Study;
 
 use crate::cli::ExportArgs;
-use crate::common::{CliError, CliResult, STUDY_ID, open_journal_read_only, study_exists};
+use crate::common::{CliError, CliResult, locate_study, open_journal_read_only};
 
 /// Runs `atune export` (`--optuna` and/or `--optuna-rdb`).
 ///
@@ -39,10 +39,10 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
         return Err(no_study(args));
     }
     let storage = open_journal_read_only(&args.study)?;
-    if !study_exists(&storage)? {
+    let Some(study_id) = locate_study(&storage)? else {
         return Err(no_study(args));
-    }
-    let study = Study::builder().storage(storage).load(STUDY_ID)?;
+    };
+    let study = Study::builder().storage(storage).load(study_id)?;
 
     // The RDB-sqlite database (a file; never stdout).
     if let Some(path) = args.optuna_rdb.as_deref() {

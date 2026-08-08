@@ -21,12 +21,19 @@ use std::collections::BTreeMap;
 
 /// The trial columns, in the order [`base_from_row`] reads them.
 const TRIAL_COLUMNS: &str = "id, study, number, state, seq, created_at_millis, \
-     finished_at_millis, heartbeat_millis, retries, error, worker, parent";
+     finished_at_millis, heartbeat_millis, retries, error, worker, parent, user_attrs";
 
 /// The sub-select naming exactly one trial, bound to `?1`.
 const ONE_TRIAL: &str = "?1";
 /// The sub-select naming every trial of a study after a sequence bound.
 const AFTER_CURSOR: &str = "SELECT id FROM trial WHERE study = ?1 AND seq > ?2";
+/// [`AFTER_CURSOR`], stopped after the `?3` oldest changes.
+///
+/// The `ORDER BY` is what makes the bound *the next page* rather than an
+/// arbitrary subset, and it costs nothing: `trial_by_study_seq` already orders
+/// the rows this way, so `SQLite` walks the index and stops.
+const AFTER_CURSOR_LIMITED: &str =
+    "SELECT id FROM trial WHERE study = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3";
 
 /// One trial's snapshot.
 pub(super) fn load_trial(conn: &Connection, trial: TrialId) -> Result<FrozenTrial> {
@@ -50,11 +57,52 @@ pub(super) fn load_deltas(
     cursor: Cursor,
 ) -> Result<Vec<TrialDelta>> {
     let args = rusqlite::params![to_i64(study.get()), seq_bound(cursor.get())];
-    let mut trials = base_rows(conn, AFTER_CURSOR, args)?;
+    deltas_matching(conn, AFTER_CURSOR, args)
+}
+
+/// The `max_trials` oldest of those deltas, and whether more are waiting behind
+/// them. `max_trials == 0` is the whole feed, exactly as [`load_deltas`].
+///
+/// The bound is a `LIMIT` rather than a truncation of the full read because the
+/// cost this exists to avoid is the *read*: a caller paging a dense study must
+/// not pay for the whole study once per page.
+pub(super) fn load_deltas_limited(
+    conn: &Connection,
+    study: StudyId,
+    cursor: Cursor,
+    max_trials: usize,
+) -> Result<(Vec<TrialDelta>, bool)> {
+    let study_id = to_i64(study.get());
+    let args = rusqlite::params![study_id, seq_bound(cursor.get()), row_limit(max_trials)];
+    let deltas = deltas_matching(conn, AFTER_CURSOR_LIMITED, args)?;
+
+    // A full page and a truncated one are indistinguishable by length, and the
+    // difference is the caller's whole reason to come back — so ask, instead of
+    // guessing and sending them after a page that does not exist.
+    let more = match deltas.last() {
+        Some(last) if deltas.len() == max_trials => conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM trial WHERE study = ?1 AND seq > ?2)",
+                rusqlite::params![study_id, seq_bound(last.seq)],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|err| sql("checking for a further sync page", &err))?,
+        _ => false,
+    };
+    Ok((deltas, more))
+}
+
+/// The deltas of whichever trials `filter` names, coalesced and ordered.
+fn deltas_matching(
+    conn: &Connection,
+    filter: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<TrialDelta>> {
+    let mut trials = base_rows(conn, filter, args)?;
     if trials.is_empty() {
         return Ok(Vec::new());
     }
-    fill(conn, &mut trials, AFTER_CURSOR, args)?;
+    fill(conn, &mut trials, filter, args)?;
 
     // A delta is a whole-trial snapshot, so at most one per trial can be
     // outstanding; ordering by sequence is what makes the fold order-independent.
@@ -64,6 +112,19 @@ pub(super) fn load_deltas(
         .collect();
     deltas.sort_unstable_by_key(|delta| delta.seq);
     Ok(deltas)
+}
+
+/// The `LIMIT` argument for `max_trials`.
+///
+/// `SQLite` reads a negative limit as no limit at all, which is how the
+/// unbounded `max_trials == 0` shares one query with the bounded case instead
+/// of needing a second one.
+fn row_limit(max_trials: usize) -> i64 {
+    if max_trials == 0 {
+        -1
+    } else {
+        i64::try_from(max_trials).unwrap_or(i64::MAX)
+    }
 }
 
 /// The `trial` rows themselves, keyed by identity and carrying their sequence.
@@ -114,6 +175,7 @@ fn base_from_row(row: &Row<'_>) -> rusqlite::Result<Result<(u64, FrozenTrial)>> 
     let error: Option<String> = row.get(9)?;
     let worker: Option<i64> = row.get(10)?;
     let parent: Option<i64> = row.get(11)?;
+    let user_attrs: String = row.get(12)?;
 
     Ok((|| {
         let mut trial = FrozenTrial::new(
@@ -130,6 +192,7 @@ fn base_from_row(row: &Row<'_>) -> rusqlite::Result<Result<(u64, FrozenTrial)>> 
         trial.error = error;
         trial.worker = worker.map(|raw| WorkerId::new(to_u64(raw)));
         trial.parent = parent.map(|raw| TrialId::new(to_u64(raw)));
+        trial.user_attrs = from_json("trial user attributes", &user_attrs)?;
         Ok((to_u64(seq), trial))
     })())
 }

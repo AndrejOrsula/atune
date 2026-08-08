@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d6c91eb31eb5f84da355aeb56b3a0d893ce20e0c19d21fe2515862f07768b533 # shrinks to ops = [CreateTrial { study: 119 }, WriteParams { trial: 103, param: 83, raw: 202 }, Advance { trial: 42, choice: 10 }, Advance { trial: 56, choice: 188 }, Advance { trial: 233, choice: 226 }, Report { trial: 251, step: 0, raw: 226 }], cuts = [8634, 53812]

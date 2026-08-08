@@ -9,16 +9,19 @@ Everything here is runnable locally. There is no gate that only exists in CI.
 
 ## Core project rules
 
-1. **No `unsafe`.** Every crate sets `unsafe_code = "forbid"`.
-2. **No panics on library paths.** `Result` and `thiserror`; `unwrap`/`expect`
+1. **No new unreviewed `unsafe`.** Workspace crates forbid it except
+   `atune_py`, which sets `unsafe_code = "deny"` and documents its two binding
+   invariants at the operation sites. Any widening needs a soundness argument
+   and focused tests.
+1. **No panics on library paths.** `Result` and `thiserror`; `unwrap`/`expect`
    only in tests or provably-infallible spots that carry a comment saying why.
-3. **`atune_core` stays browser-clean.** No clock, no filesystem, no threads in
+1. **`atune_core` stays browser-clean.** No clock, no filesystem, no threads in
    what compiles for `wasm32`; everything that needs an operating system sits
    behind the `system` feature.
-4. **Determinism is a feature.** Every source of randomness is seeded and
+1. **Determinism is a feature.** Every source of randomness is seeded and
    derived, every iteration order is stable.
-5. **Public items are documented**, and doc examples compile.
-6. **No gate is weakened to make a change pass.** Not with an `#[allow]`, not
+1. **Public items are documented**, and doc examples compile.
+1. **No gate is weakened to make a change pass.** Not with an `#[allow]`, not
    with an `#[ignore]`, not with a wildcard that hides a difference. A gate that
    cannot go red is a gate nobody reads.
 
@@ -61,6 +64,26 @@ Gate 14 has a precondition: the Python API reference is produced by *importing*
 the module, so the build needs an activated virtual environment with the wheel in
 it. Without one it fails on that page rather than skipping it.
 
+### Three tiers, and which one you owe
+
+The fifteen gates above are the **fast tier**: everything a change is expected
+to pass before it is proposed, on any machine, with no special hardware. Two
+more tiers exist, and confusing them is how a suite ends up either
+untrustworthy or unrunnable.
+
+| Tier | What is in it | Who runs it, and when | What a failure means |
+|---|---|---|---|
+| **fast** | the fifteen gates above | every change, locally and in the `release_gate` and `wasm` CI jobs | a regression; fix before proposing |
+| **slow** | the `#[ignore]`d GP sweep and the heavy benchmark oracles — kept out of the fast loop by their *cost*, not by their prerequisites | the `slow` CI job, on every push to `main` and on demand; locally with `cargo test -p atune_bench --release -- --ignored` | a real regression: nothing here depends on a machine outside the runner |
+| **live** | the environment-gated suites — the journal's real shared filesystem case (`ATUNE_NFS_DIR`) and the four real-Oniro cases (`ONIRO_CLI`) | the `live` CI job, dispatched manually onto a runner that actually has both; never on a schedule | either a real regression *or* a changed external contract — read the retained logs before deciding which |
+
+The live tier is manual on purpose. A hosted runner has neither a shared
+filesystem nor an Oniro binary, so a scheduled run would fail for the wrong
+reason every time and teach everyone to ignore it. The job refuses to start
+without both prerequisites rather than reporting a pass it did not earn, and it
+retains its logs for ninety days — an environment-gated claim is only worth the
+evidence that survives the machine that produced it.
+
 Gate 15 deliberately does not pass `-D warnings`: `docs.rs` reports warnings and
 publishes anyway, so the question is whether the build succeeds. It needs a
 nightly toolchain at or above the workspace's Rust version.
@@ -94,21 +117,21 @@ both values with their bit patterns. Work through these in order:
    order, and no fused multiply-add on either side, because `f64::mul_add` has no
    pre-3.13 Python counterpart and the fused and unfused spellings agree only for
    particular inputs.
-2. **You changed a sampler, scheduler or seed derivation on purpose.** Then every
+1. **You changed a sampler, scheduler or seed derivation on purpose.** Then every
    pair's numbers move together, and the Rust goldens are stale by design.
    Re-bless them with `ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden`
    and **read the diff** — that file is the record of the change in behaviour.
    Never bless without reading it.
-3. **Only `best.value` differs, in the last bits, and you changed neither arm.**
+1. **Only `best.value` differs, in the last bits, and you changed neither arm.**
    Check that both arms ran on the same machine. `f64::cos` and `math.cos` both
    defer to the platform's C library, which is not required to be correctly
    rounded, so a cross-machine comparison is a statement about libm rather than
    about atune. The goldens name the platform they were blessed on.
-4. **The trial count differs.** Something is history-dependent and running in
+1. **The trial count differs.** Something is history-dependent and running in
    parallel. A parity example that uses a history-dependent sampler or scheduler
    must run with a parallelism of one: the interleaving decides the history, and
    the history decides the answer.
-5. **Neither arm changed and neither of the above applies.** That is a real
+1. **Neither arm changed and neither of the above applies.** That is a real
    determinism bug, and it is the outcome the gate exists for. Do not paper over
    it.
 
@@ -141,18 +164,17 @@ The guide is held to five rules, and they are what keep it from rotting:
 
 1. **No page over 200 lines of hand-written source.** A page that outgrows it
    splits, or delegates to a reference page.
-2. **No code block in a page.** Every fenced block is a macro call that pulls a
+1. **No code block in a page.** Every fenced block is a macro call that pulls a
    real file out of `examples/`, so a page cannot contain code that CI does not
    run. Short literals — `cargo add atune`, a manifest line — go in a code span
    instead.
-3. **Adding a page is one file plus one `nav:` line** in `mkdocs.yml`. A page
+1. **Adding a page is one file plus one `nav:` line** in `mkdocs.yml`. A page
    that is not in the nav fails the build, and so does a nav entry with no page.
-4. **Adding an example is one file per language**, plus its `parity.toml` entry.
-5. **`docs/requirements.txt` names four direct dependencies, and that is a cap.**
+1. **Adding an example is one file per language**, plus its `parity.toml` entry.
+1. **`docs/requirements.txt` names four direct dependencies, and that is a cap.**
    Every addition is a maintenance liability and a supply-chain edge.
 
-Build the site with `uv run --with-requirements docs/requirements.txt mkdocs
-serve` from an environment that has the wheel installed. The internal design
+Build the site with `uv run --with-requirements docs/requirements.txt mkdocs serve` from an environment that has the wheel installed. The internal design
 corpus under `earlier design notes/` is excluded from the site on purpose: it is written
 for implementers, and no published doc comment or crate front page may cite it,
 because a reader of `docs.rs` or PyPI cannot open it.

@@ -27,7 +27,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated environment -->
 
-atune publishes **7** environment variables. The other 24 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
+atune publishes **10** environment variables. The other 34 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
 
 Most of these are the **handshake**: the values atune sets on a trial's child process, for the program being tuned to read. A script that reads them needs no atune library at all.
 
@@ -35,13 +35,29 @@ Most of these are the **handshake**: the values atune sets on a trial's child pr
 
 Declared as `ENV_STUDY` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
 
-The environment variable naming the child's study (set by `Subprocess::run`).
+The environment variable naming the child's study.
 
 ### `ATUNE_TRIAL`
 
-Declared as `ENV_TRIAL` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process; read by atune in `crates/atune_cli/src/handshake.rs`.
+Declared as `ENV_TRIAL` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
 
 The environment variable naming the child's trial (its storage-global id).
+
+### `ATUNE_TRIAL_WORKER`
+
+Declared as `ENV_TRIAL_WORKER` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+
+The environment variable carrying the child's lifecycle owner id.
+
+Together with `ENV_TRIAL_EPOCH`, this lets a child continue only the exact operation handed to it. Storage revalidates both values on every mutation; a trial id alone is not an ownership capability.
+
+### `ATUNE_TRIAL_EPOCH`
+
+Declared as `ENV_TRIAL_EPOCH` in `crates/atune_core/src/exec/mod.rs`; set by atune on a trial's child process.
+
+The environment variable carrying the child's lifecycle ownership epoch.
+
+A reclaim advances this value, so a delayed child cannot report or finish work after a successor has taken ownership.
 
 ### `ATUNE_TRIAL_NUMBER`
 
@@ -76,5 +92,11 @@ With `Subprocess::export_params` a parameter `lr` is set as `ATUNE_PARAM_lr`. Th
 Set by atune in `crates/atune_cli/src/run.rs`; read by atune in `crates/atune_cli/src/common.rs`.
 
 The study to act on when a command is given no `--study`. `atune run` sets it on every trial's child process, so a scripted worker that calls `atune tell` or `atune best` inherits the right journal without being passed a path. No constant declares it: it is the CLI's own default, resolved in `crates/atune_cli/src/common.rs`.
+
+### `ATUNE_SAMPLER`
+
+Declared as `ENV_SAMPLER` in `crates/atune_cli/src/common.rs`; set by atune in `crates/atune_cli/src/run.rs`.
+
+Sampler identity inherited by a scripted child of `atune run`.
 
 <!-- End auto-generated environment -->

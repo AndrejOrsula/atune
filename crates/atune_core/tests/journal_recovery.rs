@@ -28,10 +28,11 @@
 //! byte boundary a real crash could produce, which no timing-based test can
 //! guarantee to hit. What it does **not** exercise is a genuine process death —
 //! the operating system reclaiming a killed worker's file descriptors and the
-//! lock it may have been holding. That is what the `kill -9` test adds: a
-//! separate process, a real `SIGKILL`, and a parent that recovers through the
-//! stale-lock path. Together they cover both the byte-level torn-record logic
-//! and the process-level crash it models.
+//! renewable lease it may have been holding. That is what the `kill -9` test
+//! adds: a separate process, a real `SIGKILL`, and a parent whose local
+//! unchanged-epoch observation recovers the abandoned lease. Together they
+//! cover both the byte-level torn-record logic and the process-level crash it
+//! models.
 
 #![allow(
     clippy::unwrap_used,
@@ -41,12 +42,18 @@
 )]
 
 use atune_core::clock::{Clock, ManualClock};
+use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage};
-use atune_core::study::StudyConfig;
+use atune_core::storage::{
+    ClaimRequest, ClaimTarget, Cursor, Durability, FencedMutation, FencedMutationRequest,
+    JournalOptions, JournalStorage, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob,
+    Storage,
+};
+use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::TrialState;
-use std::path::PathBuf;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,6 +109,39 @@ fn canonical(storage: &JournalStorage, study: StudyId) -> String {
     deltas.sort_by_key(|d| d.trial.number.get());
     let trials: Vec<_> = deltas.into_iter().map(|d| d.trial).collect();
     format!("{cfg:?}||{trials:?}")
+}
+
+/// Rewrites complete JSONL records while preserving their line framing.
+fn rewrite_log(path: &Path, edit: impl FnOnce(&mut [Value])) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    edit(&mut lines);
+    let mut rewritten = String::new();
+    for line in lines {
+        rewritten.push_str(&serde_json::to_string(&line).unwrap());
+        rewritten.push('\n');
+    }
+    std::fs::write(path, rewritten).unwrap();
+}
+
+/// Rewrites the parsed state of a syntactically valid snapshot.
+fn rewrite_snapshot(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    edit(&mut snapshot);
+    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+}
+
+fn assert_replay_corruption(error: Error, detail: &str) {
+    match error {
+        Error::Storage(message) => assert!(
+            message.contains("journal replay") && message.contains(detail),
+            "expected journal replay corruption containing {detail:?}, got {message}"
+        ),
+        other => panic!("expected Error::Storage corruption, got {other:?}"),
+    }
 }
 
 /// One observation point in the reference build: the file's byte length and the
@@ -387,6 +427,334 @@ fn a_sequence_gap_deep_in_the_file_is_a_clean_error() {
     assert!(err.to_string().contains("gap or a repeat"), "{err}");
 }
 
+#[test]
+fn replay_rejects_a_transition_whose_from_is_not_current() {
+    let dir = TempDir::new("semantic-transition-from");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+    storage
+        .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+        .unwrap();
+    drop(storage);
+
+    rewrite_log(&path, |lines| {
+        let transition = lines
+            .iter_mut()
+            .find(|line| line["op"]["kind"] == "transition")
+            .unwrap();
+        transition["op"]["from"] = Value::String("Complete".to_owned());
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "from");
+}
+
+#[test]
+fn replay_rejects_an_illegal_transition_even_when_from_is_current() {
+    let dir = TempDir::new("semantic-transition-illegal");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+    storage
+        .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+        .unwrap();
+    drop(storage);
+
+    rewrite_log(&path, |lines| {
+        let transition = lines
+            .iter_mut()
+            .find(|line| line["op"]["kind"] == "transition")
+            .unwrap();
+        transition["op"]["to"] = Value::String("Complete".to_owned());
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "illegal");
+}
+
+#[test]
+fn replay_rejects_set_values_with_the_wrong_study_arity() {
+    let dir = TempDir::new("semantic-values-arity");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage
+        .create_study(
+            StudyConfig::new("semantic")
+                .with_directions([Direction::Minimize, Direction::Maximize])
+                .unwrap(),
+        )
+        .unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+    storage.set_values(trial.id, &[0.25, 0.75]).unwrap();
+    drop(storage);
+
+    rewrite_log(&path, |lines| {
+        let values = lines
+            .iter_mut()
+            .find(|line| line["op"]["kind"] == "set-values")
+            .unwrap();
+        values["op"]["values"] = serde_json::json!([0.25]);
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "set-values");
+}
+
+#[test]
+fn replay_rejects_put_state_with_a_missing_owner_for_each_scope_kind() {
+    let cases = vec![
+        ("study", Scope::Study(StudyId::new(99))),
+        ("sampler", Scope::Sampler(StudyId::new(99))),
+        ("scheduler", Scope::Scheduler(StudyId::new(99))),
+        (
+            "named",
+            Scope::Named(StudyId::new(99), "arbitrary".to_owned()),
+        ),
+        ("trial", Scope::Trial(atune_core::id::TrialId::new(99))),
+    ];
+
+    for (tag, forged_scope) in cases {
+        let dir = TempDir::new(&format!("semantic-state-{tag}"));
+        let path = dir.join("study.jsonl");
+        let clock = Arc::new(ManualClock::new(1_000));
+        let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+        let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+        let trial = storage.create_trial(study, None).unwrap();
+        let valid_scope = match &forged_scope {
+            Scope::Study(_) => Scope::Study(study),
+            Scope::Sampler(_) => Scope::Sampler(study),
+            Scope::Scheduler(_) => Scope::Scheduler(study),
+            Scope::Named(_, name) => Scope::Named(study, name.clone()),
+            Scope::Trial(_) => Scope::Trial(trial.id),
+        };
+        storage
+            .put_state(
+                valid_scope,
+                StateBlob::new("semantic", 1, serde_json::json!({"tag": tag})),
+            )
+            .unwrap();
+        drop(storage);
+
+        rewrite_log(&path, |lines| {
+            let state = lines
+                .iter_mut()
+                .find(|line| line["op"]["kind"] == "put-state")
+                .unwrap();
+            state["op"]["scope"] = serde_json::to_value(&forged_scope).unwrap();
+        });
+
+        let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+        assert_replay_corruption(error, "state scope");
+    }
+}
+
+#[test]
+fn replay_preserves_arbitrary_named_state_keys() {
+    let dir = TempDir::new("semantic-state-named");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    let scope = Scope::Named(study, "not-a-reserved-prefix".to_owned());
+    let blob = StateBlob::new("semantic", 7, serde_json::json!({"ok": true}));
+    storage.put_state(scope.clone(), blob.clone()).unwrap();
+    drop(storage);
+
+    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    assert_eq!(reopened.get_state(scope).unwrap(), Some(blob));
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_wrong_final_value_arity() {
+    let dir = TempDir::new("semantic-snapshot-values");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage
+        .create_study(
+            StudyConfig::new("semantic")
+                .with_directions([Direction::Minimize, Direction::Maximize])
+                .unwrap(),
+        )
+        .unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+    storage.set_values(trial.id, &[0.25, 0.75]).unwrap();
+    storage.snapshot().unwrap();
+    drop(storage);
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["trials"][0]["trial"]["values"] = serde_json::json!([0.25]);
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "final value");
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_foreign_trial_ownership() {
+    let dir = TempDir::new("semantic-snapshot-owner");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    storage.create_trial(study, None).unwrap();
+    storage.snapshot().unwrap();
+    drop(storage);
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["trials"][0]["study"] = serde_json::json!(99);
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "study");
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_state_with_a_missing_owner() {
+    let dir = TempDir::new("semantic-snapshot-state-owner");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    storage
+        .put_state(
+            Scope::Study(study),
+            StateBlob::new("semantic", 1, serde_json::json!({"ok": true})),
+        )
+        .unwrap();
+    storage.snapshot().unwrap();
+    drop(storage);
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["states"][0][0] = serde_json::json!({"Study": 99});
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "state scope");
+}
+
+#[test]
+fn journal_persists_study_and_trial_user_attrs_through_snapshot_replay() {
+    let dir = TempDir::new("user-attrs-replay");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("attrs")).unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+    storage
+        .set_study_user_attr(study, "dataset", serde_json::json!({"sha": "abc"}))
+        .unwrap();
+    storage
+        .set_trial_user_attr(trial.id, "metrics", serde_json::json!([1, null, "x"]))
+        .unwrap();
+    storage.snapshot().unwrap();
+    storage
+        .set_study_user_attr(study, "dataset", serde_json::json!({"sha": "def"}))
+        .unwrap();
+    storage
+        .set_trial_user_attr(trial.id, "metrics", serde_json::json!([2, false]))
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"format\":5")
+    );
+    drop(storage);
+
+    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    assert_eq!(
+        reopened.study_user_attrs(study).unwrap().get("dataset"),
+        Some(&serde_json::json!({"sha": "def"}))
+    );
+    assert_eq!(
+        reopened
+            .get_trial(trial.id)
+            .unwrap()
+            .user_attrs
+            .get("metrics"),
+        Some(&serde_json::json!([2, false]))
+    );
+}
+
+#[test]
+fn journal_rejects_reserved_user_attr_keys() {
+    let dir = TempDir::new("user-attrs-reserved");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("attrs")).unwrap();
+    let trial = storage.create_trial(study, None).unwrap();
+
+    assert!(matches!(
+        storage.set_study_user_attr(study, "atune:study_id", serde_json::json!(1)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        storage.set_trial_user_attr(trial.id, "atune:trial_id", serde_json::json!(1)),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn lifecycle_fenced_user_attrs_replay_through_the_journal() {
+    let dir = TempDir::new("user-attrs-fenced");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("attrs")).unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("reservation should fit"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            2_000,
+        ))
+        .unwrap();
+    assert!(matches!(
+        lifecycle.fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::SetUserAttr {
+                key: "atune:owner".to_owned(),
+                value: serde_json::json!(true),
+            },
+        )),
+        Err(Error::Conflict(_))
+    ));
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::SetUserAttr {
+                key: "owner".to_owned(),
+                value: serde_json::json!({"worker": 1}),
+            },
+        ))
+        .unwrap();
+    drop(storage);
+
+    let reopened = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let trial = reopened.get_trial(token.trial_id()).unwrap();
+    assert_eq!(
+        trial.user_attrs.get("owner"),
+        Some(&serde_json::json!({"worker": 1}))
+    );
+}
+
 // =========================================================================
 // a real kill -9
 // =========================================================================
@@ -500,7 +868,7 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     );
 
     // Wait past the lock grace period, so that if the child died holding the
-    // append lock, the parent may break it as stale.
+    // append lease, the parent can complete its local unchanged-epoch proof.
     std::thread::sleep(Duration::from_millis(GRACE_MILLIS + 300));
 
     // The parent reopens with a matching (short) grace and recovers.

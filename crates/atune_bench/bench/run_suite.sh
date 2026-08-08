@@ -45,15 +45,15 @@ KUROBAKO_PIN=${KUROBAKO_PIN:-0.2.10}
 kurobako_version=$(kurobako --version | awk '{print $2}')
 echo "kurobako: $kurobako_version"
 if [[ "$kurobako_version" != "$KUROBAKO_PIN" ]]; then
-  echo "WARNING: the committed results were produced with kurobako $KUROBAKO_PIN;" >&2
-  echo "         this is $kurobako_version, so the numbers are not comparable." >&2
+    echo "WARNING: the committed results were produced with kurobako $KUROBAKO_PIN;" >&2
+    echo "         this is $kurobako_version, so the numbers are not comparable." >&2
 fi
 
 if [[ -z "$SOLVER" ]]; then
-  echo "building atune-solver (release)..."
-  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p atune_bench --bin atune-solver --release >/dev/null
-  SOLVER=$(cargo metadata --manifest-path "$REPO_ROOT/Cargo.toml" --format-version 1 --no-deps \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/atune-solver
+    echo "building atune-solver (release)..."
+    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p atune_bench --bin atune-solver --release >/dev/null
+    SOLVER=$(cargo metadata --manifest-path "$REPO_ROOT/Cargo.toml" --format-version 1 --no-deps \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/atune-solver
 fi
 [[ -x "$SOLVER" ]] || { echo "atune-solver not executable at $SOLVER"; exit 1; }
 echo "solver:   $SOLVER"
@@ -64,7 +64,7 @@ echo "solver:   $SOLVER"
 # otherwise claim the solver's flags.
 solvers=()
 add_atune () { # label, sampler flag value
-  solvers+=("$(kurobako solver --name "atune-$1" command -- "$SOLVER" --sampler "$2" --budget "$BUDGET")")
+    solvers+=("$(kurobako solver --name "atune-$1" command -- "$SOLVER" --sampler "$2" --budget "$BUDGET")")
 }
 add_atune random random
 add_atune sobol  sobol
@@ -79,19 +79,19 @@ solvers+=("$(kurobako solver --name kurobako-random random)")
 
 optuna_note="the Optuna reference arms were SKIPPED (no usable Python given)"
 if [[ -n "$PYTHON" ]] && "$PYTHON" -c "import optuna, kurobako" 2>/dev/null; then
-  bridge="$REPO_ROOT/crates/atune_bench/bench/optuna_solver.py"
-  add_optuna () { # label, Optuna sampler class
-    solvers+=("$(kurobako solver --name "optuna-$1" command -- "$PYTHON" "$bridge" --sampler "$2")")
-  }
-  add_optuna random RandomSampler
-  add_optuna qmc    QMCSampler
-  add_optuna tpe    TPESampler
-  # CmaEsSampler needs the `cmaes` package; drop the arm rather than fail the
-  # suite if it is missing.
-  if "$PYTHON" -c "import cmaes" 2>/dev/null; then
-    add_optuna cmaes CmaEsSampler
-  fi
-  optuna_note="Optuna $("$PYTHON" -c 'import optuna;print(optuna.__version__)') reference arms included"
+    bridge="$REPO_ROOT/crates/atune_bench/bench/optuna_solver.py"
+    add_optuna () { # label, Optuna sampler class
+        solvers+=("$(kurobako solver --name "optuna-$1" command -- "$PYTHON" "$bridge" --sampler "$2")")
+    }
+    add_optuna random RandomSampler
+    add_optuna qmc    QMCSampler
+    add_optuna tpe    TPESampler
+    # CmaEsSampler needs the `cmaes` package; drop the arm rather than fail the
+    # suite if it is missing.
+    if "$PYTHON" -c "import cmaes" 2>/dev/null; then
+        add_optuna cmaes CmaEsSampler
+    fi
+    optuna_note="Optuna $("$PYTHON" -c 'import optuna;print(optuna.__version__)') reference arms included"
 fi
 echo "arms:     ${#solvers[@]} ($optuna_note)"
 
@@ -114,18 +114,18 @@ echo "arms:     ${#solvers[@]} ($optuna_note)"
 # problem side *asserts* when `--dim` disagrees with it — killing the run, not
 # the study. Do not "simplify" these to a uniform dimension.
 problems=(
-  "$(kurobako problem sigopt --dim 2 sphere)"
-  "$(kurobako problem sigopt --dim 8 sphere)"
-  "$(kurobako problem sigopt --dim 2 ackley)"
-  "$(kurobako problem sigopt --dim 6 ackley)"
-  "$(kurobako problem sigopt --dim 8 rastrigin)"
-  "$(kurobako problem sigopt --dim 11 rosenbrock-log)"
-  "$(kurobako problem sigopt --dim 2 branin02)"
-  "$(kurobako problem sigopt --dim 6 hartmann6)"
-  "$(kurobako problem sigopt --dim 2 six-hump-camel)"
-  "$(kurobako problem sigopt --dim 4 styblinski-tang)"
-  "$(kurobako problem sigopt --dim 4 weierstrass)"
-  "$(kurobako problem ln "$(kurobako problem sigopt --dim 2 ackley)")"
+    "$(kurobako problem sigopt --dim 2 sphere)"
+    "$(kurobako problem sigopt --dim 8 sphere)"
+    "$(kurobako problem sigopt --dim 2 ackley)"
+    "$(kurobako problem sigopt --dim 6 ackley)"
+    "$(kurobako problem sigopt --dim 8 rastrigin)"
+    "$(kurobako problem sigopt --dim 11 rosenbrock-log)"
+    "$(kurobako problem sigopt --dim 2 branin02)"
+    "$(kurobako problem sigopt --dim 6 hartmann6)"
+    "$(kurobako problem sigopt --dim 2 six-hump-camel)"
+    "$(kurobako problem sigopt --dim 4 styblinski-tang)"
+    "$(kurobako problem sigopt --dim 4 weierstrass)"
+    "$(kurobako problem ln "$(kurobako problem sigopt --dim 2 ackley)")"
 )
 
 # Problems with no continuous axis at all. atune's CMA-ES *refuses* such a space
@@ -136,29 +136,29 @@ problems=(
 # sub-matrix, and their absence from the integer problem's rows is the honest
 # record of a sampler that declines to pretend.
 problems_discrete=(
-  "$(kurobako problem sigopt --dim 6 --int=0 --int=1 --int=2 --int=3 --int=4 --int=5 sphere)"
+    "$(kurobako problem sigopt --dim 6 --int=0 --int=1 --int=2 --int=3 --int=4 --int=5 sphere)"
 )
 needs_continuous_axis=("atune-cmaes")
 
 solvers_discrete=()
 for arm in "${solvers[@]}"; do
-  # The recipe's first `"name":"…"` field; kurobako emits it verbatim.
-  name=$(printf '%s' "$arm" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
-  keep=yes
-  for excluded in "${needs_continuous_axis[@]}"; do
-    [[ "$name" == "$excluded" ]] && keep=no
-  done
-  [[ "$keep" == yes ]] && solvers_discrete+=("$arm")
+    # The recipe's first `"name":"…"` field; kurobako emits it verbatim.
+    name=$(printf '%s' "$arm" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    keep=yes
+    for excluded in "${needs_continuous_axis[@]}"; do
+        [[ "$name" == "$excluded" ]] && keep=no
+    done
+    [[ "$keep" == yes ]] && solvers_discrete+=("$arm")
 done
 echo "problems: ${#problems[@]} continuous + ${#problems_discrete[@]} discrete" \
-     "(${#solvers_discrete[@]}/${#solvers[@]} arms on the discrete sub-matrix)"
+    "(${#solvers_discrete[@]}/${#solvers[@]} arms on the discrete sub-matrix)"
 
 # One study list, two sub-matrices. Both start from the same --seed, so a given
 # repeat index means the same seed everywhere and the pairing survives the split.
 make_studies () { # budget, repeats
-  kurobako studies --solvers "${solvers[@]}" --problems "${problems[@]}" --budget "$1" --repeats "$2" --seed "$SEED"
-  kurobako studies --solvers "${solvers_discrete[@]}" --problems "${problems_discrete[@]}" \
-    --budget "$1" --repeats "$2" --seed "$SEED"
+    kurobako studies --solvers "${solvers[@]}" --problems "${problems[@]}" --budget "$1" --repeats "$2" --seed "$SEED"
+    kurobako studies --solvers "${solvers_discrete[@]}" --problems "${problems_discrete[@]}" \
+        --budget "$1" --repeats "$2" --seed "$SEED"
 }
 
 # --- preflight --------------------------------------------------------------
@@ -172,9 +172,9 @@ make_studies () { # budget, repeats
 # problem-side faults as well as solver-side ones.
 echo "preflight (every cell of both sub-matrices, 3 trials each)..."
 if ! make_studies 3 1 2>/dev/null | kurobako run --parallelism "$PARALLELISM" >/dev/null 2>"$OUT/preflight.err"; then
-  echo "PREFLIGHT FAILED — the full run would have died the same way:" >&2
-  grep -vE "FutureWarning|suggest_uniform" "$OUT/preflight.err" | head -12 >&2
-  exit 1
+    echo "PREFLIGHT FAILED — the full run would have died the same way:" >&2
+    grep -vE "FutureWarning|suggest_uniform" "$OUT/preflight.err" | head -12 >&2
+    exit 1
 fi
 rm -f "$OUT/preflight.err"
 
@@ -190,7 +190,7 @@ kurobako report < "$OUT/result.json" > "$OUT/report.md"
 # repeats) is read out of the run itself, so joining these two halves by hand is
 # how a page ends up captioned with argparse defaults instead of what ran.
 "$(dirname "$0")/summarize.py" --result "$OUT/result.json" --out "${ARTIFACTS:-$OUT}" \
-  --kurobako-version "$kurobako_version"
+    --kurobako-version "$kurobako_version"
 
 echo "done:"
 echo "  $OUT/result.json  ($(du -h "$OUT/result.json" | cut -f1))"

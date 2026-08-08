@@ -1,7 +1,6 @@
 # Versioning and stability
 
 !!! warning "Nothing is published"
-
     No version of atune exists on crates.io or PyPI. Every manifest in the
     repository reads `0.1.0`, and that number describes the tree, not a release.
     This page therefore states what a version number *will* mean and what is
@@ -10,8 +9,7 @@
 ## What a version number means
 
 Every crate in the workspace carries the same version, and the internal
-dependencies are pinned to it exactly (`atune_core = { path = …, version =
-"0.1.0" }`). A release is therefore all of them at one number, not four
+dependencies are pinned to it exactly (`atune_core = { path = …, version = "0.1.0" }`). A release is therefore all of them at one number, not four
 independently versioned crates. The Python wheel is built from the same tree and
 carries the same version.
 
@@ -78,10 +76,12 @@ is not enough.
 Two details of the Python surface that are deliberate and will not surprise you
 twice:
 
-- **Sampler `seed=` arguments are accepted and ignored.** They exist for
-  familiarity with Optuna's spelling; determinism belongs to the study seed. They
-  are documented no-ops and a candidate for removal at 1.0 — removing an argument
-  is breaking, so the decision waits for the 1.0 audit.
+- **Sampler `seed=` arguments raise.** They exist in the signature for
+  familiarity with Optuna's spelling, and passing one is answered with a message
+  pointing at `create_study(seed=…)`, because determinism belongs to the study
+  seed. Keeping the keyword and rejecting its value is the loud version of a
+  divergence; accepting and ignoring it, which is what these arguments used to
+  do, was a silent one.
 - **The wheels are `abi3-py310`**, so one wheel per platform serves every
   CPython from 3.10 upward. Raising that floor is a breaking change for whoever
   is below it.

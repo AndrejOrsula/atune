@@ -19,15 +19,25 @@ persisted, and carries on.
 {{ code_block("resume", section="objective") }}
 
 That is the whole of resuming from the caller's side — open the same storage, keep
-going. The trial budget counts trials *in the study*, so a study of 100 trials
-that stopped at 60 needs the same budget of 100, not 40.
+going. In Rust the trial budget counts trials *in the study*, so a study of 100
+trials that stopped at 60 needs the same budget of 100, not 40; Python's
+`optimize(n_trials=…)` counts the trials *that call* runs, so the resumed handle
+asks for the 40 that are left. Python can also leave the count out entirely —
+`optimize(objective, n_trials=None, timeout=1800)` runs for half an hour and then
+stops, and `Study.stop()` from inside an objective or an
+`optimize(callbacks=…)` callback ends the run at the trial that decides it has
+seen enough. Both mean "start no new trial after this": the trial in flight
+always finishes and is recorded, so a resumed study never inherits a half-written
+one.
 
-!!! note "One tab, not two"
-
-    This example is Rust-only. The Python binding cannot reopen a study today:
-    `create_study` is its single entry point and always creates, so two calls
-    against one file produce two studies rather than a resume. From Python, use the
-    CLI (`atune run` resumes a study in a file) or drive workers from Rust.
+!!! note "Reopening it, in either language"
+    Rust reopens with `open_storage(spec)` + `StudyLocator` +
+    `builder().load(id)`; Python with
+    `atune.load_study(spec)`, or `create_study(..., load_if_exists=True)` when the
+    same script both creates and resumes. Core storage can contain multiple studies;
+    these adapters enforce one study per spec through the atomic catalog. They never
+    probe a guessed numeric ID, and `create_study` without `load_if_exists` still
+    **raises** on a non-empty storage rather than quietly starting a second study.
 
 ## Prove the resume was exact
 

@@ -12,8 +12,8 @@
 //! # What a scheduler can actually see — fanned vs single-seed (read this)
 //!
 //! The design imagines a Wilcoxon prune "over a fan's per-seed samples".
-//! The frozen seams do **not** deliver that,
-//! and this module is honest about it rather than faking it:
+//! The frozen seams expose aligned aggregate reports during a fan, but not the
+//! individual replicate samples at each decision point:
 //!
 //! - **Single-seed study.** The objective streams a value per report; the
 //!   scheduler's [`on_report`](Scheduler::on_report) is called for each. So a
@@ -23,10 +23,12 @@
 //!   problem instance, a held-out episode reported inline), not a point on a
 //!   monotone learning curve — for curves use [`AshaPruner`](super::AshaPruner)
 //!   or [`MedianPruner`](super::MedianPruner).
-//! - **Multi-seed fan study.** During a fan the loop **captures each replicate's
-//!   reports and does not stream them to the scheduler**: per-replicate
-//!   reports never reach [`on_report`](Scheduler::on_report),
-//!  so a *mid-fan* Wilcoxon prune is still not possible. Since the loop
+//! - **Multi-seed fan study.** During a fan the loop captures each replicate's
+//!   reports, verifies identical step sets and arities, then sends one
+//!   deterministic aggregate per aligned step to
+//!   [`on_report`](Scheduler::on_report). A decision applies to the whole fan;
+//!   a per-replicate or partially evaluated mid-fan Wilcoxon prune is therefore
+//!  not possible. Since the loop
 //!   *does* hand [`on_trial_end`](Scheduler::on_trial_end) the finishing trial's
 //!   fan — its per-seed [`replicates`](FrozenTrial::replicates) are populated for
 //!   a fanned study — so a scheduler can read the just-finished trial's per-seed
@@ -38,9 +40,10 @@
 //!   and call [`wilcoxon_worse`]. The fan's paired common-random-numbers seeds
 //!   (replicate *j* shares a seed across trials) are exactly the paired structure
 //!   the signed-rank test wants — see the free function's docs.
+use super::forwarding::SchedulerForwarder;
 use super::rung::value_at_step;
-use super::{Command, Decision, Scheduler, SchedulerState};
-use crate::error::Result;
+use super::{Command, Decision, Scheduler, SchedulerState, ScriptedSchedulerCapability};
+use crate::error::{Error, Result};
 use crate::id::TrialId;
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
@@ -266,9 +269,11 @@ pub const DEFAULT_MIN_PAIRS: usize = 5;
 /// ([multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
 /// In a **single-seed** study the objective
 /// streams a value per report, so the per-report paired test above is honestly
-/// wired. In a **multi-seed fan** study the loop *captures* each replicate's
-/// reports and does **not** stream them to the scheduler, so a *mid-fan*
-/// prune is still impossible. Since the finishing
+/// wired. In a **multi-seed fan** study the loop captures each replicate's
+/// reports and, after all replicates finish, sends one deterministic aggregate
+/// per aligned step to the scheduler. A decision applies to the whole fan, so
+/// a per-replicate or partially evaluated mid-fan prune remains impossible.
+/// Since the finishing
 /// trial's fan *is* visible at [`on_trial_end`](Scheduler::on_trial_end) (its
 /// [`replicates`](FrozenTrial::replicates) are populated for a fanned study),
 /// but the *other* trials in the [`StudyView`] still have empty `replicates`, so
@@ -375,6 +380,10 @@ impl WilcoxonPruner {
 }
 
 impl Scheduler for WilcoxonPruner {
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        super::FanReportMode::AlignedAggregate
+    }
+
     fn on_report(
         &self,
         study: &StudyView,
@@ -503,7 +512,7 @@ pub struct Patient {
     /// Which objective dimension defines "improvement".
     obj: usize,
     /// The wrapped scheduler.
-    inner: Arc<dyn Scheduler>,
+    inner: SchedulerForwarder,
     /// Per-trial improvement trackers — transient live-run bookkeeping.
     trackers: Mutex<BTreeMap<TrialId, PatientTracker>>,
 }
@@ -525,7 +534,7 @@ impl Patient {
         Self {
             patience,
             obj: 0,
-            inner,
+            inner: SchedulerForwarder::new(inner),
             trackers: Mutex::new(BTreeMap::new()),
         }
     }
@@ -558,9 +567,51 @@ impl Patient {
         }
         tracker.stale
     }
+
+    /// Resolves the configured objective against the report's declared shape.
+    ///
+    /// Patient cannot validate the selector in `with_objective` because the
+    /// study's objective count is supplied only at the scheduler seam. Fail
+    /// closed here instead of silently tracking objective zero or pretending a
+    /// missing selected value was a valid report.
+    fn selected_value(&self, study: &StudyView, values: &[f64]) -> Result<(Direction, f64)> {
+        let direction =
+            study
+                .directions()
+                .get(self.obj)
+                .copied()
+                .ok_or_else(|| Error::OutOfRange {
+                    param: "objective".to_owned(),
+                    detail: format!(
+                        "study has {} objective(s); requested objective index {}",
+                        study.directions().len(),
+                        self.obj
+                    ),
+                })?;
+        let value = values
+            .get(self.obj)
+            .copied()
+            .ok_or_else(|| Error::OutOfRange {
+                param: "objective".to_owned(),
+                detail: format!(
+                    "report has {} objective value(s); requested objective index {}",
+                    values.len(),
+                    self.obj
+                ),
+            })?;
+        Ok((direction, value))
+    }
 }
 
 impl Scheduler for Patient {
+    fn scripted_capability(&self) -> ScriptedSchedulerCapability {
+        ScriptedSchedulerCapability::Unsupported
+    }
+
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        self.inner.fan_report_mode()
+    }
+
     fn on_report(
         &self,
         study: &StudyView,
@@ -568,13 +619,8 @@ impl Scheduler for Patient {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
-        // The improvement axis: the first direction (Patient tracks one).
-        let stale = match (study.directions().first(), values.get(self.obj)) {
-            (Some(&direction), Some(&value)) => self.observe(trial.id, value, direction),
-            // No direction or no value on this dimension: nothing to track, and
-            // the inner scheduler decides unmodified.
-            _ => u32::MAX,
-        };
+        let (direction, value) = self.selected_value(study, values)?;
+        let stale = self.observe(trial.id, value, direction);
 
         let decision = self.inner.on_report(study, trial, step, values)?;
         if decision == Decision::Prune && stale < self.patience {
@@ -596,6 +642,17 @@ impl Scheduler for Patient {
     fn state(&self) -> Result<Option<SchedulerState>> {
         self.inner.state()
     }
+
+    /// Forwards slot-driven wakeups without changing the inner scheduler's
+    /// command semantics.
+    fn resume_candidates(&self, study: &StudyView) -> Result<Vec<Command>> {
+        self.inner.resume_candidates(study)
+    }
+
+    /// Restores the wrapped scheduler's state; Patient has no state of its own.
+    fn restore_state(&self, blob: &SchedulerState) -> Result<()> {
+        self.inner.restore_state(blob)
+    }
 }
 
 #[cfg(test)]
@@ -608,15 +665,45 @@ impl Scheduler for Patient {
 mod tests {
     use super::{Patient, WilcoxonPruner, normal_cdf, wilcoxon_signed_rank, wilcoxon_worse};
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::scheduler::{AshaPruner, Decision, NopScheduler, Scheduler};
+    use crate::scheduler::{
+        AshaPruner, Command, Decision, FanReportMode, FreezeThaw, NopScheduler, Scheduler,
+        SchedulerState, ScriptedSchedulerCapability,
+    };
+    use crate::storage::StateBlob;
     use crate::study::{Direction, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialState};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     const STUDY: StudyId = StudyId::new(1);
 
     fn meta(number: u64) -> TrialMeta {
         TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), 0)
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "test curves use small integer steps as exact floating-point exponents"
+    )]
+    fn pow3_curve(a: f64, alpha: f64, c: f64, steps: &[u64]) -> Vec<(u64, f64)> {
+        steps
+            .iter()
+            .map(|&step| (step, c - a * (step as f64).powf(-alpha)))
+            .collect()
+    }
+
+    fn paused(number: u64, curve: &[(u64, f64)]) -> FrozenTrial {
+        let mut trial = FrozenTrial::new(
+            TrialId::new(100 + number),
+            TrialNumber::new(number),
+            STUDY,
+            0,
+        );
+        trial.state = TrialState::Paused;
+        trial.intermediates = curve
+            .iter()
+            .map(|&(step, value)| (step, vec![value]))
+            .collect();
+        trial
     }
 
     // ---- the statistic, hand-computed --------------------------------------
@@ -716,6 +803,73 @@ mod tests {
         trial.values = curve.last().map(|&(_, v)| vec![v]);
         trial.intermediates = curve.iter().map(|&(s, v)| (s, vec![v])).collect();
         trial
+    }
+
+    struct StatefulSpy {
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl StatefulSpy {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Scheduler for StatefulSpy {
+        fn scripted_capability(&self) -> ScriptedSchedulerCapability {
+            self.record("scripted_capability");
+            ScriptedSchedulerCapability::Nop
+        }
+
+        fn fan_report_mode(&self) -> FanReportMode {
+            self.record("fan_report_mode");
+            FanReportMode::AlignedAggregate
+        }
+
+        fn on_report(
+            &self,
+            _study: &StudyView,
+            _trial: &TrialMeta,
+            _step: u64,
+            _values: &[f64],
+        ) -> crate::error::Result<Decision> {
+            self.record("on_report");
+            Ok(Decision::Pause)
+        }
+
+        fn on_trial_end(
+            &self,
+            _study: &StudyView,
+            _trial: &FrozenTrial,
+        ) -> crate::error::Result<Vec<Command>> {
+            self.record("on_trial_end");
+            Ok(vec![Command::ResumeTrial(TrialId::new(91))])
+        }
+
+        fn resume_candidates(&self, _study: &StudyView) -> crate::error::Result<Vec<Command>> {
+            self.record("resume_candidates");
+            Ok(vec![Command::ResumeTrial(TrialId::new(92))])
+        }
+
+        fn state(&self) -> crate::error::Result<Option<SchedulerState>> {
+            self.record("state");
+            Ok(Some(StateBlob::new(
+                "stateful-spy",
+                1,
+                serde_json::json!({"restored": true}),
+            )))
+        }
+
+        fn restore_state(&self, _blob: &SchedulerState) -> crate::error::Result<()> {
+            self.record("restore_state");
+            Ok(())
+        }
     }
 
     #[test]
@@ -864,6 +1018,123 @@ mod tests {
         let frozen = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
         assert!(patient.on_trial_end(&view, &frozen).unwrap().is_empty());
         assert!(patient.state().unwrap().is_none());
+    }
+
+    #[test]
+    fn patient_forwards_every_scheduler_method() {
+        let spy = Arc::new(StatefulSpy::new());
+        let patient = Patient::new(0, spy.clone());
+        let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        let meta = meta(0);
+        assert_eq!(
+            patient.fan_report_mode(),
+            FanReportMode::AlignedAggregate,
+            "the decorator preserves the inner fan-report contract"
+        );
+        assert_eq!(
+            patient.scripted_capability(),
+            ScriptedSchedulerCapability::Unsupported,
+            "a decorator is not reconstructible merely because its inner is Nop-like"
+        );
+        let decorated_nop = Patient::new(0, Arc::new(NopScheduler::new()));
+        assert_eq!(
+            decorated_nop.scripted_capability(),
+            ScriptedSchedulerCapability::Unsupported,
+            "wrapping the exact Nop scheduler must not make Patient scriptable"
+        );
+        assert_eq!(
+            patient.on_report(&view, &meta, 1, &[0.5]).unwrap(),
+            Decision::Pause
+        );
+
+        let frozen = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        assert_eq!(
+            patient.on_trial_end(&view, &frozen).unwrap(),
+            vec![Command::ResumeTrial(TrialId::new(91))]
+        );
+        assert_eq!(
+            patient.resume_candidates(&view).unwrap(),
+            vec![Command::ResumeTrial(TrialId::new(92))]
+        );
+        let blob = patient.state().unwrap().unwrap();
+        patient.restore_state(&blob).unwrap();
+
+        assert_eq!(
+            *spy.calls.lock().unwrap(),
+            [
+                "fan_report_mode",
+                "on_report",
+                "on_trial_end",
+                "resume_candidates",
+                "state",
+                "restore_state"
+            ]
+        );
+    }
+
+    #[test]
+    fn patient_forwards_freeze_thaw_state_across_reload() {
+        let view = StudyView::new(STUDY, vec![Direction::Maximize], None);
+        let reporter = meta(9);
+        let patient = Patient::new(0, Arc::new(FreezeThaw::new(1).unwrap()));
+        for (step, value) in [(1, 0.30), (2, 0.45), (3, 0.52)] {
+            patient.on_report(&view, &reporter, step, &[value]).unwrap();
+        }
+        let blob = patient.state().unwrap().expect("the curve store has state");
+
+        let restored = Patient::new(0, Arc::new(FreezeThaw::new(1).unwrap()));
+        restored.restore_state(&blob).unwrap();
+        assert_eq!(restored.state().unwrap(), Some(blob));
+
+        let mut view = StudyView::new(STUDY, vec![Direction::Maximize], None);
+        view.upsert(paused(1, &pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3, 4])));
+        assert_eq!(
+            restored.resume_candidates(&view).unwrap(),
+            vec![Command::ResumeTrial(TrialId::new(101))],
+            "Patient preserves FreezeThaw's slot-driven resume after restore"
+        );
+    }
+
+    #[test]
+    fn patient_uses_the_selected_objective_direction() {
+        #[derive(Debug)]
+        struct AlwaysPrune;
+
+        impl Scheduler for AlwaysPrune {
+            fn on_report(
+                &self,
+                _: &StudyView,
+                _: &TrialMeta,
+                _: u64,
+                _: &[f64],
+            ) -> crate::error::Result<Decision> {
+                Ok(Decision::Prune)
+            }
+        }
+
+        let patient = Patient::new(1, Arc::new(AlwaysPrune)).with_objective(1);
+        let view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
+        let trial = meta(0);
+        assert_eq!(
+            patient.on_report(&view, &trial, 0, &[100.0, 1.0]).unwrap(),
+            Decision::Continue
+        );
+        // Objective 0 improves, but selected objective 1 gets worse. Using
+        // directions()[0] would incorrectly reset patience here.
+        assert_eq!(
+            patient.on_report(&view, &trial, 1, &[0.0, 0.0]).unwrap(),
+            Decision::Prune
+        );
+    }
+
+    #[test]
+    fn patient_rejects_an_out_of_range_objective_selector() {
+        let patient = Patient::new(1, Arc::new(NopScheduler::new())).with_objective(2);
+        let view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
+        assert!(matches!(
+            patient.on_report(&view, &meta(0), 0, &[1.0, 2.0]),
+            Err(crate::error::Error::OutOfRange { param, .. }) if param == "objective"
+        ));
     }
 
     /// Patient composes over a real pruner: it suppresses an ASHA prune that

@@ -34,9 +34,11 @@ internal = [
     "ATUNE_BENCH_BLESS",
     "ATUNE_BLESS_JOURNAL_GOLDEN",
     "ATUNE_BLESS_PARITY",
+    "ATUNE_CATEGORICAL_SCHEMA_INCOMPATIBLE",
     "ATUNE_CONC_PATH",
     "ATUNE_CONC_ROLE",
     "ATUNE_CONC_WORKER",
+    "ATUNE_EXEC_RESOURCE_PROBE",
     "ATUNE_JOURNAL_KILL9_GRACE",
     "ATUNE_JOURNAL_KILL9_MARKER",
     "ATUNE_JOURNAL_KILL9_PATH",
@@ -45,6 +47,14 @@ internal = [
     "ATUNE_NFS_PER",
     "ATUNE_NFS_ROLE",
     "ATUNE_NFS_WORKER",
+    "ATUNE_SQLITE_BUDGET_PATH",
+    "ATUNE_SQLITE_BUDGET_WORKER",
+    "ATUNE_SQLITE_CATALOG_PATH",
+    "ATUNE_SQLITE_CATALOG_READY",
+    "ATUNE_SQLITE_CATALOG_RESULT",
+    "ATUNE_SQLITE_CATALOG_START",
+    "ATUNE_HANDOFF_TOKEN_FAIL",
+    "ATUNE_SESSION_WRITE_FAIL",
     "CARGO",
     "CHILD_CONC_DIR",
     "CHILD_ECHO_ENV",
@@ -71,11 +81,30 @@ internal = [
 # call site", and an embedded child that read a variable the parent never sets
 # would fall through it.
 
+[[opaque]]
+path = "crates/atune_cli/src/handshake.rs"
+reason = """
+`read_env` receives each key through `names.map(read_env)`; `names` is the fixed \
+array of the five public handshake constants immediately above the call, all of \
+which the scan already classifies by their declarations."""
+
+# The published surface. Page order is this file's order.
+#
+# The first seven are the trial handshake: what atune sets on a trial's child
+# process. They are `atune_core::exec`'s `ENV_*` constants, so their descriptions
+# come from those constants' doc comments.
+
 [[public]]
 name = "ATUNE_STUDY"
 
 [[public]]
 name = "ATUNE_TRIAL"
+
+[[public]]
+name = "ATUNE_TRIAL_WORKER"
+
+[[public]]
+name = "ATUNE_TRIAL_EPOCH"
 
 [[public]]
 name = "ATUNE_TRIAL_NUMBER"
@@ -97,3 +126,6 @@ every trial's child process, so a scripted worker that calls `atune tell` or \
 `atune best` inherits the right journal without being passed a path. No constant \
 declares it: it is the CLI's own default, resolved in \
 `crates/atune_cli/src/common.rs`."""
+
+[[public]]
+name = "ATUNE_SAMPLER"

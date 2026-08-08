@@ -1469,22 +1469,35 @@ fn restore_validates_the_blob_shape() {
 /// The pending-job map is bounded, so a caller that asks without telling cannot
 /// grow the state blob without limit.
 #[test]
-fn the_pending_job_map_is_bounded() {
+fn the_pending_job_map_refuses_work_instead_of_forgetting_it() {
     let mut state = Nsga2State {
         population_size: 4,
         dim: 1,
         ..Nsga2State::default()
     };
     let cap = u64::try_from(super::MAX_PENDING_JOBS).unwrap();
-    for number in 0..(cap + 50) {
-        state.record_job(number, vec![0.5]);
+    for number in 0..cap {
+        // Every job below the cap is admitted.
+        state.record_job(number, vec![0.5]).unwrap();
     }
     assert_eq!(state.pending.len(), super::MAX_PENDING_JOBS);
+
+    let refused = state.record_job(cap, vec![0.5]).unwrap_err();
     assert!(
-        state.pending.contains_key(&(cap + 49)),
-        "the newest job is kept"
+        matches!(refused, Error::Backpressure(_)),
+        "the cap is typed backpressure, not silence: {refused:?}"
     );
-    assert!(!state.pending.contains_key(&0), "the oldest is evicted");
+    assert!(
+        state.pending.contains_key(&0),
+        "the oldest job must survive — losing it would orphan its trial's result"
+    );
+
+    // Re-recording a job already in flight is not new work, so it still fits.
+    state.record_job(0, vec![0.25]).unwrap();
+
+    // Draining one slot admits one more.
+    assert!(state.take_job(0).is_some(), "job 0 was in flight");
+    state.record_job(cap, vec![0.5]).unwrap();
 }
 
 /// A stateless-looking no-op that must stay one: reseeding never moves a draw.

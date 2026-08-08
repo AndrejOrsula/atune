@@ -111,9 +111,8 @@ fn documented_cases() -> Vec<std::path::PathBuf> {
     cases
 }
 
-/// `ATUNE_TRIAL` in the ambient environment would silently retarget every
-/// `atune tell` in `ask_tell_handshake.md`, because the handshake documents that
-/// variable as winning over the session pointer the case is there to demonstrate.
+/// `ATUNE_TRIAL` in the ambient environment would turn the standalone pointer
+/// case into an intentionally incomplete owner handoff.
 /// `trycmd`'s per-step `VAR=value` syntax can add a variable but not remove one,
 /// and the harness-level [`TestCases::env`](trycmd::TestCases::env) would
 /// override the one step that sets it on purpose — so the leak is refused here,
@@ -121,10 +120,10 @@ fn documented_cases() -> Vec<std::path::PathBuf> {
 fn refuse_a_leaking_environment() {
     if let Ok(value) = std::env::var("ATUNE_TRIAL") {
         panic!(
-            "ATUNE_TRIAL is set to {value:?} in this shell. It names the trial \
-             `atune tell` records against, so it would override the session \
-             pointer that examples/cli/ask_tell_handshake.md documents. Unset it \
-             and re-run."
+            "ATUNE_TRIAL is set to {value:?} in this shell. Without its worker, \
+             epoch, study, and sampler fields this is an incomplete scripted \
+             handoff, so it would invalidate examples/cli/ask_tell_handshake.md. \
+             Unset it and re-run."
         );
     }
 }

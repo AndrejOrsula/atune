@@ -9,26 +9,65 @@
 
 use crate::remote::server::EmbeddedServer;
 use crate::remote::wire::{
-    ClientHello, MAX_FRAME_BYTES, Payload, Request, ServerHello, WIRE_VERSION, WireF64, WireResult,
-    batch_to_repr, encode_frame, read_frame, set_io_timeouts, write_bytes, write_frame,
+    ClientHello, LifecycleCapability, LifecycleOperationId, LifecycleRequestEnvelope,
+    LifecycleResponseEnvelope, LifecycleV1Request, LifecycleV1RequestEnvelope, LifecycleV1Response,
+    MAX_FRAME_BYTES, PageLimit, Payload, Request, ServerHello, TrialChunkRepr, WIRE_VERSION,
+    WireF64, WireResult, batch_to_repr, encode_frame, read_frame, set_io_timeouts, write_bytes,
+    write_frame,
 };
+use atune_core::attrs::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage::{Cursor, Scope, StateBlob, Storage};
+use atune_core::storage::{
+    AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
+    FinalizationIntent, FinalizedStateRequest, LeaseObservation, OutboxAdvanceRequest,
+    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, RenewRequest,
+    ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
+    StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken,
+};
 use atune_core::study::StudyConfig;
+use atune_core::telemetry::{Metric, OperationId, Outcome, record};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// A duration as whole microseconds, saturating.
+///
+/// Milliseconds are too coarse for a loopback round trip — the case an
+/// operator most needs to see is the one that is fast until it is not — and
+/// `u128` is not a metric value.
+fn micros(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+static NEXT_CLIENT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+fn new_client_namespace() -> u64 {
+    let ordinal = NEXT_CLIENT_NAMESPACE.fetch_add(1, Ordering::Relaxed);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_secs().rotate_left(29) ^ u64::from(duration.subsec_nanos())
+        });
+    let process = u64::from(std::process::id());
+    (timestamp ^ process.rotate_left(32) ^ ordinal.rotate_left(17)).max(1)
+}
 
 /// A network [`Storage`] that talks to an `atune serve` process.
 ///
 /// Open one with [`connect`](RemoteStorage::connect) (or via
 /// [`open_storage`](crate::open_storage) with an `atune://host:port` spec). Every
-/// [`Storage`] call becomes one request/response round trip; typed errors
-/// (`NotFound`, `Conflict`, `Incompatible { param }`) and non-finite floats are
-/// preserved across the wire.
+/// ordinary [`Storage`] call becomes one request/response round trip. Lifecycle
+/// V1 calls carry a private operation id and may reconnect once to replay a
+/// committed mutation whose response was lost; typed errors (`NotFound`,
+/// `Conflict`, `Incompatible { param }`) and non-finite floats are preserved
+/// across the wire.
 ///
 /// **Threat model** ([add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)):
 /// the protocol has no
@@ -41,6 +80,9 @@ pub struct RemoteStorage {
     // (letting the server's handler thread see EOF) *then* the embedded server
     // shuts down and joins — no thread is left blocked.
     conn: Mutex<Connection>,
+    lifecycle_v1: bool,
+    client_namespace: u64,
+    next_operation: AtomicU64,
     _server: Option<EmbeddedServer>,
 }
 
@@ -49,6 +91,8 @@ pub struct RemoteStorage {
 #[derive(Debug)]
 struct Connection {
     reader: BufReader<TcpStream>,
+    addr: SocketAddr,
+    lifecycle_v1: bool,
     /// Set the moment any framing or IO read/write error is seen (a torn frame,
     /// an EOF mid-frame, a socket timeout). A broken byte stream can never be
     /// realigned, so once poisoned every later call fails fast *without touching
@@ -61,7 +105,15 @@ struct Connection {
 impl Connection {
     /// Sends one request and reads its response off the same socket.
     fn call(&mut self, request: &Request) -> Result<Payload> {
+        let method = request.method();
         if self.poisoned {
+            tracing::warn!(
+                target: "atune::remote",
+                method,
+                event = "request_rejected",
+                reason = "connection_poisoned",
+                "remote request rejected"
+            );
             return Err(Error::Storage("remote connection is broken".to_owned()));
         }
         // Pre-check the request size. An over-cap request would be rejected
@@ -84,7 +136,20 @@ impl Connection {
                 )));
             }
         };
-        self.exchange(&frame)
+        let request_bytes = frame.len();
+        let started = Instant::now();
+        let result = self.exchange(&frame);
+        tracing::debug!(
+            target: "atune::remote",
+            method,
+            request_bytes,
+            duration_ms = started.elapsed().as_millis(),
+            succeeded = result.is_ok(),
+            connection_poisoned = self.poisoned,
+            event = "request_finished",
+            "remote request finished"
+        );
+        result
     }
 
     /// Writes a pre-encoded, within-cap request frame and reads its response.
@@ -128,8 +193,13 @@ impl RemoteStorage {
     /// [`Error::Storage`] if the connection cannot be opened, the handshake
     /// fails, or the server speaks a different wire version.
     pub fn connect(addr: impl ToSocketAddrs) -> Result<Self> {
+        let connection = Self::dial(addr)?;
+        let lifecycle_v1 = connection.lifecycle_v1;
         Ok(Self {
-            conn: Mutex::new(Self::dial(addr)?),
+            conn: Mutex::new(connection),
+            lifecycle_v1,
+            client_namespace: new_client_namespace(),
+            next_operation: AtomicU64::new(1),
             _server: None,
         })
     }
@@ -150,8 +220,12 @@ impl RemoteStorage {
         let server = EmbeddedServer::spawn(backend)
             .map_err(|err| Error::Storage(format!("remote: embedded server failed: {err}")))?;
         let conn = Self::dial(server.addr())?;
+        let lifecycle_v1 = conn.lifecycle_v1;
         Ok(Self {
             conn: Mutex::new(conn),
+            lifecycle_v1,
+            client_namespace: new_client_namespace(),
+            next_operation: AtomicU64::new(1),
             _server: Some(server),
         })
     }
@@ -160,6 +234,21 @@ impl RemoteStorage {
     fn dial(addr: impl ToSocketAddrs) -> Result<Connection> {
         let stream = TcpStream::connect(addr)
             .map_err(|err| Error::Storage(format!("remote: connect failed: {err}")))?;
+        let peer = stream
+            .peer_addr()
+            .map_err(|err| Error::Storage(format!("remote: peer address failed: {err}")))?;
+        Self::handshake(stream, peer)
+    }
+
+    /// Opens one already-resolved connection and completes the handshake.
+    fn dial_socket(addr: SocketAddr) -> Result<Connection> {
+        let stream = TcpStream::connect(addr)
+            .map_err(|err| Error::Storage(format!("remote: connect failed: {err}")))?;
+        Self::handshake(stream, addr)
+    }
+
+    /// Completes the handshake on an already-connected stream.
+    fn handshake(stream: TcpStream, addr: SocketAddr) -> Result<Connection> {
         let _ = stream.set_nodelay(true);
         // A silent partition must fail a call, not wedge the shared handle
         // forever (FIX C).
@@ -170,6 +259,7 @@ impl RemoteStorage {
             reader.get_ref(),
             &ClientHello {
                 atune_wire: WIRE_VERSION,
+                lifecycle: Some(LifecycleCapability::V2),
             },
         )
         .map_err(|err| Error::Storage(format!("remote: handshake send failed: {err}")))?;
@@ -181,6 +271,9 @@ impl RemoteStorage {
             })?;
         let hello: ServerHello = serde_json::from_slice(&bytes)
             .map_err(|err| Error::Storage(format!("remote: bad handshake response: {err}")))?;
+        if let Some(error) = hello.error {
+            return Err(error.into_error());
+        }
         if !hello.accepted || hello.atune_wire != WIRE_VERSION {
             return Err(Error::Storage(format!(
                 "remote: wire version mismatch (client speaks v{WIRE_VERSION}, server v{})",
@@ -188,17 +281,210 @@ impl RemoteStorage {
             )));
         }
 
+        let lifecycle_v1 = match hello.lifecycle {
+            None => false,
+            Some(capability) if capability.version == crate::remote::wire::LIFECYCLE_VERSION => {
+                true
+            }
+            Some(capability) => {
+                return Err(Error::Incompatible {
+                    param: "remote.lifecycle".to_owned(),
+                    reason: format!(
+                        "server advertised unsupported lifecycle version {}",
+                        capability.version
+                    ),
+                });
+            }
+        };
+
         Ok(Connection {
             reader,
+            addr,
+            lifecycle_v1,
             poisoned: false,
         })
     }
 
     /// Locks the connection and runs one call. A poisoned mutex is recovered
     /// (there are no panics on library paths that could leave it inconsistent).
+    ///
+    /// The two measurements are separate on purpose. One handle serializes
+    /// every call onto one socket, so *waiting for the mutex* and *waiting for
+    /// the server* are different problems with different fixes — a second
+    /// handle versus a faster backend — and a single "how long did the call
+    /// take" number cannot tell an operator which one they have. Both events
+    /// carry the same operation id, so they join back into one call.
     fn call(&self, request: &Request) -> Result<Payload> {
+        let operation = OperationId::next();
+        let queued = Instant::now();
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        conn.call(request)
+        record(
+            Metric::RemoteQueueTime,
+            Outcome::Ok,
+            micros(queued.elapsed()),
+            operation,
+        );
+
+        let started = Instant::now();
+        let result = conn.call(request);
+        record(
+            Metric::RemoteRequestLatency,
+            if result.is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::Failed
+            },
+            micros(started.elapsed()),
+            operation,
+        );
+        result
+    }
+
+    /// Calls one lifecycle request while retaining the same operation id over
+    /// a reconnect. The first call can commit on the server and then lose its
+    /// response; retrying the exact envelope lets the server return its replay
+    /// entry instead of executing the mutation again.
+    fn lifecycle_payload(&self, request: &Request) -> Result<Payload> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = conn.call(request);
+        if first.is_ok() || !conn.poisoned {
+            return first;
+        }
+
+        let address = conn.addr;
+        let mut replacement = match Self::dial_socket(address) {
+            Ok(connection) => connection,
+            Err(error) => {
+                return Err(Error::Storage(format!(
+                    "remote: lifecycle response lost and reconnect failed: {error}"
+                )));
+            }
+        };
+        if !replacement.lifecycle_v1 {
+            *conn = replacement;
+            return Err(Error::Unsupported(
+                "remote trial lifecycle capability was not negotiated after reconnect".to_owned(),
+            ));
+        }
+        let replay = replacement.call(request);
+        *conn = replacement;
+        replay
+    }
+
+    /// Sends one version-one lifecycle operation only after its capability was
+    /// negotiated. A missing capability is explicit `Unsupported`; no raw CRUD
+    /// emulation is attempted.
+    fn lifecycle_call(&self, request: LifecycleV1Request) -> Result<LifecycleV1Response> {
+        self.lifecycle_call_for(request, OperationId::NONE)
+    }
+
+    /// [`lifecycle_call`](Self::lifecycle_call) carrying the caller's
+    /// correlation id, so the server logs the same id the worker's own events
+    /// carry and the two processes' records of one trial can be joined.
+    fn lifecycle_call_for(
+        &self,
+        request: LifecycleV1Request,
+        correlation: OperationId,
+    ) -> Result<LifecycleV1Response> {
+        if !self.lifecycle_v1 {
+            return Err(Error::Unsupported(
+                "remote trial lifecycle capability was not negotiated".to_owned(),
+            ));
+        }
+        let method = request.method();
+        let sequence = self.next_operation.fetch_add(1, Ordering::Relaxed);
+        let request = Request::Lifecycle {
+            envelope: LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {
+                operation_id: LifecycleOperationId::v1(self.client_namespace, sequence),
+                correlation,
+                request,
+            }),
+        };
+        match self.lifecycle_payload(&request)? {
+            Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(response)) => Ok(response),
+            _ => Err(unexpected(method)),
+        }
+    }
+}
+
+/// Paged reads, reassembled so the public
+/// [`Storage`](atune_core::storage::Storage) surface never leaks the wire's
+/// windows.
+impl RemoteStorage {
+    /// Asks for one `sync` page and completes every trial it truncated.
+    fn sync_page(&self, study: StudyId, cursor: Cursor, limit: PageLimit) -> Result<SyncPage> {
+        let Payload::Sync {
+            deltas: chunks,
+            cursor,
+            more,
+        } = self.call(&Request::Sync {
+            study,
+            cursor,
+            limit,
+        })?
+        else {
+            return Err(unexpected("sync"));
+        };
+
+        let mut deltas = Vec::with_capacity(chunks.len());
+        for delta in chunks {
+            deltas.push(TrialDelta::new(
+                delta.seq,
+                self.complete_trial(delta.chunk, limit)?,
+            ));
+        }
+        Ok(SyncPage {
+            deltas,
+            cursor,
+            more,
+        })
+    }
+
+    /// Fills in a chunk's missing intermediates, one bounded frame at a time.
+    ///
+    /// The head is taken from the *last* frame received, so a trial being
+    /// written while it is read comes back as a snapshot at least as new as the
+    /// one that started the walk, with its append-only report prefix — which is
+    /// exactly the latest-state feed `sync` already promises, never a torn mix
+    /// of two heads.
+    fn complete_trial(&self, chunk: TrialChunkRepr, limit: PageLimit) -> Result<FrozenTrial> {
+        if chunk.is_complete() {
+            return Ok(chunk.trial.into());
+        }
+        let trial = chunk.trial_id();
+        debug_assert_eq!(chunk.from, 0, "a walk always starts at the first report");
+        let (_, mut intermediates) = chunk.split();
+
+        loop {
+            let from = intermediates.len() as u64;
+            let Payload::Trial(next) = self.call(&Request::GetTrial { trial, from, limit })? else {
+                return Err(unexpected("get_trial"));
+            };
+            if next.from != from {
+                return Err(Error::Storage(format!(
+                    "remote: trial {trial} chunk resumed at {} instead of {from}",
+                    next.from
+                )));
+            }
+            if next.len() == 0 && !next.is_complete() {
+                // Refuse to spin: a server that cannot advance must say so.
+                return Err(Error::Storage(format!(
+                    "remote: trial {trial} stalled at intermediate {from} of {}",
+                    next.total
+                )));
+            }
+            let complete = next.is_complete();
+            let (head, window) = next.split();
+            intermediates.extend(window);
+            if complete {
+                let mut whole = FrozenTrial::from(head);
+                whole.intermediates = intermediates
+                    .into_iter()
+                    .map(|(step, values)| (step, WireF64::unwrap_all(&values)))
+                    .collect();
+                return Ok(whole);
+            }
+        }
     }
 }
 
@@ -228,6 +514,29 @@ impl Storage for RemoteStorage {
         match self.call(&Request::StudyConfig { study })? {
             Payload::StudyConfig(cfg) => Ok(cfg),
             _ => Err(unexpected("study_config")),
+        }
+    }
+
+    fn study_user_attrs(&self, study: StudyId) -> Result<UserAttrs> {
+        match self.call(&Request::StudyUserAttrs { study })? {
+            Payload::UserAttrs(attrs) => Ok(attrs),
+            _ => Err(unexpected("study_user_attrs")),
+        }
+    }
+
+    fn set_study_user_attr(
+        &self,
+        study: StudyId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        match self.call(&Request::SetStudyUserAttr {
+            study,
+            key: key.to_owned(),
+            value,
+        })? {
+            Payload::Unit => Ok(()),
+            _ => Err(unexpected("set_study_user_attr")),
         }
     }
 
@@ -300,6 +609,22 @@ impl Storage for RemoteStorage {
         }
     }
 
+    fn set_trial_user_attr(
+        &self,
+        trial: TrialId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        match self.call(&Request::SetTrialUserAttr {
+            trial,
+            key: key.to_owned(),
+            value,
+        })? {
+            Payload::Unit => Ok(()),
+            _ => Err(unexpected("set_trial_user_attr")),
+        }
+    }
+
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
         match self.call(&Request::PutState { scope, blob })? {
             Payload::Unit => Ok(()),
@@ -314,19 +639,219 @@ impl Storage for RemoteStorage {
         }
     }
 
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        self.lifecycle_v1
+            .then_some(self as &dyn TrialLifecycleStorage)
+    }
+
+    fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
+        Some(self)
+    }
+
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
-        match self.call(&Request::Sync { study, cursor })? {
-            Payload::Sync { deltas, cursor } => {
-                Ok((deltas.into_iter().map(Into::into).collect(), cursor))
+        let limit = PageLimit::default();
+        let mut deltas: Vec<TrialDelta> = Vec::new();
+        let mut at = cursor;
+        loop {
+            let page = self.sync_page(study, at, limit)?;
+            at = page.cursor;
+            deltas.extend(page.deltas);
+            if !page.more {
+                break;
             }
-            _ => Err(unexpected("sync")),
         }
+
+        // Pages are read one after another, so a trial mutated between two of
+        // them can appear twice. The contract is one latest snapshot per
+        // changed trial, so the later sighting wins and the order stays by
+        // sequence — a full re-read and this walk agree.
+        deltas.sort_unstable_by_key(|delta| delta.seq);
+        let mut latest: BTreeMap<TrialId, usize> = BTreeMap::new();
+        for (index, delta) in deltas.iter().enumerate() {
+            latest.insert(delta.trial.id, index);
+        }
+        if latest.len() != deltas.len() {
+            let mut keep: BTreeSet<usize> = latest.into_values().collect();
+            let mut index = 0;
+            deltas.retain(|_| {
+                let included = keep.remove(&index);
+                index += 1;
+                included
+            });
+        }
+        Ok((deltas, at))
+    }
+
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
+        self.sync_page(
+            study,
+            cursor,
+            PageLimit {
+                max_trials: u32::try_from(max_trials).unwrap_or(u32::MAX),
+                ..PageLimit::default()
+            },
+        )
     }
 
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
-        match self.call(&Request::GetTrial { trial })? {
-            Payload::Trial(trial) => Ok(trial.into()),
+        let limit = PageLimit::default();
+        match self.call(&Request::GetTrial {
+            trial,
+            from: 0,
+            limit,
+        })? {
+            Payload::Trial(chunk) => self.complete_trial(chunk, limit),
             _ => Err(unexpected("get_trial")),
+        }
+    }
+}
+
+impl StudyCatalog for RemoteStorage {
+    fn create_if_empty(&self, cfg: StudyConfig) -> Result<StudyCreateOutcome> {
+        cfg.validate()?;
+        match self.call(&Request::CatalogCreateIfEmpty { cfg })? {
+            Payload::CatalogCreate(outcome) => Ok(outcome.into()),
+            _ => Err(unexpected("catalog_create_if_empty")),
+        }
+    }
+
+    fn list_studies(&self) -> Result<Vec<StudySummary>> {
+        match self.call(&Request::CatalogList)? {
+            Payload::StudySummaries(studies) => Ok(studies),
+            _ => Err(unexpected("catalog_list")),
+        }
+    }
+
+    fn find_by_name(&self, name: &str) -> Result<StudyLoadOutcome> {
+        match self.call(&Request::CatalogFindByName {
+            name: name.to_owned(),
+        })? {
+            Payload::CatalogLoad(outcome) => Ok(outcome.into()),
+            _ => Err(unexpected("catalog_find_by_name")),
+        }
+    }
+}
+
+impl TrialLifecycleStorage for RemoteStorage {
+    fn reserve_and_create_if_budget(
+        &self,
+        request: ReserveAndCreateRequest,
+    ) -> Result<ReservationOutcome> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Reservation(outcome) => Ok(outcome.into()),
+            _ => Err(unexpected("lifecycle.reserve_and_create")),
+        }
+    }
+
+    fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Bool(value) => Ok(value),
+            _ => Err(unexpected("lifecycle.abandon")),
+        }
+    }
+
+    fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+        match self.lifecycle_call(LifecycleV1Request::Observe { trial: trial.get() })? {
+            LifecycleV1Response::Observation(observation) => Ok(observation.into()),
+            _ => Err(unexpected("lifecycle.observe")),
+        }
+    }
+
+    fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::OwnerToken(token) => Ok(token.into()),
+            _ => Err(unexpected("lifecycle.claim")),
+        }
+    }
+
+    fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Observation(observation) => Ok(observation.into()),
+            _ => Err(unexpected("lifecycle.renew")),
+        }
+    }
+
+    fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Bool(value) => Ok(value),
+            _ => Err(unexpected("lifecycle.fail_stale")),
+        }
+    }
+
+    fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(unexpected("lifecycle.fenced_mutate")),
+        }
+    }
+
+    fn terminal(&self, request: TerminalRequest) -> Result<()> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(request.into(), correlation)? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(unexpected("lifecycle.terminal")),
+        }
+    }
+
+    fn terminal_with_intent(
+        &self,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for((request, intent).into(), correlation)? {
+            LifecycleV1Response::OutboxKey(key) => Ok(key.into()),
+            _ => Err(unexpected("lifecycle.terminal_with_intent")),
+        }
+    }
+
+    fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
+        match self.lifecycle_call(request.into())? {
+            LifecycleV1Response::OutboxPhase(phase) => Ok(phase.into()),
+            _ => Err(unexpected("lifecycle.advance_outbox")),
+        }
+    }
+
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
+        match self.lifecycle_call(key.into())? {
+            LifecycleV1Response::Outbox(record) => record.map(TryInto::try_into).transpose(),
+            _ => Err(unexpected("lifecycle.get_outbox")),
+        }
+    }
+
+    fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
+        match self.lifecycle_call(LifecycleV1Request::ListOutbox)? {
+            LifecycleV1Response::Outboxes(records) => {
+                records.into_iter().map(TryInto::try_into).collect()
+            }
+            _ => Err(unexpected("lifecycle.list_outbox")),
+        }
+    }
+
+    fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
+        match self.lifecycle_call(request.into())? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(unexpected("lifecycle.complete_outbox_effect")),
+        }
+    }
+
+    fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
+        match self.lifecycle_call(effect.into())? {
+            LifecycleV1Response::Replacement(outcome) => Ok(outcome.into()),
+            _ => Err(unexpected("lifecycle.create_replacement")),
+        }
+    }
+
+    fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
+        match self.lifecycle_call(request.into())? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(unexpected("lifecycle.put_finalized_state")),
         }
     }
 }

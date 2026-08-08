@@ -27,14 +27,34 @@
 
 #[cfg(any(feature = "conformance", test))]
 pub mod conformance;
+pub mod failover;
 #[cfg(feature = "system")]
 mod journal;
+pub mod lifecycle;
+#[cfg(any(feature = "conformance", test))]
+pub mod lifecycle_conformance;
 mod mem;
+pub mod outbox;
+pub(crate) mod trial_state;
 
+pub use failover::{FailedOver, FailoverPolicy, fail_over_stale};
 #[cfg(feature = "system")]
-pub use journal::{Durability, FailedOver, JournalOptions, JournalStorage};
+pub use journal::{Durability, JournalOptions, JournalStorage};
+pub use lifecycle::{
+    AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
+    FencedMutationRequest, FinalizedStateRequest, LeaseObservation, ParamWrite, RenewRequest,
+    ReservationOutcome, ReserveAndCreateRequest, ReserveOutcome, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+};
 pub use mem::MemStorage;
+pub use outbox::{
+    EffectIntent, FinalizationAdvanceRequest, FinalizationIntent, FinalizationPhase,
+    OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
+    OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, REPLACEMENT_BLOB_KIND,
+    REPLACEMENT_BLOB_VERSION, ReplacementOutcome, ReplacementSpec, replacement_scope,
+};
 
+use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
@@ -83,6 +103,22 @@ impl core::fmt::Display for Cursor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "cursor@{}", self.0)
     }
+}
+
+/// One bounded page of [`Storage::sync_limited`].
+///
+/// `more` is the only thing a caller cannot reconstruct from the deltas: an
+/// exactly-full page and a truncated one look identical otherwise, and the
+/// difference decides whether the caller must come back.
+#[derive(Debug, Clone)]
+pub struct SyncPage {
+    /// The page's deltas, ordered by sequence, one per changed trial.
+    pub deltas: Vec<TrialDelta>,
+    /// The cursor covering exactly [`deltas`](SyncPage::deltas).
+    pub cursor: Cursor,
+    /// Whether the bound cut the page short, so more changes are waiting at
+    /// [`cursor`](SyncPage::cursor).
+    pub more: bool,
 }
 
 /// What a [`StateBlob`] belongs to.
@@ -188,6 +224,135 @@ impl StateBlob {
     pub fn is(&self, kind: &str, version: u32) -> bool {
         self.kind == kind && self.version == version
     }
+
+    /// Rejects replacing this blob with a different kind or schema version.
+    ///
+    /// Lifecycle backends call this while holding their owner/transaction
+    /// fence.  A typed writer may replace the payload, but it must not replace
+    /// an incompatible canonical blob and thereby erase data it cannot read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Incompatible`](crate::error::Error::Incompatible) if the
+    /// replacement has a different kind or schema version.
+    pub fn ensure_schema_compatible(&self, replacement: &Self) -> Result<()> {
+        if self.is(&replacement.kind, replacement.version) {
+            return Ok(());
+        }
+        Err(crate::error::Error::Incompatible {
+            param: format!("state `{}`", replacement.kind),
+            reason: format!(
+                "existing state is `{}` v{}; replacement is `{}` v{}",
+                self.kind, self.version, replacement.kind, replacement.version
+            ),
+        })
+    }
+}
+
+/// The stable identity data exposed by the optional study catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudySummary {
+    /// The storage identity of the study.
+    pub id: StudyId,
+    /// The caller-supplied study name.
+    pub name: String,
+}
+
+impl StudySummary {
+    /// Creates a summary for a study identity and name.
+    #[must_use]
+    pub fn new(id: StudyId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+        }
+    }
+
+    /// The summarized study's storage identity.
+    #[must_use]
+    pub const fn study_id(&self) -> StudyId {
+        self.id
+    }
+
+    /// The summarized study's storage identity.
+    #[must_use]
+    pub const fn id(&self) -> StudyId {
+        self.id
+    }
+
+    /// The summarized study's exact name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The result of an atomic [`StudyCatalog::create_if_empty`] operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudyCreateOutcome {
+    /// The caller created the only study in an empty catalog.
+    Created(StudyId),
+    /// The catalog already contained at least one study and was unchanged.
+    Occupied,
+}
+
+/// The result of resolving a study name through [`StudyCatalog::find_by_name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudyLoadOutcome {
+    /// Exactly one study had the requested name.
+    Loaded(StudyId),
+    /// No study had the requested name.
+    NotFound,
+    /// More than one study had the requested name; no identity was selected.
+    Conflict,
+}
+
+/// Optional storage capability for stable study identity queries.
+///
+/// This capability is deliberately separate from [`Storage`]. The base storage
+/// seam remains a multi-study CRUD interface and keeps its historical behavior;
+/// a backend opts into this trait only when it can provide the catalog
+/// operations as one coherent identity boundary. Callers must obtain it through
+/// [`Storage::study_catalog`] and treat `None` as unsupported rather than
+/// guessing conventional numeric study ids.
+pub trait StudyCatalog: Send + Sync {
+    /// Atomically creates `cfg` only when the catalog has no studies.
+    ///
+    /// The empty check and insertion are one operation. `Occupied` leaves the
+    /// catalog unchanged, including the candidate configuration. Backend
+    /// failures remain `Err`; they are never represented as an outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error if the catalog cannot inspect or
+    /// create the study.
+    fn create_if_empty(&self, cfg: StudyConfig) -> Result<StudyCreateOutcome>;
+
+    /// Lists study identities in deterministic ascending [`StudyId`] order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error if the catalog cannot be read.
+    fn list_studies(&self) -> Result<Vec<StudySummary>>;
+
+    /// Resolves an exact name without selecting arbitrarily among duplicates.
+    ///
+    /// `NotFound` and `Conflict` are normal typed outcomes. Backend failures
+    /// remain `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error if the catalog cannot be read.
+    fn find_by_name(&self, name: &str) -> Result<StudyLoadOutcome>;
+
+    /// Short alias for [`list_studies`](Self::list_studies).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`list_studies`](Self::list_studies).
+    fn list(&self) -> Result<Vec<StudySummary>> {
+        self.list_studies()
+    }
 }
 
 /// The persistence seam.
@@ -232,6 +397,47 @@ pub trait Storage: Send + Sync {
     /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
     /// not exist.
     fn study_config(&self, study: StudyId) -> Result<StudyConfig>;
+
+    /// Returns all user-owned JSON metadata attached to a study.
+    ///
+    /// Old studies read as an empty map. Implementations must return a complete
+    /// snapshot whose keys are deterministic and must never synthesize entries
+    /// in the reserved `atune:` namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`](crate::error::Error::NotFound) if the study
+    /// does not exist, or a backend-specific error if the metadata cannot be
+    /// read. The default implementation returns
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    fn study_user_attrs(&self, _study: StudyId) -> Result<UserAttrs> {
+        Err(crate::error::Error::Unsupported(
+            "study user attributes are not implemented by this storage".into(),
+        ))
+    }
+
+    /// Inserts or replaces one study user attribute.
+    ///
+    /// The entire `atune:` prefix is reserved. Reusing a normal key replaces
+    /// its previous JSON value atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`](crate::error::Error::NotFound) if the study
+    /// does not exist, [`Error::Conflict`](crate::error::Error::Conflict) for
+    /// a reserved key, or a backend-specific error if the value cannot be
+    /// stored. The default implementation returns
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    fn set_study_user_attr(
+        &self,
+        _study: StudyId,
+        _key: &str,
+        _value: serde_json::Value,
+    ) -> Result<()> {
+        Err(crate::error::Error::Unsupported(
+            "study user attributes are not implemented by this storage".into(),
+        ))
+    }
 
     /// Creates a trial, optionally pre-loaded from a template.
     ///
@@ -403,7 +609,7 @@ pub trait Storage: Send + Sync {
     ///   visible through both [`get_trial`](Storage::get_trial) and
     ///   [`sync`](Storage::sync).
     /// - A later call **replaces** the message; it does not append.
-    /// - It produces exactly one delta, like every other trial mutation.
+    /// - It marks the trial changed for the next [`sync`](Storage::sync).
     /// - Recording an error on a finished trial fails with
     ///   [`Error::Conflict`](crate::error::Error::Conflict) — finished trials
     ///   are immutable, and this method is no exception.
@@ -438,6 +644,30 @@ pub trait Storage: Send + Sync {
     /// trial does not exist.
     fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()>;
 
+    /// Inserts or replaces one user-owned JSON attribute on an unfinished
+    /// trial and marks that trial changed for [`sync`](Storage::sync).
+    ///
+    /// Lifecycle-managed trials must use the fenced mutation exposed by
+    /// [`TrialLifecycleStorage`]. The `atune:` prefix is reserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`](crate::error::Error::NotFound) if the trial
+    /// does not exist, [`Error::Conflict`](crate::error::Error::Conflict) for
+    /// a reserved key or a finished trial, or a backend-specific error if the
+    /// value cannot be stored. The default implementation returns
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    fn set_trial_user_attr(
+        &self,
+        _trial: TrialId,
+        _key: &str,
+        _value: serde_json::Value,
+    ) -> Result<()> {
+        Err(crate::error::Error::Unsupported(
+            "trial user attributes are not implemented by this storage".into(),
+        ))
+    }
+
     /// Writes the state blob of `scope`, replacing any previous one.
     ///
     /// # Invariants
@@ -465,6 +695,26 @@ pub trait Storage: Send + Sync {
     /// missing blob is `Ok(None)`, not an error.
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>>;
 
+    /// Returns the backend's atomic trial-lifecycle capability, if available.
+    ///
+    /// This default keeps existing storage implementations source-compatible.
+    /// A caller requiring ownership-safe lifecycle operations must treat
+    /// `None` as [`Error::Unsupported`](crate::error::Error::Unsupported), not
+    /// reconstruct the operations from the raw CRUD methods.
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        None
+    }
+
+    /// Returns the backend's study-catalog capability, if available.
+    ///
+    /// This default keeps existing storage implementations source-compatible.
+    /// A caller requiring catalog identity operations must treat `None` as
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported), not emulate
+    /// lookup by probing guessed [`StudyId`] values.
+    fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
+        None
+    }
+
     /// Returns everything that happened in `study` after `cursor`.
     ///
     /// # Invariants
@@ -481,15 +731,66 @@ pub trait Storage: Send + Sync {
     ///   increments reproduces that full re-read exactly.
     /// - Every delta belongs to the study that was synced: one study's `sync`
     ///   never leaks another's trials, and the sequence numbers are per study.
-    /// - **Every trial mutation produces exactly one delta** — `create_trial`,
-    ///   `try_transition`, `write_params`, `report`, `set_values`, `set_error`
-    ///   and `heartbeat` alike — carrying that trial's state after the change.
+    /// - The result contains **one latest complete snapshot per trial changed**
+    ///   after `cursor`. Several mutations to one trial before a reader syncs
+    ///   are deliberately coalesced; this is a latest-state feed, not mutation
+    ///   history. A trial's delta sequence is the position of its latest
+    ///   included mutation, so gaps between returned sequence numbers are
+    ///   expected.
     ///
     /// # Errors
     ///
     /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
     /// not exist.
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)>;
+
+    /// [`sync`](Storage::sync), bounded to at most `max_trials` deltas.
+    ///
+    /// The point is *work*, not convenience: a transport that must put a sync
+    /// result in one bounded buffer cannot ask for a whole dense study first
+    /// and trim afterwards. A backend that can stop reading early overrides
+    /// this; the default below is correct but reads everything, so it bounds
+    /// only what the caller then has to hold.
+    ///
+    /// # Invariants
+    ///
+    /// - Every [`sync`](Storage::sync) invariant still holds for the page: the
+    ///   deltas are strictly after `cursor`, in increasing sequence order, one
+    ///   latest complete snapshot per included trial, and
+    ///   [`SyncPage::cursor`] is monotone.
+    /// - `max_trials == 0` means *no bound* and is exactly
+    ///   [`sync`](Storage::sync).
+    /// - [`SyncPage::more`] is `true` only when the bound truncated the page.
+    ///   When it is `false` the page equals a full [`sync`](Storage::sync)
+    ///   from the same cursor.
+    /// - Paging to exhaustion from [`Cursor::BEGIN`] folds to exactly what one
+    ///   unbounded [`sync`](Storage::sync) returns: the cursor of a truncated
+    ///   page covers its last delta and no more, so the next page resumes at
+    ///   the first delta left out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
+    /// not exist.
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
+        let (mut deltas, next) = self.sync(study, cursor)?;
+        if max_trials == 0 || deltas.len() <= max_trials {
+            return Ok(SyncPage {
+                deltas,
+                cursor: next,
+                more: false,
+            });
+        }
+        deltas.truncate(max_trials);
+        // Cover exactly the deltas handed out: the caller's next page must
+        // start at the first one left behind.
+        let page = deltas.last().map_or(cursor, |delta| Cursor::new(delta.seq));
+        Ok(SyncPage {
+            deltas,
+            cursor: page,
+            more: true,
+        })
+    }
 
     /// Reads one trial's snapshot.
     ///

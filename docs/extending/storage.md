@@ -12,11 +12,13 @@ a factory, and you can run it before you have written a single test of your own.
 
 ## What you are signing up to
 
-Thirteen methods, and a contract with four load-bearing promises: trial numbers
-are contiguous and race-safe; a study's configuration comes back exactly as it
-went in; every state change has exactly one winner; a finished trial is
-immutable. Reads are incremental through a cursor, and side-channel state is a
-typed, versioned blob rather than a junk drawer.
+The base CRUD/read-model methods and a contract with four load-bearing promises:
+trial numbers are contiguous and race-safe; a study's configuration comes back
+exactly as it went in; every state change has exactly one winner; a finished
+trial is immutable. Reads are incremental through a cursor, and side-channel
+state is a typed, versioned blob rather than a junk drawer. Atomic lifecycle and
+study-catalog behavior are opt-in capabilities, so a backend can implement the
+base seam without pretending it can safely provide either.
 
 [Storage](../concepts/storage.md) explains all of that from the user's side, and
 it is worth reading first — this page assumes it. One property is worth repeating
@@ -49,7 +51,7 @@ resolve. The facade's own SQLite suite names `atune_core` for that reason.
 another's state.
 
 **It gives you one test per invariant.**
-`atune_core::storage_conformance_tests!(factory)` expands to twenty-six `#[test]`
+`atune_core::storage_conformance_tests!(factory)` expands to thirty-two `#[test]`
 functions, each named after the invariant it pins. Put the call in its own module — the macro defines items with fixed names.
 A single-test variant, `run_all`, exists for a smoke check.
 
@@ -73,26 +75,28 @@ subtly lossy translation layer would break.
 
 ## The concurrent checks, and how to know they ran
 
-Three checks spawn threads — race-free trial numbering, exactly-one-winner
-transitions, and interleaved writers under a sync cursor. They use barriers rather
-than sleeps, so they are deterministic and fast, and they exist unconditionally so
-that the macro's expansion never depends on your crate's feature set.
+Four checks spawn threads — atomic empty-catalog creation when that capability
+exists, race-free trial numbering, exactly-one-winner transitions, and
+interleaved writers under a sync cursor. They use barriers rather than sleeps,
+so they are deterministic and fast, and they exist unconditionally so that the
+macro's expansion never depends on your crate's feature set.
 
 Their bodies compile only where there are threads to race with. On `wasm32`, or in
 a `--no-default-features` build, they become no-ops. `runs_concurrent_checks()`
 reports which build you are in, and the honest use of it is an assertion in
-whichever build you consider your release gate. Twenty-six tests still pass in a
-build where three of them assert nothing, and that is worse than a failure,
+whichever build you consider your release gate. Thirty-two tests still pass in a
+build where the concurrent checks assert nothing, and that is worse than a failure,
 because it looks like success.
 
 ## What the suite deliberately does not check
 
 Durability, cross-process visibility and crash recovery. None of the three is
 expressible through the trait, and each is backend-specific — the journal backend
-brings its own tests for exactly this reason, and yours should too. The suite also
-does not require unique study names, because the trait does not: there is no lookup
-by name, and consumers such as the CLI adopt their own convention of one study per
-file.
+brings its own tests for exactly this reason, and yours should too. The suite
+also does not require unique study names. If the backend opts into
+`StudyCatalog`, it must return a typed conflict for duplicates and atomically
+create into an empty catalog; consumers such as the CLI can then enforce their
+own one-study-per-file convention without guessing an ID.
 
 ## How a user reaches your backend
 

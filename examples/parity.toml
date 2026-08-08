@@ -50,16 +50,11 @@ rust = "multiobjective"
 python = "multiobjective.py"
 compare = "parity-block"
 
-# `resume` is unpaired for a different reason than `custom_sampler` below, and
-# the difference matters enough to state: this one is a **gap**, not a nature.
-# Reopening a study needs `open_storage(path)` followed by `builder().load(id)`,
-# and the Python binding exposes neither — `create_study` is its only entry point
-# and always creates, so two runs against one journal file produce two studies
-# (`"study":0` then `"study":1`, trial numbering restarting) rather than a resume.
-# Give the binding a `load_study` and this becomes a `[[pair]]`.
-[[unpaired]]
+[[pair]]
+name = "resume"
 rust = "resume"
-reason = "the Python binding has no load_study, so a resume has no Python arm to compare against — a gap in the binding, not a property of the example"
+python = "resume.py"
+compare = "parity-block"
 
 # `custom_sampler` is Rust by nature, which is the third thing this file records:
 # not "paired" and not "broken", but *one-language on purpose*. `atune.samplers`
@@ -68,6 +63,16 @@ reason = "the Python binding has no load_study, so a resume has no Python arm to
 # never will be. The site labels the example unpaired rather than implying
 # coverage, and `cargo dev run-examples` still runs it — an unpaired example is
 # exempt from the *comparison*, not from being executed.
+# `migrate` is the mirror image of `custom_sampler`: Python by nature. It is the
+# executable half of `docs/howto/migrate-from-optuna.md` — every name that page says
+# is accepted is called there, and every trap it warns about is reproduced there — so
+# what it demonstrates is one Python API's relationship to *another Python library's*
+# API. A Rust arm could not make the same statement, and a parity comparison between
+# the two would be comparing a claim against nothing.
+[[unpaired]]
+python = "migrate.py"
+reason = "the Optuna source-level mapping is a statement about the Python surface; there is no Rust arm for it to agree with"
+
 [[unpaired]]
 rust = "custom_sampler"
 reason = "implementing the Sampler trait is a Rust-only exercise: the Python bindings expose sampler handles, not the trait"

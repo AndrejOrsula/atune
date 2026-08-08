@@ -270,6 +270,10 @@ impl MedianPruner {
 }
 
 impl Scheduler for MedianPruner {
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        super::FanReportMode::AlignedAggregate
+    }
+
     /// Prunes a trial worse than the percentile at its current step; see the
     /// [type docs](MedianPruner).
     ///

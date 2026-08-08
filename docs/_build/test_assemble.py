@@ -140,7 +140,11 @@ def test_the_optional_path_never_logs_at_warning(monkeypatch, artefacts, caplog)
     with caplog.at_level(logging.INFO):
         assemble.on_post_build(_config(site))
 
-    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ] == []
     assert any("not assembled" in record.getMessage() for record in caplog.records)
 
 
@@ -173,7 +177,9 @@ def test_an_empty_artefact_fails_the_build_when_it_is_required(monkeypatch, arte
     assert "is an empty file" in message
 
 
-def test_an_artefact_of_the_wrong_kind_is_reported_rather_than_thrown(monkeypatch, artefacts):
+def test_an_artefact_of_the_wrong_kind_is_reported_rather_than_thrown(
+    monkeypatch, artefacts
+):
     """A tree variable pointing at a file used to abort with a raw OS error.
 
     `NotADirectoryError: [Errno 20]` names neither the artefact nor the variable,
@@ -208,7 +214,9 @@ def test_only_the_literal_1_makes_the_artefacts_required(monkeypatch, artefacts)
     assert not (site / "api").exists()
 
 
-def test_the_bench_default_resolves_from_the_repository_not_the_caller(monkeypatch, artefacts, tmp_path):
+def test_the_bench_default_resolves_from_the_repository_not_the_caller(
+    monkeypatch, artefacts, tmp_path
+):
     """The one artefact with a default, and the default is the committed page.
 
     It was a bare relative path, so it resolved against whatever directory the
@@ -227,9 +235,12 @@ def test_the_bench_default_resolves_from_the_repository_not_the_caller(monkeypat
 
     published = site / "bench" / "index.html"
     assert published.is_file()
-    assert published.stat().st_size == (
-        assemble.REPO_ROOT / "crates" / "atune_bench" / "bench" / "benchmark.html"
-    ).stat().st_size
+    assert (
+        published.stat().st_size
+        == (assemble.REPO_ROOT / "crates" / "atune_bench" / "bench" / "benchmark.html")
+        .stat()
+        .st_size
+    )
 
 
 def test_a_missing_artefact_fails_the_build_when_it_is_required(monkeypatch, artefacts):

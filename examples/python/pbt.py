@@ -133,8 +133,10 @@ def objective(trial: atune.Trial) -> float:
             # Checkpoint *before* reporting: `report` is the scheduler's decision
             # point, and a fork decided there copies the reference recorded here.
             trial.record_checkpoint(step, repr(loss))
-            trial.report(step, loss)
+            trial.report(loss, step)
     return loss
+
+
 # --8<-- [end:objective]
 
 
@@ -162,6 +164,8 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
     params = best.params
     for name in sorted(params):
         print(f"best.param.{name}: {params[name]!r}")
+
+
 # --8<-- [end:parity]
 
 

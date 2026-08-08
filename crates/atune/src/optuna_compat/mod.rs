@@ -41,7 +41,7 @@
 //! `JournalFileBackend` frames it. The whole study is:
 //!
 //! 1. one `CREATE_STUDY` op (op code 0) carrying the study name and directions;
-//! 2. a handful of `SET_STUDY_USER_ATTR` ops (op code 2) recording provenance
+//! 2. `SET_STUDY_USER_ATTR` ops (op code 2) preserving user JSON plus provenance
 //!    (the atune seed, resource unit, metric names and — if the study fans —
 //!    its multi-seed protocol);
 //! 3. one `CREATE_TRIAL` op (op code 4) per trial, in trial-number order,
@@ -87,7 +87,8 @@
 //! **Directions** map straight across (`Minimize→MINIMIZE`, `Maximize→MAXIMIZE`),
 //! single- or multi-objective.
 //!
-//! **Typed side-tables flatten into `user_attrs`.** atune records data Optuna's
+//! **User metadata and typed side-tables share `user_attrs`.** User-owned JSON
+//! is preserved under its original keys. atune records data Optuna's
 //! model has no field for; the export flattens it into a trial's Optuna
 //! `user_attrs` under `atune:`-prefixed keys:
 //!
@@ -125,6 +126,7 @@ use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol};
 use atune_core::study::{Study, StudyConfig};
 use atune_core::trial::FrozenTrial;
+use atune_core::{UserAttrs, validate_user_attr_key};
 
 use datetime::millis_to_iso8601;
 use json::Json;
@@ -186,6 +188,7 @@ impl<'a> ExportTrial<'a> {
 /// [`Error::NotFound`] if the study or a trial vanished mid-export.
 pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
     let config = study.config();
+    let user_attrs = study.user_attrs()?;
     let view = study.view()?;
 
     // `all()` is already ordered by trial number; collect owned snapshots so the
@@ -202,7 +205,7 @@ pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
         .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
         .collect();
 
-    write_journal(writer, config, &exports)
+    write_journal_with_attrs(writer, config, &user_attrs, &exports)
         .map_err(|err| Error::Storage(format!("optuna export write failed: {err}")))
 }
 
@@ -222,12 +225,32 @@ pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
 ///
 /// Propagates any [`io::Error`] from `writer`.
 pub fn write_journal<W: Write>(
-    mut writer: W,
+    writer: W,
     config: &StudyConfig,
     trials: &[ExportTrial<'_>],
 ) -> io::Result<()> {
+    write_journal_with_attrs(writer, config, &UserAttrs::new(), trials)
+}
+
+/// Writes an Optuna journal while preserving user-owned study attributes.
+///
+/// Keys in the generated `atune:` namespace are rejected before any bytes are
+/// written. Trial attributes are read from each [`FrozenTrial`].
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] for a reserved user-attribute key,
+/// or propagates an [`io::Error`] from `writer`.
+pub fn write_journal_with_attrs<W: Write>(
+    mut writer: W,
+    config: &StudyConfig,
+    user_attrs: &UserAttrs,
+    trials: &[ExportTrial<'_>],
+) -> io::Result<()> {
+    validate_export_attrs(user_attrs, trials)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     write_line(&mut writer, &create_study_op(config))?;
-    for (key, value) in study_user_attrs(config) {
+    for (key, value) in study_user_attrs(config, user_attrs) {
         write_line(&mut writer, &study_user_attr_op(&key, value))?;
     }
     for export in trials {
@@ -269,8 +292,12 @@ fn study_user_attr_op(key: &str, value: Json) -> Json {
 }
 
 /// The study-level provenance attrs, as `(key, value)` pairs.
-fn study_user_attrs(config: &StudyConfig) -> Vec<(String, Json)> {
-    let mut attrs = vec![
+fn study_user_attrs(config: &StudyConfig, user_attrs: &UserAttrs) -> Vec<(String, Json)> {
+    let mut attrs = user_attrs
+        .iter()
+        .map(|(key, value)| (key.clone(), serde_value_to_json(value)))
+        .collect::<Vec<_>>();
+    attrs.extend([
         (
             "atune:exported_by".into(),
             Json::Str("atune optuna-compat".into()),
@@ -282,7 +309,7 @@ fn study_user_attrs(config: &StudyConfig) -> Vec<(String, Json)> {
             "atune:resource_unit".into(),
             Json::Str(config.resource_unit().label().into()),
         ),
-    ];
+    ]);
     if let Some(names) = config.metric_names() {
         let names = names.iter().map(|name| Json::Str(name.clone())).collect();
         attrs.push(("atune:metric_names".into(), Json::Array(names)));
@@ -386,12 +413,17 @@ fn intermediate_values(intermediates: &[(u64, Vec<f64>)]) -> Vec<(String, Json)>
 /// A trial's `user_attrs`: the typed side-tables Optuna's model has no field for.
 fn trial_user_attrs(config: &StudyConfig, export: &ExportTrial<'_>) -> Vec<(String, Json)> {
     let trial = export.trial;
-    let mut attrs = vec![(
+    let mut attrs = trial
+        .user_attrs
+        .iter()
+        .map(|(key, value)| (key.clone(), serde_value_to_json(value)))
+        .collect::<Vec<_>>();
+    attrs.push((
         // atune's storage-global id (distinct from the per-study number Optuna
         // uses as its own trial id), for cross-referencing the source journal.
         "atune:trial_id".into(),
         Json::Str(trial.id.get().to_string()),
-    )];
+    ));
 
     if let Some(error) = &trial.error {
         attrs.push(("atune:error".into(), Json::Str(error.clone())));
@@ -422,6 +454,52 @@ fn trial_user_attrs(config: &StudyConfig, export: &ExportTrial<'_>) -> Vec<(Stri
         attrs.push(("atune:test_replicates".into(), replicates_json(test)));
     }
     attrs
+}
+
+/// Validates the user namespace before an export mutates its destination.
+fn validate_export_attrs(user_attrs: &UserAttrs, trials: &[ExportTrial<'_>]) -> Result<()> {
+    for key in user_attrs.keys() {
+        validate_user_attr_key(key)?;
+    }
+    for export in trials {
+        for key in export.trial.user_attrs.keys() {
+            validate_user_attr_key(key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Converts portable serde JSON into the insertion-ordered export representation.
+fn serde_value_to_json(value: &serde_json::Value) -> Json {
+    match value {
+        serde_json::Value::Null => Json::Null,
+        serde_json::Value::Bool(value) => Json::Bool(*value),
+        serde_json::Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                Json::Int(value)
+            } else if let Some(value) = value.as_u64() {
+                Json::UInt(value)
+            } else {
+                // This workspace does not enable serde_json's arbitrary-
+                // precision feature. A Number that is neither i64 nor u64 is
+                // therefore constructed from a finite f64 and must expose it.
+                let Some(value) = value.as_f64() else {
+                    unreachable!("finite serde_json number has no f64 representation")
+                };
+                Json::Float(value)
+            }
+        }
+        serde_json::Value::String(value) => Json::Str(value.clone()),
+        serde_json::Value::Array(values) => {
+            Json::Array(values.iter().map(serde_value_to_json).collect())
+        }
+        serde_json::Value::Object(values) => Json::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), serde_value_to_json(value)))
+                .collect(),
+        ),
+    }
 }
 
 /// A fan of replicates as a JSON array of `{replicate, seed, values[, intermediates]}`.
@@ -518,7 +596,8 @@ fn aggregate_label(aggregate: Aggregate) -> String {
     reason = "tests may panic and compare exact constants"
 )]
 mod tests {
-    use super::{EXPORT_WORKER_ID, ExportTrial, write_journal};
+    use super::{EXPORT_WORKER_ID, ExportTrial, write_journal, write_journal_with_attrs};
+    use atune_core::UserAttrs;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::seed_protocol::{ReplicateFan, ReplicateResult};
     use atune_core::space::{Assignment, CatChoices, Distribution, ParamValue};
@@ -716,5 +795,69 @@ mod tests {
         assert_eq!(creates.len(), 2);
         assert_eq!(creates[0]["user_attrs"]["atune:trial_id"], "100");
         assert_eq!(creates[1]["user_attrs"]["atune:trial_id"], "101");
+    }
+
+    #[test]
+    fn user_attrs_round_trip_through_journal_json_without_colliding_with_provenance() {
+        let config = StudyConfig::new("s")
+            .with_directions([Direction::Minimize])
+            .unwrap();
+        let mut study_attrs = UserAttrs::new();
+        study_attrs.insert(
+            "dataset".into(),
+            serde_json::json!({"sha": "abc", "folds": [1, 2, 3]}),
+        );
+        let mut t = trial(0, 100);
+        t.user_attrs.insert(
+            "note".into(),
+            serde_json::json!([true, null, 9_223_372_036_854_775_808_u64]),
+        );
+
+        let mut buf = Vec::new();
+        write_journal_with_attrs(
+            &mut buf,
+            &config,
+            &study_attrs,
+            &[ExportTrial::new(&t, None)],
+        )
+        .unwrap();
+        let ops = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+
+        let dataset = ops
+            .iter()
+            .find_map(|op| op["user_attr"].get("dataset"))
+            .unwrap();
+        assert_eq!(dataset, &study_attrs["dataset"]);
+        assert_eq!(
+            ops.last().unwrap()["user_attrs"]["note"],
+            t.user_attrs["note"]
+        );
+        assert_eq!(ops.last().unwrap()["user_attrs"]["atune:trial_id"], "100");
+    }
+
+    #[test]
+    fn export_rejects_user_attrs_in_the_reserved_atune_namespace() {
+        let config = StudyConfig::new("s");
+        let mut study_attrs = UserAttrs::new();
+        study_attrs.insert("atune:seed".into(), serde_json::json!("spoofed"));
+
+        let error = write_journal_with_attrs(Vec::new(), &config, &study_attrs, &[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let mut t = trial(0, 1);
+        t.user_attrs
+            .insert("atune:error".into(), serde_json::json!("spoofed"));
+        let error = write_journal_with_attrs(
+            Vec::new(),
+            &config,
+            &UserAttrs::new(),
+            &[ExportTrial::new(&t, None)],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

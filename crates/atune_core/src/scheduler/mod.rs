@@ -55,6 +55,7 @@
 //! pruners above are available, as is [`Pbt`], the first fork-capable population scheduler.
 
 mod asha;
+mod forwarding;
 mod freeze_thaw;
 mod hyperband;
 mod median;
@@ -97,6 +98,20 @@ use serde::{Deserialize, Serialize};
 /// See [`SamplerState`](crate::sampler::SamplerState) — same idea, different
 /// [`Scope`](crate::storage::Scope).
 pub type SchedulerState = StateBlob;
+
+/// Scheduler behavior that the scripted CLI can reconstruct exactly in a new
+/// process.
+///
+/// The marker is deliberately narrow. `Unsupported` covers pruning, stateful,
+/// custom, and legacy-ambiguous schedulers; the CLI must never substitute a
+/// [`NopScheduler`] for any of those cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptedSchedulerCapability {
+    /// The scheduler is exactly [`NopScheduler`].
+    Nop,
+    /// The scheduler cannot be reconstructed by scripted `ask`/`tell`.
+    Unsupported,
+}
 
 /// What should happen to a trial that just reported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,11 +168,39 @@ pub enum Command {
     ResumeTrial(TrialId),
 }
 
+/// How a scheduler composes with a multi-seed trial fan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanReportMode {
+    /// Accept one deterministic aggregate after every replicate reported the
+    /// same resource step.
+    AlignedAggregate,
+    /// Fan reports have no defined semantics for this scheduler.
+    Unsupported,
+}
+
 /// Decides the fate of running trials.
 ///
 /// Object-safe and `Send + Sync`: the study holds `Arc<dyn Scheduler>` and
 /// calls it from every worker.
 pub trait Scheduler: Send + Sync {
+    /// Declares whether scripted `ask`/`tell` can recreate this scheduler.
+    ///
+    /// External and custom schedulers fail closed by default. A scheduler may
+    /// opt into the narrow `Nop` marker only when its behavior is exactly the
+    /// built-in [`NopScheduler`]; the marker is persisted with the study at
+    /// creation so a later CLI process can validate it before loading work.
+    fn scripted_capability(&self) -> ScriptedSchedulerCapability {
+        ScriptedSchedulerCapability::Unsupported
+    }
+
+    /// Declares whether this scheduler accepts aligned aggregate fan reports.
+    ///
+    /// The default is fail-closed so an external scheduler cannot silently lose
+    /// every report when a study's fan width is greater than one.
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::Unsupported
+    }
+
     /// Called on every intermediate report.
     ///
     /// `values` is a slice: a multi-objective study reports every objective at
@@ -197,8 +240,8 @@ pub trait Scheduler: Send + Sync {
     /// deliberate and unchanged by this: the *other* trials reachable through
     /// `study` still have an **empty** `replicates` (the [`StudyView`] stays
     /// fan-agnostic so the sampler hot path pays nothing for fans), and
-    /// per-replicate reports are **captured, not streamed** to
-    /// [`on_report`](Scheduler::on_report) during the fan. A between-trials fan
+    /// per-replicate reports are captured and only **aligned aggregate** reports
+    /// are sent to [`on_report`](Scheduler::on_report). A between-trials fan
     /// comparison (this trial's fan against an incumbent's) therefore still
     /// needs the incumbent's fan, read caller-side through
     /// [`Study::trial_fan`](crate::study::Study::trial_fan). For a single-seed
@@ -286,7 +329,10 @@ pub trait Scheduler: Send + Sync {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::{Command, Decision, Scheduler};
+    use super::{
+        AshaPruner, Command, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
+        NopScheduler, Patient, Pbt, Scheduler, WilcoxonPruner,
+    };
     use crate::error::Result;
     use crate::id::{StudyId, TrialId};
     use crate::space::Assignment;
@@ -312,6 +358,7 @@ mod tests {
     #[test]
     fn the_seam_is_object_safe_and_defaults_are_inert() {
         let scheduler: std::sync::Arc<dyn Scheduler> = std::sync::Arc::new(AlwaysContinue);
+        assert_eq!(scheduler.fan_report_mode(), FanReportMode::Unsupported);
         let view = StudyView::new(StudyId::new(0), vec![], None);
         let meta = TrialMeta::new(TrialId::new(1), crate::id::TrialNumber::new(0), 0);
         assert_eq!(
@@ -346,6 +393,23 @@ mod tests {
                 serde_json::json!({}),
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn every_core_builtin_declares_aligned_fan_reports() {
+        let schedulers: Vec<Box<dyn Scheduler>> = vec![
+            Box::new(NopScheduler::new()),
+            Box::new(MedianPruner::new()),
+            Box::new(AshaPruner::new(1, 9, 3).unwrap()),
+            Box::new(HyperbandPruner::new(1, 9, 3).unwrap()),
+            Box::new(WilcoxonPruner::new()),
+            Box::new(Pbt::new(1).unwrap()),
+            Box::new(FreezeThaw::new(1).unwrap()),
+            Box::new(Patient::new(1, std::sync::Arc::new(NopScheduler::new()))),
+        ];
+        for scheduler in schedulers {
+            assert_eq!(scheduler.fan_report_mode(), FanReportMode::AlignedAggregate);
+        }
     }
 
     #[test]

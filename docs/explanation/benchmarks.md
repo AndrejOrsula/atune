@@ -46,8 +46,8 @@ trials per study, 20 repeats, seeds 20260725–20260744, 2840 studies. Run on
 **Reproduce it** — three commands, in order:
 
 1. `cargo install kurobako --version 0.2.10 --locked`
-2. `python3 -m venv .venv && .venv/bin/pip install optuna==4.9.0 kurobako==0.2.1 cmaes scipy`
-3. `BUDGET=100 REPEATS=20 SEED=20260725 PYTHON=$PWD/.venv/bin/python ARTIFACTS=crates/atune_bench/bench crates/atune_bench/bench/run_suite.sh ~/kurobako-out`
+1. `python3 -m venv .venv && .venv/bin/pip install optuna==4.9.0 kurobako==0.2.1 cmaes scipy`
+1. `BUDGET=100 REPEATS=20 SEED=20260725 PYTHON=$PWD/.venv/bin/python ARTIFACTS=crates/atune_bench/bench crates/atune_bench/bench/run_suite.sh ~/kurobako-out`
 
 Every number in this section is the output of that run, quoted from the artifact
 it wrote (`crates/atune_bench/bench/RESULTS.md`). The harness pins each arm's
@@ -158,9 +158,9 @@ re-evaluated at the full budget.
 
 | Problem | `dehb` | `random` | `tpe` |
 |---|---:|---:|---:|
-| sphere 4-D, ladder [1, 3, 9] | 4.1093e-1 (400 evaluations) | 2.8038e0 (160) | 1.1051e-1 (160) |
-| Rastrigin 3-D, ladder [1, 3, 9] | 3.7679e0 (400) | 1.4250e1 (160) | 2.2134e0 (160) |
-| sphere 4-D, ladder [1, 3, 9, 27] | 1.1144e0 (252) | 6.5478e0 (54) | 7.5370e-1 (54) |
+| sphere 4-D, ladder \[1, 3, 9\] | 4.1093e-1 (400 evaluations) | 2.8038e0 (160) | 1.1051e-1 (160) |
+| Rastrigin 3-D, ladder \[1, 3, 9\] | 3.7679e0 (400) | 1.4250e1 (160) | 2.2134e0 (160) |
+| sphere 4-D, ladder \[1, 3, 9, 27\] | 1.1144e0 (252) | 6.5478e0 (54) | 7.5370e-1 (54) |
 
 DEHB loses to full-budget TPE on all three of these surfaces. The other number
 in the same cells is a count rather than a quality: at a matched fidelity budget

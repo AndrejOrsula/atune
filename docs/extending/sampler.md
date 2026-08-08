@@ -13,7 +13,6 @@ every commit by `cargo dev run-examples`, so nothing on this page is a sketch. R
 it yourself with `cargo run -p atune --example custom_sampler`.
 
 !!! note "One tab, not two — implementing the trait is a Rust exercise"
-
     The Python bindings hand out sampler **handles**: `atune.samplers.Tpe()`
     returns an opaque, frozen object wrapping an `Arc<dyn Sampler>` that was
     built in Rust, and there is no route from a Python class back to the trait.
@@ -64,10 +63,8 @@ sampler's taste, and getting any of them wrong produces a sampler that works and
 is not reproducible:
 
 1. **Derive determinism, never store it.** Each trial arrives with a
-   `sampler_seed` that is already a pure function of `(study seed, trial
-   number)`. Mixing it with the parameter *name* through `seed_for_name` — the
-   derivation `Random` uses — makes a value depend on `(study seed, trial number,
-   parameter name)` and on nothing else: not on the worker that ran the trial,
+   `sampler_seed` that is already a pure function of `(study seed, trial number)`. Mixing it with the parameter *name* through `seed_for_name` — the
+   derivation `Random` uses — makes a value depend on `(study seed, trial number, parameter name)` and on nothing else: not on the worker that ran the trial,
    not on the order the space is iterated in, not on which *other* parameters
    exist. **Those are the only two randomness inputs you get**: the trial's own
    seed and the parameter's name, plus the trial *number* as an index. The study
@@ -76,11 +73,11 @@ is not reproducible:
    get there by reading that trial's recorded value back out of the view, which
    costs you the stateless row of the table below. Know which you are building
    before you write it.
-2. **Do not draw sequentially.** A sampler that pulls its values from one
+1. **Do not draw sequentially.** A sampler that pulls its values from one
    per-trial stream changes every parameter's value when the search space gains,
    loses or reorders a parameter, silently invalidating a study's history.
    Per-name derivation is what buys stability under a space edit.
-3. **Sample the unit interval, not the parameter.** All the awkwardness — log
+1. **Sample the unit interval, not the parameter.** All the awkwardness — log
    scaling, step snapping, integer rounding, categorical labels — lives in
    `Distribution::from_unit`, so a sampler produces an `f64` in `[0, 1)` and lets
    the distribution do the rest. It is also why this sampler works unchanged for

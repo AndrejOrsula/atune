@@ -16,15 +16,19 @@
 //! path. Adding a version means appending one entry — never editing an existing
 //! one, because an existing entry has already run on somebody's file.
 
+use super::encode::{to_i64, to_u64};
 use atune_core::error::{Error, Result};
-use rusqlite::{Connection, TransactionBehavior};
+use atune_core::id::{TrialId, WorkerId};
+use atune_core::storage::{FinalizationIntent, OutboxEffect, OutboxEffectKey, OutboxKey};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use serde_json::Value;
 
 /// The schema version this build writes and understands.
 ///
 /// A database stamped with a **higher** version is refused by
 /// [`SqliteStorage::open`](super::SqliteStorage::open) rather than misread; a
 /// lower one is migrated forward in place.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Version 1 — the initial schema.
 ///
@@ -157,11 +161,437 @@ JOIN study s ON s.id = t.study
 LEFT JOIN trial_value v ON v.trial = t.id AND v.idx = 0;
 ";
 
+/// Version 2 — private trial-lifecycle ownership metadata.
+///
+/// A row exists only for a trial created through the lifecycle capability.
+/// Raw CRUD trials therefore remain raw, while the owner, epoch and heartbeat
+/// sequence never reuse the public `trial` columns.  `owner IS NULL` means the
+/// lifecycle trial is currently unowned (waiting, paused, or terminal).
+const V2: &str = r"
+CREATE TABLE trial_lifecycle (
+    trial         INTEGER NOT NULL PRIMARY KEY REFERENCES trial(id),
+    owner         INTEGER,
+    epoch         INTEGER NOT NULL,
+    heartbeat_seq INTEGER NOT NULL
+) STRICT;
+";
+
+/// Version 3 — private study-lifecycle metadata.
+///
+/// The constraint arity is a study invariant, not a property of one trial.
+/// Keeping it in its own table makes the addition explicit and leaves the v1
+/// study columns with their original meanings.
+const V3: &str = r"
+CREATE TABLE study_lifecycle (
+    study            INTEGER NOT NULL PRIMARY KEY REFERENCES study(id),
+    constraint_arity INTEGER NOT NULL
+) STRICT;
+";
+
+/// Version 4 — durable terminal-finalization outbox state.
+///
+/// The complete intent and replay cursor live in one row so a phase advance,
+/// callback seam-state replacement and newly discovered effects commit
+/// together. Replacement creation has a second table because the effect key
+/// must remain an idempotency key even after the caller crashes between trial
+/// creation and receiving the result.
+const V4: &str = r"
+CREATE TABLE outbox (
+    trial             INTEGER NOT NULL REFERENCES trial(id),
+    epoch             INTEGER NOT NULL,
+    phase             TEXT    NOT NULL,
+    terminal          TEXT    NOT NULL,
+    intent            TEXT    NOT NULL,
+    completed_effects TEXT    NOT NULL,
+    PRIMARY KEY (trial, epoch)
+) STRICT;
+
+CREATE TABLE outbox_replacement (
+    trial             INTEGER NOT NULL,
+    epoch             INTEGER NOT NULL,
+    effect            INTEGER NOT NULL,
+    replacement_trial INTEGER NOT NULL REFERENCES trial(id),
+    PRIMARY KEY (trial, epoch, effect),
+    FOREIGN KEY (trial, epoch) REFERENCES outbox(trial, epoch)
+) STRICT;
+
+CREATE INDEX outbox_by_phase ON outbox (phase, trial, epoch);
+";
+
+/// Version 5 — staging for the exact terminal owner identity.
+///
+/// The column is nullable only in this staging schema. It is deliberately not
+/// backfilled from `trial.worker`: that column is mutable current-trial state,
+/// not proof of the worker that owns an older terminal epoch. V6 either copies
+/// an explicit worker or rejects the legacy row.
+const V5: &str = r"
+ALTER TABLE outbox ADD COLUMN worker INTEGER;
+";
+
+/// Version 6 — exact terminal owner identity on outbox and replacement rows.
+///
+/// V4/V5 keyed both tables by `(trial, epoch)`, which is narrower than the
+/// core identity. Rebuild both tables so the worker is non-null and part of
+/// every primary key, foreign key and lookup index. Legacy rows are copied
+/// only when their worker is already explicit. A worker-less replacement is
+/// accepted only when its old `(trial, epoch)` parent has exactly one owner;
+/// missing or multiple parents fail the transaction instead of being guessed.
+/// Before these statements run, [`normalize_v5_completed_effects`] rewrites
+/// legacy nested effect keys with an omitted worker to that explicit row owner
+/// and rejects every conflicting or malformed nested identity.
+const V6: &str = r"
+DROP INDEX IF EXISTS outbox_by_phase;
+
+ALTER TABLE outbox_replacement RENAME TO outbox_replacement_legacy;
+ALTER TABLE outbox RENAME TO outbox_legacy;
+
+CREATE TABLE outbox (
+    trial             INTEGER NOT NULL REFERENCES trial(id),
+    worker            INTEGER NOT NULL,
+    epoch             INTEGER NOT NULL,
+    phase             TEXT    NOT NULL,
+    terminal          TEXT    NOT NULL,
+    intent            TEXT    NOT NULL,
+    completed_effects TEXT    NOT NULL,
+    PRIMARY KEY (trial, worker, epoch)
+) STRICT;
+
+CREATE TABLE outbox_replacement (
+    trial             INTEGER NOT NULL,
+    worker            INTEGER NOT NULL,
+    epoch             INTEGER NOT NULL,
+    effect            INTEGER NOT NULL,
+    replacement_trial INTEGER NOT NULL REFERENCES trial(id),
+    PRIMARY KEY (trial, worker, epoch, effect),
+    FOREIGN KEY (trial, worker, epoch)
+        REFERENCES outbox(trial, worker, epoch)
+) STRICT;
+
+-- A NULL worker is not ownership evidence. Use a named check so the
+-- migration error identifies the rejected legacy condition.
+CREATE TABLE outbox_legacy_owner_check (
+    trial  INTEGER NOT NULL,
+    worker INTEGER
+        CONSTRAINT legacy_outbox_worker_is_present CHECK (worker IS NOT NULL)
+) STRICT;
+
+INSERT INTO outbox_legacy_owner_check(trial, worker)
+SELECT trial, worker FROM outbox_legacy;
+
+-- The old replacement key omitted worker. Exactly one old parent is required
+-- before that key can be widened to the new triple identity.
+CREATE TABLE outbox_replacement_legacy_check (
+    trial        INTEGER NOT NULL,
+    epoch        INTEGER NOT NULL,
+    effect       INTEGER NOT NULL,
+    parent_count INTEGER NOT NULL
+        CONSTRAINT legacy_outbox_parent_is_unambiguous CHECK (parent_count = 1)
+) STRICT;
+
+INSERT INTO outbox_replacement_legacy_check(trial, epoch, effect, parent_count)
+SELECT r.trial, r.epoch, r.effect, count(o.trial)
+FROM outbox_replacement_legacy AS r
+LEFT JOIN outbox_legacy AS o
+    ON o.trial = r.trial AND o.epoch = r.epoch
+GROUP BY r.trial, r.epoch, r.effect;
+
+INSERT INTO outbox
+    (trial, worker, epoch, phase, terminal, intent, completed_effects)
+SELECT trial, worker, epoch, phase, terminal, intent, completed_effects
+FROM outbox_legacy;
+
+INSERT INTO outbox_replacement
+    (trial, worker, epoch, effect, replacement_trial)
+SELECT r.trial, o.worker, r.epoch, r.effect, r.replacement_trial
+FROM outbox_replacement_legacy AS r
+JOIN outbox_legacy AS o
+    ON o.trial = r.trial AND o.epoch = r.epoch;
+
+DROP TABLE outbox_replacement_legacy_check;
+DROP TABLE outbox_legacy_owner_check;
+DROP TABLE outbox_replacement_legacy;
+DROP TABLE outbox_legacy;
+
+CREATE INDEX outbox_by_phase ON outbox (phase, trial, worker, epoch);
+";
+
+/// Version 7 — portable study/trial user-attribute maps.
+///
+/// Existing databases receive empty JSON objects. The columns stay non-null so
+/// every reader sees one representation and never has to guess whether NULL
+/// means old data, no attrs, or corruption. The DDL is emitted conditionally by
+/// [`migrate_user_attrs`] because a legacy version stamp can coexist with one
+/// or both columns after an interrupted or previously attempted upgrade.
+const V7: &str = r"
+-- user_attrs columns are added conditionally by migrate_user_attrs.
+";
+
 /// The migration ladder: `(target version, the statements that reach it)`.
 ///
 /// Entry *n* is applied to a database currently at version *n − 1*. Append,
 /// never edit.
-const MIGRATIONS: [(u32, &str); 1] = [(SCHEMA_VERSION, V1)];
+const MIGRATIONS: [(u32, &str); 7] = [
+    (1, V1),
+    (2, V2),
+    (3, V3),
+    (4, V4),
+    (5, V5),
+    (6, V6),
+    (7, V7),
+];
+
+fn legacy_completed_effect_error(key: OutboxKey, detail: impl core::fmt::Display) -> Error {
+    Error::Storage(format!(
+        "sqlite: legacy outbox {}:{}:{} has invalid completed_effects: {detail}",
+        key.trial_id(),
+        key.worker(),
+        key.epoch()
+    ))
+}
+
+fn require_legacy_replacement_row(
+    tx: &Transaction<'_>,
+    key: OutboxKey,
+    index: usize,
+    effect_id: u32,
+) -> Result<()> {
+    let has_ledger_row: i64 = tx
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM outbox_replacement
+                 WHERE trial = ?1 AND epoch = ?2 AND effect = ?3
+             )",
+            rusqlite::params![
+                to_i64(key.trial_id().get()),
+                to_i64(key.epoch()),
+                i64::from(effect_id),
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|err| {
+            legacy_completed_effect_error(
+                key,
+                format!("checking the legacy replacement ledger for entry {index}: {err}"),
+            )
+        })?;
+    if has_ledger_row == 0 {
+        return Err(legacy_completed_effect_error(
+            key,
+            format!(
+                "completed replacement effect {effect_id} has no matching legacy \
+                 outbox_replacement row"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_completed_effects(
+    tx: &Transaction<'_>,
+    key: OutboxKey,
+    intent_text: &str,
+    completed_text: &str,
+) -> Result<String> {
+    let intent: FinalizationIntent = serde_json::from_str(intent_text)
+        .map_err(|err| legacy_completed_effect_error(key, format!("invalid intent: {err}")))?;
+    let value: Value = serde_json::from_str(completed_text)
+        .map_err(|err| legacy_completed_effect_error(key, err))?;
+    let entries = value.as_array().ok_or_else(|| {
+        legacy_completed_effect_error(key, "expected a JSON array of effect keys")
+    })?;
+    let mut normalized = Vec::with_capacity(entries.len());
+
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            legacy_completed_effect_error(key, format!("entry {index} is not an object"))
+        })?;
+        if object.len() != 2 || !object.contains_key("outbox") || !object.contains_key("effect") {
+            return Err(legacy_completed_effect_error(
+                key,
+                format!("entry {index} must contain exactly outbox and effect"),
+            ));
+        }
+        let nested_object = object["outbox"].as_object().ok_or_else(|| {
+            legacy_completed_effect_error(key, format!("entry {index} outbox is not an object"))
+        })?;
+        let has_worker = nested_object.contains_key("worker");
+        let expected_fields = if has_worker { 3 } else { 2 };
+        if nested_object.len() != expected_fields
+            || !nested_object.contains_key("trial")
+            || !nested_object.contains_key("epoch")
+        {
+            return Err(legacy_completed_effect_error(
+                key,
+                format!(
+                    "entry {index} outbox must contain exactly trial, epoch, and optional worker"
+                ),
+            ));
+        }
+
+        let legacy: OutboxEffectKey = serde_json::from_value(entry.clone())
+            .map_err(|err| legacy_completed_effect_error(key, format!("entry {index}: {err}")))?;
+        let nested = legacy.outbox();
+        if nested.trial_id() != key.trial_id() || nested.epoch() != key.epoch() {
+            return Err(legacy_completed_effect_error(
+                key,
+                format!(
+                    "entry {index} identifies {}:{} instead of {}:{}",
+                    nested.trial_id(),
+                    nested.epoch(),
+                    key.trial_id(),
+                    key.epoch()
+                ),
+            ));
+        }
+        if has_worker && nested.worker() != key.worker() {
+            return Err(legacy_completed_effect_error(
+                key,
+                format!(
+                    "entry {index} identifies worker {} instead of {}",
+                    nested.worker(),
+                    key.worker()
+                ),
+            ));
+        }
+        let intent_effect = intent
+            .effects
+            .iter()
+            .find(|effect| effect.id() == legacy.effect_id())
+            .ok_or_else(|| {
+                legacy_completed_effect_error(
+                    key,
+                    format!(
+                        "entry {index} effect {} is absent from the finalization intent",
+                        legacy.effect_id()
+                    ),
+                )
+            })?;
+        if matches!(&intent_effect.effect, OutboxEffect::CreateReplacement(_)) {
+            require_legacy_replacement_row(tx, key, index, legacy.effect_id())?;
+        }
+        normalized.push(OutboxEffectKey::new(key, legacy.effect_id()));
+    }
+
+    serde_json::to_string(&normalized)
+        .map_err(|err| legacy_completed_effect_error(key, format!("normalizing keys: {err}")))
+}
+
+/// Canonicalizes V5's nested completed-effect identities before V6 copies the
+/// rows. The nullable SQL worker remains the sole ownership evidence: NULL rows
+/// are left for V6's named ownership check to reject, never inferred from the
+/// mutable trial row.
+fn normalize_v5_completed_effects(tx: &Transaction<'_>) -> Result<()> {
+    let rows = {
+        let mut statement = tx
+            .prepare(
+                "SELECT trial, worker, epoch, intent, completed_effects
+                 FROM outbox ORDER BY trial, worker, epoch",
+            )
+            .map_err(|err| {
+                Error::Storage(format!(
+                    "sqlite: reading V5 outbox rows for completed-effect normalization: {err}"
+                ))
+            })?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|err| {
+                Error::Storage(format!(
+                    "sqlite: selecting V5 outbox rows for completed-effect normalization: {err}"
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| {
+                Error::Storage(format!(
+                    "sqlite: decoding V5 outbox rows for completed-effect normalization: {err}"
+                ))
+            })?
+    };
+
+    let mut updates = Vec::with_capacity(rows.len());
+    for (trial, worker, epoch, intent, completed) in rows {
+        let Some(worker) = worker else {
+            continue;
+        };
+        let key = OutboxKey::new(
+            TrialId::new(to_u64(trial)),
+            WorkerId::new(to_u64(worker)),
+            to_u64(epoch),
+        );
+        updates.push((
+            trial,
+            worker,
+            epoch,
+            normalize_completed_effects(tx, key, &intent, &completed)?,
+        ));
+    }
+
+    for (trial, worker, epoch, completed) in updates {
+        let changed = tx
+            .execute(
+                "UPDATE outbox SET completed_effects = ?1
+                 WHERE trial = ?2 AND worker = ?3 AND epoch = ?4",
+                rusqlite::params![completed, trial, worker, epoch],
+            )
+            .map_err(|err| {
+                Error::Storage(format!(
+                    "sqlite: writing normalized V5 completed-effect keys: {err}"
+                ))
+            })?;
+        if changed != 1 {
+            return Err(Error::Storage(format!(
+                "sqlite: V5 outbox {trial}:{worker}:{epoch} matched {changed} rows while writing \
+                 normalized completed-effect keys"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether one of the fixed schema tables already has `user_attrs`.
+fn table_has_user_attrs(tx: &Transaction<'_>, table: &str) -> Result<bool> {
+    let mut statement = tx
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|err| Error::Storage(format!("sqlite: inspecting {table} columns: {err}")))?;
+    let mut rows = statement
+        .query([])
+        .map_err(|err| Error::Storage(format!("sqlite: reading {table} columns: {err}")))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| Error::Storage(format!("sqlite: reading {table} columns: {err}")))?
+    {
+        let name: String = row
+            .get(1)
+            .map_err(|err| Error::Storage(format!("sqlite: decoding {table} columns: {err}")))?;
+        if name == "user_attrs" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Adds the V7 columns that are absent, preserving columns from a partial or
+/// previously attempted V7 upgrade and defaulting every legacy row to `{}`.
+fn migrate_user_attrs(tx: &Transaction<'_>) -> Result<()> {
+    for table in ["study", "trial"] {
+        if table_has_user_attrs(tx, table)? {
+            continue;
+        }
+        tx.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN user_attrs TEXT NOT NULL DEFAULT '{{}}'"),
+            [],
+        )
+        .map_err(|err| Error::Storage(format!("sqlite: adding user_attrs to {table}: {err}")))?;
+    }
+    Ok(())
+}
 
 /// Reads a connection's schema version.
 ///
@@ -242,6 +672,20 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     for (target, statements) in MIGRATIONS {
         if target <= found {
             continue;
+        }
+        if target == 6 {
+            normalize_v5_completed_effects(&tx).map_err(|err| {
+                Error::Storage(format!(
+                    "sqlite: migrating the schema to version {target}: {err}"
+                ))
+            })?;
+        }
+        if target == 7 {
+            migrate_user_attrs(&tx).map_err(|err| {
+                Error::Storage(format!(
+                    "sqlite: migrating the schema to version {target}: {err}"
+                ))
+            })?;
         }
         // The version bump rides inside the same transaction, so an interrupted
         // upgrade never leaves a half-built schema claiming to be finished.

@@ -20,9 +20,9 @@ you are reading; the script being tuned is included from that same directory. If
 the CLI's output stopped matching this page, the build would fail rather than the
 page going quietly stale.
 
---8<-- "examples/cli/tune_a_script.md"
+--8\<-- "examples/cli/tune_a_script.md"
 
---8<-- "examples/cli/ask_tell_handshake.md"
+--8\<-- "examples/cli/ask_tell_handshake.md"
 
 ## Where to go next
 

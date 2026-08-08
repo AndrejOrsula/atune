@@ -220,16 +220,6 @@ impl FreezeThawReport {
     pub fn outcome(&self, number: u64) -> Option<&TrialOutcome> {
         self.outcomes.iter().find(|o| o.number == number)
     }
-
-    /// The numbers of every trial carrying `label`, ascending.
-    #[must_use]
-    pub fn numbers_with_label(&self, label: &str) -> Vec<u64> {
-        self.outcomes
-            .iter()
-            .filter(|o| o.label == label)
-            .map(|o| o.number)
-            .collect()
-    }
 }
 
 /// Runs `scheduler` over `curves` and records the exact freeze/thaw behaviour.

@@ -17,7 +17,7 @@ were handed this morning belongs to a trial that is still open this afternoon.
 
 ```console
 $ atune ask --study demo.atj --seed 11 kp 'uniform(0.05, 1.0)'
-0.36502015840994845
+0.3650201584099485
 
 ```
 
@@ -32,14 +32,15 @@ $ atune ask --study demo.atj ki 'loguniform(1e-4, 1e-1)'
 
 ```
 
-The two calls found each other through a session pointer — a one-line file named
-after the journal, `demo.atj.session` — so no environment plumbing is needed for
-the common case of one worker working through one study:
+The two calls found each other through a session pointer — an atomic versioned
+record named after the journal, `demo.atj.session` — so no environment plumbing
+is needed for the common case of one worker working through one study. It holds
+the exact storage, study, trial, worker, owner epoch, and sampler identity:
 
 ```console
 $ atune trials --study demo.atj
     #  state      objective       params
-    0  running    —               ki=0.00011756568922611931, kp=0.36502015840994845
+    0  running    —               ki=0.00011756568922611931, kp=0.3650201584099485
 
 ```
 
@@ -80,41 +81,42 @@ study seeded with `11` — not because of when it ran, or on which machine, or i
 what order relative to any other worker.
 
 `--sampler tpe` works here too, and reads the study's finished trials the way
-`atune run` does. What this path does *not* do is run a sampler's or a scheduler's
-end-of-trial callback: that is invisible for the samplers whose state lives in the
-study, and it is why pruning is not part of the handshake. A scheduler that stops
-a trial early needs the trial's intermediate values as they arrive, which means
-`atune run` or the library.
+`atune run` does. `tell` runs the same sampler/scheduler terminal callbacks and
+durable finalization outbox as the library. The scripted CLI exposes only its
+stateless samplers and no report-driven scheduler; stateful or pruning
+composition uses `atune run` or the library rather than silently losing state.
 
-### `ATUNE_TRIAL`, when several workers share a study
+### Several workers
 
 The session pointer is one per study file: it is a convenience for one worker at
-a time, not a coordination protocol. Workers that run *concurrently* each name
-their own trial in the environment instead, and `ATUNE_TRIAL` wins over the
-pointer whenever both are present:
+a time, not a concurrent worker allocator. Use `atune run --parallel …` or the
+library for concurrent workers. Each child of `atune run` inherits a complete
+fenced handoff (`ATUNE_STUDY`, `ATUNE_TRIAL`, `ATUNE_TRIAL_WORKER`,
+`ATUNE_TRIAL_EPOCH`, and `ATUNE_SAMPLER`), so nested `ask`/`tell` can mutate only
+that exact owner epoch. A numeric `ATUNE_TRIAL` alone is deliberately refused.
+
+For this standalone second trial, the durable pointer is still the owner:
 
 ```console
-$ ATUNE_TRIAL=1 atune tell --study demo.atj 0.98
+$ atune tell --study demo.atj 0.98
 atune tell: trial#1 = 0.98
 
 ```
 
-This is the same variable that `atune run` exports into every child it spawns,
-alongside `ATUNE_TRIAL_NUMBER` and `ATUNE_SEED` — so a script written for the
-handshake can also be driven by `atune run` without changing a line, and a child
-that wants the sampled values from the environment rather than from its argument
-list can ask `run` for them with `--export-params`.
+`atune run` also exports `ATUNE_TRIAL_NUMBER` and `ATUNE_SEED`. A child that
+wants sampled values from the environment rather than its argument list can ask
+`run` for them with `--export-params`.
 
 ### When there is no trial to tell
 
 Telling twice is the mistake this shape invites, and it is refused rather than
 recorded against whatever trial happens to be open. There is no session pointer
-any more — the `tell` above consumed it — and no `ATUNE_TRIAL`:
+any more — the `tell` above consumed it — and no complete inherited handoff:
 
 ```console
 $ atune tell --study demo.atj 0.5
 ? 2
-atune: no current trial: run `atune ask` first, or set ATUNE_TRIAL to a running trial
+atune: no current trial: run `atune ask` first or inherit its complete owner handoff
 
 ```
 
@@ -127,7 +129,7 @@ one:
 ```console
 $ atune trials --study demo.atj
     #  state      objective       params
-    0  complete   1.31            ki=0.00011756568922611931, kp=0.36502015840994845
+    0  complete   1.31            ki=0.00011756568922611931, kp=0.3650201584099485
     1  complete   0.98            ki=0.022329069579134688, kp=0.8369260734175626
 
 ```

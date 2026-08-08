@@ -66,12 +66,15 @@ history — a patience counter, a paired test, a curve fit — keeps that bookke
 itself. The built-ins that need it (`Patient`, `WilcoxonPruner`, `FreezeThaw`) do
 exactly that, behind interior mutability, because the trait hands you `&self`.
 
-**A multi-seed fan is visible at the end, not during.** Per-replicate reports are
-captured rather than streamed, so there is no mid-fan decision. When the trial
-ends, `on_trial_end` receives it with its per-seed fan filled in — but the *other*
-trials reachable through the study view carry an empty fan, deliberately, so the
-sampler hot path pays nothing for a feature it does not use. A comparison against
-an incumbent's fan reads that one caller-side.
+**A multi-seed fan reports only aligned aggregates.** Per-replicate reports are
+captured rather than streamed. After all required replicates finish, equal step
+sets and arities are verified and `on_report` receives one deterministic
+aggregate per step; its decision applies to the whole logical trial. Opt in with
+`fan_report_mode() == FanReportMode::AlignedAggregate`; the default rejects a
+fan before trial creation. When the trial ends, `on_trial_end` receives it with
+its per-seed fan filled in — but the *other* trials reachable through the study
+view carry an empty fan, deliberately. A comparison against an incumbent's fan
+therefore remains caller-side.
 
 ## Registering it
 

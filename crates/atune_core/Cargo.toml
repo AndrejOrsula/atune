@@ -36,14 +36,28 @@ rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 # Unix-only, and only when `system` enables it (see the `system` feature above).
 # The subprocess executor puts each child in its own process group and, on a
-# timeout, SIGKILLs the whole group through `rustix::process::kill_process_group`
-# — a safe wrapper, so `#![forbid(unsafe_code)]` is upheld. Process groups do not
-# exist the same way off Unix, so this is genuinely Unix-scoped OS code.
+# normal exit or timeout, SIGKILLs the whole group through
+# `rustix::process::kill_process_group` — a safe wrapper, so
+# `#![forbid(unsafe_code)]` is upheld. Unix readers also use `event::poll` and a
+# cancellation socket so their threads can be joined rather than detached.
+# Process groups do not exist the same way off Unix, so this is genuinely
+# Unix-scoped OS code.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["event", "std"] }
+
+[dev-dependencies]
+# Tests only: the property/model tests in `tests/property_storage.rs` and
+# `tests/property_journal.rs`. They generate arbitrary *legal* `Storage` call
+# sequences and arbitrary faults (truncations, single-byte corruptions) against
+# the journal's on-disk byte format, which is externally shaped input and
+# therefore the one place in this crate where a hand-written case list is a
+# sample rather than a proof. A dev-dependency adds nothing to the shipped
+# dependency graph.
+proptest.workspace = true
 
 [lints]
 workspace = true

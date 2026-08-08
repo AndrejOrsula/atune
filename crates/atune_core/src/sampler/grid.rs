@@ -277,7 +277,15 @@ impl super::Sampler for Grid {
     ///
     /// [`Error::SpaceExhausted`] once the trial number reaches
     /// [`points`](Grid::points) — the grid search is over, and the study loop
-    /// stops rather than failing the trial.
+    /// stops rather than returning the error to the caller.
+    ///
+    /// The ask that discovers this has **already** created its trial record
+    /// durably, because creation and the lifecycle reservation are one atomic
+    /// step, so the record cannot be withdrawn: it is finished `Failed` with this
+    /// error as its reason. That trailing record is expected, not a fault — it
+    /// carries no parameters, is invisible to samplers and to pending repulsion,
+    /// and is asserted by `space_exhaustion_is_a_normal_stop`. It does count
+    /// against `max_trials`, and a caller listing every trial will see it.
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a
     /// distribution outside the grid is malformed.
     fn sample_relative(

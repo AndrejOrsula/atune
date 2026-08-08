@@ -90,11 +90,9 @@ that matter, all of which were wrong in the first draft and moved the table:
 
 Learned by running it, each one having cost a failed run:
 
-- **Recipes need `--` before the program path**: `kurobako solver --name x
-  command -- /path/to/solver --flag` — without it kurobako's own parser claims
+- **Recipes need `--` before the program path**: `kurobako solver --name x command -- /path/to/solver --flag` — without it kurobako's own parser claims
   the solver's flags.
-- **Multi-value flags swallow subcommands**: `kurobako problem sigopt --dim 3
-  --int 0 1 2 sphere` silently consumes `sphere` as an `--int` value and prints
+- **Multi-value flags swallow subcommands**: `kurobako problem sigopt --dim 3 --int 0 1 2 sphere` silently consumes `sphere` as an `--int` value and prints
   help. Use the `--int=0 --int=1 …` form.
 - **Several evalset functions are defined at one canonical dimension only**, and
   the problem side *asserts* when `--dim` disagrees: Rastrigin is 8, RosenbrockLog

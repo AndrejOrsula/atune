@@ -33,27 +33,32 @@
 //! `params` or `distributions` is the template form; otherwise it is the empty
 //! granular one and is populated by the later `trial_id`-keyed ops.
 //!
-//! # Reconstruction uses the raw [`Storage`](atune_core::storage::Storage) seam
+//! # Reconstruction uses the lifecycle capability
 //!
-//! Import writes through `create_trial` / `write_params` / `report` /
-//! `set_values` / `set_error` / `try_transition` directly — **never** through
-//! `ask`/`tell`, because `ask` re-samples parameters and would discard the ones
-//! the journal recorded. Each trial is created `Waiting`, given its params and
-//! intermediate curve, then walked to its terminal state through the legal
-//! transitions (`Waiting → Running → Complete`/`Pruned`, or `Waiting → Failed`).
+//! Import never assembles a trial from partially successful raw CRUD calls.
+//! It first stages and semantically validates a complete source trial, then
+//! uses [`TrialLifecycleStorage`](atune_core::storage::TrialLifecycleStorage)
+//! to reserve/create, claim with its parameters, write fenced intermediate
+//! reports, and commit the terminal outcome together with its durable outbox
+//! intent. A backend without that capability is rejected as unsupported.
 //!
-//! # What cannot round-trip losslessly (reported, never silently dropped)
+//! # What cannot round-trip losslessly
 //!
-//! Everything skipped is **counted** in the returned [`ImportReport`] with a
-//! human-readable note; import never fails on a lossy entry:
+//! Typed semantic incompatibilities are counted in the returned
+//! [`ImportReport`] with a human-readable note. Malformed source data and
+//! backend failures abort the import; they are never converted into a lossy
+//! success.
+//!
 //! - **Timestamps are import-time.** Optuna's `datetime_start` /
 //!   `datetime_complete` are not settable through the `Storage` seam
 //!   (`create_trial` stamps its own clock), so an imported trial carries the
 //!   time it was imported, not the time Optuna ran it.
-//! - **Optuna `RUNNING`/`WAITING` trials import unfinished** (left `Waiting`
-//!   with their params and any partial curve), and Optuna's paused-as-`RUNNING`
-//!   convention is therefore unrecoverable — atune's own `Paused` was exported
-//!   as `RUNNING` and cannot be told apart from a genuinely running trial.
+//! - **Optuna `RUNNING`/`WAITING` trials import unfinished** (left `Paused`
+//!   with their params and any partial curve). Pausing is the lifecycle-safe
+//!   representation: it never leaves an importer-owned `Running` lease.
+//!   Optuna's paused-as-`RUNNING` convention is therefore unrecoverable —
+//!   atune's own `Paused` was exported as `RUNNING` and cannot be told apart
+//!   from a genuinely running trial.
 //! - **Sampler/scheduler system attrs** (op 3 `SET_STUDY_SYSTEM_ATTR`, op 9
 //!   `SET_TRIAL_SYSTEM_ATTR`, and any template `system_attrs`) are skipped:
 //!   atune keeps that state as typed [`StateBlob`](atune_core::storage::StateBlob)s,
@@ -64,8 +69,10 @@
 //!   and are dropped, as is the multi-seed replicate fan
 //!   (`atune:tune_replicates` / `atune:test_replicates`), which is a per-trial
 //!   state-blob side channel out of scope for this slice.
-//! - **Arbitrary Optuna user attrs** — anything the model has no field for —
-//!   are dropped: atune has no free-form study or trial `user_attrs` table.
+//! - **User attrs** round-trip as portable JSON at study and trial scope.
+//!   `atune:` is reserved for bridge-generated provenance; known keys are
+//!   interpreted as above and unknown reserved keys are reported as semantic
+//!   incompatibilities rather than admitted into user metadata.
 //!
 //! # Non-finite floats
 //!
@@ -79,13 +86,17 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::BufRead;
 
+use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
-use atune_core::id::{StudyId, TrialId};
+use atune_core::id::{StudyId, WorkerId};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage::Storage;
+use atune_core::storage::{
+    AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
+    FinalizationIntent, OutboxAdvanceRequest, OutboxPhase, ReservationOutcome,
+    ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+};
 use atune_core::study::{Direction, ResourceUnit, StudyConfig};
-use atune_core::trial::TrialState;
 use serde_json::Value;
 
 // Optuna `JournalOperation` op codes (verified against Optuna 4.9.0).
@@ -113,12 +124,25 @@ const SENTINEL_NEG_INF: &str = "\"@@atune_nonfinite:-inf@@\"";
 
 /// The outcome of importing an Optuna journal.
 ///
-/// [`studies`](Self::studies) and [`trials`](Self::trials) count what was
-/// written; [`skipped`](Self::skipped_notes) records every entry that could not
-/// be represented, each with its own count. Import is best-effort and total: a
-/// lossy or unknown entry is counted here, never a hard error.
+/// `parsed` counts source trial records that were decoded. `attempted` counts
+/// compatible staged trials for which destination reconstruction began,
+/// `committed` counts durable lifecycle commits, and `incompatible` counts
+/// only entries skipped because a typed [`Error::Incompatible`] was returned.
+/// `failed` counts a non-incompatible reconstruction failure before import
+/// aborts. Backend and malformed-source failures are returned, never converted
+/// into a successful best-effort report.
 #[derive(Debug, Clone, Default)]
 pub struct ImportReport {
+    /// Complete source trial records decoded from the journal.
+    pub parsed: usize,
+    /// Compatible source trials for which destination reconstruction began.
+    pub attempted: usize,
+    /// Trials durably committed through the lifecycle capability.
+    pub committed: usize,
+    /// Entries skipped because of a typed semantic incompatibility.
+    pub incompatible: usize,
+    /// Non-incompatible reconstruction failures observed before aborting.
+    pub failed: usize,
     /// How many studies were created in the destination storage.
     pub studies: usize,
     /// How many trials were reconstructed across all studies.
@@ -148,6 +172,23 @@ impl ImportReport {
             .map(|(reason, count)| format!("{count}× {reason}"))
             .collect()
     }
+
+    /// Compatibility alias for callers that used the old trial count.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.committed
+    }
+
+    /// Records one typed incompatibility and its human-readable reason.
+    fn incompatible(&mut self, error: Error) {
+        match error {
+            Error::Incompatible { param, reason } => {
+                self.incompatible += 1;
+                self.note(format!("{param}: {reason}"));
+            }
+            _ => unreachable!("only Error::Incompatible may be recorded as skipped"),
+        }
+    }
 }
 
 /// Replays an Optuna journal op log from `reader` into `storage`.
@@ -165,36 +206,62 @@ impl ImportReport {
 ///
 /// # Errors
 ///
-/// [`Error::Storage`] if a line cannot be read, or if the destination backend
-/// faults while a study or trial is being written. Entries that merely cannot
-/// be represented in atune's model are **counted** in the returned
-/// [`ImportReport`], not raised.
+/// [`Error::Storage`] if a line cannot be read or is malformed, or if the
+/// destination backend faults while a study or trial is being written;
+/// [`Error::Unsupported`] if the destination lacks the atomic lifecycle
+/// capability. Only typed [`Error::Incompatible`] entries are counted in the
+/// returned [`ImportReport`] and skipped.
 pub fn import_journal<R: BufRead>(reader: R, storage: &dyn Storage) -> Result<ImportReport> {
     let mut report = ImportReport::default();
-    let ops = parse_ops(reader, &mut report)?;
+    let ops = parse_ops(reader)?;
 
     let mut studies: Vec<PendingStudy> = Vec::new();
     let mut trials: Vec<PendingTrial> = Vec::new();
-    build_model(&ops, &mut studies, &mut trials, &mut report);
+    build_model(&ops, &mut studies, &mut trials, &mut report)?;
+    report.parsed = trials.len();
 
-    reconstruct(storage, &studies, &trials, &mut report)?;
+    // Stage every source trial before creating any destination record. This
+    // makes malformed input a source error, not a partially imported study.
+    let staged = stage_trials(&studies, &trials, &mut report)?;
+    let configs = studies
+        .iter()
+        .map(|study| build_config(study, &mut report))
+        .collect::<Vec<_>>();
+    let study_attrs = studies
+        .iter()
+        .map(retained_study_user_attrs)
+        .collect::<Vec<_>>();
+
+    reconstruct(
+        storage,
+        &studies,
+        &configs,
+        &study_attrs,
+        &staged,
+        &mut report,
+    )?;
     Ok(report)
 }
 
 /// Reads every line, sanitizing non-finite tokens and parsing one op per line.
-/// An unparseable line is counted and skipped rather than aborting the import.
-fn parse_ops<R: BufRead>(reader: R, report: &mut ImportReport) -> Result<Vec<Value>> {
+/// A malformed line aborts before destination creation.
+fn parse_ops<R: BufRead>(reader: R) -> Result<Vec<Value>> {
     let mut ops = Vec::new();
-    for line in reader.lines() {
+    for (line_number, line) in reader.lines().enumerate() {
         let line = line.map_err(|err| Error::Storage(format!("reading journal: {err}")))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<Value>(&sanitize_non_finite(trimmed)) {
-            Ok(value) => ops.push(value),
-            Err(_) => report.note("unparseable journal line skipped".to_owned()),
+        let value = serde_json::from_str::<Value>(&sanitize_non_finite(trimmed))
+            .map_err(|err| malformed(format!("journal line {}: {err}", line_number + 1)))?;
+        if !value.is_object() {
+            return Err(malformed(format!(
+                "journal line {} is not an object",
+                line_number + 1
+            )));
         }
+        ops.push(value);
     }
     Ok(ops)
 }
@@ -251,22 +318,63 @@ struct PendingParam {
     internal: Option<f64>,
 }
 
+/// A completely validated trial ready for lifecycle reconstruction.
+#[derive(Debug)]
+struct StagedTrial {
+    study: usize,
+    params: Vec<(String, Distribution, ParamValue)>,
+    intermediates: Vec<(u64, Vec<f64>)>,
+    user_attrs: UserAttrs,
+    outcome: StagedOutcome,
+}
+
+/// The lifecycle outcome corresponding to the source Optuna state.
+#[derive(Debug)]
+enum StagedOutcome {
+    Complete(Vec<f64>),
+    Pruned,
+    Failed(String),
+    Unfinished,
+}
+
+/// The short-lived worker identity used by an import lease.
+const IMPORT_WORKER: WorkerId = WorkerId::new(0);
+/// Imports do not execute an objective; zero is a deterministic valid stamp.
+const IMPORT_HEARTBEAT_MILLIS: u64 = 0;
+
+/// A malformed source is a hard import error, never a semantic skip.
+fn malformed(reason: impl Into<String>) -> Error {
+    Error::Storage(format!("malformed Optuna journal: {}", reason.into()))
+}
+
+/// Builds the typed semantic incompatibility used by the report boundary.
+fn incompatible(param: impl Into<String>, reason: impl Into<String>) -> Error {
+    Error::Incompatible {
+        param: param.into(),
+        reason: reason.into(),
+    }
+}
+
 /// Folds the op stream into the study/trial model.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the parser performs one ordered pass over dependent Optuna journal records"
+)]
 fn build_model(
     ops: &[Value],
     studies: &mut Vec<PendingStudy>,
     trials: &mut Vec<PendingTrial>,
     report: &mut ImportReport,
-) {
+) -> Result<()> {
     for op in ops {
         match op.get("op_code").and_then(Value::as_i64) {
             Some(OP_CREATE_STUDY) => {
                 let name = op
                     .get("study_name")
                     .and_then(Value::as_str)
-                    .unwrap_or("study")
+                    .ok_or_else(|| malformed("CREATE_STUDY has no string study_name"))?
                     .to_owned();
-                let directions = parse_directions(op.get("directions"), report);
+                let directions = parse_directions(op.get("directions"))?;
                 studies.push(PendingStudy {
                     name,
                     directions,
@@ -275,153 +383,246 @@ fn build_model(
                 });
             }
             Some(OP_DELETE_STUDY) => {
-                if let Some(study) = study_index(op).and_then(|idx| studies.get_mut(idx)) {
-                    study.deleted = true;
-                }
-                report.note("study deleted (DELETE_STUDY op) not imported".to_owned());
+                let index = study_index(op)
+                    .ok_or_else(|| malformed("DELETE_STUDY has no valid study_id"))?;
+                let study = studies
+                    .get_mut(index)
+                    .ok_or_else(|| malformed("DELETE_STUDY references an unknown study_id"))?;
+                study.deleted = true;
+                report.incompatible(incompatible(
+                    format!("study {index}"),
+                    "deleted study is not imported",
+                ));
             }
             Some(OP_SET_STUDY_USER_ATTR) => {
-                if let Some(study) = study_index(op).and_then(|idx| studies.get_mut(idx)) {
-                    if let Some(attrs) = op.get("user_attr").and_then(Value::as_object) {
-                        for (key, value) in attrs {
-                            study.user_attrs.push((key.clone(), value.clone()));
-                        }
-                    }
-                } else {
-                    report.note(
-                        "study user-attr op referencing an unknown study id skipped".to_owned(),
-                    );
+                let index = study_index(op)
+                    .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no valid study_id"))?;
+                let study = studies.get_mut(index).ok_or_else(|| {
+                    malformed("SET_STUDY_USER_ATTR references an unknown study_id")
+                })?;
+                let attrs = op
+                    .get("user_attr")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no object user_attr"))?;
+                for (key, value) in attrs {
+                    study.user_attrs.push((key.clone(), value.clone()));
                 }
             }
             Some(OP_SET_STUDY_SYSTEM_ATTR) => {
-                report.note("study system-attr op skipped (sampler-internal)".to_owned());
+                let index = study_index(op)
+                    .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no valid study_id"))?;
+                if studies.get(index).is_none() {
+                    return Err(malformed(
+                        "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
+                    ));
+                }
+                op.get("system_attr")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no object system_attr"))?;
+                report.incompatible(incompatible(
+                    "study system attr",
+                    "Optuna sampler state has no atune representation",
+                ));
             }
             Some(OP_CREATE_TRIAL) => {
-                let study = study_index(op).unwrap_or(0);
+                let study = study_index(op)
+                    .ok_or_else(|| malformed("CREATE_TRIAL has no valid study_id"))?;
                 let mut trial = PendingTrial::new(study);
                 if is_template_form(op) {
-                    populate_template(&mut trial, op, report);
+                    populate_template(&mut trial, op, report)?;
                 }
                 trials.push(trial);
             }
             Some(OP_SET_TRIAL_PARAM) => {
-                if let Some(trial) = trial_of(op, trials) {
-                    trial.params.push(param_from_op(op));
-                } else {
-                    report
-                        .note("trial param op referencing an unknown trial id skipped".to_owned());
-                }
+                let trial = trial_of(op, trials)
+                    .ok_or_else(|| malformed("SET_TRIAL_PARAM references an unknown trial_id"))?;
+                trial.params.push(param_from_op(op)?);
             }
             Some(OP_SET_TRIAL_STATE_VALUES) => {
-                if let Some(trial) = trial_of(op, trials) {
-                    trial.state = op.get("state").and_then(Value::as_i64);
-                    trial.objective = op.get("values").and_then(value_vec);
-                } else {
-                    report
-                        .note("trial state op referencing an unknown trial id skipped".to_owned());
-                }
+                let trial = trial_of(op, trials).ok_or_else(|| {
+                    malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
+                })?;
+                trial.state = Some(
+                    op.get("state")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| malformed("SET_TRIAL_STATE_VALUES has no integer state"))?,
+                );
+                trial.objective = parse_optional_values(op.get("values"))?;
             }
-            Some(OP_SET_TRIAL_INTERMEDIATE_VALUE) => apply_intermediate_op(op, trials, report),
+            Some(OP_SET_TRIAL_INTERMEDIATE_VALUE) => apply_intermediate_op(op, trials)?,
             Some(OP_SET_TRIAL_USER_ATTR) => {
-                if let Some(trial) = trial_of(op, trials) {
-                    if let Some(attrs) = op.get("user_attr").and_then(Value::as_object) {
-                        for (key, value) in attrs {
-                            trial.user_attrs.push((key.clone(), value.clone()));
-                        }
-                    }
-                } else {
-                    report.note(
-                        "trial user-attr op referencing an unknown trial id skipped".to_owned(),
-                    );
+                let trial = trial_of(op, trials).ok_or_else(|| {
+                    malformed("SET_TRIAL_USER_ATTR references an unknown trial_id")
+                })?;
+                let attrs = op
+                    .get("user_attr")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR has no object user_attr"))?;
+                for (key, value) in attrs {
+                    trial.user_attrs.push((key.clone(), value.clone()));
                 }
             }
             Some(OP_SET_TRIAL_SYSTEM_ATTR) => {
-                report.note("trial system-attr op skipped (sampler-internal)".to_owned());
+                let _trial = trial_of(op, trials).ok_or_else(|| {
+                    malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id")
+                })?;
+                op.get("system_attr")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR has no object system_attr"))?;
+                report.incompatible(incompatible(
+                    "trial system attr",
+                    "Optuna sampler state has no atune representation",
+                ));
             }
-            Some(other) => report.note(format!("unknown op code {other} skipped")),
-            None => report.note("op without an op_code skipped".to_owned()),
+            Some(other) => report.incompatible(incompatible(
+                format!("op code {other}"),
+                "Optuna operation is not represented by atune",
+            )),
+            None => return Err(malformed("operation has no integer op_code")),
         }
     }
+    Ok(())
 }
 
 /// Builds a [`PendingParam`] from a `SET_TRIAL_PARAM` op's fields.
-fn param_from_op(op: &Value) -> PendingParam {
-    PendingParam {
-        name: op
-            .get("param_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        distribution: op
-            .get("distribution")
-            .and_then(Value::as_str)
-            .and_then(parse_distribution_doc),
-        internal: op.get("param_value_internal").and_then(tolerant_f64),
-    }
+fn param_from_op(op: &Value) -> Result<PendingParam> {
+    let name = op
+        .get("param_name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| malformed("SET_TRIAL_PARAM has no non-empty param_name"))?;
+    let distribution_text = op
+        .get("distribution")
+        .and_then(Value::as_str)
+        .ok_or_else(|| malformed(format!("param `{name}` has no distribution string")))?;
+    let distribution = parse_distribution_doc(distribution_text).ok_or_else(|| {
+        malformed(format!(
+            "param `{name}` has an invalid distribution document"
+        ))
+    })?;
+    let internal = op
+        .get("param_value_internal")
+        .and_then(tolerant_f64)
+        .ok_or_else(|| malformed(format!("param `{name}` has no numeric internal value")))?;
+    Ok(PendingParam {
+        name: name.to_owned(),
+        distribution: Some(distribution),
+        internal: Some(internal),
+    })
 }
 
-/// Applies a `SET_TRIAL_INTERMEDIATE_VALUE` op, counting an unknown trial id or
-/// an unparseable step/value rather than dropping the op silently.
-fn apply_intermediate_op(op: &Value, trials: &mut [PendingTrial], report: &mut ImportReport) {
-    let parsed = (
-        op.get("step").and_then(Value::as_u64),
-        op.get("intermediate_value").and_then(tolerant_f64),
-    );
-    if let Some(trial) = trial_of(op, trials) {
-        if let (Some(step), Some(value)) = parsed {
-            trial.intermediates.insert(step, value);
-        } else {
-            report.note("intermediate value op with an unparseable step/value skipped".to_owned());
-        }
-    } else {
-        report.note("intermediate value op referencing an unknown trial id skipped".to_owned());
-    }
+/// Applies a `SET_TRIAL_INTERMEDIATE_VALUE` op and rejects malformed fields.
+fn apply_intermediate_op(op: &Value, trials: &mut [PendingTrial]) -> Result<()> {
+    let trial = trial_of(op, trials)
+        .ok_or_else(|| malformed("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id"))?;
+    let step = op
+        .get("step")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| malformed("intermediate value has no unsigned step"))?;
+    let value = op
+        .get("intermediate_value")
+        .and_then(tolerant_f64)
+        .ok_or_else(|| malformed("intermediate value is not numeric"))?;
+    trial.intermediates.insert(step, value);
+    Ok(())
 }
 
 /// Fills a template-form `CREATE_TRIAL` (the whole trial in one op).
-fn populate_template(trial: &mut PendingTrial, op: &Value, report: &mut ImportReport) {
-    trial.state = op.get("state").and_then(Value::as_i64);
+fn populate_template(
+    trial: &mut PendingTrial,
+    op: &Value,
+    report: &mut ImportReport,
+) -> Result<()> {
+    trial.state = match op.get("state") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .ok_or_else(|| malformed("template trial state is not an integer"))?,
+        ),
+    };
     // Template objective: `values` (multi-objective) wins, else `value`.
-    trial.objective = op
-        .get("values")
-        .and_then(value_vec)
-        .or_else(|| op.get("value").and_then(tolerant_f64).map(|v| vec![v]));
-
-    let distributions = op.get("distributions").and_then(Value::as_object);
-    if let Some(params) = op.get("params").and_then(Value::as_object) {
-        for (name, internal) in params {
-            let distribution = distributions
-                .and_then(|d| d.get(name))
-                .and_then(Value::as_str)
-                .and_then(parse_distribution_doc);
-            trial.params.push(PendingParam {
-                name: name.clone(),
-                distribution,
-                internal: tolerant_f64(internal),
-            });
-        }
-    }
-    if let Some(intermediates) = op.get("intermediate_values").and_then(Value::as_object) {
-        for (step, value) in intermediates {
-            if let (Ok(step), Some(value)) = (step.parse::<u64>(), tolerant_f64(value)) {
-                trial.intermediates.insert(step, value);
-            } else {
-                report.note(
-                    "template intermediate value with an unparseable step/value skipped".to_owned(),
-                );
+    trial.objective = match op.get("values") {
+        None | Some(Value::Null) => match op.get("value") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                Some(vec![tolerant_f64(value).ok_or_else(|| {
+                    malformed("template trial value is not numeric")
+                })?])
             }
+        },
+        Some(values) => parse_optional_values(Some(values))?,
+    };
+
+    let distributions = op
+        .get("distributions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| malformed("template trial has no object distributions"))?;
+    let params = op
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or_else(|| malformed("template trial has no object params"))?;
+    for (name, internal) in params {
+        let distribution_text = distributions
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed(format!("template param `{name}` has no distribution")))?;
+        let distribution = parse_distribution_doc(distribution_text).ok_or_else(|| {
+            malformed(format!(
+                "template param `{name}` has an invalid distribution document"
+            ))
+        })?;
+        trial.params.push(PendingParam {
+            name: name.clone(),
+            distribution: Some(distribution),
+            internal: Some(tolerant_f64(internal).ok_or_else(|| {
+                malformed(format!(
+                    "template param `{name}` has no numeric internal value"
+                ))
+            })?),
+        });
+    }
+    if distributions.keys().any(|name| !params.contains_key(name)) {
+        return Err(malformed(
+            "template distributions contain a parameter absent from params",
+        ));
+    }
+
+    if let Some(intermediates) = op.get("intermediate_values") {
+        let intermediates = intermediates
+            .as_object()
+            .ok_or_else(|| malformed("template intermediate_values is not an object"))?;
+        for (step, value) in intermediates {
+            let step = step
+                .parse::<u64>()
+                .map_err(|_| malformed("template intermediate step is not an unsigned integer"))?;
+            let value = tolerant_f64(value)
+                .ok_or_else(|| malformed("template intermediate value is not numeric"))?;
+            trial.intermediates.insert(step, value);
         }
     }
-    if let Some(attrs) = op.get("user_attrs").and_then(Value::as_object) {
-        for (key, value) in attrs {
-            trial.user_attrs.push((key.clone(), value.clone()));
+    if let Some(attrs) = op.get("user_attrs") {
+        let attrs = attrs
+            .as_object()
+            .ok_or_else(|| malformed("template user_attrs is not an object"))?;
+        trial.user_attrs.extend(
+            attrs
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    if let Some(system) = op.get("system_attrs") {
+        let system = system
+            .as_object()
+            .ok_or_else(|| malformed("template system_attrs is not an object"))?;
+        if !system.is_empty() {
+            report.incompatible(incompatible(
+                "trial system attr",
+                "Optuna sampler state has no atune representation",
+            ));
         }
     }
-    if let Some(system) = op.get("system_attrs").and_then(Value::as_object)
-        && !system.is_empty()
-    {
-        report.note("trial system-attr (template) skipped (sampler-internal)".to_owned());
-    }
+    Ok(())
 }
 
 /// `true` if a `CREATE_TRIAL` carries the whole trial (template form).
@@ -441,62 +642,234 @@ fn trial_of<'a>(op: &Value, trials: &'a mut [PendingTrial]) -> Option<&'a mut Pe
 }
 
 /// Maps Optuna's `directions` array to atune directions (1 → Minimize,
-/// 2 → Maximize). An empty or unknown list falls back to a single minimizing
-/// objective, counted.
-fn parse_directions(value: Option<&Value>, report: &mut ImportReport) -> Vec<Direction> {
-    let mut directions = Vec::new();
-    if let Some(array) = value.and_then(Value::as_array) {
-        for entry in array {
-            match entry.as_i64() {
-                Some(2) => directions.push(Direction::Maximize),
-                Some(1) => directions.push(Direction::Minimize),
-                other => {
-                    report.note(format!(
-                        "unknown study direction {other:?} treated as minimize"
-                    ));
-                    directions.push(Direction::Minimize);
+/// 2 → Maximize). Missing, empty, or unknown direction data is malformed
+/// source input rather than a silent default.
+fn parse_directions(value: Option<&Value>) -> Result<Vec<Direction>> {
+    let array = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| malformed("study has no directions array"))?;
+    if array.is_empty() {
+        return Err(malformed("study has an empty directions array"));
+    }
+    array
+        .iter()
+        .map(|entry| match entry.as_i64() {
+            Some(2) => Ok(Direction::Maximize),
+            Some(1) => Ok(Direction::Minimize),
+            Some(other) => Err(incompatible(
+                "study direction",
+                format!("unknown Optuna direction code {other}"),
+            )),
+            None => Err(malformed("study direction is not an integer")),
+        })
+        .collect()
+}
+
+// -------------------------------------------------------------- reconstruction
+
+/// Validates every source trial and converts it into lifecycle-ready values.
+///
+/// The loop deliberately keeps validating the remainder of a trial after its
+/// first incompatibility. A malformed field must win over a later semantic
+/// incompatibility; otherwise malformed source data would be reported as a
+/// harmless skip.
+fn stage_trials(
+    studies: &[PendingStudy],
+    trials: &[PendingTrial],
+    report: &mut ImportReport,
+) -> Result<Vec<StagedTrial>> {
+    let mut staged = Vec::with_capacity(trials.len());
+    for (ordinal, trial) in trials.iter().enumerate() {
+        match stage_trial(studies, ordinal, trial, report) {
+            Ok(trial) => staged.push(trial),
+            Err(error @ Error::Incompatible { .. }) => report.incompatible(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(staged)
+}
+
+/// Semantically validates one complete source trial without touching storage.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one staged trial validates all fields before any destination mutation"
+)]
+fn stage_trial(
+    studies: &[PendingStudy],
+    ordinal: usize,
+    trial: &PendingTrial,
+    report: &mut ImportReport,
+) -> Result<StagedTrial> {
+    let study = studies
+        .get(trial.study)
+        .ok_or_else(|| malformed(format!("trial {ordinal} references an unknown study")))?;
+    if study.deleted {
+        return Err(incompatible(
+            format!("trial {ordinal}"),
+            "its source study was deleted",
+        ));
+    }
+
+    let mut params = Vec::with_capacity(trial.params.len());
+    let mut names = std::collections::BTreeSet::new();
+    let mut hard_error = None;
+    let mut incompatible_error = None;
+    for param in &trial.params {
+        if !names.insert(param.name.as_str()) && hard_error.is_none() {
+            hard_error = Some(malformed(format!(
+                "trial {ordinal} records parameter `{}` more than once",
+                param.name
+            )));
+        }
+        match build_param(param) {
+            Ok((distribution, value)) => {
+                params.push((param.name.clone(), distribution, value));
+            }
+            Err(error @ Error::Incompatible { .. }) => {
+                if incompatible_error.is_none() {
+                    incompatible_error = Some(error);
+                }
+            }
+            Err(error) => {
+                if hard_error.is_none() {
+                    hard_error = Some(error);
                 }
             }
         }
     }
-    if directions.is_empty() {
-        report.note("study with no directions defaulted to a single minimize".to_owned());
-        directions.push(Direction::Minimize);
-    }
-    directions
-}
 
-// -------------------------------------------------------------- reconstruction
+    let (error_text, user_attrs) = trial_metadata(trial, report)?;
+    let outcome = match trial.state {
+        Some(STATE_COMPLETE) => {
+            let values = trial
+                .objective
+                .as_ref()
+                .ok_or_else(|| malformed(format!("complete trial {ordinal} has no objective")))?;
+            if values.len() != study.directions.len() {
+                incompatible_error.get_or_insert_with(|| {
+                    incompatible(
+                        format!("trial {ordinal}"),
+                        format!(
+                            "objective arity {} does not match study arity {}",
+                            values.len(),
+                            study.directions.len()
+                        ),
+                    )
+                });
+            }
+            StagedOutcome::Complete(values.clone())
+        }
+        Some(STATE_PRUNED) => {
+            if let Some(values) = &trial.objective
+                && values.len() != study.directions.len()
+            {
+                incompatible_error.get_or_insert_with(|| {
+                    incompatible(
+                        format!("trial {ordinal}"),
+                        format!(
+                            "pruned objective arity {} does not match study arity {}",
+                            values.len(),
+                            study.directions.len()
+                        ),
+                    )
+                });
+            }
+            StagedOutcome::Pruned
+        }
+        Some(STATE_FAIL) => {
+            if trial.objective.is_some() {
+                hard_error.get_or_insert_with(|| {
+                    malformed(format!("failed trial {ordinal} carries objective values"))
+                });
+            }
+            StagedOutcome::Failed(error_text.unwrap_or_else(|| "Optuna trial failed".to_owned()))
+        }
+        Some(0 | 4) | None => {
+            if trial.objective.is_some() {
+                hard_error.get_or_insert_with(|| {
+                    malformed(format!(
+                        "unfinished trial {ordinal} carries objective values"
+                    ))
+                });
+            }
+            StagedOutcome::Unfinished
+        }
+        Some(other) => {
+            incompatible_error.get_or_insert_with(|| {
+                incompatible(
+                    format!("trial {ordinal}"),
+                    format!("Optuna state code {other} is not supported"),
+                )
+            });
+            StagedOutcome::Unfinished
+        }
+    };
+
+    if let Some(error) = hard_error {
+        return Err(error);
+    }
+    if let Some(error) = incompatible_error {
+        return Err(error);
+    }
+
+    Ok(StagedTrial {
+        study: trial.study,
+        params,
+        intermediates: trial
+            .intermediates
+            .iter()
+            .map(|(&step, &value)| (step, vec![value]))
+            .collect(),
+        user_attrs,
+        outcome,
+    })
+}
 
 /// Creates every study and reconstructs every trial into `storage`.
 fn reconstruct(
     storage: &dyn Storage,
     studies: &[PendingStudy],
-    trials: &[PendingTrial],
+    configs: &[StudyConfig],
+    study_attrs: &[UserAttrs],
+    trials: &[StagedTrial],
     report: &mut ImportReport,
 ) -> Result<()> {
+    let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
+        Error::Unsupported("Optuna import requires TrialLifecycleStorage".to_owned())
+    })?;
     let mut ids: Vec<Option<StudyId>> = Vec::with_capacity(studies.len());
-    for study in studies {
+    for ((study, config), user_attrs) in studies.iter().zip(configs).zip(study_attrs) {
         if study.deleted {
             ids.push(None);
             continue;
         }
-        let config = build_config(study, report);
-        let id = storage.create_study(config)?;
+        let id = storage.create_study(config.clone())?;
+        for (key, value) in user_attrs {
+            storage.set_study_user_attr(id, key, value.clone())?;
+        }
         ids.push(Some(id));
         report.studies += 1;
     }
 
     for trial in trials {
         let Some(&Some(study)) = ids.get(trial.study) else {
-            report.note("trial referencing an unknown or deleted study skipped".to_owned());
-            continue;
+            return Err(malformed(format!(
+                "staged trial references an unknown or deleted study {}",
+                trial.study
+            )));
         };
-        let directions = studies
-            .get(trial.study)
-            .map_or(1, |study| study.directions.len());
-        reconstruct_trial(storage, study, trial, directions, report)?;
-        report.trials += 1;
+        report.attempted += 1;
+        match reconstruct_trial(lifecycle, study, trial) {
+            Ok(TrialImportOutcome::Committed) => {
+                report.committed += 1;
+                report.trials = report.committed;
+            }
+            Ok(TrialImportOutcome::Incompatible(error)) => report.incompatible(error),
+            Err(error) => {
+                report.failed += 1;
+                return Err(error);
+            }
+        }
     }
     Ok(())
 }
@@ -516,12 +889,17 @@ fn build_config(study: &PendingStudy, report: &mut ImportReport) -> StudyConfig 
             "atune:exported_by" => {}
             "atune:seed" => match value.as_str().and_then(|s| s.parse::<u64>().ok()) {
                 Some(seed) => config = config.with_seed(seed),
-                None => report.note("study attr `atune:seed` unparseable; default kept".to_owned()),
+                None => report.incompatible(incompatible(
+                    "study attr `atune:seed`",
+                    "value is not an unsigned integer",
+                )),
             },
             "atune:resource_unit" => match value.as_str() {
                 Some(label) => config = config.with_resource_unit(resource_unit(label)),
-                None => report
-                    .note("study attr `atune:resource_unit` not a string; default kept".to_owned()),
+                None => report.incompatible(incompatible(
+                    "study attr `atune:resource_unit`",
+                    "value is not a string",
+                )),
             },
             "atune:metric_names" => match value.as_array() {
                 Some(array) => {
@@ -531,36 +909,56 @@ fn build_config(study: &PendingStudy, report: &mut ImportReport) -> StudyConfig 
                         .collect::<Option<Vec<String>>>()
                     {
                         Some(names) => metric_names = Some(names),
-                        None => report.note(
-                            "study attr `atune:metric_names` has a non-string entry; dropped"
-                                .to_owned(),
-                        ),
+                        None => report.incompatible(incompatible(
+                            "study attr `atune:metric_names`",
+                            "array contains a non-string entry",
+                        )),
                     }
                 }
                 None => {
-                    report.note("study attr `atune:metric_names` not an array; dropped".to_owned());
+                    report.incompatible(incompatible(
+                        "study attr `atune:metric_names`",
+                        "value is not an array",
+                    ));
                 }
             },
             "atune:seed_protocol" => match parse_seed_protocol(value) {
                 Some(protocol) => config = config.with_seed_protocol(protocol),
-                None => report
-                    .note("study attr `atune:seed_protocol` unparseable; default kept".to_owned()),
+                None => report.incompatible(incompatible(
+                    "study attr `atune:seed_protocol`",
+                    "value is not a supported seed protocol",
+                )),
             },
             other if other.starts_with("atune:") => {
-                report.note(format!("study attr `{other}` not restorable; dropped"));
+                report.incompatible(incompatible(
+                    format!("study attr `{other}`"),
+                    "attribute has no atune representation",
+                ));
             }
-            _ => report.note("study user-attr not representable in atune; dropped".to_owned()),
+            _ => {}
         }
     }
 
     if let Some(names) = metric_names {
         match config.clone().with_metric_names(names) {
             Ok(updated) => config = updated,
-            Err(_) => report
-                .note("study attr `atune:metric_names` count != directions; dropped".to_owned()),
+            Err(_) => report.incompatible(incompatible(
+                "study attr `atune:metric_names`",
+                "count does not match objective directions",
+            )),
         }
     }
     config
+}
+
+/// Keeps the portable, user-owned part of an Optuna study's attributes.
+fn retained_study_user_attrs(study: &PendingStudy) -> UserAttrs {
+    study
+        .user_attrs
+        .iter()
+        .filter(|(key, _)| !key.starts_with("atune:"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// The [`ResourceUnit`] a stored label denotes (the inverse of its `label()`).
@@ -613,259 +1011,326 @@ fn parse_aggregate(label: &str) -> Option<Aggregate> {
     }
 }
 
-/// Creates one trial, writes its params and curve, and walks it to its terminal
-/// state through the legal transitions.
+/// The result of one destination reconstruction attempt.
+enum TrialImportOutcome {
+    Committed,
+    Incompatible(Error),
+}
+
+/// Reconstructs one staged trial through the atomic lifecycle capability.
 fn reconstruct_trial(
-    storage: &dyn Storage,
+    lifecycle: &dyn TrialLifecycleStorage,
     study: StudyId,
-    trial: &PendingTrial,
-    directions: usize,
-    report: &mut ImportReport,
-) -> Result<()> {
-    let id = storage.create_trial(study, None)?.id;
+    trial: &StagedTrial,
+) -> Result<TrialImportOutcome> {
+    let reservation =
+        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None)) {
+            Ok(ReservationOutcome::Created(reservation)) => reservation,
+            Ok(ReservationOutcome::Exhausted) => {
+                return Err(Error::Conflict(
+                    "unbounded Optuna import reservation was exhausted".to_owned(),
+                ));
+            }
+            Err(error @ Error::Incompatible { .. }) => {
+                return Ok(TrialImportOutcome::Incompatible(error));
+            }
+            Err(error) => return Err(error),
+        };
 
-    let batch: Vec<(String, Distribution, ParamValue)> = trial
-        .params
-        .iter()
-        .filter_map(|param| build_param(param, report).map(|(d, v)| (param.name.clone(), d, v)))
-        .collect();
-    if !batch.is_empty()
-        && let Err(err) = storage.write_params(id, &batch)
-    {
-        report.note(format!(
-            "params rejected by storage ({err}); dropped for a trial"
-        ));
-    }
+    let claim = ClaimRequest::new(
+        ClaimTarget::Reservation(reservation),
+        IMPORT_WORKER,
+        IMPORT_HEARTBEAT_MILLIS,
+    )
+    .with_params(trial.params.clone());
+    let token = match lifecycle.claim(claim) {
+        Ok(token) => token,
+        Err(error) => return after_reservation_failure(lifecycle, reservation, error),
+    };
 
-    for (&step, &value) in &trial.intermediates {
-        soft(
-            storage.report(id, step, &[value]),
-            report,
-            "intermediate report",
+    for (key, value) in &trial.user_attrs {
+        let request = FencedMutationRequest::new(
+            token,
+            FencedMutation::SetUserAttr {
+                key: key.clone(),
+                value: value.clone(),
+            },
         );
+        if let Err(error) = lifecycle.fenced_mutate(request) {
+            return after_claim_failure(lifecycle, token, error);
+        }
     }
 
-    let error = trial_error(trial, report);
-    match trial.state {
-        Some(STATE_COMPLETE) => finish_with_value(storage, id, trial, directions, report, false),
-        Some(STATE_PRUNED) => finish_with_value(storage, id, trial, directions, report, true),
-        Some(STATE_FAIL) => finish_failed(storage, id, error.as_deref(), report),
-        Some(other) => {
-            report.note(format!(
-                "trial state {other} imported unfinished (left waiting)"
-            ));
+    for (step, values) in &trial.intermediates {
+        let request = FencedMutationRequest::new(
+            token,
+            FencedMutation::Report {
+                step: *step,
+                values: values.clone(),
+            },
+        );
+        if let Err(error) = lifecycle.fenced_mutate(request) {
+            return after_claim_failure(lifecycle, token, error);
         }
-        // RUNNING (0) / WAITING (4) / no state: leave the created trial waiting.
-        None => {}
+    }
+
+    let mutation = match &trial.outcome {
+        StagedOutcome::Unfinished => Some(FencedMutation::Pause),
+        StagedOutcome::Complete(_) | StagedOutcome::Pruned | StagedOutcome::Failed(_) => None,
+    };
+    if let Some(mutation) = mutation {
+        if let Err(error) = lifecycle.fenced_mutate(FencedMutationRequest::new(token, mutation)) {
+            return after_claim_failure(lifecycle, token, error);
+        }
+        return Ok(TrialImportOutcome::Committed);
+    }
+
+    let outcome = match &trial.outcome {
+        StagedOutcome::Complete(values) => TerminalOutcome::Complete(values.clone()),
+        StagedOutcome::Pruned => TerminalOutcome::Pruned,
+        StagedOutcome::Failed(reason) => TerminalOutcome::Failed(reason.clone()),
+        StagedOutcome::Unfinished => unreachable!("unfinished handled above"),
+    };
+    let request = TerminalRequest::new(token, outcome);
+    let key = match lifecycle.terminal_with_intent(request, FinalizationIntent::default()) {
+        Ok(key) => key,
+        Err(error) => return after_claim_failure(lifecycle, token, error),
+    };
+    finish_empty_outbox(lifecycle, key)?;
+    Ok(TrialImportOutcome::Committed)
+}
+
+/// Import has no sampler/scheduler callbacks or external effects. Advance its
+/// empty atomic outbox to `Done` so a later read-only study load does not try to
+/// recover an importer-owned callback against a read-only backend.
+fn finish_empty_outbox(
+    lifecycle: &dyn TrialLifecycleStorage,
+    key: atune_core::storage::OutboxKey,
+) -> Result<()> {
+    for phase in [
+        OutboxPhase::Initial,
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+        OutboxPhase::Effects,
+    ] {
+        lifecycle.advance_outbox(OutboxAdvanceRequest::new(key, phase))?;
     }
     Ok(())
 }
 
+/// Abandons a reservation after a claim attempt failed. `Ok(false)` is a lost
+/// race and therefore a failure, never a successful skip.
+fn after_reservation_failure(
+    lifecycle: &dyn TrialLifecycleStorage,
+    reservation: atune_core::storage::TrialReservation,
+    error: Error,
+) -> Result<TrialImportOutcome> {
+    let was_incompatible = is_incompatible(&error);
+    let cleanup_result = lifecycle.abandon(AbandonRequest::new(
+        reservation,
+        format!("Optuna import claim failed: {error}"),
+    ));
+    match cleanup_result {
+        Ok(true) => {}
+        Ok(false) => return Err(Error::LostRace),
+        Err(cleanup) => return Err(cleanup_failure(&error, &cleanup)),
+    }
+    if was_incompatible {
+        Ok(TrialImportOutcome::Incompatible(error))
+    } else {
+        Err(error)
+    }
+}
+
+/// Converts a post-claim failure into a terminal cleanup, so an injected fault
+/// cannot strand the destination in `Running`. Cleanup itself must succeed.
+fn after_claim_failure(
+    lifecycle: &dyn TrialLifecycleStorage,
+    token: atune_core::storage::TrialOwnerToken,
+    error: Error,
+) -> Result<TrialImportOutcome> {
+    let was_incompatible = is_incompatible(&error);
+    let cleanup = TerminalRequest::new(
+        token,
+        TerminalOutcome::Failed(format!("Optuna import aborted: {error}")),
+    );
+    if let Err(cleanup_error) =
+        lifecycle.terminal_with_intent(cleanup, FinalizationIntent::default())
+    {
+        return Err(cleanup_failure(&error, &cleanup_error));
+    }
+    if was_incompatible {
+        Ok(TrialImportOutcome::Incompatible(error))
+    } else {
+        Err(error)
+    }
+}
+
+/// Preserves both the original operation error and a cleanup failure.
+fn cleanup_failure(original: &Error, cleanup: &Error) -> Error {
+    Error::Storage(format!(
+        "Optuna import failed ({original}); cleanup failed ({cleanup})"
+    ))
+}
+
+/// Only this typed error is permitted to become an import skip.
+fn is_incompatible(error: &Error) -> bool {
+    matches!(error, Error::Incompatible { .. })
+}
+
 /// Extracts a trial's `atune:error` (used only when it failed) and counts the
-/// rest of its `user_attrs` that atune cannot store.
-fn trial_error(trial: &PendingTrial, report: &mut ImportReport) -> Option<String> {
+/// rest of its user attrs that atune cannot store as typed incompatibilities.
+fn trial_metadata(
+    trial: &PendingTrial,
+    report: &mut ImportReport,
+) -> Result<(Option<String>, UserAttrs)> {
     let mut error = None;
+    let mut user_attrs = UserAttrs::new();
     for (key, value) in &trial.user_attrs {
         match key.as_str() {
-            "atune:error" => error = value.as_str().map(str::to_owned),
+            "atune:error" => {
+                error = Some(
+                    value
+                        .as_str()
+                        .ok_or_else(|| malformed("atune:error is not a string"))?
+                        .to_owned(),
+                );
+            }
             // Provenance the round trip re-derives; dropped silently.
             "atune:trial_id" | "atune:aggregate" | "atune:exported_by" => {}
             "atune:retries" | "atune:worker" | "atune:parent_trial_id" => {
-                report.note(format!(
-                    "trial attr `{key}` is reserved and has no storage writer; dropped"
+                report.incompatible(incompatible(
+                    format!("trial attr `{key}`"),
+                    "reserved provenance has no lifecycle storage field",
                 ));
             }
             "atune:tune_replicates" | "atune:test_replicates" => {
-                report.note(format!(
-                    "trial attr `{key}` (multi-seed side-channel) out of scope; dropped"
+                report.incompatible(incompatible(
+                    format!("trial attr `{key}`"),
+                    "multi-seed side-channel is outside Optuna import scope",
                 ));
             }
             other if other.starts_with("atune:") => {
-                report.note(format!("trial attr `{other}` not restorable; dropped"));
+                report.incompatible(incompatible(
+                    format!("trial attr `{other}`"),
+                    "attribute has no atune lifecycle representation",
+                ));
             }
-            _ => report.note("trial user-attr not representable in atune; dropped".to_owned()),
+            _ => {
+                user_attrs.insert(key.clone(), value.clone());
+            }
         }
     }
-    error
-}
-
-/// Finishes a `Complete` or `Pruned` trial: set its objective values (for a
-/// pruned trial only when the journal carried them — otherwise the last
-/// intermediate is its value), then transition through `Running`.
-fn finish_with_value(
-    storage: &dyn Storage,
-    id: TrialId,
-    trial: &PendingTrial,
-    directions: usize,
-    report: &mut ImportReport,
-    pruned: bool,
-) {
-    match arity_checked(trial.objective.as_deref(), directions) {
-        Some(values) => soft(storage.set_values(id, values), report, "set_values"),
-        None if !pruned => {
-            report.note(
-                "complete trial had no objective of the right arity; no value set".to_owned(),
-            );
-        }
-        None => {}
-    }
-    let terminal = if pruned {
-        TrialState::Pruned
-    } else {
-        TrialState::Complete
-    };
-    step(
-        storage,
-        id,
-        TrialState::Waiting,
-        TrialState::Running,
-        report,
-    );
-    step(storage, id, TrialState::Running, terminal, report);
-}
-
-/// Finishes a failed trial: record its error first (finished trials are
-/// immutable), then transition `Waiting → Failed` directly.
-fn finish_failed(
-    storage: &dyn Storage,
-    id: TrialId,
-    error: Option<&str>,
-    report: &mut ImportReport,
-) {
-    if let Some(message) = error {
-        soft(storage.set_error(id, message), report, "set_error");
-    }
-    step(storage, id, TrialState::Waiting, TrialState::Failed, report);
-}
-
-/// `values` if it is present and its length matches the study's objective
-/// count; otherwise `None`.
-fn arity_checked(values: Option<&[f64]>, directions: usize) -> Option<&[f64]> {
-    values.filter(|values| values.len() == directions)
-}
-
-/// Runs one state transition, counting a lost race or a fault rather than
-/// aborting the import.
-fn step(
-    storage: &dyn Storage,
-    id: TrialId,
-    from: TrialState,
-    to: TrialState,
-    report: &mut ImportReport,
-) {
-    match storage.try_transition(id, from, to) {
-        Ok(true) => {}
-        Ok(false) => report.note(format!(
-            "transition {from:?}->{to:?} was rejected during import"
-        )),
-        Err(err) => report.note(format!(
-            "transition {from:?}->{to:?} failed during import ({err})"
-        )),
-    }
-}
-
-/// Counts a soft storage failure (`what`) without aborting the import.
-fn soft(result: Result<()>, report: &mut ImportReport, what: &str) {
-    if let Err(err) = result {
-        report.note(format!("{what} failed during import ({err})"));
-    }
+    Ok((error, user_attrs))
 }
 
 // -------------------------------------------------------------- value mapping
 
-/// Builds a `(Distribution, ParamValue)` for one recorded param, or counts and
-/// drops it. Reads distribution attributes **by name**, never by position (Float
-/// and Int key orders differ in Optuna's output).
-fn build_param(
-    param: &PendingParam,
-    report: &mut ImportReport,
-) -> Option<(Distribution, ParamValue)> {
-    let Some(distribution) = &param.distribution else {
-        report.note(format!(
-            "param `{}` has an unparseable distribution; dropped",
-            param.name
-        ));
-        return None;
-    };
-    let Some(internal) = param.internal else {
-        report.note(format!(
-            "param `{}` has no internal value; dropped",
-            param.name
-        ));
-        return None;
-    };
-    match map_distribution(distribution, internal) {
-        Ok(pair) => Some(pair),
-        Err(reason) => {
-            report.note(format!("param `{}`: {reason}; dropped", param.name));
-            None
-        }
-    }
+/// Builds a `(Distribution, ParamValue)` for one recorded param. Every field
+/// is validated before a destination reservation is requested.
+fn build_param(param: &PendingParam) -> Result<(Distribution, ParamValue)> {
+    let distribution = param
+        .distribution
+        .as_ref()
+        .ok_or_else(|| malformed(format!("param `{}` has no distribution", param.name)))?;
+    let internal = param
+        .internal
+        .ok_or_else(|| malformed(format!("param `{}` has no internal value", param.name)))?;
+    map_distribution(distribution, internal, &param.name)
 }
 
 /// The core distribution/value mapping (Optuna → atune).
 fn map_distribution(
     distribution: &Value,
     internal: f64,
-) -> core::result::Result<(Distribution, ParamValue), String> {
+    param_name: &str,
+) -> Result<(Distribution, ParamValue)> {
     let name = distribution
         .get("name")
         .and_then(Value::as_str)
-        .ok_or("distribution has no name")?;
+        .ok_or_else(|| malformed(format!("param `{param_name}` distribution has no name")))?;
     let attributes = distribution
         .get("attributes")
         .and_then(Value::as_object)
-        .ok_or("distribution has no attributes")?;
+        .ok_or_else(|| {
+            malformed(format!(
+                "param `{param_name}` distribution has no attributes"
+            ))
+        })?;
     let attr = |key: &str| attributes.get(key);
 
-    match name {
+    let pair = match name {
         "FloatDistribution" => {
             let low = attr("low")
                 .and_then(tolerant_f64)
-                .ok_or("float low missing")?;
+                .ok_or_else(|| malformed(format!("param `{param_name}` float low missing")))?;
             let high = attr("high")
                 .and_then(tolerant_f64)
-                .ok_or("float high missing")?;
+                .ok_or_else(|| malformed(format!("param `{param_name}` float high missing")))?;
             let log = attr("log").and_then(Value::as_bool).unwrap_or(false);
             let step = match attr("step") {
                 None | Some(Value::Null) => None,
-                Some(value) => Some(tolerant_f64(value).ok_or("float step not a number")?),
+                Some(value) => Some(tolerant_f64(value).ok_or_else(|| {
+                    malformed(format!("param `{param_name}` float step is not numeric"))
+                })?),
             };
-            let dist = Distribution::new_float(low, high, log, step).map_err(|e| e.to_string())?;
+            let dist = Distribution::new_float(low, high, log, step)?;
             Ok((dist, ParamValue::F64(internal)))
         }
         "IntDistribution" => {
             let low = attr("low")
                 .and_then(tolerant_i64)
-                .ok_or("int low missing")?;
+                .ok_or_else(|| malformed(format!("param `{param_name}` int low missing")))?;
             let high = attr("high")
                 .and_then(tolerant_i64)
-                .ok_or("int high missing")?;
+                .ok_or_else(|| malformed(format!("param `{param_name}` int high missing")))?;
             let log = attr("log").and_then(Value::as_bool).unwrap_or(false);
-            let step = attr("step").and_then(tolerant_i64).unwrap_or(1);
-            let dist = Distribution::new_int(low, high, log, step).map_err(|e| e.to_string())?;
-            Ok((dist, ParamValue::I64(round_to_i64(internal))))
+            let step = match attr("step") {
+                None => 1,
+                Some(value) => tolerant_i64(value).ok_or_else(|| {
+                    malformed(format!("param `{param_name}` int step is not an integer"))
+                })?,
+            };
+            let dist = Distribution::new_int(low, high, log, step)?;
+            let value = checked_i64(internal, param_name)?;
+            Ok((dist, ParamValue::I64(value)))
         }
         "CategoricalDistribution" => {
-            let choices = attr("choices")
-                .and_then(Value::as_array)
-                .ok_or("categorical has no choices")?;
+            let choices = attr("choices").and_then(Value::as_array).ok_or_else(|| {
+                malformed(format!("param `{param_name}` categorical has no choices"))
+            })?;
             if is_boolean_choices(choices) {
-                Ok((
-                    Distribution::Bool,
-                    ParamValue::Bool(round_to_i64(internal) != 0),
-                ))
+                let value = checked_index(internal, choices.len(), param_name)?;
+                Ok((Distribution::Bool, ParamValue::Bool(value != 0)))
             } else {
                 let labels = choices
                     .iter()
                     .map(scalar_label)
-                    .collect::<core::result::Result<Vec<String>, String>>()?;
-                let dist = Distribution::cat_labels(labels).map_err(|e| e.to_string())?;
-                Ok((dist, ParamValue::Cat(round_to_u32(internal))))
+                    .collect::<core::result::Result<Vec<String>, String>>()
+                    .map_err(|reason| incompatible(param_name, reason))?;
+                let dist = Distribution::cat_labels(labels).map_err(|error| {
+                    incompatible(
+                        param_name,
+                        format!("categorical choices cannot be represented: {error}"),
+                    )
+                })?;
+                let value = checked_index(internal, choices.len(), param_name)?;
+                Ok((dist, ParamValue::Cat(value)))
             }
         }
-        other => Err(format!("unsupported distribution `{other}`")),
+        other => Err(incompatible(
+            param_name,
+            format!("unsupported distribution `{other}"),
+        )),
+    }?;
+    if !pair.0.contains(&pair.1) {
+        return Err(Error::OutOfRange {
+            param: param_name.to_owned(),
+            detail: "recorded internal value is outside its distribution".to_owned(),
+        });
     }
+    Ok(pair)
 }
 
 /// `true` if the choices are exactly the two JSON booleans `[false, true]` — the
@@ -875,8 +1340,7 @@ fn is_boolean_choices(choices: &[Value]) -> bool {
 }
 
 /// A categorical choice as an atune label. atune categoricals are by label,
-/// so a JSON scalar maps to its text; a
-/// non-scalar choice (array/object) is refused, naming why.
+/// so a JSON scalar maps to its text; an array/object is incompatible.
 fn scalar_label(choice: &Value) -> core::result::Result<String, String> {
     match choice {
         Value::String(s) => Ok(s.clone()),
@@ -907,18 +1371,41 @@ fn tolerant_f64(value: &Value) -> Option<f64> {
 
 /// An integer field, accepting a JSON integer or a whole-valued JSON float
 /// (Optuna writes int bounds as integers, but a hand-edited journal may not).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn tolerant_i64(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| value.as_f64().map(round_to_i64))
+    if let Some(value) = value.as_i64() {
+        return Some(value);
+    }
+    let value = value.as_f64()?;
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < i64::MIN as f64
+        || value >= i64::MAX as f64
+    {
+        return None;
+    }
+    Some(value as i64)
 }
 
-/// A JSON array of numbers (tolerating the non-finite sentinels) as a `Vec`.
-/// `None` if it is not an array, or an entry is not a number.
-fn value_vec(value: &Value) -> Option<Vec<f64>> {
-    value
-        .as_array()?
-        .iter()
-        .map(tolerant_f64)
-        .collect::<Option<Vec<f64>>>()
+/// Parses an optional JSON array of numbers, distinguishing a missing/null
+/// objective from a malformed non-array or non-numeric objective.
+fn parse_optional_values(value: Option<&Value>) -> Result<Option<Vec<f64>>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let values = value
+                .as_array()
+                .ok_or_else(|| malformed("objective values are not an array"))?;
+            let values = values
+                .iter()
+                .map(|value| {
+                    tolerant_f64(value)
+                        .ok_or_else(|| malformed("objective values contain a non-number"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(values))
+        }
+    }
 }
 
 /// Parses a stringified distribution document (the `distribution` field), itself
@@ -927,24 +1414,39 @@ fn parse_distribution_doc(text: &str) -> Option<Value> {
     serde_json::from_str(&sanitize_non_finite(text)).ok()
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Optuna stores a param as a float internal repr; `as` saturates and maps NaN to 0, \
-              the total behaviour that mirrors `internal_repr` on the export side"
-)]
-fn round_to_i64(value: f64) -> i64 {
-    value.round() as i64
+/// Converts an Optuna integer internal value without clamping malformed data.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn checked_i64(value: f64, param: &str) -> Result<i64> {
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < i64::MIN as f64
+        || value >= i64::MAX as f64
+    {
+        return Err(Error::OutOfRange {
+            param: param.to_owned(),
+            detail: "integer internal value is not representable".to_owned(),
+        });
+    }
+    Ok(value as i64)
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a categorical index is a small non-negative integer; `as` saturates an out-of-range \
-              float to a clamped index rather than panicking"
-)]
-fn round_to_u32(value: f64) -> u32 {
-    value.round() as u32
+/// Converts and bounds-checks an Optuna categorical internal index.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn checked_index(value: f64, choices: usize, param: &str) -> Result<u32> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
+        return Err(Error::OutOfRange {
+            param: param.to_owned(),
+            detail: "categorical internal value is not an index".to_owned(),
+        });
+    }
+    let index = value as usize;
+    if index >= choices || index > u32::MAX as usize {
+        return Err(Error::OutOfRange {
+            param: param.to_owned(),
+            detail: "categorical internal index is outside choices".to_owned(),
+        });
+    }
+    Ok(index as u32)
 }
 
 // ------------------------------------------------------------- non-finite scan
@@ -1019,11 +1521,19 @@ fn match_non_finite(rest: &[u8]) -> Option<(usize, &'static str)> {
 )]
 mod tests {
     use super::{import_journal, sanitize_non_finite};
+    use atune_core::error::{Error, Result};
+    use atune_core::id::{StudyId, TrialId};
     use atune_core::space::{Distribution, ParamValue};
-    use atune_core::storage::{MemStorage, Storage};
-    use atune_core::study::Direction;
-    use atune_core::trial::TrialState;
+    use atune_core::storage::{
+        AbandonRequest, ClaimRequest, Cursor as StorageCursor, FailStaleRequest, FencedMutation,
+        FencedMutationRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxKey,
+        OutboxPhase, ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
+        StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    };
+    use atune_core::study::{Direction, StudyConfig};
+    use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
     use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
 
     /// Imports a journal string into a fresh `MemStorage`, returning it plus the
     /// report.
@@ -1031,6 +1541,381 @@ mod tests {
         let storage = MemStorage::new();
         let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
         (storage, report)
+    }
+
+    #[test]
+    fn imports_unreserved_study_and_trial_user_attrs_as_json() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"attrs","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":2,"study_id":0,"user_attr":{"dataset":{"sha":"abc","folds":[1,2]}}}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"note":[true,null,3]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+
+        let (storage, report) = import(text);
+        assert_eq!(report.incompatible, 0);
+        assert_eq!(
+            storage.study_user_attrs(StudyId::new(0)).unwrap()["dataset"],
+            serde_json::json!({"sha": "abc", "folds": [1, 2]})
+        );
+        assert_eq!(
+            storage.get_trial(TrialId::new(0)).unwrap().user_attrs["note"],
+            serde_json::json!([true, null, 3])
+        );
+    }
+
+    #[test]
+    fn exported_user_attrs_import_back_without_entering_the_reserved_namespace() {
+        let config = StudyConfig::new("attrs-round-trip");
+        let mut study_attrs = atune_core::UserAttrs::new();
+        study_attrs.insert("dataset".into(), serde_json::json!({"sha": "abc"}));
+        let mut trial = FrozenTrial::new(
+            TrialId::new(7),
+            atune_core::id::TrialNumber::new(0),
+            StudyId::new(3),
+            0,
+        );
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![1.0]);
+        trial
+            .user_attrs
+            .insert("note".into(), serde_json::json!({"owner": "user"}));
+        let mut journal = Vec::new();
+        crate::optuna_compat::write_journal_with_attrs(
+            &mut journal,
+            &config,
+            &study_attrs,
+            &[crate::optuna_compat::ExportTrial::new(&trial, None)],
+        )
+        .unwrap();
+
+        let storage = MemStorage::new();
+        let report = import_journal(Cursor::new(journal), &storage).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(
+            storage.study_user_attrs(StudyId::new(0)).unwrap()["dataset"],
+            serde_json::json!({"sha": "abc"})
+        );
+        let imported = storage.get_trial(TrialId::new(0)).unwrap();
+        assert_eq!(
+            imported.user_attrs["note"],
+            serde_json::json!({"owner": "user"})
+        );
+        assert!(
+            imported
+                .user_attrs
+                .keys()
+                .all(|key| !key.starts_with("atune:"))
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FaultPoint {
+        Report,
+        Terminal,
+        AbandonRace,
+    }
+
+    struct FaultState {
+        point: FaultPoint,
+        fired: bool,
+        raw_trial_calls: usize,
+    }
+
+    /// A lifecycle-capable `MemStorage` whose one-shot failures exercise the
+    /// importer cleanup boundary without changing production backends.
+    struct FaultStorage {
+        inner: Arc<MemStorage>,
+        lifecycle: FaultLifecycle,
+    }
+
+    struct FaultLifecycle {
+        inner: Arc<MemStorage>,
+        state: Arc<Mutex<FaultState>>,
+    }
+
+    impl FaultStorage {
+        fn new(point: FaultPoint) -> Self {
+            let inner = Arc::new(MemStorage::new());
+            let state = Arc::new(Mutex::new(FaultState {
+                point,
+                fired: false,
+                raw_trial_calls: 0,
+            }));
+            Self {
+                inner: Arc::clone(&inner),
+                lifecycle: FaultLifecycle { inner, state },
+            }
+        }
+
+        fn raw_trial_calls(&self) -> usize {
+            self.lifecycle.state.lock().unwrap().raw_trial_calls
+        }
+
+        fn mark_raw_trial_call(&self) {
+            self.lifecycle.state.lock().unwrap().raw_trial_calls += 1;
+        }
+    }
+
+    impl FaultLifecycle {
+        fn backend(&self) -> &dyn TrialLifecycleStorage {
+            self.inner.trial_lifecycle().unwrap()
+        }
+
+        fn take(&self, point: FaultPoint) -> bool {
+            let mut state = self.state.lock().unwrap();
+            if state.point == point && !state.fired {
+                state.fired = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    impl Storage for FaultStorage {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.mark_raw_trial_call();
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.mark_raw_trial_call();
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.mark_raw_trial_call();
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.mark_raw_trial_call();
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.mark_raw_trial_call();
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.mark_raw_trial_call();
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.mark_raw_trial_call();
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            Some(&self.lifecycle)
+        }
+
+        fn sync(
+            &self,
+            study: StudyId,
+            cursor: StorageCursor,
+        ) -> Result<(Vec<TrialDelta>, StorageCursor)> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
+
+    impl TrialLifecycleStorage for FaultLifecycle {
+        fn reserve_and_create_if_budget(
+            &self,
+            request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            self.backend().reserve_and_create_if_budget(request)
+        }
+
+        fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+            if self.take(FaultPoint::AbandonRace) {
+                return Ok(false);
+            }
+            self.backend().abandon(request)
+        }
+
+        fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+            self.backend().observe(trial)
+        }
+
+        fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+            self.backend().claim(request)
+        }
+
+        fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+            self.backend().renew(request)
+        }
+
+        fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+            self.backend().fail_stale(request)
+        }
+
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+            if matches!(&request.mutation, FencedMutation::Report { .. })
+                && self.take(FaultPoint::Report)
+            {
+                return Err(Error::Storage("injected fenced report failure".to_owned()));
+            }
+            self.backend().fenced_mutate(request)
+        }
+
+        fn terminal(&self, request: TerminalRequest) -> Result<()> {
+            self.backend().terminal(request)
+        }
+
+        fn terminal_with_intent(
+            &self,
+            request: TerminalRequest,
+            intent: atune_core::storage::FinalizationIntent,
+        ) -> Result<OutboxKey> {
+            if self.take(FaultPoint::Terminal) {
+                return Err(Error::Storage("injected terminal failure".to_owned()));
+            }
+            self.backend().terminal_with_intent(request, intent)
+        }
+
+        fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
+            self.backend().advance_outbox(request)
+        }
+    }
+
+    fn complete_template_journal(distribution: &str, internal: &str) -> String {
+        let distribution = serde_json::to_string(distribution).unwrap();
+        format!(
+            concat!(
+                "{{\"op_code\":0,\"study_name\":\"faults\",\"directions\":[1]}}\n",
+                "{{\"op_code\":4,\"study_id\":0,\"state\":1,\"value\":1.0,\"values\":null,",
+                "\"distributions\":{{\"x\":{distribution}}},\"params\":{{\"x\":{internal}}},",
+                "\"user_attrs\":{{}},\"system_attrs\":{{}},\"intermediate_values\":{{}}}}\n"
+            ),
+            distribution = distribution,
+            internal = internal,
+        )
+    }
+
+    #[test]
+    fn malformed_trial_aborts_before_any_destination_creation() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"malformed","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0}"#,
+            "\n",
+            r#"{"op_code":5,"trial_id":0,"param_name":"x","param_value_internal":1}"#,
+            "\n",
+        );
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+        assert!(matches!(error, Error::Storage(_)));
+        assert!(!matches!(error, Error::Incompatible { .. }));
+        assert!(storage.study_config(StudyId::new(0)).is_err());
+        assert!(storage.get_trial(TrialId::new(0)).is_err());
+    }
+
+    #[test]
+    fn semantic_incompatibility_is_counted_without_a_ghost_trial() {
+        let text =
+            complete_template_journal(r#"{"name":"FutureDistribution","attributes":{}}"#, "0");
+        let storage = MemStorage::new();
+        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+        assert_eq!(report.parsed, 1);
+        assert_eq!(report.attempted, 0);
+        assert_eq!(report.committed, 0);
+        assert_eq!(report.incompatible, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.skipped_total(), 1);
+        assert!(storage.get_trial(TrialId::new(0)).is_err());
+    }
+
+    #[test]
+    fn fenced_report_fault_aborts_and_cleans_up_the_claim() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"fault-report","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0}"#,
+            "\n",
+            r#"{"op_code":7,"trial_id":0,"step":0,"intermediate_value":0.5}"#,
+            "\n",
+            r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.0]}"#,
+            "\n",
+        );
+        let storage = FaultStorage::new(FaultPoint::Report);
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+        assert!(matches!(error, Error::Storage(_)));
+        assert_eq!(
+            storage.get_trial(TrialId::new(0)).unwrap().state,
+            TrialState::Failed
+        );
+        assert_eq!(storage.raw_trial_calls(), 0);
+    }
+
+    #[test]
+    fn terminal_fault_aborts_and_cleans_up_the_claim() {
+        let text = complete_template_journal(
+            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+            "1.0",
+        );
+        let storage = FaultStorage::new(FaultPoint::Terminal);
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+        assert!(matches!(error, Error::Storage(_)));
+        assert_eq!(
+            storage.get_trial(TrialId::new(0)).unwrap().state,
+            TrialState::Failed
+        );
+        assert_eq!(storage.raw_trial_calls(), 0);
+    }
+
+    #[test]
+    fn lost_abandon_race_is_a_failure_not_an_incompatible_skip() {
+        let first = complete_template_journal(
+            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+            "1.0",
+        );
+        let second = complete_template_journal(
+            r#"{"name":"IntDistribution","attributes":{"low":0,"high":2,"log":false,"step":1}}"#,
+            "1",
+        );
+        let second_trial = second.split_once('\n').unwrap().1;
+        let text = format!("{first}{second_trial}");
+        let storage = FaultStorage::new(FaultPoint::AbandonRace);
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+        assert!(matches!(error, Error::LostRace));
+        assert_eq!(
+            storage.get_trial(TrialId::new(0)).unwrap().state,
+            TrialState::Complete
+        );
+        assert_eq!(
+            storage.get_trial(TrialId::new(1)).unwrap().state,
+            TrialState::Waiting
+        );
     }
 
     #[test]
@@ -1077,14 +1962,18 @@ mod tests {
         let (storage, report) = import(text);
         assert_eq!(report.studies, 1);
         assert_eq!(report.trials, 1);
+        assert_eq!(report.parsed, 1);
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.incompatible, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.count(), report.trials);
 
-        let config = storage
-            .study_config(atune_core::id::StudyId::new(0))
-            .unwrap();
+        let config = storage.study_config(StudyId::new(0)).unwrap();
         assert_eq!(config.name(), "g");
         assert_eq!(config.directions(), [Direction::Minimize]);
 
-        let trial = storage.get_trial(atune_core::id::TrialId::new(0)).unwrap();
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.state, TrialState::Complete);
         assert_eq!(trial.single_objective_value(), Some(0.25));
         // Categorical resolved to the right index (2 = "rmsprop").
@@ -1105,7 +1994,7 @@ mod tests {
             "\n",
         );
         let (storage, _report) = import(text);
-        let trial = storage.get_trial(atune_core::id::TrialId::new(0)).unwrap();
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.params.get("units"), Some(&ParamValue::I64(8)));
         assert!(matches!(
             trial.distributions.get("units"),
@@ -1127,7 +2016,7 @@ mod tests {
             "\n",
         );
         let (storage, _report) = import(text);
-        let trial = storage.get_trial(atune_core::id::TrialId::new(0)).unwrap();
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.state, TrialState::Complete);
         assert_eq!(trial.single_objective_value(), Some(f64::INFINITY));
     }
@@ -1147,7 +2036,7 @@ mod tests {
             "\n",
         );
         let (storage, report) = import(text);
-        let trial = storage.get_trial(atune_core::id::TrialId::new(0)).unwrap();
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.state, TrialState::Failed);
         assert_eq!(trial.error.as_deref(), Some("boom"));
         assert!(
@@ -1171,7 +2060,7 @@ mod tests {
             "\n",
         );
         let (storage, _report) = import(text);
-        let trial = storage.get_trial(atune_core::id::TrialId::new(0)).unwrap();
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.state, TrialState::Pruned);
         assert_eq!(trial.single_objective_value(), Some(0.55));
     }
@@ -1188,14 +2077,12 @@ mod tests {
         );
         let (storage, report) = import(text);
         assert_eq!(report.trials, 1);
-        let config = storage
-            .study_config(atune_core::id::StudyId::new(0))
-            .unwrap();
+        let config = storage.study_config(StudyId::new(0)).unwrap();
         assert_eq!(
             config.directions(),
             [Direction::Minimize, Direction::Maximize]
         );
-        let trial = storage.get_trial(atune_core::id::TrialId::new(0)).unwrap();
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.objective_value(), Some(&[1.5, 2.5][..]));
     }
 }

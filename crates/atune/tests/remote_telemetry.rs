@@ -1,0 +1,194 @@
+//! The remote client's metric call sites, captured.
+//!
+//! `atune_core`'s own tests pin the *shape* of a metric event — its names and
+//! its field set. What they cannot show is that anything ever emits one, or
+//! that the two halves of a call can be joined back together, which is the
+//! only reason the operation id is on the event at all. That is what this
+//! file checks, over a real socket.
+#![cfg(feature = "remote")]
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
+
+use atune::remote::RemoteStorage;
+use atune_core::storage::{MemStorage, Storage};
+use atune_core::study::StudyConfig;
+use atune_core::telemetry::{METRICS_TARGET, Metric};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// One captured metric event, as an exporter would see it: two label strings,
+/// a value, and the operation it belongs to.
+#[derive(Debug, Default, Clone)]
+struct Event {
+    fields: BTreeMap<String, String>,
+}
+
+impl Event {
+    fn get(&self, name: &str) -> &str {
+        self.fields.get(name).map_or("", String::as_str)
+    }
+}
+
+impl tracing::field::Visit for Event {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+        self.fields
+            .insert(field.name().to_owned(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_string());
+    }
+}
+
+/// Keeps every event on the metrics target and ignores the rest.
+#[derive(Debug, Default, Clone)]
+struct Capture {
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Capture {
+    fn events(&self) -> Vec<Event> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == METRICS_TARGET
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut captured = Event::default();
+        event.record(&mut captured);
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(captured);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Every remote call emits its queue time and its latency, and the two carry
+/// the same operation id so an operator can tell "waiting for the handle" from
+/// "waiting for the server" *for one call* rather than in aggregate.
+#[test]
+fn a_remote_call_emits_a_joinable_queue_time_and_latency() {
+    let capture = Capture::default();
+    let seen = capture.clone();
+
+    tracing::subscriber::with_default(capture, || {
+        let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+            .expect("the embedded server must start");
+        let study = remote
+            .create_study(StudyConfig::new("telemetry"))
+            .expect("create_study must succeed");
+        let trial = remote.create_trial(study, None).expect("create_trial");
+        remote.get_trial(trial.id).expect("get_trial");
+    });
+
+    let events = seen.events();
+    assert!(!events.is_empty(), "no metric event reached the subscriber");
+
+    let queue: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.get("metric") == Metric::RemoteQueueTime.name())
+        .collect();
+    let latency: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.get("metric") == Metric::RemoteRequestLatency.name())
+        .collect();
+
+    assert!(
+        queue.len() >= 3 && latency.len() == queue.len(),
+        "every call must emit exactly one of each: {} queue, {} latency",
+        queue.len(),
+        latency.len()
+    );
+
+    // The join: the ids pair up one for one, and none of them is the null id —
+    // a metric that always says `operation=0` looks joinable and is not.
+    let queue_ids: Vec<&str> = queue.iter().map(|e| e.get("operation")).collect();
+    let latency_ids: Vec<&str> = latency.iter().map(|e| e.get("operation")).collect();
+    assert_eq!(queue_ids, latency_ids, "the two halves must share an id");
+    assert!(
+        queue_ids.iter().all(|id| *id != "0"),
+        "a call's measurements must carry a real operation id: {queue_ids:?}"
+    );
+    let mut unique = queue_ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        queue_ids.len(),
+        "two different calls must not share one id: {queue_ids:?}"
+    );
+
+    // The cardinality contract, at a real call site: two closed labels, a
+    // value, and the id — nothing per-trial or per-study smuggled alongside.
+    for event in queue.iter().chain(&latency) {
+        let mut names: Vec<&str> = event.fields.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["metric", "operation", "outcome", "value"],
+            "unexpected field set on a metric event"
+        );
+        assert_eq!(event.get("outcome"), "ok");
+    }
+}
+
+/// Telemetry-off equivalence: with no subscriber installed, the same calls
+/// return the same answers. A metric that could change a result would not be a
+/// measurement.
+#[test]
+fn the_same_calls_behave_identically_with_no_subscriber_installed() {
+    let observed = {
+        let capture = Capture::default();
+        let seen = capture.clone();
+        let trials = tracing::subscriber::with_default(capture, || {
+            let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+            let study = remote
+                .create_study(StudyConfig::new("equivalence"))
+                .unwrap();
+            (0..4)
+                .map(|_| remote.create_trial(study, None).unwrap().number.get())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            !seen.events().is_empty(),
+            "the observed run must be observed"
+        );
+        trials
+    };
+
+    let unobserved = {
+        let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+        let study = remote
+            .create_study(StudyConfig::new("equivalence"))
+            .unwrap();
+        (0..4)
+            .map(|_| remote.create_trial(study, None).unwrap().number.get())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(observed, unobserved, "telemetry changed a result");
+}

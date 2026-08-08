@@ -53,7 +53,7 @@
 //!   from [`direction_code`](super::mapping::direction_code) /
 //!   [`state_code`](super::mapping::state_code) so the RDB name, the journal
 //!   integer and the `Paused → RUNNING` decision have a single source of truth.
-//! - **Study- and trial-level `atune:` attrs** — flattened by the *same*
+//! - **Study and trial user attrs plus generated `atune:` attrs** — flattened by the *same*
 //!   [`study_user_attrs`](super::study_user_attrs) /
 //!   [`trial_user_attrs`](super::trial_user_attrs) the journal uses, their JSON
 //!   values rendered by the same writer, into `study_user_attributes` /
@@ -102,6 +102,7 @@
 //!   Optuna's native `NAN` variant and loads back as `nan`.
 use std::path::Path;
 
+use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::ReplicateFan;
 use atune_core::study::{Direction, Study, StudyConfig};
@@ -111,7 +112,7 @@ use rusqlite::{Connection, params};
 use super::datetime::millis_to_iso8601;
 use super::json::Json;
 use super::mapping::{direction_code, distribution_json, internal_repr, state_code};
-use super::{ExportTrial, study_user_attrs, trial_user_attrs};
+use super::{ExportTrial, study_user_attrs, trial_user_attrs, validate_export_attrs};
 
 /// The single study's id in the RDB (Optuna ids are 1-based).
 const STUDY_ID: i64 = 1;
@@ -261,6 +262,7 @@ CREATE INDEX ix_trials_study_id ON trials (study_id);
 /// replaced; [`Error::NotFound`] if the study or a trial vanished mid-export.
 pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
     let config = study.config();
+    let user_attrs = study.user_attrs()?;
     let view = study.view()?;
 
     // `all()` is already ordered by trial number; collect owned snapshots so the
@@ -276,7 +278,7 @@ pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
         .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
         .collect();
 
-    write_rdb(path, config, &exports)
+    write_rdb(path, config, &user_attrs, &exports)
 }
 
 /// Writes the whole database for a study's `config` and prepared `trials`.
@@ -285,7 +287,13 @@ pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
 /// caller assembling them from elsewhere — uses it directly). Everything runs in
 /// **one transaction**: either the file is a complete Optuna study or it is not
 /// written at all.
-fn write_rdb(path: &Path, config: &StudyConfig, trials: &[ExportTrial<'_>]) -> Result<()> {
+fn write_rdb(
+    path: &Path,
+    config: &StudyConfig,
+    user_attrs: &UserAttrs,
+    trials: &[ExportTrial<'_>],
+) -> Result<()> {
+    validate_export_attrs(user_attrs, trials)?;
     if path.exists() {
         std::fs::remove_file(path).map_err(|err| {
             Error::Storage(format!(
@@ -324,7 +332,7 @@ fn write_rdb(path: &Path, config: &StudyConfig, trials: &[ExportTrial<'_>]) -> R
     .map_err(|err| sql("inserting the study", &err))?;
 
     write_directions(&tx, config)?;
-    write_study_user_attrs(&tx, config)?;
+    write_study_user_attrs(&tx, config, user_attrs)?;
     write_trials(&tx, config, trials)?;
 
     tx.commit()
@@ -353,14 +361,18 @@ fn write_directions(tx: &rusqlite::Transaction<'_>, config: &StudyConfig) -> Res
 }
 
 /// The study-level `atune:` provenance, flattened exactly as the journal does.
-fn write_study_user_attrs(tx: &rusqlite::Transaction<'_>, config: &StudyConfig) -> Result<()> {
+fn write_study_user_attrs(
+    tx: &rusqlite::Transaction<'_>,
+    config: &StudyConfig,
+    user_attrs: &UserAttrs,
+) -> Result<()> {
     let mut stmt = tx
         .prepare(
             "INSERT INTO study_user_attributes \
              (study_user_attribute_id, study_id, \"key\", value_json) VALUES (?1, ?2, ?3, ?4)",
         )
         .map_err(|err| sql("preparing study_user_attributes", &err))?;
-    for (index, (key, value)) in study_user_attrs(config).into_iter().enumerate() {
+    for (index, (key, value)) in study_user_attrs(config, user_attrs).into_iter().enumerate() {
         let value_json = value.to_line();
         stmt.execute(params![index_to_i64(index) + 1, STUDY_ID, key, value_json])
             .map_err(|err| sql("inserting a study user attribute", &err))?;
@@ -752,6 +764,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use atune_core::UserAttrs;
     use atune_core::clock::ManualClock;
     use atune_core::space::{Distribution, ParamValue, Scale};
     use atune_core::storage::MemStorage;
@@ -760,7 +773,7 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::Value;
 
-    use super::export_study_rdb;
+    use super::{ExportTrial, export_study_rdb, write_rdb};
 
     /// 2021-01-01T00:00:00Z in millis — a fixed, nonzero clock so datetimes are
     /// deterministic and never `NULL`.
@@ -1016,6 +1029,72 @@ mod tests {
         assert_eq!(error, "\"diverged: nan loss\"");
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rdb_preserves_user_json_and_rejects_reserved_collisions() {
+        let s = study(StudyConfig::new("rdb-attrs"));
+        s.set_user_attr(
+            "dataset",
+            serde_json::json!({"sha": "abc", "folds": [1, 2]}),
+        )
+        .unwrap();
+        let mut ctx = s.ask().unwrap().unwrap();
+        ctx.set_user_attr("note", serde_json::json!([true, null, 3]))
+            .unwrap();
+        s.tell(ctx, 1.0.into()).unwrap();
+
+        let path = temp_db("attrs");
+        export_study_rdb(&s, &path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let study_json: String = conn
+            .query_row(
+                "SELECT value_json FROM study_user_attributes WHERE \"key\" = 'dataset'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let trial_json: String = conn
+            .query_row(
+                "SELECT value_json FROM trial_user_attributes WHERE \"key\" = 'note'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&study_json).unwrap(),
+            serde_json::json!({"sha": "abc", "folds": [1, 2]})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&trial_json).unwrap(),
+            serde_json::json!([true, null, 3])
+        );
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+
+        let mut forged = FrozenTrial::new(
+            atune_core::id::TrialId::new(1),
+            atune_core::id::TrialNumber::new(0),
+            atune_core::id::StudyId::new(0),
+            0,
+        );
+        forged
+            .user_attrs
+            .insert("atune:error".into(), serde_json::json!("spoofed"));
+        let path = temp_db("attrs-collision");
+        let config = StudyConfig::new("collision");
+        let error = write_rdb(
+            &path,
+            &config,
+            &UserAttrs::new(),
+            &[ExportTrial::new(&forged, None)],
+        )
+        .unwrap_err();
+        assert!(matches!(error, atune_core::Error::Conflict(_)));
+        assert!(
+            !path.exists(),
+            "validation must happen before destination creation"
+        );
     }
 
     #[test]

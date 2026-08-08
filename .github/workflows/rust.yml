@@ -6,6 +6,17 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      live_tier:
+        description: >-
+          Run the environment-gated live tier. Only meaningful on a runner that
+          rather than reporting a pass it did not earn.
+        type: boolean
+        default: false
+      live_runner:
+        description: The runner label carrying ATUNE_NFS_DIR.
+        type: string
+        default: self-hosted
 
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
@@ -17,6 +28,8 @@ permissions:
 env:
   MSRV: "1.92"
   CARGO_TERM_COLOR: always
+  # Written down so an advisory verdict is reproducible; see the `deny` job.
+  CARGO_DENY: "0.20.2"
 
 jobs:
   release_gate:
@@ -226,16 +239,117 @@ jobs:
       - name: cargo check atune_gui (wasm32-unknown-unknown)
         run: cargo check -p atune_gui --target wasm32-unknown-unknown --no-default-features
 
-  deny:
+  # ---------------------------------------------------------------- slow tier
+  #
+  # Everything whose cost, not whose environment, keeps it out of the fast loop:
+  # the `#[ignore]`d GP sweep and the heavy benchmark oracles. Owned by whoever
+  # merges to `main`; a failure here is a real regression, not a flake, because
+  # nothing in this tier depends on a machine outside the runner.
+  slow:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    # A bound, because the default is GitHub's six hours: a hung job holds a
-    # runner and reports nothing until then. Generous against the observed cost,
-    # so it fires on a hang rather than on a slow runner.
-    timeout-minutes: 15
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v5
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: dtolnay/rust-toolchain@master
         with:
-          command: check advisories bans licenses sources
+          toolchain: ${{ env.MSRV }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # `--ignored` runs *only* the ignored cases, which is the point: the fast
+      # loop already ran the rest, and running them twice would double the cost
+      # of the tier that exists because cost is the problem.
+      - name: slow tier — the GP sweep and heavy oracles
+        run: cargo test -p atune_bench --release -- --ignored --nocapture
+        env:
+          RUST_BACKTRACE: "1"
+
+  # ---------------------------------------------------------------- live tier
+  #
+  # Tests that need a machine this repository does not own: a real shared
+  # suites are already written and already proven — the NFS suite against a real NFSv4
+  # mount, the Oniro suite against a pinned sibling commit — so this job schedules and
+  # retains them, it does not reimplement them.
+  #
+  # Manual on purpose: a hosted runner has neither prerequisite, so a scheduled
+  # run would fail for the wrong reason every time and teach everyone to ignore
+  # it. The owner dispatches it from a machine (or self-hosted runner) that has
+  # them, and the logs are retained as evidence. An
+  # unavailable prerequisite means the claim stays open — never a silent pass.
+  live:
+    if: github.event_name == 'workflow_dispatch' && inputs.live_tier
+    runs-on: ${{ inputs.live_runner }}
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - name: refuse to pretend — both prerequisites must be real
+        run: |
+          test -n "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR is unset; the NFS claim stays open"; exit 1; }
+          test -d "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR=${ATUNE_NFS_DIR} is not a directory"; exit 1; }
+          nfs_type=$(findmnt --raw --target "${ATUNE_NFS_DIR}" --noheadings --output FSTYPE)
+          test "$nfs_type" = nfs4 || { echo "ATUNE_NFS_DIR is $nfs_type, not NFSv4"; exit 1; }
+          nfs_options=$(findmnt --raw --target "${ATUNE_NFS_DIR}" --noheadings --output OPTIONS)
+          case ",$nfs_options," in *,vers=4.2,*) ;; *) echo "ATUNE_NFS_DIR lacks NFSv4.2 mount option: $nfs_options" >&2; exit 1 ;; esac
+        env:
+          ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
+
+      - name: live tier — the real shared filesystem
+        run: cargo test -p atune_core --test journal_nfs -- --ignored --nocapture 2>&1 | tee live-nfs.log
+        env:
+          ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
+          RUST_BACKTRACE: "1"
+
+      # Retention is the deliverable: an earlier campaign's evidence lived in /tmp
+      # and a reboot would have taken it. Ninety days outlives any plausible
+      # question about which sibling commit a claim was made against.
+      - name: retain the live evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-tier-${{ github.run_id }}
+          path: |
+            live-nfs.log
+          retention-days: 90
+
+  deny:
+    runs-on: ubuntu-latest
+    # A bound, because the default is GitHub's six hours: a hung job holds a
+    # runner and reports nothing until then. Generous against the observed cost,
+    # the other bounds because this job now builds its own pinned tool.
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # A pinned version, installed here, rather than `cargo-deny-action@v2`,
+      # whose floating tag resolves to whatever `cargo-deny` it ships that day.
+      # That float is not cosmetic: 0.18.2 cannot parse a CVSS 4.0 advisory
+      # record (`RUSTSEC-2025-0138`) and fails the whole advisory database, so a
+      # developer running `cargo deny` locally and this job could reach opposite
+      # verdicts about the identical tree — and the local one was the honest
+      # one. With the version written down, an advisory result is reproducible
+      # and upgrading it is a reviewable change rather than a silent Tuesday.
+      - name: install the pinned cargo-deny
+        run: cargo install cargo-deny --version ${{ env.CARGO_DENY }} --locked
+
+      - name: cargo deny
+        run: cargo deny check advisories bans licenses sources

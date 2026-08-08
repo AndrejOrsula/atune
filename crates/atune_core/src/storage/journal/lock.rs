@@ -1,53 +1,69 @@
-//! The advisory append lock — the only thing that serialises writers.
+//! The renewable journal lease — the only thing that serialises writers.
 //!
 //! # Why not `flock`/`fcntl`
 //!
 //! The journal's headline use is a SLURM array of workers against one file on
-//! a shared filesystem. POSIX record locks
-//! are exactly what one should not rely on there: `fcntl` locks over NFS need
-//! a working `rpc.lockd`/NLM (or `NFSv4` state) on both ends, silently degrade
-//! to no-ops on some exports, are lost across a server reboot, and `flock` is
-//! emulated locally — that is, *not shared* — on several implementations.
-//! Depending on them would make correctness a property of the site's mount
-//! options.
+//! a shared filesystem. POSIX record locks are exactly what one should not
+//! rely on there: `fcntl` locks over NFS need a working `rpc.lockd`/NLM (or
+//! `NFSv4` state) on both ends, silently degrade to no-ops on some exports, are
+//! lost across a server reboot, and `flock` is emulated locally — that is, not
+//! shared — on several implementations. Depending on them would make
+//! correctness a property of the site's mount options.
 //!
 //! # What is used instead
 //!
-//! An **exclusive-create lock file** next to the journal, which is the one
-//! primitive every NFS version guarantees:
+//! A lease is a **non-empty directory** published by an atomic `rename`.
+//! Before publication a worker creates a private candidate directory and its
+//! nonce-specific claim inside it. That ordering matters: a stale or delayed
+//! predecessor can remove only its own claim, and the final non-recursive
+//! `remove_dir` succeeds only for an empty predecessor directory. A successor
+//! is published with its claim already present, so an old `Drop` or stale
+//! breaker cannot remove the successor even if it observed the old generation
+//! just before the hand-off.
 //!
-//! - on Unix the lock is a **symlink** whose *target string* carries the
-//!   owner. `symlink(2)` is atomic and does not depend on `O_EXCL`
-//!   emulation — the classic NFS-safe mutual exclusion — and creating it
-//!   costs one round trip with no separate write to make durable.
-//! - elsewhere it is a file created with `O_CREAT|O_EXCL` whose contents
-//!   carry the same owner string.
+//! The claim carries the worker, nonce and acquisition epoch. Its renewable
+//! heartbeat is an owner-specific sidecar, replaced atomically by `rename`,
+//! and carries the current epoch and shared-clock timestamp. A stale breaker
+//! first fences the observed `(nonce, epoch)` with an owner-specific revoke
+//! marker, rechecks the lease, then removes only the old claim and directory.
+//! Renewal refuses a revoked epoch. The epoch and identity are checked again
+//! before a lease is released or a journal mutation is appended.
 //!
-//! Either way the lock is *advisory*: it only excludes other `atune` writers.
+//! A pre-lease symlink/file is still readable for diagnostics and mixed-version
+//! timeout messages, but it is never automatically reclaimed: without a
+//! renewable epoch there is no proof that a wall-clock age means abandonment.
+//! Such a lock requires coordinated manual cleanup or a version-consistent
+//! migration.
+//!
+//! # Fencing boundary
+//!
+//! A lease creates one nonce-specific append ticket before it is published.
+//! The journal stages a complete replacement image in that ticket and commits
+//! it with one `rename`. Breaking a stale lease unlinks the ticket before
+//! removing the old claim. A writer paused after its last identity/epoch check
+//! therefore has no pathname it can create or rename after takeover; its final
+//! `rename` fails, rather than appending through an old file descriptor.
+//!
+//! The ticket is deliberately a sibling of the lock and journal, so staging
+//! and publication use the same-directory atomic-rename primitive as the lease
+//! and snapshot protocols. The journal remains JSON Lines and readers see the
+//! old complete image or the new complete image, never a staged partial one.
+//!
+//! This protocol assumes the same filesystem guarantees as the journal's
+//! snapshot path: exclusive creation of private files/directories and atomic
+//! rename within one directory. It does not claim that an arbitrary NFS
+//! mount provides those guarantees; the ignored real-filesystem test is the
+//! evidence boundary for a particular mount.
+//!
+//! Either way the lock is advisory: it only excludes other `atune` writers.
 //! Nothing stops `echo >> study.jsonl`, and nothing is meant to.
-//!
-//! # Stale locks
-//!
-//! A worker that is `kill -9`ed while holding the lock leaves it behind. The
-//! owner string carries the acquisition timestamp — taken from the injected
-//! [`Clock`](crate::clock::Clock), so every worker on the shared filesystem
-//! compares against the same wall clock — and any worker may break a lock that
-//! is older than the configured grace period. Breaking is
-//! **check-then-remove**: the breaker re-reads the owner string and removes
-//! the lock only if it is still the one it judged stale, so it cannot delete a
-//! fresh lock that appeared in between. That leaves one honest residual race —
-//! two workers judging the same lock stale in the same instant — which the
-//! exclusive create then resolves: only one of them wins the re-acquisition.
-//!
-//! The wait *timeout*, unlike the staleness grace period, is measured with
-//! [`Instant`](std::time::Instant): it is a local duration, not a value shared
-//! between processes, and measuring it with a caller-supplied clock would let
-//! a frozen test clock hang a worker forever.
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long to sleep between attempts, at most.
@@ -56,63 +72,101 @@ const MAX_BACKOFF: Duration = Duration::from_millis(25);
 /// The first sleep between attempts.
 const MIN_BACKOFF: Duration = Duration::from_micros(200);
 
-/// An acquired lock. Dropping it releases the lock.
+/// The process-local part of a lease nonce. The process id is mixed in below,
+/// so separate worker processes do not start with the same nonce sequence.
+static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// An acquired lease. Dropping it releases the lease if this generation still
+/// owns the published directory.
 ///
-/// Best-effort on drop: if the removal fails (the filesystem went away, or
-/// somebody already broke the lock as stale) there is nothing useful left to
-/// do, and panicking in a destructor is not an option.
+/// Drop is best effort: if the filesystem went away, a stale breaker already
+/// reclaimed the lease, or a successor is published, there is nothing useful
+/// left to do and panicking in a destructor is not an option.
 #[derive(Debug)]
 pub(super) struct FileLock {
-    /// The lock path, held so `Drop` can remove it.
-    path: PathBuf,
+    /// Shared lease state used by the renewal thread and mutation fences.
+    lease: Arc<LeaseState>,
+    /// Sending wakes the renewal thread during `Drop`, so a long renewal
+    /// interval never makes releasing a short mutation slow.
+    stop: Option<mpsc::SyncSender<()>>,
+    /// The renewal thread, if it was started successfully.
+    renewer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        // `remove_file` removes the symlink itself, not its (never created)
-        // target, which is exactly what is wanted.
-        let _ = std::fs::remove_file(&self.path);
+        self.stop_renewal();
+        self.lease.release();
     }
 }
 
 impl FileLock {
-    /// Acquires the lock, waiting for at most `timeout_millis`.
+    fn stop_renewal(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(renewer) = self.renewer.take() {
+            let _ = renewer.join();
+        }
+    }
+
+    /// Stops renewal for a deterministic in-crate hand-off test. Production
+    /// callers only stop renewal by dropping the lease.
+    #[cfg(test)]
+    pub(super) fn stop_renewer_for_test(&mut self) {
+        self.stop_renewal();
+    }
+
+    /// Acquires the lease, waiting for at most `timeout_millis`.
     ///
-    /// `clock` is read on every attempt: the stamp written into the lock is
-    /// the moment it was *acquired*, not the moment the wait began, so a
-    /// worker that waited a long time does not start out looking stale.
-    /// `grace_millis` is how old a lock has to be before it may be broken.
+    /// `clock` is read on every attempt and by the renewal thread. The
+    /// timestamp in the lease is therefore the shared-clock moment of its
+    /// latest successful acquisition/renewal, not the moment the wait began;
+    /// it is not used to reclaim a new lease. `grace_millis` is the local
+    /// monotonic observation window for an unchanged owner epoch.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the lock cannot be created for any reason other
-    /// than "somebody else holds it", or if the timeout expires — the second
-    /// case names the current owner, because "who is holding the journal" is
-    /// the first thing an operator asks.
+    /// [`Error::Storage`] if the lease cannot be created for any reason other
+    /// than contention, or if the timeout expires. A lost lease is reported as
+    /// [`Error::LeaseLost`] by [`assert_current`](Self::assert_current).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "candidate preparation, atomic publication, and stale-break ordering form one lease acquisition protocol"
+    )]
     pub(super) fn acquire(
         path: &Path,
         worker: WorkerId,
-        clock: &dyn Clock,
+        clock: &Arc<dyn Clock>,
         grace_millis: u64,
         timeout_millis: u64,
     ) -> Result<Self> {
         let started = Instant::now();
         let timeout = Duration::from_millis(timeout_millis);
+        let grace = Duration::from_millis(grace_millis);
         let mut backoff = MIN_BACKOFF;
+        let mut observation = None;
 
         loop {
             let now_millis = clock.now_millis();
             let owner = Owner {
                 worker,
+                nonce: next_nonce(),
+                epoch: 1,
                 at_millis: now_millis,
             };
-            match create(path, &owner.encode()) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path: path.to_path_buf(),
-                    });
+            let candidate = candidate_path(path, owner.nonce);
+            let heartbeat_path = heartbeat_path(path, owner.nonce);
+            let append_ticket = append_ticket_path(path, owner.nonce);
+
+            match create_append_ticket(&append_ticket) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    // A stale ticket with the same process/generation nonce is
+                    // a local collision. Generate another nonce rather than
+                    // ever reusing a source path.
+                    continue;
                 }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                 Err(err) => {
                     return Err(Error::Storage(format!(
                         "journal lock {}: {err}",
@@ -121,10 +175,94 @@ impl FileLock {
                 }
             }
 
-            // Somebody holds it. Is it a corpse?
-            if let Some(held) = read_owner(path)
-                && now_millis.saturating_sub(held.at_millis) > grace_millis
-            {
+            match prepare_candidate(&candidate, &heartbeat_path, &owner) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    // A stale sidecar/candidate with the same nonce is a
+                    // local collision. Generate another nonce rather than
+                    // treating it as a held published lease.
+                    let _ = std::fs::remove_file(&append_ticket);
+                    continue;
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&append_ticket);
+                    return Err(Error::Storage(format!(
+                        "journal lock {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+
+            match publish_candidate(&candidate, path) {
+                Ok(true) => {
+                    let lease = Arc::new(LeaseState::new(
+                        path.to_path_buf(),
+                        claim_path(path, owner.nonce),
+                        heartbeat_path.clone(),
+                        append_ticket.clone(),
+                        owner,
+                        Arc::clone(clock),
+                    ));
+                    let (stop, renewer) = match start_renewer(Arc::clone(&lease), grace_millis) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            lease.release();
+                            return Err(Error::Storage(format!(
+                                "journal lock {}: cannot start renewal: {err}",
+                                path.display()
+                            )));
+                        }
+                    };
+                    return Ok(Self {
+                        lease,
+                        stop: Some(stop),
+                        renewer: Some(renewer),
+                    });
+                }
+                Ok(false) => {
+                    discard_candidate(&candidate, &heartbeat_path);
+                    let _ = std::fs::remove_file(&append_ticket);
+                }
+                Err(err) => {
+                    discard_candidate(&candidate, &heartbeat_path);
+                    let _ = std::fs::remove_file(&append_ticket);
+                    return Err(Error::Storage(format!(
+                        "journal lock {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+
+            // Somebody holds it. New leases are reclaimed only after the same
+            // identity and epoch have been observed for a local monotonic
+            // grace period. Their wall-clock timestamp is diagnostic only: it
+            // cannot be used to steal a healthy owner whose clock is skewed.
+            // Legacy locks have no renewable epoch. They are intentionally
+            // never auto-broken: their wall-clock timestamp cannot prove that
+            // the old writer is abandoned under clock skew or long work.
+            let Some(held) = read_owner(path) else {
+                observation = None;
+                if remove_empty_lease_directory(path) {
+                    backoff = MIN_BACKOFF;
+                    continue;
+                }
+                if started.elapsed() >= timeout {
+                    return Err(Error::Storage(format!(
+                        "journal lock {} is unreadable: timed out after {timeout_millis} ms",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            };
+            let may_break = if is_lease_directory(path) {
+                unchanged_for_grace(&mut observation, held, grace)
+            } else {
+                observation = None;
+                false
+            };
+            if may_break {
                 break_stale(path, &held);
                 continue;
             }
@@ -142,109 +280,761 @@ impl FileLock {
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
+
+    /// Verifies this lease's identity, epoch and freshness before mutation.
+    pub(super) fn assert_current(&self) -> Result<()> {
+        self.lease.assert_current()
+    }
+
+    /// The source path reserved for this lease's atomic journal publication.
+    pub(super) fn append_ticket_path(&self) -> &Path {
+        &self.lease.append_ticket_path
+    }
 }
 
-/// Who holds a lock, and since when.
+/// The immutable identity and mutable renewal epoch for one lease generation.
+#[derive(Debug)]
+struct LeaseState {
+    path: PathBuf,
+    claim_path: PathBuf,
+    heartbeat_path: PathBuf,
+    append_ticket_path: PathBuf,
+    identity: LeaseIdentity,
+    clock: Arc<dyn Clock>,
+    status: Mutex<LeaseStatus>,
+}
+
+/// The fields that must match before an owner may release or mutate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeaseIdentity {
+    worker: WorkerId,
+    nonce: u64,
+}
+
+#[derive(Debug)]
+struct LeaseStatus {
+    epoch: u64,
+    lost: bool,
+}
+
+/// One waiter's proof that a published owner has not advanced.
+#[derive(Debug)]
+struct LeaseObservation {
+    identity: LeaseIdentity,
+    epoch: u64,
+    first_seen: Instant,
+}
+
+/// Returns true only after one identity/epoch has remained visible locally for
+/// the full grace period. The observation intentionally ignores `at_millis`;
+/// that value comes from another process's potentially skewed wall clock.
+fn unchanged_for_grace(
+    observation: &mut Option<LeaseObservation>,
+    owner: Owner,
+    grace: Duration,
+) -> bool {
+    let now = Instant::now();
+    let same = observation.as_ref().is_some_and(|previous| {
+        previous.identity
+            == (LeaseIdentity {
+                worker: owner.worker,
+                nonce: owner.nonce,
+            })
+            && previous.epoch == owner.epoch
+    });
+    if same {
+        observation
+            .as_ref()
+            .is_some_and(|previous| now.duration_since(previous.first_seen) > grace)
+    } else {
+        *observation = Some(LeaseObservation {
+            identity: LeaseIdentity {
+                worker: owner.worker,
+                nonce: owner.nonce,
+            },
+            epoch: owner.epoch,
+            first_seen: now,
+        });
+        false
+    }
+}
+
+impl LeaseState {
+    fn new(
+        path: PathBuf,
+        claim_path: PathBuf,
+        heartbeat_path: PathBuf,
+        append_ticket_path: PathBuf,
+        owner: Owner,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            path,
+            claim_path,
+            heartbeat_path,
+            append_ticket_path,
+            identity: LeaseIdentity {
+                worker: owner.worker,
+                nonce: owner.nonce,
+            },
+            clock,
+            status: Mutex::new(LeaseStatus {
+                epoch: owner.epoch,
+                lost: false,
+            }),
+        }
+    }
+
+    /// Renews the sidecar with a new epoch, fencing any breaker that observed
+    /// the preceding epoch. The sidecar is outside the published directory,
+    /// so a delayed old renewal can never write into a successor directory.
+    fn renew(&self) -> Result<()> {
+        let mut status = self
+            .status
+            .lock()
+            .map_err(|_| Error::Storage("journal lock lease state poisoned".to_owned()))?;
+        if status.lost
+            || !matches!(
+                revoke_marker_state(
+                    &revoke_path(&self.path, self.identity.nonce, status.epoch),
+                    self.identity,
+                    status.epoch,
+                ),
+                RevokeMarkerState::Missing
+            )
+        {
+            status.lost = true;
+            return Err(Error::LeaseLost);
+        }
+
+        let Some(current) = read_owner(&self.path) else {
+            status.lost = true;
+            return Err(Error::LeaseLost);
+        };
+        if !current.matches(self.identity) || current.epoch != status.epoch {
+            status.lost = true;
+            return Err(Error::LeaseLost);
+        }
+        let previous_epoch = status.epoch;
+        let next = status.epoch.checked_add(1).ok_or_else(|| {
+            status.lost = true;
+            Error::Storage("journal lock lease epoch overflowed".to_owned())
+        })?;
+        let renewed = Owner {
+            worker: self.identity.worker,
+            nonce: self.identity.nonce,
+            epoch: next,
+            at_millis: self.clock.now_millis(),
+        };
+        replace_owner_file(&self.heartbeat_path, &renewed).map_err(|err| {
+            status.lost = true;
+            Error::Storage(format!("journal lock renewal: {err}"))
+        })?;
+        status.epoch = next;
+        if !matches!(
+            revoke_marker_state(
+                &revoke_path(&self.path, self.identity.nonce, previous_epoch),
+                self.identity,
+                previous_epoch,
+            ),
+            RevokeMarkerState::Missing
+        ) || !matches!(
+            revoke_marker_state(
+                &revoke_path(&self.path, self.identity.nonce, next),
+                self.identity,
+                next,
+            ),
+            RevokeMarkerState::Missing
+        ) {
+            status.lost = true;
+            return Err(Error::LeaseLost);
+        }
+        Ok(())
+    }
+
+    /// Checks the published claim and sidecar immediately before a journal
+    /// mutation. The current epoch is read under the same mutex that renewal
+    /// updates, so a renewal cannot produce an in-process false mismatch.
+    fn assert_current(&self) -> Result<()> {
+        let status = self
+            .status
+            .lock()
+            .map_err(|_| Error::Storage("journal lock lease state poisoned".to_owned()))?;
+        if status.lost
+            || !matches!(
+                revoke_marker_state(
+                    &revoke_path(&self.path, self.identity.nonce, status.epoch),
+                    self.identity,
+                    status.epoch,
+                ),
+                RevokeMarkerState::Missing
+            )
+        {
+            return Err(Error::LeaseLost);
+        }
+        let Some(current) = read_owner(&self.path) else {
+            return Err(Error::LeaseLost);
+        };
+        if !current.matches(self.identity) || current.epoch != status.epoch {
+            return Err(Error::LeaseLost);
+        }
+        if !matches!(
+            revoke_marker_state(
+                &revoke_path(&self.path, self.identity.nonce, status.epoch),
+                self.identity,
+                status.epoch,
+            ),
+            RevokeMarkerState::Missing
+        ) {
+            return Err(Error::LeaseLost);
+        }
+        Ok(())
+    }
+
+    /// Releases only this generation. The claim name is nonce-specific and
+    /// `remove_dir` is deliberately non-recursive: if a successor has already
+    /// replaced the directory, its own claim keeps that directory non-empty.
+    fn release(&self) {
+        let can_release = self
+            .status
+            .lock()
+            .ok()
+            .and_then(|status| {
+                let current = read_owner(&self.path)?;
+                (current.matches(self.identity) && current.epoch == status.epoch).then_some(())
+            })
+            .is_some();
+
+        if can_release {
+            let _ = std::fs::remove_file(&self.claim_path);
+            let _ = std::fs::remove_dir(&self.path);
+        }
+        let _ = std::fs::remove_file(&self.heartbeat_path);
+        let _ = std::fs::remove_file(&self.append_ticket_path);
+        if let Ok(status) = self.status.lock() {
+            let _ =
+                std::fs::remove_file(revoke_path(&self.path, self.identity.nonce, status.epoch));
+        }
+    }
+}
+
+/// Starts the lease renewer. The channel makes shutdown prompt even when the
+/// ordinary renewal interval is long.
+fn start_renewer(
+    lease: Arc<LeaseState>,
+    grace_millis: u64,
+) -> std::io::Result<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)> {
+    let interval_millis = grace_millis.saturating_div(3).max(1);
+    let interval = Duration::from_millis(interval_millis);
+    let (stop, wake) = mpsc::sync_channel(0);
+    let handle = std::thread::Builder::new()
+        .name("atune-journal-lease".to_owned())
+        .spawn(move || {
+            loop {
+                match wake.recv_timeout(interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if lease.renew().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+    Ok((stop, handle))
+}
+
+/// Who holds a lease, and since when its heartbeat was recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Owner {
     /// The holding worker.
     worker: WorkerId,
-    /// When it acquired the lock, on the shared clock.
+    /// A process/generation-unique token; worker ids alone are not identity.
+    nonce: u64,
+    /// The renewal epoch within this nonce.
+    epoch: u64,
+    /// The latest successful acquisition or renewal on the shared clock.
     at_millis: u64,
 }
 
 impl Owner {
-    /// The owner string stored in (or as) the lock.
+    /// The owner string stored in the claim and heartbeat sidecar.
     fn encode(self) -> String {
         format!(
-            "atune-journal-lock worker={} at={}",
+            "atune-journal-lock worker={} nonce={} epoch={} at={}",
             self.worker.get(),
+            self.nonce,
+            self.epoch,
             self.at_millis
         )
     }
 
-    /// Parses an owner string, tolerating anything unexpected.
+    /// Parses an owner string. The old worker/at-only spelling is accepted so
+    /// an already-planted legacy lock can still be diagnosed and timed out;
+    /// all new leases include nonce and epoch.
     fn decode(text: &str) -> Option<Self> {
         let mut worker = None;
+        let mut nonce = None;
+        let mut epoch = None;
         let mut at_millis = None;
         for field in text.split_whitespace() {
             if let Some(value) = field.strip_prefix("worker=") {
                 worker = value.parse().ok();
+            } else if let Some(value) = field.strip_prefix("nonce=") {
+                nonce = value.parse().ok();
+            } else if let Some(value) = field.strip_prefix("epoch=") {
+                epoch = value.parse().ok();
             } else if let Some(value) = field.strip_prefix("at=") {
                 at_millis = value.parse().ok();
             }
         }
+        let (nonce, epoch) = match (nonce, epoch) {
+            (Some(nonce), Some(epoch)) => (nonce, epoch),
+            (None, None) => (0, 0),
+            _ => return None,
+        };
         Some(Self {
             worker: WorkerId::new(worker?),
+            nonce,
+            epoch,
             at_millis: at_millis?,
         })
     }
 
+    /// Whether the identity portion matches another lease identity.
+    fn matches(self, identity: LeaseIdentity) -> bool {
+        self.worker == identity.worker && self.nonce == identity.nonce
+    }
+
     /// A human-readable form for error messages.
     fn describe(self) -> String {
-        format!("{} since {} ms", self.worker, self.at_millis)
+        format!(
+            "{} nonce={} epoch={} since {} ms",
+            self.worker, self.nonce, self.epoch, self.at_millis
+        )
     }
 }
 
-/// Creates the lock exclusively, or reports [`ErrorKind::AlreadyExists`].
-#[cfg(unix)]
-fn create(path: &Path, owner: &str) -> std::io::Result<()> {
-    // One atomic call, and the payload rides in the target string: no second
-    // write to order, nothing half-written to observe.
-    std::os::unix::fs::symlink(owner, path)
+/// Creates a process/generation-unique nonce without adding a random or OS
+/// dependency to the core. A live process id separates independent atomic
+/// sequences; the counter separates acquisitions in one process.
+fn next_nonce() -> u64 {
+    let counter = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let nonce = (pid << 32) ^ counter;
+    if nonce == 0 { 1 } else { nonce }
 }
 
-/// Creates the lock exclusively, or reports [`ErrorKind::AlreadyExists`].
-#[cfg(not(unix))]
-fn create(path: &Path, owner: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// `<path>.candidate-<nonce>` is built completely before publication.
+fn candidate_path(path: &Path, nonce: u64) -> PathBuf {
+    append_suffix(path, &format!(".candidate-{nonce}"))
+}
 
+/// `<path>.lease-<nonce>` is the renewable sidecar outside the published
+/// directory. Its name is never reused by a successor.
+fn heartbeat_path(path: &Path, nonce: u64) -> PathBuf {
+    append_suffix(path, &format!(".lease-{nonce}"))
+}
+
+/// `<path>/lease-<nonce>` is the immutable, nonce-specific claim name.
+fn claim_path(path: &Path, nonce: u64) -> PathBuf {
+    path.join(format!("lease-{nonce}"))
+}
+
+/// `<path>.append-<nonce>` is the one source pathname a generation may publish.
+/// It is created before the lease is visible and is never recreated by append.
+fn append_ticket_path(path: &Path, nonce: u64) -> PathBuf {
+    append_suffix(path, &format!(".append-{nonce}"))
+}
+
+/// `<path>.revoke-<nonce>-<epoch>` fences the epoch a stale breaker observed.
+fn revoke_path(path: &Path, nonce: u64, epoch: u64) -> PathBuf {
+    append_suffix(path, &format!(".revoke-{nonce}-{epoch}"))
+}
+
+/// The result of inspecting a generation-specific revoke marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevokeMarkerState {
+    /// The marker path is definitely absent.
+    Missing,
+    /// The marker is a regular file containing the observed identity/epoch.
+    Matching,
+    /// The path exists but is not an unambiguous matching marker, or changed
+    /// while it was being read. All such cases fail closed.
+    Ambiguous,
+}
+
+/// Whether the published path is a new directory lease rather than a legacy
+/// symlink/file. `symlink_metadata` deliberately sees dangling symlinks.
+fn is_lease_directory(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+/// Removes a published lease directory only when the filesystem confirms it is
+/// empty. The non-recursive operation is the final race check: a successor
+/// published after the directory observation is non-empty and remains intact.
+fn remove_empty_lease_directory(path: &Path) -> bool {
+    if !is_lease_directory(path) {
+        return false;
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Validates one revoke marker without following a symlink at the initial or
+/// final metadata check. A marker that disappears, changes type, cannot be
+/// read, or contains another identity is ambiguity, never absence.
+fn revoke_marker_state(path: &Path, identity: LeaseIdentity, epoch: u64) -> RevokeMarkerState {
+    let first = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return RevokeMarkerState::Missing,
+        Err(_) => return RevokeMarkerState::Ambiguous,
+    };
+    if !first.file_type().is_file() {
+        return RevokeMarkerState::Ambiguous;
+    }
+    let Ok(first_text) = std::fs::read_to_string(path) else {
+        return RevokeMarkerState::Ambiguous;
+    };
+    let Ok(second) = path.symlink_metadata() else {
+        return RevokeMarkerState::Ambiguous;
+    };
+    if !second.file_type().is_file() {
+        return RevokeMarkerState::Ambiguous;
+    }
+    let Ok(second_text) = std::fs::read_to_string(path) else {
+        return RevokeMarkerState::Ambiguous;
+    };
+    if first_text != second_text {
+        return RevokeMarkerState::Ambiguous;
+    }
+    match Owner::decode(&first_text) {
+        Some(owner) if owner.matches(identity) && owner.epoch == epoch => {
+            RevokeMarkerState::Matching
+        }
+        Some(_) | None => RevokeMarkerState::Ambiguous,
+    }
+}
+
+/// Creates or validates the marker for one observed epoch. An error from
+/// `create_new` is recoverable only when the path can be read back as the same
+/// marker; every other result aborts reclamation.
+fn ensure_revoke_marker(path: &Path, owner: &Owner) -> bool {
+    match create_owner_file(path, owner) {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => matches!(
+            revoke_marker_state(
+                path,
+                LeaseIdentity {
+                    worker: owner.worker,
+                    nonce: owner.nonce,
+                },
+                owner.epoch,
+            ),
+            RevokeMarkerState::Matching
+        ),
+        Err(_) => false,
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Creates the sidecar, candidate directory and claim in the safe order.
+fn prepare_candidate(candidate: &Path, heartbeat: &Path, owner: &Owner) -> std::io::Result<()> {
+    create_owner_file(heartbeat, owner)?;
+    if let Err(err) = std::fs::create_dir(candidate) {
+        let _ = std::fs::remove_file(heartbeat);
+        return Err(err);
+    }
+    let claim = claim_path(candidate, owner.nonce);
+    if let Err(err) = create_owner_file(&claim, owner) {
+        let _ = std::fs::remove_dir(candidate);
+        let _ = std::fs::remove_file(heartbeat);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Publishes a fully initialized candidate. `false` means another generation
+/// already occupies `path`; `true` is the one-winner publication.
+fn publish_candidate(candidate: &Path, path: &Path) -> std::io::Result<bool> {
+    // `symlink_metadata` does not follow a legacy dangling symlink. The check
+    // avoids replacing a pre-existing legacy lock with a directory; the
+    // rename remains the publication race winner for new lease directories.
+    if path.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    match std::fs::rename(candidate, path) {
+        Ok(()) => Ok(true),
+        Err(_err) if path.symlink_metadata().is_ok() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Creates a complete owner file with exclusive creation and a durable write.
+fn create_owner_file(path: &Path, owner: &Owner) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
-    file.write_all(owner.as_bytes())?;
+    file.write_all(owner.encode().as_bytes())?;
     file.sync_data()
 }
 
-/// Reads the owner of a held lock, if it can be read at all.
-#[cfg(unix)]
+/// Creates an empty generation-bound append ticket before lease publication.
+fn create_append_ticket(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.sync_data()
+}
+
+/// Replaces one sidecar atomically. The temporary file is outside the lock
+/// directory, so a late old renewal cannot pollute a successor directory.
+fn replace_owner_file(path: &Path, owner: &Owner) -> std::io::Result<()> {
+    let temp = append_suffix(path, &format!(".renew-{}", owner.epoch));
+    let result = (|| {
+        create_owner_file(&temp, owner)?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Removes a losing candidate without recursively touching anything.
+fn discard_candidate(candidate: &Path, heartbeat: &Path) {
+    if let Ok(entries) = std::fs::read_dir(candidate) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(candidate);
+    let _ = std::fs::remove_file(heartbeat);
+}
+
+/// Reads the current lease from a published directory, or a legacy symlink/
+/// file left by an older atune build.
 fn read_owner(path: &Path) -> Option<Owner> {
+    let metadata = path.symlink_metadata().ok()?;
+    if metadata.file_type().is_dir() {
+        let entries = std::fs::read_dir(path).ok()?;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if !name.starts_with("lease-") {
+                continue;
+            }
+            let claim = Owner::decode(&std::fs::read_to_string(entry.path()).ok()?)?;
+            let heartbeat = heartbeat_path(path, claim.nonce);
+            if let Some(renewed) = std::fs::read_to_string(heartbeat)
+                .ok()
+                .and_then(|text| Owner::decode(&text))
+                .filter(|owner| {
+                    owner.matches(LeaseIdentity {
+                        worker: claim.worker,
+                        nonce: claim.nonce,
+                    })
+                })
+            {
+                return Some(renewed);
+            }
+            return Some(claim);
+        }
+        None
+    } else {
+        read_legacy_owner(path)
+    }
+}
+
+/// Reads the pre-lease owner representation for compatibility with a lock
+/// planted by an older process/test. Legacy locks are never auto-reclaimed.
+#[cfg(unix)]
+fn read_legacy_owner(path: &Path) -> Option<Owner> {
     let target = std::fs::read_link(path).ok()?;
     Owner::decode(&target.to_string_lossy())
 }
 
-/// Reads the owner of a held lock, if it can be read at all.
+/// Reads the pre-lease owner representation for compatibility with a lock
+/// planted by an older process/test. Legacy locks are never auto-reclaimed.
 #[cfg(not(unix))]
-fn read_owner(path: &Path) -> Option<Owner> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    Owner::decode(&contents)
+fn read_legacy_owner(path: &Path) -> Option<Owner> {
+    Owner::decode(&std::fs::read_to_string(path).ok()?)
 }
 
-/// Removes `path` if it still belongs to `held`.
-///
-/// Best effort in both directions: a lock that changed hands in the meantime
-/// is left alone, and a removal that fails simply means the next attempt tries
-/// again.
+/// Removes the source path that a generation could use for an atomic publish.
+/// A missing ticket is already safe: it means the generation either committed
+/// it or another breaker removed it first.
+fn remove_append_ticket(path: &Path, nonce: u64) -> bool {
+    match std::fs::remove_file(append_ticket_path(path, nonce)) {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Fences and breaks a lease after the caller has proved that its identity and
+/// epoch remained unchanged for the local grace period. The claim is unique
+/// to `held.nonce`; the append ticket is removed before the claim, so a stale
+/// writer cannot publish after the successor takes over. The final
+/// `remove_dir` is intentionally not recursive, so a successor published
+/// between the two operations remains intact.
 fn break_stale(path: &Path, held: &Owner) {
-    if read_owner(path).as_ref() == Some(held) {
-        let _ = std::fs::remove_file(path);
+    if is_lease_directory(path) {
+        let revoke = revoke_path(path, held.nonce, held.epoch);
+        if !ensure_revoke_marker(&revoke, held) {
+            return;
+        }
+
+        // A renewal increments the epoch. Re-reading after the revoke means a
+        // successful renewal wins over the stale snapshot; a renewal racing
+        // after this point sees the revoke marker and loses the lease.
+        let Some(current) = read_owner(path) else {
+            return;
+        };
+        if current != *held
+            || !matches!(
+                revoke_marker_state(
+                    &revoke,
+                    LeaseIdentity {
+                        worker: held.worker,
+                        nonce: held.nonce,
+                    },
+                    held.epoch,
+                ),
+                RevokeMarkerState::Matching
+            )
+        {
+            return;
+        }
+
+        // This is the hard append fence. A stale writer may still have an
+        // already-open file descriptor, but its ticket pathname is gone and
+        // append never recreates it; the later rename can therefore only fail.
+        if !remove_append_ticket(path, held.nonce) {
+            return;
+        }
+
+        // A renewal may have been in flight while the ticket was fenced. Do
+        // not remove the claim unless the observed epoch is still unchanged.
+        let Some(current) = read_owner(path) else {
+            return;
+        };
+        if current != *held
+            || !matches!(
+                revoke_marker_state(
+                    &revoke,
+                    LeaseIdentity {
+                        worker: held.worker,
+                        nonce: held.nonce,
+                    },
+                    held.epoch,
+                ),
+                RevokeMarkerState::Matching
+            )
+        {
+            return;
+        }
+
+        let _ = std::fs::remove_file(claim_path(path, held.nonce));
+        let removed_dir = std::fs::remove_dir(path).is_ok();
+        let old_generation_gone = if removed_dir {
+            true
+        } else {
+            match path.symlink_metadata() {
+                Err(err) if err.kind() == ErrorKind::NotFound => true,
+                Ok(metadata) if metadata.file_type().is_dir() => {
+                    read_owner(path).is_some_and(|current| {
+                        !current.matches(LeaseIdentity {
+                            worker: held.worker,
+                            nonce: held.nonce,
+                        })
+                    })
+                }
+                Ok(_) | Err(_) => false,
+            }
+        };
+        if old_generation_gone {
+            let _ = std::fs::remove_file(heartbeat_path(path, held.nonce));
+            if matches!(
+                revoke_marker_state(
+                    &revoke,
+                    LeaseIdentity {
+                        worker: held.worker,
+                        nonce: held.nonce,
+                    },
+                    held.epoch,
+                ),
+                RevokeMarkerState::Matching
+            ) {
+                let _ = std::fs::remove_file(&revoke);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
 mod tests {
-    use super::{FileLock, Owner};
+    use super::{FileLock, Owner, break_stale};
+    use crate::clock::{Clock, ManualClock};
     use crate::id::WorkerId;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn lock(path: &std::path::Path, worker: u64, clock: &Arc<ManualClock>, grace: u64) -> FileLock {
+        let clock: Arc<dyn Clock> = clock.clone();
+        FileLock::acquire(path, WorkerId::new(worker), &clock, grace, 50).unwrap()
+    }
+
+    fn stop_renewer(lock: &mut FileLock) {
+        if let Some(stop) = lock.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(renewer) = lock.renewer.take() {
+            let _ = renewer.join();
+        }
+    }
+
+    fn wait_for_epoch(path: &std::path::Path, previous: u64) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while super::read_owner(path).is_none_or(|owner| owner.epoch <= previous) {
+            assert!(
+                Instant::now() < deadline,
+                "lease renewer did not advance epoch"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn owner_strings_round_trip() {
         let owner = Owner {
             worker: WorkerId::new(7),
+            nonce: 42,
+            epoch: 9,
             at_millis: 1_234,
         };
         assert_eq!(Owner::decode(&owner.encode()), Some(owner));
+        assert_eq!(
+            Owner::decode("atune-journal-lock worker=7 at=1234"),
+            Some(Owner {
+                nonce: 0,
+                epoch: 0,
+                ..owner
+            })
+        );
         assert_eq!(Owner::decode("garbage"), None);
         assert_eq!(
             Owner::decode("worker=1"),
@@ -255,22 +1045,231 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_blocks_and_a_stale_one_is_broken() {
-        use crate::clock::ManualClock;
+    fn deterministic_empty_published_directory_is_recovered() {
+        let dir = super::super::tests::temp_dir("lock-empty-recovery");
+        let path = dir.path().join("study.jsonl.lock");
+        std::fs::create_dir(&path).unwrap();
+        let clock = Arc::new(ManualClock::new(1_500));
 
+        let recovered = lock(&path, 2, &clock, 10);
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        drop(recovered);
+    }
+
+    #[test]
+    fn deterministic_delayed_empty_cleanup_cannot_remove_successor() {
+        let dir = super::super::tests::temp_dir("lock-empty-successor");
+        let path = dir.path().join("study.jsonl.lock");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+
+        let clock = Arc::new(ManualClock::new(1_600));
+        let successor = lock(&path, 2, &clock, 10);
+
+        assert!(!super::remove_empty_lease_directory(&path));
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        drop(successor);
+    }
+
+    #[test]
+    fn deterministic_a_delayed_drop_cannot_remove_successor() {
+        let dir = super::super::tests::temp_dir("lock-delayed-drop");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(1_000));
+
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        clock.set(1_011);
+        let successor = lock(&path, 2, &clock, 10);
+
+        // The old lease is delayed until after stale-break/reacquire. Its
+        // nonce-specific claim and non-recursive directory release must not
+        // touch the successor.
+        drop(old);
+        assert!(super::read_owner(&path).is_some());
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        drop(successor);
+    }
+
+    #[test]
+    fn deterministic_b_stale_breaker_cannot_unlink_a_new_epoch() {
+        let dir = super::super::tests::temp_dir("lock-break-race");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(2_000));
+
+        let mut old = lock(&path, 1, &clock, 10);
+        let observed = super::read_owner(&path).unwrap();
+        stop_renewer(&mut old);
+        clock.set(2_011);
+        let successor = lock(&path, 2, &clock, 10);
+
+        // This is a stale breaker that retained an old observation and runs
+        // after the successor has been published. The identity/epoch recheck
+        // must make it a no-op.
+        break_stale(&path, &observed);
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        assert!(super::read_owner(&path).unwrap().nonce != observed.nonce);
+        drop(old);
+        drop(successor);
+    }
+
+    #[test]
+    fn deterministic_c_late_old_writer_is_fenced_before_mutation() {
+        let dir = super::super::tests::temp_dir("lock-late-writer");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(3_000));
+
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        clock.set(3_011);
+        let successor = lock(&path, 2, &clock, 10);
+
+        assert!(matches!(
+            old.assert_current(),
+            Err(crate::error::Error::LeaseLost)
+        ));
+        drop(old);
+        drop(successor);
+    }
+
+    #[test]
+    fn revoke_marker_creation_failure_cannot_break_the_observed_owner() {
+        let dir = super::super::tests::temp_dir("lock-revoke-create-failure");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(5_000));
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        let held = super::read_owner(&path).unwrap();
+
+        // An existing malformed marker makes create_new fail. The breaker must
+        // not treat that failure as proof that it fenced this epoch.
+        std::fs::write(
+            super::revoke_path(&path, held.nonce, held.epoch),
+            b"not an owner",
+        )
+        .unwrap();
+        clock.set(5_011);
+        break_stale(&path, &held);
+
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
+        drop(old);
+    }
+
+    #[test]
+    fn existing_matching_revoke_marker_is_the_only_recoverable_create_error() {
+        let dir = super::super::tests::temp_dir("lock-revoke-existing");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(5_500));
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        let held = super::read_owner(&path).unwrap();
+        let revoke = super::revoke_path(&path, held.nonce, held.epoch);
+        std::fs::write(&revoke, held.encode()).unwrap();
+
+        // create_new reports AlreadyExists, so an exact read-back match may
+        // be reused by a second breaker.
+        assert!(super::ensure_revoke_marker(&revoke, &held));
+
+        // A different creation error is never converted into a read-back
+        // success, even if the path shape is otherwise plausible.
+        let parent_file = dir.path().join("marker-parent");
+        std::fs::write(&parent_file, b"not a directory").unwrap();
+        let impossible_marker = parent_file.join("revoke");
+        assert!(!super::ensure_revoke_marker(&impossible_marker, &held));
+        drop(old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_revoke_marker_fails_closed_during_renewal() {
+        let dir = super::super::tests::temp_dir("lock-revoke-dangling");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(6_000));
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        let held = super::read_owner(&path).unwrap();
+
+        // `Path::exists()` is false for this path, even though the marker is
+        // present and ambiguous. Renewal must not cross that ambiguity.
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-revoke-target"),
+            super::revoke_path(&path, held.nonce, held.epoch),
+        )
+        .unwrap();
+        assert!(old.lease.renew().is_err());
+        break_stale(&path, &held);
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
+        drop(old);
+    }
+
+    #[test]
+    fn extreme_clock_skew_does_not_steal_a_renewing_owner() {
+        let dir = super::super::tests::temp_dir("lock-clock-skew");
+        let path = dir.path().join("study.jsonl.lock");
+        let owner_clock = Arc::new(ManualClock::new(0));
+        let mut owner = lock(&path, 1, &owner_clock, 30);
+        wait_for_epoch(&path, 1);
+
+        // The observer's wall clock is maximally ahead, but reclaim is based
+        // on the observed owner identity/epoch remaining unchanged locally.
+        let observer_clock = Arc::new(ManualClock::new(u64::MAX));
+        let observer: Arc<dyn Clock> = observer_clock.clone();
+        let blocked = FileLock::acquire(&path, WorkerId::new(2), &observer, 30, 75);
+        assert!(blocked.is_err(), "a renewing owner must not be stolen");
+
+        // Once renewal really stops, the same observer may reclaim after its
+        // local grace period; no wall-clock jump is needed.
+        stop_renewer(&mut owner);
+        let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &observer, 30, 150)
+            .expect("an abandoned owner remains reclaimable");
+        assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
+        drop(owner);
+        drop(reclaimed);
+    }
+
+    #[test]
+    fn long_mutation_renewal_keeps_a_lease_fresh() {
+        let dir = super::super::tests::temp_dir("lock-renew");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(4_000));
+        let old = lock(&path, 1, &clock, 10);
+
+        // Model a mutation longer than the grace period. The real renewal
+        // thread must advance the epoch and heartbeat while the same lock
+        // remains held; no test-only direct renewal is used here.
+        for now in [4_005, 4_010, 4_015, 4_020] {
+            let previous = super::read_owner(&path).unwrap().epoch;
+            clock.set(now);
+            wait_for_epoch(&path, previous);
+        }
+        old.assert_current().unwrap();
+
+        let blocked_clock: Arc<dyn Clock> = clock.clone();
+        let blocked = FileLock::acquire(&path, WorkerId::new(2), &blocked_clock, 10, 5);
+        assert!(
+            blocked.is_err(),
+            "a renewed long mutation must not be stolen"
+        );
+        drop(old);
+    }
+
+    #[test]
+    fn a_held_lock_blocks_and_a_stale_one_is_broken() {
         let dir = super::super::tests::temp_dir("lock");
         let path = dir.path().join("study.jsonl.lock");
-        let clock = ManualClock::new(1_000);
+        let clock = Arc::new(ManualClock::new(1_000));
 
-        let held = FileLock::acquire(&path, WorkerId::new(1), &clock, 60_000, 5).unwrap();
+        let mut held = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut held);
         // Same clock reading, so the lock is nowhere near stale: the second
         // acquisition must time out rather than steal it.
-        let err = FileLock::acquire(&path, WorkerId::new(2), &clock, 60_000, 5).unwrap_err();
+        let held_clock: Arc<dyn Clock> = clock.clone();
+        let err = FileLock::acquire(&path, WorkerId::new(2), &held_clock, 60_000, 5).unwrap_err();
         assert!(err.to_string().contains("worker#1"), "{err}");
 
-        // Far enough in the future, the same lock is a corpse and is broken.
-        clock.set(1_000_000);
-        let stolen = FileLock::acquire(&path, WorkerId::new(2), &clock, 60_000, 5).unwrap();
+        // After the local grace period, the same lock is a corpse and is
+        // broken even though its wall-clock timestamp is irrelevant.
+        let stolen = lock(&path, 2, &clock, 10);
         // `held` is now a lock the holder no longer owns; dropping it is the
         // documented residual of breaking, and it must not panic.
         drop(held);

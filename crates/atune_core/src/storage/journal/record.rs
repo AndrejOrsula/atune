@@ -18,8 +18,11 @@
 
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use crate::space::{Assignment, Distribution, ParamValue};
-use crate::storage::{Scope, StateBlob};
+use crate::space::{Assignment, CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, Distribution, ParamValue};
+use crate::storage::{
+    FinalizationIntent, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase, Scope,
+    StateBlob,
+};
 use crate::study::StudyConfig;
 use crate::trial::{TrialState, TrialTemplate};
 use serde::de::{self, Visitor};
@@ -44,7 +47,21 @@ use std::collections::BTreeMap;
 ///   empty fan). The version is bumped so that a file this build produced —
 ///   which *may* contain fan blobs an older build would not understand — is
 ///   marked as such and refused by that older build.
-pub(super) const FORMAT_VERSION: u32 = 2;
+/// - **v3**: the trial-lifecycle capability. Lifecycle reservation,
+///   ownership, lease observations and fenced mutations are new tagged ops;
+///   the version bump makes a v2 reader reject them from the header rather
+///   than guessing at an unknown operation. v1 and v2 journals remain
+///   readable because replay accepts every older format.
+/// - **v4**: terminal/failover intent, callback-phase advances,
+///   effect completion, idempotent replacement creation and finalized trial
+///   state are durable tagged ops. v1-v3 journals remain readable because
+///   every v4-only field is optional on older records and the new variants are
+///   never emitted while replaying an older file.
+/// - **v5**: study and trial user attributes are durable raw ops, fenced
+///   user-attribute mutations are durable lifecycle payloads, and snapshots
+///   mirror both attribute maps. v1-v4 records and snapshots remain readable;
+///   omitted maps default to empty and omitted ops simply never apply.
+pub(super) const FORMAT_VERSION: u32 = 5;
 
 // =========================================================================
 // floats
@@ -234,6 +251,79 @@ pub(super) struct ParamEntry {
     pub value: ParamValueRepr,
 }
 
+/// A state write bundled into one lifecycle operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct LifecycleStateWrite {
+    /// The scope owned by the claimed trial.
+    pub scope: Scope,
+    /// The replacement state blob.
+    pub blob: StateBlob,
+}
+
+/// The state mutation arm stored inside a fenced lifecycle op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub(super) enum FencedMutationOp {
+    /// Write sampled parameters and their distributions.
+    WriteParams {
+        /// The complete parameter batch.
+        params: Vec<ParamEntry>,
+    },
+    /// Append or replace an intermediate report.
+    Report {
+        /// The resource step.
+        step: u64,
+        /// The objective values.
+        values: Vec<JsonF64>,
+    },
+    /// Insert or replace one user-owned JSON trial attribute.
+    SetUserAttr {
+        /// The user key; the `atune:` namespace is reserved.
+        key: String,
+        /// The portable JSON value.
+        value: serde_json::Value,
+    },
+    /// Replace one allowed trial state blob.
+    PutState {
+        /// The trial-owned scope.
+        state: LifecycleStateWrite,
+    },
+    /// Replace the canonical constraint blob and persist its study arity.
+    PutConstraints {
+        /// The canonical constraint scope.
+        state: LifecycleStateWrite,
+        /// The exact study-wide constraint arity.
+        arity: u32,
+    },
+    /// Pause the running trial.
+    Pause,
+    /// Pause the running trial and replace both study seam states atomically.
+    PauseWithState {
+        /// The sampler state to persist with the pause, if any.
+        sampler_state: Option<StateBlob>,
+        /// The scheduler state to persist with the pause, if any.
+        scheduler_state: Option<StateBlob>,
+    },
+}
+
+/// The terminal result stored inside one terminal lifecycle op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub(super) enum TerminalOutcomeOp {
+    /// Complete with the final objective values.
+    Complete {
+        /// The values, one per study direction.
+        values: Vec<JsonF64>,
+    },
+    /// Prune while retaining intermediate reports.
+    Pruned,
+    /// Fail with a durable reason.
+    Failed {
+        /// The failure reason.
+        reason: String,
+    },
+}
+
 // =========================================================================
 // lines
 // =========================================================================
@@ -241,6 +331,10 @@ pub(super) struct ParamEntry {
 /// One line of a journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "kebab-case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a line is transiently encoded or decoded once; boxing would complicate the persisted mirror"
+)]
 pub(super) enum Line {
     /// The first line of the file.
     Header(Header),
@@ -300,6 +394,45 @@ pub(super) struct OpRecord {
     pub at_millis: u64,
     /// What happened.
     pub op: Op,
+}
+
+/// The journal representation of an outbox key.
+///
+/// The worker was absent from v4 outbox keys. Keeping it optional here lets
+/// replay distinguish a legacy key from a new exact key; legacy keys are
+/// resolved against the already-replayed durable outbox record.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct OutboxKeyRepr {
+    pub(super) trial: TrialId,
+    #[serde(default)]
+    pub(super) worker: Option<WorkerId>,
+    pub(super) epoch: u64,
+}
+
+impl From<OutboxKey> for OutboxKeyRepr {
+    fn from(key: OutboxKey) -> Self {
+        Self {
+            trial: key.trial_id(),
+            worker: Some(key.worker()),
+            epoch: key.epoch(),
+        }
+    }
+}
+
+/// The journal representation of an outbox effect key.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct OutboxEffectKeyRepr {
+    pub(super) outbox: OutboxKeyRepr,
+    pub(super) effect: u32,
+}
+
+impl From<OutboxEffectKey> for OutboxEffectKeyRepr {
+    fn from(key: OutboxEffectKey) -> Self {
+        Self {
+            outbox: key.outbox().into(),
+            effect: key.effect_id(),
+        }
+    }
 }
 
 /// One mutation.
@@ -376,11 +509,181 @@ pub(super) enum Op {
         /// The **caller's** timestamp, never the writer's clock.
         at_millis: u64,
     },
+    /// A study user attribute was inserted or replaced.
+    SetStudyUserAttr {
+        /// The owning study.
+        study: StudyId,
+        /// The user key; the `atune:` namespace is reserved.
+        key: String,
+        /// The portable JSON value.
+        value: serde_json::Value,
+    },
+    /// A raw trial user attribute was inserted or replaced.
+    SetTrialUserAttr {
+        /// The owning trial.
+        trial: TrialId,
+        /// The user key; the `atune:` namespace is reserved.
+        key: String,
+        /// The portable JSON value.
+        value: serde_json::Value,
+    },
     /// A state blob was written.
     PutState {
         /// What it belongs to.
         scope: Scope,
         /// The blob.
+        blob: StateBlob,
+    },
+    /// A lifecycle-managed trial was reserved and created under the budget.
+    LifecycleReserve {
+        /// The owning study.
+        study: StudyId,
+        /// The identity assigned by the writer.
+        trial: TrialId,
+        /// The per-study ordinal assigned by the writer.
+        number: TrialNumber,
+        /// The template it was created from, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<TrialTemplateRepr>,
+        /// Explicit schema marker distinguishing lifecycle records from raw
+        /// `create-trial` records.
+        managed: bool,
+    },
+    /// A reserved lifecycle trial was conditionally abandoned.
+    LifecycleAbandon {
+        /// The reserved trial.
+        trial: TrialId,
+        /// The durable failure reason.
+        reason: String,
+    },
+    /// A reservation or paused trial was claimed and started at a new epoch.
+    LifecycleClaim {
+        /// The trial being claimed.
+        trial: TrialId,
+        /// The state required by the claim target.
+        from: TrialState,
+        /// The new owner.
+        worker: WorkerId,
+        /// The first heartbeat supplied by the owner.
+        heartbeat_millis: u64,
+        /// The new ownership epoch.
+        epoch: u64,
+        /// The first heartbeat sequence in the new epoch.
+        heartbeat_seq: u64,
+        /// Parameters written atomically with the claim.
+        params: Vec<ParamEntry>,
+        /// Optional trial-owned state written atomically with the claim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<LifecycleStateWrite>,
+    },
+    /// A lifecycle owner renewed its heartbeat.
+    LifecycleRenew {
+        /// The owned trial.
+        trial: TrialId,
+        /// The owner fence.
+        worker: WorkerId,
+        /// The ownership epoch.
+        epoch: u64,
+        /// The caller's new heartbeat timestamp.
+        heartbeat_millis: u64,
+        /// The resulting heartbeat sequence.
+        heartbeat_seq: u64,
+    },
+    /// A stale trial was conditionally failed from a complete observation.
+    LifecycleFailStale {
+        /// The observed trial.
+        trial: TrialId,
+        /// The complete observed state.
+        observed_state: TrialState,
+        /// The complete observed owner marker.
+        owner: Option<WorkerId>,
+        /// The complete observed epoch.
+        epoch: u64,
+        /// The complete observed heartbeat timestamp.
+        heartbeat_millis: Option<u64>,
+        /// The complete observed heartbeat sequence.
+        heartbeat_seq: u64,
+        /// The timestamp used for the stale comparison.
+        now_millis: u64,
+        /// The stale grace threshold.
+        grace_millis: u64,
+        /// The durable failure reason.
+        reason: String,
+        /// The initial outbox intent, absent on pre-v4 records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<FinalizationIntent>,
+    },
+    /// One ownership-fenced lifecycle mutation.
+    LifecycleFenced {
+        /// The owned trial.
+        trial: TrialId,
+        /// The owner fence.
+        worker: WorkerId,
+        /// The ownership epoch.
+        epoch: u64,
+        /// The mutation payload.
+        mutation: FencedMutationOp,
+    },
+    /// One ownership-fenced terminal transition.
+    LifecycleTerminal {
+        /// The owned trial.
+        trial: TrialId,
+        /// The owner fence.
+        worker: WorkerId,
+        /// The ownership epoch.
+        epoch: u64,
+        /// The terminal payload, including values/error and state.
+        outcome: TerminalOutcomeOp,
+        /// The initial outbox intent, absent on pre-v4 records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<FinalizationIntent>,
+    },
+    /// Atomically persists callback state/effects and advances one outbox.
+    OutboxAdvance {
+        /// The durable terminal-finalization key.
+        key: OutboxKeyRepr,
+        /// The phase being committed.
+        phase: OutboxPhase,
+        /// Replacement sampler seam state, if supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sampler_state: Option<StateBlob>,
+        /// Replacement scheduler seam state, if supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheduler_state: Option<StateBlob>,
+        /// Effects discovered at this callback boundary.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effects: Vec<OutboxEffectIntent>,
+    },
+    /// Durably acknowledges one externally executed outbox effect.
+    OutboxEffectComplete {
+        /// The effect being acknowledged.
+        key: OutboxEffectKeyRepr,
+    },
+    /// Atomically creates a replacement and marks its effect complete.
+    OutboxReplacement {
+        /// The idempotency key of the replacement effect.
+        effect: OutboxEffectKeyRepr,
+        /// The study receiving the replacement.
+        study: StudyId,
+        /// The identity assigned by the writer.
+        trial: TrialId,
+        /// The per-study ordinal assigned by the writer.
+        number: TrialNumber,
+        /// The replacement's fixed template, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<TrialTemplateRepr>,
+        /// The retry attempt metadata.
+        attempt: u32,
+        /// The failed source trial when this is a retry.
+        retry_of: Option<TrialId>,
+    },
+    /// Replaces a state blob on a terminal lifecycle trial.
+    LifecycleFinalizedState {
+        /// The terminal trial receiving the state.
+        trial: TrialId,
+        /// The exact trial-owned scope.
+        scope: Scope,
+        /// The replacement blob.
         blob: StateBlob,
     },
 }
@@ -402,11 +705,75 @@ pub(super) fn encode(line: &Line) -> Result<Vec<u8>> {
 ///
 /// # Errors
 ///
+/// [`Error::Incompatible`] if the record contains a newer categorical schema;
 /// [`Error::Storage`], naming the byte offset, if the line is not valid UTF-8
-/// or not a journal record.
+/// or is otherwise not a journal record.
 pub(super) fn decode(bytes: &[u8], at_byte: u64) -> Result<Line> {
     let text = core::str::from_utf8(bytes)
         .map_err(|err| Error::Storage(format!("journal: byte {at_byte} is not UTF-8: {err}")))?;
-    serde_json::from_str(text)
-        .map_err(|err| Error::Storage(format!("journal: bad record at byte {at_byte}: {err}")))
+    serde_json::from_str(text).map_err(|err| {
+        let detail = err.to_string();
+        if detail.contains(CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER) {
+            Error::Incompatible {
+                param: "<categorical>".to_owned(),
+                reason: format!("journal record at byte {at_byte}: {detail}"),
+            }
+        } else {
+            Error::Storage(format!("journal: bad record at byte {at_byte}: {detail}"))
+        }
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "focused record-format tests use direct assertions"
+)]
+mod tests {
+    use super::{
+        CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, Distribution, Line, Op, OpRecord, StudyConfig,
+        StudyId, WorkerId, decode,
+    };
+    use crate::error::Error;
+    use crate::space::{CatChoices, ParamSpec, SpaceSchema};
+
+    fn categorical_line() -> Line {
+        let choices = CatChoices::new(["a"]).unwrap();
+        let space =
+            SpaceSchema::new([ParamSpec::new("choice", Distribution::cat(choices)).unwrap()])
+                .unwrap();
+        Line::Op(OpRecord {
+            seq: 1,
+            worker: WorkerId::new(0),
+            at_millis: 0,
+            op: Op::CreateStudy {
+                study: StudyId::new(0),
+                config: StudyConfig::new("categorical").with_space(space),
+            },
+        })
+    }
+
+    #[test]
+    fn newer_categorical_schema_is_incompatible_at_journal_decode() {
+        let cases = [
+            (r#""version":1"#, r#""version":99"#),
+            (r#""type":"string""#, r#""type":"future_scalar""#),
+        ];
+        for (old, newer) in cases {
+            let json = serde_json::to_string(&categorical_line())
+                .unwrap()
+                .replace(old, newer);
+            let error = decode(json.as_bytes(), 17).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    Error::Incompatible { param, reason }
+                        if param == "<categorical>"
+                            && reason.contains(CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER)
+                ),
+                "newer categorical schema must be typed: {error:?}"
+            );
+        }
+    }
 }

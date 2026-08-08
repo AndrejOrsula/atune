@@ -100,7 +100,7 @@ theme:
     # Pairs with `edit_uri`. A typo found by a reader should cost them one
     # click, not a bug report.
     - content.action.edit
-    # Nine top-level sections. As a sidebar they are a 38-entry
+    # Nine top-level sections. As a sidebar they are a 39-entry
     # accordion; as header tabs the sidebar only ever shows the section you are
     # in.
     - navigation.tabs
@@ -170,7 +170,7 @@ plugins:
       # picks. With it they all name the copy a reader should land on.
       # The cost, measured rather than assumed: `mike` applies this by rewriting
       # `site_url` itself, so it also lands in the **sitemap** — `/atune/0.1/`
-      # will ship a `sitemap.xml` whose 38 entries all read `/atune/latest/…`,
+      # will ship a `sitemap.xml` whose 39 entries all read `/atune/latest/…`,
       # describing a different site than the one serving it. Accepted, because
       # the alternative is competing canonicals; a per-version sitemap that
       # disagrees with a per-version canonical would be worse. If this ever needs
@@ -239,6 +239,7 @@ nav:
       - howto/multi-seed-rl-protocol.md
       - howto/population-based-training.md
       - howto/multi-objective-and-constraints.md
+      - howto/migrate-from-optuna.md
       - howto/optuna-interop.md
       - howto/inspect-a-study.md
   - Concepts:

@@ -130,6 +130,8 @@ def objective(trial: atune.Trial) -> float:
     x = trial.suggest_float("x", -5.0, 5.0)
     distance = x - TARGET - seed_shift(trial.replicate_seed)
     return distance * distance
+
+
 # --8<-- [end:objective]
 
 
@@ -158,6 +160,8 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
     params = best.params
     for name in sorted(params):
         print(f"best.param.{name}: {params[name]!r}")
+
+
 # --8<-- [end:parity]
 
 
@@ -182,7 +186,9 @@ def main() -> None:
     assert tune_best is not None, "a completed study has a best trial"
     assert report.best is not None, "the re-evaluation ranked at least one trial"
 
-    print(f"{TRIALS} trials, {TUNE_SEEDS} tune seeds + {TEST_SEEDS} test seeds, {AGGREGATE}")
+    print(
+        f"{TRIALS} trials, {TUNE_SEEDS} tune seeds + {TEST_SEEDS} test seeds, {AGGREGATE}"
+    )
     print(f"tune-ranked best : trial {tune_best.number}, value {tune_best.value:+.6f}")
     print(f"test-ranked best : trial {report.best} ({report.direction})")
     print(f"overfit gaps (tune -> test), top {TOP_K} by tune value:")
@@ -193,7 +199,7 @@ def main() -> None:
         )
 
     # The honest answer: the test-ranked trial, and its test aggregate.
-    best = next(trial for trial in study.trials() if trial.number == report.best)
+    best = next(trial for trial in study.trials if trial.number == report.best)
     value = next(
         entry.test_value for entry in report.entries if entry.number == report.best
     )

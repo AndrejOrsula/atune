@@ -47,13 +47,11 @@
 //!   mutation — a handful per trial, negligible beside an objective evaluation —
 //!   and it is the right default because it makes *"the study is what the file
 //!   says"* literally true even across a machine crash.
-//! - [`Durability::Os`] hands each record to the operating system and `fsync`s
-//!   only at snapshots. Other workers (and other NFS clients, once the server
-//!   has the write) still see records immediately; a *process* death loses
-//!   nothing; only a *machine* crash can lose the un-synced tail, and replay
-//!   then resumes from the last complete record — which is what recovery does
-//!   anyway. Choose it when a whole SLURM array will simply be re-queued after a
-//!   node failure, so trading the per-record `fsync` for throughput is free.
+//! - [`Durability::Os`] retains the operating-system policy for explicit
+//!   snapshots. The generation-bound copy-on-write protocol still `fsync`s each
+//!   staged image before its atomic rename, because otherwise a machine crash
+//!   could expose a torn prefix rather than lose only a tail. Other workers and
+//!   NFS clients still see each complete image immediately.
 //!
 //! ## Heartbeats, grace periods and a dead node
 //!
@@ -74,32 +72,37 @@
 //! - the **fail-over** grace above governs a stale *trial* — how long a silent
 //!   heartbeat is tolerated before another worker takes the trial over;
 //! - the **lock** grace, [`lock_grace_millis`](JournalOptions::lock_grace_millis),
-//!   governs a stale *lock* — a worker `kill -9`ed while holding the append lock
-//!   leaves the lock file behind, and it may be broken only once it is older
-//!   than this. Set it comfortably longer than the slowest single append (an
-//!   `fsync` on a busy NFS server) and shorter than a human's patience; it
-//!   bounds how long one dead worker can block the study's writers.
+//!   governs a renewable lease — a worker `kill -9`ed while holding the append
+//!   lock leaves its owner/epoch behind, and it may be broken only after that
+//!   identity/epoch remains unchanged for this local monotonic interval. The
+//!   lock wait must be longer than this interval if automatic reclaim is
+//!   desired; an explicit shorter wait deliberately reports contention.
 //!
-//! **After a node dies there is nothing to repair by hand.** A killed worker
-//! leaves at most a torn final record (discarded on the next read and truncated
-//! before the next append) and possibly a stale lock (broken automatically
-//! after [`lock_grace_millis`](JournalOptions::lock_grace_millis)). The
-//! remaining workers keep going; a fresh worker can be started against the same
-//! path at any time and will resume by replay. The only operator action, if the
-//! study is otherwise idle, is to let one worker run
+//! A pre-lease symlink/file is recognized for diagnostics but is never
+//! automatically reclaimed, because it has no renewable epoch that can prove
+//! abandonment without trusting a cross-process wall clock. Remove such a
+//! legacy lock only through coordinated manual cleanup or a version-consistent
+//! migration. For a new lease, a killed worker leaves at most a torn final
+//! record (discarded on the next read and omitted from the next complete-image
+//! publish) and a reclaimable lease directory. The remaining workers keep
+//! going once the local observation grace and lock wait permit reclaim; a fresh
+//! worker resumes by replay. The only other operator action, if the study is
+//! otherwise idle, is to let one worker run
 //! [`fail_over_stale`](JournalStorage::fail_over_stale) so the dead node's
 //! in-flight trials are re-queued rather than left `Running` forever.
 //!
 //! ## The honest limits of the NFS story
 //!
-//! The lock is an `O_EXCL`/symlink create rather than `flock`/`fcntl`
-//! precisely because POSIX record locks are unreliable over NFS (they need a
-//! working `rpc.lockd`/NLM, silently degrade to no-ops on some exports, and are
-//! lost across a server reboot). The exclusive create is the one primitive every
-//! NFS version guarantees, and the snapshot is published by `rename`, which is
-//! atomic on POSIX and NFS. The correctness of a multi-worker journal therefore
-//! rests on two filesystem guarantees — atomic exclusive-create and atomic
-//! rename — plus newline-framing, and on *no* reliance on append being atomic.
+//! The lock is a renewable owner/nonce/epoch lease directory rather than
+//! `flock`/`fcntl`, precisely because POSIX record locks are unreliable over
+//! NFS (they need a working `rpc.lockd`/NLM, silently degrade to no-ops on some
+//! exports, and are lost across a server reboot). A fully initialized lease
+//! candidate is published by atomic `rename`; its nonce-specific claim and the
+//! non-recursive release protocol prevent a delayed predecessor from unlinking
+//! a successor. The correctness of a multi-worker journal therefore rests on
+//! exclusive creation, atomic rename within one directory, lease fencing and
+//! newline-framing, and on atomic same-directory replacement rather than
+//! reliance on append being atomic.
 //!
 //! What this crate's tests cannot establish is that a *particular* server and
 //! mount actually deliver those guarantees: `sync` vs `async` exports, the
@@ -111,6 +114,12 @@
 //! environment variable. If that passes, the journal's assumptions hold on your
 //! mount; if it does not, prefer a single-host backend (sqlite) or the
 //! remote backend over a shared-fs journal there.
+//!
+//! The lease fence is generation-bound: every lease pre-creates a nonce-specific
+//! append ticket, and a mutation publishes a complete JSONL image by atomically
+//! renaming that ticket over the journal. A stale writer paused after its final
+//! identity/epoch check cannot recreate its removed ticket, so its attempted
+//! publication fails after takeover instead of poisoning replay.
 mod lock;
 mod log;
 mod record;
@@ -126,23 +135,36 @@ use self::lock::FileLock;
 use self::log::Log;
 use self::record::{Op, OpRecord};
 use self::state::JournalState;
+use crate::attrs::UserAttrs;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::space::{Distribution, ParamValue};
-use crate::storage::{Cursor, Scope, StateBlob, Storage};
+use crate::storage::lifecycle::{
+    AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, LeaseObservation,
+    RenewRequest, ReservationOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+};
+use crate::storage::{
+    Cursor, FailoverPolicy, FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest,
+    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, ReplacementOutcome, Scope,
+    StateBlob, Storage, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
+};
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use crate::storage::FailedOver;
+
 /// How many ops between automatic snapshots, unless configured otherwise.
 const DEFAULT_SNAPSHOT_EVERY: u64 = 1_024;
 
-/// How long a worker waits for the append lock before giving up.
-const DEFAULT_LOCK_TIMEOUT_MILLIS: u64 = 30_000;
+/// How long a worker waits for the append lock before giving up. This exceeds
+/// the default lease grace so one acquire call can reach reclaim proof.
+const DEFAULT_LOCK_TIMEOUT_MILLIS: u64 = 120_000;
 
-/// How old a held lock has to be before any worker may break it.
+/// How long an unchanged owner identity/epoch must be observed before a new
+/// lease may be broken.
 const DEFAULT_LOCK_GRACE_MILLIS: u64 = 60_000;
 
 /// The interval a worker is assumed to heartbeat at.
@@ -177,7 +199,8 @@ pub struct JournalOptions {
     snapshot_every: Option<u64>,
     /// How long to wait for the append lock.
     lock_timeout_millis: u64,
-    /// How old a held lock must be before it may be broken.
+    /// How long an unchanged new-lease owner identity/epoch must be observed
+    /// before it may be broken.
     lock_grace_millis: u64,
     /// The heartbeat interval fail-over's default grace period is derived from.
     heartbeat_interval_millis: u64,
@@ -195,8 +218,9 @@ impl Default for JournalOptions {
 
 impl JournalOptions {
     /// The defaults: worker `0`, the system clock, an `fsync` per record,
-    /// a snapshot every 1024 ops, a 30 s lock wait, a 60 s stale-lock grace,
-    /// a 30 s heartbeat interval and no re-enqueue on fail-over.
+    /// a snapshot every 1024 ops, a 120 s lock wait, a 60 s local lease
+    /// observation grace, a 30 s heartbeat interval and no re-enqueue on
+    /// fail-over.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -224,12 +248,12 @@ impl JournalOptions {
         self
     }
 
-    /// Uses `clock` for record timestamps and lock stamps.
+    /// Uses `clock` for record timestamps and diagnostic lock stamps. Lease
+    /// reclaim and trial failover do not compare this clock across processes.
     ///
-    /// It has to agree with the other workers' clocks: staleness — of a lock,
-    /// of a heartbeat — is a comparison between a value one process wrote and
-    /// a value another process read. The default is the system clock, which is
-    /// what every node in a cluster already agrees on to within NTP's error.
+    /// Clocks need not agree for fencing correctness. Skew still appears in
+    /// human-facing record chronology, so the system clock remains the
+    /// operational default while tests may inject a deterministic clock.
     #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
@@ -251,13 +275,17 @@ impl JournalOptions {
     }
 
     /// How long a worker waits for the append lock before reporting failure.
+    /// If this is shorter than [`lock_grace_millis`](Self::lock_grace_millis),
+    /// an abandoned new lease may time out rather than reach reclaim proof.
     #[must_use]
     pub const fn lock_timeout_millis(mut self, millis: u64) -> Self {
         self.lock_timeout_millis = millis;
         self
     }
 
-    /// How old a held lock must be before another worker may break it.
+    /// How long an unchanged new-lease owner identity/epoch must be observed
+    /// locally before another worker may break it. Legacy symlink/file locks
+    /// are never auto-reclaimed.
     ///
     /// It bounds how long a `kill -9`ed worker can block the study, so it
     /// should be comfortably longer than the slowest single append (an `fsync`
@@ -300,19 +328,6 @@ impl JournalOptions {
     }
 }
 
-/// What one fail-over did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FailedOver {
-    /// The trial that was found stale and moved to
-    /// [`TrialState::Failed`].
-    pub trial: TrialId,
-    /// The worker that owned it, if it was ever recorded.
-    pub previous_owner: Option<WorkerId>,
-    /// The trial created to retry the same configuration, if
-    /// [`JournalOptions::requeue_on_failover`] is on.
-    pub replacement: Option<TrialId>,
-}
-
 /// The state one journal keeps in memory.
 #[derive(Debug)]
 struct Inner {
@@ -330,8 +345,10 @@ struct Inner {
 /// This is the flagship backend ([the four
 /// backends](https://andrejorsula.github.io/atune/latest/concepts/storage/)). A journal is
 /// **JSON Lines**: a versioned header record, then exactly one record per
-/// mutation, appended and never rewritten. That single design choice buys all
-/// of:
+/// mutation. Each mutation stages the existing complete prefix plus one new
+/// record and atomically replaces the path, preserving the observable
+/// append-only format while giving the lease a real fencing point. That design
+/// buys all of:
 ///
 /// - **resume is replay.** Opening a journal folds its records into the same
 ///   in-memory shape [`MemStorage`](crate::storage::MemStorage) keeps, so a
@@ -347,17 +364,18 @@ struct Inner {
 /// - **a study you can read with `grep`.** Every record is one line of JSON
 ///   tagged with its op: `grep '"kind":"set-values"' study.jsonl` is the whole
 ///   result set, on a cluster login node, with no `atune` binary in sight.
-/// - **crash tolerance by construction.** A worker killed mid-write leaves a
-///   torn final line; it is discarded on read and truncated away before the
-///   next append, because a record that was never finished is a record that
-///   never happened.
+/// - **crash tolerance by construction.** A worker killed while staging leaves
+///   only an unreferenced ticket; a worker killed after publication leaves a
+///   complete image. A torn old tail is excluded from the next image, because
+///   a record that was never complete is a record that never happened.
 ///
 /// # Files
 ///
 /// | Path | What |
 /// |---|---|
 /// | `<path>` | the log — the only authoritative file |
-/// | `<path>.lock` | the append lock, held for the duration of one append |
+/// | `<path>.lock` | the renewable append-lease directory |
+/// | `<path>.lock.append-<generation>` | an ephemeral generation-bound publish ticket |
 /// | `<path>.snapshot` | an optimization: the replayed state as of op *n* |
 ///
 /// Deleting a study means deleting all three. A snapshot left next to a
@@ -366,14 +384,13 @@ struct Inner {
 ///
 /// # Durability
 ///
-/// Exactly one thing is written per mutating call: one `write(2)` of one whole
-/// record, at the end of the file, with the append lock held. That is what
-/// makes torn and reordered records impossible for a *reader* regardless of
-/// the [`Durability`] setting; the setting chooses whether the write is also
-/// `fsync`ed before the call returns ([`Durability::Record`], the default) or
-/// left to the operating system ([`Durability::Os`]). Snapshots are always
-/// `fsync`ed before they are published, and they are published by `rename`, so
-/// a snapshot is either wholly there or wholly absent.
+/// Exactly one complete image is published per mutating call, with the append
+/// lock held. The image is `fsync`ed before publication for
+/// [`Durability::Record`] (the default), or left to the operating system for
+/// [`Durability::Os`]. The publication is an atomic same-directory `rename`,
+/// so readers see either the previous complete image or the new one. Snapshots
+/// are likewise `fsync`ed before they are published, and are either wholly
+/// there or wholly absent.
 ///
 /// # Concurrency
 ///
@@ -422,8 +439,12 @@ pub struct JournalStorage {
     lock_path: PathBuf,
     /// `<path>.snapshot`.
     snapshot_path: PathBuf,
+    /// Whether this handle may persist mutations.
+    writable: bool,
     /// The tuning knobs, including the clock and this handle's worker id.
     options: JournalOptions,
+    /// Cross-sweep unchanged-observation proof state for trial failover.
+    failover_policy: FailoverPolicy,
     /// Everything mutable.
     inner: Mutex<Inner>,
 }
@@ -459,18 +480,22 @@ impl JournalStorage {
         let lock = FileLock::acquire(
             &lock_path,
             options.worker,
-            options.clock.as_ref(),
+            &options.clock,
             options.lock_grace_millis,
             options.lock_timeout_millis,
         )?;
-        let inner = Self::replay(&path, &snapshot_path, &options, now)?;
+        let inner = Self::replay(&path, &snapshot_path, &options, now, &lock)?;
         drop(lock);
 
+        let failover_policy = FailoverPolicy::new(options.grace_millis(), options.worker)
+            .with_requeue(options.requeue_on_failover);
         Ok(Self {
             path,
             lock_path,
             snapshot_path,
+            writable: true,
             options,
+            failover_policy,
             inner: Mutex::new(inner),
         })
     }
@@ -487,8 +512,8 @@ impl JournalStorage {
     /// The returned handle serves every *read* of the [`Storage`] trait —
     /// [`study_config`](Storage::study_config), [`sync`](Storage::sync),
     /// [`get_trial`](Storage::get_trial), [`get_state`](Storage::get_state). A
-    /// *mutating* call will fail, because the underlying file is opened read-only
-    /// and no lock is held; use [`open`](Self::open) for anything that writes.
+    /// *mutating* call will fail because this handle is read-only; use
+    /// [`open`](Self::open) for anything that writes.
     /// This is an inherent method, not part of the frozen [`Storage`] trait.
     ///
     /// # Errors
@@ -507,11 +532,16 @@ impl JournalStorage {
         // write access to the directory.
         let inner = Self::replay_read_only(&path, &snapshot_path)?;
 
+        let options = JournalOptions::new();
+        let failover_policy = FailoverPolicy::new(options.grace_millis(), options.worker)
+            .with_requeue(options.requeue_on_failover);
         Ok(Self {
             path,
             lock_path,
             snapshot_path,
-            options: JournalOptions::new(),
+            writable: false,
+            options,
+            failover_policy,
             inner: Mutex::new(inner),
         })
     }
@@ -520,8 +550,10 @@ impl JournalStorage {
     ///
     /// The read-only twin of [`replay`](Self::replay): it opens the log with
     /// [`Log::open_read_only`] (no create, no `O_APPEND`) and otherwise folds the
-    /// records identically. A bad snapshot side-file still falls back to a full
-    /// replay, because the log is the truth.
+    /// records identically. An unreadable or metadata-invalid snapshot still
+    /// falls back to a full replay, because the log is the truth. A parsed
+    /// snapshot whose state violates replay invariants is reported as journal
+    /// corruption instead of being allowed to seed an invalid state.
     fn replay_read_only(path: &Path, snapshot_path: &Path) -> Result<Inner> {
         let mut log = Log::open_read_only(path)?;
         let mut state = JournalState::default();
@@ -531,7 +563,7 @@ impl JournalStorage {
             && log.resume_at(snapshot.ops, snapshot.byte_offset)?
         {
             snapshot_ops = snapshot.ops;
-            state = JournalState::from_repr(snapshot.state);
+            state = JournalState::from_repr(snapshot.state)?;
         }
 
         if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
@@ -552,17 +584,19 @@ impl JournalStorage {
 
     /// Replays the journal, from a snapshot if there is a usable one.
     ///
-    /// A snapshot is only ever an optimization, so a snapshot-seeded replay
-    /// that fails for *any* reason is retried from the first record before the
-    /// failure is reported: the log is the truth, and a bad side-file must not
-    /// be able to make a good study unopenable.
+    /// A snapshot is only ever an optimization, so an unreadable or
+    /// metadata-invalid snapshot falls back to the first record before the
+    /// failure is reported: the log is the truth. A parsed snapshot whose
+    /// state is semantically corrupt is refused directly, so a forged
+    /// side-file cannot bypass replay validation.
     fn replay(
         path: &Path,
         snapshot_path: &Path,
         options: &JournalOptions,
         now: u64,
+        lock: &FileLock,
     ) -> Result<Inner> {
-        let mut log = Log::open(path, options.worker, now)?;
+        let mut log = Log::open(path, options.worker, now, lock)?;
         let mut state = JournalState::default();
         let mut snapshot_ops = 0;
 
@@ -570,11 +604,11 @@ impl JournalStorage {
             && log.resume_at(snapshot.ops, snapshot.byte_offset)?
         {
             snapshot_ops = snapshot.ops;
-            state = JournalState::from_repr(snapshot.state);
+            state = JournalState::from_repr(snapshot.state)?;
         }
 
         if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
-            log = Log::open(path, options.worker, now)?;
+            log = Log::open(path, options.worker, now, lock)?;
             state = JournalState::default();
             snapshot_ops = 0;
         }
@@ -639,6 +673,7 @@ impl JournalStorage {
     /// [`Error::Storage`] if the tail cannot be read or the snapshot cannot be
     /// written, synced or published.
     pub fn snapshot(&self) -> Result<()> {
+        self.ensure_writable()?;
         let mut guard = self.lock_inner()?;
         Self::catch_up(&mut guard)?;
         let now = self.options.clock.now_millis();
@@ -661,16 +696,12 @@ impl JournalStorage {
     /// because "started long ago and never said anything" is the same evidence
     /// as "said something long ago".
     ///
-    /// This is the core-side mechanism the architecture keeps out of any one
-    /// backend: its body uses **only**
-    /// [`Storage`] trait methods — [`sync`](Storage::sync) to enumerate the
-    /// study, then [`set_error`](Storage::set_error),
-    /// [`try_transition`](Storage::try_transition) and
-    /// [`create_trial`](Storage::create_trial) — so it is not journal-specific
-    /// and lifts verbatim to `fn fail_over_stale<S: Storage>(…)` in the core
-    /// the moment a second backend wants it. It is exposed here because the
-    /// journal is the backend whose users actually meet dying workers, and the
-    /// frozen trait has no method to hang it on.
+    /// The shared core-side mechanism is kept out of any one backend: its
+    /// implementation uses the public [`TrialLifecycleStorage`] capability to
+    /// observe and conditionally fail the exact owner epoch. This handle keeps
+    /// the unchanged-observation proof across calls; `now_millis` therefore
+    /// must come from one monotonic sweeper clock. Owner heartbeat wall-clock
+    /// values are not compared with it.
     ///
     /// # Races
     ///
@@ -684,62 +715,22 @@ impl JournalStorage {
     /// [`Error::NotFound`] if the study does not exist; [`Error::Storage`] on
     /// a backend fault.
     pub fn fail_over_stale(&self, study: StudyId, now_millis: u64) -> Result<Vec<FailedOver>> {
-        let grace = self.options.grace_millis();
-        // Enumerate through the trait, not through journal internals: a full
-        // sync from the beginning returns one snapshot per trial.
-        let (deltas, _) = self.sync(study, Cursor::BEGIN)?;
-        let candidates: Vec<FrozenTrial> = deltas
-            .into_iter()
-            .map(|delta| delta.trial)
-            .filter(|trial| {
-                trial.state == TrialState::Running
-                    && now_millis
-                        .saturating_sub(trial.heartbeat_millis.unwrap_or(trial.created_at_millis))
-                        > grace
-            })
-            .collect();
-
-        let mut failed = Vec::new();
-        for trial in candidates {
-            let last = trial.heartbeat_millis.unwrap_or(trial.created_at_millis);
-            let message = format!(
-                "failed over by {}: no heartbeat since {last} ms (grace {grace} ms)",
-                self.options.worker
-            );
-            // The message first, then the transition: finished trials are
-            // immutable, so the other order would lose the text. A lost
-            // fail-over race shows up here as the trial having *already*
-            // finished — another worker failed it over, or the owner came back
-            // and completed it — which `set_error` reports as a `Conflict`.
-            // That trial is not ours; skip it.
-            match self.set_error(trial.id, &message) {
-                Ok(()) => {}
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-            if !self.try_transition(trial.id, TrialState::Running, TrialState::Failed)? {
-                // The trial finished between our `set_error` and this
-                // transition. Same story: not ours.
-                continue;
-            }
-            let replacement = if self.options.requeue_on_failover {
-                Some(
-                    self.create_trial(study, Some(TrialTemplate::fixed(trial.params.clone())))?
-                        .id,
-                )
-            } else {
-                None
-            };
-            failed.push(FailedOver {
-                trial: trial.id,
-                previous_owner: trial.worker,
-                replacement,
-            });
-        }
-        Ok(failed)
+        self.ensure_writable()?;
+        crate::storage::fail_over_stale(self, study, now_millis, &self.failover_policy)
     }
 
     // ------------------------------------------------------------ internals
+
+    /// Refuses every durable mutation made through a read-only handle.
+    fn ensure_writable(&self) -> Result<()> {
+        if self.writable {
+            return Ok(());
+        }
+        Err(Error::Storage(format!(
+            "journal {}: this handle was opened read-only and cannot write; reopen it with `JournalStorage::open`",
+            self.path.display()
+        )))
+    }
 
     /// Locks the in-process state, reporting poisoning as a storage fault.
     fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>> {
@@ -777,18 +768,19 @@ impl JournalStorage {
         &self,
         plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
     ) -> Result<T> {
+        self.ensure_writable()?;
         let mut guard = self.lock_inner()?;
         let lock = FileLock::acquire(
             &self.lock_path,
             self.options.worker,
-            self.options.clock.as_ref(),
+            &self.options.clock,
             self.options.lock_grace_millis,
             self.options.lock_timeout_millis,
         )?;
         // Read the clock *after* the lock is held, so the record's timestamp is
         // when the mutation actually happened rather than when the wait began.
         let now = self.options.clock.now_millis();
-        let outcome = self.mutate_locked(&mut guard, plan, now);
+        let outcome = self.mutate_locked(&mut guard, &lock, plan, now);
         drop(lock);
         outcome
     }
@@ -797,20 +789,21 @@ impl JournalStorage {
     fn mutate_locked<T>(
         &self,
         inner: &mut Inner,
+        lock: &FileLock,
         plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
         now: u64,
     ) -> Result<T> {
+        lock.assert_current()?;
         Self::catch_up(inner)?;
         let (op, value) = plan(&inner.state, now)?;
+        // Planning may include a slow filesystem replay or a caller-controlled
+        // test hook. A stale generation must fail before it can append under a
+        // successor epoch.
+        lock.assert_current()?;
         let Some(op) = op else {
             // A lost race writes nothing at all.
             return Ok(value);
         };
-        // A worker killed mid-write left a stump. Cut it off before appending,
-        // or the next record would be glued onto it.
-        if inner.log.has_partial_record() {
-            inner.log.repair()?;
-        }
         let seq = inner
             .log
             .ops()
@@ -822,7 +815,12 @@ impl JournalStorage {
             at_millis: now,
             op,
         };
-        inner.log.append(&record, self.options.durability)?;
+        // The append stages a complete prefix (excluding any torn tail), then
+        // checks the lease and atomically renames the generation-bound ticket.
+        // A successor that takes over in the remaining instruction-sized gap
+        // has already removed the ticket, so the stale publish cannot happen.
+        lock.assert_current()?;
+        inner.log.append(&record, self.options.durability, lock)?;
         inner
             .state
             .apply(&record.op, record.at_millis, record.worker)?;
@@ -853,7 +851,7 @@ impl JournalStorage {
             inner.log.sync()?;
         }
         let snapshot = snapshot::Snapshot {
-            format: 1,
+            format: snapshot::SNAPSHOT_VERSION,
             journal_header: inner.log.header_line().to_owned(),
             ops: inner.log.ops(),
             byte_offset: inner.log.applied(),
@@ -888,6 +886,21 @@ impl Storage for JournalStorage {
 
     fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
         self.read(|state| state.study_config(study))
+    }
+
+    fn study_user_attrs(&self, study: StudyId) -> Result<UserAttrs> {
+        self.read(|state| state.study_user_attrs(study))
+    }
+
+    fn set_study_user_attr(
+        &self,
+        study: StudyId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        self.mutate(|state, _now| {
+            Ok((Some(state.plan_set_study_user_attr(study, key, value)?), ()))
+        })
     }
 
     fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
@@ -929,8 +942,27 @@ impl Storage for JournalStorage {
         self.mutate(|state, _now| Ok((Some(state.plan_heartbeat(trial, now_millis)?), ())))
     }
 
+    fn set_trial_user_attr(
+        &self,
+        trial: TrialId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        self.mutate(|state, _now| {
+            Ok((Some(state.plan_set_trial_user_attr(trial, key, value)?), ()))
+        })
+    }
+
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
         self.mutate(|state, _now| Ok((Some(state.plan_put_state(scope, blob)?), ())))
+    }
+
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        Some(self)
+    }
+
+    fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
+        Some(self)
     }
 
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
@@ -943,5 +975,101 @@ impl Storage for JournalStorage {
 
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.read(|state| state.get_trial(trial))
+    }
+}
+
+impl StudyCatalog for JournalStorage {
+    fn create_if_empty(&self, cfg: StudyConfig) -> Result<StudyCreateOutcome> {
+        self.mutate(|state, _now| state.plan_create_if_empty(cfg))
+    }
+
+    fn list_studies(&self) -> Result<Vec<StudySummary>> {
+        self.read(|state| Ok(state.list_studies()))
+    }
+
+    fn find_by_name(&self, name: &str) -> Result<StudyLoadOutcome> {
+        self.read(|state| Ok(state.find_by_name(name)))
+    }
+}
+
+impl TrialLifecycleStorage for JournalStorage {
+    fn reserve_and_create_if_budget(
+        &self,
+        request: crate::storage::lifecycle::ReserveAndCreateRequest,
+    ) -> Result<ReservationOutcome> {
+        self.mutate(|state, _now| state.plan_lifecycle_reserve(&request))
+    }
+
+    fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+        self.mutate(|state, _now| state.plan_lifecycle_abandon(&request))
+    }
+
+    fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+        self.read(|state| state.observe_lifecycle(trial))
+    }
+
+    fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+        self.mutate(|state, _now| {
+            let (op, token) = state.plan_lifecycle_claim(request)?;
+            Ok((Some(op), token))
+        })
+    }
+
+    fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+        self.mutate(|state, _now| {
+            let (op, observation) = state.plan_lifecycle_renew(request)?;
+            Ok((Some(op), observation))
+        })
+    }
+
+    fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+        self.mutate(|state, _now| state.plan_lifecycle_fail_stale(&request))
+    }
+
+    fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_lifecycle_fenced(request)?), ())))
+    }
+
+    fn terminal(&self, request: TerminalRequest) -> Result<()> {
+        self.terminal_with_intent(request, FinalizationIntent::default())
+            .map(|_| ())
+    }
+
+    fn terminal_with_intent(
+        &self,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        self.mutate(|state, _now| {
+            let (op, key) = state.plan_lifecycle_terminal_with_intent(request, intent)?;
+            Ok((Some(op), key))
+        })
+    }
+
+    fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
+        self.mutate(|state, _now| state.plan_outbox_advance(request))
+    }
+
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<crate::storage::OutboxRecord>> {
+        self.read(|state| Ok(state.get_outbox(key)))
+    }
+
+    fn list_outbox(&self) -> Result<Vec<crate::storage::OutboxRecord>> {
+        self.read(|state| Ok(state.list_outboxes()))
+    }
+
+    fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
+        self.mutate(|state, _now| {
+            let op = state.plan_outbox_effect_complete(request)?;
+            Ok((op, ()))
+        })
+    }
+
+    fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
+        self.mutate(|state, _now| state.plan_outbox_replacement(effect))
+    }
+
+    fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
+        self.mutate(|state, _now| Ok((Some(state.plan_lifecycle_finalized_state(request)?), ())))
     }
 }

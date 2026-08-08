@@ -64,13 +64,38 @@ const MODULES: [&str; 3] = ["atune", "atune.samplers", "atune.schedulers"];
 /// Deliberately short, and everything *not* on it is an error rather than a
 /// silent omission: a `__init__` appearing here would mean a binding grew a
 /// `#[new]` constructor, which is public API and must be typed.
-const SKIPPED_DUNDERS: [&str; 6] = [
+///
+/// The rule for admitting one is narrow: **`object` already declares it, with the
+/// signature the binding gives it.** `__repr__`/`__str__` return `str` and
+/// `__eq__`/`__ne__`/`__hash__` are `(object) -> bool` and `() -> int`, so a stub
+/// line for any of them would restate `object`'s and tell a type checker nothing
+/// it does not already know. Everything else — `__len__`, `__iter__`, an operator,
+/// a `#[new]` — narrows or adds a protocol and must be typed.
+///
+/// The four **ordering** dunders are on the list for a subtler reason: `CPython`
+/// backs all six comparisons with the one `tp_richcompare` slot, so a `#[pyclass]`
+/// that defines only `__eq__` still grows `__lt__`, `__le__`, `__gt__` and `__ge__`
+/// in its `__dict__` — and they return `NotImplemented`, which is `object`'s
+/// behaviour and raises `TypeError` at the call site exactly as `object`'s do. They
+/// are an artefact of the slot, not API this binding added. A class that means to
+/// be *ordered* implements `__lt__` itself, and this table cannot tell the two
+/// apart; a stub line for an ordering it does not have would be the worse error, so
+/// `atune_py`'s `a_frozen_trial_is_a_value_not_an_identity` pins the `TypeError`
+/// instead.
+const SKIPPED_DUNDERS: [&str; 13] = [
     "__doc__",
     "__module__",
     "__weakref__",
     "__dict__",
     "__repr__",
     "__str__",
+    "__eq__",
+    "__ne__",
+    "__hash__",
+    "__lt__",
+    "__le__",
+    "__gt__",
+    "__ge__",
 ];
 
 /// The Python type stub.
@@ -115,6 +140,8 @@ struct TypeTable {
     /// Module members that are themselves modules, and the annotation to give
     /// them.
     submodules: BTreeMap<String, String>,
+    /// Module-level constants (`atune.__version__`), keyed by dotted path.
+    constants: BTreeMap<String, String>,
     /// One entry per callable or property, keyed by its dotted path.
     symbols: BTreeMap<String, SymbolTypes>,
 }
@@ -154,6 +181,16 @@ impl TypeTable {
                             .insert(name.to_owned(), string_value(annotation, name)?);
                     }
                 }
+                "constants" => {
+                    let entries = item.as_table().ok_or_else(|| {
+                        unclassifiable(format!("{TABLE}: `constants` must be a table"))
+                    })?;
+                    for (dotted, annotation) in entries {
+                        table
+                            .constants
+                            .insert(dotted.to_owned(), string_value(annotation, dotted)?);
+                    }
+                }
                 "symbols" => {
                     let entries = item.as_table().ok_or_else(|| {
                         unclassifiable(format!("{TABLE}: `symbols` must be a table"))
@@ -166,8 +203,8 @@ impl TypeTable {
                 }
                 other => {
                     return Err(unclassifiable(format!(
-                        "{TABLE}: unknown top-level key `{other}`; expected `stub`, `submodules` \
-                         or `symbols`"
+                        "{TABLE}: unknown top-level key `{other}`; expected `stub`, `submodules`, \
+                         `constants` or `symbols`"
                     )));
                 }
             }
@@ -213,6 +250,9 @@ impl TypeTable {
     /// Fails on a symbol with no entry, and on an entry with no symbol.
     fn check_coverage(&self, surfaces: &[ModuleSurface]) -> Result<()> {
         let mut required: BTreeSet<String> = BTreeSet::new();
+        let mut constants: BTreeSet<String> = BTreeSet::new();
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+        let mut types: BTreeSet<String> = BTreeSet::new();
         for surface in surfaces {
             for member in &surface.members {
                 match &member.kind {
@@ -224,10 +264,36 @@ impl TypeTable {
                             ));
                         }
                     }
+                    MemberKind::Constant => {
+                        let dotted = format!("{}.{}", surface.dotted, member.name);
+                        if !self.constants.contains_key(&dotted) {
+                            return Err(missing(&dotted, "constants"));
+                        }
+                        constants.insert(dotted);
+                    }
+                    // An enum's members carry their own values, read off the live
+                    // class, so there is nothing for the table to say about them:
+                    // the annotation `COMPLETE: str` is derivable from the class's
+                    // own `_member_type_`. Nothing is required, and nothing is
+                    // silently degraded to `Any` either.
+                    MemberKind::Enum { .. } => {
+                        types.insert(format!("{}.{}", surface.dotted, member.name));
+                    }
+                    // An alias has no callable/property annotations of its own,
+                    // but it is still part of the live surface. Keep it in this
+                    // coverage pass and verify its canonical target below rather
+                    // than allowing alias exports to disappear unnoticed.
+                    MemberKind::Alias { target } => {
+                        aliases.insert(
+                            format!("{}.{}", surface.dotted, member.name),
+                            target.clone(),
+                        );
+                    }
                     MemberKind::Callable { .. } | MemberKind::Property => {
                         required.insert(format!("{}.{}", surface.dotted, member.name));
                     }
                     MemberKind::Class { members, .. } => {
+                        types.insert(format!("{}.{}", surface.dotted, member.name));
                         for nested in members {
                             required.insert(format!(
                                 "{}.{}.{}",
@@ -236,6 +302,13 @@ impl TypeTable {
                         }
                     }
                 }
+            }
+        }
+        for (alias, target) in aliases {
+            if !types.contains(&target) {
+                return Err(unclassifiable(format!(
+                    "`{alias}` aliases `{target}`, but the target is not a canonical live class"
+                )));
             }
         }
         for dotted in &required {
@@ -249,6 +322,14 @@ impl TypeTable {
                 return Err(unclassifiable(format!(
                     "`{dotted}` is in {TABLE} but not in the live module; delete the entry (a \
                      stale annotation would be silently reused by the next binding of that name)"
+                )));
+            }
+        }
+        for dotted in self.constants.keys() {
+            if !constants.contains(dotted) {
+                return Err(unclassifiable(format!(
+                    "`{dotted}` is in {TABLE}'s `[constants]` but is not a module-level constant \
+                     in the live module; delete the entry"
                 )));
             }
         }
@@ -344,6 +425,11 @@ pub(super) struct Member {
     pub(super) name: String,
     /// Its docstring, if any.
     doc: Option<String>,
+    /// The identity of a live Python class object, when this member is one.
+    ///
+    /// The pointer is used only while the embedded interpreter is attached: it
+    /// is Python's object identity, not a value that is rendered or persisted.
+    live_type_identity: Option<usize>,
     /// What kind of thing it is.
     pub(super) kind: MemberKind,
 }
@@ -360,6 +446,28 @@ pub(super) enum MemberKind {
         /// Methods and properties.
         members: Vec<Member>,
     },
+    /// An `enum.Enum` subclass (`atune.TrialState`), with its mixin type and its
+    /// members' names and values.
+    ///
+    /// Kept apart from [`MemberKind::Class`] because an enum class's `__dict__`
+    /// is full of the machinery `enum` puts there (`_member_map_`,
+    /// `_value2member_map_`, `_generate_next_value_`, …), none of which is API,
+    /// and because what a stub has to say about one is its *members*, not its
+    /// methods.
+    Enum {
+        /// The mixin type's name (`str`), or `None` for a plain `Enum`.
+        mixin: Option<String>,
+        /// `(name, repr-of-value)` per member, in declaration order.
+        members: Vec<(String, String)>,
+    },
+    /// A second public name for a canonical live class, with its fully-qualified
+    /// target path.
+    Alias {
+        /// The canonical class path selected from all names for this object.
+        target: String,
+    },
+    /// A module-level constant (`atune.__version__`).
+    Constant,
     // The three variants below are read by name in this module only; the
     // `api_links` generator matches on `Class` and ignores the rest.
     /// A function or method, with its parsed `__text_signature__`.
@@ -398,10 +506,12 @@ pub(super) struct Param {
 pub(super) fn introspect() -> Result<Vec<ModuleSurface>> {
     atune_python::init_python();
     Python::attach(|py| {
-        MODULES
+        let mut surfaces: Vec<ModuleSurface> = MODULES
             .iter()
             .map(|dotted| module_surface(py, dotted))
-            .collect()
+            .collect::<Result<_>>()?;
+        canonicalize_aliases(&mut surfaces);
+        Ok(surfaces)
     })
 }
 
@@ -431,20 +541,142 @@ fn module_surface(py: Python<'_>, dotted: &'static str) -> Result<ModuleSurface>
             ))
         })?;
         let doc = docstring(&value)?;
+        let live_type_identity = value
+            .is_instance_of::<pyo3::types::PyType>()
+            .then(|| value.as_ptr() as usize);
         let kind = if value.is_instance_of::<PyModule>() {
             MemberKind::Submodule
         } else if value.is_instance_of::<pyo3::types::PyType>() {
-            class_kind(&value, &format!("{dotted}.{name}"))?
+            if is_enum_class(&value) {
+                enum_kind(&value, &format!("{dotted}.{name}"))?
+            } else {
+                class_kind(&value, &format!("{dotted}.{name}"))?
+            }
+        } else if value.is_instance_of::<pyo3::types::PyString>() {
+            // A module-level constant. `__version__` is the only one today, and
+            // the annotation still comes from the table — the value is *not*
+            // rendered into the stub, because a stub that pins the version would
+            // have to be regenerated on every release bump.
+            MemberKind::Constant
         } else {
             callable_kind(&value, &format!("{dotted}.{name}"))?
         };
-        members.push(Member { name, doc, kind });
+        members.push(Member {
+            name,
+            doc,
+            live_type_identity,
+            kind,
+        });
     }
     Ok(ModuleSurface {
         dotted,
         doc: docstring(module.as_any())?,
         members,
     })
+}
+
+/// Replaces duplicate public names for one live Python class with aliases.
+///
+/// The canonical name is the lexicographically smallest fully-qualified export
+/// path, so the result does not depend on module or `__all__` iteration order.
+fn canonicalize_aliases(surfaces: &mut [ModuleSurface]) {
+    let mut occurrences: BTreeMap<usize, Vec<(String, usize, usize)>> = BTreeMap::new();
+    for (surface_index, surface) in surfaces.iter().enumerate() {
+        for (member_index, member) in surface.members.iter().enumerate() {
+            let Some(identity) = member.live_type_identity else {
+                continue;
+            };
+            occurrences.entry(identity).or_default().push((
+                format!("{}.{}", surface.dotted, member.name),
+                surface_index,
+                member_index,
+            ));
+        }
+    }
+
+    for names in occurrences.values_mut() {
+        if names.len() < 2 {
+            continue;
+        }
+        names.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let canonical = names[0].0.clone();
+        for (_, surface_index, member_index) in names.iter().skip(1) {
+            surfaces[*surface_index].members[*member_index].kind = MemberKind::Alias {
+                target: canonical.clone(),
+            };
+        }
+    }
+}
+
+/// Whether `value` is a subclass of `enum.Enum`.
+///
+/// Answered by walking `__mro__` rather than by importing `enum` and calling
+/// `issubclass`, so the check cannot fail in a way that silently reports "not an
+/// enum" and sends the class down the ordinary-class path, where it would die on
+/// `_member_map_`.
+fn is_enum_class(value: &Bound<'_, PyAny>) -> bool {
+    let Ok(mro) = value.getattr("__mro__") else {
+        return false;
+    };
+    let Ok(entries) = mro.extract::<Vec<Bound<'_, PyAny>>>() else {
+        return false;
+    };
+    entries.iter().any(|base| {
+        base.getattr("__module__")
+            .and_then(|module| module.extract::<String>())
+            .is_ok_and(|module| module == "enum")
+            && base
+                .getattr("__name__")
+                .and_then(|name| name.extract::<String>())
+                .is_ok_and(|name| name == "Enum")
+    })
+}
+
+/// Reads an enum class's mixin type and its members.
+///
+/// The values are rendered with Python's `repr`, which is what a stub writes for
+/// a literal default anywhere else in this file, and [`literal`] then refuses
+/// anything that is not a plain literal — so an enum over some non-literal value
+/// stops the run instead of putting an address in a committed file.
+fn enum_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
+    let mixin = value
+        .getattr("_member_type_")
+        .ok()
+        .and_then(|member_type| {
+            member_type
+                .getattr("__name__")
+                .and_then(|name| name.extract::<String>())
+                .ok()
+        })
+        .filter(|name| name != "object");
+
+    let names: Vec<String> = value
+        .getattr("_member_names_")
+        .and_then(|names| names.extract())
+        .map_err(|error| {
+            unclassifiable(format!(
+                "`{dotted}` is an enum with no readable `_member_names_`: {error}"
+            ))
+        })?;
+    if names.is_empty() {
+        return Err(unclassifiable(format!(
+            "`{dotted}` is an enum with no members, which a stub cannot describe"
+        )));
+    }
+
+    let mut members = Vec::with_capacity(names.len());
+    for name in names {
+        let rendered = value
+            .getattr(name.as_str())
+            .and_then(|member| member.getattr("value"))
+            .and_then(|value| value.repr())
+            .and_then(|repr| repr.extract::<String>())
+            .map_err(|error| {
+                unclassifiable(format!("`{dotted}.{name}` has no readable value: {error}"))
+            })?;
+        members.push((name, literal(&rendered, dotted)?));
+    }
+    Ok(MemberKind::Enum { mixin, members })
 }
 
 /// Reads a class's bases and members.
@@ -514,7 +746,12 @@ fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
                  rule for it"
             )));
         };
-        members.push(Member { name, doc, kind });
+        members.push(Member {
+            name,
+            doc,
+            live_type_identity: None,
+            kind,
+        });
     }
     members.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(MemberKind::Class { bases, members })
@@ -778,11 +1015,15 @@ fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
     let mut classes: Vec<&Member> = Vec::new();
     let mut functions: Vec<&Member> = Vec::new();
     let mut submodules: Vec<&Member> = Vec::new();
+    let mut constants: Vec<&Member> = Vec::new();
     for member in &top.members {
         match member.kind {
-            MemberKind::Class { .. } => classes.push(member),
+            MemberKind::Class { .. } | MemberKind::Enum { .. } | MemberKind::Alias { .. } => {
+                classes.push(member);
+            }
             MemberKind::Callable { .. } => functions.push(member),
             MemberKind::Submodule => submodules.push(member),
+            MemberKind::Constant => constants.push(member),
             MemberKind::Property => {
                 return Err(unclassifiable(format!(
                     "`{}.{}` is a module-level property, which this generator has no rule for",
@@ -794,7 +1035,21 @@ fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
     classes.sort_by(|left, right| left.name.cmp(&right.name));
     functions.sort_by(|left, right| left.name.cmp(&right.name));
     submodules.sort_by(|left, right| left.name.cmp(&right.name));
+    constants.sort_by(|left, right| left.name.cmp(&right.name));
 
+    // Constants first: `__version__` is a name a reader looks up at the top of a
+    // stub, and it is one line.
+    if !constants.is_empty() {
+        for member in constants {
+            let dotted = format!("{}.{}", top.dotted, member.name);
+            let annotation = table
+                .constants
+                .get(&dotted)
+                .ok_or_else(|| missing(&dotted, "constants"))?;
+            let _ = writeln!(out, "{}: {annotation}", member.name);
+        }
+        out.push('\n');
+    }
     for member in classes {
         out.push_str(&class_block(table, top.dotted, member)?);
         out.push('\n');
@@ -856,6 +1111,16 @@ fn banner(surfaces: &[ModuleSurface]) -> String {
 
 /// Renders one class.
 fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<String> {
+    if let MemberKind::Alias { target } = &member.kind {
+        let target = target
+            .strip_prefix(module)
+            .and_then(|target| target.strip_prefix('.'))
+            .unwrap_or(target);
+        return Ok(format!("{} = {target}\n", member.name));
+    }
+    if let MemberKind::Enum { mixin, members } = &member.kind {
+        return Ok(enum_block(member, mixin.as_deref(), members));
+    }
     let MemberKind::Class { bases, members } = &member.kind else {
         return Err(unclassifiable(format!("`{}` is not a class", member.name)));
     };
@@ -885,14 +1150,41 @@ fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<Strin
             MemberKind::Callable { .. } => {
                 out.push_str(&callable_block(table, &dotted, nested, 4)?);
             }
-            MemberKind::Class { .. } | MemberKind::Submodule => {
+            MemberKind::Class { .. }
+            | MemberKind::Enum { .. }
+            | MemberKind::Alias { .. }
+            | MemberKind::Submodule
+            | MemberKind::Constant => {
                 return Err(unclassifiable(format!(
-                    "`{dotted}` is a nested class or module, which this generator has no rule for"
+                    "`{dotted}` is a nested class, enum, module or constant, which this generator \
+                     has no rule for"
                 )));
             }
         }
     }
     Ok(out)
+}
+
+/// Renders one `enum.Enum` subclass and its members.
+///
+/// The members carry their values, because for a `str` enum the value *is* the
+/// API — `atune.TrialState.COMPLETE == "complete"` is the property the class
+/// exists for, and a stub that wrote `COMPLETE: str` would hide it.
+fn enum_block(member: &Member, mixin: Option<&str>, members: &[(String, String)]) -> String {
+    let bases = match mixin {
+        Some(mixin) => format!("{mixin}, Enum"),
+        None => "Enum".to_owned(),
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "class {}({bases}):", member.name);
+    if let Some(doc) = &member.doc {
+        out.push_str(&docstring_block(doc, 4));
+        out.push('\n');
+    }
+    for (name, value) in members {
+        let _ = writeln!(out, "    {name} = {value}");
+    }
+    out
 }
 
 /// Renders one `@property`.
@@ -1020,7 +1312,30 @@ fn docstring_block(doc: &str, indent: usize) -> String {
     reason = "tests may panic"
 )]
 mod tests {
-    use super::{code_span_labels, docstring_block, literal, parse_signature, split_top_level};
+    use super::{
+        TypeTable, code_span_labels, docstring_block, introspect, literal, parse_signature, render,
+        split_top_level,
+    };
+
+    #[test]
+    fn a_live_class_alias_is_rendered_as_an_assignment_to_the_canonical_class() {
+        let surfaces = introspect().unwrap();
+        let table = TypeTable::load().unwrap();
+        table.check_coverage(&surfaces).unwrap();
+        let stub = render(&table, &surfaces).unwrap();
+        let alias = surfaces[0]
+            .members
+            .iter()
+            .find(|member| member.name == "TrialPruned")
+            .unwrap();
+
+        assert!(matches!(
+            &alias.kind,
+            super::MemberKind::Alias { target } if target == "atune.Pruned"
+        ));
+        assert!(stub.contains("\nTrialPruned = Pruned\n"), "{stub}");
+        assert!(!stub.contains("\nclass TrialPruned"), "{stub}");
+    }
 
     #[test]
     fn a_plain_label_on_a_rust_path_becomes_a_code_span() {

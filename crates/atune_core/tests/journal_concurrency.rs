@@ -20,15 +20,18 @@
 //! - **no lost writes, no torn records**, and every worker eventually observing
 //!   every other worker's writes through `sync`
 //!   ([`interleaved_process_writers_lose_nothing_and_become_visible`]);
-//! - a **stale lock** left by a dead worker is broken after the grace period
-//!   and **not before** ([`a_stale_lock_is_broken_after_grace_and_not_before`]).
+//! - exactly one process creates a study through the atomic optional catalog
+//!   ([`processes_race_to_create_the_catalog`]);
+//! - a **legacy lock** is never auto-broken by a skewed wall clock and remains
+//!   an explicit/manual-cleanup condition
+//!   ([`a_legacy_lock_times_out_until_manually_removed`]).
 //!
 //! Threads are not used for the contention here on purpose; the in-tree unit
 //! tests (`storage::journal::tests`) already cover the thread-sharing-one-handle
 //! path, and the storage conformance suite covers the trait-level race
 //! invariants against every backend. What only processes can prove — that the
-//! `O_EXCL`/symlink lock serialises genuinely separate address spaces — is what
-//! this file adds.
+//! exclusive-create/atomic-rename lease serialises genuinely separate address
+//! spaces — is what this file adds.
 
 #![allow(
     clippy::unwrap_used,
@@ -40,8 +43,11 @@
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage};
-use atune_core::study::StudyConfig;
+use atune_core::storage::{
+    Cursor, Durability, JournalOptions, JournalStorage, ReservationOutcome,
+    ReserveAndCreateRequest, Storage, StudyCreateOutcome, StudySummary,
+};
+use atune_core::study::{StudyConfig, StudyLocator};
 use atune_core::trial::TrialState;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -84,6 +90,8 @@ impl Drop for TempDir {
 const WORKERS: usize = 4;
 /// How many trials each worker creates in the numbering/lifecycle tests.
 const PER_WORKER: usize = 12;
+/// Deliberately not divisible by [`WORKERS`], so every process crosses the edge.
+const GLOBAL_BUDGET: u64 = 17;
 
 /// A worker that opens the shared journal for a long-running contention test.
 fn worker_options(worker: u64) -> JournalOptions {
@@ -111,9 +119,74 @@ fn spawn_worker(role: &str, path: &Path, worker: usize) -> Child {
         .expect("spawn a worker child")
 }
 
+fn catalog_ready_path(path: &Path, worker: usize) -> PathBuf {
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(format!(".catalog-ready-{worker}"));
+    PathBuf::from(marker)
+}
+
+fn catalog_go_path(path: &Path) -> PathBuf {
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(".catalog-go");
+    PathBuf::from(marker)
+}
+
+fn wait_for_catalog_ready(path: &Path) {
+    let started = Instant::now();
+    loop {
+        if (1..=WORKERS).all(|worker| catalog_ready_path(path, worker).exists()) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "catalog workers did not all become ready"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 // =========================================================================
 // the worker child
 // =========================================================================
+
+fn run_budget_worker(storage: &JournalStorage, study: StudyId, worker: u64) -> ! {
+    let lifecycle = storage.trial_lifecycle().expect("journal lifecycle");
+    for _ in 0..PER_WORKER {
+        match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(GLOBAL_BUDGET)))
+        {
+            Ok(ReservationOutcome::Created(_) | ReservationOutcome::Exhausted) => {}
+            Err(err) => {
+                eprintln!("worker {worker} budget reservation failed: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
+    std::process::exit(0);
+}
+
+fn run_catalog_worker(storage: &JournalStorage, path: &Path, worker: u64) -> ! {
+    let worker_index = usize::try_from(worker).expect("test worker index fits usize");
+    std::fs::write(catalog_ready_path(path, worker_index), b"ready")
+        .expect("publish catalog readiness");
+    let started = Instant::now();
+    while !catalog_go_path(path).exists() {
+        if started.elapsed() >= Duration::from_secs(30) {
+            eprintln!("worker {worker} timed out waiting for catalog start");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match StudyLocator::new(storage).create_if_empty(StudyConfig::new("catalog-race").with_seed(7))
+    {
+        Ok(StudyCreateOutcome::Created(_)) => std::process::exit(0),
+        Ok(StudyCreateOutcome::Occupied) => std::process::exit(1),
+        Err(err) => {
+            eprintln!("worker {worker} catalog create failed: {err}");
+            std::process::exit(2);
+        }
+    }
+}
 
 /// Child entrypoint for the multi-process tests, dispatched on `ATUNE_CONC_ROLE`.
 ///
@@ -187,6 +260,8 @@ fn concurrency_worker_child() {
             }
             std::process::exit(0);
         }
+        "budget" => run_budget_worker(&storage, study, worker),
+        "catalog" => run_catalog_worker(&storage, &path, worker),
         other => {
             eprintln!("unknown role {other}");
             std::process::exit(4);
@@ -215,6 +290,48 @@ fn wait_all(children: Vec<Child>) -> Vec<i32> {
                 .expect("child exited via a code")
         })
         .collect()
+}
+
+#[test]
+fn processes_race_to_create_the_catalog() {
+    let dir = TempDir::new("catalog");
+    let path = dir.join("study.jsonl");
+
+    let children: Vec<Child> = (1..=WORKERS)
+        .map(|worker| spawn_worker("catalog", &path, worker))
+        .collect();
+    wait_for_catalog_ready(&path);
+    std::fs::write(catalog_go_path(&path), b"go").unwrap();
+
+    let codes = wait_all(children);
+    assert_eq!(
+        codes.iter().filter(|&&code| code == 0).count(),
+        1,
+        "exactly one process must report Created; codes {codes:?}"
+    );
+    assert_eq!(
+        codes.iter().filter(|&&code| code == 1).count(),
+        WORKERS - 1,
+        "all other processes must report Occupied; codes {codes:?}"
+    );
+    assert!(
+        codes.iter().all(|&code| code == 0 || code == 1),
+        "catalog contenders must not fail; codes {codes:?}"
+    );
+
+    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let listed = StudyLocator::new(&storage).list_studies().unwrap();
+    assert_eq!(
+        listed,
+        vec![StudySummary::new(StudyId::new(0), "catalog-race")]
+    );
+    drop(storage);
+
+    let reopened = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    assert_eq!(
+        StudyLocator::new(&reopened).list_studies().unwrap(),
+        vec![StudySummary::new(StudyId::new(0), "catalog-race")]
+    );
 }
 
 // =========================================================================
@@ -258,6 +375,33 @@ fn processes_never_gap_or_repeat_a_number() {
             .number
             .get(),
         (WORKERS * PER_WORKER) as u64
+    );
+}
+
+#[test]
+fn process_global_trial_budget_never_overshoots() {
+    let dir = TempDir::new("budget");
+    let path = dir.join("study.jsonl");
+    seed_study(&path, "budget");
+
+    let children = (1..=WORKERS)
+        .map(|worker| spawn_worker("budget", &path, worker))
+        .collect();
+    let codes = wait_all(children);
+    assert!(
+        codes.iter().all(|&code| code == 0),
+        "every budget contender must finish cleanly; got {codes:?}"
+    );
+
+    let storage = JournalStorage::with_options(&path, worker_options(0)).unwrap();
+    let (deltas, _) = storage.sync(StudyId::new(0), Cursor::BEGIN).unwrap();
+    assert_eq!(deltas.len() as u64, GLOBAL_BUDGET);
+    assert_eq!(
+        deltas
+            .iter()
+            .map(|delta| delta.trial.number.get())
+            .collect::<Vec<_>>(),
+        (0..GLOBAL_BUDGET).collect::<Vec<_>>()
     );
 }
 
@@ -389,11 +533,13 @@ fn interleaved_process_writers_lose_nothing_and_become_visible() {
 }
 
 // =========================================================================
-// Stale lock: broken after grace, and not before
+// Legacy lock: fail closed, regardless of wall-clock age
 // =========================================================================
 
 /// Plants a lock the way [`FileLock`] encodes one, owned by `worker` and
-/// acquired at `at_millis`, without going through the storage layer.
+/// stamped at `at_millis`, without going through the storage layer. This is a
+/// pre-lease compatibility fixture; it has no renewable epoch and must not be
+/// auto-reclaimed.
 #[cfg(unix)]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
     std::os::unix::fs::symlink(
@@ -403,7 +549,7 @@ fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
     .unwrap();
 }
 
-/// Plants a lock owned by `worker`, acquired at `at_millis`.
+/// Plants a legacy lock owned by `worker`, stamped at `at_millis`.
 #[cfg(not(unix))]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
     std::fs::write(
@@ -414,7 +560,7 @@ fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
 }
 
 #[test]
-fn a_stale_lock_is_broken_after_grace_and_not_before() {
+fn a_legacy_lock_times_out_until_manually_removed() {
     const GRACE: u64 = 1_000;
     const ACQUIRED_AT: u64 = 10_000;
 
@@ -436,12 +582,11 @@ fn a_stale_lock_is_broken_after_grace_and_not_before() {
     .unwrap();
     let study = storage.create_study(StudyConfig::new("stale")).unwrap();
 
-    // A dead worker's lock, freshly acquired on the shared clock.
+    // A pre-lease lock, freshly stamped on the injected clock.
     plant_lock(&lock_path, 999, ACQUIRED_AT);
 
-    // Before the grace period elapses (clock unchanged): the lock is held, not
-    // stale, so a writer must wait and then fail cleanly — it must NOT steal a
-    // lock that is still within grace.
+    // Legacy locks have no renewable epoch, so a writer must time out cleanly
+    // rather than infer abandonment from the timestamp.
     let err = storage.create_trial(study, None).unwrap_err();
     assert!(
         err.to_string().contains("timed out"),
@@ -452,15 +597,26 @@ fn a_stale_lock_is_broken_after_grace_and_not_before() {
         "a within-grace lock must be left in place, not broken"
     );
 
-    // One millisecond past grace: the same lock is now a corpse and any worker
-    // may break it. The write then succeeds.
+    // Even an extreme clock jump does not change that fail-closed decision.
     clock.set(ACQUIRED_AT + GRACE + 1);
+    let err = storage.create_trial(study, None).unwrap_err();
+    assert!(
+        err.to_string().contains("timed out"),
+        "a legacy lock must not be stolen after a clock jump, got: {err}"
+    );
+    assert!(
+        lock_path.symlink_metadata().is_ok(),
+        "a legacy lock must remain until manual cleanup"
+    );
+
+    // Coordinated cleanup is explicit for the pre-lease representation.
+    std::fs::remove_file(&lock_path).unwrap();
     let record = storage
         .create_trial(study, None)
-        .expect("a lock older than the grace period must be broken and the write proceed");
+        .expect("manual legacy-lock cleanup permits progress");
     assert_eq!(record.number.get(), 0);
 
-    // A real dead-worker lock — left by the SIGKILLed child in
-    // `journal_recovery` — is broken through this same path; here the clock is
-    // manual so the timing is exact rather than wall-clock dependent.
+    // New owner/nonce/epoch lease directories are covered by the lock unit
+    // tests and the SIGKILL recovery test; this fixture intentionally covers
+    // only the legacy fail-closed boundary.
 }

@@ -16,11 +16,9 @@
 //! A trial's checkpoint references ride a typed
 //! [`StateBlob`](crate::storage::StateBlob) on a
 //! [`Scope::Named`] slot keyed by the trial id
-//! ([`checkpoint_scope`]) — **not** on
-//! [`Scope::Trial`], which already carries a
-//! trial's retry lineage or its replicate fan (there is one blob per scope, so a
-//! third payload there would clobber them). Using a distinct named scope keeps
-//! all three independent.
+//! ([`checkpoint_scope`]). Retry, fan, constraint, and checkpoint resources all
+//! use independent named keys; [`Scope::Trial`] remains only as a read-compatible
+//! home for historical retry/fan v1 data.
 //!
 //! Recording is done through
 //! [`TrialCtx::record_checkpoint`](crate::objective::TrialCtx::record_checkpoint)
@@ -31,6 +29,7 @@
 
 use crate::id::{StudyId, TrialId};
 use crate::storage::Scope;
+use crate::storage::trial_state::TrialStateSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -41,14 +40,16 @@ pub const CHECKPOINT_BLOB_KIND: &str = "atune.checkpoint";
 /// ([`TrialCheckpoints`]).
 pub const CHECKPOINT_BLOB_VERSION: u32 = 1;
 
+pub(crate) const CHECKPOINT_STATE: TrialStateSpec =
+    TrialStateSpec::new(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, false);
+
 /// The [`Scope`] a trial's checkpoint references are stored under.
 ///
-/// A [`Scope::Named`] slot keyed by the trial id, kept separate from
-/// [`Scope::Trial`] (whose single blob already holds retry lineage or a
-/// replicate fan) so the three never overwrite one another.
+/// A [`Scope::Named`] slot keyed by the trial id, independent of retry, fan,
+/// constraint, and the historical shared [`Scope::Trial`] slot.
 #[must_use]
 pub fn checkpoint_scope(study: StudyId, trial: TrialId) -> Scope {
-    Scope::Named(study, format!("{CHECKPOINT_BLOB_KIND}.{}", trial.get()))
+    CHECKPOINT_STATE.scope(study, trial)
 }
 
 /// The checkpoint references a trial has recorded, keyed by resource step.

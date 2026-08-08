@@ -152,8 +152,7 @@ established:
   `{"type":"DISCRETE","low":-5,"high":2}` (half-open) and the adapter maps it to
   `Int(low, high - 1)`; the live session stayed in `[-5, 1]` and reached both
   ends.
-- **Multi-objective is refused by kurobako itself** — `Error: Incapable (cause;
-  assertion failed: incapables=[MultiObjective])` — because the solver spec does
+- **Multi-objective is refused by kurobako itself** — `Error: Incapable (cause; assertion failed: incapables=[MultiObjective])` — because the solver spec does
   not advertise the capability. That refusal is the protection: a capability
   advertised without being implemented would not fail, it would report plausible
   wrong numbers.
@@ -165,7 +164,7 @@ established:
   0.132 vs 0.161 before the callback was wired).
 - **An exhausted search space does not abort the run** — see the substitution
   note under *Flags*. `--sampler auto --budget 100` on the 49-point
-  `sigopt` Sphere(dim=2, int=[0,1]) completes, where it previously ended the
+  `sigopt` Sphere(dim=2, int=\[0,1\]) completes, where it previously ended the
   whole recipe with `Error: Other (cause; search space exhausted)`.
 
 **Not covered live**, and honest about it:
@@ -175,8 +174,7 @@ established:
   translation table rests on the in-tree protocol tests alone.
 - **`DISCRETE` + `LOG_UNIFORM`.** No built-in emits the pair either. The `ln`
   wrapper looks like the way to get one, but it converts only *continuous*
-  variables: `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0
-  --int=1 --int=2 sphere)"` still transmits `DISCRETE` + `UNIFORM`. The row is
+  variables: `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0 --int=1 --int=2 sphere)"` still transmits `DISCRETE` + `UNIFORM`. The row is
   implemented because the wire format allows a third-party problem to pair them,
   not because we have seen it arrive.
 - **Concurrency** (the adapter does not advertise `CONCURRENT`), **conditionals**

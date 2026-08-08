@@ -120,8 +120,10 @@ fit — keeps that bookkeeping itself rather than reading it back.
 
 **During a multi-seed fan, reports are captured rather than streamed.** A trial
 that evaluates its configuration under several seeds does not consult the
-scheduler in the middle of the fan, so there is no mid-fan pruning. The finished
-trial's per-seed results are visible when it ends. See
+scheduler in the middle of the fan, so there is no per-replicate pruning. Once
+every required replicate has reported the same step, atune deterministically
+aggregates that step and applies one scheduler decision to the whole logical
+trial. The finished trial's per-seed results are also visible when it ends. See
 [Multi-seed RL protocol](../howto/multi-seed-rl-protocol.md).
 
 ## Determinism, honestly

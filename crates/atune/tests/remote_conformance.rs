@@ -24,7 +24,11 @@
 
 use atune::storage::RemoteStorage;
 use atune_core::storage::{MemStorage, Storage};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 
 mod conformance {
     //! The storage conformance suite, unchanged, against a fresh embedded
@@ -44,6 +48,43 @@ mod conformance {
     }
 
     atune_core::storage_conformance_tests!(fresh);
+}
+
+mod lifecycle_conformance {
+    //! The ownership capability suite over the same fresh remote/Mem pair.
+
+    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
+
+    use super::{Arc, MemStorage, RemoteStorage};
+    use atune_core::storage::Storage;
+
+    fn fresh() -> Box<dyn Storage> {
+        Box::new(
+            RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+                .expect("bind an embedded lifecycle server"),
+        ) as Box<dyn Storage>
+    }
+
+    atune_core::lifecycle_conformance_tests!(fresh);
+    atune_core::lifecycle_state_conformance_tests!(fresh);
+}
+
+mod outbox_conformance {
+    //! The terminal-finalization and finalized-state suite over the wire.
+
+    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
+
+    use super::{Arc, MemStorage, RemoteStorage};
+    use atune_core::storage::Storage;
+
+    fn fresh() -> Box<dyn Storage> {
+        Box::new(
+            RemoteStorage::serve_embedded(Arc::new(MemStorage::new()))
+                .expect("bind an embedded outbox server"),
+        ) as Box<dyn Storage>
+    }
+
+    atune_core::outbox_conformance_tests!(fresh);
 }
 
 /// Guards against the concurrent conformance checks silently degrading to no-ops
@@ -120,6 +161,798 @@ fn a_non_finite_lambda_is_rejected_on_both_backends() {
     );
 }
 
+/// The private lifecycle DTO carries report and terminal non-finite values
+/// through the same capped JSON framing as CRUD snapshots.
+#[test]
+fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
+        ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("lifecycle-floats"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().expect("lifecycle v1");
+    let reservation = lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap();
+    let reservation = match reservation {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(5),
+            10,
+        ))
+        .unwrap();
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::Report {
+                step: 3,
+                values: vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+            },
+        ))
+        .unwrap();
+    lifecycle
+        .terminal(TerminalRequest::new(
+            token,
+            TerminalOutcome::Complete(vec![f64::NAN]),
+        ))
+        .unwrap();
+
+    let trial = storage.get_trial(reservation.trial_id()).unwrap();
+    assert_eq!(trial.state, TrialState::Complete);
+    assert!(trial.values.unwrap()[0].is_nan());
+    let values = &trial.intermediates[0].1;
+    assert!(values[0].is_nan());
+    assert_eq!(values[1], f64::INFINITY);
+    assert_eq!(values[2], f64::NEG_INFINITY);
+}
+
+/// Constraint writes retain the dedicated mutation on the wire: the server
+/// delegates the token, canonical-scope, first-arity, and later-arity checks to
+/// the backend atomically, while generic state writes cannot bypass them.
+#[test]
+fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
+    use atune_core::id::WorkerId;
+    use atune_core::pareto::constraint_scope;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
+        ReserveAndCreateRequest, Scope, StateBlob,
+    };
+    use atune_core::study::StudyConfig;
+
+    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("lifecycle-constraints"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().expect("lifecycle v1");
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(7),
+            10,
+        ))
+        .unwrap();
+    let canonical = constraint_scope(study, reservation.trial_id());
+    let blob = StateBlob::new("atune.constraints", 1, serde_json::json!({"values": [0.5]}));
+
+    assert!(matches!(
+        storage.put_state(canonical.clone(), blob.clone()),
+        Err(atune_core::Error::Unsupported(_))
+    ));
+    assert!(storage.get_state(canonical.clone()).unwrap().is_none());
+
+    assert!(matches!(
+        lifecycle.fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::PutState {
+                scope: canonical.clone(),
+                blob: blob.clone(),
+            },
+        )),
+        Err(atune_core::Error::Conflict(_))
+    ));
+    assert!(storage.get_state(canonical.clone()).unwrap().is_none());
+
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::PutConstraints {
+                scope: canonical.clone(),
+                blob: blob.clone(),
+                arity: 1,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        storage.get_state(canonical.clone()).unwrap(),
+        Some(blob.clone())
+    );
+
+    let replacement = StateBlob::new("atune.constraints", 1, serde_json::json!({"values": [1.0]}));
+    assert!(matches!(
+        lifecycle.fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::PutConstraints {
+                scope: canonical.clone(),
+                blob: replacement,
+                arity: 2,
+            },
+        )),
+        Err(atune_core::Error::Conflict(_))
+    ));
+    assert_eq!(storage.get_state(canonical.clone()).unwrap(), Some(blob));
+
+    assert!(matches!(
+        lifecycle.fenced_mutate(FencedMutationRequest::new(
+            token,
+            FencedMutation::PutConstraints {
+                scope: Scope::Trial(reservation.trial_id()),
+                blob: StateBlob::new("atune.constraints", 1, serde_json::json!({})),
+                arity: 1,
+            },
+        )),
+        Err(atune_core::Error::Conflict(_))
+    ));
+}
+
+/// `PauseWithState` must carry both study seam replacements through the same
+/// owner-fenced operation as `Running -> Paused`.
+#[test]
+fn pause_with_state_is_atomic_and_stale_tokens_write_nothing() {
+    use atune_core::error::Error;
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
+        ReserveAndCreateRequest, Scope, StateBlob,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    let storage = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("pause-with-state"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let first = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            10,
+        ))
+        .unwrap();
+    let sampler = StateBlob::new("sampler", 2, serde_json::json!({"generation": 4}));
+    let scheduler = StateBlob::new("scheduler", 3, serde_json::json!({"rung": 7}));
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(
+            first,
+            FencedMutation::PauseWithState {
+                sampler_state: Some(sampler.clone()),
+                scheduler_state: Some(scheduler.clone()),
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        storage.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Paused
+    );
+    assert_eq!(
+        storage.get_state(Scope::Sampler(study)).unwrap(),
+        Some(sampler.clone())
+    );
+    assert_eq!(
+        storage.get_state(Scope::Scheduler(study)).unwrap(),
+        Some(scheduler.clone())
+    );
+
+    let second = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Paused(reservation.trial_id()),
+            WorkerId::new(2),
+            20,
+        ))
+        .unwrap();
+    let stale_sampler = StateBlob::new("sampler", 99, serde_json::json!({"generation": 99}));
+    let stale_scheduler = StateBlob::new("scheduler", 99, serde_json::json!({"rung": 99}));
+    assert!(matches!(
+        lifecycle.fenced_mutate(FencedMutationRequest::new(
+            first,
+            FencedMutation::PauseWithState {
+                sampler_state: Some(stale_sampler),
+                scheduler_state: Some(stale_scheduler),
+            },
+        )),
+        Err(Error::LeaseLost)
+    ));
+    assert_eq!(
+        storage.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Running
+    );
+    assert_eq!(
+        storage.get_state(Scope::Sampler(study)).unwrap(),
+        Some(sampler)
+    );
+    assert_eq!(
+        storage.get_state(Scope::Scheduler(study)).unwrap(),
+        Some(scheduler)
+    );
+    assert_eq!(
+        lifecycle.observe(reservation.trial_id()).unwrap().owner(),
+        Some(second.worker())
+    );
+}
+
+/// Conditional stale failure must atomically leave a durable initial outbox
+/// record with the exact observed trial/epoch key; a losing observation cannot
+/// create a second record or replace the winner's intent.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one deterministic race scenario pins the complete stale-failure transaction"
+)]
+fn stale_failure_intent_is_atomic_and_race_loss_is_empty() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FailStaleRequest, FinalizationIntent, OutboxKey, OutboxPhase,
+        ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    let backend = Arc::new(MemStorage::new());
+    let winner = RemoteStorage::serve_embedded(backend.clone()).unwrap();
+    let loser = RemoteStorage::serve_embedded(backend).unwrap();
+    let study = winner
+        .create_study(StudyConfig::new("stale-intent"))
+        .unwrap();
+    let lifecycle = winner.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(3),
+            10,
+        ))
+        .unwrap();
+    let observation = lifecycle.observe(reservation.trial_id()).unwrap();
+    let intent = FinalizationIntent::new()
+        .with_sampler_state(StateBlob::new(
+            "sampler",
+            1,
+            serde_json::json!({"generation": 8}),
+        ))
+        .with_scheduler_state(StateBlob::new(
+            "scheduler",
+            1,
+            serde_json::json!({"rung": 5}),
+        ));
+    assert!(
+        winner
+            .trial_lifecycle()
+            .unwrap()
+            .fail_stale(
+                FailStaleRequest::new(observation, 100, 1, "worker expired",)
+                    .with_intent(intent.clone())
+            )
+            .unwrap()
+    );
+
+    let key = OutboxKey::new(reservation.trial_id(), token.worker(), token.epoch());
+    let record = winner
+        .trial_lifecycle()
+        .unwrap()
+        .get_outbox(key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, OutboxPhase::Initial);
+    assert_eq!(record.intent, intent);
+    assert_eq!(
+        record.terminal,
+        atune_core::storage::TerminalOutcome::Failed("worker expired".into())
+    );
+    assert_eq!(
+        winner.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Failed
+    );
+    assert_eq!(
+        winner
+            .get_state(Scope::Sampler(study))
+            .unwrap()
+            .unwrap()
+            .data["generation"],
+        8
+    );
+
+    let losing_intent = FinalizationIntent::new().with_scheduler_state(StateBlob::new(
+        "scheduler",
+        99,
+        serde_json::json!({"rung": 99}),
+    ));
+    assert!(
+        !loser
+            .trial_lifecycle()
+            .unwrap()
+            .fail_stale(
+                FailStaleRequest::new(observation, 100, 1, "losing worker",)
+                    .with_intent(losing_intent)
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        loser
+            .trial_lifecycle()
+            .unwrap()
+            .list_outbox()
+            .unwrap()
+            .iter()
+            .filter(|record| record.key == key)
+            .count(),
+        1
+    );
+    assert!(matches!(
+        loser
+            .trial_lifecycle()
+            .unwrap()
+            .fail_stale(FailStaleRequest::new(observation, 100, 1, "again")),
+        Ok(false)
+    ));
+    assert_eq!(
+        winner
+            .get_trial(reservation.trial_id())
+            .unwrap()
+            .error
+            .as_deref(),
+        Some("worker expired")
+    );
+}
+
+#[derive(Clone, Copy)]
+enum DropTarget {
+    Reserve,
+    FirstClaim,
+    PausedClaim,
+}
+
+/// A loopback-only proxy that forwards complete protocol frames, reads the
+/// selected committed response from the real server, and then closes both
+/// sockets without forwarding that response. The client's reconnect is thus
+/// tested against the production server replay cache, not a mocked result.
+struct DropProxy {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DropProxy {
+    fn spawn(backend_addr: SocketAddr, target: DropTarget) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut dropped = false;
+            let mut claim_count = 0usize;
+            while !stop_flag.load(Ordering::SeqCst) {
+                let Ok((client, _)) = listener.accept() else {
+                    continue;
+                };
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(backend) = TcpStream::connect(backend_addr) else {
+                    continue;
+                };
+                let _ = proxy_connection(client, backend, target, &mut dropped, &mut claim_count);
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for DropProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn proxy_connection(
+    client: TcpStream,
+    backend: TcpStream,
+    target: DropTarget,
+    dropped: &mut bool,
+    claim_count: &mut usize,
+) -> std::io::Result<()> {
+    let mut client_reader = BufReader::new(client.try_clone()?);
+    let mut client_writer = client;
+    let mut backend_reader = BufReader::new(backend.try_clone()?);
+    let mut backend_writer = backend;
+    loop {
+        let mut request = Vec::new();
+        if client_reader.read_until(b'\n', &mut request)? == 0 {
+            return Ok(());
+        }
+        backend_writer.write_all(&request)?;
+        backend_writer.flush()?;
+
+        let mut response = Vec::new();
+        if backend_reader.read_until(b'\n', &mut response)? == 0 {
+            return Ok(());
+        }
+        if !*dropped && should_drop(&request, target, claim_count) {
+            *dropped = true;
+            return Ok(());
+        }
+        client_writer.write_all(&response)?;
+        client_writer.flush()?;
+    }
+}
+
+fn should_drop(frame: &[u8], target: DropTarget, claim_count: &mut usize) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(frame) else {
+        return false;
+    };
+    let Some(request) = value
+        .get("Lifecycle")
+        .and_then(|value| value.get("LifecycleV1"))
+        .and_then(|value| value.get("request"))
+    else {
+        return false;
+    };
+    match target {
+        DropTarget::Reserve => request.get("ReserveAndCreate").is_some(),
+        DropTarget::FirstClaim => {
+            if request.get("Claim").is_some() {
+                *claim_count += 1;
+                *claim_count == 1
+            } else {
+                false
+            }
+        }
+        DropTarget::PausedClaim => {
+            if request.get("Claim").is_some() {
+                *claim_count += 1;
+                *claim_count == 2
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn response_drop_fixture(target: DropTarget) -> (Arc<MemStorage>, DropProxy) {
+    let backend = Arc::new(MemStorage::new());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let server_backend: Arc<dyn Storage> = backend.clone();
+    thread::spawn(move || atune::remote::serve(server_backend, listener));
+    (backend, DropProxy::spawn(backend_addr, target))
+}
+
+#[test]
+fn reserve_response_drop_after_commit_replays_one_reservation() {
+    use atune_core::storage::{ReservationOutcome, ReserveAndCreateRequest};
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    let (backend, proxy) = response_drop_fixture(DropTarget::Reserve);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("drop-after-reserve"))
+        .unwrap();
+    let reservation = match remote
+        .trial_lifecycle()
+        .unwrap()
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let (deltas, _) = backend
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(deltas.len(), 1, "a replay must not create a second trial");
+    assert_eq!(
+        backend.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Waiting
+    );
+    drop(remote);
+    drop(proxy);
+}
+
+#[test]
+fn claim_response_drop_after_commit_replays_one_owner_epoch() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, ReservationOutcome, ReserveAndCreateRequest,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    let (backend, proxy) = response_drop_fixture(DropTarget::FirstClaim);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("drop-after-claim"))
+        .unwrap();
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(11),
+            10,
+        ))
+        .unwrap();
+    let observation = backend
+        .trial_lifecycle()
+        .unwrap()
+        .observe(reservation.trial_id())
+        .unwrap();
+    assert_eq!(observation.state(), TrialState::Running);
+    assert_eq!(observation.epoch(), 1);
+    assert_eq!(observation.owner(), Some(token.worker()));
+    drop(remote);
+    drop(proxy);
+}
+
+#[test]
+fn paused_resume_claim_response_drop_after_commit_replays_one_new_epoch() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
+        ReserveAndCreateRequest,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    let (backend, proxy) = response_drop_fixture(DropTarget::PausedClaim);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("drop-after-paused-claim"))
+        .unwrap();
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let first = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(21),
+            10,
+        ))
+        .unwrap();
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(first, FencedMutation::Pause))
+        .unwrap();
+    assert_eq!(
+        backend.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Paused
+    );
+
+    let resumed = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Paused(reservation.trial_id()),
+            WorkerId::new(22),
+            20,
+        ))
+        .unwrap();
+    let observation = backend
+        .trial_lifecycle()
+        .unwrap()
+        .observe(reservation.trial_id())
+        .unwrap();
+    assert_eq!(observation.state(), TrialState::Running);
+    assert_eq!(observation.epoch(), 2);
+    assert_eq!(observation.owner(), Some(resumed.worker()));
+    drop(remote);
+    drop(proxy);
+}
+
+fn handshake_only_server(response: &'static [u8]) -> (SocketAddr, JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut writer = stream;
+        writer.write_all(response).unwrap();
+        writer.flush().unwrap();
+    });
+    (addr, handle)
+}
+
+/// A pre-lifecycle peer omits the optional field; CRUD remains connectable but
+/// the ownership capability is absent.
+#[test]
+fn old_peer_without_lifecycle_capability_fails_safe() {
+    let (addr, handle) = handshake_only_server(b"{\"atune_wire\":3,\"accepted\":true}\n");
+    let client = RemoteStorage::connect(addr).unwrap();
+    assert!(client.trial_lifecycle().is_none());
+    handle.join().unwrap();
+}
+
+/// A current server wrapping a raw CRUD-only backend must not advertise or
+/// emulate lifecycle operations.
+#[test]
+fn backend_without_lifecycle_capability_stays_none() {
+    use atune_core::error::Result;
+    use atune_core::id::{StudyId, TrialId};
+    use atune_core::space::{Distribution, ParamValue};
+    use atune_core::storage::{Cursor, Scope, StateBlob, Storage};
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+
+    struct CrudOnly(MemStorage);
+
+    impl Storage for CrudOnly {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.0.create_study(cfg)
+        }
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.0.study_config(study)
+        }
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.0.create_trial(study, template)
+        }
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.0.try_transition(trial, from, to)
+        }
+        fn write_params(
+            &self,
+            trial: TrialId,
+            batch: &[(String, Distribution, ParamValue)],
+        ) -> Result<()> {
+            self.0.write_params(trial, batch)
+        }
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.0.report(trial, step, values)
+        }
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.0.set_values(trial, values)
+        }
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.0.set_error(trial, message)
+        }
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.0.heartbeat(trial, now_millis)
+        }
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.0.put_state(scope, blob)
+        }
+        fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+            self.0.get_state(scope)
+        }
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+            self.0.sync(study, cursor)
+        }
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.0.get_trial(trial)
+        }
+    }
+
+    let client = RemoteStorage::serve_embedded(Arc::new(CrudOnly(MemStorage::new()))).unwrap();
+    assert!(client.trial_lifecycle().is_none());
+    assert!(matches!(
+        atune_core::storage::TrialLifecycleStorage::observe(&client, TrialId::new(1)),
+        Err(atune_core::Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        atune_core::study::StudyLocator::new(&client).find_only(),
+        Err(atune_core::Error::Unsupported(_))
+    ));
+}
+
+/// A peer advertising a lifecycle grammar newer than this client is rejected
+/// as typed incompatibility, rather than degrading to CRUD-only behavior.
+#[test]
+fn newer_lifecycle_version_is_typed_incompatible() {
+    use atune_core::error::Error;
+
+    let (addr, handle) = handshake_only_server(
+        b"{\"atune_wire\":3,\"accepted\":true,\"lifecycle\":{\"version\":99}}\n",
+    );
+    let error = RemoteStorage::connect(addr).expect_err("newer lifecycle must fail closed");
+    assert!(matches!(
+        error,
+        Error::Incompatible { param, .. } if param == "remote.lifecycle"
+    ));
+    handle.join().unwrap();
+}
+
+/// A fresh connection repeats capability negotiation after the first client
+/// disconnects; lifecycle support is not a process-global one-shot state.
+#[test]
+fn reconnect_negotiates_lifecycle_again() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut writer = stream;
+            writer
+                .write_all(b"{\"atune_wire\":3,\"accepted\":true,\"lifecycle\":{\"version\":4}}\n")
+                .unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let first = RemoteStorage::connect(addr).unwrap();
+    assert!(first.trial_lifecycle().is_some());
+    drop(first);
+    let second = RemoteStorage::connect(addr).unwrap();
+    assert!(second.trial_lifecycle().is_some());
+    drop(second);
+    handle.join().unwrap();
+}
+
 /// FIX A: a framing error on a response poisons the connection, so a follow-up
 /// call fails fast with a broken-connection error rather than ever returning a
 /// *misaligned* read — some other response's body as this call's `Ok`.
@@ -148,7 +981,7 @@ fn a_framing_error_poisons_the_connection_and_never_returns_misaligned_data() {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         writer
-            .write_all(b"{\"atune_wire\":1,\"accepted\":true}\n")
+            .write_all(b"{\"atune_wire\":3,\"accepted\":true}\n")
             .unwrap();
         writer.flush().unwrap();
 

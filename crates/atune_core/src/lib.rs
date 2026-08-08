@@ -44,6 +44,7 @@
 //! | [`online`] | the in-loop real-time tuner ([`OnlineTuner`](online::OnlineTuner)) |
 //! | `exec` | the subprocess executor (`system` feature) — run any program as a trial |
 //! | [`study`] | study configuration, budgets, [`StudyView`](study::StudyView) |
+//! | [`telemetry`] | the correlation id [`OperationId`] and the bounded metric hook |
 //!
 //! # Determinism
 //!
@@ -95,6 +96,7 @@ pub mod error;
 // `//!` doc rather than here: an outer doc comment on a `pub mod` line would
 // merge with the inner doc and force every intra-doc link in it to resolve in
 // *this* (crate-root) scope, where `Subprocess` and friends are not in scope.
+pub mod attrs;
 #[cfg(feature = "system")]
 pub mod exec;
 pub mod id;
@@ -108,9 +110,25 @@ pub mod seed_protocol;
 pub mod space;
 pub mod storage;
 pub mod study;
+pub mod telemetry;
 pub mod trial;
 
+pub use attrs::{RESERVED_USER_ATTR_PREFIX, UserAttrs, validate_user_attr_key};
 pub use error::{Error, Result};
+pub use storage::{
+    AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
+    FencedMutationRequest, FinalizationAdvanceRequest, FinalizationIntent, FinalizationPhase,
+    FinalizedStateRequest, LeaseObservation, OutboxAdvanceRequest, OutboxEffect,
+    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase,
+    OutboxRecord, ParamWrite, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+    ReserveAndCreateRequest, ReserveOutcome, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+};
+// Only the correlation id is re-exported at the root. `telemetry::Metric` and
+// `telemetry::Outcome` stay behind their module path on purpose: `Outcome` is
+// already the name of the objective result type every user writes, and a
+// crate-root collision between the two would be a daily papercut.
+pub use telemetry::OperationId;
 
 /// The everyday types, for `use atune_core::prelude::*;`.
 ///
@@ -125,15 +143,21 @@ pub mod prelude {
     pub use crate::objective::{Objective, Outcome, TrialCtx};
     pub use crate::online::{Choice, Mabc, OnlineTuner, PbtLite};
     pub use crate::sampler::{Sampler, SamplerState};
-    pub use crate::scheduler::{Command, Decision, Scheduler, SchedulerState};
+    pub use crate::scheduler::{Command, Decision, FanReportMode, Scheduler, SchedulerState};
     pub use crate::seed::{Stream, rng_for, rng_from_seed, seed_for};
     pub use crate::seed_protocol::{
         Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol,
     };
     pub use crate::space::{
-        Assignment, CatChoices, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema,
+        Assignment, CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, Scale,
+        SpaceSchema,
     };
-    pub use crate::storage::{Cursor, Scope, StateBlob, Storage};
+    pub use crate::storage::{
+        AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
+        FencedMutationRequest, LeaseObservation, ParamWrite, RenewRequest, ReservationOutcome,
+        ReserveAndCreateRequest, ReserveOutcome, Scope, StateBlob, Storage, TerminalOutcome,
+        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+    };
     pub use crate::study::{Budget, Direction, ResourceUnit, StudyConfig, StudyView};
     pub use crate::trial::{
         FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,

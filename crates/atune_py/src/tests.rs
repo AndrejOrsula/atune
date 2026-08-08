@@ -74,7 +74,7 @@ def objective(trial):
         raise atune.Pruned()
     return x
 study.optimize(objective, n_trials=9)
-states = [t.state for t in study.trials()]
+states = [t.state for t in study.trials]
 n_total = len(states)
 n_pruned = sum(1 for s in states if s == "pruned")
 n_complete = sum(1 for s in states if s == "complete")
@@ -139,7 +139,7 @@ try:
     study.optimize(objective, n_trials=5)
 except Exception as error:
     raised = str(error)
-states = [t.state for t in study.trials()]
+states = [t.state for t in study.trials]
 n_failed = sum(1 for s in states if s == "failed")
 "#,
         );
@@ -170,7 +170,7 @@ for _ in range(15):
 best = study.best_trial
 best_value = best.value
 best_x = best.params["x"]
-n_trials = len(study.trials())
+n_trials = len(study.trials)
 "#,
         );
         let best_value: f64 = module.getattr("best_value").unwrap().extract().unwrap();
@@ -203,7 +203,7 @@ def objective(trial):
     x = trial.suggest_float("x", 0.0, 1.0)
     return x * x
 study.optimize(objective, n_trials=20, n_jobs=4)
-n_trials = len(study.trials())
+n_trials = len(study.trials)
 has_best = study.best_trial is not None
 "#,
         );
@@ -230,7 +230,7 @@ fn catching_pruned_and_returning_still_records_pruned() {
             c"catch_pruned",
             cr#"
 import atune
-sched = atune.schedulers.Median(n_startup_trials=1, min_trials=1)
+sched = atune.schedulers.Median(n_startup_trials=1, n_min_trials=1)
 study = atune.create_study(direction="minimize", scheduler=sched, seed=0)
 count = {"n": 0}
 def objective(trial):
@@ -242,12 +242,12 @@ def objective(trial):
     base = 0.0 if n < 3 else 100.0
     for step in range(1, 6):
         try:
-            trial.report(step, base + float(step))
+            trial.report(base + float(step), step)
         except atune.Pruned:
             break  # caught: the objective still returns a normal value below
     return 0.0
 study.optimize(objective, n_trials=8)
-states = [t.state for t in study.trials()]
+states = [t.state for t in study.trials]
 n_pruned = sum(1 for s in states if s == "pruned")
 n_complete = sum(1 for s in states if s == "complete")
 "#,
@@ -280,11 +280,11 @@ def objective(trial):
     x = trial.suggest_float("x", 0.0, 10.0)
     value = x
     for step in range(1, 28):
-        trial.report(step, x * float(step))  # bad x -> high, pruned at a rung
+        trial.report(x * float(step), step)  # bad x -> high, pruned at a rung
         value = x * float(step)
     return value
 study.optimize(objective, n_trials=30)
-states = [t.state for t in study.trials()]
+states = [t.state for t in study.trials]
 n_pruned = sum(1 for s in states if s == "pruned")
 n_total = len(states)
 "#,
@@ -315,11 +315,11 @@ def run_single(sampler):
         y = trial.suggest_float("y", -5.0, 5.0)
         return x * x + y * y
     study.optimize(objective, n_trials=12)
-    return len(study.trials())
+    return len(study.trials)
 
 n_qmc = run_single(atune.samplers.Qmc())
 n_dehb = run_single(atune.samplers.Dehb(1, 27))
-n_cmaes = run_single(atune.samplers.CmaEs(initial_sigma=0.3))
+n_cmaes = run_single(atune.samplers.CmaEs(sigma0=0.3))
 
 study = atune.create_study(direction=["minimize", "minimize"],
                            sampler=atune.samplers.Nsga2(population_size=8), seed=2)
@@ -327,7 +327,7 @@ def multi(trial):
     x = trial.suggest_float("x", 0.0, 1.0)
     return [x, 1.0 - x]
 study.optimize(multi, n_trials=16)
-n_nsga = len(study.trials())
+n_nsga = len(study.trials)
 n_front = len(study.best_trials)
 "#,
         );
@@ -400,7 +400,7 @@ def run_once():
         x = trial.suggest_float("x", -2.0, 2.0)
         return x * x
     study.optimize(objective, n_trials=8)
-    return [(t.number, t.value) for t in study.trials()]
+    return [(t.number, t.value) for t in study.trials]
 first = run_once()
 second = run_once()
 identical = (first == second)
@@ -512,12 +512,12 @@ def objective(trial):
     trial.record_checkpoint(1, "ckpt")
     n = count["n"]
     count["n"] += 1
-    trial.report(1, float(n))  # later trials are the worst of the field
+    trial.report(float(n), 1)  # later trials are the worst of the field
     return float(n)
 study.optimize(objective, n_trials=9)
 nodes = study.lineage()
 n_nodes = len(nodes)
-n_trials = len(study.trials())
+n_trials = len(study.trials)
 numbers = [node.number for node in nodes]
 n_forks = sum(1 for node in nodes if node.is_fork)
 "#,
@@ -608,14 +608,240 @@ t = study.ask(); t.suggest_float("x", 0.0, 1.0); study.tell(t, 0.5)
 t = study.ask(); t.suggest_float("x", 0.0, 1.0); study.tell(t, state="pruned")
 # failed, with a message
 t = study.ask(); t.suggest_float("x", 0.0, 1.0); study.tell(t, "boom", state="failed")
-states = sorted(s.state for s in study.trials())
-errors = [s.error for s in study.trials() if s.state == "failed"]
+states = sorted(s.state for s in study.trials)
+errors = [s.error for s in study.trials if s.state == "failed"]
 "#,
         );
         let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
         let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
         assert_eq!(states, ["complete", "failed", "pruned"]);
         assert_eq!(errors, [Some("boom".to_owned())]);
+    });
+}
+
+/// A Trial handle is an exact parked-operation identity. A handle from another
+/// study cannot retire the real operation, which remains tellable afterwards.
+#[test]
+fn manual_tell_rejects_wrong_trial_without_losing_the_parked_operation() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"manual_tell_identity",
+            cr#"
+import atune
+
+left = atune.create_study(direction="minimize", seed=1)
+right = atune.create_study(direction="minimize", seed=2)
+left_trial = left.ask()
+right_trial = right.ask()
+left_trial.suggest_float("x", 0.0, 1.0)
+right_trial.suggest_float("x", 0.0, 1.0)
+
+message = ""
+try:
+    left.tell(right_trial, 9.0)
+except atune.AtuneError as error:
+    message = str(error)
+
+# The rejected handle did not consume either parked operation.
+left.tell(left_trial, 1.0)
+right.tell(right_trial, 2.0)
+left_state = left.trials[0].state
+right_state = right.trials[0].state
+"#,
+        );
+        let message: String = module.getattr("message").unwrap().extract().unwrap();
+        let left_state: String = module.getattr("left_state").unwrap().extract().unwrap();
+        let right_state: String = module.getattr("right_state").unwrap().extract().unwrap();
+        assert!(
+            message.contains("does not match"),
+            "wrong-handle error: {message}"
+        );
+        assert_eq!(left_state, "complete");
+        assert_eq!(right_state, "complete");
+    });
+}
+
+/// A core terminal validation failure leaves the parked context usable for an
+/// exact retry instead of retiring it before durable success.
+#[test]
+fn failed_manual_tell_keeps_the_operation_retryable() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"manual_tell_retry",
+            cr#"
+import atune
+
+study = atune.create_study(direction=["minimize", "maximize"], seed=3)
+trial = study.ask()
+trial.suggest_float("x", 0.0, 1.0)
+message = ""
+try:
+    study.tell(trial, 1.0)
+except atune.AtuneError as error:
+    message = str(error)
+
+# Wrong objective arity committed nothing; the same exact handle can retry.
+study.tell(trial, [1.0, 2.0])
+state = study.trials[0].state
+values = study.trials[0].values
+"#,
+        );
+        let message: String = module.getattr("message").unwrap().extract().unwrap();
+        let state: String = module.getattr("state").unwrap().extract().unwrap();
+        let values: Vec<f64> = module.getattr("values").unwrap().extract().unwrap();
+        assert!(message.contains("2 objective"), "arity error: {message}");
+        assert_eq!(state, "complete");
+        assert_eq!(values, [1.0, 2.0]);
+    });
+}
+
+/// A parked ask/tell owner is finalized even when Python releases both handles
+/// on a thread other than the one that created them. The join is the only
+/// synchronization: the reopened `SQLite` file is inspected after that thread has
+/// finished, never after a timing-based delay.
+#[test]
+fn wrong_thread_drop_finalizes_parked_trial() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"wrong_thread_drop",
+            cr#"
+import atune
+import os
+import tempfile
+import threading
+
+path = os.path.join(tempfile.mkdtemp(), "drop.db")
+study = atune.create_study(direction="minimize", storage=path, seed=11)
+trial = study.ask()
+trial.suggest_float("x", 0.0, 1.0)
+
+# Transfer the only Python references to the worker. Its join is the
+# deterministic ownership hand-off; no sleep is needed.
+handles = [study, trial]
+study = None
+trial = None
+def discard_handles():
+    handles.pop()  # Trial
+    handles.pop()  # Study, with the parked owner
+worker = threading.Thread(target=discard_handles)
+worker.start()
+worker.join()
+
+reopened = atune.load_study(path)
+states = [trial.state for trial in reopened.trials]
+running = [state for state in states if state == "running"]
+
+# A finalized owner must not leave ask/tell parked on the reopened handle.
+next_trial = reopened.ask()
+next_trial.suggest_float("x", 0.0, 1.0)
+reopened.tell(next_trial, 0.25)
+after = [trial.state for trial in reopened.trials]
+"#,
+        );
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        let running: Vec<String> = module.getattr("running").unwrap().extract().unwrap();
+        let after: Vec<String> = module.getattr("after").unwrap().extract().unwrap();
+        assert_eq!(states, ["failed"], "dropped parked work is terminalized");
+        assert!(running.is_empty(), "no dropped trial may remain Running");
+        assert_eq!(after, ["failed", "complete"]);
+    });
+}
+
+/// Dropping only the Trial on another thread retires the owning Study's parked
+/// slot; the same Python Study can ask again without being permanently wedged.
+#[test]
+fn wrong_thread_trial_drop_allows_same_study_to_continue() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"wrong_thread_trial_drop",
+            cr#"
+import atune
+import threading
+
+study = atune.create_study(direction="minimize", seed=13)
+trial = study.ask()
+trial.suggest_float("x", 0.0, 1.0)
+
+handles = [trial]
+trial = None
+worker = threading.Thread(target=lambda: handles.pop())
+worker.start()
+worker.join()
+
+next_trial = study.ask()
+next_trial.suggest_float("x", 0.0, 1.0)
+study.tell(next_trial, 0.25)
+states = [trial.state for trial in study.trials]
+"#,
+        );
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert_eq!(
+            states,
+            ["failed", "complete"],
+            "an inactive parked owner must not block the same Study handle"
+        );
+    });
+}
+
+/// A failed terminal validation keeps the exact parked owner retryable, and a
+/// successful retry releases it so the next ask can proceed.
+#[test]
+fn ask_tell_recovery_releases_owner_after_retry() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"ask_tell_recovery_owner",
+            cr#"
+import atune
+
+study = atune.create_study(direction=["minimize", "maximize"], seed=12)
+trial = study.ask()
+trial.suggest_float("x", 0.0, 1.0)
+try:
+    study.tell(trial, 1.0)  # wrong objective arity; must not consume the owner
+except atune.AtuneError as error:
+    rejected = str(error)
+state_after_rejection = study.trials[0].state
+
+study.tell(trial, [1.0, 2.0])
+state_after_retry = study.trials[0].state
+
+# If tell retired the owner before durable success, this ask would report that
+# a previous trial is still outstanding or the durable state would stay live.
+next_trial = study.ask()
+next_trial.suggest_float("x", 0.0, 1.0)
+study.tell(next_trial, [2.0, 3.0])
+states = [trial.state for trial in study.trials]
+"#,
+        );
+        let rejected: String = module.getattr("rejected").unwrap().extract().unwrap();
+        let state_after_rejection: String = module
+            .getattr("state_after_rejection")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let state_after_retry: String = module
+            .getattr("state_after_retry")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert!(
+            rejected.contains("2 objective"),
+            "arity rejection: {rejected}"
+        );
+        assert_eq!(state_after_rejection, "running");
+        assert_eq!(state_after_retry, "complete");
+        assert_eq!(states, ["complete", "complete"]);
     });
 }
 
@@ -633,10 +859,10 @@ study = atune.create_study(direction="minimize", seed=0)
 def objective(trial):
     x = trial.suggest_float("x", 0.0, 1.0)
     for step in range(1, 4):
-        trial.report(step, x + float(step))
+        trial.report(x + float(step), step)
     return x
 study.optimize(objective, n_trials=1)
-trial = study.trials()[0]
+trial = study.trials[0]
 inter = trial.intermediates
 steps = [step for (step, value) in inter]
 "#,
@@ -755,7 +981,7 @@ def objective(trial):
     return (x - 0.3) ** 2
 study.optimize(objective, n_trials=5)
 n_calls = calls["n"]
-n_trials = len(study.trials())
+n_trials = len(study.trials)
 "#,
         );
         let n_calls: usize = module.getattr("n_calls").unwrap().extract().unwrap();
@@ -769,6 +995,52 @@ n_trials = len(study.trials())
             n_calls > n_trials,
             "the fan must not collapse to one evaluation per trial"
         );
+    });
+}
+
+/// 18b. The callback scheduler remains transparent for fan capability and
+/// aligned reports: callbacks still run once per logical (not replicate)
+/// terminal trial.
+#[test]
+fn callbacks_preserve_multi_seed_fan_behavior() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"fan_callbacks",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", n_seeds=2, seed=0)
+objective_calls = {"n": 0}
+callback_trials = []
+def objective(trial):
+    objective_calls["n"] += 1
+    trial.report(1.0, 1)
+    trial.report(0.5, 2)
+    return 0.5
+def callback(study_arg, trial):
+    assert study_arg is study
+    callback_trials.append(trial.number)
+study.optimize(objective, n_trials=3, callbacks=[callback])
+n_objective_calls = objective_calls["n"]
+n_callback_calls = len(callback_trials)
+n_trials = len(study.trials)
+"#,
+        );
+        let n_objective_calls: usize = module
+            .getattr("n_objective_calls")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let n_callback_calls: usize = module
+            .getattr("n_callback_calls")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let n_trials: usize = module.getattr("n_trials").unwrap().extract().unwrap();
+        assert_eq!(n_objective_calls, 6, "three two-seed fans must all run");
+        assert_eq!(n_callback_calls, 3, "callback runs once per logical trial");
+        assert_eq!(n_trials, 3);
     });
 }
 
@@ -797,13 +1069,13 @@ def objective(trial):
     count["n"] += 1
     # A spread of values each interval gives PBT clear top and bottom performers.
     value = float(n % 5)
-    trial.report(1, value)
+    trial.report(value, 1)
     return value
 study.optimize(objective, n_trials=20)
 nodes = study.lineage()
 n_forks = sum(1 for node in nodes if node.is_fork)
 n_with_parent = sum(1 for node in nodes if node.parent is not None)
-n_trials = len(study.trials())
+n_trials = len(study.trials)
 "#,
         );
         let n_forks: usize = module.getattr("n_forks").unwrap().extract().unwrap();
@@ -913,7 +1185,7 @@ def split_run():
 
 b = split_run()
 c = split_run()
-count = len(b.trials())
+count = len(b.trials)
 best_b = (b.best_trial.params["x"], b.best_trial.params["y"], b.best_trial.value)
 best_c = (c.best_trial.params["x"], c.best_trial.params["y"], c.best_trial.value)
 identical = best_b == best_c
@@ -980,7 +1252,7 @@ study = atune.create_study(direction="minimize",
                            scheduler=Asha(1, 8),
                            seed=0)
 study.optimize(lambda t: (t.suggest_float("x", -1.0, 1.0)) ** 2, n_trials=4)
-n_trials = len(study.trials())
+n_trials = len(study.trials)
 "#,
         );
         let sampler_name: String = module.getattr("sampler_names").unwrap().extract().unwrap();
@@ -1008,6 +1280,366 @@ n_trials = len(study.trials())
                                   bind the module's own factory"
         );
         assert_eq!(n_trials, 4);
+    });
+}
+
+/// 25. A second `create_study` on a storage that already holds one
+///     **raises**, rather than silently starting a second study whose trials
+///     renumber from 0.
+///
+/// This BITES: before the fix both calls could succeed, so a user following
+/// Optuna's own resume idiom (rerun the script, same storage, same name) got a
+/// fresh study that looked like a resume until they counted the trials. The
+/// assertion is on the **error**; there is deliberately no second study to
+/// assert anything about.
+#[test]
+fn a_second_create_study_on_a_non_empty_storage_raises() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"second_create",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    return x * x
+
+# A real journal file, because ":memory:" opens a *fresh* empty backend on every
+# call and so can never be non-empty from a second call's point of view — which
+# is exactly why every other test in this file is unaffected by the fix.
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "dbl.atj")
+
+first = atune.create_study(direction="minimize", storage=path, name="same", seed=0)
+first.optimize(objective, n_trials=3)
+n_first = len(first.trials)
+
+kind = ""
+message = ""
+try:
+    atune.create_study(direction="minimize", storage=path, name="same", seed=0)
+    kind = "accepted"
+except atune.AtuneError as error:
+    kind = "atune-error"
+    message = str(error)
+except BaseException as error:
+    kind = "other:" + type(error).__name__
+
+# The first study is untouched by the refusal.
+n_after = len(first.trials)
+
+# And the same for the SQLite backend, exercising the storage catalog through
+# the same binding path rather than relying on backend-specific identity.
+db = os.path.join(tmp.name, "dbl.db")
+first_db = atune.create_study(direction="minimize", storage=db, seed=0)
+first_db.optimize(objective, n_trials=2)
+db_kind = ""
+try:
+    atune.create_study(direction="minimize", storage=db, seed=0)
+    db_kind = "accepted"
+except atune.AtuneError:
+    db_kind = "atune-error"
+except BaseException as error:
+    db_kind = "other:" + type(error).__name__
+"#,
+        );
+        let n_first: usize = module.getattr("n_first").unwrap().extract().unwrap();
+        let n_after: usize = module.getattr("n_after").unwrap().extract().unwrap();
+        let kind: String = module.getattr("kind").unwrap().extract().unwrap();
+        let message: String = module.getattr("message").unwrap().extract().unwrap();
+        assert_eq!(n_first, 3, "the first study runs normally");
+        assert_eq!(
+            kind, "atune-error",
+            "a second create_study must raise AtuneError, got {kind:?}"
+        );
+        assert!(
+            message.contains("already holds a study"),
+            "the message must say the storage is taken, got {message:?}"
+        );
+        // The refusal message names the two ways out, so the assertions
+        // are on those: a refusal that does not say what to do instead is how a
+        // loud error becomes a support question.
+        assert!(
+            message.contains("atune.load_study"),
+            "the message must name load_study, got {message:?}"
+        );
+        assert!(
+            message.contains("load_if_exists=True"),
+            "the message must name load_if_exists=True, got {message:?}"
+        );
+        assert_eq!(n_after, 3, "the refusal leaves the first study untouched");
+        let db_kind: String = module.getattr("db_kind").unwrap().extract().unwrap();
+        assert_eq!(
+            db_kind, "atune-error",
+            "the SQLite backend must refuse a second create_study too, got {db_kind:?}"
+        );
+    });
+}
+
+/// 26. A categorical parameter reads back as the type it was
+///     suggested as, through both `best_trial.params` and
+///     `trials_dataframe()` — and the two agree.
+///
+/// This BITES: before the fix `suggest_categorical("n", [16, 32, 64])` handed
+/// the objective the `int` `32` and `best_trial.params["n"]` gave back the `str`
+/// `'32'`, so `Model(**best_trial.params)` silently received strings.
+///
+/// The `["1", "2"]` case proves labels are not parsed: tagged scalar payloads
+/// preserve the source type, and legacy untagged arrays intentionally decode as
+/// strings because their original types cannot be recovered.
+#[test]
+fn categorical_params_read_back_as_the_type_they_were_suggested_as() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"categorical_types",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+inside = set()
+def objective(trial):
+    n = trial.suggest_categorical("n", [16, 32, 64])
+    opt = trial.suggest_categorical("opt", ["adam", "sgd"])
+    lr = trial.suggest_categorical("lr", [0.1, 0.01])
+    flag = trial.suggest_categorical("flag", [True, False])
+    numeric_str = trial.suggest_categorical("numeric_str", ["1", "2"])
+    # What the objective itself sees, for the asymmetry this test is about.
+    inside.add((type(n).__name__, type(opt).__name__, type(lr).__name__,
+                type(flag).__name__, type(numeric_str).__name__))
+    return float(n)
+study.optimize(objective, n_trials=12)
+
+params = study.best_trial.params
+read_back = (type(params["n"]).__name__, type(params["opt"]).__name__,
+             type(params["lr"]).__name__, type(params["flag"]).__name__,
+             type(params["numeric_str"]).__name__)
+inside_types = sorted(inside)
+n_value_is_a_choice = params["n"] in (16, 32, 64)
+opt_value_is_a_choice = params["opt"] in ("adam", "sgd")
+
+# The dataframe must resolve the same way, so the two reads cannot disagree.
+try:
+    import numpy
+    df = study.trials_dataframe()
+    df_types = sorted({(type(a).__name__, type(b).__name__, type(c).__name__,
+                        type(d).__name__, type(e).__name__)
+                       for (a, b, c, d, e) in zip(df["param_n"], df["param_opt"],
+                                                  df["param_lr"], df["param_flag"],
+                                                  df["param_numeric_str"])})
+except ImportError:
+    df_types = None
+"#,
+        );
+        let inside_types: Vec<Vec<String>> =
+            module.getattr("inside_types").unwrap().extract().unwrap();
+        let read_back: Vec<String> = module.getattr("read_back").unwrap().extract().unwrap();
+        assert_eq!(
+            inside_types,
+            vec![vec!["int", "str", "float", "bool", "str"]],
+            "the objective receives the original Python objects (unchanged by this slice)"
+        );
+        assert_eq!(
+            read_back,
+            ["int", "str", "float", "bool", "str"],
+            "a categorical must read back as its suggested type"
+        );
+        let n_ok: bool = module
+            .getattr("n_value_is_a_choice")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let opt_ok: bool = module
+            .getattr("opt_value_is_a_choice")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(n_ok, "the resolved int must be one of the choices");
+        assert!(opt_ok, "a genuine string choice still reads back as itself");
+        let df_types: Option<Vec<Vec<String>>> =
+            module.getattr("df_types").unwrap().extract().unwrap();
+        match df_types {
+            Some(rows) => assert_eq!(
+                rows,
+                vec![vec!["int", "str", "float", "bool", "str"]],
+                "trials_dataframe must resolve categoricals exactly as params does"
+            ),
+            None => eprintln!("skipping the dataframe half: numpy is not importable"),
+        }
+    });
+}
+
+#[test]
+fn mixed_categorical_choices_preserve_each_scalar_type() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"mixed_categorical_types",
+            cr#"
+import atune
+
+choices = [True, 7, 0.5, "01"]
+grid = atune.samplers.Grid(search_space={"choice": choices})
+study = atune.create_study(direction="minimize", sampler=grid, seed=0)
+
+def objective(trial):
+    choice = trial.suggest_categorical("choice", choices)
+    return float(choices.index(choice))
+
+study.optimize(objective, n_trials=4)
+completed = [trial for trial in study.trials if trial.state == "complete"]
+typed_values = sorted(type(trial.params["choice"]).__name__ + ":" + repr(trial.params["choice"])
+                      for trial in completed)
+distribution_values = sorted(
+    type(trial.distributions["choice"]["choices"][index]).__name__ + ":" +
+    repr(trial.distributions["choice"]["choices"][index])
+    for trial in completed for index in range(len(choices))
+)
+"#,
+        );
+        let values: Vec<String> = module.getattr("typed_values").unwrap().extract().unwrap();
+        assert_eq!(values, ["bool:True", "float:0.5", "int:7", "str:'01'"]);
+
+        let distributions: Vec<String> = module
+            .getattr("distribution_values")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let expected = ["bool:True", "float:0.5", "int:7", "str:'01'"];
+        assert_eq!(distributions.len(), expected.len() * 4);
+        for value in expected {
+            assert_eq!(
+                distributions
+                    .iter()
+                    .filter(|seen| seen.as_str() == value)
+                    .count(),
+                4,
+                "every recorded distribution must preserve {value}"
+            );
+        }
+    });
+}
+
+#[test]
+fn unsupported_categorical_choices_fail_before_schema_write() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"invalid_categorical_types",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+trial = study.ask()
+cases = [
+    [float("nan")],
+    [float("inf")],
+    [object()],
+    [1 << 100],
+    [1, "1"],
+]
+errors = []
+for index, choices in enumerate(cases):
+    try:
+        trial.suggest_categorical("bad_" + str(index), choices)
+    except atune.AtuneError as error:
+        errors.append(str(error))
+    except BaseException as error:
+        errors.append("wrong-error:" + type(error).__name__)
+    else:
+        errors.append("accepted")
+
+params_empty = not trial.params
+distributions_empty = not study.trials[-1].distributions
+"#,
+        );
+        let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
+        assert_eq!(errors.len(), 5);
+        assert!(
+            errors
+                .iter()
+                .all(|error| { error != "accepted" && !error.starts_with("wrong-error:") })
+        );
+        assert!(
+            module
+                .getattr("params_empty")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+        assert!(
+            module
+                .getattr("distributions_empty")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap(),
+            "invalid choices must not partially persist a distribution"
+        );
+    });
+}
+
+/// 27. A sampler `seed=` **raises**, naming `create_study(seed=)`;
+///     the seedless calls still work.
+///
+/// This BITES: before the fix `atune.samplers.Tpe(seed=7)` — a line thousands of
+/// Optuna scripts contain — was accepted and ignored, so those scripts ran and
+/// meant something else. An accepted-and-ignored keyword is the same class of
+/// defect as a silent semantic difference, not a divergence.
+#[test]
+fn a_sampler_seed_raises_and_names_the_study_seed() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"sampler_seed",
+            cr#"
+import atune
+
+def outcome(make):
+    try:
+        make()
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted"
+
+random_seeded = outcome(lambda: atune.samplers.Random(seed=1))
+tpe_seeded = outcome(lambda: atune.samplers.Tpe(seed=1))
+random_plain = outcome(lambda: atune.samplers.Random())
+tpe_plain = outcome(lambda: atune.samplers.Tpe(n_startup_trials=5))
+
+# The seedless handles still drive a study, so the reproducibility knob that does
+# work is demonstrably unaffected.
+study = atune.create_study(direction="minimize",
+                           sampler=atune.samplers.Tpe(), seed=3)
+study.optimize(lambda t: t.suggest_float("x", -1.0, 1.0) ** 2, n_trials=6)
+n_trials = len(study.trials)
+"#,
+        );
+        for name in ["random_seeded", "tpe_seeded"] {
+            let observed: String = module.getattr(name).unwrap().extract().unwrap();
+            assert!(
+                observed.starts_with("atune-error:"),
+                "{name} must raise AtuneError, got {observed:?}"
+            );
+            assert!(
+                observed.contains("create_study(seed=...)"),
+                "{name}'s message must name where determinism lives, got {observed:?}"
+            );
+        }
+        for name in ["random_plain", "tpe_plain"] {
+            let observed: String = module.getattr(name).unwrap().extract().unwrap();
+            assert_eq!(observed, "accepted", "{name} must still be constructible");
+        }
+        let n_trials: usize = module.getattr("n_trials").unwrap().extract().unwrap();
+        assert_eq!(n_trials, 6, "the seedless sampler still drives a study");
     });
 }
 
@@ -1063,15 +1695,22 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
                 "ReevalEntry",
                 "ReevalReport",
                 "Study",
+                "StudyDirection",
                 "Trial",
+                "TrialPruned",
+                "TrialState",
+                "__version__",
                 "create_study",
+                "load_study",
                 "samplers",
                 "schedulers",
             ]
         );
         assert_eq!(
             samplers,
-            ["CmaEs", "Dehb", "Nsga2", "Qmc", "Random", "Sampler", "Tpe"]
+            [
+                "CmaEs", "Dehb", "Grid", "Nsga2", "Qmc", "Random", "Sampler", "Tpe"
+            ]
         );
         assert_eq!(
             schedulers,
@@ -1098,6 +1737,2183 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
         assert!(
             optimize_doc_starts,
             "pyo3 must keep setting __doc__ from ///"
+        );
+    });
+}
+
+/// 28. `load_study` reopens the one study a journal file holds: the
+///     trial numbering **continues** instead of restarting, and the loaded handle
+///     runs more trials into the same study.
+///
+/// This BITES: without `load_study` the binding had no way to reopen a study at
+/// all (`create_study` only creates and refuses a second one), so a
+/// Python user could not resume a run — the gap that kept
+/// `examples/python/resume.py` from existing.
+#[test]
+fn load_study_continues_a_journal_backed_study() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"load_journal",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    return x * x
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "resume.atj")
+
+first = atune.create_study(direction="minimize", storage=path, name="resume", seed=42)
+first.optimize(objective, n_trials=5)
+n_first = len(first.trials)
+first_numbers = [trial.number for trial in first.trials]
+# Drop the creating handle: the reopen must depend on the file, not on it.
+del first
+
+loaded = atune.load_study(path)
+n_loaded = len(loaded.trials)
+loaded.optimize(objective, n_trials=4)
+numbers = [trial.number for trial in loaded.trials]
+n_total = len(numbers)
+best_number = loaded.best_trial.number
+"#,
+        );
+        let n_first: usize = module.getattr("n_first").unwrap().extract().unwrap();
+        let n_loaded: usize = module.getattr("n_loaded").unwrap().extract().unwrap();
+        let numbers: Vec<u64> = module.getattr("numbers").unwrap().extract().unwrap();
+        let first_numbers: Vec<u64> = module.getattr("first_numbers").unwrap().extract().unwrap();
+        let n_total: usize = module.getattr("n_total").unwrap().extract().unwrap();
+        assert_eq!(n_first, 5, "the first handle ran five trials");
+        assert_eq!(first_numbers, [0, 1, 2, 3, 4]);
+        assert_eq!(
+            n_loaded, 5,
+            "the loaded handle sees the five trials already in the file"
+        );
+        assert_eq!(n_total, 9, "four more trials, in the same study");
+        assert_eq!(
+            numbers,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "the numbering continued rather than restarting from 0"
+        );
+        let best: u64 = module.getattr("best_number").unwrap().extract().unwrap();
+        assert!(best < 9, "the best trial is one of the nine");
+    });
+}
+
+/// 29. The same round trip against a `*.db` `SQLite` file, proving
+///     loading uses the storage catalog rather than a backend-specific id.
+#[test]
+fn load_study_continues_a_sqlite_backed_study() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"load_sqlite",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    return x * x
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "resume.db")
+
+first = atune.create_study(direction="minimize", storage=path, name="resume", seed=42)
+first.optimize(objective, n_trials=3)
+del first
+
+loaded = atune.load_study(path, name="resume")
+n_before = len(loaded.trials)
+loaded.optimize(objective, n_trials=2)
+numbers = [trial.number for trial in loaded.trials]
+"#,
+        );
+        let n_before: usize = module.getattr("n_before").unwrap().extract().unwrap();
+        let numbers: Vec<u64> = module.getattr("numbers").unwrap().extract().unwrap();
+        assert_eq!(n_before, 3, "the SQLite study is found and its trials read");
+        assert_eq!(
+            numbers,
+            [0, 1, 2, 3, 4],
+            "trial numbering continues in the SQLite study too"
+        );
+    });
+}
+
+/// 30. `load_study(name=...)` **verifies** the stored name and quotes
+///     both names when it disagrees.
+///
+/// The name is resolved through the storage catalog, then checked against the
+/// stored study configuration so mismatches remain explicit and actionable.
+#[test]
+fn load_study_verifies_the_requested_name() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"load_name_check",
+            cr#"
+import os
+import tempfile
+import atune
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "named.atj")
+atune.create_study(direction="minimize", storage=path, name="stored", seed=0)
+
+kind = ""
+message = ""
+try:
+    atune.load_study(path, name="wanted")
+    kind = "accepted"
+except atune.AtuneError as error:
+    kind = "atune-error"
+    message = str(error)
+except BaseException as error:
+    kind = "other:" + type(error).__name__
+
+# The matching name, and no name at all, both load.
+matched = atune.load_study(path, name="stored") is not None
+unnamed = atune.load_study(path) is not None
+"#,
+        );
+        let kind: String = module.getattr("kind").unwrap().extract().unwrap();
+        let message: String = module.getattr("message").unwrap().extract().unwrap();
+        assert_eq!(
+            kind, "atune-error",
+            "a name mismatch must raise, got {kind:?}"
+        );
+        assert!(
+            message.contains("\"stored\"") && message.contains("\"wanted\""),
+            "the message must quote both names, got {message:?}"
+        );
+        assert!(
+            module
+                .getattr("matched")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+        assert!(
+            module
+                .getattr("unnamed")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+
+        // Atomic catalog creation bypasses `StudyBuilder::create`, so the
+        // binding itself must persist the scheduler marker that another
+        // process (notably CLI ask/tell) uses to reject ambiguous composition.
+        let path: String = module.getattr("path").unwrap().extract().unwrap();
+        let storage = atune_facade::storage::JournalStorage::open(path).unwrap();
+        let id = match atune_facade::atune_core::study::StudyLocator::new(&storage)
+            .load_only()
+            .unwrap()
+        {
+            atune_facade::atune_core::study::StudyLoadOutcome::Loaded(id) => id,
+            outcome => panic!("Python-created study must be uniquely locatable: {outcome:?}"),
+        };
+        let config = atune_facade::storage::Storage::study_config(&storage, id).unwrap();
+        assert_eq!(
+            config.scheduler_capability(),
+            Some(atune_facade::atune_core::scheduler::ScriptedSchedulerCapability::Nop)
+        );
+    });
+}
+
+/// 31. `load_study` on a storage that holds no study raises the
+///     "no study yet" error — including `":memory:"`, which is always empty on
+///     open.
+///
+/// The wording follows `atune_cli`'s own `no_study_yet`, so the CLI and the
+/// binding say the same thing about the same situation. `":memory:"` is the
+/// interesting case: it opens a *fresh* backend on every call, so a
+/// `load_study(":memory:")` can never find anything and must say so rather than
+/// hand back an empty study that silently starts from zero.
+#[test]
+fn load_study_on_an_empty_storage_says_there_is_no_study() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"load_empty",
+            cr#"
+import os
+import tempfile
+import atune
+
+def outcome(call):
+    try:
+        call()
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted"
+
+tmp = tempfile.TemporaryDirectory()
+missing = os.path.join(tmp.name, "absent.atj")
+
+in_memory = outcome(lambda: atune.load_study(":memory:"))
+absent = outcome(lambda: atune.load_study(missing))
+"#,
+        );
+        for name in ["in_memory", "absent"] {
+            let observed: String = module.getattr(name).unwrap().extract().unwrap();
+            assert!(
+                observed.starts_with("atune-error:"),
+                "{name} must raise AtuneError, got {observed:?}"
+            );
+            assert!(
+                observed.contains("no study in"),
+                "{name}'s message must say there is no study yet, got {observed:?}"
+            );
+            assert!(
+                observed.contains("create_study"),
+                "{name}'s message must say what to do instead, got {observed:?}"
+            );
+        }
+    });
+}
+
+/// 32. `create_study(load_if_exists=True)` loads the study that is
+///     already there — and still verifies its name.
+///
+/// This is the Optuna resume idiom: rerun the same script against the same
+/// storage. Without the keyword the second run raises, which is loud but
+/// still not a resume.
+#[test]
+fn create_study_load_if_exists_reopens_instead_of_raising() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"load_if_exists",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    return x * x
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "idem.atj")
+
+def run_segment():
+    study = atune.create_study(direction="minimize", storage=path, name="idem",
+                               seed=7, load_if_exists=True)
+    study.optimize(objective, n_trials=3)
+    return len(study.trials)
+
+first = run_segment()
+second = run_segment()
+
+# The name is still checked on the load path.
+kind = ""
+try:
+    atune.create_study(direction="minimize", storage=path, name="other",
+                       seed=7, load_if_exists=True)
+    kind = "accepted"
+except atune.AtuneError:
+    kind = "atune-error"
+except BaseException as error:
+    kind = "other:" + type(error).__name__
+"#,
+        );
+        let first: usize = module.getattr("first").unwrap().extract().unwrap();
+        let second: usize = module.getattr("second").unwrap().extract().unwrap();
+        let kind: String = module.getattr("kind").unwrap().extract().unwrap();
+        assert_eq!(first, 3, "the first run creates the study");
+        assert_eq!(
+            second, 6,
+            "the second run loads it and continues, rather than restarting or raising"
+        );
+        assert_eq!(
+            kind, "atune-error",
+            "load_if_exists must still verify the name, got {kind:?}"
+        );
+    });
+}
+
+/// Concurrent Python callers racing on one durable storage have exactly one
+/// creator. The catalog operation is the binding's identity boundary; a
+/// check-then-create implementation can let both callers pass the empty check.
+#[test]
+fn concurrent_create_has_one_winner() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"concurrent_create",
+            cr#"
+import os
+import tempfile
+import threading
+import atune
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "race.atj")
+barrier = threading.Barrier(2)
+results = []
+
+def create():
+    barrier.wait()
+    try:
+        atune.create_study(storage=path, name="race", seed=3)
+        results.append("created")
+    except atune.AtuneError as error:
+        results.append(str(error))
+
+threads = [threading.Thread(target=create) for _ in range(2)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+
+n_created = results.count("created")
+n_occupied = sum("already holds a study" in result for result in results)
+"#,
+        );
+        let n_created: usize = module.getattr("n_created").unwrap().extract().unwrap();
+        let n_occupied: usize = module.getattr("n_occupied").unwrap().extract().unwrap();
+        assert_eq!(n_created, 1, "exactly one caller may create: {module:?}");
+        assert_eq!(
+            n_occupied, 1,
+            "the losing caller must observe Occupied: {module:?}"
+        );
+    });
+}
+
+/// The exact private operation used by `create_study` has one winner when two
+/// binding callers race on the same shared catalog.
+#[test]
+fn binding_catalog_create_is_atomic_across_threads() {
+    use std::sync::{Arc, Barrier};
+
+    let storage = Arc::new(atune_facade::MemStorage::new());
+    let barrier = Arc::new(Barrier::new(2));
+    let results = std::thread::scope(|scope| {
+        let first_storage = Arc::clone(&storage);
+        let first_barrier = Arc::clone(&barrier);
+        let first = scope.spawn(move || {
+            first_barrier.wait();
+            crate::create_if_empty(
+                first_storage.as_ref(),
+                atune_facade::StudyConfig::new("race"),
+            )
+        });
+        let second_storage = Arc::clone(&storage);
+        let second_barrier = Arc::clone(&barrier);
+        let second = scope.spawn(move || {
+            second_barrier.wait();
+            crate::create_if_empty(
+                second_storage.as_ref(),
+                atune_facade::StudyConfig::new("race"),
+            )
+        });
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let created = results
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                Ok(atune_facade::atune_core::study::StudyCreateOutcome::Created(_))
+            )
+        })
+        .count();
+    let occupied = results
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                Ok(atune_facade::atune_core::study::StudyCreateOutcome::Occupied)
+            )
+        })
+        .count();
+    assert_eq!(
+        created, 1,
+        "exactly one catalog caller creates: {results:?}"
+    );
+    assert_eq!(
+        occupied, 1,
+        "the other catalog caller observes Occupied: {results:?}"
+    );
+}
+
+/// 33. `Trial.number` and `Trial.params` mid-objective — and a
+///     categorical read through `Trial.params` has the **same type** as through
+///     `FrozenTrial.params`.
+///
+/// `trial.number` is the identity Optuna objectives use constantly (checkpoint
+/// directories, run names, log lines) and had no equivalent at all. `params` is
+/// the other half: the configuration the objective has resolved so far. The type
+/// assertion is the part that could rot — two resolution rules for one
+/// categorical would let `trial.params["n"]` and `best_trial.params["n"]`
+/// disagree, reintroducing the categorical type mismatch for `Trial.params`.
+#[test]
+fn trial_exposes_its_number_and_the_params_it_has_suggested() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"trial_identity",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+
+seen_numbers = []
+growth = []
+inside_types = set()
+
+def objective(trial):
+    seen_numbers.append(trial.number)
+    # Empty before the first suggest: `params` is what this trial has resolved.
+    before = dict(trial.params)
+    x = trial.suggest_float("x", -5.0, 5.0)
+    after_x = dict(trial.params)
+    n = trial.suggest_categorical("n", [16, 32, 64])
+    flag = trial.suggest_bool("flag")
+    k = trial.suggest_int("k", 1, 4)
+    final = dict(trial.params)
+    growth.append((len(before), len(after_x), len(final)))
+    inside_types.add((type(final["x"]).__name__, type(final["n"]).__name__,
+                      type(final["flag"]).__name__, type(final["k"]).__name__))
+    # The values are the ones the objective was handed.
+    assert after_x["x"] == x, "params must report the value suggest returned"
+    assert final["n"] == n and final["flag"] == flag and final["k"] == k
+    return x * x
+
+study.optimize(objective, n_trials=4)
+
+shapes = sorted(set(growth))
+inside = sorted(inside_types)
+frozen = study.best_trial.params
+frozen_types = (type(frozen["x"]).__name__, type(frozen["n"]).__name__,
+                type(frozen["flag"]).__name__, type(frozen["k"]).__name__)
+"#,
+        );
+        let numbers: Vec<u64> = module.getattr("seen_numbers").unwrap().extract().unwrap();
+        assert_eq!(
+            numbers,
+            [0, 1, 2, 3],
+            "the objective sees the per-study trial number"
+        );
+        let shapes: Vec<Vec<usize>> = module.getattr("shapes").unwrap().extract().unwrap();
+        assert_eq!(
+            shapes,
+            vec![vec![0, 1, 4]],
+            "params grows as the objective suggests, and starts empty"
+        );
+        let inside: Vec<Vec<String>> = module.getattr("inside").unwrap().extract().unwrap();
+        let frozen_types: Vec<String> = module.getattr("frozen_types").unwrap().extract().unwrap();
+        assert_eq!(inside, vec![vec!["float", "int", "bool", "int"]]);
+        assert_eq!(
+            frozen_types, inside[0],
+            "Trial.params and FrozenTrial.params must resolve a categorical the same way"
+        );
+    });
+}
+
+/// 34. `Study.best_params` and `Study.best_value` — the two
+///     accessors in Optuna's own quickstart — and what they answer when there is
+///     no best trial.
+///
+/// The choice pinned here: **`None`**, the same answer
+/// [`best_trial`](crate::study::Study) already gives for the same situation,
+/// rather than the `ValueError` Optuna raises. A multi-objective study has no
+/// single best either, so it answers `None` too and sends the reader to
+/// `best_trials`.
+#[test]
+fn best_params_and_best_value_mirror_the_best_trial() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"best_accessors",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+
+# No trial yet: both are None rather than an exception.
+empty_params = study.best_params
+empty_value = study.best_value
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    n = trial.suggest_categorical("n", [16, 32])
+    return (x - 1.0) ** 2 + n
+
+study.optimize(objective, n_trials=8)
+
+params = study.best_params
+value = study.best_value
+same_as_best_trial = (params == study.best_trial.params
+                      and value == study.best_trial.value)
+param_types = sorted((name, type(v).__name__) for name, v in params.items())
+
+# A multi-objective study has no single best, so neither has a value.
+multi = atune.create_study(direction=["minimize", "minimize"], seed=0)
+multi.optimize(lambda t: [t.suggest_float("x", 0.0, 1.0), 1.0], n_trials=4)
+multi_params = multi.best_params
+multi_value = multi.best_value
+n_front = len(multi.best_trials)
+"#,
+        );
+        assert!(
+            module.getattr("empty_params").unwrap().is_none(),
+            "best_params is None before any trial completes"
+        );
+        assert!(
+            module.getattr("empty_value").unwrap().is_none(),
+            "best_value is None before any trial completes"
+        );
+        assert!(
+            module
+                .getattr("same_as_best_trial")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap(),
+            "both must agree with best_trial, which is what they are shorthand for"
+        );
+        let param_types: Vec<(String, String)> =
+            module.getattr("param_types").unwrap().extract().unwrap();
+        assert_eq!(
+            param_types,
+            vec![
+                ("n".to_owned(), "int".to_owned()),
+                ("x".to_owned(), "float".to_owned())
+            ],
+            "best_params inherits the categorical type rule, so Model(**best_params) is safe"
+        );
+        assert!(
+            module.getattr("multi_params").unwrap().is_none()
+                && module.getattr("multi_value").unwrap().is_none(),
+            "a multi-objective study has no single best"
+        );
+        let n_front: usize = module.getattr("n_front").unwrap().extract().unwrap();
+        assert!(n_front >= 1, "but it does have a front to read instead");
+    });
+}
+
+/// 35. The `Grid` sampler drives a study: every point of the space
+///     exactly once, in mixed-radix order with the last axis varying fastest,
+///     and the study **stops** when the grid is exhausted.
+///
+/// The facade re-exported `Grid` and the Python module did not register it, while
+/// the corpus's shipped-scope row claimed it did — so this test is also what
+/// makes that claim true.
+#[test]
+fn the_grid_sampler_enumerates_the_space_it_is_given() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"grid_sampler",
+            cr#"
+import atune
+
+OPTS = ["adam", "sgd"]
+SIZES = [16, 32, 64]
+
+grid = atune.samplers.Grid(search_space={"opt": OPTS, "n": SIZES})
+study = atune.create_study(direction="minimize", sampler=grid, seed=0, name="grid")
+
+def objective(trial):
+    opt = trial.suggest_categorical("opt", OPTS)
+    n = trial.suggest_categorical("n", SIZES)
+    return float(n)
+
+# More trials than the grid has points: the run stops with the grid, it does not
+# fail and it does not repeat.
+study.optimize(objective, n_trials=10)
+
+done = [t for t in study.trials if t.state == "complete"]
+points = [(t.params["opt"], t.params["n"]) for t in done]
+states = sorted({t.state for t in study.trials})
+"#,
+        );
+        let points: Vec<(String, i64)> = module.getattr("points").unwrap().extract().unwrap();
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert_eq!(
+            points,
+            vec![
+                ("adam".to_owned(), 16),
+                ("adam".to_owned(), 32),
+                ("adam".to_owned(), 64),
+                ("sgd".to_owned(), 16),
+                ("sgd".to_owned(), 32),
+                ("sgd".to_owned(), 64),
+            ],
+            "the grid is walked once each, last axis fastest"
+        );
+        assert_eq!(
+            states,
+            ["complete", "failed"],
+            "exhaustion stops the study normally, while the durable record that discovered it is \
+             terminalized with the reason instead of remaining a waiting ghost"
+        );
+    });
+}
+
+/// 36. `Study.enqueue` makes the enqueued configuration the next
+///     trial's parameters, ahead of anything the sampler would have drawn.
+///
+/// The warm-start verb Optuna spells `enqueue_trial`. The bug this pins is
+/// subtle and was found while writing it: the template queue belongs to the
+/// **handle**, and `optimize` runs on a freshly `load`ed one — so a template
+/// pushed onto the creating handle's queue would never be consumed, and the
+/// enqueued configuration would be silently ignored.
+#[test]
+fn enqueue_fixes_the_next_trials_parameters() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"enqueue_config",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+study.enqueue({"x": 0.125, "k": 3, "flag": True})
+study.enqueue({"x": -0.5, "k": 1, "flag": False})
+
+seen = []
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    k = trial.suggest_int("k", 1, 4)
+    flag = trial.suggest_bool("flag")
+    seen.append((x, k, flag))
+    return x * x
+
+study.optimize(objective, n_trials=5)
+first_two = seen[:2]
+
+# A categorical goes in as its label, resolved against the choices the study has
+# already recorded; an unknown parameter's choices cannot be resolved and say so.
+def outcome(call):
+    try:
+        call()
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted"
+
+cat_study = atune.create_study(direction="minimize", seed=0)
+def cat_objective(trial):
+    opt = trial.suggest_categorical("opt", ["adam", "sgd"])
+    return 1.0 if opt == "adam" else 0.0
+cat_study.optimize(cat_objective, n_trials=4)
+cat_accepted = outcome(lambda: cat_study.enqueue({"opt": "sgd"}))
+cat_study.optimize(cat_objective, n_trials=1)
+enqueued_choice = cat_study.trials[4].params["opt"]
+
+unknown = outcome(lambda: cat_study.enqueue({"never_seen": "x"}))
+not_a_choice = outcome(lambda: cat_study.enqueue({"opt": "rmsprop"}))
+
+"#,
+        );
+        let first_two: Vec<(f64, i64, bool)> =
+            module.getattr("first_two").unwrap().extract().unwrap();
+        assert_eq!(
+            first_two,
+            vec![(0.125, 3, true), (-0.5, 1, false)],
+            "the two enqueued configurations are the first two trials, in FIFO order"
+        );
+        let cat_accepted: String = module.getattr("cat_accepted").unwrap().extract().unwrap();
+        assert_eq!(cat_accepted, "accepted", "a known categorical enqueues");
+        let choice: String = module
+            .getattr("enqueued_choice")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(choice, "sgd", "and it is what the next trial evaluates");
+        let unknown: String = module.getattr("unknown").unwrap().extract().unwrap();
+        assert!(
+            unknown.starts_with("atune-error:") && unknown.contains("no recorded choices"),
+            "a categorical the study has never seen must say so, got {unknown:?}"
+        );
+        let not_a_choice: String = module.getattr("not_a_choice").unwrap().extract().unwrap();
+        assert!(
+            not_a_choice.starts_with("atune-error:") && not_a_choice.contains("recorded choices"),
+            "a label outside the choice set must name the choices, got {not_a_choice:?}"
+        );
+    });
+}
+
+#[test]
+fn enqueue_matches_categorical_label_and_scalar_type() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"enqueue_categorical_type",
+            cr#"
+import atune
+
+def outcome(call):
+    try:
+        call()
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    return "accepted"
+
+# A categorical integer remains a Cat index; enqueue must not classify it as an
+# ordinary integer parameter.
+num_study = atune.create_study(direction="minimize", seed=0)
+def num_objective(trial):
+    return float(trial.suggest_categorical("n", [16, 32]))
+num_study.optimize(num_objective, n_trials=2)
+numeric_accepted = outcome(lambda: num_study.enqueue({"n": 32}))
+num_study.optimize(num_objective, n_trials=1)
+numeric_choice = num_study.trials[2].params["n"]
+
+# The integer 1 and string "1" share a label but not a payload. No label parsing
+# may let the integer match the recorded string choice.
+string_study = atune.create_study(direction="minimize", seed=0)
+def string_objective(trial):
+    return float(trial.suggest_categorical("s", ["1", "2"]))
+string_study.optimize(string_objective, n_trials=2)
+numeric_does_not_match_string = outcome(lambda: string_study.enqueue({"s": 1}))
+string_accepted = outcome(lambda: string_study.enqueue({"s": "1"}))
+"#,
+        );
+        assert_eq!(
+            module
+                .getattr("numeric_accepted")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "accepted"
+        );
+        assert_eq!(
+            module
+                .getattr("numeric_choice")
+                .unwrap()
+                .extract::<i64>()
+                .unwrap(),
+            32
+        );
+        let wrong_type = module
+            .getattr("numeric_does_not_match_string")
+            .unwrap()
+            .extract::<String>()
+            .unwrap();
+        assert!(wrong_type.starts_with("atune-error:"), "{wrong_type}");
+        assert_eq!(
+            module
+                .getattr("string_accepted")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "accepted"
+        );
+    });
+}
+
+/// A fabricated core trial with known timestamps, multi-objective intermediates
+/// and one distribution of each kind.
+///
+/// These accessors cannot be pinned exactly by a real run: its timestamps
+/// come from the wall clock, and its intermediates cannot carry more than one
+/// value because `Trial.report` takes a single float. So the record is built from
+/// core's own public data and read back through the pyclass, which is the very
+/// path a user's `study.trials[i]` takes.
+///
+/// Created at 2023-11-14T22:13:20.123Z and finished 1500 ms later; the `.123` is
+/// the millisecond a `millis / 1000` float division would round away.
+fn fabricated_trial() -> atune_facade::trial::FrozenTrial {
+    use std::collections::BTreeMap;
+
+    use atune_facade::id::{StudyId, TrialId, TrialNumber};
+    use atune_facade::space::Distribution;
+
+    let mut core = atune_facade::trial::FrozenTrial::new(
+        TrialId::new(1),
+        TrialNumber::new(0),
+        StudyId::new(0),
+        1_700_000_000_123,
+    );
+    core.state = atune_facade::trial::TrialState::Complete;
+    core.finished_at_millis = Some(1_700_000_001_623);
+    core.values = Some(vec![0.25, 0.75]);
+    // Deliberately out of step order, and with one step reported twice.
+    core.intermediates = vec![
+        (20, vec![0.4, 0.6]),
+        (10, vec![0.7, 0.3]),
+        (20, vec![0.5, 0.5]),
+    ];
+    let mut distributions = BTreeMap::new();
+    distributions.insert(
+        "lr".to_owned(),
+        Distribution::float_log(1e-5, 1e-1).unwrap(),
+    );
+    distributions.insert("n".to_owned(), Distribution::int_step(2, 8, 2).unwrap());
+    distributions.insert(
+        "opt".to_owned(),
+        Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+    );
+    distributions.insert("amp".to_owned(), Distribution::Bool);
+    core.distributions = distributions;
+    core
+}
+
+/// 37. `datetime_start`, `datetime_complete` and `duration` are real
+///     `datetime` objects: aware UTC, millisecond-exact, and `duration` **is**
+///     the difference of the other two.
+///
+/// It BITES on the two ways a hand-rolled conversion goes wrong: a millisecond
+/// dropped by a `millis / 1000` float division, and a naive `datetime` that
+/// invites a local-time reading of an instant that is UTC.
+#[test]
+fn frozen_trial_timestamps_are_aware_utc_datetimes_and_duration_is_their_difference() {
+    crate::init_python();
+    Python::attach(|py| {
+        let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let module = run(
+            py,
+            c"frozen_times",
+            cr#"
+import datetime
+
+def inspect(trial):
+    return {
+        "start_iso": trial.datetime_start.isoformat(),
+        "complete_iso": trial.datetime_complete.isoformat(),
+        "aware": trial.datetime_start.tzinfo is datetime.timezone.utc,
+        "is_datetime": isinstance(trial.datetime_start, datetime.datetime),
+        "is_timedelta": isinstance(trial.duration, datetime.timedelta),
+        "duration_seconds": trial.duration.total_seconds(),
+        "consistent": trial.duration == trial.datetime_complete - trial.datetime_start,
+    }
+"#,
+        );
+        let seen = module
+            .getattr("inspect")
+            .unwrap()
+            .call1((&frozen,))
+            .unwrap();
+        let text = |key: &str| seen.get_item(key).unwrap().extract::<String>().unwrap();
+        let flag = |key: &str| seen.get_item(key).unwrap().extract::<bool>().unwrap();
+        assert_eq!(
+            text("start_iso"),
+            "2023-11-14T22:13:20.123000+00:00",
+            "the millisecond must survive the conversion"
+        );
+        assert_eq!(text("complete_iso"), "2023-11-14T22:13:21.623000+00:00");
+        assert!(
+            flag("aware"),
+            "tzinfo is datetime.timezone.utc, not None — a naive value would read as local time"
+        );
+        assert!(
+            flag("is_datetime") && flag("is_timedelta"),
+            "the objects Python's own datetime module makes, not integers dressed up as compatible"
+        );
+        assert_eq!(
+            seen.get_item("duration_seconds")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            1.5,
+            "1500 ms between the two timestamps"
+        );
+        assert!(
+            flag("consistent"),
+            "duration must *be* complete - start, not merely non-None"
+        );
+    });
+}
+
+/// 38. `last_step` is the largest step, and a multi-objective
+///     trial's `intermediate_values` keeps every component.
+///
+/// The fabricated reports are out of order and repeat step 20, which is what
+/// separates "the largest step" from "the last report" and shows the one thing
+/// the dict cannot do that the list can.
+#[test]
+fn last_step_is_the_largest_and_intermediate_values_keeps_every_component() {
+    crate::init_python();
+    Python::attach(|py| {
+        let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let module = run(
+            py,
+            c"frozen_steps",
+            cr#"
+def inspect(trial):
+    return {
+        "last_step": trial.last_step,
+        "values": list(trial.intermediate_values.items()),
+        "list_form": trial.intermediates,
+    }
+"#,
+        );
+        let seen = module
+            .getattr("inspect")
+            .unwrap()
+            .call1((&frozen,))
+            .unwrap();
+        assert_eq!(
+            seen.get_item("last_step")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            20,
+            "the largest step, even though step 10 was reported last"
+        );
+        let values: Vec<(u64, Vec<f64>)> = seen.get_item("values").unwrap().extract().unwrap();
+        assert_eq!(
+            values,
+            vec![(20, vec![0.5, 0.5]), (10, vec![0.7, 0.3])],
+            "every component survives — dropping all but one would have kept the annotation \
+             shorter and the data wrong — and a repeated step keeps its last value"
+        );
+        let list_form: Vec<(u64, Vec<f64>)> =
+            seen.get_item("list_form").unwrap().extract().unwrap();
+        assert_eq!(
+            list_form,
+            vec![
+                (20, vec![0.4, 0.6]),
+                (10, vec![0.7, 0.3]),
+                (20, vec![0.5, 0.5])
+            ],
+            "and the list still holds both reports of step 20, which is why it stays beside the \
+             dict rather than being replaced by it"
+        );
+    });
+}
+
+/// 39. `distributions` has the documented per-kind shape.
+///
+/// atune's own shape, not Optuna's `BaseDistribution` objects, so the docstring is
+/// the specification and this is what holds it to it — including the `choices`
+/// entries carrying the types `params` gives them.
+#[test]
+fn distributions_describe_each_kind_with_its_bounds_or_choices() {
+    crate::init_python();
+    Python::attach(|py| {
+        let frozen = Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let dists = frozen.getattr("distributions").unwrap();
+        let entry = |name: &str| dists.get_item(name).unwrap();
+        let kind = |name: &str| {
+            entry(name)
+                .get_item("kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap()
+        };
+
+        assert_eq!(kind("lr"), "float");
+        let float = entry("lr");
+        assert_eq!(
+            float.get_item("low").unwrap().extract::<f64>().unwrap(),
+            1e-5
+        );
+        assert_eq!(
+            float.get_item("high").unwrap().extract::<f64>().unwrap(),
+            1e-1
+        );
+        assert!(float.get_item("log").unwrap().extract::<bool>().unwrap());
+        assert!(
+            float.get_item("step").unwrap().is_none(),
+            "a continuous float has no step, and says so with None rather than 0.0"
+        );
+
+        assert_eq!(kind("n"), "int");
+        let int = entry("n");
+        assert_eq!(int.get_item("low").unwrap().extract::<i64>().unwrap(), 2);
+        assert_eq!(int.get_item("step").unwrap().extract::<i64>().unwrap(), 2);
+
+        assert_eq!(kind("opt"), "categorical");
+        assert_eq!(
+            entry("opt")
+                .get_item("choices")
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap(),
+            vec!["adam".to_owned(), "sgd".to_owned()],
+            "the choices carry the types `params` gives them, through the same helper"
+        );
+
+        assert_eq!(kind("amp"), "bool");
+        assert_eq!(
+            entry("amp").len().unwrap(),
+            1,
+            "a bool carries nothing but its kind"
+        );
+    });
+}
+
+/// 40. The same fields on a **real** run: populated for a
+///     finished trial, and `intermediate_values` is the dict Python's own
+///     `dict(trial.intermediates)` builds.
+#[test]
+fn a_finished_trial_from_a_real_run_carries_its_times_and_reports() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"frozen_real",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    for step in range(3):
+        trial.report(x + step, step)
+    return x
+
+study.optimize(objective, n_trials=3)
+
+done = study.trials[0]
+started = done.datetime_start is not None
+finished = done.datetime_complete is not None
+ordered = done.datetime_start <= done.datetime_complete
+consistent = done.duration == done.datetime_complete - done.datetime_start
+non_negative = done.duration.total_seconds() >= 0.0
+last_step = done.last_step
+dict_form = list(done.intermediate_values.items())
+list_form = done.intermediates
+agree = done.intermediate_values == dict(list_form)
+dist_kinds = sorted((name, dist["kind"]) for name, dist in done.distributions.items())
+"#,
+        );
+        let flag = |name: &str| module.getattr(name).unwrap().extract::<bool>().unwrap();
+        assert!(
+            flag("started") && flag("finished"),
+            "a completed trial has both timestamps"
+        );
+        assert!(flag("ordered"), "it finished no earlier than it started");
+        assert!(
+            flag("consistent"),
+            "duration must equal complete - start, not merely be non-None"
+        );
+        assert!(flag("non_negative"), "and it must not be negative");
+        assert_eq!(
+            module
+                .getattr("last_step")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            2,
+            "three reports, at steps 0, 1 and 2"
+        );
+        let dict_form: Vec<(u64, f64)> = module.getattr("dict_form").unwrap().extract().unwrap();
+        let list_form: Vec<(u64, f64)> = module.getattr("list_form").unwrap().extract().unwrap();
+        assert_eq!(
+            dict_form, list_form,
+            "on a single-objective trial the dict is the list, keyed by step"
+        );
+        assert!(
+            flag("agree"),
+            "and `dict(trial.intermediates)` must build the very same dict"
+        );
+        let dist_kinds: Vec<(String, String)> =
+            module.getattr("dist_kinds").unwrap().extract().unwrap();
+        assert_eq!(
+            dist_kinds,
+            vec![("x".to_owned(), "float".to_owned())],
+            "the distributions hold exactly the parameters the trial suggested"
+        );
+    });
+}
+
+/// 41. The `None` cases: a `running` trial has no completion and no
+///     duration, and a pre-start failed reservation has no start or duration.
+///
+/// These are what an "expose the millis and be done" implementation gets wrong.
+/// Core stamps `created_at_millis` on **every** record, including one no worker
+/// has claimed, so handing that field back as `datetime_start` would give a
+/// never-started trial a start time — and Optuna answers `None` there.
+#[test]
+fn an_unfinished_trial_and_a_pre_start_failure_expose_exact_times() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"frozen_none",
+            cr#"
+import atune
+
+# A `running` trial: asked for, never told.
+running = atune.create_study(direction="minimize", seed=0)
+handle = running.ask()
+handle.suggest_float("x", 0.0, 1.0)
+live = running.trials[-1]
+live_state = live.state
+live_started = live.datetime_start is not None
+live_complete = live.datetime_complete
+live_duration = live.duration
+live_last_step = live.last_step
+
+# A pre-start `failed` trial: the grid runs out, and the durable reservation
+# that discovered it is terminalized without ever being claimed.
+grid = atune.samplers.Grid(search_space={"opt": ["a", "b"]})
+exhausted = atune.create_study(direction="minimize", sampler=grid, seed=0)
+def cat_objective(trial):
+    return 1.0 if trial.suggest_categorical("opt", ["a", "b"]) == "a" else 0.0
+exhausted.optimize(cat_objective, n_trials=4)
+idle = [t for t in exhausted.trials if t.state == "failed"]
+n_idle = len(idle)
+idle_start = idle[0].datetime_start if idle else "missing"
+idle_complete = idle[0].datetime_complete if idle else "missing"
+idle_duration = idle[0].duration if idle else "missing"
+"#,
+        );
+        assert_eq!(
+            module
+                .getattr("live_state")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "running"
+        );
+        assert!(
+            module
+                .getattr("live_started")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap(),
+            "a running trial has started, so it has a start time"
+        );
+        assert!(
+            module.getattr("live_complete").unwrap().is_none()
+                && module.getattr("live_duration").unwrap().is_none(),
+            "but it has not finished, so it has neither a completion nor a duration"
+        );
+        assert!(
+            module.getattr("live_last_step").unwrap().is_none(),
+            "and nothing was reported, so there is no last step"
+        );
+        assert_eq!(
+            module
+                .getattr("n_idle")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            1,
+            "grid exhaustion leaves exactly one diagnosable pre-start failure"
+        );
+        assert!(
+            module.getattr("idle_start").unwrap().is_none()
+                && !module.getattr("idle_complete").unwrap().is_none()
+                && module.getattr("idle_duration").unwrap().is_none(),
+            "a pre-start failure has no start or duration, but does have its terminal time; the \
+             record's creation time is never dressed up as a start"
+        );
+    });
+}
+
+/// 42. `Study.trials` is a **property**, and `get_trials(states=…)`
+///     is the filtered read a property cannot be.
+///
+/// This BITES on the breaking change it pins. `trials` was a *method*, so every
+/// migrated `len(study.trials)` measured a bound method — a `TypeError` if you
+/// were lucky and a truthy, iterable-looking nothing if you were not. The
+/// callability assertion is what keeps a later refactor from quietly turning it
+/// back into a method.
+#[test]
+fn trials_is_a_property_and_get_trials_filters_by_state() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"trials_property",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+count = {"n": 0}
+
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    count["n"] += 1
+    if count["n"] % 3 == 0:
+        raise atune.Pruned()
+    if count["n"] % 5 == 0:
+        raise ValueError("boom")
+    return x
+
+try:
+    study.optimize(objective, n_trials=9)
+except ValueError:
+    pass
+
+n_trials = len(study.trials)
+is_a_list = isinstance(study.trials, list)
+callable_trials = callable(study.trials)
+
+all_states = sorted(t.state for t in study.trials)
+complete = study.get_trials(states=["complete"])
+pruned = study.get_trials(states=["pruned"])
+failed = study.get_trials(states=["failed"])
+pair = study.get_trials(states=["pruned", "failed"])
+unfiltered = study.get_trials()
+numbers = [t.number for t in pair]
+
+def outcome(call):
+    try:
+        call()
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted"
+
+typo = outcome(lambda: study.get_trials(states=["COMPLETE"]))
+empty = len(study.get_trials(states=[]))
+"#,
+        );
+        let flag = |name: &str| module.getattr(name).unwrap().extract::<bool>().unwrap();
+        let n_trials: usize = module.getattr("n_trials").unwrap().extract().unwrap();
+        assert_eq!(n_trials, 9, "len() over the property is the trial count");
+        assert!(flag("is_a_list"), "study.trials is the list itself");
+        assert!(
+            !flag("callable_trials"),
+            "and not a bound method: the old `study.trials()` call form is gone"
+        );
+        let all_states: Vec<String> = module.getattr("all_states").unwrap().extract().unwrap();
+        let counted = |state: &str| all_states.iter().filter(|item| *item == state).count();
+        for state in ["complete", "pruned", "failed"] {
+            let filtered = module.getattr(state).unwrap().len().unwrap();
+            assert_eq!(
+                filtered,
+                counted(state),
+                "get_trials(states=[{state:?}]) must return exactly the {state} trials"
+            );
+        }
+        assert_eq!(
+            module.getattr("pair").unwrap().len().unwrap(),
+            counted("pruned") + counted("failed"),
+            "several states are a union"
+        );
+        assert_eq!(
+            module.getattr("unfiltered").unwrap().len().unwrap(),
+            n_trials,
+            "no states= is every state"
+        );
+        let numbers: Vec<u64> = module.getattr("numbers").unwrap().extract().unwrap();
+        let mut sorted = numbers.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            numbers, sorted,
+            "and the filtered list stays in number order"
+        );
+        let typo: String = module.getattr("typo").unwrap().extract().unwrap();
+        assert!(
+            typo.starts_with("atune-error:")
+                && typo.contains("\"complete\"")
+                && typo.contains("\"waiting\""),
+            "an unknown state must raise and name the valid ones, got {typo:?}"
+        );
+        assert_eq!(
+            module.getattr("empty").unwrap().extract::<usize>().unwrap(),
+            0,
+            "an explicitly empty states= list is a filter that matches nothing, unlike None"
+        );
+    });
+}
+
+/// 43. A study can be asked about itself: `name`, `direction`,
+///     `directions` and `metric_names`, single- and multi-objective.
+///
+/// Generic code — a logger, a dashboard, an `if study.direction == "minimize"`
+/// branch — could not ask any of these before. `direction` **raises** for a
+/// multi-objective study rather than answering `None`, because a `None` there
+/// would make that very comparison read as "maximize".
+#[test]
+fn a_study_reports_its_own_name_directions_and_metric_names() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"study_accessors",
+            cr#"
+import os
+import tempfile
+
+import atune
+
+single = atune.create_study(direction="maximize", seed=0, name="single-study")
+single_name = single.name
+single_direction = single.direction
+single_directions = single.directions
+single_metrics = single.metric_names
+
+multi = atune.create_study(direction=["minimize", "maximize"], seed=0,
+                           name="multi-study", metric_names=["loss", "reward"])
+multi_name = multi.name
+multi_directions = multi.directions
+multi_metrics = multi.metric_names
+
+def outcome(call):
+    try:
+        call()
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted"
+
+multi_direction = outcome(lambda: multi.direction)
+
+# The accessors read through storage, so a reopened study answers the same way.
+path = os.path.join(tempfile.mkdtemp(), "accessors.atj")
+created = atune.create_study(direction="minimize", storage=path, seed=3,
+                             name="on-disk", metric_names=["loss"])
+del created
+reopened = atune.load_study(path)
+reopened_name = reopened.name
+reopened_direction = reopened.direction
+reopened_metrics = reopened.metric_names
+"#,
+        );
+        let text = |name: &str| module.getattr(name).unwrap().extract::<String>().unwrap();
+        let list = |name: &str| {
+            module
+                .getattr(name)
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap()
+        };
+        assert_eq!(text("single_name"), "single-study");
+        assert_eq!(text("single_direction"), "maximize");
+        assert_eq!(
+            list("single_directions"),
+            vec!["maximize".to_owned()],
+            "directions is a one-entry list for a single-objective study"
+        );
+        assert!(
+            module.getattr("single_metrics").unwrap().is_none(),
+            "metric_names is None when none were declared"
+        );
+        assert_eq!(text("multi_name"), "multi-study");
+        assert_eq!(
+            list("multi_directions"),
+            vec!["minimize".to_owned(), "maximize".to_owned()],
+            "one label per objective, in objective order"
+        );
+        assert_eq!(
+            list("multi_metrics"),
+            vec!["loss".to_owned(), "reward".to_owned()]
+        );
+        let multi_direction = text("multi_direction");
+        assert!(
+            multi_direction.starts_with("atune-error:") && multi_direction.contains("`directions`"),
+            "a multi-objective study has no single direction and must say what to read instead, \
+             got {multi_direction:?}"
+        );
+        assert_eq!(text("reopened_name"), "on-disk", "read back out of storage");
+        assert_eq!(text("reopened_direction"), "minimize");
+        assert_eq!(list("reopened_metrics"), vec!["loss".to_owned()]);
+    });
+}
+
+/// 44. `n_trials=None` with a `timeout=` ends on the **deadline**,
+///     and every trial it recorded is a whole trial.
+///
+/// Deliberately not a wall-clock assertion. The first run has *no* trial bound
+/// and a sampler that never exhausts, so the only thing that can end it is the
+/// timeout — if the deadline were not honoured the test would hang rather than
+/// fail on a tight window. The second run pins the other direction: a
+/// thousand-trial bound that the timeout cuts short, so `n < 1000` proves the
+/// deadline (not the count) ended it. The invariants — every state `complete`,
+/// nothing left `running` or `waiting`, at least one trial — are what "no trial
+/// is half-recorded" means here.
+#[test]
+fn timeout_ends_the_run_and_records_whole_trials() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"timeout_stops",
+            cr#"
+import atune, time
+
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    time.sleep(0.05)
+    return x
+
+# No trial bound at all: the timeout is the only stop condition there is.
+unbounded = atune.create_study(direction="minimize", seed=0)
+unbounded.optimize(objective, n_trials=None, timeout=0.3)
+unbounded_states = [t.state for t in unbounded.trials]
+unbounded_values = [t.value for t in unbounded.trials]
+
+# A bound the timeout must cut short: 1000 trials of 50 ms cannot fit in 0.3 s.
+bounded = atune.create_study(direction="minimize", seed=0)
+bounded.optimize(objective, n_trials=1000, timeout=0.3)
+bounded_n = len(bounded.trials)
+bounded_states = [t.state for t in bounded.trials]
+
+# A timeout that cannot be meant is refused rather than read as "stop now".
+try:
+    atune.create_study(seed=0).optimize(objective, n_trials=1, timeout=-1.0)
+    refused = "accepted"
+except atune.AtuneError as error:
+    refused = str(error)
+"#,
+        );
+        let states = |name: &str| {
+            module
+                .getattr(name)
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap()
+        };
+        let unbounded_states = states("unbounded_states");
+        assert!(
+            !unbounded_states.is_empty(),
+            "the timeout must let at least one trial run"
+        );
+        assert!(
+            unbounded_states.iter().all(|state| state == "complete"),
+            "every recorded trial must be whole, got {unbounded_states:?}"
+        );
+        let values: Vec<Option<f64>> = module
+            .getattr("unbounded_values")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(
+            values.iter().all(Option::is_some),
+            "a complete trial carries its value: {values:?}"
+        );
+        let bounded_n: usize = module.getattr("bounded_n").unwrap().extract().unwrap();
+        assert!(
+            (1..1000).contains(&bounded_n),
+            "the deadline, not the trial count, must have ended the run; ran {bounded_n} trials"
+        );
+        assert!(
+            states("bounded_states")
+                .iter()
+                .all(|state| state == "complete"),
+            "no trial may be left half-recorded when the deadline bites"
+        );
+        let refused: String = module.getattr("refused").unwrap().extract().unwrap();
+        assert!(
+            refused.contains("timeout="),
+            "a negative timeout must be refused, naming the keyword; got {refused:?}"
+        );
+    });
+}
+
+/// 45. `Study.stop()` from inside an objective ends the run after
+///     the trial that called it — and that trial is recorded like any other.
+#[test]
+fn stop_from_an_objective_ends_the_run() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"stop_objective",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+calls = {"n": 0}
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    calls["n"] += 1
+    if calls["n"] == 3:
+        study.stop()
+    return x
+# A bound far beyond what should run, so only the stop can end this.
+study.optimize(objective, n_trials=50)
+n_calls = calls["n"]
+states = [t.state for t in study.trials]
+last_has_value = study.trials[-1].value is not None
+"#,
+        );
+        let n_calls: usize = module.getattr("n_calls").unwrap().extract().unwrap();
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert_eq!(
+            n_calls, 3,
+            "the objective must not be called again after stop"
+        );
+        assert_eq!(
+            states,
+            vec!["complete".to_owned(); 3],
+            "the trial that asked to stop is completed and recorded, like any other"
+        );
+        assert!(
+            module
+                .getattr("last_has_value")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap(),
+            "stop() is not a cancellation: the trial in flight keeps its value"
+        );
+    });
+}
+
+/// 46. `Study.stop()` from inside a **callback** ends the run, with
+///     `n_trials=None` — the two features that only compose if the callback runs
+///     before the next `ask`.
+#[test]
+fn stop_from_a_callback_ends_the_run() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"stop_callback",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+def objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+seen = []
+def watchdog(_study, trial):
+    seen.append(trial.number)
+    if len(seen) == 2:
+        _study.stop()
+study.optimize(objective, n_trials=None, callbacks=[watchdog])
+seen_numbers = seen
+n_trials = len(study.trials)
+"#,
+        );
+        let seen: Vec<usize> = module.getattr("seen_numbers").unwrap().extract().unwrap();
+        let n_trials: usize = module.getattr("n_trials").unwrap().extract().unwrap();
+        assert_eq!(
+            seen,
+            vec![0, 1],
+            "the callback saw exactly the trials that ran"
+        );
+        assert_eq!(
+            n_trials, 2,
+            "an unbounded run must end on the callback's stop()"
+        );
+    });
+}
+
+/// 47. A callback is called once per trial, in order, with
+///     Optuna's two arguments: the very `Study` object and the finished
+///     `FrozenTrial`.
+///
+/// This BITES on the arguments: passing anything but `(study, frozen_trial)` —
+/// a trial alone, a copy of the study — breaks every migrated Optuna callback,
+/// and the `is` check is what pins the identity rather than the shape.
+#[test]
+fn callbacks_receive_the_study_and_the_finished_trial() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"callback_args",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    if trial.number == 2:
+        raise atune.Pruned()
+    if trial.number == 3:
+        raise ValueError("boom")
+    return x
+first = []
+second = []
+def one(arg_study, trial):
+    first.append((arg_study is study, trial.number, trial.state, trial.value is not None))
+def two(arg_study, trial):
+    second.append(trial.number)
+raised = ""
+try:
+    study.optimize(objective, n_trials=5, callbacks=[one, two])
+except ValueError as error:
+    raised = str(error)
+numbers = [entry[1] for entry in first]
+identical = all(entry[0] for entry in first)
+states = [entry[2] for entry in first]
+order = second
+seen_len = len(study.trials)
+"#,
+        );
+        let numbers: Vec<usize> = module.getattr("numbers").unwrap().extract().unwrap();
+        assert_eq!(
+            numbers,
+            vec![0, 1, 2, 3, 4],
+            "once per trial, in trial order — including the pruned and the failed one"
+        );
+        assert!(
+            module
+                .getattr("identical")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap(),
+            "the first argument must be the study object itself, as Optuna's is"
+        );
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert_eq!(
+            states,
+            vec![
+                "complete".to_owned(),
+                "complete".to_owned(),
+                "pruned".to_owned(),
+                "failed".to_owned(),
+                "complete".to_owned(),
+            ],
+            "the trial is already recorded when the callback sees it"
+        );
+        let order: Vec<usize> = module.getattr("order").unwrap().extract().unwrap();
+        assert_eq!(
+            order,
+            vec![0, 1, 2, 3, 4],
+            "every callback runs for every trial"
+        );
+        assert_eq!(
+            module
+                .getattr("seen_len")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            5
+        );
+        let raised: String = module.getattr("raised").unwrap().extract().unwrap();
+        assert!(
+            raised.contains("boom"),
+            "the objective's exception still re-raises after the run: {raised:?}"
+        );
+    });
+}
+
+/// 48. An exception raised **by a callback** is treated exactly as
+///     one raised by an objective: the run finishes, the trials are unaffected,
+///     and the first exception re-raises verbatim afterwards.
+#[test]
+fn a_callback_exception_re_raises_after_the_run() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"callback_raises",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", seed=0)
+def objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+calls = {"n": 0}
+def bad(_study, _trial):
+    calls["n"] += 1
+    raise ValueError("callback boom %d" % calls["n"])
+def after(_study, _trial):
+    calls["after"] = calls.get("after", 0) + 1
+raised = ""
+kind = ""
+try:
+    study.optimize(objective, n_trials=4, callbacks=[bad, after])
+except BaseException as error:
+    raised = str(error)
+    kind = type(error).__name__
+states = [t.state for t in study.trials]
+n_calls = calls["n"]
+n_after = calls.get("after", 0)
+"#,
+        );
+        let kind: String = module.getattr("kind").unwrap().extract().unwrap();
+        let raised: String = module.getattr("raised").unwrap().extract().unwrap();
+        assert_eq!(
+            kind, "ValueError",
+            "the exception re-raises with its own type"
+        );
+        assert_eq!(
+            raised, "callback boom 1",
+            "the FIRST exception wins, verbatim"
+        );
+        let states: Vec<String> = module.getattr("states").unwrap().extract().unwrap();
+        assert_eq!(
+            states,
+            vec!["complete".to_owned(); 4],
+            "a raising callback neither stops the run nor changes what a trial recorded"
+        );
+        assert_eq!(
+            module
+                .getattr("n_calls")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            4,
+            "the callback keeps being called: the run continues"
+        );
+        assert_eq!(
+            module
+                .getattr("n_after")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            0,
+            "the callbacks after the raising one are skipped for that trial"
+        );
+    });
+}
+
+/// 49. `catch=` is the one thing that changes behaviour: an
+///     exception of a caught type is **not** re-raised at the end of the run,
+///     while one that is not in `catch` still is. Either way every trial is
+///     recorded `failed` and the run completes — atune's contract, unchanged.
+#[test]
+fn catch_swallows_only_the_types_it_names() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"catch_types",
+            cr#"
+import atune
+
+class Flaky(RuntimeError):
+    pass
+
+def objective(trial):
+    trial.suggest_float("x", 0.0, 1.0)
+    raise Flaky("bad configuration")
+
+# The exact type.
+caught = atune.create_study(seed=0)
+caught_outcome = "returned"
+try:
+    caught.optimize(objective, n_trials=4, catch=(Flaky,))
+except BaseException as error:
+    caught_outcome = "raised:" + type(error).__name__
+caught_states = [t.state for t in caught.trials]
+
+# A base class of it: `catch` is subclass-aware, as Optuna's `except` is.
+by_base = atune.create_study(seed=0)
+by_base_outcome = "returned"
+try:
+    by_base.optimize(objective, n_trials=2, catch=(RuntimeError,))
+except BaseException as error:
+    by_base_outcome = "raised:" + type(error).__name__
+
+# Not in `catch`: today's behaviour, unchanged.
+uncaught = atune.create_study(seed=0)
+uncaught_outcome = "returned"
+try:
+    uncaught.optimize(objective, n_trials=3, catch=(KeyError,))
+except BaseException as error:
+    uncaught_outcome = "raised:" + type(error).__name__
+uncaught_states = [t.state for t in uncaught.trials]
+"#,
+        );
+        let text = |name: &str| module.getattr(name).unwrap().extract::<String>().unwrap();
+        let states = |name: &str| {
+            module
+                .getattr(name)
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap()
+        };
+        assert_eq!(
+            text("caught_outcome"),
+            "returned",
+            "a caught exception must not be re-raised when the run ends"
+        );
+        assert_eq!(
+            states("caught_states"),
+            vec!["failed".to_owned(); 4],
+            "swallowing the exception does not hide the failures: every trial is recorded failed"
+        );
+        assert_eq!(
+            text("by_base_outcome"),
+            "returned",
+            "catch=(RuntimeError,) swallows a RuntimeError subclass"
+        );
+        assert_eq!(
+            text("uncaught_outcome"),
+            "raised:Flaky",
+            "an exception not in catch= re-raises verbatim, as before"
+        );
+        assert_eq!(
+            states("uncaught_states"),
+            vec!["failed".to_owned(); 3],
+            "and the run still completed all its trials first"
+        );
+    });
+}
+
+/// 50. The arguments are validated rather than quietly ignored: a
+///     `catch` element that is not an exception type raises, and so does a
+///     `callbacks` element that is not callable (a keyword that is
+///     accepted and does nothing makes the script mean something else).
+#[test]
+fn catch_and_callbacks_validate_their_elements() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"catch_validation",
+            cr#"
+import atune
+def objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+
+def outcome(**kwargs):
+    study = atune.create_study(seed=0)
+    try:
+        study.optimize(objective, n_trials=1, **kwargs)
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted:" + str(len(study.trials))
+
+not_a_type = outcome(catch=(ValueError, 3))
+not_an_exception = outcome(catch=(int,))
+a_string = outcome(catch="ValueError")
+not_callable = outcome(callbacks=[42])
+# The empty default, and an explicit empty tuple, both mean "catch nothing".
+empty = outcome(catch=())
+"#,
+        );
+        let text = |name: &str| module.getattr(name).unwrap().extract::<String>().unwrap();
+        for name in ["not_a_type", "not_an_exception", "a_string"] {
+            let outcome = text(name);
+            assert!(
+                outcome.starts_with("atune-error:") && outcome.contains("exception"),
+                "{name} must raise, naming what catch= takes; got {outcome:?}"
+            );
+        }
+        let not_callable = text("not_callable");
+        assert!(
+            not_callable.starts_with("atune-error:") && not_callable.contains("callable"),
+            "a non-callable callback must raise; got {not_callable:?}"
+        );
+        assert_eq!(
+            text("empty"),
+            "accepted:1",
+            "catch=() is Optuna's default and catches nothing"
+        );
+    });
+}
+
+/// 51. `stop()` outside a run is harmless — the next `optimize`
+///     clears the flag — and `callbacks` with `n_jobs > 1` is refused loudly
+///     rather than failing inside the callback on a worker thread.
+///
+/// The first half BITES: without the reset, a stray `stop()` (or one left over
+/// from the previous run) would make the next `optimize` return after zero
+/// trials, which reads exactly like a study whose budget was already spent.
+#[test]
+fn stop_outside_a_run_is_harmless_and_callbacks_need_one_worker() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"stop_outside",
+            cr#"
+import atune
+def objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+
+study = atune.create_study(direction="minimize", seed=0)
+study.stop()                      # nothing is running: a no-op
+before = len(study.trials)
+study.optimize(objective, n_trials=3)
+after_stray_stop = len(study.trials)
+
+# And a stop that ended a run does not bleed into the next one.
+def stopping(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    study.stop()
+    return x
+study.optimize(stopping, n_trials=10)
+after_stop_run = len(study.trials)
+study.optimize(objective, n_trials=2)
+after_next_run = len(study.trials)
+
+parallel = atune.create_study(seed=0)
+try:
+    parallel.optimize(objective, n_trials=4, n_jobs=2, callbacks=[lambda s, t: None])
+    refusal = "accepted"
+except atune.AtuneError as error:
+    refusal = str(error)
+"#,
+        );
+        let count = |name: &str| module.getattr(name).unwrap().extract::<usize>().unwrap();
+        assert_eq!(count("before"), 0);
+        assert_eq!(
+            count("after_stray_stop"),
+            3,
+            "a stop() with no run in flight must not end the next one"
+        );
+        assert_eq!(
+            count("after_stop_run"),
+            4,
+            "the stopping run contributed exactly its one trial"
+        );
+        assert_eq!(
+            count("after_next_run"),
+            6,
+            "the previous run's stop must not bleed into this one"
+        );
+        let refusal: String = module.getattr("refusal").unwrap().extract().unwrap();
+        assert!(
+            refusal.contains("n_jobs=1"),
+            "callbacks with n_jobs > 1 must be refused, saying what to do; got {refusal:?}"
+        );
+    });
+}
+
+/// User attributes cross the binding as JSON-shaped Python values and survive
+/// the ask/tell terminal transition.
+#[test]
+fn user_attrs_round_trip() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"user_attrs",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize")
+study.set_user_attr("dataset", {"sha": "abc", "folds": [1, None, True]})
+study.set_user_attr("threshold", 0.25)
+study_attrs = study.user_attrs
+study_round_trip = study_attrs == {"dataset": {"sha": "abc", "folds": [1, None, True]},
+                                  "threshold": 0.25}
+
+trial = study.ask()
+trial.set_user_attr("metrics", {"losses": (1, 2), "ok": True})
+trial_attrs = trial.user_attrs
+trial_round_trip = trial_attrs == {"metrics": {"losses": [1, 2], "ok": True}}
+study.tell(trial, 1.0)
+frozen_attrs = study.trials[0].user_attrs
+frozen_round_trip = frozen_attrs == {"metrics": {"losses": [1, 2], "ok": True}}
+"#,
+        );
+        let study_attrs: String = module
+            .getattr("study_attrs")
+            .unwrap()
+            .repr()
+            .unwrap()
+            .extract()
+            .unwrap();
+        let trial_attrs: String = module
+            .getattr("trial_attrs")
+            .unwrap()
+            .repr()
+            .unwrap()
+            .extract()
+            .unwrap();
+        let frozen_attrs: String = module
+            .getattr("frozen_attrs")
+            .unwrap()
+            .repr()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(
+            module
+                .getattr("study_round_trip")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+        assert!(
+            module
+                .getattr("trial_round_trip")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+        assert!(
+            module
+                .getattr("frozen_round_trip")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        );
+        assert!(
+            study_attrs.contains("abc"),
+            "study attrs were {study_attrs:?}"
+        );
+        assert!(
+            study_attrs.contains("folds"),
+            "study attrs were {study_attrs:?}"
+        );
+        assert!(
+            trial_attrs.contains("losses"),
+            "trial attrs were {trial_attrs:?}"
+        );
+        assert!(
+            frozen_attrs.contains("losses"),
+            "frozen attrs were {frozen_attrs:?}"
+        );
+    });
+}
+
+/// Study and trial user attributes reject the reserved `atune:` namespace.
+#[test]
+fn reserved_user_attrs_are_rejected() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"reserved_user_attrs",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize")
+study_reserved = ""
+try:
+    study.set_user_attr("atune:generated", 1)
+except atune.AtuneError as error:
+    study_reserved = str(error)
+
+trial_reserved = ""
+trial = study.ask()
+try:
+    trial.set_user_attr("atune:generated", 1)
+except atune.AtuneError as error:
+    trial_reserved = str(error)
+study.tell(trial, 2.0)
+"#,
+        );
+        let study_reserved: String = module.getattr("study_reserved").unwrap().extract().unwrap();
+        let trial_reserved: String = module.getattr("trial_reserved").unwrap().extract().unwrap();
+        assert!(
+            study_reserved.contains("atune:"),
+            "error was {study_reserved:?}"
+        );
+        assert!(
+            trial_reserved.contains("atune:"),
+            "error was {trial_reserved:?}"
+        );
+    });
+}
+
+/// Objective-created trial attrs use the live `TrialCtx` path and are visible
+/// from the immutable trial snapshot after the objective returns.
+#[test]
+fn objective_trial_attrs_round_trip() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"objective_user_attrs",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize")
+def objective(trial):
+    trial.set_user_attr("model", {"layers": [32, 16], "activation": "relu"})
+    return 0.5
+
+study.optimize(objective, n_trials=1)
+objective_attrs = study.trials[0].user_attrs
+"#,
+        );
+        let attrs: String = module
+            .getattr("objective_attrs")
+            .unwrap()
+            .repr()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(attrs.contains("layers"), "objective attrs were {attrs:?}");
+        assert!(attrs.contains("relu"), "objective attrs were {attrs:?}");
+    });
+}
+
+/// 52. `FrozenTrial` is a **value**: two reads of one trial compare equal, hash
+///     alike, and work as a `dict` key or in a `set`; a trial that has changed
+///     state does not.
+///
+/// It BITES on the identity comparison this replaced. Every read builds fresh
+/// wrappers, so `study.trials[0] == study.trials[0]` was `False` — `best in
+/// study.trials` was always `False` too, and a `set` of trials deduplicated
+/// nothing. It also BITES the other way: hashing a field that changes as a trial
+/// finishes would lose the key in the dict it was put in, so the hash is taken
+/// over the identity a value-equal pair always shares.
+#[test]
+fn a_frozen_trial_is_a_value_not_an_identity() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"frozen_equality",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+def objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+study.optimize(objective, n_trials=3)
+
+first, again = study.trials[0], study.trials[0]
+same = first == again
+same_hash = hash(first) == hash(again)
+distinct = study.trials[0] != study.trials[1]
+best_is_in = study.best_trial in study.trials
+deduplicated = len({trial for trial in study.trials} | {trial for trial in study.trials})
+keyed = {trial: trial.number for trial in study.trials}[study.trials[2]]
+not_a_trial = study.trials[0] == "not a trial"
+
+# One `tp_richcompare` slot backs all six comparisons, so `__lt__` and friends
+# exist — and refuse, as `object`'s do. A trial is a value, not an order.
+try:
+    study.trials[0] < study.trials[1]
+    ordered = "accepted"
+except TypeError as error:
+    ordered = str(error)
+
+# A snapshot is of a moment: the same trial in flight and finished differ.
+live = atune.create_study(direction="minimize", seed=0)
+trial = live.ask()
+mid_flight = live.trials[0]
+live.tell(trial, 0.5)
+finished = live.trials[0]
+changed = mid_flight != finished
+"#,
+        );
+        let flag = |name: &str| module.getattr(name).unwrap().extract::<bool>().unwrap();
+        assert!(flag("same"), "two reads of one trial must compare equal");
+        assert!(flag("same_hash"), "equal trials must hash alike");
+        assert!(
+            flag("distinct"),
+            "two different trials must not compare equal"
+        );
+        assert!(flag("best_is_in"), "`best_trial in study.trials` must hold");
+        assert!(
+            flag("changed"),
+            "a snapshot taken in flight must not equal the finished record"
+        );
+        assert!(
+            !flag("not_a_trial"),
+            "comparing against a non-trial must be False, not an error"
+        );
+        assert_eq!(
+            module
+                .getattr("deduplicated")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            3,
+            "a set of two reads of the same three trials must hold three"
+        );
+        assert_eq!(
+            module.getattr("keyed").unwrap().extract::<u64>().unwrap(),
+            2,
+            "a trial must work as a dict key"
+        );
+        let ordered: String = module.getattr("ordered").unwrap().extract().unwrap();
+        assert!(
+            ordered.contains("not supported"),
+            "`<` on two trials must refuse rather than invent an order; got {ordered:?}"
         );
     });
 }

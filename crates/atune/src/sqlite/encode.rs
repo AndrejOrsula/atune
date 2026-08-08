@@ -39,6 +39,11 @@ pub(super) const TAG_NAN: &str = "NaN";
 /// drops the sign bit, so `-0.0` would read back as `0.0`.
 pub(super) const TAG_NEG_ZERO: &str = "-0";
 
+// serde erases custom error types at the crate boundary. This is the private
+// marker emitted by CatChoices for an unknown newer schema/tag; only that
+// marker is promoted to Error::Incompatible below.
+const CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER: &str = "ATUNE_CATEGORICAL_SCHEMA_INCOMPATIBLE";
+
 /// Reinterprets a `u64` as the `i64` `SQLite` stores.
 #[expect(
     clippy::cast_possible_wrap,
@@ -210,9 +215,25 @@ pub(super) fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<St
 }
 
 /// Deserializes a value from the JSON a text column stores.
+///
+/// A newer categorical schema is preserved as [`Error::Incompatible`]; other
+/// malformed JSON remains a backend [`Error::Storage`].
 pub(super) fn from_json<T: DeserializeOwned>(what: &str, raw: &str) -> Result<T> {
-    serde_json::from_str(raw)
-        .map_err(|err| Error::Storage(format!("sqlite: deserializing {what}: {err}")))
+    serde_json::from_str(raw).map_err(|err| {
+        let detail = err.to_string();
+        if detail.contains(CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER) {
+            let param = what
+                .split_once('\x60')
+                .and_then(|(_, rest)| rest.split_once('\x60').map(|(name, _)| name.to_owned()))
+                .unwrap_or_else(|| "<categorical>".to_owned());
+            Error::Incompatible {
+                param,
+                reason: format!("sqlite: deserializing {what}: {detail}"),
+            }
+        } else {
+            Error::Storage(format!("sqlite: deserializing {what}: {detail}"))
+        }
+    })
 }
 
 /// Wraps a `rusqlite` failure as the crate's storage error.
@@ -233,4 +254,43 @@ pub(super) fn no_trial(trial: TrialId) -> Error {
 /// "A counter ran out of room."
 pub(super) fn overflow(what: &str) -> Error {
     Error::Storage(format!("sqlite: {what} counter overflowed"))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "focused SQLite encoding tests use direct assertions"
+)]
+mod tests {
+    use super::{CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, from_json};
+    use atune_core::error::Error;
+    use atune_core::space::{CatChoiceValue, CatChoices, Distribution};
+
+    #[test]
+    fn newer_categorical_schema_is_incompatible_at_sqlite_json_decode() {
+        let choices =
+            CatChoices::from_typed([("a", CatChoiceValue::String("a".to_owned()))]).unwrap();
+        let distribution = Distribution::cat(choices);
+        let cases = [
+            (r#""version":1"#, r#""version":99"#),
+            (r#""type":"string""#, r#""type":"future_scalar""#),
+        ];
+        for (old, newer) in cases {
+            let json = serde_json::to_string(&distribution)
+                .unwrap()
+                .replace(old, newer);
+            let error =
+                from_json::<Distribution>("the distribution of \x60choice\x60", &json).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    Error::Incompatible { param, reason }
+                        if param == "choice"
+                            && reason.contains(CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER)
+                ),
+                "newer categorical schema must be typed: {error:?}"
+            );
+        }
+    }
 }

@@ -16,9 +16,17 @@ use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::objective::{Outcome, TrialCtx};
 use crate::sampler::{Grid, Random, Sampler};
-use crate::scheduler::{Command, Decision, Scheduler};
+use crate::scheduler::{Command, Decision, NopScheduler, Scheduler, ScriptedSchedulerCapability};
+use crate::seed_protocol::{
+    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, fan_scope,
+};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
-use crate::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+use crate::storage::{
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
+    FinalizationIntent, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxEffectIntent,
+    OutboxPhase, RenewRequest, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    StateBlob, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+};
 use crate::study::{Budget, Direction, RetryPolicy, Study, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
@@ -72,6 +80,66 @@ fn assignments(study: &Study) -> BTreeMap<u64, Assignment> {
         .all()
         .map(|trial| (trial.number.get(), trial.params.clone()))
         .collect()
+}
+
+#[test]
+fn study_reads_a_fan_from_its_independent_typed_scope() {
+    let storage = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(storage.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .create(StudyConfig::new("typed-fan"))
+        .unwrap();
+    let trial = storage.create_trial(study.id(), None).unwrap().id;
+    let fan = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![1.0])]);
+    storage
+        .put_state(
+            fan_scope(study.id(), trial),
+            StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
+        )
+        .unwrap();
+
+    assert_eq!(study.trial_fan(trial).unwrap(), Some(fan));
+}
+
+/// A scheduler supplied by a library caller is never silently represented as
+/// the CLI's no-op scheduler.
+#[test]
+fn study_creation_persists_a_fail_closed_scheduler_capability() {
+    struct ExternalScheduler;
+
+    impl Scheduler for ExternalScheduler {
+        fn on_report(
+            &self,
+            _study: &StudyView,
+            _trial: &TrialMeta,
+            _step: u64,
+            _values: &[f64],
+        ) -> Result<Decision> {
+            Ok(Decision::Continue)
+        }
+    }
+
+    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let external = Study::builder()
+        .storage(storage.clone())
+        .scheduler(Arc::new(ExternalScheduler))
+        .create(StudyConfig::new("external-scheduler"))
+        .unwrap();
+    assert_eq!(
+        external.config().scheduler_capability(),
+        Some(ScriptedSchedulerCapability::Unsupported)
+    );
+
+    let nop = Study::builder()
+        .storage(storage)
+        .scheduler(Arc::new(NopScheduler::new()))
+        .create(StudyConfig::new("nop-scheduler"))
+        .unwrap();
+    assert_eq!(
+        nop.config().scheduler_capability(),
+        Some(ScriptedSchedulerCapability::Nop)
+    );
 }
 
 // ------------------------------------------------------- the headline promise
@@ -830,8 +898,8 @@ fn a_panicking_objective_fails_only_its_trial() {
 
 // ------------------------------------------------------------------ budgets
 
-/// `max_trials` is respected **exactly** under parallelism: the reservation is
-/// a compare-and-swap, so two workers cannot both take the last slot.
+/// `max_trials` is respected **exactly** by concurrent threads: local claims
+/// reduce redundant calls and the lifecycle reservation is authoritative.
 #[cfg(feature = "system")]
 #[test]
 fn the_trial_budget_is_exact_under_parallelism() {
@@ -900,6 +968,88 @@ fn the_fidelity_budget_counts_reported_steps() {
     assert_eq!(study.trial_count().unwrap(), 3);
 }
 
+/// `max_fidelity_units` is a cooperative stop signal, and the overshoot it
+/// permits is bounded rather than unknown.
+///
+/// It remains an open question whether a hard, atomic, cross-process
+/// fidelity reservation is required. Nothing in the supported deployments needs
+/// one — the budget stops a search, it does not meter a paid resource — so the
+/// cooperative contract stands, and what it owes the caller instead is a
+/// *number*: with `P` handles running concurrently and a per-trial charge of at
+/// most `F`, admission stops the moment the durable total reaches the limit, so
+/// the total can exceed the limit by at most the work already in flight,
+/// `(P - 1) * F`, plus the charge of the trial that crossed it.
+///
+/// Single-handle here because that is where the bound is exact and checkable:
+/// `P = 1` means the only overshoot is the crossing trial's own charge.
+#[test]
+fn the_cooperative_fidelity_budget_overshoots_by_at_most_the_crossing_trial() {
+    const LIMIT: u64 = 25;
+    const PER_TRIAL: u64 = 10;
+
+    let storage = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(storage.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::default().with_fidelity_units(LIMIT))
+        .create(StudyConfig::new("fidelity-overshoot").with_seed(61))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.report(PER_TRIAL, &[1.0])?;
+            Ok(1.0.into())
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let consumed: u64 = view
+        .all()
+        .filter_map(|trial| trial.intermediates.last().map(|(step, _)| *step))
+        .sum();
+
+    assert!(
+        consumed >= LIMIT,
+        "the budget must actually be spent, not merely approached: {consumed} < {LIMIT}"
+    );
+    assert!(
+        consumed < LIMIT + PER_TRIAL,
+        "a single handle may exceed the budget by at most the trial that crossed it: {consumed} \
+         >= {LIMIT} + {PER_TRIAL}"
+    );
+    // Stated as an invariant, not just an observation: admission is decided
+    // before a trial runs, so the last trial admitted saw a total below the
+    // limit and every unit above it belongs to that one trial.
+    assert_eq!(
+        u64::try_from(study.trial_count().unwrap()).unwrap(),
+        LIMIT.div_ceil(PER_TRIAL)
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_no_report_trial_renews_its_lease_independently() {
+    let storage = Arc::new(MemStorage::new());
+    let clock = Arc::new(ManualClock::new(0));
+    let study = Study::builder()
+        .storage(storage.clone())
+        .clock(clock.clone())
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new("independent-lease"))
+        .unwrap();
+    let ctx = study.ask().unwrap().unwrap();
+    clock.set(77);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let observation = storage
+        .trial_lifecycle()
+        .unwrap()
+        .observe(ctx.meta().id)
+        .unwrap();
+    assert!(observation.heartbeat_seq() > 1);
+    assert_eq!(observation.heartbeat_millis(), Some(77));
+    study.tell(ctx, 1.0.into()).unwrap();
+}
+
 /// An exhausted grid stops the loop normally — it is how a grid search ends,
 /// not a failure.
 #[test]
@@ -930,11 +1080,11 @@ fn space_exhaustion_is_a_normal_stop() {
     for (left, right) in points.iter().zip(points.iter().skip(1)) {
         assert_ne!(left, right);
     }
-    // The trial created for the exhausted point is left `Waiting`, with the
-    // reason recorded, and is invisible to samplers and to pending repulsion.
+    // The durably created record that discovered exhaustion is failed with the
+    // reason recorded, and is invisible to samplers and pending repulsion.
     let abandoned = view
         .all()
-        .find(|trial| trial.state == TrialState::Waiting)
+        .find(|trial| trial.state == TrialState::Failed)
         .expect("the ask that discovered exhaustion left its trial behind");
     assert!(
         abandoned
@@ -1089,6 +1239,58 @@ fn a_hard_error_stops_the_surviving_workers() {
         study.trial_count().unwrap() < usize::try_from(BUDGET).unwrap(),
         "the budget must not have been run out"
     );
+}
+
+/// A forged worker with the real trial and epoch cannot replay a terminal
+/// outbox and execute its replacement effect.
+#[test]
+fn wrong_worker_cannot_replay_same_epoch_finalization() {
+    let storage = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(storage.clone())
+        .worker(WorkerId::new(7))
+        .create(StudyConfig::new("owner-fenced-finalization"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study.id(), Some(2)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("reservation unexpectedly exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(7),
+            10,
+        ))
+        .unwrap();
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+        0,
+        ReplacementSpec::new(TrialTemplate::default(), 1, Some(reservation.trial_id()))
+            .with_max_trials(Some(2)),
+    ));
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed("durable failure".into())),
+            intent,
+        )
+        .unwrap();
+    let forged = TrialOwnerToken::from_parts(token.trial_id(), WorkerId::new(8), token.epoch());
+
+    assert!(matches!(
+        study.finalize_owned(forged, TerminalOutcome::Failed("durable failure".into()),),
+        Err(Error::LeaseLost)
+    ));
+    let record = lifecycle.get_outbox(key).unwrap().unwrap();
+    assert_eq!(record.key.worker(), WorkerId::new(7));
+    assert_eq!(record.phase, OutboxPhase::Initial);
+    assert_eq!(
+        storage.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Failed
+    );
+    assert_eq!(study.trial_count().unwrap(), 1);
 }
 
 // ------------------------------------------------------------------- resume
@@ -1284,6 +1486,61 @@ impl Sampler for CountingSampler {
     fn reseed(&self, _seed: u64) {}
 }
 
+/// A normal sampler whose first terminal state snapshot fails. The next state
+/// call succeeds so the fallback's durable outbox can finish and expose the
+/// retained retry effect deterministically.
+#[derive(Debug)]
+struct StateFailsOnceSampler {
+    inner: Random,
+    fail_state: AtomicBool,
+}
+
+impl StateFailsOnceSampler {
+    fn new() -> Self {
+        Self {
+            inner: Random::new(),
+            fail_state: AtomicBool::new(true),
+        }
+    }
+}
+
+impl Sampler for StateFailsOnceSampler {
+    fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+        self.inner.infer_relative_space(study)
+    }
+
+    fn sample_relative(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        self.inner.sample_relative(study, trial, space)
+    }
+
+    fn sample_independent(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        self.inner.sample_independent(study, trial, name, dist)
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        if self.fail_state.swap(false, Ordering::SeqCst) {
+            Err(Error::Sampler("injected sampler state failure".into()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn reseed(&self, seed: u64) {
+        self.inner.reseed(seed);
+    }
+}
+
 /// A sampler that answers differently on every call, so that a replayed value
 /// is distinguishable from a resampled one.
 #[derive(Debug, Default)]
@@ -1361,6 +1618,40 @@ impl Scheduler for FixedDecision {
     }
 }
 
+/// Pauses once and fails exactly its first durable scheduler-state capture.
+#[derive(Debug)]
+struct StateFailsOncePauseScheduler {
+    fail_state: AtomicBool,
+}
+
+impl StateFailsOncePauseScheduler {
+    fn new() -> Self {
+        Self {
+            fail_state: AtomicBool::new(true),
+        }
+    }
+}
+
+impl Scheduler for StateFailsOncePauseScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Pause)
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        if self.fail_state.swap(false, Ordering::SeqCst) {
+            Err(Error::Scheduler("injected scheduler state failure".into()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// Emits a command the loop cannot execute.
 #[derive(Debug)]
 struct CommandingScheduler;
@@ -1411,6 +1702,102 @@ const FAULT_LOST_RACE: u8 = 3;
 const FAULT_INFER_SPACE: u8 = 4;
 /// [`Sampler::sample_relative`] reports the space exhausted.
 const FAULT_SAMPLE_RELATIVE: u8 = 5;
+
+/// Implements the unchanged lifecycle operations for test storage proxies,
+/// while allowing reservation and claim fault hooks to stay explicit.
+macro_rules! lifecycle_proxy {
+    (
+        $ty:ty,
+        reserve |$reserve_self:ident, $reserve_request:ident| $reserve_body:block,
+        claim |$claim_self:ident, $claim_request:ident| $claim_body:block $(,)?
+    ) => {
+        impl TrialLifecycleStorage for $ty {
+            fn reserve_and_create_if_budget(
+                &self,
+                $reserve_request: ReserveAndCreateRequest,
+            ) -> Result<ReservationOutcome> {
+                let $reserve_self = self;
+                $reserve_body
+            }
+
+            fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+                TrialLifecycleStorage::abandon(&self.inner, request)
+            }
+
+            fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+                TrialLifecycleStorage::observe(&self.inner, trial)
+            }
+
+            fn claim(&self, $claim_request: ClaimRequest) -> Result<TrialOwnerToken> {
+                let $claim_self = self;
+                $claim_body
+            }
+
+            fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+                TrialLifecycleStorage::renew(&self.inner, request)
+            }
+
+            fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+                TrialLifecycleStorage::fail_stale(&self.inner, request)
+            }
+
+            fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+                TrialLifecycleStorage::fenced_mutate(&self.inner, request)
+            }
+
+            fn terminal(&self, request: TerminalRequest) -> Result<()> {
+                TrialLifecycleStorage::terminal(&self.inner, request)
+            }
+
+            fn terminal_with_intent(
+                &self,
+                request: TerminalRequest,
+                intent: crate::storage::FinalizationIntent,
+            ) -> Result<crate::storage::OutboxKey> {
+                TrialLifecycleStorage::terminal_with_intent(&self.inner, request, intent)
+            }
+
+            fn advance_outbox(
+                &self,
+                request: crate::storage::OutboxAdvanceRequest,
+            ) -> Result<crate::storage::OutboxPhase> {
+                TrialLifecycleStorage::advance_outbox(&self.inner, request)
+            }
+
+            fn get_outbox(
+                &self,
+                key: crate::storage::OutboxKey,
+            ) -> Result<Option<crate::storage::OutboxRecord>> {
+                TrialLifecycleStorage::get_outbox(&self.inner, key)
+            }
+
+            fn list_outbox(&self) -> Result<Vec<crate::storage::OutboxRecord>> {
+                TrialLifecycleStorage::list_outbox(&self.inner)
+            }
+
+            fn complete_outbox_effect(
+                &self,
+                request: crate::storage::OutboxEffectCompletion,
+            ) -> Result<()> {
+                TrialLifecycleStorage::complete_outbox_effect(&self.inner, request)
+            }
+
+            fn create_replacement(
+                &self,
+                effect: crate::storage::OutboxEffectKey,
+            ) -> Result<crate::storage::ReplacementOutcome> {
+                TrialLifecycleStorage::create_replacement(&self.inner, effect)
+            }
+
+            fn put_finalized_state(
+                &self,
+                request: crate::storage::FinalizedStateRequest,
+            ) -> Result<()> {
+                TrialLifecycleStorage::put_finalized_state(&self.inner, request)
+            }
+        }
+    };
+}
 
 /// [`MemStorage`], breakable at one stage at a time.
 ///
@@ -1499,6 +1886,10 @@ impl Storage for FaultyStorage {
         self.inner.get_state(scope)
     }
 
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        Some(self)
+    }
+
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.inner.sync(study, cursor)
     }
@@ -1507,6 +1898,28 @@ impl Storage for FaultyStorage {
         self.inner.get_trial(trial)
     }
 }
+
+lifecycle_proxy!(
+    FaultyStorage,
+    reserve | this,
+    request | {
+        if this.breaks(FAULT_CREATE_TRIAL) {
+            Err(Error::Storage("injected: reserve_and_create".into()))
+        } else {
+            TrialLifecycleStorage::reserve_and_create_if_budget(&this.inner, request)
+        }
+    },
+    claim | this,
+    request | {
+        if this.breaks(FAULT_WRITE_PARAMS) {
+            Err(Error::Storage("injected: atomic parameter claim".into()))
+        } else if this.breaks(FAULT_LOST_RACE) {
+            Err(Error::LeaseLost)
+        } else {
+            TrialLifecycleStorage::claim(&this.inner, request)
+        }
+    },
+);
 
 /// [`Random`], breakable at one stage at a time; see [`FaultyStorage`].
 #[derive(Debug)]
@@ -1646,6 +2059,10 @@ impl Storage for FaultOnce {
         self.inner.get_state(scope)
     }
 
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        Some(self)
+    }
+
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.inner.sync(study, cursor)
     }
@@ -1654,6 +2071,21 @@ impl Storage for FaultOnce {
         self.inner.get_trial(trial)
     }
 }
+
+#[cfg(feature = "system")]
+lifecycle_proxy!(
+    FaultOnce,
+    reserve | this,
+    request | {
+        if this.calls.fetch_add(1, Ordering::SeqCst) + 1 == this.fault_at {
+            Err(Error::Storage("injected: the backend went away".into()))
+        } else {
+            TrialLifecycleStorage::reserve_and_create_if_budget(&this.inner, request)
+        }
+    },
+    claim | this,
+    request | { TrialLifecycleStorage::claim(&this.inner, request) },
+);
 
 /// [`MemStorage`] plus counters, to observe how chatty the loop is.
 #[derive(Debug)]
@@ -1727,6 +2159,10 @@ impl Storage for CountingStorage {
         self.inner.get_state(scope)
     }
 
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        Some(self)
+    }
+
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
         self.inner.sync(study, cursor)
@@ -1736,6 +2172,19 @@ impl Storage for CountingStorage {
         self.inner.get_trial(trial)
     }
 }
+
+lifecycle_proxy!(
+    CountingStorage,
+    reserve | this,
+    request | { TrialLifecycleStorage::reserve_and_create_if_budget(&this.inner, request) },
+    claim | this,
+    request | {
+        if !request.params.is_empty() {
+            this.write_params.fetch_add(1, Ordering::SeqCst);
+        }
+        TrialLifecycleStorage::claim(&this.inner, request)
+    },
+);
 
 // =========================================================================
 // Sampler and scheduler state persistence
@@ -2221,7 +2670,8 @@ fn a_fork_mutation_of_a_shape_parameter_is_refused() {
             forked: AtomicBool::new(false),
             mutation,
         }))
-        .budget(Budget::trials(3))
+        .budget(Budget::trials(2))
+        .retry_policy(RetryPolicy::times(1))
         .create(
             StudyConfig::new("fork-shape")
                 .with_seed(5)
@@ -2231,6 +2681,7 @@ fn a_fork_mutation_of_a_shape_parameter_is_refused() {
 
     let err = study
         .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let _ = ctx.suggest_cat("opt", &["adam", "sgd"])?;
             ctx.report(1, &[1.0])?;
             Ok(1.0.into())
         })
@@ -2239,6 +2690,172 @@ fn a_fork_mutation_of_a_shape_parameter_is_refused() {
         matches!(&err, Error::InvalidSpace(message) if message.contains("scalar") && message.contains("shape")),
         "a shape mutation must be refused loudly: {err:?}"
     );
+    let view = study.view().unwrap();
+    assert_eq!(
+        view.running().count(),
+        0,
+        "invalid fork prep cannot strand Running"
+    );
+    let failed = view
+        .failed()
+        .next()
+        .expect("source trial is terminally failed");
+    let retry = view
+        .all()
+        .find(|trial| trial.state == TrialState::Waiting)
+        .expect("the failed source retains its retry intent");
+    assert_eq!(study.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+    assert_eq!(
+        retry.params, failed.params,
+        "retry uses the full context configuration"
+    );
+}
+
+#[test]
+fn sampler_state_failure_terminalizes_and_keeps_the_full_retry_configuration() {
+    let study = Study::builder()
+        .sampler(Arc::new(StateFailsOnceSampler::new()))
+        .budget(Budget::trials(2))
+        .retry_policy(RetryPolicy::times(1))
+        .create(
+            StudyConfig::new("sampler-state-fallback")
+                .with_seed(7)
+                .with_space(one_param_space()),
+        )
+        .unwrap();
+
+    let error = study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            Err(Error::Sampler(
+                "objective failed before finalization".into(),
+            ))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("injected sampler state failure"));
+
+    let view = study.view().unwrap();
+    assert_eq!(
+        view.running().count(),
+        0,
+        "state capture cannot strand Running"
+    );
+    let failed = view.failed().next().expect("source trial is failed");
+    let retry = view
+        .all()
+        .find(|trial| trial.state == TrialState::Waiting)
+        .expect("the durable retry effect created a replacement");
+    assert_eq!(study.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+    assert_eq!(
+        retry.params, failed.params,
+        "retry retained the complete configuration"
+    );
+}
+
+#[test]
+fn scheduler_pause_state_failure_terminalizes_and_keeps_the_retry_intent() {
+    let study = Study::builder()
+        .scheduler(Arc::new(StateFailsOncePauseScheduler::new()))
+        .budget(Budget::trials(2))
+        .retry_policy(RetryPolicy::times(1))
+        .create(
+            StudyConfig::new("scheduler-state-fallback")
+                .with_seed(11)
+                .with_space(one_param_space()),
+        )
+        .unwrap();
+
+    let error = study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            ctx.report(1, &[1.0])?;
+            Ok(1.0.into())
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected scheduler state failure")
+    );
+
+    let view = study.view().unwrap();
+    assert_eq!(
+        view.running().count(),
+        0,
+        "pause-state failure cannot strand Running"
+    );
+    let failed = view.failed().next().expect("paused source is failed");
+    let retry = view
+        .all()
+        .find(|trial| trial.state == TrialState::Waiting)
+        .expect("the pause fallback retained its retry effect");
+    assert_eq!(study.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+    assert_eq!(
+        retry.params, failed.params,
+        "pause retry retained the full configuration"
+    );
+}
+
+#[test]
+fn durable_resume_replay_acknowledges_a_terminal_race_but_direct_resume_does_not() {
+    let storage = Arc::new(MemStorage::new());
+    let study = Study::builder()
+        .storage(storage.clone())
+        .budget(Budget::trials(3))
+        .create(StudyConfig::new("resume-race"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+
+    let target = study.ask().unwrap().unwrap();
+    let target_id = target.meta().id;
+    study.tell_paused(target).unwrap();
+
+    let source = study.ask().unwrap().unwrap();
+    let source_token = source.handoff_token().unwrap();
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(source_token, TerminalOutcome::Complete(vec![1.0])),
+            FinalizationIntent::new().with_effect(OutboxEffectIntent::resume(0, target_id)),
+        )
+        .unwrap();
+
+    // Move the durable source outbox through validation while the target is
+    // still paused. The target is then terminalized before effect application,
+    // reproducing the replay race without timing dependence.
+    for phase in [
+        OutboxPhase::Initial,
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+    ] {
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, phase))
+            .unwrap();
+    }
+    let target_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Paused(target_id),
+            WorkerId::new(9),
+            0,
+        ))
+        .unwrap();
+    lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(target_token, TerminalOutcome::Complete(vec![2.0])),
+            FinalizationIntent::new(),
+        )
+        .unwrap();
+
+    study.recover_finalizations().unwrap();
+    let replayed = lifecycle.get_outbox(key).unwrap().unwrap();
+    assert_eq!(replayed.phase, OutboxPhase::Done);
+    assert_eq!(
+        storage.get_trial(target_id).unwrap().state,
+        TrialState::Complete
+    );
+    // `resuming_a_non_paused_trial_is_refused` separately pins the direct
+    // scheduler-command path: the replay-only race tolerance must not widen
+    // that validation.
 }
 
 // =========================================================================
@@ -2255,6 +2872,10 @@ struct FanWatcher {
 }
 
 impl Scheduler for FanWatcher {
+    fn fan_report_mode(&self) -> crate::scheduler::FanReportMode {
+        crate::scheduler::FanReportMode::AlignedAggregate
+    }
+
     fn on_report(
         &self,
         _study: &StudyView,
@@ -2302,5 +2923,354 @@ fn a_scheduler_reads_the_finishing_trials_fan_at_trial_end() {
     assert!(
         seen.iter().all(|&k| k == 3),
         "each finishing trial carried its 3-seed fan through the seam: {seen:?}"
+    );
+}
+
+#[derive(Debug)]
+struct DefaultFanMode;
+
+impl Scheduler for DefaultFanMode {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Continue)
+    }
+}
+
+#[test]
+fn a_custom_scheduler_must_opt_in_before_a_fan_study_is_created() {
+    use crate::seed_protocol::SeedProtocol;
+
+    let storage = Arc::new(MemStorage::new());
+    let result = Study::builder()
+        .storage(storage.clone())
+        .scheduler(Arc::new(DefaultFanMode))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("fan-rejected"));
+    assert!(matches!(result, Err(Error::Unsupported(_))));
+    assert_eq!(
+        storage.study_count().unwrap(),
+        0,
+        "configuration rejection must precede durable study creation"
+    );
+}
+
+#[test]
+fn patient_preserves_both_positive_and_rejected_fan_capabilities() {
+    use crate::scheduler::Patient;
+    use crate::seed_protocol::SeedProtocol;
+
+    let rejected_storage = Arc::new(MemStorage::new());
+    let rejected = Study::builder()
+        .storage(rejected_storage.clone())
+        .scheduler(Arc::new(Patient::new(1, Arc::new(DefaultFanMode))))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("patient-fan-rejected"));
+    assert!(matches!(rejected, Err(Error::Unsupported(_))));
+    assert_eq!(rejected_storage.study_count().unwrap(), 0);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let scheduler = Patient::new(
+        0,
+        Arc::new(AggregateFanPruner {
+            seen: Arc::clone(&seen),
+        }),
+    );
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(scheduler))
+        .budget(Budget::trials(1))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("patient-fan-aligned"))
+        .unwrap();
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.report(1, &[0.5])?;
+            ctx.report(2, &[1.0])?;
+            Ok(1.0.into())
+        })
+        .unwrap();
+
+    assert_eq!(&*seen.lock().unwrap(), &[(1, vec![0.5]), (2, vec![1.0])]);
+    assert_eq!(
+        study.view().unwrap().all().next().unwrap().state,
+        TrialState::Pruned
+    );
+}
+
+#[derive(Debug)]
+struct AggregateFanPruner {
+    seen: FanReports,
+}
+
+type FanReports = Arc<Mutex<Vec<(u64, Vec<f64>)>>>;
+
+impl Scheduler for AggregateFanPruner {
+    fn fan_report_mode(&self) -> crate::scheduler::FanReportMode {
+        crate::scheduler::FanReportMode::AlignedAggregate
+    }
+
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        step: u64,
+        values: &[f64],
+    ) -> Result<Decision> {
+        self.seen.lock().unwrap().push((step, values.to_vec()));
+        Ok(if step == 2 {
+            Decision::Prune
+        } else {
+            Decision::Continue
+        })
+    }
+}
+
+#[test]
+fn aligned_fan_reports_are_aggregated_and_one_decision_prunes_the_whole_fan() {
+    use crate::seed_protocol::SeedProtocol;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = AtomicUsize::new(0);
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(AggregateFanPruner {
+            seen: Arc::clone(&seen),
+        }))
+        .budget(Budget::trials(1))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .create(StudyConfig::new("fan-aggregate"))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let replicate = f64::from(u32::try_from(calls.fetch_add(1, Ordering::SeqCst)).unwrap());
+            ctx.report(1, &[replicate])?;
+            ctx.report(2, &[replicate * 2.0])?;
+            Ok(replicate.into())
+        })
+        .unwrap();
+
+    assert_eq!(&*seen.lock().unwrap(), &[(1, vec![1.0]), (2, vec![2.0])]);
+    let view = study.view().unwrap();
+    let trial = view.all().next().unwrap();
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(trial.objective_value(), Some(&[2.0][..]));
+    assert_eq!(study.trial_fan(trial.id).unwrap().unwrap().tune.len(), 3);
+}
+
+#[test]
+fn a_cut_short_pruned_fan_still_consumes_the_durable_fidelity_budget() {
+    use crate::seed_protocol::SeedProtocol;
+
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(3).with_fidelity_units(3))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("pruned-fan-fidelity"))
+        .unwrap();
+
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            ctx.report(2, &[1.0])?;
+            Err(Error::TrialPruned)
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    assert_eq!(view.len(), 2, "two 2-unit fans spend a 3-unit budget");
+    for trial in view.all() {
+        assert_eq!(trial.state, TrialState::Pruned);
+        assert_eq!(trial.intermediates, vec![(2, Vec::<f64>::new())]);
+        assert_eq!(
+            trial.objective_value(),
+            None,
+            "the fidelity marker is not a fabricated objective"
+        );
+    }
+}
+
+/// Every core built-in traverses the real two-seed aligned-report path. This
+/// complements the declaration catalog: adding a built-in mode without a
+/// composable Study execution now fails here.
+#[test]
+fn every_core_builtin_executes_an_aligned_two_seed_report() {
+    use crate::scheduler::{
+        AshaPruner, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler, Pbt, WilcoxonPruner,
+    };
+    use crate::seed_protocol::SeedProtocol;
+
+    let schedulers: Vec<(&str, Arc<dyn Scheduler>)> = vec![
+        ("nop", Arc::new(NopScheduler::new())),
+        ("asha", Arc::new(AshaPruner::new(10, 90, 3).unwrap())),
+        (
+            "hyperband",
+            Arc::new(HyperbandPruner::new(10, 90, 3).unwrap()),
+        ),
+        ("median", Arc::new(MedianPruner::new())),
+        ("wilcoxon", Arc::new(WilcoxonPruner::new())),
+        ("freeze-thaw", Arc::new(FreezeThaw::new(100).unwrap())),
+        ("pbt", Arc::new(Pbt::new(100).unwrap())),
+    ];
+
+    for (name, scheduler) in schedulers {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .scheduler(scheduler)
+            .budget(Budget::trials(1))
+            .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+            .create(StudyConfig::new(format!("fan-{name}")))
+            .unwrap_or_else(|error| panic!("{name} rejected fan creation: {error}"));
+        study
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                ctx.report(1, &[2.0])?;
+                Ok(2.0.into())
+            })
+            .unwrap_or_else(|error| panic!("{name} failed fan execution: {error}"));
+        let view = study.view().unwrap();
+        let trial = view.all().next().unwrap();
+        assert_eq!(trial.state, TrialState::Complete, "{name}");
+        assert_eq!(
+            trial.intermediates,
+            vec![(1, vec![2.0]), (2, vec![2.0])],
+            "{name}: aligned report plus total fan-fidelity charge"
+        );
+        assert_eq!(
+            study.trial_fan(trial.id).unwrap().unwrap().tune.len(),
+            2,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn misaligned_fan_steps_fail_loudly() {
+    use crate::seed_protocol::SeedProtocol;
+
+    let calls = AtomicUsize::new(0);
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(1))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("fan-misaligned"))
+        .unwrap();
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            let replicate = calls.fetch_add(1, Ordering::SeqCst);
+            ctx.report(u64::try_from(replicate + 1).unwrap(), &[1.0])?;
+            Ok(1.0.into())
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let trial = view.all().next().unwrap();
+    assert_eq!(trial.state, TrialState::Failed);
+    assert!(
+        trial
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("same resource steps"))
+    );
+}
+
+/// A whole optimize run emits the lifecycle measurements, with honest outcomes.
+///
+/// The metric *shape* is pinned in `telemetry`'s own tests; what those cannot
+/// show is that any code path ever emits one. A metric nothing records is a
+/// dashboard that stays at zero and is read as "healthy".
+#[test]
+fn an_optimize_run_records_its_claim_and_outbox_measurements() {
+    use crate::telemetry::{METRICS_TARGET, Metric};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    #[derive(Debug, Default)]
+    struct Seen {
+        metrics: StdArc<StdMutex<Vec<(String, String)>>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Row {
+        metric: String,
+        outcome: String,
+    }
+
+    impl tracing::field::Visit for Row {
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "metric" => self.metric = value.to_owned(),
+                "outcome" => self.outcome = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Seen {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == METRICS_TARGET
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut row = Row::default();
+            event.record(&mut row);
+            self.metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((row.metric, row.outcome));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let seen = Seen::default();
+    let rows = StdArc::clone(&seen.metrics);
+    tracing::subscriber::with_default(seen, || {
+        let study = Study::builder()
+            .budget(Budget::trials(3))
+            .create(StudyConfig::new("measured"))
+            .unwrap();
+        study
+            .optimize(|_ctx: &mut TrialCtx<'_>| Ok(1.0.into()))
+            .unwrap();
+    });
+
+    let rows = rows.lock().unwrap();
+    let claims: Vec<&(String, String)> = rows
+        .iter()
+        .filter(|(metric, _)| metric == Metric::ClaimLatency.name())
+        .collect();
+    assert_eq!(
+        claims.len(),
+        3,
+        "one measurement per claimed trial: {rows:?}"
+    );
+    assert!(
+        claims.iter().all(|(_, outcome)| outcome == "ok"),
+        "a healthy run claims cleanly: {claims:?}"
+    );
+
+    let lag: Vec<&(String, String)> = rows
+        .iter()
+        .filter(|(metric, _)| metric == Metric::OutboxLag.name())
+        .collect();
+    assert_eq!(lag.len(), 3, "one drain per finalized trial: {rows:?}");
+    assert!(
+        lag.iter().all(|(_, outcome)| outcome == "ok"),
+        "nothing was left behind by a previous process: {lag:?}"
     );
 }

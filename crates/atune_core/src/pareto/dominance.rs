@@ -95,6 +95,12 @@ pub fn dominates(a: &[f64], b: &[f64], directions: &[Direction]) -> bool {
 /// ([`is_feasible`], [`total_violation`]); a `NaN` constraint counts as
 /// infinitely violated, so it can never look satisfied.
 ///
+/// Objective comparability is checked before any constraint branch. A `NaN` or
+/// wrong-arity objective therefore never wins by being feasible or by having a
+/// smaller violation. If both points declare constraint vectors with different
+/// widths, neither direction is comparable: this pure relation has no study
+/// schema from which to infer what a missing dimension means.
+///
 /// # A solution that declared no constraints
 ///
 /// In a study where constraints are in play, a solution that recorded **none**
@@ -122,6 +128,27 @@ pub fn dominates(a: &[f64], b: &[f64], directions: &[Direction]) -> bool {
 /// ```
 #[must_use]
 pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction]) -> bool {
+    // Keep the constrained relation's objective gate identical to the plain
+    // relation. In particular, do this before feasibility or violation: a
+    // malformed objective must never win one of those branches.
+    if directions.is_empty() {
+        return false;
+    }
+    if !is_comparable(a.values, directions) {
+        return false;
+    }
+    if !is_comparable(b.values, directions) {
+        return true;
+    }
+
+    // A pure relation cannot safely align or sum vectors of different widths.
+    // The persisted study schema will own that invariant in a later slice.
+    if let (Some(ca), Some(cb)) = (a.constraints, b.constraints)
+        && ca.len() != cb.len()
+    {
+        return false;
+    }
+
     match (a.constraints, b.constraints) {
         (None, None) => dominates(a.values, b.values, directions),
         (Some(_), None) => true,

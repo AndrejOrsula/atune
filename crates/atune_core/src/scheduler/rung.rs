@@ -263,6 +263,13 @@ pub fn is_promotable(
     direction: Direction,
     reduction_factor: u32,
 ) -> bool {
+    // This helper is public and can be called without first constructing a
+    // `RungLadder`. Refuse the invalid schedule before the division below;
+    // callers that need a typed configuration error should use
+    // `RungLadder::new`, while this predicate remains total for direct inputs.
+    if reduction_factor < MIN_REDUCTION_FACTOR {
+        return false;
+    }
     if candidate.is_nan() {
         return false;
     }
@@ -460,6 +467,7 @@ mod tests {
         assert!(RungLadder::new(0, 10, 3).is_err(), "rung at step 0");
         assert!(RungLadder::new(10, 5, 3).is_err(), "max below min");
         assert!(RungLadder::new(1, 10, 1).is_err(), "reduction factor 1");
+        assert!(RungLadder::new(1, 10, 0).is_err(), "reduction factor 0");
     }
 
     #[test]
@@ -535,6 +543,11 @@ mod tests {
             Direction::Minimize,
             3
         ));
+    }
+
+    #[test]
+    fn a_direct_zero_reduction_factor_is_rejected_without_panicking() {
+        assert!(!is_promotable(&[1.0, 2.0], 1.0, Direction::Minimize, 0));
     }
 
     // ---- rung recovery from the view ---------------------------------------

@@ -23,15 +23,26 @@
 # Emitted verbatim at the top of the stub, in this order.
 imports = [
   "from collections.abc import Callable, Sequence",
+  "from enum import Enum",
   "from types import ModuleType",
-  "from typing import Any, TypeVar",
+  "from typing import Any, TypeAlias, TypeVar",
   "",
+  "import datetime",
   "import numpy.typing",
 ]
 # Emitted after the imports. `_T` makes `suggest_categorical` return the very
 # object the caller passed in, which is what the binding does (it stores the
 # `str(x)` label and hands back `choices[index]`) and what an `Any` would hide.
-prelude = ["_T = TypeVar(\"_T\")"]
+prelude = [
+  "_T = TypeVar(\"_T\")",
+  "JSONValue: TypeAlias = None | bool | int | float | str | list[\"JSONValue\"] | dict[str, \"JSONValue\"]",
+]
+
+# Module-level constants. `returns`-style annotation only: the *value* is never
+# rendered into the stub, so a release bump is not a stub diff. `atune.__version__`
+# comes from `env!("CARGO_PKG_VERSION")`, so it cannot drift from the wheel.
+[constants]
+"atune.__version__" = "str"
 
 # Module members that are themselves modules. `ModuleType` is honest about what
 # they are; their *contents* are annotated under `[symbols]` below but cannot be
@@ -51,12 +62,28 @@ returns = "Study"
 # single-file package stub cannot name (the same limitation the banner records),
 # so the annotation is `Any` **by decision recorded here** rather than by the
 # generator degrading an unannotated symbol — which it never does.
-params = { direction = "str | Sequence[str] | None", sampler = "Any", scheduler = "Any", storage = "str | None", seed = "int", name = "str", metric_names = "Sequence[str] | None", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float" }
+params = { direction = "str | Sequence[str] | None", sampler = "Any", scheduler = "Any", pruner = "Any", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float" }
+
+# The reopen half of one-study-per-storage-spec. `sampler`/`scheduler` are `Any`
+# for the same reason `create_study`'s are; the recorded knobs (`direction`,
+# `seed`, `metric_names`, the multi-seed group) are deliberately absent from the
+# signature, because they come back out of storage.
+[symbols."atune.load_study"]
+returns = "Study"
+params = { storage = "str", name = "str | None", study_name = "str | None", sampler = "Any", scheduler = "Any", pruner = "Any" }
 
 # --- atune.Study -----------------------------------------------------------
 
 [symbols."atune.Study.ask"]
 returns = "Trial"
+
+# `None` for the same situations `best_trial` answers `None` for: no completed
+# trial, or a multi-objective study.
+[symbols."atune.Study.best_params"]
+returns = "dict[str, float | int | bool | str] | None"
+
+[symbols."atune.Study.best_value"]
+returns = "float | None"
 
 [symbols."atune.Study.best_trial"]
 returns = "FrozenTrial | None"
@@ -64,12 +91,27 @@ returns = "FrozenTrial | None"
 [symbols."atune.Study.best_trials"]
 returns = "list[FrozenTrial]"
 
+[symbols."atune.Study.enqueue"]
+returns = "None"
+params = { params = "dict[str, float | int | bool | str]" }
+
 [symbols."atune.Study.lineage"]
 returns = "list[LineageNode]"
 
+# The run loop. `n_trials=None` means "until something else stops the study";
+# `timeout` is seconds, as Optuna's is; `catch` is a sequence of exception
+# *types* (validated, so a non-type raises); a callback is Optuna's
+# `callback(study, frozen_trial)`, which is why the annotation names both
+# classes. The positional order is Optuna's — `optimize(f, 100, 600)` means the
+# same thing in both libraries.
 [symbols."atune.Study.optimize"]
 returns = "None"
-params = { objective = "Callable[[Trial], float | Sequence[float]]", n_trials = "int", n_jobs = "int" }
+params = { objective = "Callable[[Trial], float | Sequence[float]]", n_trials = "int | None", timeout = "float | None", n_jobs = "int", catch = "Sequence[type[BaseException]] | None", callbacks = "Sequence[Callable[[Study, FrozenTrial], None]] | None" }
+
+# The cooperative stop, callable from an objective or a callback. Outside a run
+# it does nothing, so there is nothing for it to return or raise.
+[symbols."atune.Study.stop"]
+returns = "None"
 
 [symbols."atune.Study.param_importance"]
 returns = "dict[str, float]"
@@ -84,10 +126,42 @@ params = { objective = "Callable[[Trial], float | Sequence[float]]", top_k = "in
 
 [symbols."atune.Study.tell"]
 returns = "None"
-params = { trial = "Trial", values = "float | Sequence[float] | None", state = "str | None" }
+params = { trial = "Trial", values = "float | Sequence[float] | None", state = "str | TrialState | None" }
 
 [symbols."atune.Study.trials"]
 returns = "list[FrozenTrial]"
+
+[symbols."atune.Study.user_attrs"]
+returns = "dict[str, JSONValue]"
+
+[symbols."atune.Study.set_user_attr"]
+returns = "None"
+params = { key = "str", value = "JSONValue" }
+
+# The filtered read `trials` cannot be, because a property takes no arguments.
+# `states` holds the same lowercase labels `FrozenTrial.state` returns; an
+# unknown one raises rather than matching nothing. `TrialState` members are
+# accepted because each one *is* its label — the enum subclasses `str` — and the
+# annotation says so rather than leaving the Optuna spelling to type-check by
+# accident.
+[symbols."atune.Study.get_trials"]
+returns = "list[FrozenTrial]"
+params = { states = "Sequence[str | TrialState] | None" }
+
+[symbols."atune.Study.name"]
+returns = "str"
+
+# `StudyDirection` members, one per objective. Each *is* the lowercase label
+# `create_study` accepts, because the enum subclasses `str`.
+[symbols."atune.Study.directions"]
+returns = "list[StudyDirection]"
+
+# Raises for a multi-objective study, so the annotation has no `None` arm.
+[symbols."atune.Study.direction"]
+returns = "StudyDirection"
+
+[symbols."atune.Study.metric_names"]
+returns = "list[str] | None"
 
 # One numpy array per column, all of equal length. numpy is a hard runtime
 # dependency of the wheel (`pyproject.toml`), so naming its types costs a type
@@ -96,6 +170,21 @@ returns = "list[FrozenTrial]"
 returns = "dict[str, numpy.typing.NDArray[Any]]"
 
 # --- atune.Trial -----------------------------------------------------------
+
+[symbols."atune.Trial.number"]
+returns = "int"
+
+# The same shape `FrozenTrial.params` has, because it is the same dict resolved
+# by the same helper — only mid-trial, so it holds what has been suggested so far.
+[symbols."atune.Trial.params"]
+returns = "dict[str, float | int | bool | str]"
+
+[symbols."atune.Trial.user_attrs"]
+returns = "dict[str, JSONValue]"
+
+[symbols."atune.Trial.set_user_attr"]
+returns = "None"
+params = { key = "str", value = "JSONValue" }
 
 [symbols."atune.Trial.parent_checkpoint"]
 returns = "str | None"
@@ -122,6 +211,11 @@ returns = "int"
 params = { stream = "str" }
 
 [symbols."atune.Trial.should_stop"]
+returns = "bool"
+
+# Optuna's name for `should_stop`, accepted so a migrated objective needs no edit
+# Same method, same answer.
+[symbols."atune.Trial.should_prune"]
 returns = "bool"
 
 [symbols."atune.Trial.suggest_bool"]
@@ -152,14 +246,46 @@ returns = "str | None"
 [symbols."atune.FrozenTrial.intermediates"]
 returns = "list[tuple[int, float]] | list[tuple[int, list[float]]]"
 
+# The same data as `intermediates`, keyed by step. The value is a `list[float]`
+# for a multi-objective trial, exactly as the list's is — the shape is chosen once
+# per trial, so the dict is one of these two and never a mixture.
+[symbols."atune.FrozenTrial.intermediate_values"]
+returns = "dict[int, float] | dict[int, list[float]]"
+
+[symbols."atune.FrozenTrial.last_step"]
+returns = "int | None"
+
+# Real `datetime` objects, timezone-aware in UTC. `datetime.datetime` and
+# `datetime.timedelta` rather than a bare `datetime`, because the stub imports the
+# module (`import datetime`) instead of its members.
+[symbols."atune.FrozenTrial.datetime_start"]
+returns = "datetime.datetime | None"
+
+[symbols."atune.FrozenTrial.datetime_complete"]
+returns = "datetime.datetime | None"
+
+[symbols."atune.FrozenTrial.duration"]
+returns = "datetime.timedelta | None"
+
+# atune's own description shape, not Optuna's `BaseDistribution` objects: a
+# `"kind"` naming the shape plus the bounds or choices it carries. The docstring
+# is where the shape is specified.
+[symbols."atune.FrozenTrial.distributions"]
+returns = "dict[str, dict[str, Any]]"
+
 [symbols."atune.FrozenTrial.number"]
 returns = "int"
 
 [symbols."atune.FrozenTrial.params"]
 returns = "dict[str, float | int | bool | str]"
 
+[symbols."atune.FrozenTrial.user_attrs"]
+returns = "dict[str, JSONValue]"
+
+# A `TrialState` member, which *is* the lowercase label this accessor has always
+# returned — so `trial.state == "complete"` still type-checks and still holds.
 [symbols."atune.FrozenTrial.state"]
-returns = "str"
+returns = "TrialState"
 
 [symbols."atune.FrozenTrial.value"]
 returns = "float | None"
@@ -205,22 +331,32 @@ returns = "float | None"
 # ---------------------------------------------------------------------------
 # atune.samplers
 #
-# Checked on every run, not rendered: see the banner in `atune.pyi`. `seed` is
-# accepted for Optuna familiarity and ignored — determinism is the *study* seed
-# and the docstrings pyo3 lifts from the `///` comments say so.
+# Checked on every run, not rendered: see the banner in `atune.pyi`. `Random`'s
+# and `Tpe`'s `seed` keeps its `int | None` annotation because the keyword is
+# still *in* the signature — but passing it raises because determinism is
+# the *study* seed, and a keyword that was accepted and ignored made
+# every `TPESampler(seed=7)` line quietly mean something else. The docstrings
+# pyo3 lifts from the `///` comments say so.
 # ---------------------------------------------------------------------------
 
 [symbols."atune.samplers.CmaEs"]
 returns = "Sampler"
-params = { initial_sigma = "float", population_size = "int | None" }
+params = { sigma0 = "float", popsize = "int | None" }
 
 [symbols."atune.samplers.Dehb"]
 returns = "Sampler"
 params = { min_fidelity = "int", max_fidelity = "int", eta = "int", mutation_factor = "float", crossover_prob = "float" }
 
+# The one sampler that takes a space: a grid cannot be enumerated before it is
+# known. Each axis is a categorical over the values given, so the choices are as
+# heterogeneous as `suggest_categorical`'s.
+[symbols."atune.samplers.Grid"]
+returns = "Sampler"
+params = { search_space = "dict[str, Sequence[Any]]" }
+
 [symbols."atune.samplers.Nsga2"]
 returns = "Sampler"
-params = { population_size = "int", crossover_eta = "float", mutation_eta = "float", swapping_prob = "float", mutation_rate = "float | None" }
+params = { population_size = "int", crossover_eta = "float", mutation_eta = "float", swapping_prob = "float", mutation_prob = "float | None" }
 
 [symbols."atune.samplers.Qmc"]
 returns = "Sampler"
@@ -247,7 +383,7 @@ params = { min_resource = "int", max_resource = "int", reduction_factor = "int" 
 
 [symbols."atune.schedulers.Median"]
 returns = "Scheduler"
-params = { percentile = "float | None", n_startup_trials = "int", n_warmup_steps = "int", min_trials = "int", variance_aware = "bool", kappa = "float" }
+params = { percentile = "float | None", n_startup_trials = "int", n_warmup_steps = "int", n_min_trials = "int", variance_aware = "bool", kappa = "float" }
 
 [symbols."atune.schedulers.Patient"]
 returns = "Scheduler"
@@ -259,7 +395,7 @@ params = { interval = "int", bottom_fraction = "float", top_fraction = "float", 
 
 [symbols."atune.schedulers.Percentile"]
 returns = "Scheduler"
-params = { percentile = "float", n_startup_trials = "int", n_warmup_steps = "int", min_trials = "int", variance_aware = "bool", kappa = "float" }
+params = { percentile = "float", n_startup_trials = "int", n_warmup_steps = "int", n_min_trials = "int", variance_aware = "bool", kappa = "float" }
 
 [symbols."atune.schedulers.Wilcoxon"]
 returns = "Scheduler"

@@ -59,7 +59,9 @@ def test_example_runs(name: str) -> None:
         pytest.fail(f"{name} raised {error!r}\nlast output:\n{tail}")
 
     printed = buffer.getvalue()
-    assert printed.strip(), f"{name} printed nothing; an example with no output is not a guide"
+    assert (
+        printed.strip()
+    ), f"{name} printed nothing; an example with no output is not a guide"
 
 
 def test_atune_is_the_built_module() -> None:
@@ -78,4 +80,6 @@ def test_atune_is_the_built_module() -> None:
     # `import atune.samplers` used to raise while
     # `atune.samplers.Tpe` worked.
     assert importlib.import_module("atune.samplers") is sys.modules["atune.samplers"]
-    assert importlib.import_module("atune.schedulers") is sys.modules["atune.schedulers"]
+    assert (
+        importlib.import_module("atune.schedulers") is sys.modules["atune.schedulers"]
+    )

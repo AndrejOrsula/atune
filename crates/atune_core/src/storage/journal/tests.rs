@@ -14,11 +14,22 @@
     reason = "tests may panic and compare exact constants"
 )]
 
+use super::lock::FileLock;
+use super::log::Log;
+use super::record::{Op, OpRecord};
 use super::{Durability, FailedOver, JournalOptions, JournalStorage};
 use crate::clock::{Clock, ManualClock};
-use crate::id::WorkerId;
+use crate::id::{TrialId, TrialNumber, WorkerId};
 use crate::space::{Assignment, Distribution, ParamValue};
-use crate::storage::{Cursor, Scope, StateBlob, Storage};
+use crate::storage::lifecycle::{
+    ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, RenewRequest,
+    ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+};
+use crate::storage::{
+    Cursor, FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffect,
+    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPhase, ReplacementSpec,
+    Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
+};
 use crate::study::{Direction, StudyConfig};
 use crate::trial::{TrialState, TrialTemplate};
 use std::path::{Path, PathBuf};
@@ -150,6 +161,29 @@ fn journal_with(
     (storage, dir)
 }
 
+/// Captures every entry below `root`, including side-file contents.
+fn directory_snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn visit(root: &Path, directory: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                entries.push((relative, None));
+                visit(root, &path, entries);
+            } else {
+                entries.push((relative, Some(std::fs::read(path).unwrap())));
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
 // =========================================================================
 // the inherited conformance suite — the acceptance test
 // =========================================================================
@@ -179,6 +213,9 @@ mod conformance {
     }
 
     crate::storage_conformance_tests!(fresh);
+    crate::lifecycle_conformance_tests!(fresh);
+    crate::lifecycle_state_conformance_tests!(fresh);
+    crate::outbox_conformance_tests!(fresh);
 }
 
 #[test]
@@ -222,6 +259,49 @@ fn the_conformance_factories_leave_at_most_one_directory_behind() {
     assert_eq!(
         count, 1,
         "one conformance root per process, not one per call"
+    );
+}
+
+#[test]
+fn study_catalog_is_opted_in_and_replays_identity_queries() {
+    let dir = temp_dir("catalog");
+    let path = dir.join("study.jsonl");
+    let storage = JournalStorage::open(&path).unwrap();
+    let catalog = storage
+        .study_catalog()
+        .expect("journal must opt into StudyCatalog");
+
+    assert_eq!(
+        catalog
+            .create_if_empty(StudyConfig::new("catalog").with_seed(7))
+            .unwrap(),
+        StudyCreateOutcome::Created(crate::id::StudyId::new(0))
+    );
+    storage.create_study(StudyConfig::new("duplicate")).unwrap();
+    storage.create_study(StudyConfig::new("duplicate")).unwrap();
+
+    assert_eq!(
+        catalog.list_studies().unwrap(),
+        vec![
+            StudySummary::new(crate::id::StudyId::new(0), "catalog"),
+            StudySummary::new(crate::id::StudyId::new(1), "duplicate"),
+            StudySummary::new(crate::id::StudyId::new(2), "duplicate"),
+        ]
+    );
+    assert_eq!(
+        catalog.find_by_name("duplicate").unwrap(),
+        StudyLoadOutcome::Conflict
+    );
+
+    drop(storage);
+    let resumed = JournalStorage::open(&path).unwrap();
+    assert_eq!(
+        resumed.study_catalog().unwrap().list_studies().unwrap(),
+        vec![
+            StudySummary::new(crate::id::StudyId::new(0), "catalog"),
+            StudySummary::new(crate::id::StudyId::new(1), "duplicate"),
+            StudySummary::new(crate::id::StudyId::new(2), "duplicate"),
+        ]
     );
 }
 
@@ -276,6 +356,431 @@ fn a_dropped_journal_reopens_to_the_same_state() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one recovery test covers replay, snapshots, arity fencing, and stale tokens"
+)]
+fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
+    let dir = temp_dir("lifecycle-replay");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let options = || {
+        JournalOptions::new()
+            .worker(WorkerId::new(7))
+            .clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .snapshot_every(Some(1))
+    };
+
+    let (study, trial, first, before_reopen) = {
+        let storage = JournalStorage::with_options(&path, options()).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("lifecycle-replay"))
+            .unwrap();
+        let reservation = match storage
+            .trial_lifecycle()
+            .unwrap()
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("reservation should fit"),
+        };
+        let trial = reservation.trial_id();
+        let scope = Scope::Trial(trial);
+        let first = storage
+            .trial_lifecycle()
+            .unwrap()
+            .claim(
+                ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new(11),
+                    101,
+                )
+                .with_state(
+                    scope.clone(),
+                    StateBlob::new("claim", 1, serde_json::json!({"step": 1})),
+                ),
+            )
+            .unwrap();
+        let renewed = storage
+            .trial_lifecycle()
+            .unwrap()
+            .renew(RenewRequest::new(first, 202))
+            .unwrap();
+        assert_eq!(renewed.heartbeat_seq(), 2);
+        let constraint_scope = crate::pareto::constraint::constraint_scope(study, trial);
+        storage
+            .trial_lifecycle()
+            .unwrap()
+            .fenced_mutate(FencedMutationRequest::new(
+                first,
+                FencedMutation::PutConstraints {
+                    scope: constraint_scope,
+                    blob: StateBlob::new(
+                        "atune.constraints",
+                        1,
+                        serde_json::json!({"values": [0.1, -0.2]}),
+                    ),
+                    arity: 2,
+                },
+            ))
+            .unwrap();
+        storage.snapshot().unwrap();
+        let before_reopen = storage.ops().unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .any(|line| line.contains("lifecycle-claim"))
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .any(|line| line.contains("put-constraints"))
+        );
+        (study, trial, first, before_reopen)
+    };
+
+    let resumed = JournalStorage::with_options(&path, options()).unwrap();
+    assert_eq!(resumed.ops().unwrap(), before_reopen);
+    let observed = resumed.trial_lifecycle().unwrap().observe(trial).unwrap();
+    assert_eq!(observed.owner(), Some(WorkerId::new(11)));
+    assert_eq!(observed.epoch(), first.epoch());
+    assert_eq!(observed.heartbeat_millis(), Some(202));
+    assert_eq!(observed.heartbeat_seq(), 2);
+    assert_eq!(
+        resumed
+            .get_state(Scope::Trial(trial))
+            .unwrap()
+            .unwrap()
+            .data,
+        serde_json::json!({"step": 1})
+    );
+    let constraint_scope = crate::pareto::constraint::constraint_scope(study, trial);
+    assert_eq!(
+        resumed
+            .get_state(constraint_scope.clone())
+            .unwrap()
+            .unwrap()
+            .data,
+        serde_json::json!({"values": [0.1, -0.2]})
+    );
+    assert!(matches!(
+        resumed
+            .trial_lifecycle()
+            .unwrap()
+            .fenced_mutate(FencedMutationRequest::new(
+                first,
+                FencedMutation::PutConstraints {
+                    scope: constraint_scope.clone(),
+                    blob: StateBlob::new(
+                        "atune.constraints",
+                        1,
+                        serde_json::json!({"values": [0.3, 0.4, 0.5]}),
+                    ),
+                    arity: 3,
+                },
+            )),
+        Err(crate::error::Error::Conflict(_))
+    ));
+    assert!(matches!(
+        resumed
+            .trial_lifecycle()
+            .unwrap()
+            .fenced_mutate(FencedMutationRequest::new(
+                first,
+                FencedMutation::PutState {
+                    scope: constraint_scope.clone(),
+                    blob: StateBlob::new("bypass", 1, serde_json::json!({"values": [9.0, 9.0]}),),
+                },
+            )),
+        Err(crate::error::Error::Conflict(_))
+    ));
+
+    resumed
+        .trial_lifecycle()
+        .unwrap()
+        .fenced_mutate(FencedMutationRequest::new(first, FencedMutation::Pause))
+        .unwrap();
+    let second = resumed
+        .trial_lifecycle()
+        .unwrap()
+        .claim(ClaimRequest::new(
+            ClaimTarget::Paused(trial),
+            WorkerId::new(12),
+            303,
+        ))
+        .unwrap();
+    assert!(second.epoch() > first.epoch());
+    let before_stale = resumed.ops().unwrap();
+    assert!(matches!(
+        resumed
+            .trial_lifecycle()
+            .unwrap()
+            .renew(RenewRequest::new(first, 404)),
+        Err(crate::error::Error::LeaseLost)
+    ));
+    assert!(matches!(
+        resumed
+            .trial_lifecycle()
+            .unwrap()
+            .fenced_mutate(FencedMutationRequest::new(
+                first,
+                FencedMutation::Report {
+                    step: 1,
+                    values: vec![0.5],
+                },
+            )),
+        Err(crate::error::Error::LeaseLost)
+    ));
+    assert!(matches!(
+        resumed
+            .trial_lifecycle()
+            .unwrap()
+            .terminal(TerminalRequest::new(
+                first,
+                TerminalOutcome::Complete(vec![0.5]),
+            )),
+        Err(crate::error::Error::LeaseLost)
+    ));
+    assert_eq!(resumed.ops().unwrap(), before_stale);
+    assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Running);
+    assert_eq!(
+        resumed
+            .trial_lifecycle()
+            .unwrap()
+            .observe(trial)
+            .unwrap()
+            .owner(),
+        Some(WorkerId::new(12))
+    );
+
+    // Keep the study live through a second reopen: the current metadata, not
+    // the stale token, is what the snapshot/log pair must reconstruct.
+    resumed.snapshot().unwrap();
+    drop(resumed);
+    let reopened = JournalStorage::with_options(&path, options()).unwrap();
+    let final_observation = reopened.trial_lifecycle().unwrap().observe(trial).unwrap();
+    assert_eq!(final_observation.owner(), Some(WorkerId::new(12)));
+    assert_eq!(final_observation.epoch(), second.epoch());
+    assert_eq!(final_observation.heartbeat_seq(), 3);
+    assert_eq!(
+        reopened.get_state(constraint_scope).unwrap().unwrap().data,
+        serde_json::json!({"values": [0.1, -0.2]})
+    );
+    assert_eq!(
+        reopened.study_config(study).unwrap().name(),
+        "lifecycle-replay"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end replay scenario pins every ordered outbox phase"
+)]
+fn outbox_replay_preserves_phases_effects_and_finalized_state() {
+    let dir = temp_dir("outbox-replay");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(20_000));
+    let options = || {
+        JournalOptions::new()
+            .worker(WorkerId::new(7))
+            .clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .snapshot_every(Some(1))
+    };
+
+    let (study, trial, key, replacement) = {
+        let storage = JournalStorage::with_options(&path, options()).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("outbox-replay"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(2)))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("reservation should fit"),
+        };
+        let trial = reservation.trial_id();
+        let token = lifecycle
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(3),
+                1,
+            ))
+            .unwrap();
+        let replacement_intent = OutboxEffectIntent::replacement(
+            9,
+            ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
+        );
+        let initial_sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
+        let initial_scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 2}));
+        let key = lifecycle
+            .terminal_with_intent(
+                TerminalRequest::new(token, TerminalOutcome::Failed("boom".into())),
+                FinalizationIntent::new()
+                    .with_sampler_state(initial_sampler)
+                    .with_scheduler_state(initial_scheduler)
+                    .with_effect(replacement_intent),
+            )
+            .unwrap();
+
+        let replacement = lifecycle
+            .create_replacement(OutboxEffectKey::new(key, 9))
+            .unwrap();
+        let replacement = match replacement {
+            crate::storage::ReplacementOutcome::Created(reservation) => reservation.trial_id(),
+            other => panic!("unexpected replacement outcome: {other:?}"),
+        };
+        assert_eq!(
+            lifecycle.get_outbox(key).unwrap().unwrap().phase,
+            OutboxPhase::Initial
+        );
+
+        let sampler = StateBlob::new("sampler", 2, serde_json::json!({"generation": 2}));
+        assert_eq!(
+            lifecycle
+                .advance_outbox(
+                    OutboxAdvanceRequest::new(key, OutboxPhase::Initial)
+                        .with_sampler_state(sampler.clone()),
+                )
+                .unwrap(),
+            OutboxPhase::Sampler
+        );
+        lifecycle
+            .put_finalized_state(FinalizedStateRequest::new(
+                trial,
+                Scope::Trial(trial),
+                StateBlob::new("final", 1, serde_json::json!({"durable": true})),
+            ))
+            .unwrap();
+        storage.snapshot().unwrap();
+        let record = lifecycle.get_outbox(key).unwrap().unwrap();
+        assert_eq!(record.phase, OutboxPhase::Sampler);
+        assert!(
+            record
+                .completed_effects
+                .contains(&OutboxEffectKey::new(key, 9))
+        );
+        assert_eq!(record.intent.sampler_state, Some(sampler));
+        assert!(matches!(
+            record.intent.effects[0].effect,
+            OutboxEffect::CreateReplacement(_)
+        ));
+        (study, trial, key, replacement)
+    };
+
+    let resumed = JournalStorage::with_options(&path, options()).unwrap();
+    let lifecycle = resumed.trial_lifecycle().unwrap();
+    let record = lifecycle.get_outbox(key).unwrap().unwrap();
+    assert_eq!(record.phase, OutboxPhase::Sampler);
+    assert!(
+        record
+            .completed_effects
+            .contains(&OutboxEffectKey::new(key, 9))
+    );
+    assert_eq!(
+        resumed.get_state(Scope::Sampler(study)).unwrap(),
+        Some(StateBlob::new(
+            "sampler",
+            2,
+            serde_json::json!({"generation": 2})
+        ))
+    );
+    assert_eq!(
+        resumed.get_state(Scope::Trial(trial)).unwrap(),
+        Some(StateBlob::new(
+            "final",
+            1,
+            serde_json::json!({"durable": true})
+        ))
+    );
+    assert_eq!(
+        resumed.get_trial(replacement).unwrap().state,
+        TrialState::Waiting
+    );
+    lifecycle
+        .complete_outbox_effect(OutboxEffectCompletion::new(OutboxEffectKey::new(key, 9)))
+        .unwrap();
+}
+
+#[test]
+fn pause_with_state_replays_both_seams_and_releases_the_owner() {
+    let dir = temp_dir("pause-state-replay");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(30_000));
+    let options = JournalOptions::new().clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let (study, trial, token) = {
+        let storage = JournalStorage::with_options(&path, options.clone()).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("pause-state"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("reservation should fit"),
+        };
+        let trial = reservation.trial_id();
+        let token = lifecycle
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(4),
+                10,
+            ))
+            .unwrap();
+        lifecycle
+            .fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PauseWithState {
+                    sampler_state: Some(StateBlob::new(
+                        "sampler",
+                        2,
+                        serde_json::json!({"generation": 4}),
+                    )),
+                    scheduler_state: Some(StateBlob::new(
+                        "scheduler",
+                        2,
+                        serde_json::json!({"rung": 6}),
+                    )),
+                },
+            ))
+            .unwrap();
+        storage.snapshot().unwrap();
+        (study, trial, token)
+    };
+
+    let resumed = JournalStorage::with_options(&path, options).unwrap();
+    let lifecycle = resumed.trial_lifecycle().unwrap();
+    assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Paused);
+    assert_eq!(
+        resumed.get_state(Scope::Sampler(study)).unwrap(),
+        Some(StateBlob::new(
+            "sampler",
+            2,
+            serde_json::json!({"generation": 4}),
+        ))
+    );
+    assert_eq!(
+        resumed.get_state(Scope::Scheduler(study)).unwrap(),
+        Some(StateBlob::new(
+            "scheduler",
+            2,
+            serde_json::json!({"rung": 6}),
+        ))
+    );
+    assert!(matches!(
+        lifecycle.renew(RenewRequest::new(token, 11)),
+        Err(crate::error::Error::LeaseLost)
+    ));
+}
+
+#[test]
 fn non_finite_values_survive_the_file() {
     let dir = temp_dir("nonfinite");
     let path = dir.join("study.jsonl");
@@ -299,6 +804,66 @@ fn non_finite_values_survive_the_file() {
     assert_eq!(reported[1], f64::INFINITY);
     assert_eq!(reported[2], f64::NEG_INFINITY);
     assert!(frozen.values.as_ref().unwrap()[0].is_nan());
+}
+
+#[test]
+fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
+    let dir = temp_dir("read-only-mutations");
+    let path = dir.join("study.jsonl");
+    let study = {
+        let storage = JournalStorage::open(&path).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("read-only-mutations"))
+            .unwrap();
+        storage.create_trial(study, None).unwrap();
+        storage.snapshot().unwrap();
+        study
+    };
+
+    let before = directory_snapshot(dir.path());
+    let read_only = JournalStorage::open_read_only(&path).unwrap();
+    assert_eq!(
+        read_only.study_config(study).unwrap().name(),
+        "read-only-mutations"
+    );
+
+    let error = read_only
+        .create_trial(study, None)
+        .expect_err("read-only create_trial must fail");
+    assert!(matches!(
+        error,
+        crate::error::Error::Storage(message) if message.contains("read-only")
+    ));
+    assert_eq!(directory_snapshot(dir.path()), before);
+
+    let error = read_only
+        .trial_lifecycle()
+        .unwrap()
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(3)))
+        .expect_err("read-only lifecycle mutation must fail");
+    assert!(matches!(
+        error,
+        crate::error::Error::Storage(message) if message.contains("read-only")
+    ));
+    assert_eq!(directory_snapshot(dir.path()), before);
+
+    let error = read_only
+        .fail_over_stale(study, 0)
+        .expect_err("read-only fail_over_stale must fail");
+    assert!(matches!(
+        error,
+        crate::error::Error::Storage(message) if message.contains("read-only")
+    ));
+    assert_eq!(directory_snapshot(dir.path()), before);
+
+    let error = read_only
+        .snapshot()
+        .expect_err("read-only snapshot must fail");
+    assert!(matches!(
+        error,
+        crate::error::Error::Storage(message) if message.contains("read-only")
+    ));
+    assert_eq!(directory_snapshot(dir.path()), before);
 }
 
 // =========================================================================
@@ -381,6 +946,15 @@ fn a_torn_record_before_a_snapshot_boundary_still_recovers() {
 // snapshots
 // =========================================================================
 
+/// Rewrites one metadata field in a snapshot without changing its state or
+/// journal identity.
+fn rewrite_snapshot(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    edit(&mut snapshot);
+    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+}
+
 #[test]
 fn a_snapshot_is_written_and_used_to_resume() {
     let dir = temp_dir("snap");
@@ -412,8 +986,8 @@ fn a_snapshot_is_written_and_used_to_resume() {
         "a snapshot should have been written"
     );
 
-    // Resume: the snapshot seeds the state and only the tail is replayed. The
-    // result is identical to a full replay.
+    // Resume: the prefix is sequence-validated, the snapshot seeds the state,
+    // and only the tail is applied. The result is identical to a full replay.
     let resumed = JournalStorage::open(&path).unwrap();
     for id in &trials {
         assert_eq!(resumed.get_trial(*id).unwrap().state, TrialState::Complete);
@@ -445,6 +1019,115 @@ fn a_corrupt_snapshot_falls_back_to_a_full_replay() {
     let resumed = JournalStorage::open(&path).unwrap();
     assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Waiting);
     assert_eq!(resumed.study_config(study).unwrap().name(), "s");
+}
+
+#[test]
+fn a_snapshot_with_falsified_ops_cannot_reuse_a_sequence_number() {
+    let dir = temp_dir("snap-stale-ops");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+
+    let (study, snapshot_ops, snapshot_offset) = {
+        let storage =
+            JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(Some(1)))
+                .unwrap();
+        let study = storage.create_study(StudyConfig::new("stale-ops")).unwrap();
+        storage.create_trial(study, None).unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        (
+            study,
+            snapshot["ops"].as_u64().unwrap(),
+            snapshot["byte_offset"].as_u64().unwrap(),
+        )
+    };
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["ops"] = serde_json::json!(snapshot_ops - 1);
+    });
+    let tampered: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+    assert_eq!(tampered["byte_offset"].as_u64(), Some(snapshot_offset));
+
+    // The stale metadata must be rejected before this append can reuse the
+    // sequence number that is already present at the snapshot boundary.
+    let resumed = JournalStorage::open(&path).unwrap();
+    let next = resumed.create_trial(study, None).unwrap();
+    assert_eq!(next.number.get(), 1);
+    drop(resumed);
+
+    // Force an authoritative full replay: a duplicate sequence would make
+    // this open fail, which is the corruption the regression prevents.
+    std::fs::remove_file(&snapshot_path).unwrap();
+    let replayed = JournalStorage::open(&path).unwrap();
+    assert_eq!(replayed.ops().unwrap(), snapshot_ops + 1);
+    assert_eq!(replayed.get_trial(next.id).unwrap().number.get(), 1);
+}
+
+#[test]
+fn a_snapshot_offset_moved_to_another_valid_boundary_is_rejected() {
+    let dir = temp_dir("snap-stale-offset");
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+
+    let (study, trial, snapshot_ops, snapshot_offset) = {
+        let storage =
+            JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None))
+                .unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("stale-offset"))
+            .unwrap();
+        storage.snapshot().unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
+        let trial = storage.create_trial(study, None).unwrap().id;
+        (
+            study,
+            trial,
+            snapshot["ops"].as_u64().unwrap(),
+            snapshot["byte_offset"].as_u64().unwrap(),
+        )
+    };
+    let moved_offset = std::fs::metadata(&path).unwrap().len();
+    assert!(moved_offset > snapshot_offset);
+
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["byte_offset"] = serde_json::json!(moved_offset);
+    });
+
+    // The moved offset is itself a valid line boundary, but it no longer
+    // describes the number of authoritative op records in the prefix.
+    let resumed = JournalStorage::open(&path).unwrap();
+    assert_eq!(resumed.ops().unwrap(), snapshot_ops + 1);
+    assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Waiting);
+    assert_eq!(resumed.study_config(study).unwrap().name(), "stale-offset");
+}
+
+#[test]
+fn blank_lines_at_a_snapshot_boundary_do_not_change_the_op_count() {
+    let dir = temp_dir("snap-blank-boundary");
+    let path = dir.join("study.jsonl");
+
+    let (study, trial) = {
+        let storage =
+            JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None))
+                .unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("blank-boundary"))
+            .unwrap();
+        corrupt_tail(&path, b"\n");
+        storage.snapshot().unwrap();
+        let trial = storage.create_trial(study, None).unwrap().id;
+        (study, trial)
+    };
+
+    let resumed = JournalStorage::open(&path).unwrap();
+    assert_eq!(resumed.ops().unwrap(), 2);
+    assert_eq!(resumed.get_trial(trial).unwrap().state, TrialState::Waiting);
+    assert_eq!(
+        resumed.study_config(study).unwrap().name(),
+        "blank-boundary"
+    );
 }
 
 #[test]
@@ -561,23 +1244,33 @@ fn a_stale_trial_is_failed_over() {
     });
     let study = storage.create_study(StudyConfig::new("f")).unwrap();
 
-    // A worker starts a trial and beats once, then goes quiet.
-    let trial = storage.create_trial(study, None).unwrap();
-    storage
-        .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+    // A lifecycle owner atomically claims a trial and then goes quiet.
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
+    };
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            1_000,
+        ))
         .unwrap();
-    storage.heartbeat(trial.id, 1_000).unwrap();
 
-    // Well within grace (2× interval = 2 s): nothing to do.
+    // The first sighting starts the local unchanged-observation grace.
     assert!(storage.fail_over_stale(study, 2_000).unwrap().is_empty());
 
-    // Past grace: any worker may fail it over.
+    // Past that local grace: any worker may fail it over.
     let failed = storage.fail_over_stale(study, 5_000).unwrap();
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].trial, trial.id);
-    assert_eq!(failed[0].previous_owner, Some(WorkerId::new(0)));
+    assert_eq!(failed[0].trial, reservation.trial_id());
+    assert_eq!(failed[0].previous_owner, Some(WorkerId::new(1)));
     assert_eq!(failed[0].replacement, None);
-    let frozen = storage.get_trial(trial.id).unwrap();
+    let frozen = storage.get_trial(reservation.trial_id()).unwrap();
     assert_eq!(frozen.state, TrialState::Failed);
     assert!(frozen.error.as_deref().unwrap().contains("failed over"));
 
@@ -594,14 +1287,25 @@ fn fail_over_can_re_enqueue_the_configuration() {
 
     let mut fixed = Assignment::new();
     fixed.insert("lr", ParamValue::F64(0.25));
-    let trial = storage
-        .create_trial(study, Some(TrialTemplate::fixed(fixed)))
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(
+            ReserveAndCreateRequest::new(study, None).with_template(TrialTemplate::fixed(fixed)),
+        )
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
+    };
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            0,
+        ))
         .unwrap();
-    storage
-        .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
-        .unwrap();
-    storage.heartbeat(trial.id, 0).unwrap();
 
+    assert!(storage.fail_over_stale(study, 8_000).unwrap().is_empty());
     let failed = storage.fail_over_stale(study, 10_000).unwrap();
     assert_eq!(failed.len(), 1);
     let FailedOver { replacement, .. } = failed[0];
@@ -614,21 +1318,34 @@ fn fail_over_can_re_enqueue_the_configuration() {
 }
 
 #[test]
-fn a_trial_that_never_heartbeat_is_judged_on_creation_time() {
+fn an_unchanged_claimed_lease_is_failed_after_the_local_grace() {
     let clock = Arc::new(ManualClock::new(0));
     let (storage, _dir) = journal_with("failover-nobeat", |o| {
         o.clock(clock.clone() as Arc<dyn Clock>)
             .heartbeat_interval_millis(1_000)
     });
     let study = storage.create_study(StudyConfig::new("f")).unwrap();
-    let trial = storage.create_trial(study, None).unwrap();
-    storage
-        .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
+    };
+    // Claim writes the required initial heartbeat atomically; the sweeper then
+    // proves that the complete lease stays unchanged for one local grace.
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            0,
+        ))
         .unwrap();
-    // Never beat, created at 0, now far past grace.
+    assert!(storage.fail_over_stale(study, 8_000).unwrap().is_empty());
     let failed = storage.fail_over_stale(study, 10_000).unwrap();
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].trial, trial.id);
+    assert_eq!(failed[0].trial, reservation.trial_id());
 }
 
 // =========================================================================
@@ -734,6 +1451,102 @@ fn the_paths_are_siblings_of_the_log() {
     assert_eq!(storage.snapshot_path(), dir.join("study.jsonl.snapshot"));
 }
 
+/// A stale writer must lose the source of its atomic publish before a
+/// successor can take over. This is the A/B interleaving that a second lease
+/// check alone cannot protect: A validates and stages, B takes over, then A
+/// attempts the publish.
+#[test]
+fn deterministic_ab_takeover_fences_a_staged_append() {
+    let dir = temp_dir("fenced-append");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let old_clock: Arc<dyn Clock> = clock.clone();
+
+    let study = {
+        let storage = JournalStorage::with_options(
+            &path,
+            JournalOptions::new()
+                .worker(WorkerId::new(1))
+                .clock(Arc::clone(&old_clock))
+                .lock_grace_millis(10)
+                .snapshot_every(None),
+        )
+        .unwrap();
+        storage
+            .create_study(StudyConfig::new("fenced-append"))
+            .unwrap()
+    };
+
+    let lock_path = dir.join("study.jsonl.lock");
+    let mut old = FileLock::acquire(&lock_path, WorkerId::new(1), &old_clock, 10, 50).unwrap();
+    let mut log = Log::open(&path, WorkerId::new(1), clock.now_millis(), &old).unwrap();
+    let mut old_state = super::state::JournalState::default();
+    log.catch_up(&mut old_state).unwrap();
+    let record = OpRecord {
+        seq: 2,
+        worker: WorkerId::new(1),
+        at_millis: clock.now_millis(),
+        op: Op::CreateTrial {
+            study,
+            trial: TrialId::new(0),
+            number: TrialNumber::new(0),
+            template: None,
+        },
+    };
+
+    // A: validation and staging succeed while the old generation is current.
+    log.stage_append(&record, Durability::Record, &old).unwrap();
+    old.assert_current().unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    // Pause A's renewal, then let B prove the old epoch unchanged over the
+    // local grace. The successor removes A's nonce-specific ticket.
+    old.stop_renewer_for_test();
+    clock.set(61_001);
+    let successor = FileLock::acquire(&lock_path, WorkerId::new(2), &old_clock, 10, 50).unwrap();
+    let successor_record = OpRecord {
+        worker: WorkerId::new(2),
+        at_millis: clock.now_millis(),
+        op: record.op.clone(),
+        ..record.clone()
+    };
+    let mut successor_log =
+        Log::open(&path, WorkerId::new(2), clock.now_millis(), &successor).unwrap();
+    let mut successor_state = super::state::JournalState::default();
+    successor_log.catch_up(&mut successor_state).unwrap();
+    successor_log
+        .append(&successor_record, Durability::Record, &successor)
+        .unwrap();
+    let after_successor = std::fs::read(&path).unwrap();
+
+    assert!(matches!(
+        log.publish_append(&old),
+        Err(crate::error::Error::LeaseLost)
+    ));
+    assert_ne!(after_successor, before);
+    assert_eq!(std::fs::read(&path).unwrap(), after_successor);
+
+    drop(old);
+    drop(successor);
+    let resumed = JournalStorage::with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(2))
+            .clock(Arc::clone(&old_clock))
+            .snapshot_every(None),
+    )
+    .unwrap();
+    assert_eq!(resumed.ops().unwrap(), 2);
+    assert_eq!(
+        resumed.get_trial(TrialId::new(0)).unwrap().worker,
+        Some(WorkerId::new(2))
+    );
+    assert_eq!(
+        resumed.create_trial(study, None).unwrap().number,
+        TrialNumber::new(1)
+    );
+}
+
 // =========================================================================
 // concurrent writers (two threads, one file)
 // =========================================================================
@@ -808,10 +1621,24 @@ fn two_handles_race_a_fail_over_and_one_wins() {
     );
 
     let study = a.create_study(StudyConfig::new("r")).unwrap();
-    let trial = a.create_trial(study, None).unwrap();
-    a.try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+    let lifecycle = a.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded budget exhausted"),
+    };
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            0,
+        ))
         .unwrap();
-    a.heartbeat(trial.id, 0).unwrap();
+
+    assert!(a.fail_over_stale(study, 0).unwrap().is_empty());
+    assert!(b.fail_over_stale(study, 0).unwrap().is_empty());
 
     let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
@@ -824,7 +1651,10 @@ fn two_handles_race_a_fail_over_and_one_wins() {
     }
     let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
     assert_eq!(total, 1, "exactly one handle may claim the fail-over");
-    assert_eq!(a.get_trial(trial.id).unwrap().state, TrialState::Failed);
+    assert_eq!(
+        a.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Failed
+    );
 }
 
 #[test]
@@ -842,8 +1672,8 @@ fn a_lock_that_cannot_be_taken_times_out_cleanly() {
     .unwrap();
     let study = storage.create_study(StudyConfig::new("l")).unwrap();
 
-    // Plant a fresh, foreign lock (worker 999, far in the future so it is not
-    // judged stale).
+    // Plant a fresh, foreign legacy lock. Its timestamp is diagnostic only;
+    // legacy locks are never auto-reclaimed.
     let lock_path = dir.join("study.jsonl.lock");
     plant_lock(&lock_path, 999, u64::MAX / 2);
 
@@ -854,8 +1684,18 @@ fn a_lock_that_cannot_be_taken_times_out_cleanly() {
     assert_eq!(storage.create_trial(study, None).unwrap().number.get(), 0);
 }
 
-/// Plants a lock owned by `worker` acquired at `at_millis`, however this
-/// platform represents a lock.
+#[test]
+fn default_lock_wait_can_reach_local_reclaim_grace() {
+    const {
+        assert!(
+            super::DEFAULT_LOCK_TIMEOUT_MILLIS > super::DEFAULT_LOCK_GRACE_MILLIS,
+            "the default lock wait must exceed the local lease observation grace"
+        );
+    }
+}
+
+/// Plants a legacy lock owned by `worker`, stamped at `at_millis`, however
+/// this platform represents a lock.
 #[cfg(unix)]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
     std::os::unix::fs::symlink(
@@ -865,7 +1705,7 @@ fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
     .unwrap();
 }
 
-/// Plants a lock owned by `worker` acquired at `at_millis`.
+/// Plants a legacy lock owned by `worker`, stamped at `at_millis`.
 #[cfg(not(unix))]
 fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
     std::fs::write(

@@ -16,6 +16,23 @@ use atune_core::Result;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use std::f64::consts::{E, PI};
 
+/// One float coordinate of an assignment that a problem's own space produced.
+///
+/// A missing or non-float coordinate means the space and the problem have
+/// drifted apart — a wiring defect in the harness, never a search outcome — and
+/// the old silent `NaN` turned it into a benchmark row that merely never won.
+/// The value contract stays total, because these oracles are called from
+/// infallible objective closures and this crate does not panic in library code;
+/// what changes is that a debug build stops on it instead of averaging it in.
+fn coordinate(assignment: &Assignment, name: &str) -> f64 {
+    let value = assignment.get(name).and_then(ParamValue::as_f64);
+    debug_assert!(
+        value.is_some(),
+        "the problem declared `{name}` but the assignment does not bind it to a float"
+    );
+    value.unwrap_or(f64::NAN)
+}
+
 /// The best objective value seen up to and including each trial.
 ///
 /// A best-so-far curve is monotonically non-increasing (the problems minimize),
@@ -407,12 +424,6 @@ impl CostProblem {
         }
     }
 
-    /// The number of driven axes: the tuning dimensions plus the resource.
-    #[must_use]
-    pub fn dimension(&self) -> usize {
-        self.tuning_dims + 1
-    }
-
     /// The search space: one linear float per tuning axis (`x0..`), then the
     /// resource `r ∈ [0, 1]`.
     ///
@@ -435,21 +446,16 @@ impl CostProblem {
     /// Evaluates the problem at `assignment`, returning `(performance loss, cost)`
     /// — both **minimized**.
     ///
-    /// A missing or non-float coordinate yields a `NaN` performance for that trial
-    /// (which never improves any best-so-far metric), exactly as
-    /// [`Problem::eval`] does.
+    /// A coordinate this problem declared but the assignment does not bind is a
+    /// wiring mistake, not a search outcome: it trips a debug assertion rather
+    /// than becoming a `NaN` row that merely never wins. Release builds keep
+    /// the total `NaN` contract — see [`coordinate`].
     #[must_use]
     pub fn eval(&self, assignment: &Assignment) -> (f64, f64) {
-        let resource = assignment
-            .get("r")
-            .and_then(ParamValue::as_f64)
-            .unwrap_or(f64::NAN);
+        let resource = coordinate(assignment, "r");
         let loss: f64 = (0..self.tuning_dims)
             .map(|i| {
-                let x = assignment
-                    .get(&format!("x{i}"))
-                    .and_then(ParamValue::as_f64)
-                    .unwrap_or(f64::NAN);
+                let x = coordinate(assignment, &format!("x{i}"));
                 let centered = x - self.offsets.get(i).copied().unwrap_or(0.0);
                 centered * centered
             })

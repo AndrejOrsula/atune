@@ -570,7 +570,9 @@ def _fence(text: str) -> str:
     because every line of it is prefixed with `//! `. Sizing the fence to the
     content removes the trap instead of relying on that.
     """
-    longest = max((len(run) for run in re.findall(r"^\s*(`{3,})", text, re.M)), default=0)
+    longest = max(
+        (len(run) for run in re.findall(r"^\s*(`{3,})", text, re.M)), default=0
+    )
     return "`" * max(3, longest + 1)
 
 
@@ -682,7 +684,9 @@ def _lookup(api_map: dict, symbol: str, lang: str | None) -> tuple[str, str]:
         raise MacroError(msg)
 
     searched = (lang,) if lang is not None else API_SECTIONS
-    hits = [(name, api_map[name][symbol]) for name in searched if symbol in api_map[name]]
+    hits = [
+        (name, api_map[name][symbol]) for name in searched if symbol in api_map[name]
+    ]
 
     if len(hits) == 1:
         return hits[0]

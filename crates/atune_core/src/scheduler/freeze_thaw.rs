@@ -752,6 +752,10 @@ fn incumbent_rising_value(view: &StudyView, direction: Direction) -> Option<f64>
 }
 
 impl Scheduler for FreezeThaw {
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        super::FanReportMode::AlignedAggregate
+    }
+
     /// Accumulates the reported point and pauses a trial whose extrapolated
     /// asymptote is not in the promotable set; see the [type docs](FreezeThaw).
     ///

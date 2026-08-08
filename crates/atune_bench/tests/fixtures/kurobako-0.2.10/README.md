@@ -82,6 +82,7 @@ why neither could be:
   without a multi-gigabyte dataset download (`nasbench`, `hpobench`), so the
   categorical row of the translation table is covered by the in-tree protocol
   tests only.
+
 - **`DISCRETE` + `LOG_UNIFORM`.** No built-in *emits* this pair. The obvious
   candidate is the `ln` wrapper that produced `ln.jsonl`, but it only converts
   **continuous** variables: wrapping the all-integer sphere used for
@@ -96,8 +97,10 @@ why neither could be:
   — `Range::Discrete` and `LOG_UNIFORM` are independent fields, so a third-party
   problem can pair them — but it is covered by the in-tree tests only, exactly
   like `CATEGORICAL`.
+
 - **Multi-objective.** kurobako refuses to start the study, which is the point:
   `Error: Incapable (cause; assertion failed: incapables=[MultiObjective])` on
   `kurobako problem zdt 1`, because the solver spec does not advertise the
   capability.
+
 - **Concurrency, conditionals, multi-step (pruning) problems.** Untried live.

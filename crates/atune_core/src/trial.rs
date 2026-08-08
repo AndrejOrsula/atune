@@ -22,6 +22,7 @@
 //!   and error text survive. Losing them (as some prior art does) throws away
 //!   the most interesting data a tuning run produces.
 
+use crate::attrs::UserAttrs;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::seed::{Stream, seed_for};
@@ -186,8 +187,8 @@ pub struct FrozenTrial {
     /// **The authoritative fan lives in a per-trial state blob** — the frozen
     /// [`Storage`](crate::storage::Storage) trait has no method to write it onto
     /// the record, so the study loop persists it with
-    /// [`put_state`](crate::storage::Storage::put_state) on
-    /// [`Scope::Trial`](crate::storage::Scope::Trial) (blob kind
+    /// [`put_state`](crate::storage::Storage::put_state) on the independently
+    /// keyed [`fan_scope`](crate::seed_protocol::fan_scope) (blob kind
     /// [`FAN_BLOB_KIND`](crate::seed_protocol::FAN_BLOB_KIND)). This field is
     /// therefore **empty** on a snapshot read straight from storage — the
     /// sampler's hot path pays nothing for it and needs only the aggregate — and
@@ -225,6 +226,12 @@ pub struct FrozenTrial {
     /// declared none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<f64>,
+    /// User-owned JSON metadata, keyed deterministically by string.
+    ///
+    /// The `atune:` namespace is reserved for generated interoperability
+    /// metadata and cannot be written through public setters.
+    #[serde(default, skip_serializing_if = "UserAttrs::is_empty")]
+    pub user_attrs: UserAttrs,
 }
 
 impl FrozenTrial {
@@ -249,6 +256,7 @@ impl FrozenTrial {
             parent: None,
             replicates: Vec::new(),
             constraints: Vec::new(),
+            user_attrs: UserAttrs::new(),
         }
     }
 
@@ -287,7 +295,7 @@ impl FrozenTrial {
             TrialState::Complete => self.values.as_deref(),
             TrialState::Pruned => self.values.as_deref().or_else(|| {
                 self.last_intermediate()
-                    .map(|(_, values)| values.as_slice())
+                    .and_then(|(_, values)| (!values.is_empty()).then_some(values.as_slice()))
             }),
             _ => None,
         }

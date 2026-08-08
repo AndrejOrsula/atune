@@ -33,6 +33,8 @@ pub(crate) enum Json {
     Bool(bool),
     /// A JSON integer (rendered without a decimal point).
     Int(i64),
+    /// A non-negative JSON integer that does not fit in [`i64`].
+    UInt(u64),
     /// A JSON float. Non-finite values render as `NaN` / `Infinity` /
     /// `-Infinity`, matching Python's `json` module.
     Float(f64),
@@ -52,6 +54,10 @@ impl Json {
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             Self::Int(value) => {
+                // Writing an integer into a `String` is infallible.
+                let _ = write!(out, "{value}");
+            }
+            Self::UInt(value) => {
                 // Writing an integer into a `String` is infallible.
                 let _ = write!(out, "{value}");
             }
@@ -143,6 +149,7 @@ mod tests {
     fn renders_scalars() {
         assert_eq!(Json::Null.to_line(), "null");
         assert_eq!(Json::Bool(true).to_line(), "true");
+        assert_eq!(Json::UInt(u64::MAX).to_line(), u64::MAX.to_string());
         assert_eq!(Json::Int(-7).to_line(), "-7");
         assert_eq!(Json::Float(3.0).to_line(), "3.0");
         assert_eq!(Json::Str("a\"b\n".into()).to_line(), "\"a\\\"b\\n\"");

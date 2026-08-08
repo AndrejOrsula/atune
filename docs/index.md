@@ -9,7 +9,6 @@ results are best. It runs as a Rust library, as a Python package, and as a
 command-line tool that can tune a program it knows nothing about.
 
 !!! warning "Nothing is released yet"
-
     atune is under construction, no version has been published, and no API is
     stable. These pages are being written alongside the code; a page marked
     *not written yet* is a placeholder rather than a gap in the software.

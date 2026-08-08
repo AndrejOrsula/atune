@@ -105,6 +105,8 @@ def objective(trial: atune.Trial) -> list[float]:
     off = lr - LR_STAR
     error = 1.0 / (1.0 + capacity) + off * off
     return [error, capacity]
+
+
 # --8<-- [end:objective]
 
 
@@ -133,6 +135,8 @@ def print_parity_block(best: atune.FrozenTrial, values: list[float]) -> None:
     params = best.params
     for name in sorted(params):
         print(f"best.param.{name}: {params[name]!r}")
+
+
 # --8<-- [end:parity]
 
 

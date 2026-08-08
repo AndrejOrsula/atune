@@ -113,6 +113,7 @@ atune_core.workspace = true
 # prelude; its generated code names `::atune::…`, so the facade is the
 # crate a `#[derive(Space)]` user depends on.
 atune_derive.workspace = true
+tracing.workspace = true
 # The linear-algebra floor: pure Rust, no BLAS, no system deps, no GPU
 # ever. `default-features = false` deliberately drops `rayon` (a parallel
 # reduction would make the eigendecomposition's rounding thread-count
@@ -165,6 +166,11 @@ serde_json.workspace = true
 # `MemStorage` and `JournalStorage` pass, and the battery never ships in a
 # release build. This is the acceptance criterion for the `sqlite` feature.
 atune_core = { workspace = true, features = ["conformance"] }
+# Tests only: `tests/property_wire.rs` drives the `remote` client against a real
+# server through a proxy that mutates response frames according to a generated
+# recipe. The frame grammar is bytes off a socket — externally shaped input —
+# so the fault space is far too large for a hand-written case list.
+proptest.workspace = true
 
 [lints]
 workspace = true

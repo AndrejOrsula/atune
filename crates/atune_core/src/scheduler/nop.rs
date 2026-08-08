@@ -1,6 +1,6 @@
 //! The scheduler that never intervenes.
 
-use super::{Decision, Scheduler};
+use super::{Decision, FanReportMode, Scheduler, ScriptedSchedulerCapability};
 use crate::error::Result;
 use crate::study::StudyView;
 use crate::trial::TrialMeta;
@@ -52,6 +52,14 @@ impl NopScheduler {
 }
 
 impl Scheduler for NopScheduler {
+    fn scripted_capability(&self) -> ScriptedSchedulerCapability {
+        ScriptedSchedulerCapability::Nop
+    }
+
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
+    }
+
     /// Always [`Decision::Continue`], whatever was reported.
     ///
     /// # Errors

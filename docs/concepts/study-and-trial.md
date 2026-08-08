@@ -66,7 +66,10 @@ A finished trial is handed back as an immutable snapshot, which both languages
 call a `FrozenTrial`. It carries its number, its state, its parameters and the
 distributions they were drawn from, its objective values, the intermediate
 values it reported as it ran, timestamps, and — if it was a fork or part of a
-multi-seed fan — its parent and its per-seed results.
+multi-seed fan — its parent and its per-seed results. It also carries user-owned
+JSON attributes. Study attributes live beside the immutable study
+configuration; keys under `atune:` are reserved for generated interoperability
+metadata.
 
 ## The states a trial moves through
 
@@ -122,6 +125,14 @@ kinds: a maximum number of trials, a maximum total fidelity in the study's own
 resource unit, and a wall-clock deadline. Leave one unset and it does not
 apply; set several and the study stops at whichever binds first.
 
+The trial limit is the global count of durable records in storage, not a
+per-handle counter. Concurrent processes cannot overshoot it, and a trial whose
+record was created but whose startup failed still consumed one slot. Fidelity
+likewise records work consumed by a fan even when its scheduler prunes it.
+Unlike the atomic trial-record limit, however, the fidelity limit is a
+cooperative ask-time stop signal read from durable reports. Concurrent
+in-flight trials can finish beyond it; it is not a cross-process reservation.
+
 The deadline is compared against the study's clock, never read from the
 operating system directly — which is what lets a test drive a deadline-bounded
 study deterministically.
@@ -131,7 +142,8 @@ study deterministically.
 | You want | Rust | Python |
 |---|---|---|
 | The best trial | `study.best_trial()?` | `study.best_trial` |
-| Every trial | `study.view()?` and its filters | `study.trials()` |
+| Every trial | `study.view()?` and its filters | `study.trials` |
+| Every trial in a given state | the view's filters | `study.get_trials(states=["complete"])` |
 | The Pareto front of a multi-objective study | `study.pareto_front()?` | `study.pareto_front()` or `study.best_trials` |
 | A table for analysis | the view's iterators | `study.trials_dataframe()` |
 

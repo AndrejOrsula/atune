@@ -140,8 +140,7 @@ $ atune report --study thermostat.atj
 
 ### While it is still running
 
-The one command that cannot be shown on a page is `atune top --study
-thermostat.atj`: a live view that takes over the terminal, re-reading the study
+The one command that cannot be shown on a page is `atune top --study thermostat.atj`: a live view that takes over the terminal, re-reading the study
 every second (`--interval MS` to change that) and redrawing. It is read-only like
 everything else here, so it is safe to point at a study that four workers are
 writing to.

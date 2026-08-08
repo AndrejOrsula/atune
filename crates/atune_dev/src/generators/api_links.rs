@@ -1428,11 +1428,21 @@ fn top_level_public_kinds(tokens: proc_macro2::TokenStream) -> BTreeSet<Kind> {
 /// the symbol's own dotted path first, and [`check_submodules_use_their_section`]
 /// re-checks the whole map afterwards so the same slip cannot come back through a
 /// different route.
+///
+/// An **alias** is the second such trap and produced the same class of dead link.
+/// `atune.TrialPruned` and `atune.Pruned` are one live class object bound under two
+/// names, so `mkdocstrings` renders it once and mints one anchor, from the
+/// canonical path; a per-name anchor for the second spelling never exists. The map
+/// therefore points an alias at **its target's** anchor — the section of the page
+/// that does document the object — and [`resolve_aliases`] fails closed if the
+/// target resolved to nothing, because a silently dropped alias is the dead link
+/// this pass exists to remove.
 fn python_symbols() -> Result<BTreeMap<String, String>> {
     let surfaces = super::pystub::introspect()?;
     let sections: BTreeMap<&str, &str> = SUBMODULE_SECTIONS.iter().copied().collect();
 
     let mut symbols = BTreeMap::new();
+    let mut aliases: Vec<(String, String)> = Vec::new();
     for surface in &surfaces {
         let section = sections.get(surface.dotted).copied();
         for member in &surface.members {
@@ -1452,14 +1462,23 @@ fn python_symbols() -> Result<BTreeMap<String, String>> {
             if anchor.is_some() {
                 continue;
             }
-            if let super::pystub::MemberKind::Class { members, .. } = &member.kind {
-                for nested in members {
-                    let nested_path = format!("{dotted}.{}", nested.name);
-                    symbols.insert(nested_path.clone(), format!("{PYTHON_PAGE}#{nested_path}"));
+            match &member.kind {
+                super::pystub::MemberKind::Class { members, .. } => {
+                    for nested in members {
+                        let nested_path = format!("{dotted}.{}", nested.name);
+                        symbols.insert(nested_path.clone(), format!("{PYTHON_PAGE}#{nested_path}"));
+                    }
                 }
+                // Recorded, not resolved here: the target may live on a surface
+                // this loop has not reached yet.
+                super::pystub::MemberKind::Alias { target } => {
+                    aliases.push((dotted, target.clone()));
+                }
+                _ => {}
             }
         }
     }
+    resolve_aliases(&mut symbols, &aliases)?;
 
     for (dotted, anchor) in SUBMODULE_SECTIONS {
         if !symbols.values().any(|target| target.ends_with(anchor)) {
@@ -1472,6 +1491,38 @@ fn python_symbols() -> Result<BTreeMap<String, String>> {
     }
     check_submodules_use_their_section(&symbols)?;
     Ok(symbols)
+}
+
+/// Repoints every alias at the anchor its canonical target resolved to.
+///
+/// `pystub`'s [`canonicalize_aliases`](super::pystub) has already decided which of
+/// several names for one live class is canonical; this only follows that decision
+/// into the map. The target is looked up in the finished map rather than
+/// re-derived, so an alias to a *submodule* symbol lands on the submodule's
+/// section exactly as the symbol itself does, with no second rule to keep in step.
+///
+/// # Errors
+///
+/// [`Error::Unclassifiable`](crate::error::Error) when the target has no entry.
+/// That cannot happen while both names come from the same introspection pass, and
+/// it is an error rather than a skip precisely because the alternative — leaving
+/// the alias pointing at an anchor minted from its own name — is the dead link
+/// `check-api-links` found in the map.
+fn resolve_aliases(
+    symbols: &mut BTreeMap<String, String>,
+    aliases: &[(String, String)],
+) -> Result<()> {
+    for (dotted, target) in aliases {
+        let Some(resolved) = symbols.get(target).cloned() else {
+            return Err(unclassifiable(format!(
+                "`{dotted}` is a second name for `{target}`, which resolved to no page: \
+                 `mkdocstrings` mints one anchor per live object, from the canonical path, so \
+                 the alias has nowhere of its own to point and the target must be in the map"
+            )));
+        };
+        symbols.insert(dotted.clone(), resolved);
+    }
+    Ok(())
 }
 
 /// Fails if a submodule symbol was given a `mkdocstrings` anchor.
@@ -2094,6 +2145,35 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("atunesamplers"), "{message}");
         assert!(message.contains("no `:::` directive"), "{message}");
+    }
+
+    #[test]
+    fn an_alias_points_at_the_anchor_its_target_got() {
+        // `atune.TrialPruned` and `atune.Pruned` are one live class under two
+        // names. `mkdocstrings` renders it once, so only the canonical name has an
+        // `id=` — and the map claimed `#atune.TrialPruned` until `check-api-links`
+        // measured the built page and found nothing there.
+        let python = python_symbols().unwrap();
+        let canonical = python
+            .get("atune.Pruned")
+            .expect("the canonical name is in the map");
+        assert_eq!(python.get("atune.TrialPruned"), Some(canonical));
+        assert_eq!(canonical, "api/python.md#atune.Pruned");
+    }
+
+    #[test]
+    fn an_alias_to_an_unmapped_target_fails_the_generator() {
+        // Fail-closed: the alternative is the alias keeping an anchor minted from
+        // its own name, which is exactly the dead link this pass removes.
+        let mut symbols = BTreeMap::new();
+        let error = super::resolve_aliases(
+            &mut symbols,
+            &[("atune.TrialPruned".to_owned(), "atune.Pruned".to_owned())],
+        )
+        .expect_err("an alias whose target resolved to nothing must fail");
+        let message = error.to_string();
+        assert!(message.contains("atune.TrialPruned"), "{message}");
+        assert!(message.contains("second name for"), "{message}");
     }
 
     #[test]

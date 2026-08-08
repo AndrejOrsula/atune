@@ -175,16 +175,18 @@ pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{
-    AshaPruner, Decision, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler, Patient, Pbt,
-    Scheduler, WilcoxonPruner,
+    AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler,
+    Patient, Pbt, Scheduler, WilcoxonPruner,
 };
 pub use atune_core::seed::Stream;
 pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
 pub use atune_core::storage::{MemStorage, Storage};
-pub use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
+pub use atune_core::study::{
+    Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyView, TracingObserver,
+};
 pub use atune_core::trial::{FrozenTrial, TrialState};
-pub use atune_core::{Error, Result};
+pub use atune_core::{Error, RESERVED_USER_ATTR_PREFIX, Result, UserAttrs, validate_user_attr_key};
 
 /// `#[derive(Space)]` — turn a flat config struct into a typed search space.
 ///
@@ -296,18 +298,26 @@ pub mod prelude {
     pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
     pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{
-        AshaPruner, Decision, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler, Patient,
-        Pbt, Scheduler, WilcoxonPruner,
+        AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
+        NopScheduler, Patient, Pbt, Scheduler, WilcoxonPruner,
     };
     pub use atune_core::seed::Stream;
     pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
     pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
     pub use atune_core::storage::{MemStorage, Storage};
-    pub use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
+    pub use atune_core::study::{
+        Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyView,
+        TracingObserver,
+    };
     pub use atune_core::trial::{FrozenTrial, TrialState};
     /// The `#[derive(Space)]` macro, so `#[derive(Space)]` resolves from the
     /// prelude glob (the trait of the same name is re-exported just above).
     pub use atune_derive::Space;
+}
+
+/// Portable user-owned JSON metadata and its reserved namespace.
+pub mod attrs {
+    pub use atune_core::attrs::{RESERVED_USER_ATTR_PREFIX, UserAttrs, validate_user_attr_key};
 }
 
 /// Injected time: the only source of "now" in the framework.
@@ -401,11 +411,11 @@ pub mod scheduler {
         AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_FREEZE_FACTOR,
         DEFAULT_KAPPA, DEFAULT_MIN_PAIRS, DEFAULT_MIN_POINTS, DEFAULT_PERTURB_DOWN,
         DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION, Decision, Dispersion,
-        FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FreezeThaw, HyperbandPruner, MIN_ALPHA,
-        MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient, Pbt, Perturb, Pow3Fit,
-        REMAINING_FACTOR, RungLadder, RungOccupancy, RungTable, Scheduler, SchedulerState,
-        WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3, is_promotable,
-        wilcoxon_signed_rank, wilcoxon_worse,
+        FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FanReportMode, FreezeThaw,
+        HyperbandPruner, MIN_ALPHA, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient, Pbt,
+        Perturb, Pow3Fit, REMAINING_FACTOR, RungLadder, RungOccupancy, RungTable, Scheduler,
+        SchedulerState, WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3,
+        is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
     };
 }
 
@@ -435,8 +445,8 @@ pub mod space {
     /// the CLI and the TOML overlay.
     pub use atune_core::space::dsl;
     pub use atune_core::space::{
-        Assignment, CatChoices, Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema,
-        ValueKind,
+        Assignment, CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, Scale, Space,
+        SpaceSchema, ValueKind,
     };
 }
 
@@ -485,10 +495,20 @@ pub mod storage {
     /// third-party backend is written against.
     #[cfg(feature = "conformance")]
     pub use atune_core::storage::conformance;
-    pub use atune_core::storage::{Cursor, MemStorage, Scope, StateBlob, Storage};
+    pub use atune_core::storage::{
+        AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FailedOver,
+        FailoverPolicy, FencedMutation, FencedMutationRequest, FinalizationAdvanceRequest,
+        FinalizationIntent, FinalizationPhase, FinalizedStateRequest, LeaseObservation, MemStorage,
+        OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
+        OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
+        ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest,
+        ReserveOutcome, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
+        StudyLoadOutcome, StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+        TrialOwnerToken, TrialReservation, fail_over_stale,
+    };
     /// The flagship single-file, resume-by-replay backend (needs `system`).
     #[cfg(feature = "system")]
-    pub use atune_core::storage::{Durability, FailedOver, JournalOptions, JournalStorage};
+    pub use atune_core::storage::{Durability, JournalOptions, JournalStorage};
 }
 
 /// The subprocess executor: run any program, in any language, as a trial.
@@ -504,7 +524,8 @@ pub mod exec {
     #[cfg(feature = "system")]
     pub use atune_core::exec::{
         CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED, ENV_STUDY,
-        ENV_TRIAL, ENV_TRIAL_NUMBER, PRUNE_EXIT_CODE, Subprocess, SubprocessError, run_capped,
+        ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, PRUNE_EXIT_CODE,
+        Subprocess, SubprocessError, run_capped,
     };
 }
 
@@ -526,7 +547,9 @@ pub mod checkpoint {
 pub mod study {
     pub use atune_core::study::{
         Budget, Cursor, Direction, FinalReport, LineageEntry, ReevalEntry, ResourceUnit,
-        RetryPolicy, RetryRecord, Study, StudyBuilder, StudyConfig, StudyView, fork_lineage,
+        RetryPolicy, RetryRecord, Study, StudyBuilder, StudyCatalog, StudyConfig,
+        StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator, StudyObserver,
+        StudySummary, StudyView, TracingObserver, fork_lineage,
     };
 }
 

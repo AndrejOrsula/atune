@@ -104,6 +104,25 @@ pub enum Error {
     #[error("lost a race against a concurrent worker")]
     LostRace,
 
+    /// A bounded internal buffer is full, so the operation was refused.
+    ///
+    /// This is deliberately *not* silence: the alternative — dropping the
+    /// oldest entry to make room — loses the record that lets a finished trial
+    /// be matched back to the work that produced it, and a search that has
+    /// quietly stopped learning looks exactly like one that is working.
+    /// Retrying after outstanding work drains is the intended response.
+    #[error("backpressure: {0}")]
+    Backpressure(String),
+
+    /// The selected backend does not provide the requested atomic capability.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
+    /// An ownership-fenced operation was attempted with a stale owner/epoch
+    /// token or stale lease observation.
+    #[error("trial lease lost")]
+    LeaseLost,
+
     /// The requested operation contradicts durable state.
     ///
     /// The canonical case is mutating a finished trial: `Complete`, `Pruned`
@@ -181,7 +200,7 @@ impl Error {
     /// retry policy for failed *trials* is a study-level concern).
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::LostRace)
+        matches!(self, Self::LostRace | Self::LeaseLost)
     }
 }
 
@@ -203,6 +222,7 @@ mod tests {
         assert!(Error::TrialPruned.is_pruned());
         assert!(!Error::LostRace.is_pruned());
         assert!(Error::LostRace.is_retryable());
+        assert!(Error::LeaseLost.is_retryable());
         assert!(!Error::TrialPruned.is_retryable());
     }
 

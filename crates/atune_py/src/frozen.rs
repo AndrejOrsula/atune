@@ -1,16 +1,23 @@
 //! The read-only `FrozenTrial` wrapper.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use atune_facade::space::{Distribution, ParamValue};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyAny, PyDict, PyList};
 
-use crate::convert::state_label;
+use crate::convert::{categorical_value, datetime_from_millis, distribution_dict, state_label};
+use crate::dto::user_attrs_dict;
+use crate::enums::state_member;
 
 /// An immutable snapshot of a finished (or in-flight) trial, as Python sees it.
 ///
-/// Mirrors `atune_facade::trial::FrozenTrial`, resolving categorical values to
-/// their **labels** — categoricals cross the boundary by label, never by index
-/// (see [Search spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)).
+/// Mirrors `atune_facade::trial::FrozenTrial`. Categoricals cross the storage
+/// boundary by **label**, never by index (see [Search
+/// spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)); reading one back
+/// resolves that label to a Python scalar of the type it was suggested as, under
+/// the rule [`params`](FrozenTrial::params) documents.
 #[pyclass(name = "FrozenTrial", frozen, module = "atune")]
 pub(crate) struct FrozenTrial {
     inner: atune_facade::trial::FrozenTrial,
@@ -20,6 +27,40 @@ impl FrozenTrial {
     /// Wraps a core frozen trial.
     pub(crate) const fn new(inner: atune_facade::trial::FrozenTrial) -> Self {
         Self { inner }
+    }
+
+    /// When the trial started, in epoch milliseconds, or `None` if it has not.
+    ///
+    /// Core records a *creation* time on every record, including one that no
+    /// worker has claimed yet, so the start is the creation time of a trial that
+    /// has actually begun — and a `waiting` trial (an enqueued template nothing
+    /// has picked up, or one the sampler declined to fill) reports `None` rather
+    /// than a start it never had, which is also Optuna's answer for it.
+    const fn start_millis(&self) -> Option<u64> {
+        match self.inner.state {
+            atune_facade::trial::TrialState::Waiting => None,
+            // Lifecycle reservation cleanup records a diagnosable `Failed`
+            // trial without ever claiming it. Such a record has neither an
+            // owner nor a heartbeat, so its creation timestamp is not a start.
+            atune_facade::trial::TrialState::Failed
+                if self.inner.worker.is_none() && self.inner.heartbeat_millis.is_none() =>
+            {
+                None
+            }
+            _ => Some(self.inner.created_at_millis),
+        }
+    }
+
+    /// `true` when any intermediate report carried more than one value.
+    ///
+    /// The per-trial shape switch both intermediate accessors read, so the list
+    /// and the dict can never disagree about whether a step's value is a float or
+    /// a list of them.
+    fn multi_objective_reports(&self) -> bool {
+        self.inner
+            .intermediates
+            .iter()
+            .any(|(_, values)| values.len() > 1)
     }
 }
 
@@ -31,17 +72,24 @@ impl FrozenTrial {
         self.inner.number.get()
     }
 
-    /// The trial's life-cycle state as a lowercase string
-    /// (`waiting`/`running`/`paused`/`complete`/`pruned`/`failed`).
+    /// The trial's life-cycle state, as an [`atune.TrialState`](crate::enums)
+    /// member.
+    ///
+    /// Each member **is** the lowercase string this accessor has always returned
+    /// (`waiting`/`running`/`paused`/`complete`/`pruned`/`failed`), because
+    /// `TrialState` subclasses `str` — so `trial.state == "complete"` and
+    /// `trial.state == atune.TrialState.COMPLETE` are both true, and code written
+    /// either way keeps working. Returning the member rather than a bare string
+    /// is what makes the Optuna reading work at all.
     #[getter]
-    fn state(&self) -> &'static str {
-        state_label(self.inner.state)
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        state_member(py, self.inner.state)
     }
 
     /// The single objective value, or `None` if the trial has none yet or is
     /// multi-objective (use [`values`](FrozenTrial::values)).
     #[getter]
-    fn value(&self) -> Option<f64> {
+    pub(crate) fn value(&self) -> Option<f64> {
         self.inner.single_objective_value()
     }
 
@@ -58,10 +106,26 @@ impl FrozenTrial {
         self.inner.error.clone()
     }
 
-    /// The sampled parameters as a dict, with categoricals resolved to their
-    /// original labels.
+    /// User-owned JSON metadata attached to this trial.
     #[getter]
-    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn user_attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        user_attrs_dict(py, &self.inner.user_attrs)
+    }
+
+    /// The sampled parameters as a dict.
+    ///
+    /// A parameter reads back as the type it was suggested as: `suggest_float`
+    /// gives a `float`, `suggest_int` an `int`, `suggest_bool` a `bool`, and
+    /// `suggest_categorical("n", [16, 32, 64])` the `int` `32` — the same object
+    /// type the objective received — so `Model(**best_trial.params)` is safe.
+    ///
+    /// A categorical stores a stable label plus a tagged scalar payload. Reads
+    /// use that payload without parsing the label, so mixed scalar lists retain
+    /// each entry's type and numeric-looking strings remain strings. Old
+    /// untagged string arrays remain readable as strings; their original source
+    /// types cannot be recovered.
+    #[getter]
+    pub(crate) fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         for (name, value) in &self.inner.params {
             match value {
@@ -69,16 +133,23 @@ impl FrozenTrial {
                 ParamValue::I64(v) => dict.set_item(name, *v)?,
                 ParamValue::Bool(v) => dict.set_item(name, *v)?,
                 ParamValue::Cat(index) => {
-                    let label = self
+                    let choices = self
                         .inner
                         .distributions
                         .get(name)
                         .and_then(|dist| match dist {
-                            Distribution::Cat { choices } => choices.label(*index),
+                            Distribution::Cat { choices } => Some(choices),
                             _ => None,
                         });
-                    match label {
-                        Some(label) => dict.set_item(name, label)?,
+                    // The resolution lives in one helper shared with
+                    // `Study.trials_dataframe`, so the two reads of the same
+                    // categorical can never disagree about its type.
+                    let resolved = match choices {
+                        Some(choices) => categorical_value(py, choices, *index)?,
+                        None => None,
+                    };
+                    match resolved {
+                        Some(value) => dict.set_item(name, value)?,
                         // No recorded choice set to resolve against: fall back to
                         // the raw index rather than dropping the parameter.
                         None => dict.set_item(name, *index)?,
@@ -94,13 +165,14 @@ impl FrozenTrial {
     /// For a single-objective trial each entry is `(int, float)`; for a
     /// multi-objective one (any report carrying more than one value) each entry
     /// is `(int, list[float])`, so the list has a single, consistent shape.
+    ///
+    /// This is the **report-order** view, and the shape the rest of this
+    /// binding's reports use;
+    /// [`intermediate_values`](FrozenTrial::intermediate_values) is the same data
+    /// as the `dict[step, value]` Optuna calls by that name.
     #[getter]
     fn intermediates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let multi = self
-            .inner
-            .intermediates
-            .iter()
-            .any(|(_, values)| values.len() > 1);
+        let multi = self.multi_objective_reports();
         let list = PyList::empty(py);
         for (step, values) in &self.inner.intermediates {
             if multi {
@@ -113,6 +185,135 @@ impl FrozenTrial {
         Ok(list)
     }
 
+    /// The intermediate reports as a `dict[step, value]`.
+    ///
+    /// Optuna's spelling, and the one to reach for when you want to look a step
+    /// up (`trial.intermediate_values[10]`) or ask which steps were reported
+    /// (`.keys()`). [`intermediates`](FrozenTrial::intermediates) is the same
+    /// data as an ordered `list[tuple[step, value]]`, kept because it preserves
+    /// **report order** — which a dict built from it does not promise beyond
+    /// insertion order — and because it is the shape the rest of this binding's
+    /// reports use.
+    ///
+    /// A step reported twice keeps its **last** value here, as any dict build
+    /// would; the list keeps both.
+    ///
+    /// For a multi-objective trial (any report carrying more than one value) each
+    /// value is a `list[float]`, exactly as in `intermediates`: the shape is
+    /// chosen once per trial, so the dict is `dict[int, float]` or
+    /// `dict[int, list[float]]` and never a mixture. Taking a single component
+    /// instead would keep the annotation shorter by silently dropping the other
+    /// objectives, which is the trade this binding does not make.
+    #[getter]
+    fn intermediate_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let multi = self.multi_objective_reports();
+        let dict = PyDict::new(py);
+        for (step, values) in &self.inner.intermediates {
+            if multi {
+                dict.set_item(step, values.clone())?;
+            } else {
+                dict.set_item(step, values.first().copied().unwrap_or(f64::NAN))?;
+            }
+        }
+        Ok(dict)
+    }
+
+    /// The largest reported step, or `None` if the trial reported nothing.
+    ///
+    /// The last *step*, not the last report: a trial that reported steps out of
+    /// order still answers with the highest one, which is what "how far did this
+    /// trial get?" asks.
+    #[getter]
+    fn last_step(&self) -> Option<u64> {
+        self.inner.intermediates.iter().map(|(step, _)| *step).max()
+    }
+
+    /// When the trial was created, as a timezone-aware UTC `datetime.datetime`.
+    ///
+    /// Optuna's `datetime_start`. `None` for a trial that has not started —
+    /// a `waiting` trial created by
+    /// [`enqueue`](crate::study::Study) and never claimed has no start time.
+    ///
+    /// The value is **aware**, with `tzinfo=datetime.timezone.utc`: core records
+    /// an unambiguous epoch instant, and a naive value would invite reading it as
+    /// local time. Optuna's are naive local times, so a comparison against one of
+    /// those raises rather than silently comparing two different scales.
+    #[getter]
+    fn datetime_start<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self.start_millis() {
+            Some(millis) => Ok(Some(datetime_from_millis(py, millis)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// When the trial finished, as a timezone-aware UTC `datetime.datetime`.
+    ///
+    /// Optuna's `datetime_complete`, and `None` while the trial is unfinished. As
+    /// with [`datetime_start`](FrozenTrial::datetime_start) the value is aware
+    /// UTC. A `pruned` or `failed` trial has one too — it finished, it just did
+    /// not complete.
+    #[getter]
+    fn datetime_complete<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self.inner.finished_at_millis {
+            Some(millis) => Ok(Some(datetime_from_millis(py, millis)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// How long the trial took, as a `datetime.timedelta`, or `None` unless it
+    /// has both a start and a finish.
+    ///
+    /// Optuna's `duration`. Computed as
+    /// `datetime_complete - datetime_start` — the subtraction of the two objects
+    /// this class hands out, so the three accessors cannot drift apart, and so no
+    /// millisecond arithmetic of ours can overflow.
+    #[getter]
+    fn duration<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let (Some(start), Some(finish)) = (self.start_millis(), self.inner.finished_at_millis)
+        else {
+            return Ok(None);
+        };
+        let start = datetime_from_millis(py, start)?;
+        let finish = datetime_from_millis(py, finish)?;
+        Ok(Some(finish.sub(start)?))
+    }
+
+    /// The distribution each parameter was sampled from, as
+    /// `dict[str, dict[str, Any]]`.
+    ///
+    /// Recorded per trial, because a define-by-run space may differ from trial to
+    /// trial, and holding exactly the parameters [`params`](FrozenTrial::params)
+    /// holds.
+    ///
+    /// Each value is **atune's own** description dict rather than a distribution
+    /// object: a `"kind"` naming the shape, plus what that shape carries.
+    ///
+    /// ```python
+    /// {"lr":  {"kind": "float", "low": 1e-05, "high": 0.1, "log": True, "step": None},
+    ///  "n":   {"kind": "int", "low": 1, "high": 8, "log": False, "step": 1},
+    ///  "opt": {"kind": "categorical", "choices": ["adam", "sgd"]},
+    ///  "amp": {"kind": "bool"}}
+    /// ```
+    ///
+    /// `choices` entries carry the exact tagged scalar types `params` gives
+    /// them; labels are never parsed to guess a type.
+    ///
+    /// **This is not Optuna's shape.** Optuna returns
+    /// `dict[str, BaseDistribution]` — `FloatDistribution`/`IntDistribution`/
+    /// `CategoricalDistribution` objects with attribute access (`dist.low`),
+    /// `single()`, `to_external_repr()` and pickling. atune has no Python
+    /// distribution classes and does not invent them here, so code that reaches
+    /// for an attribute needs `dist["low"]` instead. The keys, the parameter names
+    /// and the meaning of each bound are the same.
+    #[getter]
+    fn distributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (name, distribution) in &self.inner.distributions {
+            dict.set_item(name, distribution_dict(py, distribution)?)?;
+        }
+        Ok(dict)
+    }
+
     /// A short repr naming the trial number and state.
     fn __repr__(&self) -> String {
         format!(
@@ -120,5 +321,40 @@ impl FrozenTrial {
             self.inner.number.get(),
             state_label(self.inner.state)
         )
+    }
+
+    /// Value equality over the whole record, as Optuna's `FrozenTrial` has.
+    ///
+    /// Every read of a study builds fresh wrappers, so
+    /// `study.trials[0] == study.trials[0]` compared **identities** and was
+    /// `False` — for two snapshots of one trial, which is the comparison a caller
+    /// writing `assert best in study.trials` or diffing two reads actually means.
+    /// The core record derives `PartialEq`, and this defers to it: two trials are
+    /// equal when every field is, `state`, `values`, `intermediates` and
+    /// timestamps included. A trial that is still running therefore stops being
+    /// equal to the snapshot taken before it finished, which is the honest answer
+    /// — a snapshot is of a moment, not of an identity.
+    ///
+    /// Anything that is not a `FrozenTrial` compares unequal rather than raising.
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .cast::<Self>()
+            .is_ok_and(|other| self.inner == other.get().inner)
+    }
+
+    /// Hashes the identity that every value-equal pair shares.
+    ///
+    /// `__eq__` compares the whole record, but a record's `id` and `number` are
+    /// fixed at creation, so two equal trials always agree on them — which is all
+    /// `hash(a) == hash(b)` for `a == b` requires. Hashing the mutable fields
+    /// instead would be legal and useless: the objective values are `f64`, and a
+    /// key whose hash changes as the trial finishes is a key that gets lost in the
+    /// dict it was put in.
+    fn __hash__(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.inner.study.get().hash(&mut hasher);
+        self.inner.id.get().hash(&mut hasher);
+        self.inner.number.get().hash(&mut hasher);
+        hasher.finish()
     }
 }

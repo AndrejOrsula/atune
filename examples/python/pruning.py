@@ -117,9 +117,11 @@ def objective(trial: atune.Trial) -> float:
         # propagate is the idiomatic path. The trial is then recorded `pruned`
         # and keeps the intermediate it last reported — which is why the curve
         # has to *fall* (see the module docstring).
-        trial.report(step, learning_curve(x, step))
+        trial.report(learning_curve(x, step), step)
     # A trial that survives the ladder is worth its converged loss.
     return learning_curve(x, MAX_RESOURCE)
+
+
 # --8<-- [end:objective]
 
 
@@ -147,6 +149,8 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
     params = best.params
     for name in sorted(params):
         print(f"best.param.{name}: {params[name]!r}")
+
+
 # --8<-- [end:parity]
 
 
@@ -168,7 +172,7 @@ def main() -> None:
     study.optimize(objective, n_trials=TRIALS, n_jobs=JOBS)
     # --8<-- [end:study]
 
-    states = [trial.state for trial in study.trials()]
+    states = [trial.state for trial in study.trials]
     n_pruned = sum(1 for state in states if state == "pruned")
     n_complete = sum(1 for state in states if state == "complete")
     best = study.best_trial

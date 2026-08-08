@@ -20,6 +20,8 @@ pub(crate) mod runtime;
 
 mod handle;
 mod lineage;
+mod locator;
+mod observer;
 mod view;
 
 #[cfg(test)]
@@ -27,14 +29,21 @@ mod loop_tests;
 
 pub use handle::{FinalReport, ReevalEntry, RetryPolicy, RetryRecord, Study, StudyBuilder};
 pub use lineage::{LineageEntry, fork_lineage};
+pub use locator::StudyLocator;
+pub use observer::{StudyEvent, StudyObserver, TracingObserver};
 pub use view::StudyView;
+
+// The identity data types live beside the storage capability, but are
+// re-exported here because adapters meet them through `StudyLocator`.
+pub use crate::storage::{StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary};
 
 // Re-exported for convenience: a cursor is a storage concept, but almost every
 // caller meets it through a `StudyView`.
 pub use crate::storage::Cursor;
 
 use crate::error::{Error, Result};
-use crate::seed_protocol::{Aggregate, SeedProtocol};
+use crate::scheduler::ScriptedSchedulerCapability;
+use crate::seed_protocol::{Aggregate, MAX_FAN_WIDTH, SeedProtocol};
 use crate::space::SpaceSchema;
 use serde::{Deserialize, Serialize};
 
@@ -117,8 +126,25 @@ impl ResourceUnit {
 pub struct Budget {
     /// Maximum number of trials to create.
     pub max_trials: Option<u64>,
-    /// Maximum total fidelity, in the study's
-    /// [`ResourceUnit`], summed over trials.
+    /// Cooperative maximum total fidelity, in the study's [`ResourceUnit`],
+    /// summed over durable trial reports.
+    ///
+    /// The gate is evaluated from a storage snapshot before new work starts.
+    /// Already-running trials may therefore carry the durable total past this
+    /// value when multiple handles execute concurrently. Use it as a stop
+    /// signal, not as an atomic cross-process reservation.
+    ///
+    /// The overshoot is bounded, not unknown. Admission stops the instant the
+    /// durable total reaches the limit, so everything above it is work that was
+    /// already in flight: with `P` handles running concurrently and a per-trial
+    /// charge of at most `F` units, the total can exceed the limit by at most
+    /// `P * F`. A single handle therefore overshoots by at most the one trial
+    /// that crossed the line.
+    ///
+    /// A hard atomic reservation was considered and deliberately not built: it
+    /// would need an owning cross-process protocol to reserve and settle units
+    /// before every evaluation, and this budget stops a search rather than
+    /// metering a paid resource, so the bound above is what the contract owes.
     pub max_fidelity_units: Option<u64>,
     /// Wall-clock deadline, in the study clock's milliseconds. Compared
     /// against a [`Clock`](crate::clock::Clock); never read from the OS here.
@@ -145,7 +171,10 @@ impl Budget {
         }
     }
 
-    /// Sets the fidelity budget.
+    /// Sets the cooperative fidelity budget.
+    ///
+    /// This is an ask-time stop signal based on durable reports, not an atomic
+    /// reservation. Concurrent in-flight trials can overshoot it.
     #[must_use]
     pub const fn with_fidelity_units(mut self, units: u64) -> Self {
         self.max_fidelity_units = Some(units);
@@ -206,6 +235,10 @@ pub struct StudyConfig {
     resource_unit: ResourceUnit,
     metric_names: Option<Vec<String>>,
     seed_protocol: SeedProtocol,
+    /// The scheduler capability recorded when a `StudyBuilder` creates this
+    /// study. `None` is intentionally ambiguous and is rejected by the
+    /// scripted CLI, which keeps legacy/direct-storage studies fail-closed.
+    scheduler_capability: Option<ScriptedSchedulerCapability>,
 }
 
 impl StudyConfig {
@@ -221,6 +254,7 @@ impl StudyConfig {
             resource_unit: ResourceUnit::default(),
             metric_names: None,
             seed_protocol: SeedProtocol::new(),
+            scheduler_capability: None,
         }
     }
 
@@ -339,6 +373,16 @@ impl StudyConfig {
         self.seed_protocol
     }
 
+    /// The exact scheduler capability recorded at study creation, if any.
+    ///
+    /// `None` means the study predates this marker or was written directly to
+    /// storage without a [`StudyBuilder`]. It is
+    /// intentionally not interpreted as the no-op scheduler by consumers.
+    #[must_use]
+    pub const fn scheduler_capability(&self) -> Option<ScriptedSchedulerCapability> {
+        self.scheduler_capability
+    }
+
     /// The objective names, if they were declared.
     #[must_use]
     pub fn metric_names(&self) -> Option<&[String]> {
@@ -384,7 +428,34 @@ impl StudyConfig {
                 "the MeanMinusStd risk-aversion λ must be finite, got {lambda}"
             )));
         }
+        for (label, width) in [
+            ("tune_seeds", self.seed_protocol.tune_seeds()),
+            ("test_seeds", self.seed_protocol.test_seeds()),
+        ] {
+            if width > MAX_FAN_WIDTH {
+                return Err(Error::InvalidSpace(format!(
+                    "{label} = {width} exceeds the {MAX_FAN_WIDTH} fan-width cap; beyond it the \
+                     tune and test seed streams stop being disjoint"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Records the capability reported by the scheduler that will run this study.
+    ///
+    /// [`StudyBuilder::create`] applies this automatically. Callers that first
+    /// persist a configuration through [`StudyCatalog`]
+    /// must apply the result of [`Scheduler::scripted_capability`](crate::scheduler::Scheduler::scripted_capability)
+    /// before the atomic catalog insertion, so later scripted clients can fail
+    /// closed instead of guessing which scheduler created the study.
+    #[must_use]
+    pub const fn with_scheduler_capability(
+        mut self,
+        capability: ScriptedSchedulerCapability,
+    ) -> Self {
+        self.scheduler_capability = Some(capability);
+        self
     }
 }
 
@@ -408,6 +479,10 @@ struct StudyConfigRepr {
     /// keeping the on-disk goldens unchanged.
     #[serde(default, skip_serializing_if = "SeedProtocol::is_single_seed_default")]
     seed_protocol: SeedProtocol,
+    /// Missing means legacy or direct-storage creation; consumers must fail
+    /// closed rather than treating it as [`NopScheduler`](crate::scheduler::NopScheduler).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduler_capability: Option<ScriptedSchedulerCapability>,
 }
 
 impl TryFrom<StudyConfigRepr> for StudyConfig {
@@ -422,6 +497,7 @@ impl TryFrom<StudyConfigRepr> for StudyConfig {
             resource_unit: repr.resource_unit,
             metric_names: repr.metric_names,
             seed_protocol: repr.seed_protocol,
+            scheduler_capability: repr.scheduler_capability,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -438,6 +514,7 @@ impl From<StudyConfig> for StudyConfigRepr {
             resource_unit: cfg.resource_unit,
             metric_names: cfg.metric_names,
             seed_protocol: cfg.seed_protocol,
+            scheduler_capability: cfg.scheduler_capability,
         }
     }
 }
@@ -565,6 +642,37 @@ mod tests {
             assert!(
                 matches!(bad.validate(), Err(Error::InvalidSpace(_))),
                 "a non-finite λ ({lambda}) must be InvalidSpace"
+            );
+        }
+    }
+
+    /// Above the cap the tune and test replicate streams stop being disjoint,
+    /// so a configuration could be *tested* on a seed it was *tuned* on — the
+    /// one thing the two-stream split exists to prevent. Configuration is
+    /// where that has to fail, because by sampling time the seed is already
+    /// wrong and nothing downstream can tell.
+    #[test]
+    fn a_fan_wider_than_the_cap_is_rejected_before_it_can_alias_a_seed() {
+        use crate::seed_protocol::MAX_FAN_WIDTH;
+
+        let widest = StudyConfig::new("s").with_seed_protocol(
+            SeedProtocol::new()
+                .with_tune_seeds(MAX_FAN_WIDTH)
+                .with_test_seeds(MAX_FAN_WIDTH),
+        );
+        assert!(widest.validate().is_ok(), "the cap itself is legal");
+
+        for protocol in [
+            SeedProtocol::new().with_tune_seeds(MAX_FAN_WIDTH + 1),
+            SeedProtocol::new().with_test_seeds(MAX_FAN_WIDTH + 1),
+            SeedProtocol::new().with_tune_seeds(u32::MAX),
+        ] {
+            let cfg = StudyConfig::new("s").with_seed_protocol(protocol);
+            assert!(
+                matches!(cfg.validate(), Err(Error::InvalidSpace(_))),
+                "a fan of {}/{} must be rejected",
+                protocol.tune_seeds(),
+                protocol.test_seeds()
             );
         }
     }

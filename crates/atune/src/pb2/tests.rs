@@ -15,11 +15,15 @@
 )]
 
 use super::Pb2;
-use crate::scheduler::{Decision, Scheduler};
+use crate::scheduler::{Decision, FanReportMode, Scheduler};
+use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
+use atune_core::objective::{Outcome, TrialCtx};
+use atune_core::seed_protocol::SeedProtocol;
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::study::{Direction, StudyView};
+use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -466,6 +470,7 @@ fn a_zero_interval_is_rejected_and_config_is_exposed() {
         .with_top_fraction(-1.0)
         .with_candidates(9000)
         .with_beta(1.5);
+    assert_eq!(pb2.fan_report_mode(), FanReportMode::AlignedAggregate);
     assert_eq!(pb2.interval(), 5);
     assert_eq!(
         pb2.bottom_fraction(),
@@ -482,6 +487,29 @@ fn a_zero_interval_is_rejected_and_config_is_exposed() {
         pb2.state().unwrap().is_none(),
         "PB2 recomputes from the view — no persistent state"
     );
+}
+
+#[test]
+fn pb2_executes_the_real_aligned_two_seed_report_path() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(Pb2::new(100).unwrap()))
+        .budget(Budget::trials(1))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("pb2-fan"))
+        .unwrap();
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> atune_core::Result<Outcome> {
+            ctx.report(1, &[3.0])?;
+            Ok(3.0.into())
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let trial = view.all().next().unwrap();
+    assert_eq!(trial.state, TrialState::Complete);
+    assert_eq!(trial.intermediates, vec![(1, vec![3.0]), (2, vec![3.0])]);
+    assert_eq!(study.trial_fan(trial.id).unwrap().unwrap().tune.len(), 2);
 }
 
 /// The GP warmup fallback: too few `(t, θ) → y` observations (a flat one-step

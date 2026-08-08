@@ -1,0 +1,113 @@
+# See https://pre-commit.com for more information
+# See https://pre-commit.com/hooks.html for more hooks
+
+exclude: Cargo.lock
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-ast
+      - id: check-builtin-literals
+      - id: check-case-conflict
+      - id: check-docstring-first
+      - id: check-executables-have-shebangs
+      - id: check-merge-conflict
+      - id: check-shebang-scripts-are-executable
+        exclude: \.rs$
+      - id: check-symlinks
+      - id: check-toml
+      - id: check-vcs-permalinks
+      - id: check-xml
+      - id: check-yaml
+      - id: debug-statements
+      - id: destroyed-symlinks
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: fix-byte-order-marker
+      - id: mixed-line-ending
+      - id: name-tests-test
+      - id: requirements-txt-fixer
+      - id: sort-simple-yaml
+      - id: trailing-whitespace
+
+  - repo: https://github.com/lovesegfault/beautysh
+    rev: v6.2.1
+    hooks:
+      - id: beautysh
+        additional_dependencies: ["setuptools<82"]
+
+  - repo: https://github.com/psf/black
+    rev: 24.4.2
+    hooks:
+      - id: black
+
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.2.6
+    hooks:
+      - id: codespell
+        args: ["--ignore-words-list", "crate,ratatui,ot"]
+        exclude: Cargo.lock
+
+  - repo: https://github.com/hadolint/hadolint
+    rev: v2.13.0-beta
+    hooks:
+      - id: hadolint-docker
+        args: [--ignore, DL3008]
+
+  - repo: https://github.com/pycqa/isort
+    rev: 5.13.2
+    hooks:
+      - id: isort
+        args: ["--profile", "black"]
+
+  - repo: https://github.com/executablebooks/mdformat
+    rev: 0.7.17
+    hooks:
+      - id: mdformat
+        # The published corpus is not CommonMark, and mdformat has already been
+        # measured damaging it in four distinct ways:
+        #
+        #   1. `!!! note` — the indented body reads as an indented code block and
+        #      comes back fenced, which renders as an empty admonition followed by
+        #      the prose in monospace, backticks and asterisks literal. It had done
+        #      this to 15 admonitions across 11 published pages.
+        #   2. `{{ code_block(..., languages=["python"]) }}` — the brackets are
+        #      escaped to `\[`/`\]`, which stops being a macro call.
+        #   3. `docs/reference/cli.md` and `errors.md` are written by
+        #      `cargo dev generate-all`; reformatting them makes `--mode check`
+        #      fail on files no human owns.
+        #   4. Indented continuation under a list item is re-indented from four
+        #      spaces to two, which python-markdown reads differently.
+        #
+        # Only (1) has a plugin, so the exclusion is the load-bearing half; the
+        # plugin below is defence for a README that grows an admonition, and for
+        # whoever narrows this exclusion later.
+        exclude: ^docs/
+        additional_dependencies: ["mdformat-admon==2.0.6"]
+
+  - repo: https://github.com/AndrejOrsula/pre-commit-cargo
+    rev: 0.3.0
+    hooks:
+      - id: cargo-fmt
+      - id: cargo-update
+      - id: cargo-clippy
+        args: ["--workspace", "--all-targets", "--", "--deny=warnings"]
+      - id: cargo-check
+        args: ["--workspace", "--all-targets"]
+      - id: cargo-test
+        args: ["--workspace", "--all-targets"]
+      - id: cargo-test-doc
+        args: ["--workspace", "--exclude", "gymnasium_sys"]
+      - id: cargo-doc
+        args:
+          [
+            "--workspace",
+            "--exclude",
+            "gymnasium_sys",
+            "--no-deps",
+            "--document-private-items",
+          ]
+      - id: cargo-miri-test
+        args: ["--workspace"]
+      - id: cargo-miri-run
+      - id: cargo-deny-check

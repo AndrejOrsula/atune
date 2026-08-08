@@ -172,18 +172,8 @@ impl StudyView {
             return None;
         }
         let mut best: Option<(&FrozenTrial, Point<'_>)> = None;
-        for trial in self.visible() {
-            let Some(values) = trial.objective_value() else {
-                continue;
-            };
-            // A `NaN` objective is incomparable rubbish and never wins — but it
-            // must not become the incumbent either, or a well-formed trial would
-            // beat it merely by existing and the answer would depend on which
-            // trial was seen first.
-            if values.len() != 1 || values.iter().any(|value| value.is_nan()) {
-                continue;
-            }
-            let candidate = Point::new(values, trial.constraints.as_slice());
+        for (trial, values, constraints) in self.comparable() {
+            let candidate = Point::new(values, constraints);
             let better = match best {
                 None => true,
                 // Strict: a tie answers `false`, so the incumbent (the lower
@@ -289,19 +279,18 @@ impl StudyView {
         crate::pareto::hypervolume(&front, reference, &self.directions)
     }
 
-    /// The visible trials that carry an objective vector of the study's arity,
-    /// with their values and constraints borrowed for comparison.
+    /// The visible trials that carry a comparable objective vector, with their
+    /// values and constraints borrowed for comparison.
     ///
-    /// In trial-number order, because [`all`](StudyView::all) is.
+    /// A vector is comparable only when it has the study's arity and contains
+    /// no `NaN`. In trial-number order, because [`all`](StudyView::all) is.
     fn comparable(&self) -> Vec<(&FrozenTrial, &[f64], &[f64])> {
         self.visible()
             .filter_map(|trial| {
                 let values = trial.objective_value()?;
-                (values.len() == self.directions.len()).then_some((
-                    trial,
-                    values,
-                    trial.constraints.as_slice(),
-                ))
+                (values.len() == self.directions.len()
+                    && values.iter().all(|value| !value.is_nan()))
+                .then_some((trial, values, trial.constraints.as_slice()))
             })
             .collect()
     }
@@ -435,10 +424,13 @@ mod tests {
         view.upsert(trial(0, TrialState::Failed, Some(-100.0)));
         view.upsert(trial(1, TrialState::Running, Some(-50.0)));
         view.upsert(trial(2, TrialState::Complete, Some(f64::NAN)));
+        let mut wrong_arity = trial(3, TrialState::Complete, Some(-75.0));
+        wrong_arity.values = Some(vec![-75.0, 1.0]);
+        view.upsert(wrong_arity);
         assert_eq!(view.best(), None, "nothing comparable yet");
 
-        view.upsert(trial(3, TrialState::Complete, Some(2.0)));
-        assert_eq!(view.best().map(|t| t.number.get()), Some(3));
+        view.upsert(trial(4, TrialState::Complete, Some(2.0)));
+        assert_eq!(view.best().map(|t| t.number.get()), Some(4));
     }
 
     #[test]
@@ -499,6 +491,30 @@ mod tests {
             .map(|trial| trial.number.get())
             .collect();
         assert_eq!(front, [0, 1]);
+    }
+
+    #[test]
+    fn all_invalid_objectives_produce_no_best_or_front() {
+        let mut single = empty_view(vec![Direction::Minimize]);
+        single.upsert(trial(0, TrialState::Complete, Some(f64::NAN)));
+        let mut wrong_arity = trial(1, TrialState::Complete, Some(0.0));
+        wrong_arity.values = Some(vec![0.0, 1.0]);
+        single.upsert(wrong_arity);
+
+        assert!(single.best().is_none());
+        assert!(single.pareto_front().is_empty());
+        assert!(single.nadir_point().is_none());
+
+        let mut multi = empty_view(vec![Direction::Minimize, Direction::Maximize]);
+        let mut nan = trial(0, TrialState::Complete, None);
+        nan.values = Some(vec![f64::NAN, 1.0]);
+        multi.upsert(nan);
+        let mut wrong_arity = trial(1, TrialState::Complete, None);
+        wrong_arity.values = Some(vec![0.0]);
+        multi.upsert(wrong_arity);
+
+        assert!(multi.pareto_front().is_empty());
+        assert!(multi.nadir_point().is_none());
     }
 
     /// A feasible trial outranks an infeasible one whatever its objectives say.

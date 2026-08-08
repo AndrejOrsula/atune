@@ -86,7 +86,7 @@ pub use kernel::{MAX_EPSILON, TvKernel, temporal_factor};
 
 use atune_core::error::Result;
 use atune_core::id::TrialId;
-use atune_core::scheduler::{Decision, Scheduler, SchedulerState};
+use atune_core::scheduler::{Decision, FanReportMode, Scheduler, SchedulerState};
 use atune_core::seed::{Stream, rng_from_seed, seed_for};
 use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::study::{Direction, StudyView};
@@ -639,6 +639,10 @@ impl Pb2 {
 }
 
 impl Scheduler for Pb2 {
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
+    }
+
     /// Exploits-and-explores at each interval with the GP-UCB explore step; see the
     /// [type docs](Pb2).
     ///

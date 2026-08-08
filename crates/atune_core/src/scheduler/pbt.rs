@@ -252,10 +252,10 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// This is **single-seed** PBT: it works directly on the
 /// [`Fork`](Decision::Fork)/checkpoint seam, where each trial is one evaluation
 /// and streams a value per [`report`](crate::objective::TrialCtx::report). A
-/// *fanned* population (PBT over multi-seed fans) needs the fan×fork wiring
-/// remains unavailable: during a fan the loop captures per-replicate
-/// reports and does not stream them to [`on_report`](Scheduler::on_report), so
-/// PBT never sees a fan's intervals — and is left to later work.
+/// *fanned* population receives deterministic aligned aggregates only after all
+/// replicates finish a fan. PBT can therefore fork at aggregate report
+/// intervals, but cannot make a per-replicate or partially evaluated mid-fan
+/// decision.
 ///
 /// # Determinism
 ///
@@ -506,6 +506,10 @@ impl Pbt {
 }
 
 impl Scheduler for Pbt {
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        super::FanReportMode::AlignedAggregate
+    }
+
     /// Exploits-and-explores at each interval; see the [type docs](Pbt).
     ///
     /// # Errors

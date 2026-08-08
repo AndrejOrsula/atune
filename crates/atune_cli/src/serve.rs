@@ -2,9 +2,9 @@
 //!
 //! Opens the backing storage by spec (the same `open_storage` front door every
 //! tool shares), binds a listener (loopback by default), prints the bound
-//! address, warns loudly if the bind is non-loopback, and hands off to the
-//! `RemoteStorage` accept loop — which never returns. The security posture is
-//! deliberate: no auth, no TLS; identity is the
+//! address and the connection limit, warns loudly if the bind is non-loopback,
+//! and hands off to the `RemoteStorage` accept loop — which never returns. The
+//! security posture is deliberate: no auth, no TLS; identity is the
 //! network's (tailscale / VPN / trusted LAN).
 use std::net::TcpListener;
 
@@ -25,14 +25,22 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
         .map_err(|err| CliError::usage(format!("cannot bind `{bind}`: {err}")))?;
     let local = listener.local_addr().map_err(CliError::Io)?;
 
+    // Bounded concurrency is policy the operator chose, so the banner states it:
+    // a worker refused at the limit reports that limit, and the two numbers
+    // should be readable in the same place.
+    let config = atune::remote::ServeConfig::new().with_max_connections(args.max_connections);
+    let limit = config.max_connections();
+
     if local.ip().is_loopback() {
         println!(
-            "atune serve: listening on {local} (loopback), serving `{}`",
+            "atune serve: listening on {local} (loopback), serving `{}`, up to {limit} \
+             concurrent workers",
             args.storage
         );
     } else {
         println!(
-            "atune serve: listening on {local} (NON-LOOPBACK), serving `{}`",
+            "atune serve: listening on {local} (NON-LOOPBACK), serving `{}`, up to {limit} \
+             concurrent workers",
             args.storage
         );
         eprintln!(
@@ -44,5 +52,5 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
     }
 
     // The accept loop never returns; the `!` coerces to `CliResult<()>`.
-    atune::remote::serve(storage, listener)
+    atune::remote::serve_with(storage, listener, config)
 }

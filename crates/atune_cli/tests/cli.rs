@@ -18,8 +18,13 @@
 //! toward it.
 
 use assert_cmd::Command;
+use atune::atune_core::scheduler::{Decision, Scheduler};
+use atune::atune_core::storage::{JournalStorage, Storage};
+use atune::atune_core::study::{Study, StudyConfig, StudyView};
+use atune::atune_core::trial::TrialMeta;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use tempfile::TempDir;
 
@@ -96,6 +101,11 @@ fn journal(dir: &TempDir, name: &str) -> String {
         .to_str()
         .expect("the temp path is UTF-8")
         .to_owned()
+}
+
+/// The durable scripted-operation pointer beside `study`.
+fn session(study: &str) -> PathBuf {
+    PathBuf::from(format!("{study}.session"))
 }
 
 /// Runs `atune trials --format json` and returns the parsed array.
@@ -210,6 +220,15 @@ fn ask_then_tell_do_one_scripted_round() {
         "sampled value {value} in range"
     );
 
+    let storage = JournalStorage::open(&study).unwrap();
+    assert_eq!(
+        storage
+            .study_config(atune::atune_core::id::StudyId::new(0))
+            .unwrap()
+            .scheduler_capability(),
+        Some(atune::atune_core::scheduler::ScriptedSchedulerCapability::Nop)
+    );
+
     // `tell` records the objective for that trial (found via the session pointer).
     atune()
         .args(["tell", "--study", &study, "0.123"])
@@ -222,6 +241,287 @@ fn ask_then_tell_do_one_scripted_round() {
     assert_eq!(trials[0]["state"], "complete");
     assert_eq!(trials[0]["value"].as_f64().unwrap(), 0.123);
     assert_eq!(trials[0]["params"]["x"].as_f64().unwrap(), value);
+}
+
+/// A pointer publish failure retires the live owner instead of stranding it.
+#[test]
+fn failed_session_publish_leaves_no_running_trial() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "pointer-fault.atj");
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .env("ATUNE_SESSION_WRITE_FAIL", "1")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "injected scripted-session publish failure",
+        ));
+
+    let trials = trials_json(&study);
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0]["state"], "failed");
+    assert!(
+        trials[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("scripted handoff failed"))
+    );
+}
+
+/// A suggestion failure after the trial is claimed leaves the complete
+/// handoff available so the operation can be retried or told.
+#[test]
+fn failed_suggest_preserves_a_recoverable_session() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "suggest-fault.atj");
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    atune()
+        .args(["tell", "--study", &study, "0.1"])
+        .assert()
+        .success();
+
+    // The study-wide distribution gate fails only after the second trial has
+    // been claimed; this is the real post-claim suggestion fault seam.
+    atune()
+        .args(["ask", "--study", &study, "x", "int(0,1)"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("incompatible"));
+
+    assert!(
+        session(&study).exists(),
+        "the failed ask remains addressable"
+    );
+    let trials = trials_json(&study);
+    assert_eq!(trials.len(), 2);
+    assert_eq!(trials[1]["state"], "running");
+
+    atune()
+        .args(["tell", "--study", &study, "0.2"])
+        .assert()
+        .success();
+    assert_eq!(trials_json(&study)[1]["state"], "complete");
+}
+
+/// A token fault before the pointer can be published terminalizes the claim.
+#[test]
+fn failed_handoff_token_leaves_no_running_trial() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "token-fault.atj");
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .env("ATUNE_HANDOFF_TOKEN_FAIL", "1")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "injected scripted-handoff token failure",
+        ));
+
+    let trials = trials_json(&study);
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0]["state"], "failed");
+}
+
+/// A custom/pruning scheduler is marked unsupported and rejected before CLI
+/// load can substitute its default `NopScheduler`.
+#[test]
+fn scripted_cli_rejects_an_external_scheduler_before_trial_creation() {
+    struct ExternalPruner;
+
+    impl Scheduler for ExternalPruner {
+        fn on_report(
+            &self,
+            _study: &StudyView,
+            _trial: &TrialMeta,
+            _step: u64,
+            _values: &[f64],
+        ) -> atune::Result<Decision> {
+            Ok(Decision::Prune)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "external-pruner.atj");
+    let storage = Arc::new(JournalStorage::open(&study).unwrap());
+    Study::builder()
+        .storage(storage)
+        .scheduler(Arc::new(ExternalPruner))
+        .create(StudyConfig::new("external-pruner"))
+        .unwrap();
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("cannot reconstruct"));
+    assert!(trials_json(&study).is_empty());
+}
+
+/// A study written directly to storage has no exact scheduler marker and is
+/// rejected rather than being interpreted as a no-op scheduler.
+#[test]
+fn scripted_cli_rejects_a_legacy_ambiguous_scheduler() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "legacy-scheduler.atj");
+    let storage = JournalStorage::open(&study).unwrap();
+    storage
+        .create_study(StudyConfig::new("legacy-scheduler"))
+        .unwrap();
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("legacy or ambiguous"));
+    assert!(trials_json(&study).is_empty());
+}
+
+/// A torn/malformed pointer fails before a study or trial can be created.
+#[test]
+fn malformed_session_fails_loudly_before_creation() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "torn.atj");
+    std::fs::write(session(&study), b"{\"version\":1").unwrap();
+
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("json"));
+    let journal = std::fs::read_to_string(&study).unwrap();
+    assert_eq!(
+        journal.lines().count(),
+        1,
+        "only the journal header may precede session validation"
+    );
+}
+
+/// A numeric trial id is not a mutation capability; partial inherited identity
+/// fails before creating work.
+#[test]
+fn bare_trial_environment_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "bare-env.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .env("ATUNE_TRIAL", "0")
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("incomplete scripted handoff"))
+        .stderr(predicates::str::contains("ATUNE_STUDY"));
+    let journal = std::fs::read_to_string(&study).unwrap();
+    assert_eq!(journal.lines().count(), 1);
+}
+
+/// A forged owner cannot consume the true operation; restoring the pointer
+/// makes the original handoff usable again.
+#[test]
+fn session_owner_mismatch_preserves_recovery() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "owner-mismatch.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    let pointer = session(&study);
+    let original = std::fs::read(&pointer).unwrap();
+    let mut value: Value = serde_json::from_slice(&original).unwrap();
+    value["worker"] = Value::from(value["worker"].as_u64().unwrap() + 1);
+    std::fs::write(&pointer, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    atune()
+        .args(["tell", "--study", &study, "0.25"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("no longer owns"));
+    assert_eq!(trials_json(&study)[0]["state"], "running");
+
+    std::fs::write(&pointer, original).unwrap();
+    atune()
+        .args(["tell", "--study", &study, "0.25"])
+        .assert()
+        .success();
+    assert_eq!(trials_json(&study)[0]["state"], "complete");
+}
+
+/// The complete environment identity used by `atune run` children can join
+/// and finish the exact operation without relying on the single pointer file.
+#[test]
+fn complete_environment_handoff_uses_the_owner_epoch() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "environment-handoff.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    let pointer = session(&study);
+    let identity: Value = serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
+    std::fs::remove_file(&pointer).unwrap();
+    let study_id = identity["study"].as_u64().unwrap().to_string();
+    let trial = identity["trial"].as_u64().unwrap().to_string();
+    let worker = identity["worker"].as_u64().unwrap().to_string();
+    let epoch = identity["epoch"].as_u64().unwrap().to_string();
+    let sampler = identity["sampler"].as_str().unwrap();
+
+    atune()
+        .args(["ask", "--study", &study, "y", "uniform(0,1)"])
+        .env("ATUNE_STUDY", &study_id)
+        .env("ATUNE_TRIAL", &trial)
+        .env("ATUNE_TRIAL_WORKER", &worker)
+        .env("ATUNE_TRIAL_EPOCH", &epoch)
+        .env("ATUNE_SAMPLER", sampler)
+        .assert()
+        .success();
+    atune()
+        .args(["tell", "--study", &study, "0.5"])
+        .env("ATUNE_STUDY", study_id)
+        .env("ATUNE_TRIAL", trial)
+        .env("ATUNE_TRIAL_WORKER", worker)
+        .env("ATUNE_TRIAL_EPOCH", epoch)
+        .env("ATUNE_SAMPLER", sampler)
+        .assert()
+        .success();
+
+    let trials = trials_json(&study);
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0]["state"], "complete");
+    assert!(trials[0]["params"]["x"].is_number());
+    assert!(trials[0]["params"]["y"].is_number());
+}
+
+/// A crash after terminal commit but before pointer removal is an idempotent
+/// outbox replay, not a second terminal mutation.
+#[test]
+fn tell_replays_terminal_before_pointer_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "tell-replay.atj");
+    atune()
+        .args(["ask", "--study", &study, "x", "uniform(0,1)"])
+        .assert()
+        .success();
+    let pointer = session(&study);
+    let saved = std::fs::read(&pointer).unwrap();
+
+    atune()
+        .args(["tell", "--study", &study, "0.75"])
+        .assert()
+        .success();
+    std::fs::write(&pointer, saved).unwrap();
+    atune()
+        .args(["tell", "--study", &study, "0.75"])
+        .assert()
+        .success();
+
+    assert!(!pointer.exists());
+    let trials = trials_json(&study);
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0]["state"], "complete");
+    assert_eq!(trials[0]["value"], 0.75);
 }
 
 /// A child that exits non-zero is recorded `failed`, and the run keeps going.
@@ -365,6 +665,84 @@ fn a_study_resumes_across_two_run_invocations() {
             "trial {i} value changed across resume"
         );
     }
+}
+
+#[test]
+fn run_resume_uses_the_stored_space_without_requiring_param_flags() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "resume-stored-space.atj");
+    let program = child();
+
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "1",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .success();
+
+    atune()
+        .args([
+            "run", "--study", &study, "--trials", "2", "--", &program, "--x={x}",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("(resumed)"));
+
+    assert_eq!(trials_json(&study).len(), 2);
+}
+
+#[test]
+fn run_resume_rejects_param_declarations_that_conflict_with_stored_space() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "resume-conflicting-space.atj");
+    let program = child();
+
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "1",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .success();
+
+    atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "2",
+            "--param",
+            "x=uniform(0,2)",
+            "--",
+            &program,
+            "--x={x}",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "conflict with the study's stored search space",
+        ));
+
+    assert_eq!(trials_json(&study).len(), 1, "the conflict starts no trial");
 }
 
 /// The seed protocol is fixed at creation and persisted with the study, so a

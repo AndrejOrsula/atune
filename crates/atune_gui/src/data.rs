@@ -17,7 +17,7 @@ pub(crate) struct StudyData {
     /// The trials, with replicate fans attached where the study has them.
     pub view: StudyView,
     /// Normalized PED-ANOVA importances for objective 0, most important first;
-    /// empty for a multi-objective study or when none could be computed.
+    /// empty for a multi-objective study.
     pub importances: Vec<(String, f64)>,
 }
 
@@ -34,15 +34,26 @@ impl StudyData {
     ///
     /// Anything [`open_storage`](atune::open_storage) or
     /// [`Study::load`](atune_core::study::Study::load) reports — a spec whose
-    /// backend this build lacks, a missing file, or a study id `0` that is not
-    /// present.
+    /// backend this build lacks, a missing/ambiguous catalog, or an importance
+    /// computation failure.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load(spec: &str) -> atune::Result<Self> {
-        use atune_core::id::StudyId;
-        use atune_core::study::Study;
+        use atune_core::error::Error;
+        use atune_core::study::{Study, StudyLoadOutcome, StudyLocator};
 
         let storage = atune::open_storage(spec)?;
-        let study = Study::builder().storage(storage).load(StudyId::new(0))?;
+        let study_id = match StudyLocator::new(storage.as_ref()).find_only()? {
+            StudyLoadOutcome::Loaded(id) => id,
+            StudyLoadOutcome::NotFound => {
+                return Err(Error::NotFound(format!("no study in storage `{spec}`")));
+            }
+            StudyLoadOutcome::Conflict => {
+                return Err(Error::Conflict(format!(
+                    "storage `{spec}` contains multiple studies; the GUI will not guess an id"
+                )));
+            }
+        };
+        let study = Study::builder().storage(storage).load(study_id)?;
 
         // Start from the synced view, then attach each trial's replicate fan
         // (storage leaves `replicates` empty — the fan lives in a state blob).
@@ -56,7 +67,7 @@ impl StudyData {
         }
 
         let importances = if view.directions().len() == 1 {
-            let raw = atune::importance::param_importances(&view, 0).unwrap_or_default();
+            let raw = atune::importance::param_importances(&view, 0)?;
             atune::importance::normalized(&raw)
         } else {
             Vec::new()

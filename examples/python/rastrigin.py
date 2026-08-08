@@ -86,6 +86,8 @@ def rastrigin(xs: Sequence[float]) -> float:
     for x in xs:
         total = total + 10.0 + (x * x - 10.0 * math.cos(TAU * x))
     return total
+
+
 # --8<-- [end:objective]
 
 
@@ -122,6 +124,8 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
     params = best.params
     for name in sorted(params):
         print(f"best.param.{name}: {params[name]!r}")
+
+
 # --8<-- [end:parity]
 
 

@@ -193,7 +193,9 @@ def _copy_tree(source: Path, destination: Path) -> int:
             # Logged rather than skipped in silence: the constant's comment says
             # "this excludes nothing today", and a silent skip is how a claim
             # like that stops being true without anyone noticing.
-            log.info("kept the guide's %s/%s instead of rustdoc's", destination, entry.name)
+            log.info(
+                "kept the guide's %s/%s instead of rustdoc's", destination, entry.name
+            )
             continue
         else:
             shutil.copy2(entry, destination / entry.name)

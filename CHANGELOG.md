@@ -7,7 +7,7 @@ before 1.0 means that a **minor** bump may break any API.
 
 <!-- --8<-- [start:body] -->
 
-## [Unreleased]
+## \[Unreleased\]
 
 Nothing has been published. No version of atune exists on crates.io or PyPI, so
 there is no released line to compare against and no upgrade note to write. The

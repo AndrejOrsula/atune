@@ -11,7 +11,7 @@
 //!
 //! # GIL and parallelism
 //!
-//! `Study.optimize(objective, n_trials, n_jobs)` releases the GIL around the
+//! `Study.optimize(objective, n_trials, ..., n_jobs, ...)` releases the GIL around the
 //! Rust ask/tell bookkeeping and re-takes it only for each objective call, so
 //! Python callers get real parallel bookkeeping even though the objectives
 //! themselves serialize on the GIL. On a
@@ -21,22 +21,26 @@
 //! # A note on `unsafe`
 //!
 //! The no-unsafe rule is relaxed for this crate from `forbid` to `deny`: the
-//! live-objective bridge needs two tiny,
-//! isolated hand-written `unsafe` operations — a lifetime erasure
-//! (`study::erase_ctx_lifetime`) and one pointer dereference (`Trial::ctx_mut`),
-//! each carrying a `// SAFETY:` proof — and pyo3's own proc-macros expand to
-//! `unsafe` a crate-level `forbid` would reject.
+//! live-objective bridge needs two tiny, isolated hand-written `unsafe`
+//! operations — a lifetime erasure and one guarded pointer dereference in
+//! `ownership`, each carrying a `// SAFETY:` proof — and pyo3's own proc-macros
+//! expand to `unsafe` a crate-level `forbid` would reject.
 
 use std::sync::Arc;
 
+use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome, StudyLocator};
 use atune_facade::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_facade::study::StudyConfig;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyModule};
 
 mod convert;
+mod dto;
+mod enums;
 mod errors;
 mod frozen;
+mod objective;
+mod ownership;
 mod report;
 mod sampler;
 mod scheduler;
@@ -71,16 +75,36 @@ use study::Study;
 /// `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
 /// `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
 /// leaves the study single-seed, byte-for-byte as before.
+///
+/// **One storage spec holds exactly one study.** Creating a study in a storage
+/// that already holds one is an error, because a second study would renumber its
+/// trials from zero and look like a resume until they were counted.
+/// `load_if_exists=True` reopens the study that is there instead — the Optuna
+/// idiom of rerunning the same script against the same file — and verifies that
+/// its stored name is the `name` given here. [`load_study`] is the same reopen
+/// without the create.
+///
+/// **Two arguments accept Optuna's spelling as well as atune's.**
+/// `pruner=` is accepted for `scheduler=`, and `study_name=` for `name=`, so
+/// that the two most common mechanical edits in a migrated script do not have to
+/// be made. The **canonical** names are atune's — `scheduler` (a scheduler
+/// is the superset of a pruner: it can also pause and fork) and `name` — and
+/// they are what the documentation, the stub and the error messages use.
+/// Passing both spellings of the same argument raises rather than one of them
+/// silently winning; passing neither keeps the default.
 #[pyfunction]
 #[pyo3(signature = (
     direction=None,
     *,
     sampler=None,
     scheduler=None,
+    pruner=None,
     storage=None,
     seed=0,
-    name="study",
+    name=None,
+    study_name=None,
     metric_names=None,
+    load_if_exists=false,
     n_seeds=1,
     n_test_seeds=0,
     aggregate="mean",
@@ -95,16 +119,24 @@ fn create_study(
     direction: Option<&Bound<'_, PyAny>>,
     sampler: Option<PyRef<'_, Sampler>>,
     scheduler: Option<PyRef<'_, Scheduler>>,
+    pruner: Option<PyRef<'_, Scheduler>>,
     storage: Option<&str>,
     seed: u64,
-    name: &str,
+    name: Option<&str>,
+    study_name: Option<&str>,
     metric_names: Option<Vec<String>>,
+    load_if_exists: bool,
     n_seeds: u32,
     n_test_seeds: u32,
     aggregate: &str,
     pairing: &str,
     risk_lambda: f64,
 ) -> PyResult<Study> {
+    let scheduler = one_spelling("scheduler", scheduler, "pruner", pruner)?;
+    // The default lives here rather than in the signature, so that "neither was
+    // given" is distinguishable from "one was given" and the both-given case can
+    // be refused.
+    let name = one_spelling("name", name, "study_name", study_name)?.unwrap_or("study");
     // `direction` is one string (the default `"minimize"` when omitted), or a
     // sequence of them for multi-objective. A Python `str` is itself iterable of
     // characters, so a plain string must be tried *before* the sequence
@@ -129,16 +161,10 @@ fn create_study(
         }
     };
 
-    let backend = atune_facade::open_storage(storage.unwrap_or(":memory:")).map_err(err_to_py)?;
-    let sampler: Arc<dyn atune_facade::sampler::Sampler> = match sampler {
-        Some(handle) => handle.inner(),
-        None => Arc::new(atune_facade::Random::new()),
-    };
-    let scheduler: Arc<dyn atune_facade::scheduler::Scheduler> = match scheduler {
-        Some(handle) => handle.inner(),
-        None => Arc::new(atune_facade::scheduler::NopScheduler::new()),
-    };
-
+    let spec = storage.unwrap_or(":memory:");
+    let backend = atune_facade::open_storage(spec).map_err(err_to_py)?;
+    let sampler = sampler_or_default(sampler);
+    let scheduler = scheduler_or_default(scheduler);
     let mut config = StudyConfig::new(name)
         .with_seed(seed)
         .with_directions(directions)
@@ -152,6 +178,29 @@ fn create_study(
         let protocol = build_seed_protocol(n_seeds, n_test_seeds, aggregate, pairing, risk_lambda)?;
         config = config.with_seed_protocol(protocol);
     }
+    config = config.with_scheduler_capability(scheduler.scripted_capability());
+
+    // The catalog owns the empty check and insertion as one operation. A
+    // preflight read followed by a separate creation call would let two
+    // Python callers both observe an empty file and violate the one-study policy.
+    let locator = StudyLocator::new(backend.as_ref());
+    let created = create_if_empty(backend.as_ref(), config).map_err(err_to_py)?;
+    let id = match created {
+        StudyCreateOutcome::Created(id) => id,
+        StudyCreateOutcome::Occupied if load_if_exists => {
+            let id = resolve_load(locator, spec, Some(name))?;
+            return load_resolved(spec, backend, id, Some(name), sampler, scheduler);
+        }
+        StudyCreateOutcome::Occupied => {
+            return Err(AtuneError::new_err(format!(
+                "storage {spec:?} already holds a study: one storage spec holds exactly one study, \
+                 so a study cannot be created in it twice — reopen it with \
+                 atune.load_study({spec:?}), pass create_study(..., load_if_exists=True) to reopen \
+                 it when it is already there, or point `storage=` at a different file to start a new \
+                 study"
+            )));
+        }
+    };
 
     // Build the study unbounded and single-worker (`optimize` sets budget and
     // parallelism *per call* by resuming this study), and retain clones of the
@@ -162,9 +211,210 @@ fn create_study(
         .scheduler(Arc::clone(&scheduler))
         .budget(atune_facade::Budget::unbounded())
         .parallelism(1)
-        .create(config)
+        .load(id)
         .map_err(err_to_py)?;
     Ok(Study::new(study, backend, sampler, scheduler))
+}
+
+/// Loads the one study `storage` holds.
+///
+/// The reopen half of the one-study-per-storage-spec model: `storage` is a spec
+/// string [`create_study`] would accept (a `*.atj` journal, a `*.db` `SQLite`
+/// file, an `atune://host:port` server), it holds exactly one study, and this
+/// returns a handle over it. The trial numbering, the seed, the direction, the
+/// metric names and the multi-seed protocol all come back **out of storage**, so
+/// a resumed study cannot silently disagree with the one it continues:
+///
+/// ```python
+/// study = atune.load_study("study.atj")
+/// study.optimize(objective, n_trials=20)   # trials 20..39, not 0..19
+/// ```
+///
+/// Which is also why the recorded knobs are **not** accepted here.
+/// `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
+/// the stored configuration; a `load_study(direction=...)` could only either be
+/// ignored or contradict the study on disk, and both are worse than not offering
+/// it. `sampler=` and `scheduler=` *are* accepted, and default exactly as
+/// [`create_study`]'s do (uniform `Random`, prune nothing), because a sampler is
+/// a live object rather than something the study records — its persisted
+/// *state* is restored regardless, so a `Tpe` handed to a loaded study continues
+/// its model rather than restarting it.
+///
+/// `name` is optional. When supplied, the storage catalog resolves it; when no
+/// exact named match exists, the one-study fallback still loads the sole study
+/// so the compatibility check can report the stored and requested names. Omit
+/// it to load whatever the catalog says is the sole study.
+///
+/// `study_name=` is accepted for `name=` and `pruner=` for `scheduler=`, exactly
+/// as [`create_study`] accepts them and with the same rule: the canonical names
+/// are atune's, the Optuna spellings are accepted so a migrated script needs no
+/// edit, and passing both spellings of one argument raises. The two entry points
+/// take the same keywords deliberately — a `study_name=` that worked on one and
+/// not the other would be worse than not offering it at all.
+#[pyfunction]
+#[pyo3(signature = (storage, *, name=None, study_name=None, sampler=None, scheduler=None, pruner=None))]
+fn load_study(
+    storage: &str,
+    name: Option<&str>,
+    study_name: Option<&str>,
+    sampler: Option<PyRef<'_, Sampler>>,
+    scheduler: Option<PyRef<'_, Scheduler>>,
+    pruner: Option<PyRef<'_, Scheduler>>,
+) -> PyResult<Study> {
+    let name = one_spelling("name", name, "study_name", study_name)?;
+    let scheduler = one_spelling("scheduler", scheduler, "pruner", pruner)?;
+    let backend = atune_facade::open_storage(storage).map_err(err_to_py)?;
+    let locator = StudyLocator::new(backend.as_ref());
+    let existing = resolve_load(locator, storage, name)?;
+    load_resolved(
+        storage,
+        backend,
+        existing,
+        name,
+        sampler_or_default(sampler),
+        scheduler_or_default(scheduler),
+    )
+}
+
+/// Builds a [`Study`] handle over the already-resolved study `id` in `backend`.
+///
+/// The one reopen path, shared by [`load_study`] and
+/// `create_study(load_if_exists=True)` so the two cannot drift in what they check
+/// or how they build the handle. `expected` is the name to verify, if the caller
+/// has one.
+///
+/// The handle is built unbounded and single-worker for the same reason
+/// [`create_study`]'s is: `optimize` sets the budget and the parallelism per call
+/// by resuming this study.
+///
+/// # Errors
+///
+/// [`AtuneError`] if the stored name differs from `expected`, or carrying the
+/// backend's message if the study cannot be read or loaded.
+fn load_resolved(
+    spec: &str,
+    backend: Arc<dyn atune_facade::storage::Storage>,
+    id: atune_facade::id::StudyId,
+    expected: Option<&str>,
+    sampler: Arc<dyn atune_facade::sampler::Sampler>,
+    scheduler: Arc<dyn atune_facade::scheduler::Scheduler>,
+) -> PyResult<Study> {
+    if let Some(expected) = expected {
+        let stored = backend.study_config(id).map_err(err_to_py)?;
+        if stored.name() != expected {
+            return Err(AtuneError::new_err(format!(
+                "storage {spec:?} holds the study {:?}, not {expected:?}: one storage spec holds \
+                 exactly one study, so the name is a check rather than a lookup — drop `name=` to \
+                 load whichever study is there",
+                stored.name()
+            )));
+        }
+    }
+    let study = atune_facade::Study::builder()
+        .storage(Arc::clone(&backend))
+        .sampler(Arc::clone(&sampler))
+        .scheduler(Arc::clone(&scheduler))
+        .budget(atune_facade::Budget::unbounded())
+        .parallelism(1)
+        .load(id)
+        .map_err(err_to_py)?;
+    Ok(Study::new(study, backend, sampler, scheduler))
+}
+
+/// Resolves atune's spelling of an argument and Optuna's accepted alias to one
+/// value.
+///
+/// The alias rule, in one place so `create_study` and `load_study` cannot come to
+/// disagree about it: either spelling may be used, **both** is an error rather
+/// than a silent choice (an argument that is accepted and ignored makes
+/// the script mean something else), and neither leaves the caller's default
+/// alone as `None`.
+///
+/// # Errors
+///
+/// [`AtuneError`] naming both spellings when both are given.
+fn one_spelling<T>(
+    canonical: &str,
+    canonical_value: Option<T>,
+    optuna: &str,
+    optuna_value: Option<T>,
+) -> PyResult<Option<T>> {
+    match (canonical_value, optuna_value) {
+        (Some(_), Some(_)) => Err(AtuneError::new_err(format!(
+            "{canonical}= and {optuna}= are the same argument — {optuna}= is Optuna's spelling, \
+             accepted so a migrated script needs no edit — so passing both is ambiguous; pass \
+             only {canonical}="
+        ))),
+        (value @ Some(_), None) | (None, value) => Ok(value),
+    }
+}
+
+/// The core sampler an optional handle names, or the default uniform `Random`.
+fn sampler_or_default(
+    handle: Option<PyRef<'_, Sampler>>,
+) -> Arc<dyn atune_facade::sampler::Sampler> {
+    match handle {
+        Some(handle) => handle.inner(),
+        None => Arc::new(atune_facade::Random::new()),
+    }
+}
+
+/// The core scheduler an optional handle names, or the default "prune nothing".
+fn scheduler_or_default(
+    handle: Option<PyRef<'_, Scheduler>>,
+) -> Arc<dyn atune_facade::scheduler::Scheduler> {
+    match handle {
+        Some(handle) => handle.inner(),
+        None => Arc::new(atune_facade::scheduler::NopScheduler::new()),
+    }
+}
+
+/// Resolves the only study in a storage catalog.
+fn resolve_one(locator: StudyLocator<'_>, spec: &str) -> PyResult<atune_facade::id::StudyId> {
+    match locator.load_only().map_err(err_to_py)? {
+        StudyLoadOutcome::Loaded(id) => Ok(id),
+        StudyLoadOutcome::NotFound => Err(no_study(spec)),
+        StudyLoadOutcome::Conflict => Err(AtuneError::new_err(format!(
+            "storage {spec:?} contains multiple studies: this binding requires one study per \
+             spec and refuses to choose an identity implicitly"
+        ))),
+    }
+}
+
+/// Resolves a named study, or the sole study when no name was supplied.
+///
+/// A missing named match falls back to typed one-study catalog resolution so the
+/// existing name-mismatch diagnostic can still report the stored name.
+fn resolve_load(
+    locator: StudyLocator<'_>,
+    spec: &str,
+    expected: Option<&str>,
+) -> PyResult<atune_facade::id::StudyId> {
+    let Some(expected) = expected else {
+        return resolve_one(locator, spec);
+    };
+    match locator.load_by_name(expected).map_err(err_to_py)? {
+        StudyLoadOutcome::Loaded(id) => Ok(id),
+        StudyLoadOutcome::Conflict => Err(AtuneError::new_err(format!(
+            "storage {spec:?} has multiple studies named {expected:?}; refusing an ambiguous \
+             load"
+        ))),
+        StudyLoadOutcome::NotFound => resolve_one(locator, spec),
+    }
+}
+
+fn no_study(spec: &str) -> PyErr {
+    AtuneError::new_err(format!(
+        "no study in `{spec}` yet — create one with atune.create_study(storage=\"{spec}\") first"
+    ))
+}
+
+/// The atomic identity operation shared with the Python create entry point.
+fn create_if_empty(
+    backend: &dyn atune_facade::storage::Storage,
+    config: StudyConfig,
+) -> atune_facade::Result<StudyCreateOutcome> {
+    StudyLocator::new(backend).create_if_empty(config)
 }
 
 /// Builds a [`SeedProtocol`] from the `create_study` multi-seed kwargs.
@@ -257,9 +507,22 @@ fn add_registered_submodule<'py>(
 fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
 
+    // Sourced from the crate version at compile time, so the string a bug report
+    // quotes cannot drift from the wheel it came out of: maturin builds the wheel
+    // from this same manifest.
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+
     module.add("AtuneError", py.get_type::<AtuneError>())?;
     module.add("Pruned", py.get_type::<Pruned>())?;
     module.add("Paused", py.get_type::<Paused>())?;
+    // The third exception alias, and the one that has to be an *identity* rather than a
+    // second class: `except atune.TrialPruned` must catch what `report` raises,
+    // and `raise atune.TrialPruned()` must be the sentinel `optimize` records as
+    // a prune. Two classes with the same name would do neither.
+    module.add("TrialPruned", py.get_type::<Pruned>())?;
+
+    module.add("TrialState", enums::trial_state_type(py)?)?;
+    module.add("StudyDirection", enums::study_direction_type(py)?)?;
 
     module.add_class::<Study>()?;
     module.add_class::<trial::Trial>()?;
@@ -268,6 +531,7 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<report::ReevalEntry>()?;
     module.add_class::<report::LineageNode>()?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
+    module.add_function(wrap_pyfunction!(load_study, module)?)?;
 
     let samplers = add_registered_submodule(
         module,
@@ -279,6 +543,7 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     samplers.add_class::<Sampler>()?;
     samplers.add_function(wrap_pyfunction!(sampler::random, &samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::grid, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::tpe, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::qmc, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::dehb, &samplers)?)?;

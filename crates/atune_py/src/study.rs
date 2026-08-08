@@ -1,6 +1,7 @@
 //! The `Study` handle: `optimize`, the manual ask/tell path, and reads.
 //!
-//! `optimize(objective, n_trials, n_jobs)` **delegates to core's
+//! `optimize(objective, n_trials, timeout, n_jobs, catch, callbacks)`
+//! **delegates to core's
 //! [`optimize_with`](atune_facade::Study::optimize_with)** through a
 //! [`PyObjective`] adapter, rather than driving its own ask/tell loop. That is
 //! what makes the two RL headline features work through the bindings: the
@@ -16,7 +17,16 @@
 //! storage (the state seam), so DEHB/CMA-ES/PBT resume correctly. The
 //! bound is `base + n_trials` trials, where `base` is the study's current trial
 //! count; a fanned trial is **one** trial (its `k` replicates are sub-results,
-//! not separate trials), so exactly `n_trials` new trials run regardless of fan width.
+//! not separate trials), so exactly `n_trials` new trials run regardless of fan width. With
+//! `n_trials=None` there is no trial bound at all, and the run ends on
+//! `timeout=`, on [`Study::stop`] or when an exhaustive sampler runs out.
+//!
+//! Both stop conditions the loop cannot see for itself — the wall-clock
+//! `timeout` and a cooperative `stop()` — are carried by [`RunClock`] against
+//! core's own `Budget::deadline_millis`, checked at the top of `ask`; the
+//! `callbacks` are carried by [`CallbackScheduler`] on the scheduler seam's
+//! trial-end hook. Neither needed a change in `atune_core`, and a wall clock in
+//! core would have broken its no-time rule anyway.
 //!
 //! The GIL is released around the whole core run (`py.detach`), and
 //! [`PyObjective::evaluate`] re-attaches for each objective call — so under
@@ -33,56 +43,51 @@
 //! single-evaluation path (no fan, no forks — Optuna's ask/tell does not fan
 //! either); use `optimize` for the fan.
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
 
-use atune_facade::objective::{Objective, Outcome, TrialCtx};
-use atune_facade::space::{Distribution, ParamValue, ValueKind};
+use atune_facade::scheduler::Scheduler;
+use atune_facade::space::{Assignment, CatChoices, Distribution, ParamValue, ValueKind};
+use atune_facade::trial::TrialState;
 use numpy::PyArray1;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyBool, PyDict, PyList};
 
-use crate::convert::{outcome_from_py, state_label};
-use crate::errors::{AtuneError, Paused, Pruned, err_to_py};
+use crate::convert::{categorical_choice, state_from_str};
+use crate::dto::categorical_column;
+use crate::enums::{direction_member, state_member};
+use crate::errors::{AtuneError, err_to_py};
 use crate::frozen::FrozenTrial;
+use crate::objective::{
+    CallbackScheduler, ErrSlot, PyObjective, RunClock, deadline_millis, validated_callbacks,
+    validated_catch,
+};
+use crate::ownership::{ParkedTrial, Term, parse_term, wrong_thread};
 use crate::report::{LineageNode, ReevalReport};
 use crate::trial::Trial;
 
-/// Erases a `TrialCtx`'s borrow lifetime so it can be parked in the `'static`
-/// [`Study`] pyclass between `ask` and `tell`.
-#[allow(
-    unsafe_code,
-    clippy::useless_transmute,
-    clippy::missing_transmute_annotations
-)]
-fn erase_ctx_lifetime(ctx: TrialCtx<'_>) -> TrialCtx<'static> {
-    // SAFETY: the returned ctx is stored inside the same `Study` pyclass as the
-    // `inner: atune_facade::Study` it borrows, in the `parked` field declared
-    // *before* `inner`, so drop order drops the parked ctx first. PyO3 heap-pins
-    // the pyclass and `inner` is never moved or replaced while the study lives,
-    // so the erased borrow stays valid for exactly as long as the ctx is parked
-    // — until `tell` takes it or `Study` is dropped, both of which happen before
-    // `inner` goes away.
-    unsafe { core::mem::transmute::<TrialCtx<'_>, TrialCtx<'static>>(ctx) }
-}
-
 /// A Python-callable study handle.
-#[pyclass(unsendable, name = "Study", module = "atune")]
+#[pyclass(name = "Study", module = "atune")]
 pub(crate) struct Study {
-    // FIELD ORDER IS LOAD-BEARING: `parked` (a ctx that borrows `inner`) and the
-    // liveness `token` are declared before `inner`, so on drop they are torn
-    // down first and the parked ctx never outlives what it borrows.
-    /// The live `TrialCtx` parked between `ask` and `tell`, boxed so its heap
-    /// address (which a handed-out [`Trial`] points at) is stable across the
-    /// move into this slot.
-    parked: RefCell<Option<Box<TrialCtx<'static>>>>,
-    /// The liveness token of the outstanding ask/tell [`Trial`]. Flipping it to
-    /// `false` retires that handle before its ctx is moved or dropped.
-    token: RefCell<Option<Rc<Cell<bool>>>>,
+    // The parked owner is declared before the core handle it borrows. It also
+    // retains an Arc of that core handle for its full context lifetime.
+    /// The thread that created this Python handle. Live operations remain
+    /// thread-bound even though cleanup is deliberately thread-safe.
+    owner_thread: ThreadId,
+    /// The live ask/tell owner, if one trial is between ask and tell.
+    parked: Mutex<Option<Arc<ParkedTrial>>>,
     /// The core study; ask/tell and every read coordinate through it.
-    inner: atune_facade::Study,
+    inner: Arc<atune_facade::Study>,
+    /// Configurations [`enqueue`](Study::enqueue) has accepted and no handle has
+    /// been given yet, in call order. See `enqueue` for why they wait here.
+    pending: Mutex<Vec<Assignment>>,
+    /// The cooperative stop flag [`stop`](Study::stop) raises, shared with the
+    /// [`RunClock`] of the run in flight — which is the whole of how a stop
+    /// reaches core's loop. An `Arc<AtomicBool>` rather than a `Cell`, because
+    /// the clock is read from every worker thread.
+    stop: Arc<AtomicBool>,
     /// The backend, sampler and scheduler `inner` was built from, retained so
     /// `optimize` can [`load`](atune_facade::study::StudyBuilder::load) a
     /// bounded, parallel handle that resumes the *same* study with the *same*
@@ -91,7 +96,18 @@ pub(crate) struct Study {
     /// parked ctx is irrelevant.
     storage: Arc<dyn atune_facade::storage::Storage>,
     sampler: Arc<dyn atune_facade::sampler::Sampler>,
-    scheduler: Arc<dyn atune_facade::scheduler::Scheduler>,
+    scheduler: Arc<dyn Scheduler>,
+}
+
+impl std::fmt::Debug for Study {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Study")
+            .field("owner_thread", &self.owner_thread)
+            .field("parked", &self.parked)
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Study {
@@ -101,41 +117,171 @@ impl Study {
         inner: atune_facade::Study,
         storage: Arc<dyn atune_facade::storage::Storage>,
         sampler: Arc<dyn atune_facade::sampler::Sampler>,
-        scheduler: Arc<dyn atune_facade::scheduler::Scheduler>,
+        scheduler: Arc<dyn Scheduler>,
     ) -> Self {
         Self {
-            parked: RefCell::new(None),
-            token: RefCell::new(None),
-            inner,
+            owner_thread: thread::current().id(),
+            parked: Mutex::new(None),
+            pending: Mutex::new(Vec::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(inner),
             storage,
             sampler,
             scheduler,
         }
     }
 
-    /// Retires the outstanding ask/tell handle, if any.
-    fn retire_outstanding(&self) {
-        if let Some(token) = self.token.borrow_mut().take() {
-            token.set(false);
+    /// Hands every buffered [`enqueue`](Study::enqueue)d configuration to
+    /// `handle`, in call order, and clears the buffer.
+    ///
+    /// Called by whichever entry point is about to create trials, because the
+    /// template queue is a property of the handle rather than of the study (see
+    /// `enqueue`). Draining rather than copying is what keeps a configuration from
+    /// being evaluated twice when `optimize` is called more than once.
+    fn drain_pending(&self, handle: &atune_facade::Study) -> PyResult<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for fixed in pending.drain(..) {
+            handle
+                .enqueue(atune_facade::trial::TrialTemplate::fixed(fixed))
+                .map_err(err_to_py)?;
+        }
+        Ok(())
+    }
+
+    /// One enqueued dict entry as a core [`ParamValue`].
+    ///
+    /// # Errors
+    ///
+    /// [`AtuneError`] when the value is a categorical label the study has no
+    /// recorded choice set to resolve against, or one that is not among its
+    /// choices.
+    fn enqueued_value(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
+        // A recorded categorical wins before Python scalar classification. A
+        // categorical integer is still ParamValue::Cat(index), not I64, and
+        // both its stable label and exact payload must match.
+        if let Some(choices) = self.categorical_choices(name)? {
+            let (label, payload) = categorical_choice(value)?;
+            let index = choices.index_of_typed(&label, &payload).ok_or_else(|| {
+                AtuneError::new_err(format!(
+                    "enqueue(): {label:?} with its recorded scalar type is not one of `{name}`'s \
+                     recorded choices {:?}",
+                    choices.as_slice()
+                ))
+            })?;
+            return Ok(ParamValue::Cat(index));
+        }
+
+        // `bool` before `int`, because Python's `bool` **is** an `int` subclass:
+        // extracting an integer first would enqueue `True` as the integer `1` and a
+        // `suggest_bool` would then reject it as the wrong kind.
+        if value.is_instance_of::<PyBool>() {
+            return Ok(ParamValue::Bool(value.extract::<bool>()?));
+        }
+        // Integers before floats for the same reason in the other direction: pyo3
+        // will widen an `int` to `f64`, and an integer parameter enqueued as a
+        // float is a different kind.
+        if let Ok(int) = value.extract::<i64>() {
+            return Ok(ParamValue::I64(int));
+        }
+        if let Ok(float) = value.extract::<f64>() {
+            return Ok(ParamValue::F64(float));
+        }
+        // Anything else would need a categorical choice set, but none exists.
+        let label = value.str()?.extract::<String>()?;
+        Err(AtuneError::new_err(format!(
+            "enqueue(): cannot resolve the choice {label:?} for `{name}`, because this study has \
+             no recorded choices for it yet — a categorical is stored as an index into a choice \
+             set, so enqueue one only for a parameter the study has already seen (suggest it in a \
+             trial first, or enqueue the numeric parameters and let `{name}` be sampled)"
+        )))
+    }
+
+    /// The categorical choice set this study knows for `name`.
+    ///
+    /// A categorical crosses the boundary as a label, but a core
+    /// [`ParamValue::Cat`] is an **index** into a specific choice set, so the
+    /// label has to be resolved against one. Two places can supply it: the study's
+    /// declared space, or — for the define-by-run studies this binding creates —
+    /// the choice set an earlier trial recorded under that name. Neither existing
+    /// means the study has never seen the parameter, and no index can be invented
+    /// for it: an index guessed from the dict's own ordering would enqueue a
+    /// *different* choice than the caller wrote.
+    ///
+    /// # Errors
+    ///
+    /// [`AtuneError`] naming the parameter when no choice set is known, or naming
+    /// the choices when `label` is not one of them.
+    fn categorical_choices(&self, name: &str) -> PyResult<Option<CatChoices>> {
+        let declared = self
+            .inner
+            .config()
+            .space()
+            .and_then(|space| space.distribution(name))
+            .cloned();
+        match declared {
+            Some(Distribution::Cat { choices }) => Ok(Some(choices)),
+            Some(_) => Ok(None),
+            None => {
+                // A define-by-run study keeps the choice set on earlier trials.
+                let view = self.inner.view().map_err(err_to_py)?;
+                Ok(view
+                    .all()
+                    .find_map(|trial| match trial.distributions.get(name) {
+                        Some(Distribution::Cat { choices }) => Some(choices.clone()),
+                        _ => None,
+                    }))
+            }
+        }
+    }
+
+    /// Every trial in the study, ordered by number.
+    ///
+    /// Shared by the [`trials`](Study::trials) property and an unfiltered
+    /// [`get_trials`](Study::get_trials), so the two can never answer differently.
+    ///
+    /// # Errors
+    ///
+    /// Whatever opening the study's view surfaces.
+    fn all_trials(&self) -> PyResult<Vec<FrozenTrial>> {
+        self.ensure_owner()?;
+        let view = self.inner.view().map_err(err_to_py)?;
+        Ok(view.all().cloned().map(FrozenTrial::new).collect())
+    }
+
+    /// Rejects live operations from a thread other than the creating thread.
+    fn ensure_owner(&self) -> PyResult<()> {
+        if thread::current().id() == self.owner_thread {
+            Ok(())
+        } else {
+            Err(wrong_thread("Study"))
         }
     }
 }
 
 impl Drop for Study {
     fn drop(&mut self) {
-        // Invalidate any outstanding ask/tell handle before `inner` and the
-        // parked ctx it borrows are dropped, so a Python-stashed `Trial` can
-        // never dereference a dangling pointer. Runs on the owning thread (the
-        // pyclass is `unsendable`), so touching the `Rc` token is sound.
-        if let Some(token) = self.token.get_mut().take() {
-            token.set(false);
+        // PyO3 may run this destructor on a foreign thread for a sendable
+        // pyclass. `ParkedTrial::close` uses only the copied owner token and
+        // core's synchronized lifecycle path, so no borrowed context is
+        // accessed here.
+        if let Some(owner) = self
+            .parked
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            owner.close();
         }
     }
 }
 
 #[pymethods]
 impl Study {
-    /// Optimizes `objective` for `n_trials` trials across `n_jobs` workers.
+    /// Optimizes `objective` for `n_trials` trials across `n_jobs` workers, or
+    /// until `timeout` seconds pass or [`stop`](Study::stop) is called.
     ///
     /// Delegates to core's
     /// [`optimize_with`](atune_facade::Study::optimize_with): it builds a
@@ -166,38 +312,203 @@ impl Study {
     /// **first** captured exception is re-raised verbatim after the run unwinds —
     /// ahead of any core error it produced. This is Optuna-familiar but not
     /// identical to Optuna's default fail-fast (familiar, not a drop-in).
-    #[pyo3(signature = (objective, n_trials, n_jobs=1))]
+    ///
+    /// # `n_trials=None`
+    ///
+    /// Optional, as Optuna's is: `None` means "run until something else stops
+    /// the study" — `timeout`, [`stop`](Study::stop), or a sampler that exhausts
+    /// itself (`atune.samplers.Grid` ends when it has handed out every point).
+    /// With `n_trials=None`, no `timeout`, no `stop()` and a sampler that never
+    /// ends, the call **runs forever**; that is allowed, exactly as it is in
+    /// Optuna, because the alternative is an invented bound that silently ends a
+    /// study the caller meant to keep running. Given an `n_trials`, the bound is
+    /// unchanged: `base + n_trials` trials, so a resumed study runs exactly
+    /// `n_trials` new ones.
+    ///
+    /// # `timeout=`
+    ///
+    /// A wall-clock budget in **seconds** (a float, as Optuna's is), or `None`
+    /// for none. It means **"start no new trial after the deadline"**, not "kill
+    /// a running objective": a trial in flight always finishes and is recorded,
+    /// which is atune's contract everywhere and is what makes the *records* of a
+    /// timed-out run deterministic — every trial in the study is a whole trial.
+    /// So an objective that takes a minute can overrun a one-second timeout by
+    /// most of that minute. The deadline is checked by core's loop before it
+    /// creates each trial, so it is honoured by every worker under `n_jobs > 1`
+    /// too. A non-positive or non-finite `timeout` raises rather than being read
+    /// as "stop immediately".
+    ///
+    /// # `callbacks=`
+    ///
+    /// A sequence of callables, invoked as `callback(study, frozen_trial)` after
+    /// each trial reaches a terminal state (`complete`, `pruned` **or**
+    /// `failed`), in the order given, once per trial — Optuna's shape and
+    /// arguments, so a migrated callback needs no edit. The trial is already
+    /// recorded when the callback sees it, and the callback is called before the
+    /// next trial starts, which is what lets a callback call
+    /// [`stop`](Study::stop).
+    ///
+    /// An exception a callback raises is treated exactly as one the objective
+    /// raises: the remaining callbacks for that trial are skipped, the run
+    /// continues, and the **first** exception of the run (from an objective or a
+    /// callback) is re-raised verbatim after it unwinds. It never changes what
+    /// the finished trial recorded. Optuna instead propagates it immediately and
+    /// stops the study; this binding's answer is the one its failure contract
+    /// already gives for the objective, and `catch=` does *not* apply to it.
+    ///
+    /// `callbacks` requires `n_jobs == 1` and raises otherwise. A callback runs
+    /// on the worker thread that finished the trial, and this `Study` handle is
+    /// not thread-safe, so `study.stop()` or `study.best_value` inside a
+    /// callback of a multi-worker run fails through the explicit owner-thread
+    /// guard rather than from inside the callback's core path.
+    ///
+    /// # `catch=`
+    ///
+    /// A tuple of exception **types** whose instances are swallowed: a trial
+    /// whose objective raises one is recorded `failed`, the run continues, and
+    /// the exception is **not** re-raised when the run ends. Anything not in
+    /// `catch` keeps the behaviour above. A `catch` element that is not an
+    /// exception type raises rather than being ignored.
+    ///
+    /// Two things follow, and both differ from Optuna. atune's *default* is
+    /// already stronger than Optuna's: `catch=()` there fails fast on the first
+    /// exception, while here the run always completes and re-raises afterwards,
+    /// so `catch=(RuntimeError,)` is a request atune already grants
+    /// unconditionally as far as *finishing the study* goes — all it adds is the
+    /// silence at the end. And because the loop keeps going either way, `catch`
+    /// cannot make a study end sooner or later than it otherwise would.
+    ///
+    /// # What is deliberately absent
+    ///
+    /// `gc_after_trial=` has nothing to schedule: the loop is Rust and there is
+    /// no per-trial Python garbage to collect between trials, so the keyword
+    /// could only be accepted and ignored. `show_progress_bar=` belongs to a
+    /// program, not to a library call — `atune_cli` renders progress for the
+    /// study it runs, and a library that writes to your terminal by default is a
+    /// side effect a callback can implement in three lines if you want it.
+    #[pyo3(signature = (objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None))]
     fn optimize(
-        &self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         objective: Py<PyAny>,
-        n_trials: usize,
+        n_trials: Option<usize>,
+        timeout: Option<f64>,
         n_jobs: usize,
+        catch: Option<&Bound<'_, PyAny>>,
+        callbacks: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let base = self.inner.trial_count().map_err(err_to_py)?;
-        let budget = u64::try_from(base.saturating_add(n_trials)).unwrap_or(u64::MAX);
+        let py = slf.py();
+        let workers = n_jobs.max(1);
+        // Validate every argument before a single trial runs, so a bad `catch`
+        // element or a non-callable callback costs no evaluations.
+        let catch = validated_catch(catch)?;
+        let callbacks = validated_callbacks(callbacks)?;
+        if !callbacks.is_empty() && workers > 1 {
+            return Err(AtuneError::new_err(format!(
+                "callbacks= needs n_jobs=1, and n_jobs={workers} was requested: a callback runs on \
+                 the worker thread that finished the trial, and the Study handle it is handed is \
+                 not thread-safe — reading `study` (or calling `study.stop()`) from another thread \
+                 cannot work, so it is refused here instead of failing inside your callback"
+            )));
+        }
+        let deadline = deadline_millis(timeout)?;
+        let me = slf.borrow();
+        me.ensure_owner()?;
+        // A `stop()` armed outside a run — or left over from the previous one —
+        // must not end this run before its first trial. See `stop`.
+        me.stop.store(false, Ordering::SeqCst);
+        // `deadline_millis` is always set, because it is also how `stop()`
+        // reaches core's loop (see `RunClock`); with no `timeout` it is
+        // `u64::MAX`, which no real clock reaches.
+        let mut budget = atune_facade::Budget::unbounded().with_deadline_millis(deadline);
+        if let Some(n_trials) = n_trials {
+            let base = me.inner.trial_count().map_err(err_to_py)?;
+            budget.max_trials =
+                Some(u64::try_from(base.saturating_add(n_trials)).unwrap_or(u64::MAX));
+        }
+        // One slot for the whole run: an objective's exception and a callback's
+        // land in the same place, so "the first one wins" is true across both.
+        let errors = Arc::new(ErrSlot::default());
+        let scheduler: Arc<dyn Scheduler> = if callbacks.is_empty() {
+            Arc::clone(&me.scheduler)
+        } else {
+            Arc::new(CallbackScheduler::new(
+                Arc::clone(&me.scheduler),
+                slf.clone().unbind(),
+                callbacks,
+                Arc::clone(&errors),
+            ))
+        };
         // Resume the same study with a bounded, parallel handle. `load` restores
         // the persisted sampler/scheduler state, so a stateful seam (DEHB/CMA-ES/
         // PBT) continues rather than restarts; the seams are the *same* `Arc`s
         // `create_study` built.
         let handle = atune_facade::Study::builder()
-            .storage(Arc::clone(&self.storage))
-            .sampler(Arc::clone(&self.sampler))
-            .scheduler(Arc::clone(&self.scheduler))
-            .budget(atune_facade::Budget::trials(budget))
-            .parallelism(n_jobs.max(1))
-            .load(self.inner.id())
+            .storage(Arc::clone(&me.storage))
+            .sampler(Arc::clone(&me.sampler))
+            .scheduler(scheduler)
+            .clock(Arc::new(RunClock::new(deadline, Arc::clone(&me.stop))))
+            .budget(budget)
+            .parallelism(workers)
+            .load(me.inner.id())
             .map_err(err_to_py)?;
-        let pyobj = PyObjective::new(objective);
+        // The template queue belongs to this fresh handle, so anything `enqueue`
+        // accepted has to be handed to it before the run starts.
+        me.drain_pending(&handle)?;
+        // Released before the run: an objective or a callback that calls back
+        // into this `Study` takes its own borrow, and holding one across the run
+        // would make a future `&mut self` binding fail there instead of here.
+        let objective_study = Arc::clone(&me.inner);
+        drop(me);
+        let pyobj = PyObjective::with(objective, Arc::clone(&errors), catch, objective_study);
         // Release the outer GIL so core's worker threads can attach;
         // `PyObjective::evaluate` re-takes it per objective call.
         let result = py.detach(|| handle.optimize_with(&pyobj));
         // A raised Python exception is re-raised verbatim, ahead of any core
         // error the run surfaced from it (the faithful-propagation contract).
-        if let Some(error) = pyobj.take_err() {
+        if let Some(error) = errors.take() {
             return Err(error);
         }
         result.map_err(err_to_py)?;
+        Ok(())
+    }
+
+    /// Asks the run in flight to stop: the trial in flight finishes, no new
+    /// trial starts, [`optimize`](Study::optimize) returns normally.
+    ///
+    /// Optuna's cooperative stop, with the same meaning `timeout=` has here —
+    /// "start no new trial after this" — and callable from the same two places:
+    /// inside an objective and inside an
+    /// [`optimize(callbacks=…)`](Study::optimize) callback.
+    ///
+    /// Like everything else on this handle it is a `n_jobs == 1` facility: live
+    /// operations are owner-thread-bound, so a worker thread cannot touch the
+    /// study at all (that is true of `study.best_value` in an objective today,
+    /// and is not new here). The flag *itself* is read by every worker, so a stop raised on the
+    /// sequential path ends the run whatever the worker count of the next one.
+    ///
+    /// ```python
+    /// def objective(trial):
+    ///     value = train(trial)
+    ///     if value < 0.01:        # good enough — stop the search
+    ///         study.stop()
+    ///     return value
+    ///
+    /// study.optimize(objective, n_trials=None)   # ends at the first good trial
+    /// ```
+    ///
+    /// Calling it **outside** a run is harmless and does nothing: `optimize`
+    /// clears the flag before its first trial, so a stray `stop()` cannot make
+    /// the next run end before it starts. (Optuna raises there instead. A
+    /// no-op is this binding's answer because the flag has no run to act on, and
+    /// nothing about the study is left changed by the call.)
+    ///
+    /// It is a request about *new* trials, not a cancellation: the objective in
+    /// flight is not interrupted, and calling `stop()` from an objective does not
+    /// abandon it — that trial is completed and recorded like any other, with
+    /// whatever it returns.
+    fn stop(&self) -> PyResult<()> {
+        self.ensure_owner()?;
+        self.stop.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -211,22 +522,37 @@ impl Study {
     ///
     /// Errors if a previous trial has not been told yet.
     fn ask(&self, py: Python<'_>) -> PyResult<Py<Trial>> {
-        if self.parked.borrow().is_some() {
-            return Err(AtuneError::new_err(
-                "a previous trial is still outstanding: call tell() before ask() again",
-            ));
+        self.ensure_owner()?;
+        {
+            let mut parked = self
+                .parked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if parked.as_ref().is_some_and(|owner| owner.is_active()) {
+                return Err(AtuneError::new_err(
+                    "a previous trial is still outstanding: call tell() before ask() again",
+                ));
+            }
+            // Dropping the Python Trial may have terminalized its owner while
+            // this Study handle remained alive. Retire that inactive slot so
+            // the next ask can recover finalization and continue.
+            parked.take();
         }
+        self.inner.recover_finalizations().map_err(err_to_py)?;
+        // As in `optimize`: the queue is the handle's, and here the handle is
+        // `inner` itself.
+        self.drain_pending(&self.inner)?;
         let Some(ctx) = self.inner.ask().map_err(err_to_py)? else {
             return Err(AtuneError::new_err(
                 "no trial is available (the study budget is exhausted)",
             ));
         };
-        let mut boxed = Box::new(erase_ctx_lifetime(ctx));
-        // Form the handle's pointer from the boxed ctx's stable heap address
-        // *before* moving the box into `parked`.
-        let (handle, token) = Trial::new(boxed.as_mut());
-        *self.parked.borrow_mut() = Some(boxed);
-        *self.token.borrow_mut() = Some(token);
+        let owner = ParkedTrial::new(ctx, Arc::clone(&self.inner)).map_err(err_to_py)?;
+        let handle = Trial::from_parked(Arc::clone(&owner));
+        *self
+            .parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
         Ok(Bound::new(py, handle)?.unbind())
     }
 
@@ -249,8 +575,9 @@ impl Study {
     /// the trial is recorded pruned/paused however the objective's `values` were
     /// computed. This path is single-evaluation — it never materializes a fan.
     ///
-    /// `trial` is accepted for API symmetry; the outstanding trial is tracked
-    /// internally, so retirement does not depend on which object is passed.
+    /// `trial` must be the exact live handle returned by the outstanding
+    /// [`ask`](Self::ask); passing another study's or an expired handle is an
+    /// error and leaves the real operation recoverable.
     #[pyo3(signature = (trial, values=None, *, state=None))]
     fn tell(
         &self,
@@ -258,56 +585,145 @@ impl Study {
         values: Option<&Bound<'_, PyAny>>,
         state: Option<&str>,
     ) -> PyResult<()> {
-        let _ = trial;
+        self.ensure_owner()?;
         // Decide (and parse) the terminal action first, so a bad argument leaves
         // the trial parked and recoverable rather than dropped mid-flight.
-        let action = match state {
-            None => {
-                let values = values.ok_or_else(|| {
-                    AtuneError::new_err("tell() needs a value unless a terminal state= is given")
-                })?;
-                Term::Complete(outcome_from_py(values).map_err(AtuneError::new_err)?)
-            }
-            Some("pruned") => Term::Pruned,
-            Some("failed") => {
-                let message = match values {
-                    Some(value) => value.str()?.extract::<String>()?,
-                    None => "trial failed".to_owned(),
-                };
-                Term::Failed(message)
-            }
-            Some(other) => {
-                return Err(AtuneError::new_err(format!(
-                    "unknown tell state {other:?}: expected \"pruned\" or \"failed\""
-                )));
-            }
-        };
-        let Some(boxed) = self.parked.borrow_mut().take() else {
+        let action = parse_term(values, state, self.inner.config().directions().len())?;
+        let owner = self
+            .parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| {
+                AtuneError::new_err("tell() called with no outstanding trial; call ask() first")
+            })?;
+        if !trial.borrow().points_to(&owner) {
             return Err(AtuneError::new_err(
-                "tell() called with no outstanding trial; call ask() first",
+                "tell() trial does not match this study's outstanding ask",
             ));
-        };
-        // Retire the handle before the ctx leaves its box.
-        self.retire_outstanding();
-        let ctx = *boxed;
-        match action {
-            // A completion consults the context: a scheduler that pruned or
-            // paused the trial via `report` is authoritative, so a caught-and-
-            // returned prune is still recorded pruned (as core's `run_trial`
-            // does). An explicit `state=` below is the caller's own decision and
-            // is honoured verbatim.
-            Term::Complete(outcome) => {
-                if ctx.is_pruned() {
-                    self.inner.tell_pruned(ctx).map_err(err_to_py)
-                } else if ctx.is_paused() {
-                    self.inner.tell_paused(ctx).map_err(err_to_py)
-                } else {
-                    self.inner.tell(ctx, outcome).map_err(err_to_py)
-                }
-            }
-            Term::Pruned => self.inner.tell_pruned(ctx).map_err(err_to_py),
-            Term::Failed(message) => self.inner.tell_failed(ctx, &message).map_err(err_to_py),
         }
+        let trial_id = owner.with_ctx(|ctx| Ok(ctx.meta().id))?;
+        let result: PyResult<()> = owner.with_ctx(|ctx| {
+            let result = match action {
+                // A completion consults the context: a scheduler that pruned or
+                // paused the trial via `report` is authoritative, so a caught-and-
+                // returned prune is still recorded pruned (as core's `run_trial`
+                // does). An explicit `state=` below is the caller's own decision and
+                // is honoured verbatim.
+                Term::Complete(outcome) => {
+                    if ctx.is_pruned() {
+                        self.inner.tell_pruned_recoverable(ctx)
+                    } else if ctx.is_paused() {
+                        self.inner.tell_paused_recoverable(ctx)
+                    } else {
+                        self.inner.tell_recoverable(ctx, outcome)
+                    }
+                }
+                Term::Pruned => self.inner.tell_pruned_recoverable(ctx),
+                Term::Failed(message) => self.inner.tell_failed_recoverable(ctx, &message),
+            };
+            result.map_err(err_to_py)
+        });
+        let committed = result.is_ok()
+            || self.inner.view().is_ok_and(|view| {
+                view.all()
+                    .find(|trial| trial.id == trial_id)
+                    .is_some_and(|trial| trial.state != TrialState::Running)
+            });
+        if committed {
+            owner.retire();
+            let mut parked = self
+                .parked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if parked
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &owner))
+            {
+                parked.take();
+            }
+        }
+        result
+    }
+
+    /// Queues a configuration to be evaluated as the next trial (warm start).
+    ///
+    /// atune's spelling of Optuna's `enqueue_trial`: `params` is a dict of
+    /// `name -> value`, and those values **outrank the sampler** for the trial
+    /// that claims them — every `suggest_*` naming an enqueued parameter returns
+    /// the enqueued value instead of a sampled one. Templates are consumed in FIFO
+    /// order, so several `enqueue` calls run in the order they were made and the
+    /// sampler takes over once the queue is empty. This is how a configuration you
+    /// already trust gets evaluated first:
+    ///
+    /// ```python
+    /// study.enqueue({"lr": 1e-3, "batch": 64})
+    /// study.optimize(objective, n_trials=20)   # trial 0 is exactly that config
+    /// ```
+    ///
+    /// It is not the same thing as *warm-starting from a prior study's history*
+    /// (`atune::transfer`, which injects already-known values as finished trials
+    /// and re-evaluates nothing); an enqueued configuration is one the loop runs.
+    ///
+    /// A `bool`, `int` or `float` value crosses as itself. Anything else crosses
+    /// as its `str(x)` **label**, exactly as
+    /// [`suggest_categorical`](crate::trial::Trial) stores it, and the label is
+    /// resolved to its index in the choice set the study already knows for that
+    /// parameter — its declared space, or a choice set an earlier trial recorded.
+    /// A study that has never seen the parameter has no choice set to resolve
+    /// against, and that raises rather than guessing an index.
+    ///
+    /// Everything else about the configuration is checked when the trial that
+    /// claims it suggests its parameters, and surfaces there as the core's own
+    /// error: a name the objective never suggests is simply unused, a value
+    /// outside the distribution the objective declares raises then, faithfully.
+    ///
+    /// On determinism: an enqueued study is **replayable, not pre-determined**.
+    /// Which trial number
+    /// a template lands on depends on which `ask` claims it, and under `n_jobs > 1`
+    /// that is thread scheduling. The values are of course exactly what was
+    /// enqueued.
+    fn enqueue(&self, params: &Bound<'_, PyDict>) -> PyResult<()> {
+        self.ensure_owner()?;
+        let mut fixed = Assignment::new();
+        for (key, value) in params {
+            let name = key.extract::<String>().map_err(|_| {
+                AtuneError::new_err(
+                    "enqueue() takes a dict keyed by parameter name, so every key must be a string",
+                )
+            })?;
+            fixed.insert(name.clone(), self.enqueued_value(&name, &value)?);
+        }
+        // Held here rather than pushed onto `inner`'s queue, because the template
+        // queue belongs to the *handle*: `optimize` runs on a freshly
+        // `load`ed handle (that is how it sets a budget and a worker count per
+        // call), which has a queue of its own and would never see a template
+        // enqueued on `inner`. Both entry points drain this buffer into the handle
+        // they are about to drive, so `enqueue` before `optimize` and `enqueue`
+        // before `ask` both work and both keep FIFO order.
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fixed);
+        Ok(())
+    }
+
+    /// User-owned JSON metadata attached to this study.
+    #[getter]
+    fn user_attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.ensure_owner()?;
+        let attrs = self.inner.user_attrs().map_err(err_to_py)?;
+        crate::dto::user_attrs_dict(py, &attrs)
+    }
+
+    /// Inserts or replaces one JSON-compatible user attribute on this study.
+    fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.ensure_owner()?;
+        let value = crate::dto::json_from_py(value)?;
+        self.inner
+            .set_user_attr(key.to_owned(), value)
+            .map_err(err_to_py)
     }
 
     /// The best trial so far, or `None` if the study has none.
@@ -316,11 +732,46 @@ impl Study {
     /// Pareto front — read [`best_trials`](Study::best_trials) instead).
     #[getter]
     fn best_trial(&self) -> PyResult<Option<FrozenTrial>> {
+        self.ensure_owner()?;
         Ok(self
             .inner
             .best_trial()
             .map_err(err_to_py)?
             .map(FrozenTrial::new))
+    }
+
+    /// The best trial's parameters as a dict, or `None` if the study has no best
+    /// trial.
+    ///
+    /// `best_trial.params` in one step — Optuna's quickstart accessor. The `None`
+    /// rather than an exception is this binding's own style, the same answer
+    /// [`best_trial`](Study::best_trial) gives for the same situation (no
+    /// completed trial yet, or a multi-objective study, where there is no single
+    /// best across a Pareto front — read [`best_trials`](Study::best_trials)).
+    /// Note that Optuna raises `ValueError` here instead.
+    ///
+    /// A categorical reads back as the type it was suggested as, under the rule
+    /// [`FrozenTrial.params`](crate::frozen::FrozenTrial) documents, so
+    /// `Model(**study.best_params)` is safe.
+    #[getter]
+    fn best_params<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match self.best_trial()? {
+            Some(best) => Ok(Some(best.params(py)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The best trial's single objective value, or `None` if the study has no
+    /// best trial.
+    ///
+    /// `best_trial.value` in one step. `None` for the same three reasons that
+    /// accessor gives it — no completed trial, a multi-objective study (read
+    /// [`best_trials`](Study::best_trials)), or a best trial that carries no value
+    /// — and, as with [`best_params`](Study::best_params), a `None` rather than
+    /// the `ValueError` Optuna raises.
+    #[getter]
+    fn best_value(&self) -> PyResult<Option<f64>> {
+        Ok(self.best_trial()?.and_then(|best| best.value()))
     }
 
     /// The best trials as a `list[FrozenTrial]`.
@@ -343,9 +794,128 @@ impl Study {
     }
 
     /// Every trial the study knows about, ordered by number.
-    fn trials(&self) -> PyResult<Vec<FrozenTrial>> {
+    ///
+    /// A **property**, as Optuna's `study.trials` is — `len(study.trials)`, not
+    /// `len(study.trials())`. A property cannot take arguments, so the filtered
+    /// read is [`get_trials`](Study::get_trials).
+    // Named `trial_list` on the Rust side only because a `#[getter] fn trials`
+    // expands to the same `__pymethod_get_trials__` symbol as the `get_trials`
+    // method below; `#[getter(trials)]` keeps the Python name.
+    #[getter(trials)]
+    fn trial_list(&self) -> PyResult<Vec<FrozenTrial>> {
+        self.all_trials()
+    }
+
+    /// Every trial in one of `states`, ordered by number.
+    ///
+    /// `states` is a sequence of the lowercase state labels
+    /// [`FrozenTrial.state`](crate::frozen::FrozenTrial) uses — `"waiting"`,
+    /// `"running"`, `"paused"`, `"complete"`, `"pruned"`, `"failed"` — and
+    /// `None` (the default) means every state, making
+    /// `study.get_trials()` the same list as [`trials`](Study::trials):
+    ///
+    /// ```python
+    /// done = study.get_trials(states=["complete"])
+    /// done = study.get_trials(states=[atune.TrialState.COMPLETE])   # the same
+    /// ```
+    ///
+    /// The [`atune.TrialState`](crate::enums) members are accepted because each
+    /// one **is** its label — the enum subclasses `str` — so no separate code
+    /// path is needed for them and the two spellings cannot answer differently.
+    ///
+    /// An unrecognised label raises, naming the valid ones; it does not return an
+    /// empty list, because a typo that silently finds no trials reads exactly like
+    /// a study that has none.
+    ///
+    /// Optuna's `get_trials` also takes `deepcopy=`, which has no meaning here:
+    /// every trial this binding hands out is already an immutable snapshot.
+    #[pyo3(signature = (states=None))]
+    fn get_trials(&self, states: Option<Vec<String>>) -> PyResult<Vec<FrozenTrial>> {
+        let Some(states) = states else {
+            return self.all_trials();
+        };
+        self.ensure_owner()?;
+        // Parsed up front, so a bad label raises before any trial is read rather
+        // than partway through a filter.
+        let wanted: Vec<TrialState> = states
+            .iter()
+            .map(|state| state_from_str(state))
+            .collect::<PyResult<_>>()?;
         let view = self.inner.view().map_err(err_to_py)?;
-        Ok(view.all().cloned().map(FrozenTrial::new).collect())
+        Ok(view
+            .all()
+            .filter(|trial| wanted.contains(&trial.state))
+            .cloned()
+            .map(FrozenTrial::new)
+            .collect())
+    }
+
+    /// The study's name.
+    ///
+    /// The `name=` `create_study` recorded, read back out of storage — so a
+    /// study reopened with [`load_study`](crate::load_study) answers with the name
+    /// it was created under. Optuna spells the keyword `study_name`; the property
+    /// is `study.study_name` there and `study.name` here.
+    #[getter]
+    fn name(&self) -> PyResult<String> {
+        self.ensure_owner()?;
+        Ok(self.inner.config().name().to_owned())
+    }
+
+    /// The study's objective directions as a list of
+    /// [`atune.StudyDirection`](crate::enums) members, one per objective.
+    ///
+    /// Always at least one entry, so `len(study.directions)` is the objective
+    /// count. Each member **is** the lowercase label `create_study(direction=…)`
+    /// accepts, because `StudyDirection` subclasses `str`, so
+    /// `study.directions[0] == "minimize"` and
+    /// `study.directions[0] == atune.StudyDirection.MINIMIZE` are both true.
+    #[getter]
+    fn directions<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        self.ensure_owner()?;
+        self.inner
+            .config()
+            .directions()
+            .iter()
+            .map(|direction| direction_member(py, *direction))
+            .collect()
+    }
+
+    /// The study's single objective direction, `"minimize"` or `"maximize"`, as
+    /// an [`atune.StudyDirection`](crate::enums) member.
+    ///
+    /// **Raises** for a multi-objective study, naming
+    /// [`directions`](Study::directions) — unlike
+    /// [`best_value`](Study::best_value), which answers `None` there. The
+    /// difference is deliberate: "no best value yet" is a real answer about a
+    /// real study, while a study with two directions has no single direction at
+    /// all, and a `None` would let `if study.direction == "minimize"` read as
+    /// "maximize" for it. Optuna raises here too.
+    #[getter]
+    fn direction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_owner()?;
+        let directions = self.inner.config().directions();
+        match directions {
+            [single] => direction_member(py, *single),
+            _ => Err(AtuneError::new_err(format!(
+                "this study has {} objectives, so it has no single direction: read `directions` \
+                 instead",
+                directions.len()
+            ))),
+        }
+    }
+
+    /// The objective names `create_study(metric_names=…)` recorded, or `None` if
+    /// none were.
+    ///
+    /// One name per direction when present, in objective order — the labels
+    /// reports and dashboards use for the columns
+    /// [`trials_dataframe`](Study::trials_dataframe) calls `values_0`, `values_1`,
+    /// ….
+    #[getter]
+    fn metric_names(&self) -> PyResult<Option<Vec<String>>> {
+        self.ensure_owner()?;
+        Ok(self.inner.config().metric_names().map(<[String]>::to_vec))
     }
 
     /// Hyperparameter importance as a `dict[str, float]`, most important first.
@@ -365,6 +935,7 @@ impl Study {
         objective: usize,
         normalize: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
+        self.ensure_owner()?;
         let view = self.inner.view().map_err(err_to_py)?;
         let raw =
             atune_facade::importance::param_importances(&view, objective).map_err(err_to_py)?;
@@ -389,6 +960,7 @@ impl Study {
     /// `value`. Reconstructed from parent links + recorded parameters, so a PBT
     /// study's population tree is fully recoverable from storage.
     fn lineage(&self) -> PyResult<Vec<LineageNode>> {
+        self.ensure_owner()?;
         let entries = self.inner.lineage().map_err(err_to_py)?;
         // Resolve each parent id to a per-study number by scanning the view.
         let all: Vec<atune_facade::trial::FrozenTrial> = self
@@ -429,7 +1001,8 @@ impl Study {
         objective: Py<PyAny>,
         top_k: usize,
     ) -> PyResult<ReevalReport> {
-        let py_objective = PyObjective::new(objective);
+        self.ensure_owner()?;
+        let py_objective = PyObjective::new(objective, Arc::clone(&self.inner));
         let inner = &self.inner;
         // Release the GIL around the Rust re-evaluation loop; `PyObjective::evaluate`
         // re-attaches for each objective call, exactly as `optimize`'s detached
@@ -447,17 +1020,31 @@ impl Study {
     /// The study's trials as a `dict[str, numpy.ndarray]`, one entry per column.
     ///
     /// Columns, all of equal length (the number of trials, in
-    /// [`trials`](Study::trials) order): `"number"` (int64), `"state"` (the
-    /// lowercase state strings), `"value"` (float64, `NaN` where a trial has none)
+    /// [`trials`](Study::trials) order): `"number"` (int64), `"state"` (an object
+    /// column of `atune.TrialState` members, which are the lowercase state
+    /// strings), `"value"` (float64, `NaN` where a trial has none)
     /// for a single-objective study or `"values_0".."values_{m-1}"` for a
     /// multi-objective one, and one `"param_<name>"` per distinct parameter —
     /// float64 (`NaN` for a trial missing it) for numeric parameters, `0.0`/`1.0`
-    /// for booleans, and an object column of **labels** for categoricals.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "an integer hyperparameter is tiny, far inside f64's exact-integer range; the dataframe is a display/analysis export, not a lossless round-trip"
-    )]
+    /// for booleans, and an object column for categoricals whose entries carry
+    /// the same recorded type `FrozenTrial.params` gives them
+    /// (`bool`/`int`/`float`/`str`), or `None` where a trial did not suggest the
+    /// parameter.
+    ///
+    /// A dict of columns rather than a `pandas.DataFrame`, because atune does not
+    /// depend on pandas — but the dict *is* a `DataFrame` constructor argument, so
+    /// if you have pandas the frame is one line away:
+    ///
+    /// ```python
+    /// import pandas as pd
+    /// df = pd.DataFrame(study.trials_dataframe())
+    /// ```
+    ///
+    /// The columns arrive flat, so there is no `multi_index=` to pass; group them
+    /// yourself with `df.columns.str.split("_", n=1, expand=True)` if you want
+    /// Optuna's two-level frame.
     fn trials_dataframe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.ensure_owner()?;
         // numpy's `from_vec` `.expect()`s the C-API capsule, so a missing numpy
         // would panic *across the FFI* (a `BaseException` that escapes
         // `except atune.AtuneError`). Probe first and surface a clean
@@ -481,10 +1068,13 @@ impl Study {
             .collect();
         dict.set_item("number", PyArray1::<i64>::from_vec(py, numbers))?;
 
-        // state (a pandas-friendly object column of strings)
+        // state (a pandas-friendly object column of `atune.TrialState` members,
+        // which *are* the lowercase strings this column has always held — so
+        // `df["state"] == "complete"` and `df["state"] == atune.TrialState.COMPLETE`
+        // both select the same rows)
         let states = PyList::empty(py);
         for trial in &trials {
-            states.append(state_label(trial.state))?;
+            states.append(state_member(py, trial.state)?)?;
         }
         dict.set_item("state", states)?;
 
@@ -529,51 +1119,10 @@ impl Study {
                 .find_map(|trial| trial.params.get(name).map(ParamValue::kind));
             match kind {
                 Some(ValueKind::Cat) => {
-                    let column = PyList::empty(py);
-                    for trial in &trials {
-                        match trial.params.get(name) {
-                            Some(ParamValue::Cat(index)) => {
-                                let label =
-                                    trial.distributions.get(name).and_then(|dist| match dist {
-                                        Distribution::Cat { choices } => choices.label(*index),
-                                        _ => None,
-                                    });
-                                match label {
-                                    Some(label) => column.append(label)?,
-                                    // No recorded choice set: the raw index as an
-                                    // int, matching `FrozenTrial.params`'
-                                    // fallback (rather than dropping the value).
-                                    None => column.append(*index)?,
-                                }
-                            }
-                            // A trial missing the categorical param: an explicit
-                            // Python `None`.
-                            _ => column.append(py.None())?,
-                        }
-                    }
-                    dict.set_item(key, column)?;
+                    dict.set_item(key, categorical_column(py, &trials, name)?)?;
                 }
-                Some(ValueKind::Bool) => {
-                    let column: Vec<f64> = trials
-                        .iter()
-                        .map(|trial| match trial.params.get(name) {
-                            Some(ParamValue::Bool(value)) => f64::from(u8::from(*value)),
-                            _ => f64::NAN,
-                        })
-                        .collect();
-                    dict.set_item(key, PyArray1::<f64>::from_vec(py, column))?;
-                }
-                // F64 / I64 (or an empty study): a numeric float column.
                 _ => {
-                    let column: Vec<f64> = trials
-                        .iter()
-                        .map(|trial| match trial.params.get(name) {
-                            Some(ParamValue::F64(value)) => *value,
-                            Some(ParamValue::I64(value)) => *value as f64,
-                            _ => f64::NAN,
-                        })
-                        .collect();
-                    dict.set_item(key, PyArray1::<f64>::from_vec(py, column))?;
+                    dict.set_item(key, crate::dto::numeric_column(py, &trials, name, kind))?;
                 }
             }
         }
@@ -586,6 +1135,7 @@ impl Study {
 /// the single best (or empty) for a single-objective one.
 impl Study {
     fn front_or_best(&self) -> PyResult<Vec<FrozenTrial>> {
+        self.ensure_owner()?;
         if self.inner.config().directions().len() > 1 {
             Ok(self
                 .inner
@@ -603,144 +1153,5 @@ impl Study {
                 .map(FrozenTrial::new)
                 .collect())
         }
-    }
-}
-
-/// The terminal state a `tell` call resolves to, parsed before the outstanding
-/// trial is taken.
-enum Term {
-    /// Complete the trial with an outcome.
-    Complete(Outcome),
-    /// Record the trial pruned.
-    Pruned,
-    /// Record the trial failed, with a message.
-    Failed(String),
-}
-
-/// Adapts a Python objective into a core [`Objective`], shared by
-/// [`Study::optimize`](Study::optimize) and
-/// [`Study::reevaluate`](Study::reevaluate).
-///
-/// [`evaluate`](Objective::evaluate) runs the Python callable under
-/// [`Python::attach`] with a live [`Trial`] handle, then classifies the result:
-///
-/// - a returned value → an [`Outcome`] (or, for a bad return shape, a hard
-/// failure of *this* trial, mirroring the shape check — no `PyErr` is
-///   captured because the mistake is the return shape, not an exception);
-/// - a raised `atune.Pruned`/`Paused` → the core prune/pause **sentinel**
-///   ([`Error::TrialPruned`](atune_facade::Error::TrialPruned) /
-///   [`Error::TrialPaused`](atune_facade::Error::TrialPaused)), so core's
-///   `run_trial` records the trial pruned/paused rather than failed;
-/// - any other exception → captured into `err` (first one wins) — so the caller
-///   can re-raise the real `PyErr` after the core run unwinds — and reported to
-///   core as the closest constructible variant,
-///   [`Error::objective`](atune_facade::Error::objective) ("the user's objective
-///   function failed"; see `crates/atune_core/src/error.rs` — no dedicated FFI
-///   variant exists, and inventing one is out of scope), which records the
-///   trial *failed*. Per core's contract a failing objective does **not** stop
-///   the study — the loop continues to `n_trials`, recording each failure — so
-///   the captured `PyErr` is re-raised once, after the whole run unwinds.
-struct PyObjective {
-    /// The Python callable under evaluation.
-    obj: Py<PyAny>,
-    /// The first non-sentinel exception it raised, held for re-raising after the
-    /// run.
-    err: Mutex<Option<PyErr>>,
-}
-
-impl PyObjective {
-    /// Wraps a Python objective callable.
-    const fn new(obj: Py<PyAny>) -> Self {
-        Self {
-            obj,
-            err: Mutex::new(None),
-        }
-    }
-
-    /// Records the first raised exception; later ones are dropped.
-    fn record_err(&self, error: PyErr) {
-        let mut guard = match self.err.lock() {
-            Ok(guard) => guard,
-            Err(poison) => poison.into_inner(),
-        };
-        if guard.is_none() {
-            *guard = Some(error);
-        }
-    }
-
-    /// Takes the captured exception, if any.
-    fn take_err(&self) -> Option<PyErr> {
-        match self.err.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poison) => poison.into_inner().take(),
-        }
-    }
-}
-
-impl Objective for PyObjective {
-    fn evaluate(&self, ctx: &mut TrialCtx<'_>) -> atune_facade::Result<Outcome> {
-        Python::attach(|py| {
-            let (handle, token) = Trial::new(ctx);
-            let bound = match Bound::new(py, handle) {
-                Ok(bound) => bound,
-                Err(error) => {
-                    self.record_err(error);
-                    return Err(objective_error("could not construct the Trial handle"));
-                }
-            };
-            let call = self.obj.call1(py, (bound,));
-            // Retire the handle before its ctx can be touched again.
-            token.set(false);
-            match call {
-                Ok(value) => match outcome_from_py(value.bind(py)) {
-                    Ok(outcome) => Ok(outcome),
-                    // A bad return shape is the objective's mistake: a hard
-                    // failure of this trial, with no Python exception to
-                    // re-raise (the shape-check semantics. Core itself
-                    // then consults `ctx.is_pruned()`/`is_paused()` before
-                    // recording the trial, so a caught-and-returned prune is
-                    // still recorded pruned — the swallowed-prune fix.
-                    Err(message) => Err(objective_error(&message)),
-                },
-                // A raised sentinel is a scheduler *decision*, not a failure:
-                // map it to the core prune/pause error so `run_trial` records
-                // the trial pruned/paused (and does not stop the study).
-                Err(error) if error.is_instance_of::<Pruned>(py) => {
-                    Err(atune_facade::Error::TrialPruned)
-                }
-                Err(error) if error.is_instance_of::<Paused>(py) => {
-                    Err(atune_facade::Error::TrialPaused)
-                }
-                // Any other exception records the trial *failed*; core continues
-                // to `n_trials` (it does not stop on a failing objective). The
-                // real `PyErr` is captured for faithful re-raising afterwards.
-                Err(error) => {
-                    let summary = pyerr_summary(py, &error);
-                    self.record_err(error);
-                    Err(objective_error(&summary))
-                }
-            }
-        })
-    }
-}
-
-/// The core error a re-evaluation objective failure maps to.
-///
-/// [`Error::objective`](atune_facade::Error::objective) is the one variant that
-/// carries an objective-side cause; a `std::io::Error` is the simplest owned,
-/// `'static` error to hang the message on.
-fn objective_error(message: &str) -> atune_facade::Error {
-    atune_facade::Error::objective(std::io::Error::other(message.to_owned()))
-}
-
-/// A short one-line summary of a Python exception, for the failed-trial record.
-fn pyerr_summary(py: Python<'_>, error: &PyErr) -> String {
-    match error
-        .value(py)
-        .str()
-        .and_then(|text| text.extract::<String>())
-    {
-        Ok(message) => message,
-        Err(_) => "objective raised an exception".to_owned(),
     }
 }

@@ -325,7 +325,17 @@ impl FieldPlan {
             }
             PlanKind::Float { is_f32: true, .. } => {
                 let body = quote! {
-                    ::atune::space::ParamValue::F64(__x) => __x as f32,
+                    ::atune::space::ParamValue::F64(__x) => {
+                        let __narrowed = __x as f32;
+                        if __x.is_finite() && __narrowed.is_finite() {
+                            __narrowed
+                        } else {
+                            return ::core::result::Result::Err(::atune::Error::OutOfRange {
+                                param: ::std::string::String::from(#name),
+                                detail: ::std::format!("{} is out of range for `f32`", __x),
+                            });
+                        }
+                    },
                 };
                 decode_match(name, "float", &body)
             }
@@ -461,6 +471,30 @@ fn cat_encode_index(ident: &syn::Ident, values: &[Expr]) -> TokenStream2 {
     // fallback for a value outside the choice set (never produced by this
     // `Space`); it deliberately mirrors index `0`.
     quote! { #( #branches else )* { 0u32 } }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests may panic on an invalid expansion"
+)]
+mod tests {
+    use super::expand;
+    use syn::parse_quote;
+
+    #[test]
+    fn f32_decode_rejects_nonfinite_narrowing() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space(range = 0.0..=1.0)]
+                value: f32,
+            }
+        };
+        let generated = expand(&input).unwrap().to_string();
+        assert!(generated.contains("__narrowed"));
+        assert!(generated.contains("is_finite"));
+        assert!(generated.contains("OutOfRange"));
+    }
 }
 
 /// The raw, unvalidated contents of a field's `#[space(...)]` attributes.

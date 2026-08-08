@@ -138,21 +138,6 @@ impl IsotropicEs {
         }
     }
 
-    /// The number of completed generations — the ablation's counterpart to
-    /// [`Cmaes::generation`](atune::cmaes::Cmaes::generation), so a test can
-    /// check the two ran comparable searches.
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.state.lock().map_or(0, |state| state.generation)
-    }
-
-    /// The current step size, or `None` before the first sample.
-    #[must_use]
-    pub fn sigma(&self) -> Option<f64> {
-        let state = self.state.lock().ok()?;
-        state.initialised.then_some(state.sigma)
-    }
-
     /// Locks the state, mapping a poisoned lock to an error rather than
     /// panicking (also for bench fixtures.
     fn lock_state(&self) -> Result<MutexGuard<'_, EsState>> {

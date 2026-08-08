@@ -1,4 +1,15 @@
 
+
+# Versioned deploys to GitHub Pages — `/atune/latest/`, `/atune/0.1/`,
+# `/atune/dev/`. Present from the first commit of the site because
+# retrofitting versioning rewrites every published URL. Used by the site; the
+# mkdocs plugin supplies the version selector the theme renders.
+mike==2.2.0
+
+# `{{ code_block(...) }}`: the mechanism that lets a page pull code out of a
+# real file under `examples/` instead of carrying an untested copy of it
+# Loads `docs/_build/macros.py`.
+mkdocs-macros-plugin==1.5.0
 # The theme, and the whole reason the guide can show one example in two
 # languages: Material's linked content tabs (`content.tabs.link`) keep a
 # reader's Rust-or-Python choice selected across every page.
@@ -10,14 +21,3 @@ mkdocs-material==9.7.7
 # one. Configured here; it makes `import atune.samplers`
 # work; the `[python]` extra brings the handler and griffe.
 mkdocstrings[python]==1.0.6
-
-# `{{ code_block(...) }}`: the mechanism that lets a page pull code out of a
-# real file under `examples/` instead of carrying an untested copy of it
-# Loads `docs/_build/macros.py`.
-mkdocs-macros-plugin==1.5.0
-
-# Versioned deploys to GitHub Pages — `/atune/latest/`, `/atune/0.1/`,
-# `/atune/dev/`. Present from the first commit of the site because
-# retrofitting versioning rewrites every published URL. Used by the site; the
-# mkdocs plugin supplies the version selector the theme renders.
-mike==2.2.0

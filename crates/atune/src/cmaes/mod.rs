@@ -300,8 +300,11 @@ pub const MIN_POPULATION: usize = 2;
 /// count is bounded by the study's parallelism. The cap exists only so that a
 /// pathological study — thousands of trials paused and never resumed, whose
 /// [`after_trial`](Sampler::after_trial) therefore never runs — cannot grow the
-/// state blob without bound. Evicting the lowest trial numbers costs at most
-/// that trial's contribution to a generation; it can never corrupt one.
+/// state blob without bound. Reaching it is
+/// [`Error::Backpressure`](atune_core::error::Error::Backpressure) rather than
+/// eviction: a forgotten offspring is a trial whose result can never rejoin its
+/// generation, and a search that has quietly stopped learning is indistinguishable
+/// from one that is working.
 const MAX_PENDING: usize = 4096;
 
 /// The clamp applied to the step size after every update.
@@ -710,7 +713,7 @@ impl Sampler for Cmaes {
             state.check_shape(&driven)?;
             let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, STATE_KIND));
             let offspring = state.draw_offspring(&mut rng);
-            state.record_pending(trial.number.get(), offspring.clone());
+            state.record_pending(trial.number.get(), offspring.clone())?;
             offspring
         };
 
@@ -1192,17 +1195,23 @@ impl CmaesState {
         }
     }
 
-    /// Records an in-flight offspring, evicting the oldest entries if the map has
-    /// grown past [`MAX_PENDING`] (see that constant for why it can only bite in
-    /// a pathological study).
-    fn record_pending(&mut self, trial_number: u64, offspring: Offspring) {
-        self.pending.insert(trial_number, offspring);
-        while self.pending.len() > MAX_PENDING {
-            let Some(oldest) = self.pending.keys().next().copied() else {
-                break;
-            };
-            self.pending.remove(&oldest);
+    /// Records an in-flight offspring, refusing the draw once the map is at
+    /// [`MAX_PENDING`] (see that constant for why it can only bite in a
+    /// pathological study).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Backpressure`] when [`MAX_PENDING`] offspring are already in
+    /// flight.
+    fn record_pending(&mut self, trial_number: u64, offspring: Offspring) -> Result<()> {
+        if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&trial_number) {
+            return Err(Error::Backpressure(format!(
+                "cma-es already holds {MAX_PENDING} in-flight offspring; finish or fail some \
+                 before asking for more"
+            )));
         }
+        self.pending.insert(trial_number, offspring);
+        Ok(())
     }
 
     /// Admits a scored offspring and, when the generation is full, advances it.

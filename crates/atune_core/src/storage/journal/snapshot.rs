@@ -1,17 +1,22 @@
-//! The periodic snapshot side-file: opening a long study in O(tail).
+//! The periodic snapshot side-file: opening a long study without rebuilding
+//! all prior domain state.
 //!
 //! Replay is the read path, and replaying a hundred thousand records to answer
 //! "what is the best trial" is a poor trade. A snapshot is the whole replayed
 //! state as of op *n*, written next to the journal as `<journal>.snapshot`, so
-//! that opening costs *snapshot + the records after it* instead of the whole
-//! history.
+//! state reconstruction costs *snapshot + the records after it* instead of
+//! applying the whole history. The authoritative journal prefix is still
+//! scanned for framing and sequence validation before snapshot metadata is
+//! trusted.
 //!
 //! Three properties make it safe to have around:
 //!
 //! - **It is never authoritative.** The log is. A snapshot that cannot be
 //!   read, cannot be parsed, or does not describe *this* journal is ignored
-//!   and the journal replays from the start. Nothing about a study is stored
-//!   only here.
+//!   and the journal replays from the start. A parsed snapshot whose state is
+//!   semantically inconsistent is rejected as corruption, so it cannot bypass
+//!   the same checks used for log replay. Nothing about a study is stored only
+//!   here.
 //! - **It is written atomically**: to a temporary file in the same directory,
 //!   `fsync`ed, then `rename`d over the old one — the rename is atomic on
 //!   POSIX filesystems and on NFS. A reader sees the old snapshot or the new
@@ -34,7 +39,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The snapshot format version this build writes.
-const SNAPSHOT_VERSION: u32 = 1;
+pub(super) const SNAPSHOT_VERSION: u32 = 4;
+
+/// The oldest snapshot schema still understood. Lifecycle metadata and user
+/// attributes were added as optional state fields, so older snapshots remain
+/// usable and simply seed empty lifecycle/outbox/attribute maps before the
+/// journal tail is replayed.
+const MIN_SNAPSHOT_VERSION: u32 = 1;
 
 /// A whole replayed state, as of a known position in the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +74,9 @@ pub(super) struct Snapshot {
 pub(super) fn load(path: &Path, journal_header: &str) -> Option<Snapshot> {
     let bytes = std::fs::read(path).ok()?;
     let snapshot: Snapshot = serde_json::from_slice(&bytes).ok()?;
-    (snapshot.format == SNAPSHOT_VERSION && snapshot.journal_header == journal_header)
+    (snapshot.format >= MIN_SNAPSHOT_VERSION
+        && snapshot.format <= SNAPSHOT_VERSION
+        && snapshot.journal_header == journal_header)
         .then_some(snapshot)
 }
 

@@ -449,7 +449,7 @@ impl Sampler for Nsga2 {
             }
             let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, STATE_KIND));
             let genes = state.breed(&self.params, space, study.directions(), &mut rng);
-            state.record_job(trial.number.get(), genes.clone());
+            state.record_job(trial.number.get(), genes.clone())?;
             genes
         };
 
@@ -779,16 +779,27 @@ impl Nsga2State {
         child
     }
 
-    /// Records an in-flight job, evicting the oldest if the map has grown past
+    /// Records an in-flight job, refusing the work once the map is at
     /// [`MAX_PENDING_JOBS`].
-    fn record_job(&mut self, trial_number: u64, genes: Vec<f64>) {
-        while self.pending.len() >= MAX_PENDING_JOBS {
-            let Some(oldest) = self.pending.keys().next().copied() else {
-                break;
-            };
-            self.pending.remove(&oldest);
+    ///
+    /// Evicting the oldest entry instead would be worse than failing: the
+    /// evicted job's genes are the only way its trial's result can re-enter the
+    /// population, so the sampler would keep answering while quietly ceasing to
+    /// learn from a growing share of the study.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Backpressure`] when [`MAX_PENDING_JOBS`] jobs are already in
+    /// flight.
+    fn record_job(&mut self, trial_number: u64, genes: Vec<f64>) -> Result<()> {
+        if self.pending.len() >= MAX_PENDING_JOBS && !self.pending.contains_key(&trial_number) {
+            return Err(Error::Backpressure(format!(
+                "nsga2 already holds {MAX_PENDING_JOBS} in-flight jobs; finish or fail some before \
+                 asking for more"
+            )));
         }
         self.pending.insert(trial_number, genes);
+        Ok(())
     }
 
     /// Consumes a finished trial's pending job, if it has one.

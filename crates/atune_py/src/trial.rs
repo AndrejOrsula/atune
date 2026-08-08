@@ -1,106 +1,144 @@
-//! The live `Trial` handle: the bridge from Python objective code to a
-//! borrowed, `&mut` core `TrialCtx`.
+//! The live Python `Trial` facade.
 //!
-//! # The soundness problem
-//!
-//! `TrialCtx<'a>` borrows the study and is used through `&mut`; a `#[pyclass]`
-//! must be `'static` and is reference-counted, so it can outlive the borrow (a
-//! Python objective may stash the `Trial` in a global). Two devices make the
-//! bridge sound:
-//!
-//! 1. **`#[pyclass(unsendable)]`** — the object is never *accessed* on a thread
-//!    other than the worker that created it, so the raw pointer is never
-//!    dereferenced elsewhere. (Its Python refcount *can* be held cross-thread —
-//!    a raised exception's traceback pins the `Trial` argument, so under
-//!    `n_jobs > 1` the final drop may be attempted on the main thread. pyo3's
-//!    unsendable guard turns that wrong-thread drop into a *skipped* drop:
-//!    memory-safe, but it leaks the small `Rc<Cell<bool>>` and writes one
-//!    `unsendable ... dropped on another thread` line to `sys.unraisablehook`.
-//!    A cosmetic edge of the parallel error path, not a soundness hole — the
-//!    pointer is never dereferenced off-thread, which is what matters.)
-//! 2. **A liveness guard** — a shared `Rc<Cell<bool>>` the owner flips to
-//!    `false` *before* the `TrialCtx` is moved or dropped. Every method checks
-//!    it first (see [`Trial::ctx_mut`]); a stashed, expired handle therefore
-//!    raises `AtuneError` cleanly instead of dereferencing freed memory (the
-//!    expired-trial guard).
-//!
-//! The single hand-written `unsafe` in this file is the pointer dereference in
-//! [`Trial::ctx_mut`]; its `// SAFETY:` comment carries the proof.
+//! Parked ask/tell contexts are owned by [`crate::ownership::ParkedTrial`].
+//! Objective-stack contexts use the same operation surface through a guarded
+//! pointer, but their core study loop remains the owner and performs the
+//! terminal transition. This module only exposes Python methods and delegates
+//! context lifetime/thread decisions to the private ownership module.
 
-use std::cell::Cell;
-use std::ptr::NonNull;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use atune_facade::objective::TrialCtx;
 use atune_facade::seed::Stream;
-use atune_facade::space::Distribution;
+use atune_facade::space::{CatChoices, Distribution};
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyDict};
 
+use crate::convert::categorical_choice;
 use crate::errors::{AtuneError, err_to_py};
+use crate::ownership::{BorrowedCtx, ParkedTrial, trial_user_attrs};
 
 /// The handle a Python objective receives for the trial under evaluation.
 ///
-/// Every method borrows the underlying `TrialCtx` through [`ctx_mut`], which
-/// raises `AtuneError` once the trial has ended.
-#[pyclass(unsendable, name = "Trial", module = "atune")]
+/// Every method borrows the underlying `TrialCtx` through the guarded owner,
+/// which raises `AtuneError` after the trial has ended or from another thread.
+#[pyclass(name = "Trial", module = "atune")]
+#[derive(Debug)]
 pub(crate) struct Trial {
-    /// A lifetime-erased pointer to the worker's (or the study's parked)
-    /// `TrialCtx`. Only ever dereferenced while [`alive`](Self::alive) is true.
-    ctx: NonNull<TrialCtx<'static>>,
-    /// The liveness token, shared with the owner that created this handle. The
-    /// owner sets it to `false` before the `TrialCtx` goes away; because it is
-    /// an `Rc`, it stays readable even after the owner and the ctx are gone.
-    alive: Rc<Cell<bool>>,
+    source: TrialSource,
+}
+
+#[derive(Debug)]
+enum TrialSource {
+    /// The study-owned ask/tell context.
+    Parked(Arc<ParkedTrial>),
+    /// The core loop-owned context used during `optimize` and re-evaluation.
+    Borrowed {
+        ctx: BorrowedCtx,
+        study: Arc<atune_facade::Study>,
+    },
 }
 
 impl Trial {
-    /// Builds a handle over `ctx`, returning it alongside a clone of its
-    /// liveness token so the owner can retire the handle.
-    ///
-    /// The pointer's element lifetime is erased from `'a` to `'static` with two
-    /// safe pointer reinterpretations ([`NonNull::from`] + [`NonNull::cast`]) —
-    /// no `unsafe` is needed to *form* the pointer, only to dereference it.
-    pub(crate) fn new(ctx: &mut TrialCtx<'_>) -> (Self, Rc<Cell<bool>>) {
-        let ptr: NonNull<TrialCtx<'static>> = NonNull::from(ctx).cast();
-        let alive = Rc::new(Cell::new(true));
+    /// Builds a handle over a core loop-owned context.
+    pub(crate) fn new(
+        ctx: &mut TrialCtx<'_>,
+        study: Arc<atune_facade::Study>,
+    ) -> (Self, Arc<AtomicBool>) {
+        let (ctx, active) = BorrowedCtx::new(ctx);
         (
             Self {
-                ctx: ptr,
-                alive: Rc::clone(&alive),
+                source: TrialSource::Borrowed { ctx, study },
             },
-            alive,
+            active,
         )
     }
 
-    /// Borrows the underlying context, or raises if the trial has expired.
-    #[allow(
-        unsafe_code,
-        clippy::mut_from_ref,
-        reason = "the &mut is derived from a raw pointer; soundness is argued below, not by the borrow checker"
-    )]
-    fn ctx_mut(&self) -> PyResult<&mut TrialCtx<'static>> {
-        if !self.alive.get() {
-            return Err(AtuneError::new_err(
-                "this trial is no longer active: its objective has already returned to atune",
-            ));
+    /// Builds a handle over a study-owned parked context.
+    pub(crate) fn from_parked(owner: Arc<ParkedTrial>) -> Self {
+        Self {
+            source: TrialSource::Parked(owner),
         }
-        // SAFETY: `alive` is `true`, so the referent `TrialCtx` is still live —
-        // its owner (the optimize worker's stack ctx, or the `Study`'s parked
-        // `Box`) clears `alive` to `false` before the ctx is moved into a
-        // `tell*` call or dropped. `#[pyclass(unsendable)]` guarantees this
-        // method only runs on the owning thread, so the pointer is being
-        // dereferenced where its referent lives. No other reference to the ctx
-        // is live: the suggest/report methods never re-enter Python, so trial
-        // method calls do not nest, and the single-threaded guarantee means the
-        // `&mut` returned here is the only borrow in existence for the duration
-        // of one method call.
-        Ok(unsafe { &mut *self.ctx.as_ptr() })
+    }
+
+    /// Whether this is the exact active parked operation.
+    pub(crate) fn points_to(&self, owner: &Arc<ParkedTrial>) -> bool {
+        matches!(&self.source, TrialSource::Parked(candidate)
+            if Arc::ptr_eq(candidate, owner) && candidate.is_active())
+    }
+
+    /// Runs a live-context operation through the appropriate owner.
+    fn with_ctx<R>(&self, f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>) -> PyResult<R> {
+        match &self.source {
+            TrialSource::Parked(owner) => owner.with_ctx(f),
+            TrialSource::Borrowed { ctx, .. } => ctx.with_ctx(f),
+        }
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        match &self.source {
+            TrialSource::Parked(owner) => owner.close(),
+            TrialSource::Borrowed { ctx, .. } => ctx.retire(),
+        }
     }
 }
 
 #[pymethods]
 impl Trial {
+    /// The per-study trial number — the determinism key, and the identity Optuna
+    /// objectives use constantly (checkpoint directories, run names, log lines).
+    ///
+    /// Stable: it is assigned when the trial is created, is what every derived
+    /// seed comes from, and matches the `number` the finished
+    /// [`FrozenTrial`](crate::frozen::FrozenTrial) carries. Numbering is
+    /// per-study and continues across a resume, so the first trial of a reopened
+    /// study is not `0`.
+    #[getter]
+    fn number(&self) -> PyResult<u64> {
+        self.with_ctx(|ctx| Ok(ctx.meta().number.get()))
+    }
+
+    /// The parameters this trial has suggested **so far**, as a dict.
+    ///
+    /// A mid-objective read, so it grows as the objective calls `suggest_*`: a
+    /// parameter not yet suggested is simply absent. Once the trial finishes, the
+    /// same dict is what [`FrozenTrial.params`](crate::frozen::FrozenTrial)
+    /// returns — and a categorical resolves through the very same helper, so
+    /// `trial.params["opt"]` and `best_trial.params["opt"]` can never disagree
+    /// about a choice's recorded scalar type.
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.with_ctx(|ctx| crate::dto::params_dict(py, ctx))
+    }
+
+    /// User-owned JSON metadata attached to this live trial.
+    #[getter]
+    fn user_attrs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let attrs = match &self.source {
+            TrialSource::Parked(owner) => owner.user_attrs()?,
+            TrialSource::Borrowed { ctx, study } => {
+                let id = ctx.with_ctx(|ctx| Ok(ctx.meta().id))?;
+                trial_user_attrs(study, id).map_err(err_to_py)?
+            }
+        };
+        crate::dto::user_attrs_dict(py, &attrs)
+    }
+
+    /// Inserts or replaces one JSON-compatible user attribute on this trial.
+    ///
+    /// The live `TrialCtx` performs the write, so core's ownership fence and
+    /// reserved `atune:` namespace remain authoritative for both ask/tell and
+    /// objective-created trials.
+    fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.with_ctx(|ctx| {
+            let value = crate::dto::json_from_py(value)?;
+            ctx.set_user_attr(key.to_owned(), value).map_err(err_to_py)
+        })
+    }
+
     /// Suggests a float in `[low, high]`.
     ///
     /// `log=True` samples uniformly in the logarithm; `step` discretizes onto a
@@ -116,10 +154,12 @@ impl Trial {
         step: Option<f64>,
     ) -> PyResult<f64> {
         let dist = Distribution::new_float(low, high, log, step).map_err(err_to_py)?;
-        let value = self.ctx_mut()?.suggest(name, &dist).map_err(err_to_py)?;
-        value
-            .as_f64()
-            .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not a float")))
+        self.with_ctx(|ctx| {
+            let value = ctx.suggest(name, &dist).map_err(err_to_py)?;
+            value
+                .as_f64()
+                .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not a float")))
+        })
     }
 
     /// Suggests an integer in `[low, high]`.
@@ -129,17 +169,20 @@ impl Trial {
     #[pyo3(signature = (name, low, high, *, log=false, step=1))]
     fn suggest_int(&self, name: &str, low: i64, high: i64, log: bool, step: i64) -> PyResult<i64> {
         let dist = Distribution::new_int(low, high, log, step).map_err(err_to_py)?;
-        let value = self.ctx_mut()?.suggest(name, &dist).map_err(err_to_py)?;
-        value
-            .as_i64()
-            .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not an integer")))
+        self.with_ctx(|ctx| {
+            let value = ctx.suggest(name, &dist).map_err(err_to_py)?;
+            value
+                .as_i64()
+                .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not an integer")))
+        })
     }
 
     /// Suggests one of `choices`, returning the **original** chosen object.
     ///
-    /// Choices are stored by their `str(x)` label; the returned value is
-    /// `choices[index]`, so a caller gets back exactly the Python object it
-    /// passed in. Empty choice lists are rejected.
+    /// Choices store a stable `str(x)` label plus an exact bool/int/finite-float/
+    /// string payload; the returned value remains `choices[index]`, so a caller
+    /// gets back exactly the Python object it passed in. Empty, unsupported,
+    /// non-finite, and duplicate-label choice lists are rejected before write.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "pyo3 extracts the choice list into an owned Vec"
@@ -155,77 +198,119 @@ impl Trial {
                 "parameter `{name}` has no choices to suggest from"
             )));
         }
-        let labels = choices
+        let typed = choices
             .iter()
-            .map(|choice| crate::convert::choice_label(choice.bind(py)))
-            .collect::<PyResult<Vec<String>>>()?;
-        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let index = self
-            .ctx_mut()?
-            .suggest_cat(name, &label_refs)
-            .map_err(err_to_py)?;
-        choices
-            .get(index)
-            .map(|choice| choice.clone_ref(py))
-            .ok_or_else(|| {
+            .map(|choice| categorical_choice(choice.bind(py)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let distribution = Distribution::cat(CatChoices::from_typed(typed).map_err(err_to_py)?);
+        self.with_ctx(|ctx| {
+            let index = ctx
+                .suggest(name, &distribution)
+                .map_err(err_to_py)?
+                .as_cat()
+                .ok_or_else(|| {
+                    AtuneError::new_err(format!("parameter `{name}` is not categorical"))
+                })?;
+            let index = usize::try_from(index).map_err(|_| {
                 AtuneError::new_err(format!(
-                    "parameter `{name}`: chosen index {index} is out of range"
+                    "parameter `{name}`: chosen index {index} does not fit this platform"
                 ))
-            })
+            })?;
+            choices
+                .get(index)
+                .map(|choice| choice.clone_ref(py))
+                .ok_or_else(|| {
+                    AtuneError::new_err(format!(
+                        "parameter `{name}`: chosen index {index} is out of range"
+                    ))
+                })
+        })
     }
 
     /// Suggests a boolean.
     fn suggest_bool(&self, name: &str) -> PyResult<bool> {
-        let value = self
-            .ctx_mut()?
-            .suggest(name, &Distribution::boolean())
-            .map_err(err_to_py)?;
-        value
-            .as_bool()
-            .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not a boolean")))
+        self.with_ctx(|ctx| {
+            let value = ctx
+                .suggest(name, &Distribution::boolean())
+                .map_err(err_to_py)?;
+            value
+                .as_bool()
+                .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not a boolean")))
+        })
     }
 
     /// Reports an intermediate `value` at resource `step`.
+    ///
+    /// **`(value, step)`, exactly as Optuna spells it** — so a migrated
+    /// objective needs no edit, which is the whole point. Rust's
+    /// `TrialCtx::report` keeps `(step, value)`: the two languages differ on
+    /// purpose, each matching what its own callers already write, and the paired
+    /// examples show both forms side by side.
+    ///
+    /// `step` is keyword-or-positional but **must be given**. That is the one
+    /// mitigation available for the direction this flip cannot make safe: code
+    /// written against atune's older `report(step, value)` still type-checks
+    /// when *both* arguments are integral — a reward total, a token count, a
+    /// count of correct predictions — and would silently record the pair
+    /// swapped. Nothing in the call can distinguish the two, so the honest
+    /// statement is that it is undetectable and every pre-flip `report` call
+    /// must be read once by a human (see [Migrate from
+    /// Optuna](https://andrejorsula.github.io/atune/latest/howto/migrate-from-optuna/)).
     ///
     /// Raises `atune.Pruned` (or `atune.Paused`) when the scheduler decides to
     /// stop the trial — the sentinel is meant to propagate out of the objective
     /// (see [Prune and
     /// schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
-    fn report(&self, step: u64, value: f64) -> PyResult<()> {
-        self.ctx_mut()?.report(step, &[value]).map_err(err_to_py)
+    fn report(&self, value: f64, step: u64) -> PyResult<()> {
+        self.with_ctx(|ctx| ctx.report(step, &[value]).map_err(err_to_py))
     }
 
     /// Whether the trial should stop now (pruned or paused).
     ///
     /// Returns a bool rather than raising, so it reads naturally in an `if`.
+    ///
+    /// `should_prune()` is the same method under Optuna's name, so
+    /// `if trial.should_prune(): raise atune.TrialPruned()` — Optuna's idiom,
+    /// verbatim — works here. The canonical name is atune's `should_stop`,
+    /// because a scheduler may also *pause* a trial (resumable, checkpoint kept)
+    /// and this answers `True` for that too.
     fn should_stop(&self) -> PyResult<bool> {
-        match self.ctx_mut()?.should_stop() {
+        self.with_ctx(|ctx| match ctx.should_stop() {
             Ok(()) => Ok(false),
             Err(error) if error.is_pruned() || error.is_paused() => Ok(true),
             Err(error) => Err(err_to_py(error)),
-        }
+        })
+    }
+
+    /// Optuna's name for [`should_stop`](Trial::should_stop), accepted so a
+    /// migrated objective needs no edit.
+    ///
+    /// Identical in every respect, including answering `True` for a *paused*
+    /// trial — atune's schedulers can pause as well as prune, which is why
+    /// `should_stop` is the canonical spelling.
+    #[pyo3(name = "should_prune")]
+    fn should_prune(&self) -> PyResult<bool> {
+        self.should_stop()
     }
 
     /// Records a checkpoint **reference** (an opaque string atune never reads)
     /// at resource `step`, for a later fork or resume to start from.
     fn record_checkpoint(&self, step: u64, reference: String) -> PyResult<()> {
-        self.ctx_mut()?
-            .record_checkpoint(step, reference)
-            .map_err(err_to_py)
+        self.with_ctx(|ctx| ctx.record_checkpoint(step, reference).map_err(err_to_py))
     }
 
     /// The checkpoint reference this trial should start from, if any (a forked
     /// child inherits its parent's; a resumed trial inherits its own).
     #[getter]
     fn parent_checkpoint(&self) -> PyResult<Option<String>> {
-        Ok(self.ctx_mut()?.parent_checkpoint().map(ToOwned::to_owned))
+        self.with_ctx(|ctx| Ok(ctx.parent_checkpoint().map(ToOwned::to_owned)))
     }
 
     /// The resource step [`parent_checkpoint`](Trial::parent_checkpoint) was
     /// recorded at, if this trial starts from one.
     #[getter]
     fn parent_step(&self) -> PyResult<Option<u64>> {
-        Ok(self.ctx_mut()?.parent_step())
+        self.with_ctx(|ctx| Ok(ctx.parent_step()))
     }
 
     /// The CRN-aware seed the current replicate must run its environment under.
@@ -239,14 +324,14 @@ impl Trial {
     /// (environment, network init, …) from **this**, never ambient entropy.
     #[getter]
     fn replicate_seed(&self) -> PyResult<u64> {
-        Ok(self.ctx_mut()?.replicate_seed())
+        self.with_ctx(|ctx| Ok(ctx.replicate_seed()))
     }
 
     /// The 0-based index of the replicate under evaluation, or `None` outside a
     /// multi-seed fan (an ordinary single-seed evaluation).
     #[getter]
     fn replicate_index(&self) -> PyResult<Option<u32>> {
-        Ok(self.ctx_mut()?.replicate_index())
+        self.with_ctx(|ctx| Ok(ctx.replicate_index()))
     }
 
     /// A reproducible seed for one of this trial's random streams.
@@ -271,6 +356,6 @@ impl Trial {
                 )));
             }
         };
-        Ok(self.ctx_mut()?.seed(stream))
+        self.with_ctx(|ctx| Ok(ctx.seed(stream)))
     }
 }

@@ -57,11 +57,15 @@
 //!   `name` — `--lr={lr}` or a bare `{lr}`. Substitution is **argv-level**: the
 //!   value becomes one element of the child's argument vector, or part of one,
 //!   and is never re-parsed. See the *trust model* below.
-//! - **Environment handshake.** Every child is given
-//!   [`ENV_TRIAL`] (the trial id), [`ENV_TRIAL_NUMBER`] (the per-study number),
-//!   and [`ENV_SEED`] (a per-trial objective seed); [`Subprocess::run`] also
-//!   sets [`ENV_STUDY`]. This is the handshake a scripted worker reads
-//!   (`ATUNE_TRIAL=$…`; then `atune tell "$score"`). With
+//! - **Environment handshake.** Every live-trial child is given [`ENV_TRIAL`]
+//!   (the trial id), [`ENV_TRIAL_WORKER`] and [`ENV_TRIAL_EPOCH`] (the exact
+//!   fenced owner operation), [`ENV_TRIAL_NUMBER`] (the per-study number), and
+//!   [`ENV_SEED`] (a per-trial objective seed), plus [`ENV_STUDY`]. The complete
+//!   identity is the handshake a scripted worker
+//!   carries into a nested `atune ask`/`tell`; a numeric `ATUNE_TRIAL` alone is
+//!   insufficient. Held-out reevaluation is deliberately read-only and omits
+//!   the three mutation-authority variables while retaining number and seed.
+//!   With
 //!   [`export_params`](Subprocess::export_params) each sampled parameter is
 //!   *also* exported as `<prefix><name>` (default prefix [`DEFAULT_PARAM_PREFIX`]),
 //!   so a program that prefers to read its configuration from the environment
@@ -151,10 +155,15 @@ use crate::id::StudyId;
 use crate::objective::{Objective, Outcome, TrialCtx};
 use crate::space::SpaceSchema;
 use crate::study::Study;
+use crate::telemetry::{Metric, OperationId, Outcome as Measured, record};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::io::Write;
 use std::io::{self, Read};
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -170,11 +179,53 @@ use std::time::{Duration, Instant};
 /// and differ from `0`.
 pub const PRUNE_EXIT_CODE: i32 = 42;
 
-/// The environment variable naming the child's study (set by [`Subprocess::run`]).
+/// Validates the exit-status namespace reserved for pruning.
+fn validate_prune_exit_code(code: i32) -> Result<()> {
+    if (1..=255).contains(&code) {
+        Ok(())
+    } else {
+        Err(Error::InvalidSpace(format!(
+            "prune exit code must be in 1..=255, got {code}"
+        )))
+    }
+}
+
+/// Validates the retained-output bound.
+///
+/// Zero is rejected rather than silently reinterpreted. The reader treats a cap
+/// of `0` as "retain everything" ([`run_capped`] documents that sentinel for a
+/// caller that genuinely wants unbounded capture), so accepting it here would
+/// remove the only memory bound a runaway child faces while
+/// [`capture_limit`](Subprocess::capture_limit) still promised one — a silent
+/// clamp in the dangerous direction.
+fn validate_capture_limit(bytes: usize) -> Result<()> {
+    if (1..=MAX_OUTPUT_CAPTURE_LIMIT).contains(&bytes) {
+        Ok(())
+    } else {
+        Err(Error::InvalidSpace(format!(
+            "the capture limit must be in 1..={MAX_OUTPUT_CAPTURE_LIMIT} bytes, got {bytes}"
+        )))
+    }
+}
+
+/// The environment variable naming the child's study.
 pub const ENV_STUDY: &str = "ATUNE_STUDY";
 
 /// The environment variable naming the child's trial (its storage-global id).
 pub const ENV_TRIAL: &str = "ATUNE_TRIAL";
+
+/// The environment variable carrying the child's lifecycle owner id.
+///
+/// Together with [`ENV_TRIAL_EPOCH`], this lets a child continue only the
+/// exact operation handed to it. Storage revalidates both values on every
+/// mutation; a trial id alone is not an ownership capability.
+pub const ENV_TRIAL_WORKER: &str = "ATUNE_TRIAL_WORKER";
+
+/// The environment variable carrying the child's lifecycle ownership epoch.
+///
+/// A reclaim advances this value, so a delayed child cannot report or finish
+/// work after a successor has taken ownership.
+pub const ENV_TRIAL_EPOCH: &str = "ATUNE_TRIAL_EPOCH";
 
 /// The environment variable naming the child's per-study trial number.
 pub const ENV_TRIAL_NUMBER: &str = "ATUNE_TRIAL_NUMBER";
@@ -207,21 +258,33 @@ pub const DEFAULT_PARAM_PREFIX: &str = "ATUNE_PARAM_";
 /// of stdout, so keeping the tail preserves it.
 const OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
 
+/// The largest [`capture_limit`](Subprocess::capture_limit) an executor accepts.
+///
+/// The capture buffer is resident for a child's whole life and there is one per
+/// stream, so a study evaluating `p` trials at once holds up to
+/// `2 * p * capture_limit` bytes of child output. 64 MiB is 1024x the
+/// [default](OUTPUT_CAPTURE_LIMIT) — which is itself already far past the single
+/// last line the [result protocol](self#the-result-protocol) reads — and matches
+/// the ceiling the facade's remote protocol puts on one frame, so the two
+/// per-connection and per-child bounds cannot be configured out of proportion
+/// with each other. A request for more is a configuration mistake, not a
+/// workload.
+pub const MAX_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024 * 1024;
+
 /// How many characters of stderr are embedded in a failed trial's record.
 const STDERR_IN_MESSAGE_LIMIT: usize = 2_048;
 
 /// How often a timed wait polls the child for exit.
 const POLL_INTERVAL_MS: u64 = 5;
 
-/// How long the post-exit/post-kill pipe drain may block before it is abandoned.
+/// How long the post-exit/post-kill pipe drain may wait before cancellation.
 ///
 /// Once the child this executor waited on has exited (or been killed), its own
 /// output is already in the pipe buffer and copies out in microseconds. If
 /// end-of-file still does not arrive within this grace, a **surviving
-/// descendant** is holding the pipe's write-end open — the reader is then
-/// detached and the trial proceeds with whatever was captured, so a run can
-/// never hang past a bounded margin of its child's exit regardless of what that
-/// child spawned. On Unix the process-group kill (see [`kill_group`]) normally
+/// descendant** is holding the pipe's write-end open — the cancellable reader is
+/// woken and joined, so a run can never hang past a bounded margin of its
+/// child's exit. On Unix the process-group kill (see [`kill_group`]) normally
 /// closes those descendants too, making this a safety net rather than the common
 /// path; it is deliberately far shorter than any realistic training run yet far
 /// longer than draining a full [`OUTPUT_CAPTURE_LIMIT`] buffer.
@@ -390,6 +453,13 @@ impl Subprocess {
     }
 
     /// Retains at most `bytes` of each stream (default 64 KiB).
+    ///
+    /// `bytes` must lie in `1..=`[`MAX_OUTPUT_CAPTURE_LIMIT`]. Like
+    /// [`prune_exit_code`](Self::prune_exit_code) the value is checked when the
+    /// executor is used rather than here, so the builder stays infallible and
+    /// `const`; [`run`](Self::run) and [`evaluate`](Objective::evaluate) return
+    /// [`Error::InvalidSpace`] for an out-of-range bound instead of quietly
+    /// capturing without a limit.
     #[must_use]
     pub const fn capture_limit(mut self, bytes: usize) -> Self {
         self.capture_limit = bytes;
@@ -411,6 +481,8 @@ impl Subprocess {
     /// `parallelism > 1` without the `system` feature. A *failing child* is not
     /// an error here — it is recorded as a failed trial and the run continues.
     pub fn run(&self, study: &Study) -> Result<()> {
+        validate_prune_exit_code(self.prune_exit_code)?;
+        validate_capture_limit(self.capture_limit)?;
         let study_id = study.id();
         let objective = move |ctx: &mut TrialCtx<'_>| self.evaluate_trial(Some(study_id), ctx);
         study.optimize_with(&objective)
@@ -423,40 +495,165 @@ impl Subprocess {
     /// [`Error::TrialPruned`] for a prune-coded exit and an [`Error::Objective`]
     /// wrapping a [`SubprocessError`] for a failure, both of which the study
     /// loop routes to the correct terminal state.
+    ///
+    /// Every attempt emits exactly one
+    /// [`SubprocessOutcome`](Metric::SubprocessOutcome) measurement whose value
+    /// is the child's wall clock in milliseconds and whose outcome distinguishes
+    /// the ways a child ends: [`Ok`](Measured::Ok) for a clean exit (a
+    /// prune included — the child honoured the protocol),
+    /// [`Unsupported`](Measured::Unsupported) for a zero exit that printed no
+    /// readable objective, [`Failed`](Measured::Failed) for a non-zero exit, a
+    /// fatal signal, a spawn fault or an i/o fault, and
+    /// [`Lost`](Measured::Lost) for a child killed at its deadline. There is no
+    /// correlation id on this path, so the operation is
+    /// [`NONE`](OperationId::NONE) rather than a freshly minted id that would
+    /// claim a correlation nothing shares.
     fn evaluate_trial(&self, study_id: Option<StudyId>, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+        validate_prune_exit_code(self.prune_exit_code)?;
+        validate_capture_limit(self.capture_limit)?;
+        let started = Instant::now();
+        let meta = *ctx.meta();
+        let raw_program = self.template.program();
+        let program = Path::new(raw_program)
+            .file_name()
+            .unwrap_or(raw_program)
+            .to_string_lossy()
+            .into_owned();
+        let span = tracing::info_span!(
+            target: "atune_core::exec",
+            "subprocess_trial",
+            study_id = ?study_id.map(StudyId::get),
+            trial_id = meta.id.get(),
+            trial_number = meta.number.get(),
+            program = %program,
+        );
+        let _entered = span.enter();
         let rendered = self.sample(ctx)?;
         let mut command = self.build_command(study_id, ctx, &rendered)?;
 
-        let mut child = command.spawn().map_err(|err| {
-            Error::objective(SubprocessError::new(format!(
-                "could not spawn `{}`: {err}",
-                self.template.program().to_string_lossy()
-            )))
-        })?;
+        tracing::debug!(
+            target: "atune_core::exec",
+            parameter_count = rendered.len(),
+            timeout_configured = self.timeout.is_some(),
+            timeout_ms = self.timeout.map_or(0, |duration| duration.as_millis()),
+            working_directory_configured = self.working_dir.is_some(),
+            event = "child_spawning",
+            "spawning objective child"
+        );
 
-        let waited = wait_capped(&mut child, self.timeout, self.capture_limit)
-            .map_err(|err| Error::objective(SubprocessError::new(format!("child i/o: {err}"))))?;
+        // Exactly one `SubprocessOutcome` measurement per attempted child, on
+        // every path out of `run_child` — the branch that decides the outcome
+        // cannot also forget to emit it, because it must return one.
+        let (measured, result) = self.run_child(&mut command, ctx, started);
+        record(
+            Metric::SubprocessOutcome,
+            measured,
+            elapsed_millis(started),
+            OperationId::NONE,
+        );
+        result
+    }
+
+    /// Spawns the child, waits for it, and classifies what happened.
+    ///
+    /// Returns the [measurement](Measured) alongside the trial's result so the
+    /// caller has a single emit site. The two are independent answers: the
+    /// measurement describes the *subprocess*, the result the *trial*. A child
+    /// that ran perfectly and then failed a checkpoint write is a measured
+    /// [`Ok`](Measured::Ok) and a failed trial.
+    fn run_child(
+        &self,
+        command: &mut Command,
+        ctx: &mut TrialCtx<'_>,
+        started: Instant,
+    ) -> (Measured, Result<Outcome>) {
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::error!(
+                    target: "atune_core::exec",
+                    error = %err,
+                    duration_ms = started.elapsed().as_millis(),
+                    event = "child_spawn_failed",
+                    "objective child spawn failed"
+                );
+                return (
+                    Measured::Failed,
+                    Err(Error::objective(SubprocessError::new(format!(
+                        "could not spawn `{}`: {err}",
+                        self.template.program().to_string_lossy()
+                    )))),
+                );
+            }
+        };
+
+        let waited = match wait_capped(&mut child, self.timeout, self.capture_limit) {
+            Ok(waited) => waited,
+            Err(err) => {
+                return (
+                    Measured::Failed,
+                    Err(Error::objective(SubprocessError::new(format!(
+                        "child i/o: {err}"
+                    )))),
+                );
+            }
+        };
 
         match waited {
-            Wait::TimedOut { stderr, .. } => Err(Error::objective(SubprocessError::new(format!(
-                "the child was killed after exceeding its {:?} timeout; stderr: {}",
-                self.timeout.unwrap_or_default(),
-                tail_message(&stderr, STDERR_IN_MESSAGE_LIMIT)
-            )))),
+            Wait::TimedOut { stderr, .. } => {
+                tracing::warn!(
+                    target: "atune_core::exec",
+                    timeout_ms = self.timeout.map_or(0, |duration| duration.as_millis()),
+                    stderr_bytes = stderr.len(),
+                    duration_ms = started.elapsed().as_millis(),
+                    event = "child_timed_out",
+                    "objective child timed out"
+                );
+                // The deadline won the race and the executor gave the work up by
+                // killing the group: `Lost`, which is what separates a killed
+                // child from one that ran to a non-zero exit of its own.
+                (
+                    Measured::Lost,
+                    Err(Error::objective(SubprocessError::new(format!(
+                        "the child was killed after exceeding its {:?} timeout; stderr: {}",
+                        self.timeout.unwrap_or_default(),
+                        tail_message(&stderr, STDERR_IN_MESSAGE_LIMIT)
+                    )))),
+                )
+            }
             Wait::Exited {
                 status,
                 stdout,
                 stderr,
             } => {
-                let outcome = self.interpret(status, &stdout, &stderr)?;
-                // A child that reported a checkpoint reference has it recorded so
-                // a later fork or resume of this trial can hand it back.
-                // Only a completed trial reaches here (a prune or failure returns
-                // above), and the reference is stored, never read.
-                if let Some((step, reference)) = result::parse_checkpoint(&stdout) {
-                    ctx.record_checkpoint(step, reference)?;
-                }
-                Ok(outcome)
+                let interpreted = self.interpret(status, &stdout, &stderr);
+                let result_category = match &interpreted {
+                    Ok(_) => "complete",
+                    Err(err) if err.is_pruned() => "pruned",
+                    Err(_) => "failed",
+                };
+                tracing::debug!(
+                    target: "atune_core::exec",
+                    exit_code = ?status.code(),
+                    result_category,
+                    stdout_bytes = stdout.len(),
+                    stderr_bytes = stderr.len(),
+                    duration_ms = started.elapsed().as_millis(),
+                    event = "child_exited",
+                    "objective child exited"
+                );
+                let measured = match (&interpreted, status.code()) {
+                    (Ok(_), _) => Measured::Ok,
+                    // A prune is the protocol working, not the subprocess
+                    // failing: the child ran, honoured the contract, and asked
+                    // to stop. Which trials pruned is a `StudyEvent` question.
+                    (Err(err), _) if err.is_pruned() => Measured::Ok,
+                    // A clean exit whose stdout carried no readable objective is
+                    // a program that does not implement the result protocol.
+                    (Err(_), Some(0)) => Measured::Unsupported,
+                    (Err(_), _) => Measured::Failed,
+                };
+                (measured, finish_exited(interpreted, ctx, &stdout))
             }
         }
     }
@@ -492,9 +689,9 @@ impl Subprocess {
             .stderr(Stdio::piped());
 
         // Put each child in its own process group (it becomes the group leader,
-        // so its pgid equals its pid). A `--timeout` then kills the whole group
-        // — reaching a grandchild the child spawned, e.g. `train.sh -> python`
-        // — instead of only the direct child, which would otherwise survive and
+        // so its pgid equals its pid). Cleanup then kills the whole group —
+        // reaching a grandchild the child spawned, e.g. `train.sh -> python` —
+        // instead of only the direct child, which would otherwise survive and
         // keep the inherited stdout pipe open (see `wait_capped`/`kill_group`).
         // `process_group` is a SAFE, stable `std` API (it is NOT `pre_exec`), so
         // `#![forbid(unsafe_code)]` is upheld. Process groups differ off Unix,
@@ -510,10 +707,27 @@ impl Subprocess {
         for (key, value) in &self.extra_env {
             command.env(key, value);
         }
-        if let Some(study) = study_id {
-            command.env(ENV_STUDY, study.get().to_string());
+        // Never inherit an ambient operation identity. A live context writes a
+        // complete fresh handoff below; a held-out replay intentionally leaves
+        // mutation authority absent.
+        for key in [
+            ENV_STUDY,
+            ENV_TRIAL,
+            ENV_TRIAL_WORKER,
+            ENV_TRIAL_EPOCH,
+            ENV_TRIAL_NUMBER,
+            ENV_SEED,
+            ENV_CHECKPOINT,
+        ] {
+            command.env_remove(key);
         }
-        command.env(ENV_TRIAL, ctx.meta().id.get().to_string());
+        let study = study_id.unwrap_or_else(|| ctx.study_id());
+        command.env(ENV_STUDY, study.get().to_string());
+        if let Some(token) = ctx.owner_token_if_live()? {
+            command.env(ENV_TRIAL, token.trial_id().get().to_string());
+            command.env(ENV_TRIAL_WORKER, token.worker().get().to_string());
+            command.env(ENV_TRIAL_EPOCH, token.epoch().to_string());
+        }
         command.env(ENV_TRIAL_NUMBER, ctx.meta().number.get().to_string());
         // The child's seed is the *replicate* seed: under a multi-seed protocol
         // it is replicate `j`'s common-random-numbers seed (so trial i and
@@ -541,6 +755,7 @@ impl Subprocess {
 
     /// Maps an exited child's status and output to an outcome or terminal error.
     fn interpret(&self, status: ExitStatus, stdout: &[u8], stderr: &[u8]) -> Result<Outcome> {
+        validate_prune_exit_code(self.prune_exit_code)?;
         match status.code() {
             Some(code) if code == self.prune_exit_code => Err(Error::TrialPruned),
             Some(0) => match result::parse_objective(stdout) {
@@ -569,6 +784,36 @@ impl Objective for Subprocess {
     fn evaluate(&self, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
         self.evaluate_trial(None, ctx)
     }
+}
+
+/// Records an exited child's checkpoint reference, if it reported one.
+///
+/// Split out of [`Subprocess::run_child`] so the measurement can be classified
+/// from how the *process* ended, before this fallible storage write, which is a
+/// different question and must not be able to change the answer.
+fn finish_exited(
+    interpreted: Result<Outcome>,
+    ctx: &mut TrialCtx<'_>,
+    stdout: &[u8],
+) -> Result<Outcome> {
+    let outcome = interpreted?;
+    // A child that reported a checkpoint reference has it recorded so a later
+    // fork or resume of this trial can hand it back. Only a completed
+    // trial reaches here (a prune or failure returns above), and the reference
+    // is stored, never read.
+    if let Some((step, reference)) = result::parse_checkpoint(stdout) {
+        ctx.record_checkpoint(step, reference)?;
+    }
+    Ok(outcome)
+}
+
+/// One child's wall clock in milliseconds, saturating rather than wrapping.
+///
+/// The [`SubprocessOutcome`](Metric::SubprocessOutcome) measurement is a
+/// duration and nothing else: no argument, environment value or path may reach
+/// the metric stream (see the privacy paragraph on [`record`]).
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The captured result of [`run_capped`]: the child exited, or it overran its
@@ -627,6 +872,21 @@ pub fn run_capped(
     timeout: Option<Duration>,
     cap: usize,
 ) -> io::Result<CappedRun> {
+    let raw_program = command.get_program();
+    let program = Path::new(raw_program)
+        .file_name()
+        .unwrap_or(raw_program)
+        .to_string_lossy()
+        .into_owned();
+    let span = tracing::debug_span!(
+        target: "atune_core::exec",
+        "capped_process",
+        program = %program,
+        timeout_configured = timeout.is_some(),
+        timeout_ms = timeout.map_or(0, |duration| duration.as_millis()),
+        capture_limit_bytes = cap,
+    );
+    let _entered = span.enter();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -677,24 +937,34 @@ enum Wait {
 /// `timeout` that elapses kills the child's whole process group (so a
 /// descendant it spawned dies too), then reaps it.
 ///
-/// Crucially, the reader threads are joined with a bounded
-/// [`READER_DRAIN_GRACE`], **not** unconditionally: once the waited-on child has
-/// exited or been killed, a reader that has not reached end-of-file is blocked
-/// on a pipe write-end still held open by a surviving descendant. Rather than
-/// hang the run on it, the reader is detached and whatever it captured so far is
-/// used. A timed-out trial therefore becomes `Failed` within a bounded margin of
-/// its deadline no matter what the child spawned.
+/// Crucially, the reader threads are given a bounded
+/// [`READER_DRAIN_GRACE`]. If a reader has not reached end-of-file, its Unix
+/// cancellation socket wakes it and the thread is joined before the result is
+/// returned; no blocked reader or descriptor is detached into the background.
+/// A timed-out trial therefore becomes `Failed` within a bounded margin of its
+/// deadline no matter what the child spawned.
 fn wait_capped(child: &mut Child, timeout: Option<Duration>, cap: usize) -> io::Result<Wait> {
-    let out_reader = spawn_reader(child.stdout.take(), cap);
-    let err_reader = spawn_reader(child.stderr.take(), cap);
+    let out_reader = spawn_reader(child.stdout.take(), cap)?;
+    let err_reader = spawn_reader(child.stderr.take(), cap)?;
 
     let timed_out = match timeout {
         None => {
             child.wait()?;
+            // Normal exit still ends ownership of the whole process group.
+            // A shell can return while a background descendant retains the
+            // inherited pipes; kill the group before joining the readers.
+            kill_group(child);
             false
         }
         Some(dur) => {
             if wait_deadline(child, dur)?.is_none() {
+                tracing::warn!(
+                    target: "atune_core::exec",
+                    process_id = child.id(),
+                    timeout_ms = dur.as_millis(),
+                    event = "process_timed_out",
+                    "child process timed out"
+                );
                 // The deadline passed. Kill the whole process group — a bare
                 // `child.kill()` would leave a grandchild running and holding
                 // the pipe open — then reap the direct child. A kill error means
@@ -703,6 +973,9 @@ fn wait_capped(child: &mut Child, timeout: Option<Duration>, cap: usize) -> io::
                 child.wait()?;
                 true
             } else {
+                // The direct child exited before the deadline. Its process
+                // group remains owned until the readers have observed EOF.
+                kill_group(child);
                 false
             }
         }
@@ -734,14 +1007,16 @@ fn wait_capped(child: &mut Child, timeout: Option<Duration>, cap: usize) -> io::
     }
 }
 
-/// Kills a doomed child and every process it spawned.
+/// Ends ownership of a child and every process in its owned group.
 ///
 /// On Unix the child is its own process-group leader (set in `build_command`),
 /// so signalling its process group with `SIGKILL` reaches a grandchild that
 /// inherited the pipes — the documented
 /// `train.sh -> python` case — which a one-pid [`Child::kill`] would leave
-/// running. `rustix::process::kill_process_group` is a **safe** wrapper, so no
-/// `unsafe` is needed. The direct child is killed too, as a fallback for the
+/// running. This cleanup runs after normal direct-child exit as well as after a
+/// timeout: a background descendant is not part of the caller's surviving
+/// process tree. `rustix::process::kill_process_group` is a **safe** wrapper, so
+/// no `unsafe` is needed. The direct child is killed too, as a fallback for the
 /// (unreachable) case where the group id cannot be formed.
 ///
 /// Off Unix, process groups work differently and only the child is killed —
@@ -754,12 +1029,28 @@ fn kill_group(child: &mut Child) {
         // an `ESRCH` merely means the group is already gone.
         if let Ok(raw) = i32::try_from(child.id())
             && let Some(pid) = rustix::process::Pid::from_raw(raw)
+            && let Err(err) =
+                rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
         {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            tracing::debug!(
+                target: "atune_core::exec",
+                error = %err,
+                process_id = child.id(),
+                event = "process_group_kill_failed",
+                "process group kill failed or process already exited"
+            );
         }
     }
     // A kill error means the child already exited, which is fine.
-    let _ = child.kill();
+    if let Err(err) = child.kill() {
+        tracing::debug!(
+            target: "atune_core::exec",
+            error = %err,
+            process_id = child.id(),
+            event = "process_kill_failed",
+            "child kill failed or process already exited"
+        );
+    }
 }
 
 /// Polls `child` until it exits or `dur` elapses.
@@ -793,73 +1084,160 @@ fn wait_deadline(child: &mut Child, dur: Duration) -> io::Result<Option<ExitStat
 
 /// A reader thread draining one child pipe into a **shared**, capped buffer.
 ///
-/// The buffer is shared (rather than returned only at end-of-file) so that if
-/// the drain has to be abandoned — a surviving descendant is still holding the
-/// pipe's write-end open past [`READER_DRAIN_GRACE`] — the bytes captured *so
-/// far* are still available to the caller instead of being lost with the
-/// detached thread. This is what lets a child that prints its objective and then
-/// exits, while leaking a backgrounded process onto the pipe, still complete on
-/// the value it printed.
+/// The buffer is shared so that if cancellation is requested while a drain is
+/// in progress, the bytes captured so far are still available to the caller.
+/// On Unix the reader polls both the child pipe and a private cancellation
+/// socket, so it can always be joined; it is never detached while blocked on a
+/// descendant-owned pipe.
 struct Reader {
     /// The bytes captured so far; the thread appends, the caller reads.
     buffer: Arc<Mutex<Vec<u8>>>,
     /// Fires (sends `()`, or disconnects) exactly when the thread reaches EOF.
     done: mpsc::Receiver<()>,
-    /// The thread handle: joined on a clean finish, dropped (detached) on a
-    /// grace timeout so the run does not wait on the leaked descendant.
-    handle: JoinHandle<()>,
+    /// Unix endpoint used to wake a reader that outlives its drain grace.
+    #[cfg(unix)]
+    cancel: UnixStream,
+    /// The thread handle; always joined before the process result is returned.
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = (&self.cancel).write_all(&[1]);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Spawns a thread that drains `pipe` into a shared capped buffer.
-fn spawn_reader<R>(pipe: Option<R>, cap: usize) -> Option<Reader>
+#[cfg(unix)]
+fn spawn_reader<R>(pipe: Option<R>, cap: usize) -> io::Result<Option<Reader>>
+where
+    R: Read + Send + 'static + rustix::fd::AsFd,
+{
+    let Some(mut reader) = pipe else {
+        return Ok(None);
+    };
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let thread_buffer = Arc::clone(&buffer);
+    let (cancel, mut signal) = UnixStream::pair()?;
+    let (tx, done) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        read_capped_cancellable(&mut reader, &mut signal, cap, &thread_buffer);
+        // Signal end-of-file. The receiver may already be gone because the
+        // drain grace elapsed and cancellation was requested; that is fine.
+        let _ = tx.send(());
+    });
+    Ok(Some(Reader {
+        buffer,
+        done,
+        cancel,
+        handle: Some(handle),
+    }))
+}
+
+/// Spawns a reader on platforms without a pollable Unix file descriptor.
+///
+/// Those platforms do not have the process-group ownership primitive used by
+/// the normal cleanup path either. The direct child is still reaped and the
+/// reader is always joined; Unix is the supported bounded-descendant path.
+#[cfg(not(unix))]
+fn spawn_reader<R>(pipe: Option<R>, cap: usize) -> io::Result<Option<Reader>>
 where
     R: Read + Send + 'static,
 {
-    pipe.map(|mut reader| {
+    Ok(pipe.map(|mut reader| {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let thread_buffer = Arc::clone(&buffer);
         let (tx, done) = mpsc::channel();
         let handle = thread::spawn(move || {
             read_capped_into(&mut reader, cap, &thread_buffer);
-            // Signal end-of-file. The receiver may already be gone (the drain
-            // grace elapsed and detached us); that is fine, the send just fails.
             let _ = tx.send(());
         });
         Reader {
             buffer,
             done,
-            handle,
+            handle: Some(handle),
         }
-    })
+    }))
 }
 
-/// Joins a reader within `deadline`, else detaches it, returning what it captured.
+/// Joins a reader within `deadline`, cancelling it if necessary.
 ///
 /// If the thread reaches end-of-file in time it is joined cleanly; if the grace
-/// elapses (a surviving descendant is holding the pipe open) the thread is
-/// detached to finish — or block harmlessly — in the background. Either way the
-/// bytes captured so far are returned, so a killed or exited child's output is
-/// never discarded merely because a descendant outlived it.
+/// elapses (a surviving descendant is holding the pipe open), Unix wakes it
+/// through its private cancellation socket and then joins it. The bytes
+/// captured so far are returned, so a killed or exited child's output is never
+/// discarded merely because a descendant outlived it.
 fn join_reader_bounded(reader: Option<Reader>, deadline: Instant) -> Vec<u8> {
     let Some(reader) = reader else {
         return Vec::new();
     };
     let wait = deadline.saturating_duration_since(Instant::now());
-    if reader.done.recv_timeout(wait).is_ok() {
-        // Finished: join the now-terminated thread rather than leave it unjoined.
-        let _ = reader.handle.join();
-    } else {
-        // Detach: let the still-blocked thread finish in the background.
-        drop(reader.handle);
+    if reader.done.recv_timeout(wait).is_err() {
+        // Wake a reader that is still waiting on a descendant-held pipe. The
+        // cancellation path is poll-based on Unix, so joining cannot leave a
+        // blocked thread or its file descriptor behind.
+        #[cfg(unix)]
+        let _ = (&reader.cancel).write_all(&[1]);
     }
     let guard = reader.buffer.lock().unwrap_or_else(PoisonError::into_inner);
     guard.clone()
 }
 
+/// Reads a child pipe while also waiting for a cancellation signal.
+#[cfg(unix)]
+fn read_capped_cancellable<R>(
+    reader: &mut R,
+    cancel: &mut UnixStream,
+    cap: usize,
+    buffer: &Mutex<Vec<u8>>,
+) where
+    R: Read + rustix::fd::AsFd,
+{
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+    let mut chunk = [0_u8; 8_192];
+    loop {
+        let mut fds = [PollFd::new(&*reader, events), PollFd::new(cancel, events)];
+        if poll(&mut fds, None).is_err() {
+            break;
+        }
+
+        if fds[1].revents().intersects(events) {
+            break;
+        }
+        if !fds[0].revents().intersects(events) {
+            continue;
+        }
+
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.extend_from_slice(&chunk[..n]);
+                if cap > 0 && guard.len() > cap {
+                    let excess = guard.len() - cap;
+                    guard.drain(..excess);
+                }
+            }
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            // A read error (the pipe closed under us) ends the capture with
+            // whatever was gathered; it must never fault the whole trial.
+            Err(_) => break,
+        }
+    }
+}
+
 /// Reads `reader` to end into `buffer`, retaining at most the last `cap` bytes.
 ///
 /// Appends each chunk under the buffer's lock so the caller can read a coherent
-/// snapshot at any moment — including after the reader has been detached.
+/// snapshot at any moment.
+#[cfg(not(unix))]
 fn read_capped_into(reader: &mut dyn Read, cap: usize, buffer: &Mutex<Vec<u8>>) {
     let mut chunk = [0_u8; 8_192];
     loop {
@@ -900,6 +1278,7 @@ fn tail_message(bytes: &[u8], limit: usize) -> String {
 #[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Subprocess, tail_message};
+    use crate::error::Error;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
 
     fn schema() -> SpaceSchema {
@@ -917,6 +1296,52 @@ mod tests {
     fn a_template_using_only_declared_parameters_is_accepted() {
         let template = super::CommandTemplate::new("prog", ["--lr={lr}"]).unwrap();
         assert!(Subprocess::new(schema(), template).is_ok());
+    }
+
+    #[test]
+    fn prune_exit_code_must_fit_the_unix_status_byte() {
+        for code in [i32::MIN, -1, 0, 256, i32::MAX] {
+            assert!(
+                super::validate_prune_exit_code(code).is_err(),
+                "code {code} must be rejected"
+            );
+        }
+        for code in [1, 42, 255] {
+            assert!(super::validate_prune_exit_code(code).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_zero_prune_code_cannot_reclassify_success() {
+        let template = super::CommandTemplate::new("prog", ["--lr={lr}"]).unwrap();
+        let executor = Subprocess::new(schema(), template)
+            .unwrap()
+            .prune_exit_code(0);
+        let status = std::process::Command::new("true").status().unwrap();
+        assert!(matches!(
+            executor.interpret(status, b"0.5\n", b""),
+            Err(Error::InvalidSpace(_))
+        ));
+    }
+
+    #[test]
+    fn a_capture_limit_of_zero_is_rejected_instead_of_meaning_unbounded() {
+        // Zero is the reader's "retain everything" sentinel. Accepting it would
+        // leave a runaway child's output unbounded while the builder's own
+        // documentation promised a limit.
+        assert!(super::validate_capture_limit(0).is_err());
+        assert!(super::validate_capture_limit(super::MAX_OUTPUT_CAPTURE_LIMIT + 1).is_err());
+        for bytes in [
+            1,
+            super::OUTPUT_CAPTURE_LIMIT,
+            super::MAX_OUTPUT_CAPTURE_LIMIT,
+        ] {
+            assert!(
+                super::validate_capture_limit(bytes).is_ok(),
+                "{bytes} must be accepted"
+            );
+        }
     }
 
     #[test]

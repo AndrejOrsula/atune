@@ -60,7 +60,7 @@ fn build_median(
     percentile: Option<f64>,
     n_startup_trials: usize,
     n_warmup_steps: u64,
-    min_trials: usize,
+    n_min_trials: usize,
     variance_aware: bool,
     kappa: f64,
 ) -> PyResult<Scheduler> {
@@ -72,7 +72,7 @@ fn build_median(
     }
     .with_startup_trials(n_startup_trials)
     .with_warmup_steps(n_warmup_steps)
-    .with_min_trials(min_trials)
+    .with_min_trials(n_min_trials)
     .with_kappa(kappa);
     if variance_aware {
         pruner = pruner.with_dispersion(Dispersion::Std);
@@ -86,8 +86,12 @@ fn build_median(
 ///
 /// Prunes a trial worse than the `percentile`-th percentile (default the median)
 /// of the completed trials at the same step. `n_startup_trials`/`n_warmup_steps`/
-/// `min_trials` are the warm-up guards; `variance_aware=True` prunes only past
+/// `n_min_trials` are the warm-up guards; `variance_aware=True` prunes only past
 /// `kappa` standard deviations of the competitors' spread, for noisy RL curves.
+///
+/// The three guards are spelled as Optuna's `MedianPruner` spells them;
+/// `variance_aware` and `kappa` are atune's own, and Optuna has no counterpart
+/// to them.
 #[pyfunction]
 #[pyo3(
     name = "Median",
@@ -96,7 +100,7 @@ fn build_median(
         percentile=None,
         n_startup_trials=5,
         n_warmup_steps=0,
-        min_trials=1,
+        n_min_trials=1,
         variance_aware=false,
         kappa=1.0,
     )
@@ -105,7 +109,7 @@ pub(crate) fn median(
     percentile: Option<f64>,
     n_startup_trials: usize,
     n_warmup_steps: u64,
-    min_trials: usize,
+    n_min_trials: usize,
     variance_aware: bool,
     kappa: f64,
 ) -> PyResult<Scheduler> {
@@ -113,7 +117,7 @@ pub(crate) fn median(
         percentile,
         n_startup_trials,
         n_warmup_steps,
-        min_trials,
+        n_min_trials,
         variance_aware,
         kappa,
     )
@@ -122,7 +126,9 @@ pub(crate) fn median(
 /// Percentile stopping (`atune.schedulers.Percentile`).
 ///
 /// The same path as [`Median`](median) with the percentile named explicitly, for
-/// familiarity. A `percentile` outside `(0, 100)` surfaces the core error.
+/// familiarity. A `percentile` outside `(0, 100)` surfaces the core error. The
+/// guards carry Optuna's `PercentilePruner` spellings, exactly as
+/// [`Median`](median)'s do.
 #[pyfunction]
 #[pyo3(
     name = "Percentile",
@@ -131,7 +137,7 @@ pub(crate) fn median(
         *,
         n_startup_trials=5,
         n_warmup_steps=0,
-        min_trials=1,
+        n_min_trials=1,
         variance_aware=false,
         kappa=1.0,
     )
@@ -140,7 +146,7 @@ pub(crate) fn percentile(
     percentile: f64,
     n_startup_trials: usize,
     n_warmup_steps: u64,
-    min_trials: usize,
+    n_min_trials: usize,
     variance_aware: bool,
     kappa: f64,
 ) -> PyResult<Scheduler> {
@@ -148,7 +154,7 @@ pub(crate) fn percentile(
         Some(percentile),
         n_startup_trials,
         n_warmup_steps,
-        min_trials,
+        n_min_trials,
         variance_aware,
         kappa,
     )
@@ -159,6 +165,16 @@ pub(crate) fn percentile(
 /// Prunes a trial not in the top `1/reduction_factor` of those that reached its
 /// rung, over a ladder from `min_resource` to `max_resource`. Malformed rungs
 /// surface the core error.
+///
+/// **Two differences from Optuna's `SuccessiveHalvingPruner`, both deliberate.**
+/// Optuna defaults `min_resource="auto"` and derives `max_resource` from the
+/// first completed trial; atune requires **both bounds, positionally**, because
+/// an inferred ladder makes the same study prune differently depending on which
+/// trial happened to finish first — the resource range is a property of the
+/// objective, and the objective's author knows it. And atune's
+/// `reduction_factor` defaults to **3** where Optuna's defaults to 4; the value
+/// is kept because changing it would silently change how aggressively every
+/// existing ASHA study prunes. Pass `reduction_factor=4` for Optuna's ladder.
 #[pyfunction]
 #[pyo3(name = "Asha", signature = (min_resource, max_resource, *, reduction_factor=3))]
 pub(crate) fn asha(
@@ -214,9 +230,22 @@ pub(crate) fn patient(patience: u32, scheduler: &Scheduler) -> Scheduler {
 /// Prunes a trial significantly worse than the incumbent under a paired
 /// signed-rank test at level `alpha`, once at least `min_pairs` reports have
 /// been paired.
+///
+/// **Neither keyword is Optuna's, and deliberately so.** Optuna's
+/// `WilcoxonPruner(p_threshold=, n_startup_steps=)` names a *significance
+/// threshold* and a *step count*; `min_pairs` is a count of paired
+/// observations, which is not the same quantity as a number of startup steps —
+/// two trials can exchange many steps and few pairs. Spelling them alike would
+/// be a silent semantic mismatch under a compatibility banner, so they keep
+/// atune's names; these options are not aliased.
 #[pyfunction]
 #[pyo3(name = "Wilcoxon", signature = (*, alpha=0.05, min_pairs=5))]
-pub(crate) fn wilcoxon(alpha: f64, min_pairs: usize) -> Scheduler {
+pub(crate) fn wilcoxon(
+    alpha: f64,
+    // Deliberately not `n_startup_steps`: see the note above — a pair count is
+    // not a step count.
+    min_pairs: usize,
+) -> Scheduler {
     let pruner = atune_facade::scheduler::WilcoxonPruner::new()
         .with_alpha(alpha)
         .with_min_pairs(min_pairs);

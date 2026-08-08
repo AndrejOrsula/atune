@@ -184,6 +184,10 @@ impl AshaPruner {
 }
 
 impl Scheduler for AshaPruner {
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        super::FanReportMode::AlignedAggregate
+    }
+
     /// Promotes or prunes at each rung; see the [type docs](AshaPruner).
     ///
     /// # Errors

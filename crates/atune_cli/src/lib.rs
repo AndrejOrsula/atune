@@ -66,11 +66,27 @@ use crate::common::CliResult;
 /// return. Argument parsing is `clap`'s, which exits with its own message and
 /// its own code on a malformed invocation.
 pub fn run() {
+    init_tracing();
     let cli = Cli::parse();
     if let Err(err) = dispatch(&cli) {
         eprintln!("atune: {err}");
         std::process::exit(err.exit_code());
     }
+}
+
+/// Installs stderr-only structured diagnostics when `RUST_LOG` opts in.
+///
+/// The default filter is `off`, preserving every existing CLI stdout/stderr
+/// protocol. A host that already installed a global subscriber keeps it.
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
+    drop(
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init(),
+    );
 }
 
 /// Runs the requested subcommand.

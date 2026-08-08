@@ -6,7 +6,7 @@
 //! A constraint value is **typed state on the trial**, not an extra objective
 //! column and not a new [`Storage`](crate::storage::Storage) operation — the
 //! trait is frozen, and the design's answer to "somewhere to put structured
-//! side-data" is a versioned [`StateBlob`] in a
+//! side-data" is a versioned [`StateBlob`](crate::storage::StateBlob) in a
 //! [`Scope`] — "no `system_attrs` junk drawer".
 //! Concretely:
 //!
@@ -14,8 +14,8 @@
 //!   [`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints),
 //!   which writes a [`TrialConstraints`] blob to [`constraint_scope`] — a
 //!   [`Scope::Named`] slot keyed by the trial, exactly like a checkpoint
-//!   reference, and deliberately **not** [`Scope::Trial`], whose single blob is
-//!   already spoken for by the retry lineage and the replicate fan;
+//!   reference and independently keyed from retry, fan, and legacy
+//!   [`Scope::Trial`] state;
 //! - the study loop copies the values onto the finishing trial's
 //!   [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints) before
 //!   [`after_trial`](crate::sampler::Sampler::after_trial), which is how
@@ -46,9 +46,9 @@
 //! is what ranks two infeasible solutions against each other
 //! ([`total_violation`]).
 
-use crate::error::Result;
 use crate::id::{StudyId, TrialId};
-use crate::storage::{Scope, StateBlob};
+use crate::storage::Scope;
+use crate::storage::trial_state::TrialStateSpec;
 use serde::{Deserialize, Serialize};
 
 /// The `kind` tag of a trial's constraint-value state blob.
@@ -58,15 +58,16 @@ pub const CONSTRAINT_BLOB_KIND: &str = "atune.constraints";
 /// ([`TrialConstraints`]).
 pub const CONSTRAINT_BLOB_VERSION: u32 = 1;
 
+pub(crate) const CONSTRAINT_STATE: TrialStateSpec =
+    TrialStateSpec::new(CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, false);
+
 /// The [`Scope`] a trial's constraint values are stored under.
 ///
-/// A [`Scope::Named`] slot keyed by the trial id, kept separate from
-/// [`Scope::Trial`] (whose single blob already holds the retry lineage or the
-/// replicate fan) and from the checkpoint slot, so the three never overwrite one
-/// another.
+/// A [`Scope::Named`] slot keyed by the trial id, independently keyed from
+/// retry, fan, checkpoint, and the historical shared [`Scope::Trial`] slot.
 #[must_use]
 pub fn constraint_scope(study: StudyId, trial: TrialId) -> Scope {
-    Scope::Named(study, format!("{CONSTRAINT_BLOB_KIND}.{}", trial.get()))
+    CONSTRAINT_STATE.scope(study, trial)
 }
 
 /// The constraint values a trial recorded.
@@ -173,12 +174,16 @@ pub fn total_violation(constraints: &[f64]) -> f64 {
 /// pay for one violation, and keeping the last would make feasibility a function
 /// of replicate order.
 ///
-/// A replicate that recorded **nothing** contributes nothing (an empty vector is
-/// a declaration of nothing, not of feasibility — the same rule
-/// [`Point::new`](crate::pareto::Point::new) applies). The result therefore has
-/// the length of the longest recorded vector, and is empty when no replicate
-/// recorded anything at all. A `NaN` wins over any finite value, so an
-/// unevaluated constraint cannot be averaged away either — though
+/// If every replicate recorded **nothing** (including when there are no
+/// replicates), the result is empty: the fan is unconstrained. Once one
+/// replicate declares a width `N`, every replicate must declare exactly `N`
+/// values, including the replicates that recorded nothing. A missing or ragged
+/// row therefore returns an all-`NaN` marker with the maximum declared width.
+/// That marker is deliberately unmistakably invalid: it is not feasible and
+/// has infinite total violation, so it cannot rank as feasible. Its shape is
+/// stable under replicate permutation. For equal-width rows, a `NaN` wins over
+/// any finite value in its component, so an unevaluated constraint cannot be
+/// averaged away either — though
 /// [`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints)
 /// refuses a non-finite value at the source, so it should never get this far.
 ///
@@ -204,43 +209,40 @@ pub fn worst_constraints<S: AsRef<[f64]>>(replicates: &[S]) -> Vec<f64> {
         .map(|values| values.as_ref().len())
         .max()
         .unwrap_or(0);
-    let mut worst: Vec<Option<f64>> = vec![None; width];
+
+    // No declaration is the one valid zero-width shape. Once any row is
+    // non-empty, however, an empty row is a missing declaration, not a row to
+    // skip. Return a non-empty NaN marker rather than silently dropping that
+    // replicate's constraints. Using the maximum width makes the marker's
+    // shape independent of which mismatched row appears first.
+    if width == 0 {
+        return Vec::new();
+    }
+    if replicates
+        .iter()
+        .any(|values| values.as_ref().len() != width)
+    {
+        return vec![f64::NAN; width];
+    }
+
+    let Some(first) = replicates.first() else {
+        return Vec::new();
+    };
+    let mut worst = first.as_ref().to_vec();
     for values in replicates {
         for (slot, value) in worst.iter_mut().zip(values.as_ref()) {
-            let beats = match slot {
-                None => true,
-                // `NaN` is maximally violated, so it wins any comparison; the
-                // plain `>` would answer `false` both ways and keep the finite
-                // value instead.
-                Some(current) => value.is_nan() || (!current.is_nan() && *value > *current),
-            };
-            if beats {
-                *slot = Some(*value);
+            // `NaN` is maximally violated, so it wins any comparison; the
+            // plain `>` would answer `false` both ways and keep the finite
+            // value instead. Canonicalise it so even different NaN payloads
+            // cannot make the aggregate depend on replicate order. `total_cmp`
+            // also gives equal finite values, including signed zero, one stable
+            // representative under permutation.
+            if value.is_nan() {
+                *slot = f64::NAN;
+            } else if !slot.is_nan() && value.total_cmp(slot).is_gt() {
+                *slot = *value;
             }
         }
     }
-    // Every slot below `width` was written by at least the replicate that made
-    // the vector that long, so the fallback is unreachable.
     worst
-        .into_iter()
-        .map(|value| value.unwrap_or(0.0))
-        .collect()
-}
-
-/// Encodes constraint values as the versioned state blob
-/// [`constraint_scope`] holds.
-///
-/// One place builds the blob, so the objective's own `record_constraints` and the
-/// study loop's fan aggregation cannot drift apart on kind or version.
-///
-/// # Errors
-///
-/// [`Error::Storage`](crate::error::Error::Storage) if the values cannot be
-/// serialized.
-pub(crate) fn constraint_blob(values: Vec<f64>) -> Result<StateBlob> {
-    StateBlob::encode(
-        CONSTRAINT_BLOB_KIND,
-        CONSTRAINT_BLOB_VERSION,
-        &TrialConstraints::new(values),
-    )
 }

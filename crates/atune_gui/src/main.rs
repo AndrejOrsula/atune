@@ -6,10 +6,24 @@
 //! library's `start`, so this binary's `main` is an empty stub there.
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing();
     // The first positional argument, if any, is the study spec to load.
     let spec = std::env::args().nth(1);
-    atune_gui::run_native(spec)
+    atune_gui::run_native(spec.as_deref())
+}
+
+/// Installs native stderr diagnostics while preserving host-owned subscribers.
+#[cfg(not(target_arch = "wasm32"))]
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("atune_gui=warn"));
+    drop(
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init(),
+    );
 }
 
 #[cfg(target_arch = "wasm32")]

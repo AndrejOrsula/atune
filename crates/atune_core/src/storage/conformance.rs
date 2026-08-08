@@ -81,16 +81,26 @@
               so a `# Panics` section on every check would say only what the module docs already do"
 )]
 
+use crate::checkpoint::{CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, checkpoint_scope};
 use crate::error::{Error, Result};
-use crate::id::{StudyId, TrialId};
+use crate::id::{StudyId, TrialId, WorkerId};
+use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, constraint_scope};
 use crate::seed_protocol::{
     Aggregate, FAN_BLOB_KIND, FAN_BLOB_VERSION, Pairing, ReplicateFan, ReplicateResult,
-    SeedProtocol,
+    SeedProtocol, fan_scope,
 };
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
-use crate::storage::{Cursor, Scope, StateBlob, Storage};
-use crate::study::{Direction, ResourceUnit, StudyConfig, StudyView};
+use crate::storage::{
+    ClaimRequest, ClaimTarget, Cursor, FencedMutation, FencedMutationRequest,
+    FinalizedStateRequest, Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome,
+    StudySummary, TrialLifecycleStorage,
+};
+use crate::study::{
+    Budget, Direction, ResourceUnit, RetryPolicy, Study, StudyConfig, StudyLocator, StudyView,
+};
 use crate::trial::{TrialState, TrialTemplate};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Every state, in a fixed order, for exhaustive matrix checks.
 const ALL_STATES: [TrialState; 6] = [
@@ -164,6 +174,17 @@ fn expect_err<T: core::fmt::Debug>(check: &str, invariant: &str, got: Result<T>)
             invariant,
             &format!("expected an error, got Ok({value:?})"),
         );
+    }
+}
+
+fn expect_unsupported<T: core::fmt::Debug>(check: &str, invariant: &str, got: Result<T>) {
+    match got {
+        Err(Error::Unsupported(_)) => {}
+        other => fail(
+            check,
+            invariant,
+            &format!("expected Error::Unsupported, got {other:?}"),
+        ),
     }
 }
 
@@ -267,6 +288,210 @@ const THREADED: bool = false;
 // =========================================================================
 // studies
 // =========================================================================
+
+/// The opt-in catalog capability creates only into an empty backend, lists in
+/// stable study-id order, and distinguishes a missing name from a storage
+/// failure.
+pub fn check_study_catalog_create_list_and_find(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_study_catalog_create_list_and_find";
+    let storage = new_storage();
+    if storage.study_catalog().is_none() {
+        return;
+    }
+    let locator = StudyLocator::new(storage.as_ref());
+
+    expect_true(
+        CHECK,
+        "an empty catalog must report no single study",
+        expect_ok(
+            CHECK,
+            "find_only on an empty catalog must return an outcome",
+            locator.find_only(),
+        ) == StudyLoadOutcome::NotFound,
+        "empty catalog was not reported as NotFound",
+    );
+
+    let created = expect_ok(
+        CHECK,
+        "an empty catalog must accept create_if_empty",
+        locator.create_if_empty(StudyConfig::new("catalog")),
+    );
+    let id = match created {
+        StudyCreateOutcome::Created(id) => id,
+        StudyCreateOutcome::Occupied => {
+            fail(CHECK, "an empty catalog creates one study", "Occupied")
+        }
+    };
+
+    let listed = expect_ok(
+        CHECK,
+        "catalog listing must succeed",
+        locator.list_studies(),
+    );
+    expect_true(
+        CHECK,
+        "catalog listing must return one summary in deterministic order",
+        listed == [StudySummary::new(id, "catalog")],
+        &format!("{listed:?}"),
+    );
+    expect_true(
+        CHECK,
+        "find_by_name must load the unique matching study",
+        expect_ok(
+            CHECK,
+            "find_by_name must succeed",
+            locator.find_by_name("catalog"),
+        ) == StudyLoadOutcome::Loaded(id),
+        "unique name was not loaded",
+    );
+    expect_true(
+        CHECK,
+        "find_by_name must distinguish a missing name",
+        expect_ok(
+            CHECK,
+            "find_by_name of an absent name must return an outcome",
+            locator.find_by_name("missing"),
+        ) == StudyLoadOutcome::NotFound,
+        "missing name was not reported as NotFound",
+    );
+    expect_true(
+        CHECK,
+        "find_only must load the sole study from the catalog list",
+        expect_ok(
+            CHECK,
+            "find_only must return an outcome",
+            locator.find_only(),
+        ) == StudyLoadOutcome::Loaded(id),
+        "the sole study was not loaded",
+    );
+    expect_true(
+        CHECK,
+        "load_only must share find_only's one-study policy",
+        expect_ok(
+            CHECK,
+            "load_only must return an outcome",
+            locator.load_only(),
+        ) == StudyLoadOutcome::Loaded(id),
+        "load_only disagreed with find_only",
+    );
+}
+
+/// A catalog must not turn duplicate names into an arbitrary study identity.
+pub fn check_study_catalog_duplicate_names_are_conflict(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+) {
+    const CHECK: &str = "check_study_catalog_duplicate_names_are_conflict";
+    let storage = new_storage();
+    if storage.study_catalog().is_none() {
+        return;
+    }
+    let first = single_objective(CHECK, storage.as_ref(), "duplicate");
+    let second = single_objective(CHECK, storage.as_ref(), "duplicate");
+    expect_true(
+        CHECK,
+        "the legacy Storage seam must still allow duplicate study names",
+        first != second,
+        "duplicate study creation reused an identity",
+    );
+
+    let locator = StudyLocator::new(storage.as_ref());
+    expect_true(
+        CHECK,
+        "find_by_name must report ambiguity as a typed conflict",
+        expect_ok(
+            CHECK,
+            "ambiguous find_by_name must return an outcome",
+            locator.find_by_name("duplicate"),
+        ) == StudyLoadOutcome::Conflict,
+        "duplicate name was loaded arbitrarily",
+    );
+    expect_true(
+        CHECK,
+        "find_only must reject a catalog containing multiple studies",
+        expect_ok(
+            CHECK,
+            "ambiguous find_only must return an outcome",
+            locator.find_only(),
+        ) == StudyLoadOutcome::Conflict,
+        "find_only selected one study from a multi-study catalog",
+    );
+}
+
+/// The empty-catalog check and insert are one atomic operation: exactly one
+/// concurrent caller creates the study and all others observe Occupied.
+pub fn check_study_catalog_create_if_empty_is_atomic(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_study_catalog_create_if_empty_is_atomic";
+    if !THREADED {
+        return;
+    }
+    let storage: Arc<dyn Storage> = Arc::from(new_storage());
+    if storage.study_catalog().is_none() {
+        return;
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let mut workers = Vec::new();
+    for _ in 0..16 {
+        let storage = Arc::clone(&storage);
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            StudyLocator::new(storage.as_ref()).create_if_empty(StudyConfig::new("race"))
+        }));
+    }
+
+    let mut created = None;
+    let mut occupied = 0;
+    for worker in workers {
+        match worker
+            .join()
+            .expect("catalog worker must not panic")
+            .expect("catalog operation")
+        {
+            StudyCreateOutcome::Created(id) => {
+                expect_true(
+                    CHECK,
+                    "create_if_empty must have one winner",
+                    created.is_none(),
+                    "two concurrent callers both created",
+                );
+                created = Some(id);
+            }
+            StudyCreateOutcome::Occupied => occupied += 1,
+        }
+    }
+    expect_true(
+        CHECK,
+        "all but one concurrent create_if_empty callers must observe Occupied",
+        created.is_some() && occupied == 15,
+        &format!("created={created:?}, occupied={occupied}"),
+    );
+    let listed = expect_ok(
+        CHECK,
+        "the concurrent catalog must remain readable",
+        StudyLocator::new(storage.as_ref()).list_studies(),
+    );
+    expect_true(
+        CHECK,
+        "the atomic race must leave exactly one study",
+        listed.len() == 1,
+        &format!("{listed:?}"),
+    );
+}
+
+/// A backend without the optional catalog capability is rejected explicitly;
+/// callers never fall back to probing conventional numeric study ids.
+pub fn check_study_catalog_unsupported_is_explicit(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_study_catalog_unsupported_is_explicit";
+    let storage = new_storage();
+    let locator = StudyLocator::new(storage.as_ref());
+    if storage.study_catalog().is_none() {
+        expect_unsupported(
+            CHECK,
+            "a storage without StudyCatalog must fail closed",
+            locator.load_only(),
+        );
+    }
+}
 
 /// A study's configuration survives the round trip through storage verbatim.
 ///
@@ -1415,11 +1640,11 @@ pub fn check_error_text_survives_onto_a_failed_trial(new_storage: &dyn Fn() -> B
         &format!("wrote {MESSAGE:?}, read {:?}", stored.error),
     );
 
-    // Exactly one delta, like every other trial mutation, and visible there.
+    // The next latest-snapshot sync includes the changed trial and its error.
     let (deltas, _) = expect_ok(CHECK, "sync must succeed", storage.sync(study, before));
     expect_true(
         CHECK,
-        "set_error produces exactly one delta, carrying the message",
+        "set_error marks the trial changed and its latest snapshot carries the message",
         deltas.len() == 1
             && deltas.first().is_some_and(|delta| {
                 delta.trial.id == trial && delta.trial.error.as_deref() == Some(MESSAGE)
@@ -1608,6 +1833,863 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
     );
 }
 
+/// Retry, fan, constraint and checkpoint side-resources are four independent
+/// keys; overwriting one can never erase or reinterpret another.
+pub fn check_trial_side_resources_are_independently_keyed(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+) {
+    const CHECK: &str = "check_trial_side_resources_are_independently_keyed";
+    let storage = new_storage();
+    let study = single_objective(CHECK, storage.as_ref(), "trial-side-state");
+    let trial = new_trial(CHECK, storage.as_ref(), study);
+    let retry = Scope::Named(study, format!("atune.retry.{}", trial.get()));
+    let fan = fan_scope(study, trial);
+    let constraints = constraint_scope(study, trial);
+    let checkpoints = checkpoint_scope(study, trial);
+
+    let resources = [
+        (
+            retry.clone(),
+            StateBlob::new("atune.retry", 1, serde_json::json!({"attempt": 2})),
+        ),
+        (
+            fan.clone(),
+            StateBlob::new(
+                FAN_BLOB_KIND,
+                FAN_BLOB_VERSION,
+                serde_json::json!({"tune": [], "test": []}),
+            ),
+        ),
+        (
+            constraints.clone(),
+            StateBlob::new(
+                CONSTRAINT_BLOB_KIND,
+                CONSTRAINT_BLOB_VERSION,
+                serde_json::json!({"values": [-1.0]}),
+            ),
+        ),
+        (
+            checkpoints.clone(),
+            StateBlob::new(
+                CHECKPOINT_BLOB_KIND,
+                CHECKPOINT_BLOB_VERSION,
+                serde_json::json!({"refs": {"3": "run/3"}}),
+            ),
+        ),
+    ];
+
+    for (scope, blob) in &resources {
+        expect_ok(
+            CHECK,
+            "each typed trial resource must be writable",
+            storage.put_state(scope.clone(), blob.clone()),
+        );
+    }
+    for (scope, expected) in &resources {
+        let got = expect_ok(
+            CHECK,
+            "each typed resource must remain readable",
+            storage.get_state(scope.clone()),
+        );
+        expect_true(
+            CHECK,
+            "all four typed resources coexist without collision",
+            got.as_ref() == Some(expected),
+            &format!("{scope:?}: expected {expected:?}, got {got:?}"),
+        );
+    }
+
+    let replacement = StateBlob::new(
+        FAN_BLOB_KIND,
+        FAN_BLOB_VERSION,
+        serde_json::json!({"tune": [1], "test": []}),
+    );
+    expect_ok(
+        CHECK,
+        "overwriting the fan resource must succeed",
+        storage.put_state(fan.clone(), replacement.clone()),
+    );
+    expect_true(
+        CHECK,
+        "the fan key is replaced",
+        expect_ok(CHECK, "fan read after overwrite", storage.get_state(fan)).as_ref()
+            == Some(&replacement),
+        "the replacement fan was not retained",
+    );
+    for (scope, expected) in [
+        (&retry, &resources[0].1),
+        (&constraints, &resources[2].1),
+        (&checkpoints, &resources[3].1),
+    ] {
+        expect_true(
+            CHECK,
+            "overwriting fan must leave every sibling resource unchanged",
+            expect_ok(
+                CHECK,
+                "sibling read after fan overwrite",
+                storage.get_state(scope.clone()),
+            )
+            .as_ref()
+                == Some(expected),
+            &format!("sibling {scope:?} changed"),
+        );
+    }
+}
+
+fn typed_study(
+    check: &str,
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    budget: u64,
+    protocol: Option<SeedProtocol>,
+    retry: RetryPolicy,
+) -> Study {
+    let mut builder = Study::builder()
+        .storage(Arc::clone(storage))
+        .budget(Budget::trials(budget))
+        .retry_policy(retry);
+    if let Some(protocol) = protocol {
+        builder = builder.seed_protocol(protocol);
+    }
+    expect_ok(
+        check,
+        "the public Study builder must create a study on the conformance backend",
+        builder.create(StudyConfig::new(name)),
+    )
+}
+
+fn loaded_typed_study(check: &str, storage: &Arc<dyn Storage>, study: StudyId) -> Study {
+    expect_ok(
+        check,
+        "the public Study builder must reopen a conformance study",
+        Study::builder().storage(Arc::clone(storage)).load(study),
+    )
+}
+
+fn incompatible_variants(kind: &str) -> [StateBlob; 2] {
+    [
+        StateBlob::new(
+            format!("{kind}.foreign"),
+            1,
+            serde_json::json!({"unreadable": true}),
+        ),
+        StateBlob::new(kind, 99, serde_json::json!({"unreadable": true})),
+    ]
+}
+
+fn lifecycle_for<'a>(check: &str, storage: &'a dyn Storage) -> &'a dyn TrialLifecycleStorage {
+    storage.trial_lifecycle().unwrap_or_else(|| {
+        fail(
+            check,
+            "Study/Trial ownership must be supported",
+            "no lifecycle capability",
+        )
+    })
+}
+
+fn assert_state_preserved(check: &str, storage: &dyn Storage, scope: &Scope, expected: &StateBlob) {
+    let got = expect_ok(
+        check,
+        "an incompatible typed write must leave its canonical bytes unchanged",
+        storage.get_state(scope.clone()),
+    );
+    expect_true(
+        check,
+        "an incompatible typed write must preserve the exact StateBlob",
+        got.as_ref() == Some(expected),
+        &format!("{scope:?}: expected {expected:?}, got {got:?}"),
+    );
+}
+
+fn public_reader_rejects_incompatible<T, S, R>(
+    check: &str,
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+    kind: &str,
+    scope_of: S,
+    read: R,
+) where
+    T: core::fmt::Debug,
+    S: Fn(StudyId, TrialId) -> Scope,
+    R: Fn(&Study, TrialId) -> Result<T>,
+{
+    for wrong in incompatible_variants(kind) {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study_id = single_objective(check, storage.as_ref(), "typed-reader");
+        let trial = new_trial(check, storage.as_ref(), study_id);
+        let scope = scope_of(study_id, trial);
+        expect_ok(
+            check,
+            "a conformance fixture must write the incompatible canonical blob",
+            storage.put_state(scope.clone(), wrong.clone()),
+        );
+        let study = loaded_typed_study(check, &storage, study_id);
+        drop(expect_incompatible(
+            check,
+            "public typed readers must reject wrong-kind and newer-version canonical state",
+            read(&study, trial),
+        ));
+        assert_state_preserved(check, storage.as_ref(), &scope, &wrong);
+    }
+}
+
+/// Public Study/Trial round trips for every typed trial resource, including
+/// legacy reads and a same-backend resume. Incompatible fixtures are installed
+/// through the lifecycle owner capability because raw `put_state` is correctly
+/// forbidden for managed trials.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the conformance check keeps the public typed resource matrix together"
+)]
+pub fn check_typed_trial_interfaces_preserve_incompatible_state(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+) {
+    const CHECK: &str = "check_typed_trial_interfaces_preserve_incompatible_state";
+
+    // Checkpoint and constraints use the public TrialCtx writer methods, then
+    // the public Study readers after a terminal transition and resume.
+    {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(CHECK, &storage, "typed-live", 1, None, RetryPolicy::none());
+        let Some(mut ctx) = expect_ok(
+            CHECK,
+            "Study::ask must return a live typed trial",
+            study.ask(),
+        ) else {
+            fail(
+                CHECK,
+                "a one-trial budget must produce a trial",
+                "Study::ask returned None",
+            )
+        };
+        let trial = ctx.meta().id;
+        expect_ok(
+            CHECK,
+            "TrialCtx::record_checkpoint must write canonical checkpoint state",
+            ctx.record_checkpoint(3, "run/checkpoint"),
+        );
+        expect_ok(
+            CHECK,
+            "TrialCtx::record_constraints must write canonical constraint state",
+            ctx.record_constraints(&[-1.0]),
+        );
+        expect_ok(
+            CHECK,
+            "Study::tell must finish the typed trial",
+            study.tell(ctx, 0.5.into()),
+        );
+
+        let checkpoints = expect_ok(
+            CHECK,
+            "Study must read checkpoints",
+            study.trial_checkpoints(trial),
+        );
+        expect_true(
+            CHECK,
+            "the public checkpoint reader must return the canonical write",
+            checkpoints
+                .as_ref()
+                .and_then(|value| value.latest())
+                .map(|(step, reference)| (step, reference.to_owned()))
+                == Some((3, "run/checkpoint".to_owned())),
+            &format!("{checkpoints:?}"),
+        );
+        expect_true(
+            CHECK,
+            "the public constraint reader must return the canonical write",
+            expect_ok(
+                CHECK,
+                "Study must read constraints",
+                study.trial_constraints(trial),
+            ) == Some(vec![-1.0]),
+            "constraints did not round-trip",
+        );
+
+        let resumed = loaded_typed_study(CHECK, &storage, study.id());
+        expect_true(
+            CHECK,
+            "reopened Study handles must retain typed checkpoint state",
+            expect_ok(
+                CHECK,
+                "resumed Study must read checkpoints",
+                resumed.trial_checkpoints(trial),
+            )
+            .as_ref()
+            .and_then(|value| value.latest())
+            .map(|(step, reference)| (step, reference.to_owned()))
+                == Some((3, "run/checkpoint".to_owned())),
+            "checkpoint disappeared after resume",
+        );
+        expect_true(
+            CHECK,
+            "reopened Study handles must retain typed constraint state",
+            expect_ok(
+                CHECK,
+                "resumed Study must read constraints",
+                resumed.trial_constraints(trial),
+            ) == Some(vec![-1.0]),
+            "constraints disappeared after resume",
+        );
+    }
+
+    // The fanned public path writes the fan and its aggregate constraints, and
+    // the public final re-evaluation path writes test replicates.
+    {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-fan",
+            1,
+            Some(SeedProtocol::new().with_tune_seeds(2).with_test_seeds(1)),
+            RetryPolicy::none(),
+        );
+        let trial_slot = AtomicU64::new(u64::MAX);
+        expect_ok(
+            CHECK,
+            "Study::optimize must write a canonical public fan",
+            study.optimize(|ctx| {
+                trial_slot.store(ctx.meta().id.get(), Ordering::SeqCst);
+                ctx.record_constraints(&[-0.25])?;
+                Ok(1.0.into())
+            }),
+        );
+        let trial = TrialId::new(trial_slot.load(Ordering::SeqCst));
+        let fan = expect_ok(
+            CHECK,
+            "Study must read the tune fan",
+            study.trial_fan(trial),
+        );
+        expect_true(
+            CHECK,
+            "the public fan reader must return all tune replicates",
+            fan.as_ref().is_some_and(|fan| fan.tune.len() == 2),
+            &format!("{fan:?}"),
+        );
+        expect_true(
+            CHECK,
+            "the public fan-constraint reader must return the aggregate",
+            expect_ok(
+                CHECK,
+                "Study must read fan constraints",
+                study.trial_constraints(trial),
+            ) == Some(vec![-0.25]),
+            "fan constraints did not round-trip",
+        );
+        let report = expect_ok(
+            CHECK,
+            "Study::reevaluate must write finalized test fan state",
+            study.reevaluate(|_| Ok(2.0.into()), 1),
+        );
+        expect_true(
+            CHECK,
+            "public re-evaluation must report one finalized entry",
+            report.entries.len() == 1,
+            &format!("{} entries", report.entries.len()),
+        );
+        let finalized = expect_ok(
+            CHECK,
+            "Study must read finalized fan state",
+            study.trial_fan(trial),
+        );
+        expect_true(
+            CHECK,
+            "the public fan reader must return held-out replicates after re-evaluation",
+            finalized.as_ref().is_some_and(|fan| fan.test.len() == 1),
+            &format!("{finalized:?}"),
+        );
+
+        let resumed = loaded_typed_study(CHECK, &storage, study.id());
+        let resumed_fan = expect_ok(
+            CHECK,
+            "resumed Study must read fan state",
+            resumed.trial_fan(trial),
+        );
+        expect_true(
+            CHECK,
+            "reopened Study handles must retain both fan stages",
+            resumed_fan
+                .as_ref()
+                .is_some_and(|fan| fan.tune.len() == 2 && fan.test.len() == 1),
+            &format!("{resumed_fan:?}"),
+        );
+    }
+
+    // The actual retry writer is exercised through Study::optimize, not by
+    // manufacturing a retry blob with raw storage.
+    {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-retry",
+            2,
+            None,
+            RetryPolicy::times(1),
+        );
+        let calls = AtomicUsize::new(0);
+        let trial_ids = Arc::new(Mutex::new(Vec::new()));
+        let observed_ids = Arc::clone(&trial_ids);
+        expect_ok(
+            CHECK,
+            "Study::optimize must persist a public retry lineage",
+            study.optimize(move |ctx| {
+                observed_ids.lock().unwrap().push(ctx.meta().id);
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(Error::Conflict("expected objective failure".into()))
+                } else {
+                    Ok(1.0.into())
+                }
+            }),
+        );
+        let ids = trial_ids.lock().unwrap().clone();
+        expect_true(
+            CHECK,
+            "retry optimization must evaluate an original and one retry",
+            ids.len() == 2,
+            &format!("{ids:?}"),
+        );
+        let retry = ids[1];
+        let record = expect_ok(
+            CHECK,
+            "Study must read retry lineage",
+            study.retry_record(retry),
+        );
+        expect_true(
+            CHECK,
+            "the public retry reader must return the canonical retry write",
+            record.is_some_and(|record| record.attempt == 1 && record.retry_of == ids[0]),
+            &format!("{record:?}"),
+        );
+        let resumed = loaded_typed_study(CHECK, &storage, study.id());
+        expect_true(
+            CHECK,
+            "reopened Study handles must retain retry lineage",
+            expect_ok(
+                CHECK,
+                "resumed Study must read retry lineage",
+                resumed.retry_record(retry),
+            )
+            .is_some_and(|record| record.attempt == 1 && record.retry_of == ids[0]),
+            "retry lineage disappeared after resume",
+        );
+    }
+
+    // The historical shared slot remains a read-only compatibility fallback
+    // for exactly fan and retry. This intentionally stays within one study;
+    // the foreign-study legacy edge is outside this check.
+    {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study_id = single_objective(CHECK, storage.as_ref(), "typed-legacy-fan");
+        let trial = new_trial(CHECK, storage.as_ref(), study_id);
+        let legacy = ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![0.75])]);
+        expect_ok(
+            CHECK,
+            "the legacy fan fixture must be writable",
+            storage.put_state(
+                Scope::Trial(trial),
+                StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &legacy).unwrap(),
+            ),
+        );
+        let study = loaded_typed_study(CHECK, &storage, study_id);
+        expect_true(
+            CHECK,
+            "Study::trial_fan must fall back to the historical shared slot",
+            expect_ok(
+                CHECK,
+                "Study must read legacy fan state",
+                study.trial_fan(trial),
+            ) == Some(legacy),
+            "legacy fan was not read",
+        );
+    }
+    {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study_id = single_objective(CHECK, storage.as_ref(), "typed-legacy-retry");
+        let trial = new_trial(CHECK, storage.as_ref(), study_id);
+        let legacy = crate::study::RetryRecord {
+            attempt: 1,
+            retry_of: TrialId::new(0),
+        };
+        expect_ok(
+            CHECK,
+            "the legacy retry fixture must be writable",
+            storage.put_state(
+                Scope::Trial(trial),
+                StateBlob::encode("atune.retry", 1, &legacy).unwrap(),
+            ),
+        );
+        let study = loaded_typed_study(CHECK, &storage, study_id);
+        let record = expect_ok(
+            CHECK,
+            "Study must read legacy retry state",
+            study.retry_record(trial),
+        );
+        expect_true(
+            CHECK,
+            "Study::retry_record must fall back to the historical shared slot",
+            record == Some(legacy),
+            &format!("{record:?}"),
+        );
+    }
+
+    // Public readers must fail closed on incompatible canonical data and the
+    // raw fixture must remain byte-for-byte unchanged.
+    public_reader_rejects_incompatible(
+        CHECK,
+        new_storage,
+        FAN_BLOB_KIND,
+        fan_scope,
+        Study::trial_fan,
+    );
+    public_reader_rejects_incompatible(
+        CHECK,
+        new_storage,
+        CONSTRAINT_BLOB_KIND,
+        constraint_scope,
+        Study::trial_constraints,
+    );
+    public_reader_rejects_incompatible(
+        CHECK,
+        new_storage,
+        CHECKPOINT_BLOB_KIND,
+        checkpoint_scope,
+        Study::trial_checkpoints,
+    );
+    public_reader_rejects_incompatible(
+        CHECK,
+        new_storage,
+        "atune.retry",
+        |study, trial| Scope::Named(study, format!("atune.retry.{}", trial.get())),
+        Study::retry_record,
+    );
+
+    // Live checkpoint and constraint writers preflight through their public
+    // TrialCtx methods, then the owning lifecycle operation independently
+    // proves that a concurrent replacement cannot erase the incompatible blob.
+    for wrong in incompatible_variants(CHECKPOINT_BLOB_KIND) {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-checkpoint-fence",
+            1,
+            None,
+            RetryPolicy::none(),
+        );
+        let Some(mut ctx) = expect_ok(
+            CHECK,
+            "Study::ask must return a live checkpoint trial",
+            study.ask(),
+        ) else {
+            fail(
+                CHECK,
+                "a one-trial budget must produce a trial",
+                "Study::ask returned None",
+            )
+        };
+        let trial = ctx.meta().id;
+        let scope = checkpoint_scope(study.id(), trial);
+        let token = expect_ok(
+            CHECK,
+            "TrialCtx must expose its owner fence",
+            ctx.handoff_token(),
+        );
+        let lifecycle = lifecycle_for(CHECK, storage.as_ref());
+        expect_ok(
+            CHECK,
+            "the owner must be able to install the incompatible checkpoint fixture",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: scope.clone(),
+                    blob: wrong.clone(),
+                },
+            )),
+        );
+        drop(expect_incompatible(
+            CHECK,
+            "TrialCtx::record_checkpoint must reject an incompatible canonical blob",
+            ctx.record_checkpoint(4, "replacement"),
+        ));
+        let replacement = StateBlob::new(
+            CHECKPOINT_BLOB_KIND,
+            CHECKPOINT_BLOB_VERSION,
+            serde_json::json!({"refs": {"4": "replacement"}}),
+        );
+        drop(expect_incompatible(
+            CHECK,
+            "the fenced checkpoint owner operation must reject the same replacement",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: scope.clone(),
+                    blob: replacement,
+                },
+            )),
+        ));
+        assert_state_preserved(CHECK, storage.as_ref(), &scope, &wrong);
+    }
+
+    for wrong in incompatible_variants(CONSTRAINT_BLOB_KIND) {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-constraint-fence",
+            1,
+            None,
+            RetryPolicy::none(),
+        );
+        let Some(mut ctx) = expect_ok(
+            CHECK,
+            "Study::ask must return a live constraint trial",
+            study.ask(),
+        ) else {
+            fail(
+                CHECK,
+                "a one-trial budget must produce a trial",
+                "Study::ask returned None",
+            )
+        };
+        let trial = ctx.meta().id;
+        let scope = constraint_scope(study.id(), trial);
+        let token = expect_ok(
+            CHECK,
+            "TrialCtx must expose its owner fence",
+            ctx.handoff_token(),
+        );
+        let lifecycle = lifecycle_for(CHECK, storage.as_ref());
+        expect_ok(
+            CHECK,
+            "the owner must be able to install the incompatible constraint fixture",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutConstraints {
+                    scope: scope.clone(),
+                    blob: wrong.clone(),
+                    arity: 1,
+                },
+            )),
+        );
+        drop(expect_incompatible(
+            CHECK,
+            "TrialCtx::record_constraints must reject an incompatible canonical blob",
+            ctx.record_constraints(&[-1.0]),
+        ));
+        let replacement = StateBlob::new(
+            CONSTRAINT_BLOB_KIND,
+            CONSTRAINT_BLOB_VERSION,
+            serde_json::json!({"values": [-1.0]}),
+        );
+        drop(expect_incompatible(
+            CHECK,
+            "the fenced constraint owner operation must reject the same replacement",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutConstraints {
+                    scope: scope.clone(),
+                    blob: replacement,
+                    arity: 1,
+                },
+            )),
+        ));
+        assert_state_preserved(CHECK, storage.as_ref(), &scope, &wrong);
+    }
+
+    // Fan storage has a public reader and public optimize path, while its
+    // finalized writer is intentionally owned by the lifecycle capability.
+    for wrong in incompatible_variants(FAN_BLOB_KIND) {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-fan-fence",
+            1,
+            None,
+            RetryPolicy::none(),
+        );
+        let Some(ctx) = expect_ok(
+            CHECK,
+            "Study::ask must return a live fan trial",
+            study.ask(),
+        ) else {
+            fail(
+                CHECK,
+                "a one-trial budget must produce a trial",
+                "Study::ask returned None",
+            )
+        };
+        let trial = ctx.meta().id;
+        let scope = fan_scope(study.id(), trial);
+        let token = expect_ok(
+            CHECK,
+            "TrialCtx must expose its owner fence",
+            ctx.handoff_token(),
+        );
+        let lifecycle = lifecycle_for(CHECK, storage.as_ref());
+        expect_ok(
+            CHECK,
+            "the owner must be able to install the incompatible fan fixture",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: scope.clone(),
+                    blob: wrong.clone(),
+                },
+            )),
+        );
+        let replacement = StateBlob::new(
+            FAN_BLOB_KIND,
+            FAN_BLOB_VERSION,
+            serde_json::json!({"tune": [], "test": []}),
+        );
+        drop(expect_incompatible(
+            CHECK,
+            "the live fan owner operation must reject an incompatible replacement",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: scope.clone(),
+                    blob: replacement,
+                },
+            )),
+        ));
+        assert_state_preserved(CHECK, storage.as_ref(), &scope, &wrong);
+        drop(ctx);
+    }
+
+    for wrong in incompatible_variants(FAN_BLOB_KIND) {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-final-fan-fence",
+            1,
+            None,
+            RetryPolicy::none(),
+        );
+        let Some(ctx) = expect_ok(
+            CHECK,
+            "Study::ask must return a live finalized-fan trial",
+            study.ask(),
+        ) else {
+            fail(
+                CHECK,
+                "a one-trial budget must produce a trial",
+                "Study::ask returned None",
+            )
+        };
+        let trial = ctx.meta().id;
+        let scope = fan_scope(study.id(), trial);
+        let token = expect_ok(
+            CHECK,
+            "TrialCtx must expose its owner fence",
+            ctx.handoff_token(),
+        );
+        let lifecycle = lifecycle_for(CHECK, storage.as_ref());
+        expect_ok(
+            CHECK,
+            "the owner must be able to install the incompatible finalized-fan fixture",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: scope.clone(),
+                    blob: wrong.clone(),
+                },
+            )),
+        );
+        expect_ok(
+            CHECK,
+            "Study::tell must finalize the source trial",
+            study.tell(ctx, 1.0.into()),
+        );
+        let replacement = StateBlob::new(
+            FAN_BLOB_KIND,
+            FAN_BLOB_VERSION,
+            serde_json::json!({"tune": [], "test": [{"replicate": 0, "seed": 1, "values": [2.0]}]}),
+        );
+        drop(expect_incompatible(
+            CHECK,
+            "the finalized fan owner operation must reject an incompatible replacement",
+            lifecycle.put_finalized_state(FinalizedStateRequest::new(
+                trial,
+                scope.clone(),
+                replacement,
+            )),
+        ));
+        assert_state_preserved(CHECK, storage.as_ref(), &scope, &wrong);
+    }
+
+    // Retry state is written as part of claim. A paused owned trial gives the
+    // conformance check the same atomic claim seam without manufacturing a
+    // private retry queue entry.
+    for wrong in incompatible_variants("atune.retry") {
+        let storage: Arc<dyn Storage> = Arc::from(new_storage());
+        let study = typed_study(
+            CHECK,
+            &storage,
+            "typed-retry-fence",
+            1,
+            None,
+            RetryPolicy::none(),
+        );
+        let Some(mut ctx) = expect_ok(
+            CHECK,
+            "Study::ask must return a live retry trial",
+            study.ask(),
+        ) else {
+            fail(
+                CHECK,
+                "a one-trial budget must produce a trial",
+                "Study::ask returned None",
+            )
+        };
+        let trial = ctx.meta().id;
+        let scope = Scope::Named(study.id(), format!("atune.retry.{}", trial.get()));
+        let token = expect_ok(
+            CHECK,
+            "TrialCtx must expose its owner fence",
+            ctx.handoff_token(),
+        );
+        let lifecycle = lifecycle_for(CHECK, storage.as_ref());
+        expect_ok(
+            CHECK,
+            "the owner must be able to install the incompatible retry fixture",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: scope.clone(),
+                    blob: wrong.clone(),
+                },
+            )),
+        );
+        ctx.stop_lease();
+        expect_ok(
+            CHECK,
+            "the owner must be able to pause the retry claim fixture",
+            lifecycle.fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause)),
+        );
+        let replacement = StateBlob::encode(
+            "atune.retry",
+            1,
+            &crate::study::RetryRecord {
+                attempt: 1,
+                retry_of: trial,
+            },
+        )
+        .unwrap();
+        drop(expect_incompatible(
+            CHECK,
+            "the claim owner operation must reject an incompatible retry replacement",
+            lifecycle.claim(
+                ClaimRequest::new(ClaimTarget::paused(trial), WorkerId::new(99), 0)
+                    .with_state(scope.clone(), replacement),
+            ),
+        ));
+        assert_state_preserved(CHECK, storage.as_ref(), &scope, &wrong);
+    }
+}
+
 /// A multi-seed trial's **per-seed sub-results round-trip through the backend**.
 ///
 /// The [replicate fan](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)
@@ -1615,7 +2697,7 @@ pub fn check_state_blobs_round_trip_and_overwrite(new_storage: &dyn Fn() -> Box<
 /// per-seed data, and it must survive a store/load cycle on any conformant
 /// backend or the protocol silently loses the very numbers it exists to keep.
 /// It is not a new storage *operation* — the fan rides the existing typed state
-/// blob on [`Scope::Trial`], so this check pins that the
+/// blob on its independent [`fan_scope`], so this check pins that the
 /// [`put_state`](Storage::put_state)/[`get_state`](Storage::get_state) path
 /// carries the fan (non-finite values included) exactly, on a finished trial as
 /// well as a running one (a state write is legal on a finished trial).
@@ -1646,13 +2728,13 @@ pub fn check_per_seed_sub_results_round_trip(new_storage: &dyn Fn() -> Box<dyn S
     expect_ok(
         CHECK,
         "put_state must accept a replicate fan on a finished trial's scope",
-        storage.put_state(Scope::Trial(trial), blob),
+        storage.put_state(fan_scope(study, trial), blob),
     );
 
     let got = expect_ok(
         CHECK,
         "get_state must return the stored fan blob",
-        storage.get_state(Scope::Trial(trial)),
+        storage.get_state(fan_scope(study, trial)),
     );
     let Some(blob) = got else {
         fail(
@@ -1713,6 +2795,102 @@ pub fn check_missing_state_is_none_not_an_error(new_storage: &dyn Fn() -> Box<dy
             &format!("{scope:?} reads back as {got:?}"),
         );
     }
+}
+
+/// Study and trial user attributes preserve arbitrary nested JSON, replace by
+/// key, remain visible through sync, and reject the reserved interop namespace.
+pub fn check_user_attrs_round_trip_and_reserve_atune_prefix(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+) {
+    const CHECK: &str = "check_user_attrs_round_trip_and_reserve_atune_prefix";
+    let storage = new_storage();
+    let study = single_objective(CHECK, storage.as_ref(), "user-attrs");
+
+    let empty = expect_ok(
+        CHECK,
+        "a new study has readable empty attrs",
+        storage.study_user_attrs(study),
+    );
+    expect_true(
+        CHECK,
+        "new study attrs are empty",
+        empty.is_empty(),
+        &format!("{empty:?}"),
+    );
+
+    let nested = serde_json::json!({"sha": "abc", "folds": [1, 2], "ok": true});
+    expect_ok(
+        CHECK,
+        "study attr accepts nested JSON",
+        storage.set_study_user_attr(study, "dataset", nested.clone()),
+    );
+    expect_ok(
+        CHECK,
+        "study attr replacement succeeds",
+        storage.set_study_user_attr(study, "dataset", serde_json::json!({"sha": "def"})),
+    );
+    let attrs = expect_ok(CHECK, "study attrs read", storage.study_user_attrs(study));
+    expect_true(
+        CHECK,
+        "study attr replacement is exact",
+        attrs.get("dataset") == Some(&serde_json::json!({"sha": "def"})) && attrs.len() == 1,
+        &format!("{attrs:?}"),
+    );
+    expect_err(
+        CHECK,
+        "the generated interop namespace is reserved on studies",
+        storage.set_study_user_attr(study, "atune:seed", serde_json::json!(1)),
+    );
+
+    let trial = new_trial(CHECK, storage.as_ref(), study);
+    let (_, cursor) = expect_ok(
+        CHECK,
+        "sync before trial attr",
+        storage.sync(study, Cursor::BEGIN),
+    );
+    expect_ok(
+        CHECK,
+        "trial attr accepts nested JSON",
+        storage.set_trial_user_attr(trial, "metrics", nested.clone()),
+    );
+    expect_ok(
+        CHECK,
+        "trial attr replacement succeeds",
+        storage.set_trial_user_attr(trial, "metrics", serde_json::json!([3, null, "x"])),
+    );
+    let frozen = expect_ok(CHECK, "trial with attrs reads", storage.get_trial(trial));
+    expect_true(
+        CHECK,
+        "trial attrs are retained exactly",
+        frozen.user_attrs.get("metrics") == Some(&serde_json::json!([3, null, "x"]))
+            && frozen.user_attrs.len() == 1,
+        &format!("{:?}", frozen.user_attrs),
+    );
+    let (deltas, _) = expect_ok(CHECK, "trial attr sync", storage.sync(study, cursor));
+    expect_true(
+        CHECK,
+        "the latest synced snapshot includes trial attrs",
+        deltas.len() == 1
+            && deltas[0].trial.id == trial
+            && deltas[0].trial.user_attrs == frozen.user_attrs,
+        &format!("{deltas:?}"),
+    );
+    expect_err(
+        CHECK,
+        "the generated interop namespace is reserved on trials",
+        storage.set_trial_user_attr(trial, "atune:trial_id", serde_json::json!(9)),
+    );
+
+    expect_ok(
+        CHECK,
+        "Waiting -> Failed",
+        storage.try_transition(trial, TrialState::Waiting, TrialState::Failed),
+    );
+    expect_err(
+        CHECK,
+        "finished trial attrs are immutable",
+        storage.set_trial_user_attr(trial, "late", serde_json::json!(true)),
+    );
 }
 
 // =========================================================================
@@ -1908,76 +3086,240 @@ pub fn check_sync_tolerates_a_cursor_from_the_future(new_storage: &dyn Fn() -> B
     }
 }
 
-/// Every trial mutation produces exactly one delta.
-pub fn check_every_trial_mutation_produces_one_delta(new_storage: &dyn Fn() -> Box<dyn Storage>) {
-    const CHECK: &str = "check_every_trial_mutation_produces_one_delta";
+/// Sync coalesces all unseen mutations into one latest complete snapshot for
+/// each changed trial.
+pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+) {
+    const CHECK: &str = "check_sync_coalesces_latest_snapshot_per_changed_trial";
     let storage = new_storage();
-    let study = single_objective(CHECK, storage.as_ref(), "deltas");
+    let study = single_objective(CHECK, storage.as_ref(), "coalesced-deltas");
 
-    let (_, mut cursor) = expect_ok(
+    let (_, cursor) = expect_ok(
         CHECK,
         "sync must succeed",
         storage.sync(study, Cursor::BEGIN),
     );
 
-    let expect_one = |what: &str, cursor: &mut Cursor, trial: TrialId| {
-        let (deltas, next) = expect_ok(CHECK, "sync must succeed", storage.sync(study, *cursor));
-        expect_true(
-            CHECK,
-            "a single trial mutation produces exactly one delta",
-            deltas.len() == 1,
-            &format!("after {what}: {} deltas", deltas.len()),
-        );
-        expect_true(
-            CHECK,
-            "the delta describes the trial that was mutated",
-            deltas.first().is_some_and(|delta| delta.trial.id == trial),
-            &format!(
-                "after {what}: delta for {:?}",
-                deltas.first().map(|d| d.trial.id)
-            ),
-        );
-        expect_true(
-            CHECK,
-            "a mutation advances the study's cursor",
-            next > *cursor,
-            &format!("after {what}: cursor stayed at {next}"),
-        );
-        *cursor = next;
-    };
-
-    let trial = new_trial(CHECK, storage.as_ref(), study);
-    expect_one("create_trial", &mut cursor, trial);
+    let first = new_trial(CHECK, storage.as_ref(), study);
 
     expect_ok(
         CHECK,
         "Waiting -> Running",
-        storage.try_transition(trial, TrialState::Waiting, TrialState::Running),
+        storage.try_transition(first, TrialState::Waiting, TrialState::Running),
     );
-    expect_one("try_transition", &mut cursor, trial);
-
     expect_ok(
         CHECK,
         "write_params",
-        storage.write_params(trial, &[float_param("lr", 0.0, 1.0, 0.5)]),
+        storage.write_params(first, &[float_param("lr", 0.0, 1.0, 0.5)]),
     );
-    expect_one("write_params", &mut cursor, trial);
+    expect_ok(CHECK, "report", storage.report(first, 1, &[0.5]));
+    expect_ok(CHECK, "set_values", storage.set_values(first, &[0.5]));
+    expect_ok(CHECK, "heartbeat", storage.heartbeat(first, 99));
+    expect_ok(CHECK, "set_error", storage.set_error(first, "note"));
 
-    expect_ok(CHECK, "report", storage.report(trial, 1, &[0.5]));
-    expect_one("report", &mut cursor, trial);
-
-    expect_ok(CHECK, "set_values", storage.set_values(trial, &[0.5]));
-    expect_one("set_values", &mut cursor, trial);
-
-    expect_ok(CHECK, "heartbeat", storage.heartbeat(trial, 99));
-    expect_one("heartbeat", &mut cursor, trial);
-
-    expect_ok(CHECK, "set_error", storage.set_error(trial, "note"));
-    expect_one("set_error", &mut cursor, trial);
-
-    // A second trial's creation is that trial's delta and nobody else's.
+    // Interleave a second trial, then mutate the first again. The feed is one
+    // latest snapshot per changed trial, ordered by each trial's last change.
     let second = new_trial(CHECK, storage.as_ref(), study);
-    expect_one("create_trial (second trial)", &mut cursor, second);
+    expect_ok(CHECK, "second heartbeat", storage.heartbeat(second, 7));
+    expect_ok(
+        CHECK,
+        "first heartbeat again",
+        storage.heartbeat(first, 100),
+    );
+
+    let (deltas, next) = expect_ok(CHECK, "coalesced sync", storage.sync(study, cursor));
+    expect_true(
+        CHECK,
+        "many unseen mutations coalesce to one complete snapshot per changed trial",
+        deltas.len() == 2,
+        &format!("expected 2 changed trials, got {deltas:?}"),
+    );
+    expect_true(
+        CHECK,
+        "deltas are ordered by each trial's latest mutation",
+        deltas.first().is_some_and(|delta| delta.trial.id == second)
+            && deltas.last().is_some_and(|delta| delta.trial.id == first),
+        &format!("{deltas:?}"),
+    );
+    let latest_first = deltas.iter().find(|delta| delta.trial.id == first);
+    expect_true(
+        CHECK,
+        "the coalesced snapshot contains every accepted write",
+        latest_first.is_some_and(|delta| {
+            delta.trial.params.contains("lr")
+                && delta.trial.intermediates == vec![(1, vec![0.5])]
+                && delta.trial.values == Some(vec![0.5])
+                && delta.trial.error.as_deref() == Some("note")
+                && delta.trial.heartbeat_millis == Some(100)
+        }),
+        &format!("{latest_first:?}"),
+    );
+    expect_true(
+        CHECK,
+        "the cursor advances to cover all coalesced mutations",
+        next > cursor && deltas.last().is_some_and(|delta| next.get() >= delta.seq),
+        &format!("{cursor} -> {next}, {deltas:?}"),
+    );
+
+    let (empty, same) = expect_ok(CHECK, "head sync", storage.sync(study, next));
+    expect_true(
+        CHECK,
+        "repeating at the returned cursor is empty and idempotent",
+        empty.is_empty() && same == next,
+        &format!("{empty:?}, {next} -> {same}"),
+    );
+}
+
+/// Walks `study` in `page_size` pages, checking each page's own invariants,
+/// and returns the folded feed with the cursor it finished on.
+fn fold_paged_sync(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    page_size: usize,
+    trials: usize,
+) -> (Vec<crate::trial::TrialDelta>, Cursor) {
+    let mut cursor = Cursor::BEGIN;
+    let mut folded = Vec::new();
+    let mut pages = 0_usize;
+    loop {
+        let page = expect_ok(
+            check,
+            "paged sync must succeed",
+            storage.sync_limited(study, cursor, page_size),
+        );
+        expect_true(
+            check,
+            "a page never exceeds its bound",
+            page.deltas.len() <= page_size,
+            &format!("{page_size} -> {}", page.deltas.len()),
+        );
+        expect_true(
+            check,
+            "the page cursor is monotone",
+            page.cursor >= cursor,
+            &format!("{cursor} -> {}", page.cursor),
+        );
+        expect_true(
+            check,
+            "a truncated page still hands out work",
+            !page.more || !page.deltas.is_empty(),
+            "a `more` page with no deltas cannot make progress",
+        );
+        let more = page.more;
+        cursor = page.cursor;
+        folded.extend(page.deltas);
+        pages += 1;
+        expect_true(
+            check,
+            "paging terminates",
+            pages <= trials + 2,
+            &format!("{pages} pages for {trials} trials at {page_size}"),
+        );
+        if !more {
+            return (folded, cursor);
+        }
+    }
+}
+
+/// A bounded sync pages the same feed: fold the pages and you get exactly what
+/// one unbounded [`Storage::sync`] returns, with an honest `more` flag.
+///
+/// This is what a transport with a finite output buffer stands on — without
+/// it, "sync incrementally" is advice with no operation behind it.
+pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    const CHECK: &str = "check_sync_limited_pages_fold_to_one_full_sync";
+    const TRIALS: usize = 5;
+    let storage = new_storage();
+    let study = single_objective(CHECK, storage.as_ref(), "paged-sync");
+
+    for index in 0..TRIALS {
+        let trial = new_trial(CHECK, storage.as_ref(), study);
+        let nth = u64::try_from(index).unwrap_or(0);
+        // Mutate each trial more than once so coalescing is exercised too.
+        expect_ok(CHECK, "heartbeat", storage.heartbeat(trial, 10 + nth));
+        expect_ok(
+            CHECK,
+            "report",
+            storage.report(trial, 1, &[f64::from(1_u8)]),
+        );
+    }
+
+    let (full, head) = expect_ok(CHECK, "full sync", storage.sync(study, Cursor::BEGIN));
+    expect_true(
+        CHECK,
+        "the unbounded feed has one snapshot per trial",
+        full.len() == TRIALS,
+        &format!("expected {TRIALS}, got {}", full.len()),
+    );
+
+    // An unbounded page is exactly a full sync, and never claims more.
+    let unbounded = expect_ok(
+        CHECK,
+        "sync_limited(0) must succeed",
+        storage.sync_limited(study, Cursor::BEGIN, 0),
+    );
+    expect_true(
+        CHECK,
+        "max_trials == 0 is the unbounded feed",
+        !unbounded.more
+            && unbounded.cursor == head
+            && unbounded.deltas.len() == full.len()
+            && unbounded
+                .deltas
+                .iter()
+                .zip(full.iter())
+                .all(|(paged, whole)| paged.seq == whole.seq && paged.trial == whole.trial),
+        &format!("{:?} vs {full:?}", unbounded.deltas),
+    );
+
+    // A bound larger than the feed does not invent a continuation.
+    let roomy = expect_ok(
+        CHECK,
+        "sync_limited(large) must succeed",
+        storage.sync_limited(study, Cursor::BEGIN, TRIALS + 1),
+    );
+    expect_true(
+        CHECK,
+        "a page that fits is not marked as truncated",
+        !roomy.more && roomy.cursor == head && roomy.deltas.len() == TRIALS,
+        &format!("more={}, {} -> {:?}", roomy.more, head, roomy.cursor),
+    );
+
+    // Page it a few sizes at a time and fold.
+    for page_size in [1_usize, 2, TRIALS] {
+        let (folded, cursor) = fold_paged_sync(CHECK, storage.as_ref(), study, page_size, TRIALS);
+        expect_true(
+            CHECK,
+            "folding the pages reproduces the unbounded feed exactly",
+            folded.len() == full.len()
+                && folded
+                    .iter()
+                    .zip(full.iter())
+                    .all(|(paged, whole)| paged.seq == whole.seq && paged.trial == whole.trial),
+            &format!("page_size={page_size}: {folded:?} vs {full:?}"),
+        );
+        expect_true(
+            CHECK,
+            "the final page lands on the head cursor",
+            cursor == head,
+            &format!("page_size={page_size}: {cursor} vs {head}"),
+        );
+    }
+
+    // Paging at the head is empty, idempotent and never claims more.
+    let at_head = expect_ok(
+        CHECK,
+        "paged head sync",
+        storage.sync_limited(study, head, 1),
+    );
+    expect_true(
+        CHECK,
+        "a bounded sync at the head is empty and idempotent",
+        at_head.deltas.is_empty() && !at_head.more && at_head.cursor == head,
+        &format!("{at_head:?}"),
+    );
 }
 
 /// With several writers hammering one study, an incremental reader still ends
@@ -2206,6 +3548,10 @@ pub fn check_absurd_inputs_do_not_panic(new_storage: &dyn Fn() -> Box<dyn Storag
 /// );
 /// ```
 pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    check_study_catalog_create_list_and_find(new_storage);
+    check_study_catalog_duplicate_names_are_conflict(new_storage);
+    check_study_catalog_create_if_empty_is_atomic(new_storage);
+    check_study_catalog_unsupported_is_explicit(new_storage);
     check_study_creation_and_config_round_trip(new_storage);
     check_unknown_ids_are_not_found(new_storage);
     check_contiguous_trial_numbers(new_storage);
@@ -2224,12 +3570,16 @@ pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     check_error_text_survives_onto_a_failed_trial(new_storage);
     check_heartbeat_records_the_supplied_timestamp(new_storage);
     check_state_blobs_round_trip_and_overwrite(new_storage);
+    check_trial_side_resources_are_independently_keyed(new_storage);
+    check_typed_trial_interfaces_preserve_incompatible_state(new_storage);
     check_per_seed_sub_results_round_trip(new_storage);
     check_missing_state_is_none_not_an_error(new_storage);
+    check_user_attrs_round_trip_and_reserve_atune_prefix(new_storage);
     check_sync_returns_deltas_after_the_cursor(new_storage);
     check_sync_at_head_is_empty_and_idempotent(new_storage);
     check_sync_tolerates_a_cursor_from_the_future(new_storage);
-    check_every_trial_mutation_produces_one_delta(new_storage);
+    check_sync_coalesces_latest_snapshot_per_changed_trial(new_storage);
+    check_sync_limited_pages_fold_to_one_full_sync(new_storage);
     check_sync_survives_interleaved_writers(new_storage);
     check_absurd_inputs_do_not_panic(new_storage);
 }
@@ -2276,6 +3626,10 @@ macro_rules! storage_conformance_tests {
     ($factory:expr $(,)?) => {
         $crate::storage_conformance_tests!(
             @emit $factory,
+            check_study_catalog_create_list_and_find,
+            check_study_catalog_duplicate_names_are_conflict,
+            check_study_catalog_create_if_empty_is_atomic,
+            check_study_catalog_unsupported_is_explicit,
             check_study_creation_and_config_round_trip,
             check_unknown_ids_are_not_found,
             check_contiguous_trial_numbers,
@@ -2294,12 +3648,16 @@ macro_rules! storage_conformance_tests {
             check_error_text_survives_onto_a_failed_trial,
             check_heartbeat_records_the_supplied_timestamp,
             check_state_blobs_round_trip_and_overwrite,
+            check_trial_side_resources_are_independently_keyed,
+            check_typed_trial_interfaces_preserve_incompatible_state,
             check_per_seed_sub_results_round_trip,
             check_missing_state_is_none_not_an_error,
+            check_user_attrs_round_trip_and_reserve_atune_prefix,
             check_sync_returns_deltas_after_the_cursor,
             check_sync_at_head_is_empty_and_idempotent,
             check_sync_tolerates_a_cursor_from_the_future,
-            check_every_trial_mutation_produces_one_delta,
+            check_sync_coalesces_latest_snapshot_per_changed_trial,
+            check_sync_limited_pages_fold_to_one_full_sync,
             check_sync_survives_interleaved_writers,
             check_absurd_inputs_do_not_panic,
         );
@@ -2327,7 +3685,8 @@ mod tests {
         check_finished_trials_are_immutable, check_heartbeat_records_the_supplied_timestamp,
         check_intermediate_values_are_ordered_and_keyed_by_step,
         check_lost_transitions_are_ok_false, check_sync_at_head_is_empty_and_idempotent,
-        check_sync_returns_deltas_after_the_cursor, check_write_params_is_atomic,
+        check_sync_limited_pages_fold_to_one_full_sync, check_sync_returns_deltas_after_the_cursor,
+        check_write_params_is_atomic,
     };
     use crate::storage::Storage;
 
@@ -2401,12 +3760,27 @@ mod tests {
             check_error_text_survives_onto_a_failed_trial,
             "check_error_text_survives_onto_a_failed_trial",
         );
+        must_reject(
+            Defect::LosesDeltasWhenPaging,
+            check_sync_limited_pages_fold_to_one_full_sync,
+            "check_sync_limited_pages_fold_to_one_full_sync",
+        );
     }
 
     /// The reference backend must, of course, still pass everything.
     #[test]
     fn the_reference_backend_passes_the_whole_suite() {
         super::run_all(&(|| Box::new(crate::storage::MemStorage::new()) as Box<dyn Storage>));
+    }
+
+    #[test]
+    fn locator_rejects_a_backend_without_the_catalog_capability() {
+        let storage = super::BrokenStorage::new(Defect::SkipsATrialNumber);
+        let locator = crate::study::StudyLocator::new(&storage);
+        assert!(matches!(
+            locator.find_by_name("anything"),
+            Err(crate::error::Error::Unsupported(_))
+        ));
     }
 }
 
@@ -2436,6 +3810,9 @@ enum Defect {
     DropsTheTemplate,
     /// Accepts `set_error` and records nothing.
     SwallowsTheErrorText,
+    /// Truncates a bounded sync to the page but returns the *head* cursor, so
+    /// every delta it left out is silently skipped.
+    LosesDeltasWhenPaging,
 }
 
 /// A [`MemStorage`](crate::storage::MemStorage) with exactly one invariant
@@ -2445,7 +3822,7 @@ enum Defect {
 struct BrokenStorage {
     inner: crate::storage::MemStorage,
     defect: Defect,
-    creations: core::sync::atomic::AtomicU64,
+    creations: AtomicU64,
 }
 
 #[cfg(test)]
@@ -2454,7 +3831,7 @@ impl BrokenStorage {
         Self {
             inner: crate::storage::MemStorage::new(),
             defect,
-            creations: core::sync::atomic::AtomicU64::new(0),
+            creations: AtomicU64::new(0),
         }
     }
 }
@@ -2475,9 +3852,7 @@ impl Storage for BrokenStorage {
         template: Option<TrialTemplate>,
     ) -> Result<crate::trial::TrialRecord> {
         if self.defect == Defect::SkipsATrialNumber {
-            let nth = self
-                .creations
-                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            let nth = self.creations.fetch_add(1, Ordering::SeqCst);
             if nth == 3 {
                 // Burn a number: the caller never sees this one.
                 self.inner.create_trial(study, None)?;
@@ -2587,6 +3962,28 @@ impl Storage for BrokenStorage {
             }
             _ => self.inner.sync(study, cursor),
         }
+    }
+
+    fn sync_limited(
+        &self,
+        study: StudyId,
+        cursor: Cursor,
+        max_trials: usize,
+    ) -> Result<crate::storage::SyncPage> {
+        if self.defect == Defect::LosesDeltasWhenPaging {
+            let (mut deltas, next) = self.inner.sync(study, cursor)?;
+            let more = max_trials != 0 && deltas.len() > max_trials;
+            if more {
+                deltas.truncate(max_trials);
+            }
+            // The defect: the cursor covers changes this page never handed out.
+            return Ok(crate::storage::SyncPage {
+                deltas,
+                cursor: next,
+                more,
+            });
+        }
+        self.inner.sync_limited(study, cursor, max_trials)
     }
 
     fn get_trial(&self, trial: TrialId) -> Result<crate::trial::FrozenTrial> {

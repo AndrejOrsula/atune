@@ -166,6 +166,10 @@ impl HyperbandPruner {
 }
 
 impl Scheduler for HyperbandPruner {
+    fn fan_report_mode(&self) -> super::FanReportMode {
+        super::FanReportMode::AlignedAggregate
+    }
+
     /// Assigns the trial to its bracket and applies that bracket's ASHA rule
     /// against the same-bracket occupants; see the [type docs](HyperbandPruner).
     ///

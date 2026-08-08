@@ -1,10 +1,12 @@
 //! Value conversions across the FFI boundary.
 
 use atune_facade::objective::Outcome;
+use atune_facade::space::{CatChoiceValue, CatChoices, Distribution};
 use atune_facade::study::Direction;
 use atune_facade::trial::TrialState;
+use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::errors::AtuneError;
 
@@ -71,18 +73,242 @@ pub(crate) const fn state_label(state: TrialState) -> &'static str {
     }
 }
 
+/// Every state label [`state_label`] can produce, in life-cycle order.
+///
+/// Kept beside it so that a state added to the core enum forces both the `match`
+/// above and the message [`state_from_str`] prints to be revisited together.
+pub(crate) const STATE_LABELS: [&str; 6] = [
+    "waiting", "running", "paused", "complete", "pruned", "failed",
+];
+
+/// Parses one of [`STATE_LABELS`] back into a [`TrialState`].
+///
+/// The inverse of [`state_label`], for `Study.get_trials(states=…)`. An unknown
+/// label is an error naming every valid one rather than a filter that matches
+/// nothing: a silently empty result from a typo is the kind of quiet
+/// wrong-meaning forbids.
+///
+/// # Errors
+///
+/// [`AtuneError`] naming the offending label and the valid set.
+pub(crate) fn state_from_str(state: &str) -> PyResult<TrialState> {
+    match state {
+        "waiting" => Ok(TrialState::Waiting),
+        "running" => Ok(TrialState::Running),
+        "paused" => Ok(TrialState::Paused),
+        "complete" => Ok(TrialState::Complete),
+        "pruned" => Ok(TrialState::Pruned),
+        "failed" => Ok(TrialState::Failed),
+        other => Err(AtuneError::new_err(format!(
+            "unknown trial state {other:?}: expected one of {}",
+            STATE_LABELS
+                .iter()
+                .map(|label| format!("{label:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// An epoch-milliseconds instant as a timezone-**aware** UTC
+/// `datetime.datetime`.
+///
+/// Core records times as `u64` milliseconds since the Unix epoch
+/// ([`Clock`](atune_facade::clock::Clock)); Python callers expect the objects
+/// `datetime` gives them, so the conversion happens here rather than handing an
+/// integer back and calling it compatible. The result is *aware* (`tzinfo` is
+/// `datetime.timezone.utc`), because the underlying instant is unambiguously UTC
+/// and a naive value would invite a local-time reading of it.
+///
+/// Built as `epoch + timedelta(milliseconds=…)` rather than through
+/// `fromtimestamp(millis / 1000)`, so no float division rounds the millisecond
+/// away, and so the arithmetic that could overflow is Python's (which raises)
+/// rather than a Rust cast (which would wrap or panic).
+///
+/// # Errors
+///
+/// Propagates the `OverflowError` Python raises for a millisecond count outside
+/// `datetime`'s representable range, and any failure to reach the module.
+pub(crate) fn datetime_from_millis(py: Python<'_>, millis: u64) -> PyResult<Bound<'_, PyAny>> {
+    let module = py.import("datetime")?;
+    let utc = module.getattr("timezone")?.getattr("utc")?;
+    let epoch = module
+        .getattr("datetime")?
+        .call_method1("fromtimestamp", (0, utc))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("milliseconds", millis)?;
+    let delta = module.getattr("timedelta")?.call((), Some(&kwargs))?;
+    epoch.add(delta)
+}
+
+/// One recorded [`Distribution`] as **atune's own** description dict.
+///
+/// atune has no Python distribution classes, so this is deliberately data rather
+/// than a class hierarchy: a dict with a `"kind"` key naming the shape and the
+/// bounds or choices that shape carries.
+///
+/// | `kind` | further keys |
+/// |---|---|
+/// | `"float"` | `low`, `high` (floats), `log` (bool), `step` (float or `None`) |
+/// | `"int"` | `low`, `high` (ints), `log` (bool), `step` (int, at least `1`) |
+/// | `"categorical"` | `choices` (a list) |
+/// | `"bool"` | — |
+///
+/// `choices` entries carry the same types
+/// [`FrozenTrial.params`](crate::frozen::FrozenTrial) gives them, resolved by
+/// [`categorical_value`], so a choice list and the parameter value read out of it
+/// can never disagree. A label that cannot be resolved contributes its raw index,
+/// the same fallback `params` uses.
+///
+/// **How this differs from Optuna.** Optuna's `FrozenTrial.distributions` is a
+/// `dict[str, BaseDistribution]` of `FloatDistribution`/`IntDistribution`/
+/// `CategoricalDistribution` *objects*, with attribute access
+/// (`dist.low`), `single()`, `to_external_repr()` and pickling. These dicts have
+/// none of that; they are for reading and printing, keyed the same way.
+///
+/// # Errors
+///
+/// Propagates any failure to build a Python object.
+pub(crate) fn distribution_dict<'py>(
+    py: Python<'py>,
+    distribution: &Distribution,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match distribution {
+        Distribution::Float {
+            low,
+            high,
+            log,
+            step,
+        } => {
+            dict.set_item("kind", "float")?;
+            dict.set_item("low", *low)?;
+            dict.set_item("high", *high)?;
+            dict.set_item("log", *log)?;
+            dict.set_item("step", *step)?;
+        }
+        Distribution::Int {
+            low,
+            high,
+            log,
+            step,
+        } => {
+            dict.set_item("kind", "int")?;
+            dict.set_item("low", *low)?;
+            dict.set_item("high", *high)?;
+            dict.set_item("log", *log)?;
+            dict.set_item("step", *step)?;
+        }
+        Distribution::Cat { choices } => {
+            dict.set_item("kind", "categorical")?;
+            let list = PyList::empty(py);
+            for index in 0..u32::try_from(choices.as_slice().len()).unwrap_or(u32::MAX) {
+                match categorical_value(py, choices, index)? {
+                    Some(value) => list.append(value)?,
+                    // Unreachable while `index` walks the choice set's own
+                    // length; written as a fallback rather than an `unwrap` so a
+                    // future change degrades to the index instead of panicking.
+                    None => list.append(index)?,
+                }
+            }
+            dict.set_item("choices", list)?;
+        }
+        Distribution::Bool => {
+            dict.set_item("kind", "bool")?;
+        }
+    }
+    Ok(dict)
+}
+
 /// The canonical string label of a categorical choice.
 ///
 /// `suggest_categorical` accepts native Python scalars (`str`/`int`/`float`/
 /// `bool`) and stores each as its `str(x)`. The stored label only has to be
 /// stable and distinct within a study — the *original* Python object is handed
-/// back to the caller by index, so the label never has to round-trip. Two
-/// choices that stringify identically
+/// back to the caller by index, so the label never has to round-trip *within*
+/// the objective. Two choices that stringify identically
 /// collide, and the core categorical constructor rejects the duplicate.
+///
+/// Reading a *finished* trial back is the other direction, and
+/// [`categorical_value`] is the rule for it.
 ///
 /// # Errors
 ///
 /// Propagates any error from Python's `str()`.
 pub(crate) fn choice_label(value: &Bound<'_, PyAny>) -> PyResult<String> {
     value.str()?.extract::<String>()
+}
+
+/// Converts one supported Python categorical choice into its durable label and
+/// exact scalar payload.
+///
+/// Supported values are exactly Python `bool`, an `int` fitting `i64`, a finite
+/// `float`, and `str`. `bool` is tested before `int` because Python makes it an
+/// integer subclass. Arbitrary objects are rejected instead of being persisted
+/// only through `str(object)`, which cannot reconstruct their type later.
+///
+/// # Errors
+///
+/// [`AtuneError`] for an unsupported scalar, an integer outside `i64`, or a
+/// non-finite float. No distribution is written before this conversion has
+/// succeeded for every choice.
+pub(crate) fn categorical_choice(value: &Bound<'_, PyAny>) -> PyResult<(String, CatChoiceValue)> {
+    let label = choice_label(value)?;
+    let payload = if value.is_instance_of::<PyBool>() {
+        CatChoiceValue::Bool(value.extract::<bool>()?)
+    } else if value.is_instance_of::<PyInt>() {
+        CatChoiceValue::I64(value.extract::<i64>().map_err(|_| {
+            AtuneError::new_err(format!(
+                "categorical integer choice {label:?} is outside the supported i64 range"
+            ))
+        })?)
+    } else if value.is_instance_of::<PyFloat>() {
+        let number = value.extract::<f64>()?;
+        if !number.is_finite() {
+            return Err(AtuneError::new_err(format!(
+                "categorical float choice {label:?} must be finite"
+            )));
+        }
+        CatChoiceValue::F64(number)
+    } else if value.is_instance_of::<PyString>() {
+        CatChoiceValue::String(value.extract::<String>()?)
+    } else {
+        let kind = value
+            .get_type()
+            .name()
+            .map_or_else(|_| "value".to_owned(), |name| name.to_string());
+        return Err(AtuneError::new_err(format!(
+            "categorical choices must be bool, int, finite float, or str; got {kind}"
+        )));
+    };
+    Ok((label, payload))
+}
+
+/// Resolves the categorical choice at `index` from its recorded scalar payload.
+///
+/// Labels are never parsed. Numeric-looking strings therefore remain strings,
+/// mixed scalar lists retain each entry's own type, and a legacy untagged choice
+/// array reads as strings because the original types are unrecoverable.
+///
+/// Returns `None` when `index` is out of the choice set's range, which leaves
+/// the caller to decide on a fallback rather than inventing a value here.
+///
+/// # Errors
+///
+/// Propagates any failure to build the Python object.
+pub(crate) fn categorical_value<'py>(
+    py: Python<'py>,
+    choices: &CatChoices,
+    index: u32,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(value) = choices.value(index) else {
+        return Ok(None);
+    };
+    let value = match value {
+        CatChoiceValue::Bool(value) => value.into_bound_py_any(py)?,
+        CatChoiceValue::I64(value) => value.into_bound_py_any(py)?,
+        CatChoiceValue::F64(value) => value.into_bound_py_any(py)?,
+        CatChoiceValue::String(value) => value.into_bound_py_any(py)?,
+    };
+    Ok(Some(value))
 }

@@ -36,4 +36,6 @@ pub use assignment::Assignment;
 pub use derive_support::Space;
 pub use distribution::{Distribution, MAX_GRID_POINTS, Scale};
 pub use schema::{ParamSpec, SpaceSchema};
-pub use value::{CatChoices, ParamValue, ValueKind};
+#[cfg(feature = "system")]
+pub(crate) use value::CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER;
+pub use value::{CatChoiceValue, CatChoices, ParamValue, ValueKind};

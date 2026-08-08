@@ -38,9 +38,9 @@ it by a pure function:
    randomness, the objective's, the scheduler's and each replicate of a
    multi-seed fan all get their own, so consuming randomness in one never shifts
    another.
-2. For each parameter, that per-trial seed is mixed again with the **parameter's
+1. For each parameter, that per-trial seed is mixed again with the **parameter's
    name**.
-3. That final seed initialises a ChaCha8 generator, and the draw comes from it.
+1. That final seed initialises a ChaCha8 generator, and the draw comes from it.
 
 Three consequences fall out, and each of them is the reason for a design choice
 elsewhere on this site:
@@ -86,13 +86,12 @@ languages computed the same number. For the Rastrigin pair that number is
 `best.value: 1.8650553405295156` — identical on both sides, and both arms print
 with a shortest-round-trip format so the text recovers the exact bits on parse.
 
-**Five pairs are gated today**: `rastrigin`, `pruning`, `multiseed`, `pbt` and
-`multiobjective`. Two examples are unpaired, and the manifest records *why*,
-because the two reasons are not the same kind of thing. `custom_sampler` is
-Rust by nature — a Python object cannot implement the sampler trait, so there
-is nothing to compare against and never will be. `resume` is unpaired because
-the Python binding cannot reopen a study; that is a **gap**, and it is recorded
-as one rather than dressed up as a design decision.
+**Six pairs are gated today**: `rastrigin`, `pruning`, `multiseed`, `pbt`,
+`multiobjective` and `resume` — the last of which compares a study *reopened from
+a file* in both languages, so the reopen path is upstream of every compared field.
+One example is unpaired, and the manifest records *why*: `custom_sampler` is Rust
+by nature — a Python object cannot implement the sampler trait, so there is
+nothing to compare against and never will be.
 
 ### Two preconditions, both found by running the gate
 

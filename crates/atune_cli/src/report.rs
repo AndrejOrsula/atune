@@ -11,7 +11,7 @@ use core::fmt::Write as _;
 use serde_json::{Map, Value, json};
 
 use crate::cli::{OutputFormat, StudyQuery};
-use crate::common::{self, CliError, CliResult, STUDY_ID, open_journal_read_only, study_exists};
+use crate::common::{self, CliError, CliResult, locate_study, open_journal_read_only};
 
 /// Loads the study a read command points at.
 ///
@@ -30,10 +30,10 @@ fn load_study(query: &StudyQuery) -> CliResult<Study> {
         return Err(no_study_yet(query));
     }
     let storage = open_journal_read_only(&query.study)?;
-    if !study_exists(&storage)? {
+    let Some(study_id) = locate_study(&storage)? else {
         return Err(no_study_yet(query));
-    }
-    Ok(Study::builder().storage(storage).load(STUDY_ID)?)
+    };
+    Ok(Study::builder().storage(storage).load(study_id)?)
 }
 
 /// The "no study yet" usage error for a query whose file is absent or empty.

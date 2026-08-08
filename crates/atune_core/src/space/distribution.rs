@@ -780,10 +780,9 @@ impl Distribution {
                 step,
             } => {
                 let raw = if *log {
-                    let ln = u.mul_add(high.ln() - low.ln(), low.ln());
-                    ln.exp()
+                    lerp(low.ln(), high.ln(), u).exp()
                 } else {
-                    u.mul_add(high - low, *low)
+                    lerp(*low, *high, u)
                 };
                 let snapped = match step {
                     // Snap to the nearest cell, clamping the cell *index* to
@@ -819,13 +818,9 @@ impl Distribution {
                 step,
             } => {
                 let raw = if *log {
-                    u.mul_add(
-                        int_to_f64(*high).ln() - int_to_f64(*low).ln(),
-                        int_to_f64(*low).ln(),
-                    )
-                    .exp()
+                    lerp(int_to_f64(*low).ln(), int_to_f64(*high).ln(), u).exp()
                 } else {
-                    u.mul_add(int_to_f64(*high) - int_to_f64(*low), int_to_f64(*low))
+                    lerp(int_to_f64(*low), int_to_f64(*high), u)
                 };
                 let cells = ((raw - int_to_f64(*low)) / int_to_f64(*step))
                     .round()
@@ -843,9 +838,44 @@ impl Distribution {
 }
 
 /// `(v - low) / (high - low)`, degenerating to `0.0` when `high == low`.
+///
+/// The direct expression overflows for a perfectly valid range such as
+/// `[-f64::MAX, f64::MAX]`. Scale all operands together in that case so the
+/// result remains finite and the transform still reaches both endpoints.
 fn ratio(v: f64, low: f64, high: f64) -> f64 {
     let span = high - low;
-    if span <= 0.0 { 0.0 } else { (v - low) / span }
+    if span <= 0.0 {
+        return 0.0;
+    }
+
+    let raw = if span.is_finite() {
+        (v - low) / span
+    } else {
+        let scale = low.abs().max(high.abs()).max(v.abs());
+        let scaled_low = low / scale;
+        let scaled_high = high / scale;
+        (v / scale - scaled_low) / (scaled_high - scaled_low)
+    };
+
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Interpolates between finite ordered endpoints without forming their span.
+///
+/// Unlike `low + u * (high - low)`, this cannot overflow merely because the
+/// endpoints have opposite signs or the span is larger than `f64::MAX`.
+fn lerp(low: f64, high: f64, u: f64) -> f64 {
+    if u <= 0.0 {
+        low
+    } else if u >= 1.0 {
+        high
+    } else {
+        low.mul_add(1.0 - u, high * u)
+    }
 }
 
 /// The centre of cell `index` of `count` equal cells: `(index + 0.5) / count`.
@@ -1117,6 +1147,27 @@ mod tests {
         assert_eq!(d.from_unit(0.5).unwrap(), f(2.0));
         assert_eq!(d.from_unit(0.0).unwrap(), f(-2.0));
         assert_eq!(d.from_unit(1.0).unwrap(), f(6.0));
+    }
+
+    #[test]
+    fn extreme_float_transforms_remain_finite() {
+        let d = Distribution::float(-f64::MAX, f64::MAX).unwrap();
+        for (value, expected) in [(-f64::MAX, 0.0), (0.0, 0.5), (f64::MAX, 1.0)] {
+            let unit = d.to_unit(&f(value)).unwrap();
+            assert!(unit.is_finite());
+            assert_eq!(unit, expected);
+        }
+        for unit in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let value = d.from_unit(unit).unwrap().as_f64().unwrap();
+            assert!(value.is_finite(), "unit {unit} produced {value}");
+            assert!((-f64::MAX..=f64::MAX).contains(&value));
+        }
+
+        let log = Distribution::float_log(1.0, f64::MAX).unwrap();
+        for unit in [0.0, 0.5, 1.0] {
+            let value = log.from_unit(unit).unwrap().as_f64().unwrap();
+            assert!(value.is_finite(), "unit {unit} produced {value}");
+        }
     }
 
     #[test]

@@ -8,19 +8,20 @@
 //! [`study::runtime`](crate::study) and is deliberately not public, so it can
 //! keep growing without touching the methods an objective calls.
 
-use crate::checkpoint::{
-    CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,
-};
+use crate::attrs::validate_user_attr_key;
+use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
 use crate::error::{Error, Result};
-use crate::pareto::constraint::{constraint_blob, constraint_scope};
+use crate::pareto::constraint::{CONSTRAINT_STATE, TrialConstraints};
 use crate::scheduler::Decision;
 use crate::seed::{Stream, seed_for};
-use crate::space::{Distribution, ParamValue, Scale};
-use crate::storage::StateBlob;
+use crate::space::{Assignment, Distribution, ParamValue, Scale};
+use crate::storage::trial_state::TrialStateSpec;
+use crate::storage::{FencedMutation, Scope, StateBlob};
 use crate::study::Budget;
 use crate::study::runtime::{FanContext, ForkRequest, TrialRuntime, sole_value};
 use crate::trial::TrialMeta;
 use core::ops::RangeInclusive;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// What an objective returns: one value per study direction.
@@ -220,6 +221,88 @@ impl<'a> TrialCtx<'a> {
         self.run.attempt
     }
 
+    /// The study that owns this operation.
+    #[cfg(feature = "system")]
+    pub(crate) const fn study_id(&self) -> crate::id::StudyId {
+        self.run.study
+    }
+
+    /// The ownership fence carried by a live context.
+    pub(crate) fn owner_token(&self) -> Result<crate::storage::TrialOwnerToken> {
+        self.run.owner_token()
+    }
+
+    /// Returns live mutation authority, omitting it for held-out replay.
+    #[cfg(feature = "system")]
+    pub(crate) fn owner_token_if_live(&self) -> Result<Option<crate::storage::TrialOwnerToken>> {
+        self.run.owner_token_if_live()
+    }
+
+    /// Returns the exact owner/epoch token for a durable scripted handoff.
+    ///
+    /// This is adapter plumbing, not an authorization bypass: every backend
+    /// validates the token again on each lifecycle operation.
+    #[doc(hidden)]
+    pub fn handoff_token(&self) -> Result<crate::storage::TrialOwnerToken> {
+        self.owner_token()
+    }
+
+    /// Applies one Study-owned mutation through this context's fence.
+    pub(crate) fn fenced_mutate(&self, mutation: FencedMutation) -> Result<()> {
+        self.run.fenced_mutate(mutation)
+    }
+
+    /// Prepares a replacement for one canonical trial side-resource.
+    pub(crate) fn prepare_trial_state<T>(
+        &self,
+        spec: TrialStateSpec,
+        value: &T,
+    ) -> Result<(Scope, StateBlob)>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        spec.prepare_write(self.run.storage, self.run.study, self.meta.id, value)
+    }
+
+    /// Stops independent lease renewal after pause or terminal commit.
+    pub(crate) fn stop_lease(&mut self) {
+        self.run.stop_lease();
+    }
+
+    /// Persists one aligned fan aggregate and applies the scheduler's decision
+    /// to the whole logical trial.
+    pub(crate) fn report_fan_aggregate(&mut self, step: u64, values: &[f64]) -> Result<()> {
+        self.run.fenced_mutate(FencedMutation::Report {
+            step,
+            values: values.to_vec(),
+        })?;
+        let decision = self
+            .run
+            .scheduler
+            .on_report(&self.run.view, &self.meta, step, values)
+            .unwrap_or(Decision::Continue);
+        self.apply_scheduler_decision(decision)
+    }
+
+    /// Records the effect of one scheduler decision on this live context.
+    fn apply_scheduler_decision(&mut self, decision: Decision) -> Result<()> {
+        match decision {
+            Decision::Continue => Ok(()),
+            Decision::Prune => {
+                self.run.pruned = true;
+                Err(Error::TrialPruned)
+            }
+            Decision::Pause => {
+                self.run.paused = true;
+                Err(Error::TrialPaused)
+            }
+            Decision::Fork { parent, mutation } => {
+                self.run.forks.push(ForkRequest { parent, mutation });
+                Ok(())
+            }
+        }
+    }
+
     /// `true` once a scheduler has answered
     /// [`Decision::Prune`] for this trial.
     ///
@@ -247,13 +330,25 @@ impl<'a> TrialCtx<'a> {
         self.run.paused
     }
 
-    /// Takes the [`Fork`](crate::scheduler::Decision::Fork) requests a scheduler
-    /// emitted during this trial's reports, leaving none behind.
+    /// Borrows buffered fork requests while terminal intent is being prepared.
+    pub(crate) fn forks(&self) -> &[ForkRequest] {
+        &self.run.forks
+    }
+
+    /// Returns the configuration this context can replay in full.
     ///
-    /// Study-loop internal: the loop drains these once the trial ends and
-    /// materializes each into a child trial.
-    pub(crate) fn take_forks(&mut self) -> Vec<ForkRequest> {
-        core::mem::take(&mut self.run.forks)
+    /// `params()` intentionally exposes only values the objective has already
+    /// resolved. Lifecycle recovery needs the stronger snapshot: ask-time
+    /// fixed and relative values may already be durable even when the
+    /// objective has not reached their `suggest` calls, while resolved values
+    /// include independent samples taken later. The merge order mirrors the
+    /// suggestion priority chain and is crate-private because it is recovery
+    /// plumbing rather than a user-facing view.
+    pub(crate) fn configuration_snapshot(&self) -> Assignment {
+        let mut configuration = self.run.fixed.clone();
+        configuration.merge_from(&self.run.relative);
+        configuration.merge_from(&self.run.resolved);
+        configuration
     }
 
     /// The trial's identity and precomputed sampler seed.
@@ -269,6 +364,32 @@ impl<'a> TrialCtx<'a> {
     #[must_use]
     pub const fn budget(&self) -> &Budget {
         self.budget
+    }
+
+    /// What this trial's `suggest_*` calls have resolved **so far**, by name.
+    ///
+    /// The objective's own view of its configuration mid-run — what a log line,
+    /// a checkpoint directory name or a `Trial.params` binding reads. It grows as
+    /// the objective suggests: a name it has not asked for yet is absent even
+    /// when a template fixed the value, because until it is suggested no
+    /// distribution has been attached to it and the trial has not decided it.
+    /// Every entry is exactly what a repeat `suggest` of that name would replay
+    /// (step 1 of the priority chain).
+    #[must_use]
+    pub const fn params(&self) -> &Assignment {
+        &self.run.resolved
+    }
+
+    /// The distribution `name` was suggested under in this trial, or `None` if
+    /// it has not been suggested.
+    ///
+    /// The companion of [`params`](TrialCtx::params), and not a convenience: a
+    /// categorical's [`ParamValue::Cat`] is an *index* into the choice set of the
+    /// distribution it was drawn from, so a reader that resolves a parameter back
+    /// to a value needs both halves.
+    #[must_use]
+    pub fn distribution(&self, name: &str) -> Option<&Distribution> {
+        self.run.recorded.get(name)
     }
 
     /// A seed for one of this trial's random streams.
@@ -355,6 +476,33 @@ impl<'a> TrialCtx<'a> {
         self.run.parent_step
     }
 
+    /// Inserts or replaces one JSON user attribute on this trial.
+    ///
+    /// Keys beginning with `atune:` are reserved for generated
+    /// interoperability metadata. Like other live-trial writes, this is
+    /// ownership-fenced and becomes visible in the next storage sync.
+    /// Read-only held-out replay leaves the finished source trial unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Conflict`] for a reserved key; otherwise any lifecycle/storage
+    /// error from the fenced mutation.
+    pub fn set_user_attr(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Result<()> {
+        let key = key.into();
+        validate_user_attr_key(&key)?;
+        if self.run.trial_is_immutable() {
+            return Ok(());
+        }
+        self.run.fenced_mutate(FencedMutation::SetUserAttr {
+            key,
+            value: value.into(),
+        })
+    }
+
     /// Records a checkpoint **reference** for this trial at `step`.
     ///
     /// atune stores the reference and never reads its bytes: `reference` is
@@ -367,7 +515,7 @@ impl<'a> TrialCtx<'a> {
     /// fork or resume starts from.
     ///
     /// It is kept as typed state
-    /// ([`Scope::Named`](crate::storage::Scope::Named), keyed by the trial), so
+    /// ([`Scope::Named`], keyed by the trial), so
     /// it survives a resume and is readable through
     /// [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints). A
     /// study that never calls this writes no checkpoint state.
@@ -392,16 +540,18 @@ impl<'a> TrialCtx<'a> {
         if self.run.trial_is_immutable() {
             return Ok(());
         }
-        let scope = checkpoint_scope(self.run.study, self.meta.id);
-        let mut checkpoints = match self.run.storage.get_state(scope.clone())? {
-            Some(blob) if blob.is(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION) => {
-                blob.decode()?
-            }
-            _ => TrialCheckpoints::default(),
-        };
+        let mut checkpoints = CHECKPOINT_STATE
+            .read(self.run.storage, self.run.study, self.meta.id)?
+            .unwrap_or_else(TrialCheckpoints::default);
         checkpoints.record(step, reference);
-        let blob = StateBlob::encode(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, &checkpoints)?;
-        self.run.storage.put_state(scope, blob)
+        let (scope, blob) = CHECKPOINT_STATE.prepare_write(
+            self.run.storage,
+            self.run.study,
+            self.meta.id,
+            &checkpoints,
+        )?;
+        self.run
+            .fenced_mutate(FencedMutation::PutState { scope, blob })
     }
 
     /// Records this trial's **constraint values** — the feasibility-first
@@ -423,7 +573,7 @@ impl<'a> TrialCtx<'a> {
     /// plain Pareto dominance and writes no constraint state at all.
     ///
     /// The values are kept as **typed state**
-    /// ([`Scope::Named`](crate::storage::Scope::Named), keyed by the trial —
+    /// ([`Scope::Named`], keyed by the trial —
     /// never an extra objective column and never a new storage operation, see
     /// [`pareto::constraint`](crate::pareto::constraint)), so they survive a
     /// resume, are readable through
@@ -509,18 +659,21 @@ impl<'a> TrialCtx<'a> {
         // componentwise worst as the trial's own vector.
         if let Some(fan) = self.run.fan.as_mut() {
             fan.constraints = Some(values.to_vec());
-            self.run
-                .constraints_recorded
-                .store(true, core::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
-        let scope = constraint_scope(self.run.study, self.meta.id);
+        let arity = u32::try_from(values.len()).map_err(|_| Error::OutOfRange {
+            param: "constraints".into(),
+            detail: "constraint vector has more than u32::MAX dimensions".into(),
+        })?;
+        let constraints = TrialConstraints::new(values.to_vec());
+        let (scope, blob) = CONSTRAINT_STATE.prepare_write(
+            self.run.storage,
+            self.run.study,
+            self.meta.id,
+            &constraints,
+        )?;
         self.run
-            .storage
-            .put_state(scope, constraint_blob(values.to_vec())?)?;
-        self.run
-            .constraints_recorded
-            .store(true, core::sync::atomic::Ordering::SeqCst);
+            .fenced_mutate(FencedMutation::PutConstraints { scope, blob, arity })?;
         Ok(())
     }
 
@@ -681,9 +834,11 @@ impl<'a> TrialCtx<'a> {
         // and must not write to that immutable record, so a read-only context
         // resolves the value without persisting it.
         if !already_persisted && !self.run.params_are_settled() {
-            self.run
-                .storage
-                .write_params(self.meta.id, &[(name.to_owned(), dist.clone(), value)])?;
+            self.run.fenced_mutate(FencedMutation::WriteParams(vec![(
+                name.to_owned(),
+                dist.clone(),
+                value,
+            )]))?;
         }
         self.run.resolved.insert(name, value);
         self.run.recorded.insert(name.to_owned(), dist.clone());
@@ -764,11 +919,11 @@ impl<'a> TrialCtx<'a> {
     /// Reports intermediate values at `step`.
     ///
     /// `step` counts the study's declared
-    /// [`ResourceUnit`](crate::study::ResourceUnit). Reporting also refreshes
-    /// the trial's heartbeat and gives the scheduler its decision point;
-    /// call [`should_stop`](TrialCtx::should_stop) right after to act on it —
-    /// or simply propagate this call's own error, which carries the same
-    /// signal.
+    /// [`ResourceUnit`](crate::study::ResourceUnit). A live trial renews its
+    /// lease independently of reporting; this call persists the report and
+    /// gives the scheduler its decision point. Call
+    /// [`should_stop`](TrialCtx::should_stop) right after to act on it — or
+    /// simply propagate this call's own error, which carries the same signal.
     ///
     /// # What the scheduler's answer does
     ///
@@ -811,9 +966,9 @@ impl<'a> TrialCtx<'a> {
         // runs, and writing `k` replicates' reports onto one trial (keyed by
         // step) would have them clobber each other. Capture per replicate
         // instead; the study loop stores them on the replicate's sub-result.
-        // The scheduler is not consulted here — there is no per-replicate pruning
-        // (`NopScheduler`, the only scheduler, would answer `Continue`
-        // anyway), so a fan replicate is never pruned mid-run.
+        // Once every replicate finishes, the loop verifies that their report
+        // steps and arities align, aggregates each step deterministically, and
+        // gives the scheduler one decision that applies to the whole fan.
         if let Some(fan) = self.run.fan.as_mut() {
             if let Some(slot) = fan.captured.iter_mut().find(|(seen, _)| *seen == step) {
                 slot.1 = values.to_vec();
@@ -823,10 +978,10 @@ impl<'a> TrialCtx<'a> {
             return Ok(());
         }
 
-        self.run.storage.report(self.meta.id, step, values)?;
-        self.run
-            .storage
-            .heartbeat(self.meta.id, self.run.clock.now_millis())?;
+        self.run.fenced_mutate(FencedMutation::Report {
+            step,
+            values: values.to_vec(),
+        })?;
 
         // A scheduler that cannot reach a decision does not stop the trial:
         // "the study loop treats an error as *no decision*, not as a trial
@@ -837,24 +992,7 @@ impl<'a> TrialCtx<'a> {
             .on_report(&self.run.view, &self.meta, step, values)
             .unwrap_or(Decision::Continue);
 
-        match decision {
-            Decision::Continue => Ok(()),
-            Decision::Prune => {
-                self.run.pruned = true;
-                Err(Error::TrialPruned)
-            }
-            Decision::Pause => {
-                self.run.paused = true;
-                Err(Error::TrialPaused)
-            }
-            Decision::Fork { parent, mutation } => {
-                // A fork does not stop the reporting trial: it is
-                // buffered and the study loop materializes a child of `parent`
-                // once this trial ends.
-                self.run.forks.push(ForkRequest { parent, mutation });
-                Ok(())
-            }
-        }
+        self.apply_scheduler_decision(decision)
     }
 
     /// Asks whether the trial should stop.

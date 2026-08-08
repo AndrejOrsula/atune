@@ -195,40 +195,6 @@ pub fn control_pb2() -> Result<Pb2> {
     Ok(tuned_pb2()?.with_gp_exploit(false))
 }
 
-/// The mean best-progress of PB2 over `seeds`, and the mean of its
-/// GP-off control arm — the two arms of the ablation over one sweep.
-///
-/// Returns `(gp_mean, control_mean, gp_wins)` where `gp_wins` is the number of
-/// seeds on which the GP arm strictly beat the control.
-///
-/// # Errors
-///
-/// Anything a run reports.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the seed count is tiny and exact in f64"
-)]
-pub fn ablation_means(
-    problem: &ScheduleProblem,
-    budget: u64,
-    seeds: u64,
-) -> Result<(f64, f64, u64)> {
-    let gp = tuned_pb2()?;
-    let control = control_pb2()?;
-    let (mut gp_sum, mut control_sum, mut gp_wins) = (0.0, 0.0, 0_u64);
-    for seed in 1..=seeds {
-        let g = run_pb2(problem, &gp, budget, seed)?.best_progress;
-        let c = run_pb2(problem, &control, budget, seed)?.best_progress;
-        gp_sum += g;
-        control_sum += c;
-        if g > c {
-            gp_wins += 1;
-        }
-    }
-    let n = seeds.max(1) as f64;
-    Ok((gp_sum / n, control_sum / n, gp_wins))
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

@@ -1,84 +1,107 @@
-//! `atune ask` and `atune tell` — the scripted handshake half.
+//! `atune ask` and `atune tell` — the recoverable scripted handshake.
 //!
-//! No daemon and no RPC: the journal file *is* the coordination point
-//! `ask` samples one parameter for a
-//! trial and prints its value on stdout, so a shell can capture it
-//! (`lr=$(atune ask lr 'loguniform(1e-4,1e-1)')`); `tell` records that trial's
-//! objective.
+//! The journal remains the coordination point, but a trial id is no longer
+//! treated as authority to mutate a running record. A standalone `ask` writes
+//! an atomic sibling session containing the storage, study, trial, worker,
+//! owner epoch, and sampler identity before its
+//! [`TrialCtx`](atune::objective::TrialCtx) is released.
+//! `tell` reconstructs that exact operation and uses Study's durable
+//! finalization outbox, so a process failure can be replayed safely.
 //!
-//! # How `tell` finds its trial
-//!
-//! The trial is resolved in this order:
-//!
-//! 1. the `ATUNE_TRIAL` environment variable, the documented handshake — set by
-//!    `atune run` on every child, or exported by a script itself;
-//! 2. otherwise a **session pointer** a prior `ask` left next to the journal
-//!    (`study.jsonl.session`), so the bare two-line flow above works with no
-//!    environment plumbing.
-//!
-//! `ATUNE_TRIAL` always wins, so a `run` child (or an explicit export) overrides
-//! the pointer. A single shared pointer per study file is a single-worker
-//! convenience; concurrent scripted workers should each set a distinct
-//! `ATUNE_TRIAL` (or use `atune run`), exactly as the journal asks distinct
-//! workers to carry distinct ids.
-//!
-//! # Why this is not `Study::tell`
-//!
-//! [`Study::ask`](atune::study::Study::ask)/[`tell`](atune::study::Study::tell)
-//! exchange an in-process `TrialCtx`, which cannot cross the boundary between
-//! two separate CLI invocations. `ask`'s *create* path therefore still goes
-//! through `Study::ask` (which owns trial creation, the seed, and the
-//! `Waiting -> Running` transition), and only the two operations that genuinely
-//! need a live context are done against the [`Storage`] trait directly: sampling
-//! one extra parameter for an already-running trial (`sample_independent` +
-//! `write_params`) and completing a trial (`set_values` + `try_transition`).
-//! This does not run a sampler's `after_trial` or a scheduler's `on_trial_end`
-//! callback — inert for the stateless TPE and the no-op scheduler, and noted
-//! here rather than hidden.
-use atune::id::TrialId;
+//! A child launched by `atune run` receives the same identity in
+//! `ATUNE_STUDY`, `ATUNE_TRIAL`, `ATUNE_TRIAL_WORKER`,
+//! `ATUNE_TRIAL_EPOCH`, and `ATUNE_SAMPLER`. Partial handoffs fail loudly;
+//! `ATUNE_TRIAL` alone never falls back to raw storage writes.
+use atune::atune_core::scheduler::ScriptedSchedulerCapability;
+use atune::atune_core::storage::{
+    FencedMutation, FencedMutationRequest, RenewRequest, TerminalOutcome, TrialLifecycleStorage,
+    TrialOwnerToken,
+};
+use atune::exec::{ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_WORKER};
+use atune::id::{StudyId, TrialId, WorkerId};
+use atune::sampler::Sampler;
 use atune::space::{Distribution, dsl};
 use atune::storage::{JournalStorage, Storage};
-use atune::study::{Study, StudyConfig};
+use atune::study::{Study, StudyConfig, StudyCreateOutcome, StudyLocator};
 use atune::trial::TrialState;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cli::{AskArgs, TellArgs};
+use crate::cli::{AskArgs, SamplerKind, TellArgs};
 use crate::common::{
-    self, CliError, CliResult, STUDY_ID, build_sampler, direction, open_journal, read_session,
-    resolve_study_path, study_exists, study_name,
+    self, CliError, CliResult, ENV_SAMPLER, ScriptSession, build_sampler,
+    canonical_storage_identity, direction, locate_study, open_journal, parse_sampler_kind,
+    read_session, resolve_study_path, study_name,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSource {
+    Pointer,
+    Environment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSession {
+    identity: ScriptSession,
+    source: SessionSource,
+}
 
 /// Runs `atune ask`: sample one parameter and print its value.
 ///
 /// # Errors
 ///
-/// [`CliError::Usage`] if no study is given or a joined trial is not running;
-/// [`CliError::Atune`] for a bad DSL spec, a storage fault, or a sampler fault.
+/// [`CliError::Usage`] for an incomplete/stale handoff or unsupported sampler;
+/// [`CliError::Atune`] for DSL, lifecycle, storage, or sampler failures.
 pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     let path = resolve_study_path(args.study.clone())?;
     let dist = dsl::parse(&args.spec)?;
-
     let storage = open_journal(&path)?;
-    let sampler = build_sampler(args.sampler, None)?;
+    let pending = resolve_session_identity(&path)?;
+    let sampler_kind = pending
+        .as_ref()
+        .map_or(args.sampler, |pending| pending.identity.sampler);
+    let sampler = build_sampler(sampler_kind, None)?;
+    reject_stateful_script_sampler(&sampler)?;
 
-    let study = if study_exists(&storage)? {
+    let existing_id = locate_study(&storage)?;
+    if pending.is_some() && existing_id.is_none() {
+        return Err(CliError::usage(
+            "scripted handoff names a study that does not exist in this journal",
+        ));
+    }
+    if let Some(id) = existing_id {
+        require_scripted_scheduler(&storage.study_config(id)?)?;
+    }
+    let study = if let Some(id) = existing_id {
         Study::builder()
             .storage(storage.clone())
             .sampler(Arc::clone(&sampler))
-            .load(STUDY_ID)?
+            .load(id)?
     } else {
         let cfg = StudyConfig::new(study_name(&path, args.study_name.as_deref()))
             .with_seed(args.seed)
-            .with_directions([direction(args.maximize)])?;
+            .with_directions([direction(args.maximize)])?
+            .with_scheduler_capability(ScriptedSchedulerCapability::Nop);
+        let id = match StudyLocator::new(&*storage).create_if_empty(cfg)? {
+            StudyCreateOutcome::Created(id) => id,
+            StudyCreateOutcome::Occupied => {
+                return Err(CliError::usage(
+                    "another process created the study while this ask was starting; rerun to join it",
+                ));
+            }
+        };
         Study::builder()
             .storage(storage.clone())
             .sampler(Arc::clone(&sampler))
-            .create(cfg)?
+            .load(id)?
     };
+    require_scripted_scheduler(study.config())?;
+    study.recover_finalizations()?;
 
-    let value_text = match resolve_ask_target(&path, &storage) {
-        Some(trial) => join_and_sample(&storage, &sampler, &study, trial, &args.name, &dist)?,
-        None => create_and_sample(&study, &path, &args.name, &dist)?,
+    let value_text = match resolve_ask_target(&study, &path, &storage, pending)? {
+        Some(session) => join_and_sample(&storage, &sampler, &study, &session, &args.name, &dist)?,
+        None => create_and_sample(&study, sampler_kind, &path, &args.name, &dist)?,
     };
 
     // Only the value on stdout — a shell captures exactly this and nothing else.
@@ -86,46 +109,58 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     Ok(())
 }
 
-/// The trial an `ask` should join, or `None` to create a fresh one.
-///
-/// `ATUNE_TRIAL` names a trial explicitly; failing that, a still-running trial
-/// left by a prior `ask` is joined so a multi-parameter scripted trial samples
-/// each parameter onto one trial. A stale pointer (finished or missing trial) is
-/// ignored, and a new trial is created instead.
-fn resolve_ask_target(path: &std::path::Path, storage: &JournalStorage) -> Option<TrialId> {
-    if let Some(trial) = env_trial() {
-        return Some(trial);
+/// Resolves and validates a joined operation after Study recovery has run.
+fn resolve_ask_target(
+    study: &Study,
+    path: &Path,
+    storage: &JournalStorage,
+    pending: Option<PendingSession>,
+) -> CliResult<Option<ScriptSession>> {
+    let Some(pending) = pending else {
+        return Ok(None);
+    };
+    let session = pending.identity;
+    validate_study_identity(study, &session)?;
+    let frozen = storage.get_trial(session.trial)?;
+    if frozen.study != session.study {
+        return Err(CliError::usage(format!(
+            "session trial#{} belongs to {}, not {}",
+            session.trial.get(),
+            frozen.study,
+            session.study
+        )));
     }
-    let pointed = read_session(path)?;
-    match storage.get_trial(pointed) {
-        Ok(trial) if trial.state == TrialState::Running => Some(pointed),
-        _ => None,
+    match frozen.state {
+        TrialState::Running => {
+            validate_live_owner(storage, &session)?;
+            Ok(Some(session))
+        }
+        state if state.is_finished() && pending.source == SessionSource::Pointer => {
+            // A prior tell may have committed and crashed before pointer cleanup.
+            // Study recovery above has finished its outbox, so this stale local
+            // convenience pointer can now be retired before starting new work.
+            common::clear_session(path);
+            Ok(None)
+        }
+        state => Err(CliError::usage(format!(
+            "trial#{} is {state:?}, not the running operation named by the handoff",
+            session.trial.get()
+        ))),
     }
 }
 
-/// Samples `name` onto an existing running trial and returns its rendered value.
-///
-/// A parameter already recorded on the trial is replayed (not resampled), which
-/// is the same rule `Study::ask`'s suggest chain follows.
+/// Samples onto an existing owner-fenced running trial.
 fn join_and_sample(
     storage: &JournalStorage,
-    sampler: &Arc<dyn atune::sampler::Sampler>,
+    sampler: &Arc<dyn Sampler>,
     study: &Study,
-    trial: TrialId,
+    session: &ScriptSession,
     name: &str,
     dist: &Distribution,
 ) -> CliResult<String> {
-    let frozen = storage.get_trial(trial)?;
-    if frozen.state != TrialState::Running {
-        return Err(CliError::usage(format!(
-            "trial#{} is {:?}, not running; nothing to sample a parameter for",
-            trial.get(),
-            frozen.state
-        )));
-    }
-
+    renew_session(storage, session)?;
+    let frozen = storage.get_trial(session.trial)?;
     if let Some(existing) = frozen.params.get(name) {
-        // Replay: the value already recorded, rendered with its distribution.
         return Ok(common::render_value(
             frozen.distributions.get(name),
             existing,
@@ -135,91 +170,303 @@ fn join_and_sample(
     let view = study.view()?;
     let meta = frozen.meta(study.config().seed());
     let value = sampler.sample_independent(&view, &meta, name, dist)?;
-    storage.write_params(trial, &[(name.to_owned(), dist.clone(), value)])?;
+    reject_stateful_script_sampler(sampler)?;
+    lifecycle(storage)?.fenced_mutate(FencedMutationRequest::new(
+        session.token(),
+        FencedMutation::WriteParams(vec![(name.to_owned(), dist.clone(), value)]),
+    ))?;
     Ok(common::render_value(Some(dist), &value))
 }
 
-/// Creates a fresh trial through `Study::ask`, samples `name`, and points the
-/// session pointer at the trial so the matching `tell` finds it.
+/// Creates and durably hands off a fresh scripted operation.
 fn create_and_sample(
     study: &Study,
-    path: &std::path::Path,
+    sampler_kind: SamplerKind,
+    path: &Path,
     name: &str,
     dist: &Distribution,
 ) -> CliResult<String> {
     let mut ctx = study
         .ask()?
         .ok_or_else(|| CliError::usage("could not create a trial for this study"))?;
+
+    // The claim is now followed immediately by a complete, durable handoff.
+    // Everything before this point can safely return without an addressable
+    // trial; everything after it either terminalizes or leaves this pointer
+    // available for a later `ask`/`tell` retry.
+    let token = match handoff_token(&ctx) {
+        Ok(token) => token,
+        Err(error) => {
+            retire_failed_handoff(study, &mut ctx, &error)?;
+            return Err(error);
+        }
+    };
+    let storage = match canonical_storage_identity(path) {
+        Ok(identity) => identity,
+        Err(error) => {
+            retire_failed_handoff(study, &mut ctx, &error)?;
+            return Err(error);
+        }
+    };
+    let session = ScriptSession {
+        storage,
+        study: study.id(),
+        trial: token.trial_id(),
+        worker: token.worker(),
+        epoch: token.epoch(),
+        sampler: sampler_kind,
+    };
+    if let Err(error) = common::write_session(path, &session) {
+        retire_failed_handoff(study, &mut ctx, &error)?;
+        return Err(error);
+    }
+
+    // The pointer is intentionally published before `suggest`: a sampler or
+    // distribution fault can now be retried by joining this exact owner.
     let value = ctx.suggest(name, dist)?;
-    let trial = ctx.meta().id;
-    // Dropping the context leaves the trial `Running` in storage; the next
-    // `ask` or `tell` for this session picks it up through the pointer.
+    // The context is released only after the complete identity is fsync'd and
+    // atomically renamed into place.
     drop(ctx);
-    common::write_session(path, trial)?;
     Ok(common::render_value(Some(dist), &value))
 }
 
-/// Runs `atune tell`: complete the current trial with its objective value(s).
+/// Obtains the owner token at the claim boundary.
+fn handoff_token(ctx: &atune::objective::TrialCtx<'_>) -> CliResult<TrialOwnerToken> {
+    if std::env::var_os("ATUNE_HANDOFF_TOKEN_FAIL").is_some() {
+        return Err(CliError::Atune(atune::Error::Storage(
+            "injected scripted-handoff token failure".into(),
+        )));
+    }
+    Ok(ctx.handoff_token()?)
+}
+
+/// Makes a failed pointer handoff diagnosable instead of leaving Running work.
+fn retire_failed_handoff(
+    study: &Study,
+    ctx: &mut atune::objective::TrialCtx<'_>,
+    cause: &CliError,
+) -> CliResult<()> {
+    study.tell_failed_recoverable(ctx, &format!("scripted handoff failed: {cause}"))?;
+    Ok(())
+}
+
+/// Runs `atune tell` through the same terminal outbox as normal Study work.
 ///
 /// # Errors
 ///
-/// [`CliError::Usage`] if no study or current trial is resolvable, or the value
-/// count does not match the study's directions; [`CliError::Atune`] on a storage
-/// fault or if the trial is not running.
+/// [`CliError::Usage`] if no exact operation is available or objective arity
+/// differs; [`CliError::Atune`] for lifecycle, callback, or storage failures.
 pub(crate) fn tell(args: &TellArgs) -> CliResult<()> {
     let path = resolve_study_path(args.study.clone())?;
     let storage = open_journal(&path)?;
-
-    let trial = env_trial().or_else(|| read_session(&path)).ok_or_else(|| {
+    let pending = resolve_session_identity(&path)?.ok_or_else(|| {
         CliError::usage(
-            "no current trial: run `atune ask` first, or set ATUNE_TRIAL to a running trial",
+            "no current trial: run `atune ask` first or inherit its complete owner handoff",
         )
     })?;
+    let session = pending.identity;
+    require_scripted_scheduler(&storage.study_config(session.study)?)?;
+    let sampler = build_sampler(session.sampler, None)?;
+    reject_stateful_script_sampler(&sampler)?;
+    let study = Study::builder()
+        .storage(storage.clone())
+        .sampler(sampler)
+        .load(session.study)?;
+    study.recover_finalizations()?;
+    validate_study_identity(&study, &session)?;
 
-    let frozen = storage.get_trial(trial)?;
-    if frozen.state != TrialState::Running {
-        return Err(CliError::usage(format!(
-            "trial#{} is {:?}, not running; there is nothing to tell",
-            trial.get(),
-            frozen.state
-        )));
-    }
-
-    let expected = storage.study_config(STUDY_ID)?.directions().len();
+    let expected = study.config().directions().len();
     if args.values.len() != expected {
         return Err(CliError::usage(format!(
             "this study has {expected} objective(s); `tell` got {} value(s)",
             args.values.len()
         )));
     }
-
-    // Values first, then the transition: a finished trial is immutable, so the
-    // value has to be durable before the state changes (the order `Study::tell`
-    // uses). A lost transition means another worker finished this trial.
-    storage.set_values(trial, &args.values)?;
-    if !storage.try_transition(trial, TrialState::Running, TrialState::Complete)? {
+    let outcome = TerminalOutcome::Complete(args.values.clone());
+    let frozen = storage.get_trial(session.trial)?;
+    if frozen.study != session.study {
         return Err(CliError::usage(format!(
-            "trial#{} is no longer running; another worker finished it",
-            trial.get()
+            "session trial#{} belongs to {}, not {}",
+            session.trial.get(),
+            frozen.study,
+            session.study
         )));
     }
+    match frozen.state {
+        TrialState::Running => renew_session(&storage, &session)?,
+        state if state.is_finished() => {
+            // Idempotent retry after terminal commit but before pointer removal.
+            // `finalize_owned` below validates the durable epoch/outcome record.
+        }
+        state => {
+            return Err(CliError::usage(format!(
+                "trial#{} is {state:?}, not running; there is nothing to tell",
+                session.trial.get()
+            )));
+        }
+    }
+    study.finalize_owned(session.token(), outcome)?;
 
-    common::clear_session(&path);
+    if pending.source == SessionSource::Pointer {
+        common::clear_session(&path);
+    }
     let rendered: Vec<String> = args.values.iter().map(ToString::to_string).collect();
     eprintln!(
         "atune tell: trial#{} = {}",
-        trial.get(),
+        session.trial.get(),
         rendered.join(", ")
     );
     Ok(())
 }
 
-/// The trial named by `ATUNE_TRIAL`, if it is set and numeric.
-fn env_trial() -> Option<TrialId> {
-    std::env::var("ATUNE_TRIAL")
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(TrialId::new)
+fn validate_study_identity(study: &Study, session: &ScriptSession) -> CliResult<()> {
+    if session.study != study.id() {
+        return Err(CliError::usage(format!(
+            "session belongs to {}, not {}",
+            session.study,
+            study.id()
+        )));
+    }
+    Ok(())
+}
+
+fn lifecycle(storage: &JournalStorage) -> CliResult<&dyn TrialLifecycleStorage> {
+    storage.trial_lifecycle().ok_or_else(|| {
+        atune::Error::Unsupported("scripted operation requires trial lifecycle support".into())
+            .into()
+    })
+}
+
+fn validate_live_owner(storage: &JournalStorage, session: &ScriptSession) -> CliResult<()> {
+    let observed = lifecycle(storage)?.observe(session.trial)?;
+    if observed.state() != TrialState::Running
+        || observed.owner() != Some(session.worker)
+        || observed.epoch() != session.epoch
+    {
+        return Err(CliError::usage(format!(
+            "scripted handoff for trial#{} no longer owns worker {} epoch {}",
+            session.trial.get(),
+            session.worker,
+            session.epoch
+        )));
+    }
+    Ok(())
+}
+
+fn renew_session(storage: &JournalStorage, session: &ScriptSession) -> CliResult<()> {
+    validate_live_owner(storage, session)?;
+    lifecycle(storage)?.renew(RenewRequest::new(session.token(), now_millis()))?;
+    Ok(())
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// CLI samplers are deliberately the stateless Random/TPE/QMC set. Refuse a
+/// future stateful addition until its state can be atomically coupled to each
+/// cross-process parameter write instead of silently losing it.
+fn reject_stateful_script_sampler(sampler: &Arc<dyn Sampler>) -> CliResult<()> {
+    if sampler.state()?.is_some() {
+        return Err(CliError::usage(
+            "scripted ask/tell does not support stateful samplers; use `atune run`",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a study whose scheduler is not exactly the built-in no-op scheduler
+/// that scripted `ask`/`tell` can reconstruct.
+fn require_scripted_scheduler(config: &StudyConfig) -> CliResult<()> {
+    match config.scheduler_capability() {
+        Some(ScriptedSchedulerCapability::Nop) => Ok(()),
+        Some(ScriptedSchedulerCapability::Unsupported) => Err(CliError::usage(
+            "scripted ask/tell cannot reconstruct this study's pruning/stateful/custom scheduler",
+        )),
+        None => Err(CliError::usage(
+            "scripted ask/tell refuses a legacy or ambiguous study without a scheduler capability marker",
+        )),
+    }
+}
+
+/// Reads a complete subprocess handoff when any identity environment variable
+/// is present; otherwise reads the standalone atomic pointer.
+fn resolve_session_identity(path: &Path) -> CliResult<Option<PendingSession>> {
+    let names = [
+        ENV_STUDY,
+        ENV_TRIAL,
+        ENV_TRIAL_WORKER,
+        ENV_TRIAL_EPOCH,
+        ENV_SAMPLER,
+    ];
+    let values = names.map(read_env);
+    let mut parsed = Vec::with_capacity(names.len());
+    for value in values {
+        parsed.push(value?);
+    }
+    if parsed.iter().all(Option::is_none) {
+        return Ok(read_session(path)?.map(|identity| PendingSession {
+            identity,
+            source: SessionSource::Pointer,
+        }));
+    }
+    let required = |index: usize| -> CliResult<&str> {
+        parsed[index].as_deref().ok_or_else(|| {
+            CliError::usage(format!(
+                "incomplete scripted handoff: `{}` is missing",
+                names[index]
+            ))
+        })
+    };
+    let identity = ScriptSession {
+        storage: canonical_storage_identity(path)?,
+        study: StudyId::new(parse_env_u64(ENV_STUDY, required(0)?)?),
+        trial: TrialId::new(parse_env_u64(ENV_TRIAL, required(1)?)?),
+        worker: WorkerId::new(parse_env_u64(ENV_TRIAL_WORKER, required(2)?)?),
+        epoch: parse_env_u64(ENV_TRIAL_EPOCH, required(3)?)?,
+        sampler: parse_sampler_kind(required(4)?)?,
+    };
+    Ok(Some(PendingSession {
+        identity,
+        source: SessionSource::Environment,
+    }))
+}
+
+fn read_env(name: &str) -> CliResult<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(CliError::usage(format!("`{name}` is not valid Unicode")))
+        }
+    }
+}
+
+fn parse_env_u64(name: &str, value: &str) -> CliResult<u64> {
+    value.trim().parse::<u64>().map_err(|_| {
+        CliError::usage(format!(
+            "`{name}` must be an unsigned integer, got {value:?}"
+        ))
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests may panic on invalid built-in configuration"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_scripted_sampler_is_stateless() {
+        for kind in [SamplerKind::Random, SamplerKind::Tpe, SamplerKind::Qmc] {
+            let sampler = build_sampler(kind, None).unwrap();
+            reject_stateful_script_sampler(&sampler).unwrap();
+        }
+    }
 }

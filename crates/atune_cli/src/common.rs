@@ -6,23 +6,20 @@
 //! rendering, and the scripted-handshake session pointer — and nothing else.
 
 use atune::error::Error as AtuneError;
-use atune::id::{StudyId, TrialId};
+use atune::id::{StudyId, TrialId, WorkerId};
 use atune::sampler::{Grid, Qmc, Random, Sampler, Tpe};
 use atune::space::{Distribution, ParamValue, SpaceSchema, dsl};
-use atune::storage::{JournalStorage, Storage};
-use atune::study::{Direction, Study};
+use atune::storage::JournalStorage;
+use atune::study::{Direction, Study, StudyLoadOutcome, StudyLocator};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cli::SamplerKind;
 
-/// The study a journal file holds, by the CLI's one-study-per-file convention.
-///
-/// A `--study s.atj` names a file, and that file carries exactly one study —
-/// the first (and only) one created in it, which the storage layer always
-/// numbers `study#0`. Every subcommand that opens an existing study loads this
-/// id; the first `run`/`ask` to reach an empty file creates it.
-pub(crate) const STUDY_ID: StudyId = StudyId::new(0);
+/// Sampler identity inherited by a scripted child of `atune run`.
+pub(crate) const ENV_SAMPLER: &str = "ATUNE_SAMPLER";
 
 /// Everything a subcommand can fail with.
 ///
@@ -163,10 +160,10 @@ pub(crate) fn load_study_read_only(path: &Path) -> CliResult<Study> {
         return Err(no_study_yet(path));
     }
     let storage = open_journal_read_only(path)?;
-    if !study_exists(&storage)? {
+    let Some(study_id) = locate_study(&storage)? else {
         return Err(no_study_yet(path));
-    }
-    Ok(Study::builder().storage(storage).load(STUDY_ID)?)
+    };
+    Ok(Study::builder().storage(storage).load(study_id)?)
 }
 
 /// The "no study yet" usage error a viewer reports for an absent or empty file.
@@ -177,16 +174,18 @@ fn no_study_yet(path: &Path) -> CliError {
     ))
 }
 
-/// Whether the journal already holds the study.
+/// Locates the journal's only study through the catalog capability.
 ///
 /// # Errors
-///
-/// [`CliError::Atune`] on a backend fault other than "not found".
-pub(crate) fn study_exists(storage: &JournalStorage) -> CliResult<bool> {
-    match storage.study_config(STUDY_ID) {
-        Ok(_) => Ok(true),
-        Err(AtuneError::NotFound(_)) => Ok(false),
-        Err(err) => Err(err.into()),
+/// [`CliError::Usage`] if a journal violates the CLI's one-study policy;
+/// [`CliError::Atune`] on a catalog/backend fault.
+pub(crate) fn locate_study(storage: &JournalStorage) -> CliResult<Option<StudyId>> {
+    match StudyLocator::new(storage).find_only()? {
+        StudyLoadOutcome::Loaded(id) => Ok(Some(id)),
+        StudyLoadOutcome::NotFound => Ok(None),
+        StudyLoadOutcome::Conflict => Err(CliError::usage(
+            "the storage contains multiple studies; the CLI requires exactly one and will not guess an id",
+        )),
     }
 }
 
@@ -299,6 +298,43 @@ pub(crate) fn resolve_study_path(explicit: Option<PathBuf>) -> CliResult<PathBuf
 
 // --------------------------------------------------------------- session pointer
 
+/// Version of the durable scripted-operation session record.
+const SESSION_VERSION: u64 = 1;
+
+/// Makes same-process temporary names unique without ambient randomness.
+static SESSION_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Durable identity needed to continue one cross-process scripted operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScriptSession {
+    pub(crate) storage: String,
+    pub(crate) study: StudyId,
+    pub(crate) trial: TrialId,
+    pub(crate) worker: WorkerId,
+    pub(crate) epoch: u64,
+    pub(crate) sampler: SamplerKind,
+}
+
+impl ScriptSession {
+    /// Reconstructs the opaque owner token; the backend revalidates every part.
+    pub(crate) const fn token(&self) -> atune::storage::TrialOwnerToken {
+        atune::storage::TrialOwnerToken::from_parts(self.trial, self.worker, self.epoch)
+    }
+}
+
+/// Parses the stable CLI sampler name stored in sessions and child handoffs.
+pub(crate) fn parse_sampler_kind(value: &str) -> CliResult<SamplerKind> {
+    match value {
+        "random" => Ok(SamplerKind::Random),
+        "tpe" => Ok(SamplerKind::Tpe),
+        "qmc" => Ok(SamplerKind::Qmc),
+        "grid" => Ok(SamplerKind::Grid),
+        other => Err(CliError::usage(format!(
+            "unsupported session sampler {other:?}"
+        ))),
+    }
+}
+
 /// The scripted-handshake pointer file for a study.
 ///
 /// `study.jsonl` + `.session` = `study.jsonl.session`, a sibling of the journal
@@ -311,11 +347,58 @@ fn session_path(study: &Path) -> PathBuf {
 
 /// Reads the current-trial pointer, if a prior `ask` left one.
 ///
-/// A missing or unparseable pointer is simply "no current trial" — never an
-/// error, because a stale pointer must not wedge the next command.
-pub(crate) fn read_session(study: &Path) -> Option<TrialId> {
-    let text = std::fs::read_to_string(session_path(study)).ok()?;
-    text.trim().parse::<u64>().ok().map(TrialId::new)
+/// A missing file is no current operation. Malformed/torn content fails loudly
+/// so a new ask cannot strand the record it used to identify.
+pub(crate) fn read_session(study: &Path) -> CliResult<Option<ScriptSession>> {
+    let text = match std::fs::read_to_string(session_path(study)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let value: serde_json::Value = serde_json::from_str(&text)?;
+    let field = |name: &str| {
+        value
+            .get(name)
+            .ok_or_else(|| CliError::usage(format!("session record is missing `{name}`")))
+    };
+    let version = field("version")?
+        .as_u64()
+        .ok_or_else(|| CliError::usage("session record `version` is not an unsigned integer"))?;
+    if version != SESSION_VERSION {
+        return Err(CliError::usage(format!(
+            "unsupported session record version {version}; expected {SESSION_VERSION}"
+        )));
+    }
+    let number = |name: &str| -> CliResult<u64> {
+        field(name)?.as_u64().ok_or_else(|| {
+            CliError::usage(format!(
+                "session record `{name}` is not an unsigned integer"
+            ))
+        })
+    };
+    let storage = field("storage")?
+        .as_str()
+        .ok_or_else(|| CliError::usage("session record `storage` is not a string"))?
+        .to_owned();
+    let sampler = parse_sampler_kind(
+        field("sampler")?
+            .as_str()
+            .ok_or_else(|| CliError::usage("session record `sampler` is not a string"))?,
+    )?;
+    let session = ScriptSession {
+        storage,
+        study: StudyId::new(number("study")?),
+        trial: TrialId::new(number("trial")?),
+        worker: WorkerId::new(number("worker")?),
+        epoch: number("epoch")?,
+        sampler,
+    };
+    if session.storage != canonical_storage_identity(study)? {
+        return Err(CliError::usage(
+            "session record belongs to a different journal path",
+        ));
+    }
+    Ok(Some(session))
 }
 
 /// Records the trial a scripted `ask` just created, for the matching `tell`.
@@ -323,14 +406,72 @@ pub(crate) fn read_session(study: &Path) -> Option<TrialId> {
 /// # Errors
 ///
 /// [`CliError::Io`] if the pointer file cannot be written.
-pub(crate) fn write_session(study: &Path, trial: TrialId) -> CliResult<()> {
-    std::fs::write(session_path(study), trial.get().to_string())?;
+pub(crate) fn write_session(study: &Path, session: &ScriptSession) -> CliResult<()> {
+    if session.storage != canonical_storage_identity(study)? {
+        return Err(CliError::usage(
+            "refusing to write a session for a different journal path",
+        ));
+    }
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "version": SESSION_VERSION,
+        "storage": session.storage,
+        "study": session.study.get(),
+        "trial": session.trial.get(),
+        "worker": session.worker.get(),
+        "epoch": session.epoch,
+        "sampler": session.sampler.to_string(),
+    }))?;
+    let target = session_path(study);
+    let suffix = SESSION_TEMP_ID.fetch_add(1, Ordering::SeqCst);
+    let temp = target.with_file_name(format!(
+        "{}.tmp-{}-{suffix}",
+        target
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("atune.session"),
+        std::process::id()
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        if std::env::var_os("ATUNE_SESSION_WRITE_FAIL").is_some() {
+            return Err(std::io::Error::other(
+                "injected scripted-session publish failure",
+            ));
+        }
+        std::fs::rename(&temp, &target)?;
+        std::fs::File::open(parent_directory(&target))?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Directory whose entry must be synced after publishing `path`.
+///
+/// [`Path::parent`] represents the parent of a bare relative name as the empty
+/// path. Opening that value fails with `ENOENT`; the actual directory is `.`.
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Clears the current-trial pointer (best effort — a stale pointer is harmless).
 pub(crate) fn clear_session(study: &Path) {
     let _ = std::fs::remove_file(session_path(study));
+}
+
+/// Stable journal identity recorded in the scripted session.
+pub(crate) fn canonical_storage_identity(study: &Path) -> CliResult<String> {
+    Ok(std::fs::canonicalize(study)?.display().to_string())
 }
 
 #[cfg(test)]
@@ -358,6 +499,18 @@ mod tests {
         assert!(
             non_journal_read_target(Path::new("does_not_exist.atj")).is_none(),
             "a missing journal path is not diverted (nothing to sniff)"
+        );
+    }
+
+    #[test]
+    fn a_bare_session_filename_syncs_the_current_directory() {
+        assert_eq!(
+            parent_directory(Path::new("study.atj.session")),
+            Path::new(".")
+        );
+        assert_eq!(
+            parent_directory(Path::new("runs/study.atj.session")),
+            Path::new("runs")
         );
     }
 }

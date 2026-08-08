@@ -42,7 +42,7 @@
 //! Every produced value goes through [`Distribution::from_unit`], so it is
 //! always in its declared support, for every kind including log-scaled and
 //! stepped.
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::sampler::Random;
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::StudyView;
@@ -54,6 +54,14 @@ const BITS: usize = 32;
 
 /// `2^32`, the denominator turning a 32-bit Sobol integer into `[0, 1)`.
 const SCALE: f64 = 4_294_967_296.0;
+
+/// How many distinct points the sequence has: `2^BITS`.
+///
+/// The Gray-code evaluation only consults the low 32 bits of the index, so point
+/// `2^32` *is* point `0`. That is a property of the construction, not a bug to
+/// fix by widening — but handing it out as a fresh low-discrepancy point would
+/// be, so the sampler stops at the budget instead.
+pub const SOBOL_POINTS: u64 = 1 << BITS;
 
 /// A primitive polynomial and its initial direction integers, for one Sobol
 /// dimension beyond the first.
@@ -223,7 +231,9 @@ impl super::Sampler for Qmc {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a declared
-    /// distribution is malformed.
+    /// distribution is malformed;
+    /// [`Error::Sampler`](crate::error::Error::Sampler) once the trial number
+    /// leaves the sequence's [`SOBOL_POINTS`] budget.
     fn sample_relative(
         &self,
         _study: &StudyView,
@@ -238,6 +248,15 @@ impl super::Sampler for Qmc {
         sorted.sort_by(|a, b| a.0.cmp(b.0));
 
         let index = trial.number.get();
+        if index >= SOBOL_POINTS {
+            // The direction numbers are 32 bits wide, so index 2^32 is point 0
+            // again. Silently restarting the sequence would hand a "low
+            // discrepancy" guarantee to a set of duplicated points.
+            return Err(Error::Sampler(format!(
+                "qmc: trial number {index} is past the {SOBOL_POINTS}-point Sobol budget; the \
+                 sequence would repeat rather than fill"
+            )));
+        }
         let mut params = Assignment::new();
         for (dim, (name, dist)) in sorted.into_iter().enumerate() {
             params.insert(name, Self::value(trial, index, dim, name, dist)?);
@@ -372,6 +391,7 @@ fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
 )]
 mod tests {
     use super::{Qmc, SOBOL_DIMENSIONS, sobol_coordinate};
+    use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::{Random, Sampler};
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
@@ -386,6 +406,27 @@ mod tests {
 
     fn meta(number: u64) -> TrialMeta {
         TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), 42)
+    }
+
+    /// Point `2^32` is point `0` again, so handing it out would present a
+    /// duplicate as a fresh low-discrepancy draw. The budget is a loud stop.
+    #[test]
+    fn a_trial_past_the_sobol_budget_is_a_typed_error_not_a_repeated_point() {
+        let space = unit_square();
+        let study = view(Some(space.clone()));
+        let qmc = Qmc::new();
+
+        let last = super::SOBOL_POINTS - 1;
+        qmc.sample_relative(&study, &meta(last), &space)
+            .expect("the last point of the sequence is still legal");
+
+        let err = qmc
+            .sample_relative(&study, &meta(super::SOBOL_POINTS), &space)
+            .expect_err("the sequence has no 2^32-th point");
+        assert!(
+            matches!(err, Error::Sampler(ref message) if message.contains("Sobol budget")),
+            "{err:?}"
+        );
     }
 
     fn unit_square() -> SpaceSchema {

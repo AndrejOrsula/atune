@@ -524,18 +524,6 @@ impl MfReport {
             .filter(|t| t.fidelity == fidelity)
             .fold(0_u64, |sum, t| sum.saturating_add(t.fidelity))
     }
-
-    /// The best **true** value among the trials that ran at exactly `fidelity` —
-    /// how good the configurations this run chose to spend that budget on really
-    /// were. `f64::INFINITY` if none did.
-    #[must_use]
-    pub fn best_true_at(&self, fidelity: u64) -> f64 {
-        self.trials
-            .iter()
-            .filter(|t| t.fidelity == fidelity)
-            .map(|t| t.truth)
-            .fold(f64::INFINITY, f64::min)
-    }
 }
 
 // ================================================================== the drivers
