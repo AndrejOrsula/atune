@@ -5,9 +5,9 @@
 # process, and then requires each one to appear *exactly once* below: either as a
 # `[[public]]` entry, which puts it on the page, or in `internal`, which keeps it
 # off. A variable in neither fails the build. So does an entry here that the code
-# no longer touches. The generator rejects stale entries and prevents test-only
-# switches from being published; dumping every call site would expose
-# `ATUNE_BLESS_JOURNAL_GOLDEN` as public API.
+# no longer touches. That is the whole point: most currently classified values
+# are test-harness switches, and a generator that dumped every call site would
+# publish `ATUNE_BLESS_JOURNAL_GOLDEN` as public API.
 #
 # Descriptions are NOT written here. Where a documented constant declares the
 # variable — `atune_core::exec`'s `ENV_*` — that constant's doc comment is the
@@ -29,19 +29,29 @@
 #   ATUNE_JOURNAL_KILL9_*  the crash-recovery test's kill switches, same shape.
 # Plus the tool variables a test harness reads about its own environment
 # (`CARGO`, `RUSTC`, `PYTHON`), the child-process doubles of the executor tests
-# (`CHILD_*`).
+# (`CHILD_*`), the visual capture harness (`EFRAME_SCREENSHOT_TO`, `ATUNE_GUI_*`),
+# and the oniro spike's protocol (`ONIRO_*`, `DUMP_DIR`).
 internal = [
     "ATUNE_BENCH_BLESS",
+    "ATUNE_BENCH_HITS",
+    "ATUNE_BENCH_JSON",
+    "ATUNE_BLESS_CANONICAL_FIXTURES",
     "ATUNE_BLESS_JOURNAL_GOLDEN",
     "ATUNE_BLESS_PARITY",
     "ATUNE_CATEGORICAL_SCHEMA_INCOMPATIBLE",
     "ATUNE_CONC_PATH",
     "ATUNE_CONC_ROLE",
     "ATUNE_CONC_WORKER",
+    "ATUNE_EXEC_PARENT_GROUP",
     "ATUNE_EXEC_RESOURCE_PROBE",
+    "EFRAME_SCREENSHOT_TO",
     "ATUNE_JOURNAL_KILL9_GRACE",
     "ATUNE_JOURNAL_KILL9_MARKER",
     "ATUNE_JOURNAL_KILL9_PATH",
+    "ATUNE_JOURNAL_METRIC_ATTEMPTED",
+    "ATUNE_JOURNAL_METRIC_OUTPUT",
+    "ATUNE_JOURNAL_METRIC_PATH",
+    "ATUNE_JOURNAL_METRIC_RELEASE",
     "ATUNE_NFS_DIR",
     "ATUNE_NFS_PATH",
     "ATUNE_NFS_PER",
@@ -53,6 +63,8 @@ internal = [
     "ATUNE_SQLITE_CATALOG_READY",
     "ATUNE_SQLITE_CATALOG_RESULT",
     "ATUNE_SQLITE_CATALOG_START",
+    "ATUNE_TOP_BIN",
+    "ATUNE_TOP_STUDY",
     "ATUNE_HANDOFF_TOKEN_FAIL",
     "ATUNE_SESSION_WRITE_FAIL",
     "CARGO",
@@ -65,6 +77,7 @@ internal = [
     "CHILD_STDOUT",
     "PYTHON",
     "RUSTC",
+    "SHELL",
 ]
 
 # Files that read a variable whose *name* is decided at run time, so the scan has
@@ -82,6 +95,13 @@ internal = [
 # would fall through it.
 
 [[opaque]]
+path = "crates/atune_gui/src/selection.rs"
+reason = """
+The native visual-selection helper iterates a fixed table of `ATUNE_GUI_*` names, so
+the scan sees the `env::var` key as a local variable rather than a literal. The
+table is intentionally internal to the non-published GUI harness."""
+
+[[opaque]]
 path = "crates/atune_cli/src/handshake.rs"
 reason = """
 `read_env` receives each key through `names.map(read_env)`; `names` is the fixed \
@@ -90,7 +110,7 @@ which the scan already classifies by their declarations."""
 
 # The published surface. Page order is this file's order.
 #
-# The first seven are the trial handshake: what atune sets on a trial's child
+# The first eight are the trial handshake: what atune sets on a trial's child
 # process. They are `atune_core::exec`'s `ENV_*` constants, so their descriptions
 # come from those constants' doc comments.
 

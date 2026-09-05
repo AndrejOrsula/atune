@@ -269,7 +269,7 @@ fn main() -> Result<()> {
     std::fs::remove_file(&path).ok();
 
     let resumed = run_in_two_halves(&path);
-    let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
     std::fs::remove_file(&path).ok();
     let resumed = resumed?;
 

@@ -12,13 +12,21 @@ depend on, what its manifest should declare, and what a user does to reach it.
     a path or a git revision. [Install](../tutorial/install.md) says which routes
     work today.
 
+The repository does test the package boundary before publication. Its
+dispatch-only staging workflow copies the checked-in `atune_plugin_example`
+source unchanged into an isolated workspace, resolves only an extracted
+`atune_core` crate archive with default features off, and runs the plugin's build
+and tests. The retained evidence identifies exactly what passed: commit plus
+source-tree hash, the complete consumer lockfile, archive hashes, and the resolved
+feature set. This proves the staged bytes; it is not a crates.io receipt.
+
 ## Depend on the traits, not on the world
 
 There are two crates you could point at, and the choice is not a matter of taste:
 
 | Depend on | When | What it costs your users |
 |---|---|---|
-| `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Five direct dependencies, and a crate that compiles to `wasm32` |
+| `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Six direct dependencies, and a crate that compiles to `wasm32` |
 | `atune` (the facade) | You need something the facade owns — a feature-gated backend, or one of the heavier algorithms to build on | The facade's feature graph, resolved in your users' builds as well as yours |
 
 The reason the first row is the default is the same reason `cmaes`, `gp`, `carbs`
@@ -54,9 +62,9 @@ Beyond the usual name, description and license:
   simply does not show the thing you gated.
 - **A version bound you can defend.** The traits are the contract, and the shape
   of that contract is that new capability arrives as a **defaulted** method — the
-  sampler trait carries three of them and the scheduler trait four, and most
+  sampler trait carries four of them and the scheduler trait six, and most
   built-ins inherit those defaults untouched. Adding a defaulted method does not
-  break an implementor; adding a required one does.
+  break an implementer; adding a required one does.
   [Versioning and stability](../project/versioning-and-stability.md) is where the
   promise itself is stated.
 
@@ -71,7 +79,7 @@ own:
   Say it in the type's own documentation, not only in a README.
 - **Which cargo features change behaviour**, and which of them are on by default.
 - **For a storage backend, that it passes the conformance suite** — the same
-  twenty-six checks the in-memory, journal, SQLite and TCP backends pass. That is
+  thirty-four checks the in-memory, journal, SQLite and TCP backends pass. That is
   the single most useful sentence such a crate can contain, and
   [Write a storage backend](storage.md) is how you earn it.
 
@@ -91,9 +99,9 @@ extension mechanism, and today that price is visible in two places:
 - **Python takes handles, not implementations.** `atune.samplers` factories return
   opaque objects wrapping an `Arc<dyn Sampler>` built in Rust, so a Python user
   cannot select your sampler.
-- **The CLI takes storage spec strings.** `:memory:`, `*.atj`, `*.db` and
-  `atune://host:port` are matched by a closed function, so a third-party backend is
-  not nameable from `--study` either.
+- **The CLI takes storage spec strings.** `:memory:`, `*.atj`, `*.db`/`*.sqlite`
+  and `atune://host:port` are matched by a closed function, so a third-party
+  backend is not nameable from `--study` either.
 
 Know that before promising a Python or CLI audience. Everything a Rust user does
 with `Tpe`, they can do with yours.

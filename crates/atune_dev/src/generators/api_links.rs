@@ -44,8 +44,8 @@
 //! the map is the module's `__all__` and its classes' members, which
 //! `append_to_inittab!` + `Python::initialize()` deliver in-process exactly as
 //! they do for `pystub`. That is the third wrong entry in that column
-//! and it makes **nine of nine** generators
-//! checkable in the fast per-push gate.
+//! and it leaves the full **eleven-generator**
+//! registry checkable in the fast per-push gate.
 //!
 //! # Where a Rust re-export's page actually lives
 //!
@@ -2035,8 +2035,9 @@ mod tests {
             cli.get("atune run").map(String::as_str),
             Some("reference/cli.md#atune-run")
         );
-        // Eleven subcommands plus the root, and no synthesised `help`.
-        assert_eq!(cli.len(), 12, "{:?}", cli.keys().collect::<Vec<_>>());
+        // Twelve subcommands plus the root,
+        // and no synthesised `help`.
+        assert_eq!(cli.len(), 13, "{:?}", cli.keys().collect::<Vec<_>>());
         assert!(!cli.contains_key("atune help"));
     }
 

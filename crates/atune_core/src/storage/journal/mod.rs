@@ -40,22 +40,31 @@
 //!
 //! ## The durability knob
 //!
-//! [`Durability`] chooses when the log is `fsync`ed:
+//! [`Durability`] chooses whether publication also requests a containing-
+//! directory sync. Both modes sync the complete staged image before rename;
+//! no mode can turn an arbitrary filesystem or NFS mount into power-loss
+//! evidence.
 //!
-//! - [`Durability::Record`] (the default) `fsync`s after every record, so a
-//!   call that returned has its record on the disk. It costs one round trip per
-//!   mutation — a handful per trial, negligible beside an objective evaluation —
-//!   and it is the right default because it makes *"the study is what the file
-//!   says"* literally true even across a machine crash.
-//! - [`Durability::Os`] retains the operating-system policy for explicit
-//!   snapshots. The generation-bound copy-on-write protocol still `fsync`s each
-//!   staged image before its atomic rename, because otherwise a machine crash
-//!   could expose a torn prefix rather than lose only a tail. Other workers and
-//!   NFS clients still see each complete image immediately.
+//! - [`Durability::Record`] (the default) syncs every staged image and requests
+//!   a sync of the journal's containing directory after the atomic rename.
+//!   This is the strongest local request, but the call does not prove that a
+//!   particular filesystem or NFS export preserves the name across power loss.
+//! - [`Durability::Os`] also syncs every staged image: the complete-image
+//!   protocol needs that to prevent a torn prefix. It leaves the containing
+//!   directory's post-rename durability to filesystem policy. Snapshots have
+//!   their own synced, best-effort cache publication in either mode.
 //!
 //! ## Heartbeats, grace periods and a dead node
 //!
 //! A running worker records a [`heartbeat`](Storage::heartbeat) periodically.
+//! A live lifecycle trial using Journal has its owner lease renewed
+//! independently every one second by the system build. This is not the Journal
+//! policy cadence: the default
+//! [`heartbeat_interval_millis`](JournalOptions::heartbeat_interval_millis)
+//! is 30 seconds and supplies a 60-second stale-trial grace (twice the
+//! interval), unless [`stale_after_millis`](JournalOptions::stale_after_millis)
+//! overrides it. Journal persists each lifecycle renewal; it does not coalesce
+//! them.
 //! When a node is preempted, hits its wall-clock limit or is `kill -9`ed, its
 //! trials stop beating. Any surviving worker calls
 //! [`fail_over_stale`](JournalStorage::fail_over_stale), which fails over every
@@ -76,7 +85,8 @@
 //!   lock leaves its owner/epoch behind, and it may be broken only after that
 //!   identity/epoch remains unchanged for this local monotonic interval. The
 //!   lock wait must be longer than this interval if automatic reclaim is
-//!   desired; an explicit shorter wait deliberately reports contention.
+//!   desired. A successful reclaim is recorded as `Contended`; a terminal
+//!   timeout remains `Failed` even though its wait was contended.
 //!
 //! A pre-lease symlink/file is recognized for diagnostics but is never
 //! automatically reclaimed, because it has no renewable epoch that can prove
@@ -120,6 +130,7 @@
 //! renaming that ticket over the journal. A stale writer paused after its final
 //! identity/epoch check cannot recreate its removed ticket, so its attempted
 //! publication fails after takeover instead of poisoning replay.
+mod durable_dir;
 mod lock;
 mod log;
 mod record;
@@ -180,8 +191,8 @@ const DEFAULT_HEARTBEAT_INTERVAL_MILLIS: u64 = 30_000;
 /// use atune_core::storage::{Durability, JournalOptions};
 /// use atune_core::id::WorkerId;
 ///
-/// // A SLURM array task: identify yourself, and trade the per-record fsync
-/// // for throughput because the job will re-run from the journal anyway.
+/// // A SLURM array task: identify yourself and choose the durability policy
+/// // explicitly for the workload's crash-recovery requirements.
 /// let options = JournalOptions::new()
 ///     .worker(WorkerId::new(7))
 ///     .durability(Durability::Os)
@@ -193,7 +204,8 @@ pub struct JournalOptions {
     worker: WorkerId,
     /// The clock every timestamp and every lock stamp comes from.
     clock: Arc<dyn Clock>,
-    /// When the log is `fsync`ed.
+    /// Whether publication requests a containing-directory sync in addition
+    /// to the complete staged-image sync used by both modes.
     durability: Durability,
     /// Ops between automatic snapshots; `None` disables them.
     snapshot_every: Option<u64>,
@@ -217,7 +229,8 @@ impl Default for JournalOptions {
 }
 
 impl JournalOptions {
-    /// The defaults: worker `0`, the system clock, an `fsync` per record,
+    /// The defaults: worker `0`, the system clock, a synced staged image per
+    /// record,
     /// a snapshot every 1024 ops, a 120 s lock wait, a 60 s local lease
     /// observation grace, a 30 s heartbeat interval and no re-enqueue on
     /// fail-over.
@@ -260,7 +273,7 @@ impl JournalOptions {
         self
     }
 
-    /// Chooses when the log is `fsync`ed.
+    /// Chooses whether publication also requests a containing-directory sync.
     #[must_use]
     pub const fn durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
@@ -285,11 +298,13 @@ impl JournalOptions {
 
     /// How long an unchanged new-lease owner identity/epoch must be observed
     /// locally before another worker may break it. Legacy symlink/file locks
-    /// are never auto-reclaimed.
+    /// are never auto-reclaimed. A value of zero deliberately permits reclaim
+    /// after one complete owner observation; use it only for an explicit
+    /// immediate-reclaim policy.
     ///
-    /// It bounds how long a `kill -9`ed worker can block the study, so it
-    /// should be comfortably longer than the slowest single append (an `fsync`
-    /// on a busy NFS server) and shorter than a human's patience.
+    /// It bounds how long a `kill -9`ed worker can block the study. Choose it
+    /// from the deployment's reclaim policy; this API makes no universal
+    /// filesystem-latency or throughput claim.
     #[must_use]
     pub const fn lock_grace_millis(mut self, millis: u64) -> Self {
         self.lock_grace_millis = millis;
@@ -385,12 +400,18 @@ struct Inner {
 /// # Durability
 ///
 /// Exactly one complete image is published per mutating call, with the append
-/// lock held. The image is `fsync`ed before publication for
-/// [`Durability::Record`] (the default), or left to the operating system for
-/// [`Durability::Os`]. The publication is an atomic same-directory `rename`,
-/// so readers see either the previous complete image or the new one. Snapshots
-/// are likewise `fsync`ed before they are published, and are either wholly
-/// there or wholly absent.
+/// lock held. If the current image is `B` bytes, one mutation copies `O(B)`
+/// bytes before adding its record. Over `N` mutations, cumulative copied
+/// volume is `Σ O(B_i)`, potentially `O(N²)` as the image grows. The
+/// `journal_bytes_staged` and `journal_canonical_size` metrics expose this
+/// work shape; they are not throughput measurements. Both durability settings
+/// sync the staged image before publication. [`Durability::Record`] additionally
+/// requests a containing-directory sync after the rename; [`Durability::Os`]
+/// leaves that metadata durability to the operating system. The publication is
+/// an atomic same-directory `rename`, so readers see either the previous
+/// complete image or the new one. Snapshots are likewise synced before they
+/// are published, and are either wholly there or wholly absent. These local
+/// sync calls are not evidence of power-loss behavior on a particular mount.
 ///
 /// # Concurrency
 ///
@@ -596,7 +617,7 @@ impl JournalStorage {
         now: u64,
         lock: &FileLock,
     ) -> Result<Inner> {
-        let mut log = Log::open(path, options.worker, now, lock)?;
+        let mut log = Log::open(path, options.worker, now, lock, options.durability)?;
         let mut state = JournalState::default();
         let mut snapshot_ops = 0;
 
@@ -608,7 +629,7 @@ impl JournalStorage {
         }
 
         if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
-            log = Log::open(path, options.worker, now, lock)?;
+            log = Log::open(path, options.worker, now, lock, options.durability)?;
             state = JournalState::default();
             snapshot_ops = 0;
         }
@@ -761,9 +782,11 @@ impl JournalStorage {
     /// The order is the contract. Planning happens against a state that
     /// already includes every other worker's writes; it validates without
     /// mutating, so a rejected call leaves both the file and memory untouched;
-    /// and the op is applied to memory only once the bytes are written, so a
-    /// failed write can never leave this process believing something the file
-    /// does not say.
+    /// and the op is applied to memory only once the bytes are written. A
+    /// failure before publication therefore leaves file and memory agreeing;
+    /// a post-rename refresh/reconciliation failure is different: the
+    /// publication committed, but this handle's view is unknown, and the
+    /// returned error requires reopening before retrying the mutation.
     fn mutate<T>(
         &self,
         plan: impl FnOnce(&JournalState, u64) -> Result<(Option<Op>, T)>,
@@ -967,6 +990,13 @@ impl Storage for JournalStorage {
 
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
         self.read(|state| Ok(state.get_state(&scope)))
+    }
+
+    fn read_snapshot(
+        &self,
+        request: &crate::storage::SnapshotRequest,
+    ) -> Result<crate::storage::StorageSnapshot> {
+        self.read(|state| state.read_snapshot(request))
     }
 
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {

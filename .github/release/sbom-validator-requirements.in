@@ -1,0 +1,3 @@
+# Validator environment for the official CycloneDX schema.
+pip==25.3
+jsonschema==4.25.1

@@ -1,7 +1,7 @@
 # Feature reference
 
-Every cargo feature of the two published libraries: what it turns on, what it
-pulls in, and whether it is on by default.
+Every Cargo feature of the two publishable library crates: what it turns on,
+what it pulls in, and whether it is on by default.
 
 `atune` is the crate you depend on; `atune_core` is the small, `wasm32`-clean
 layer underneath it, and the facade forwards the two features it has. Enable them
@@ -27,7 +27,7 @@ hand-written and is never touched.
 
 ## `atune`
 
-`crates/atune/Cargo.toml` declares 13 entries in `[features]`: the `default` set and 12 features.
+`crates/atune/Cargo.toml` declares 14 entries in `[features]`: the `default` set and 13 features.
 
 `default = ["system"]`, which turns on `system`.
 
@@ -81,6 +81,12 @@ In-house PED-ANOVA hyperparameter-importance analysis: the `atune::importance` m
 
 Enables `dep:libm`.
 
+### `diagnose`
+
+The `atune doctor` advisory engine for open search spaces: reads a study and reports findings a user can act on (a crowded bound, a parameter that never mattered, a mismatched sampler, ...) — no behaviour change anywhere, no sampling, no mutation. `diagnose = ["importance"]` means importance is a *dependency*: PED-ANOVA powers the `Inert` finding, and this feature calls the existing estimator rather than writing a second one. It is its own feature, not folded into `importance`, because `--format json` with a non-zero exit code is meant to gate CI (a nightly sweep failing when a bound is pressed), independent of whichever heavier samplers happen to be compiled in.
+
+Enables `importance`, `dep:serde`.
+
 ### `async`
 
 Reserved: a Tokio adapter wrapping ask/tell for async objectives. The name exists so downstream wiring can already refer to it; nothing is implemented behind it and enabling it changes nothing.
@@ -95,7 +101,7 @@ Enables `dep:serde_json`.
 
 ### `remote`
 
-The network storage backend: `RemoteStorage` (a `Storage` client) and the `atune serve` loop, speaking a thin newline-delimited-JSON wire protocol over `std::net` TCP. It is host-only by nature (TCP is OS code) and **off by default**, so a wasm or `--no-default-features` build never compiles `std::net`. It needs **no new dependency**: `std::net` is in `std`, and the frames are rendered and parsed with `serde_json` (already in the graph; `float_roundtrip` makes that parse bit-exact, and the module mirrors the journal's non-finite-float string encoding).
+The network storage backend: `RemoteStorage` (a `Storage` client) and the `atune serve` loop, speaking a thin newline-delimited-JSON wire protocol over `std::net` TCP. It is host-functional by nature (TCP is OS code) and **off by default**, so the ordinary wasm / `--no-default-features` build excludes it. The feature is nevertheless compile-checked on `wasm32-unknown-unknown`: Rust supplies `std` stubs there, but TCP calls return errors, so this is not a browser transport and must not be used at runtime on that target. It needs **no new dependency**: `std::net` is in `std`, and the frames are rendered and parsed with `serde_json` (already in the graph; `float_roundtrip` makes that parse bit-exact, and the module mirrors the journal's non-finite-float string encoding).
 
 Enables `dep:serde`, `dep:serde_json`.
 

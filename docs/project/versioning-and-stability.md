@@ -38,7 +38,7 @@ useful than a stability promise:
   conformance suite is what an out-of-tree backend is held to. See
   [Extending](../extending/sampler.md).
 - **The on-disk journal has a version field and a compatibility rule.** This
-  build writes format version 2; a reader refuses a journal whose header names a
+  build writes format version 5; a reader refuses a journal whose header names a
   *higher* version rather than guessing at it, and still opens a lower one. The
   format is documented field by field on the
   [journal reference](../reference/journal-format.md) and pinned by a committed
@@ -50,9 +50,12 @@ useful than a stability promise:
 
 ## Determinism is a within-version promise
 
-Given the same version, the same seed and the same search space, a study
-reproduces exactly — that is a tested contract, across thread counts and across
-the Rust and Python surfaces ([Determinism](../concepts/determinism.md)).
+Given the same version, seed, closed search space, and stateless sampler, a
+study reproduces exactly across thread counts and across the Rust and Python
+surfaces. History-dependent samplers, schedulers, and open search spaces have
+the narrower replayability contract described in
+[Determinism](../concepts/determinism.md); a fixed-seed single-worker run remains
+fully reproducible.
 
 Across versions it is deliberately **not** a promise. Improving a sampler changes
 which configuration it suggests, so the byte-for-byte outputs change with it; the
@@ -82,9 +85,10 @@ twice:
   seed. Keeping the keyword and rejecting its value is the loud version of a
   divergence; accepting and ignoring it, which is what these arguments used to
   do, was a silent one.
-- **The wheels are `abi3-py310`**, so one wheel per platform serves every
-  CPython from 3.10 upward. Raising that floor is a breaking change for whoever
-  is below it.
+- **The wheels are `abi3-py310` for GIL-enabled CPython**, so one wheel per
+  platform serves every GIL-enabled CPython from 3.10 upward. Free-threaded
+  builds, including `cp314t`, are not shipped. Raising that floor is a breaking
+  change for whoever is below it.
 
 ## Rust version
 
@@ -100,16 +104,47 @@ The four published crates must go to crates.io **bottom-up**:
 `atune_core` → `atune_derive` → `atune` → `atune_cli`
 
 This is not a preference. The internal dependencies are `path` + `version`
-entries, and cargo resolves the version half against the registry when it
-packages — so before the first release, `cargo package -p atune` fails with:
+entries, and a normal publish package resolves the version half against the
+registry. Before the first release, an unpatched `cargo package -p atune` fails
+with:
 
 `no matching package named atune_core found … location searched: crates.io index`
 
-Each crate can only be packaged once everything below it is on the index, which
-also means the whole workspace cannot be verified in one command before the first
-release. `cargo package --list` works regardless, which is what the release
-checks use until then.
+The push gate uses `cargo package --locked --list` for a fast include/exclude
+check. The dispatch-only release-staging rehearsal packages all four crates
+bottom-up with temporary same-workspace patches, verifies each archive, and
+compiles disposable external consumers from those archives. It also copies the
+real `atune_plugin_example` unchanged into an isolated workspace, proves that its
+only atune dependency is the extracted `atune_core` package with no features, and
+runs the plugin's build and tests. The patches are runner-local and do not alter
+publication order or registry state; none of this is registry-publication proof.
 
+
+## Staging, authorization, and rollback
+
+The repository's release automation stops at a manual, read-only staging
+rehearsal. A staging run must build the supported crate, wheel, sdist, and
+documentation artifacts from one commit; consume each build in an isolated
+environment; run the current dependency-policy gate; and retain a sorted
+manifest, SHA-256 sums, a standard SBOM, and available hosted provenance. A
+successful workflow run is review evidence, not permission to publish.
+
+Publication requires a maintainer to review that evidence, select and protect
+the release identity or signing mechanism, and authorize the exact version and
+destinations. Registry credentials, signing keys, GitHub Pages mutation, crate
+yanks, and PyPI uploads are intentionally absent from the staging workflow.
+Nothing should be published from a dirty worktree or from artifacts rebuilt
+after the reviewed staging run.
+
+If a problem is found before publication completes, stop and leave every
+remaining destination untouched. If an already published artifact is unsafe,
+the maintainer follows the registry's supported withdrawal mechanism (for
+example, a crates.io yank), publishes a corrected version rather than replacing
+immutable bytes, and moves documentation aliases only after the corrected
+artifacts pass staging. PyPI and crates.io receipts, provenance, signatures,
+and the incident decision are retained with the release evidence. The local
+rollback rehearsal exercises only disposable indexes and aliases; it never
+writes a public registry or production documentation target.
 
 ## Documentation versions
 

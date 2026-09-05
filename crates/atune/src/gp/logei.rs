@@ -104,9 +104,23 @@ pub fn log1mexp(x: f64) -> f64 {
 
 /// `log h(u) = ln(φ(u) + u·Φ(u))`, evaluated stably in three branches.
 ///
-/// Finite for every finite `u`, including the very-negative regime where
-/// `φ(u) + u·Φ(u)` underflows to `0`. See the [module documentation](crate::gp) for
-/// the branches and the identities.
+/// Monotonically increasing in `u` — `h'(u) = Φ(u) > 0` — which is the property
+/// the acquisition `argmax` rests on, and finite across the whole regime a GP
+/// posterior can produce, including the very-negative one where
+/// `φ(u) + u·Φ(u)` underflows to `0`.
+///
+/// It is **not** finite for every finite `u`: `log h(u) ≈ -u²/2` for very
+/// negative `u`, so past `|u| ≈ 1.34e154` the *true* value is smaller than
+/// `f64::MIN` and the result saturates to `-∞`. That is a limit of the type, not
+/// of this evaluation — no `f64` can hold `log h(-1e300) ≈ -5e599` — and the
+/// saturation is order-preserving rather than wrong. The acquisition never
+/// reaches it: `u = improvement/σ` with `σ = √(k(x*,x*) − vᵀv)`, and that
+/// difference is either exactly `0` (which [`log_ei`] answers with the `-∞`
+/// sentinel before dividing) or at least an ULP of the signal variance, which
+/// bounds `|u|` far below the saturation point.
+///
+/// See the [module documentation](crate::gp) for the branches and the
+/// identities.
 ///
 /// ```
 /// use atune::gp::log_h;
@@ -270,6 +284,63 @@ mod tests {
 
         // 3) `ln(naive EI)` instead of logEI is -∞ deep in the tail (case 2),
         //    where logEI is finite — asserted above.
+    }
+
+    /// `log_h` is monotone across every branch, and saturates rather than
+    /// inverting where `-u²/2` leaves `f64`.
+    ///
+    /// Monotonicity is the property the acquisition `argmax` rests on, and it is
+    /// the one a branch seam breaks first: a cutoff moved the wrong way, or a
+    /// sign slip in the asymptote, shows up here as an inversion long before it
+    /// moves any of the golden's transcribed digits. The sweep deliberately
+    /// straddles both seams (`-1` and [`NEG_INV_SQRT_EPS`]) and continues past
+    /// `|u| ≈ 1.34e154`, where `log h(u) ≈ -u²/2` is no longer representable:
+    /// the documented behaviour there is `-∞` for every deeper `u`, which keeps
+    /// the ordering weak rather than reversing it.
+    #[test]
+    fn log_h_is_monotone_and_saturates_where_f64_runs_out() {
+        let mut grid: Vec<f64> = vec![f64::MIN, -1e300, -1e155, -1e154, -1e100, -1e10];
+        let mut u = -2e6;
+        while u < 6.0 {
+            grid.push(u);
+            u += if u < -1e6 {
+                1e4
+            } else if u < -100.0 {
+                7.0
+            } else {
+                0.01
+            };
+        }
+        // Dense sweeps at both branch seams.
+        for k in -2000i32..2000 {
+            let step = f64::from(k);
+            grid.push(step.mul_add(1e-3, NEG_INV_SQRT_EPS));
+            grid.push(step.mul_add(1e-9, -1.0));
+        }
+        grid.sort_by(f64::total_cmp);
+        grid.dedup();
+
+        for pair in grid.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(
+                log_h(b) >= log_h(a),
+                "log_h inverted between {a:e} and {b:e}: {:e} then {:e}",
+                log_h(a),
+                log_h(b)
+            );
+        }
+
+        // Finite everywhere `-u²/2` fits, saturating (never `NaN`) past it.
+        for &u in &[-1e154_f64, -1e100, -1e10, -1e6, -1.0, 0.0, 1e300] {
+            assert!(log_h(u).is_finite(), "log_h({u:e}) must be finite");
+        }
+        for &u in &[-1e155_f64, -1e300, f64::MIN] {
+            assert_eq!(
+                log_h(u),
+                f64::NEG_INFINITY,
+                "log_h({u:e}) must saturate, not produce a NaN"
+            );
+        }
     }
 
     /// `log1mexp` matches `ln(1 − eˣ)` on both sides of its `-ln 2` split.

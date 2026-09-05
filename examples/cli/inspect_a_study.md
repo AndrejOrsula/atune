@@ -148,3 +148,8 @@ writing to.
 To hand the study to Optuna's tooling instead — `optuna-dashboard`, or a Python
 script that expects an Optuna study — `atune export` writes an Optuna journal file
 or an RDB-sqlite database from the same file.
+
+One more reader belongs to this set: `atune doctor` reads the same file and
+reports findings that likely cost you budget — a crowded bound, a range on the
+wrong scale — each with a paste-ready fix. The how-to *Read a doctor report*
+walks through one.

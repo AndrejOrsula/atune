@@ -13,14 +13,15 @@ A set of standard problems (`sphere`, `shifted_sphere`, `rastrigin`, `ackley`,
 `branin`) run against each built-in sampler (`Random`, Sobol/`Qmc`, `Tpe`) for a
 fixed budget and seed, producing best-value curves. This is the face that runs
 *in this repository*: it needs nothing installed, so it can be a normal test.
-The kurobako face below is the external cross-check, and needs a kurobako
-binary that CI does not have.
+The kurobako face below is the external cross-check. Nightly CI attempts a
+source install and runs the same suite script when that binary is available;
+the self-contained oracle remains the required gate when installation is not.
 
-- **`cargo test -p atune_bench`** — the regression gate: determinism
+- **`cargo test --locked -p atune_bench`** — the regression gate: determinism
   (byte-identical repeats), the quality **ordering** that must always hold, and
   a pinned TPE baseline. It is a normal test, so the release gate and the
   nightly job both run it.
-- **`cargo run -p atune_bench --bin atune-bench -- [budget] [seeds]`** — prints
+- **`cargo run --locked -p atune_bench --bin atune-bench -- [budget] [seeds]`** — prints
   the curves and the gap-to-optimum table for a human to read.
 
 The quality ordering it enforces (measured margins at budget 120, mean of 8
@@ -46,7 +47,7 @@ becomes *worse* than the baseline, never if it improves. Regenerate it
 deliberately — never automatically — after an intentional change to TPE:
 
 ```console
-ATUNE_BENCH_BLESS=1 cargo test -p atune_bench --test regression
+ATUNE_BENCH_BLESS=1 cargo test --locked -p atune_bench --test regression
 ```
 
 Review the diff; that file is the record of the sampler's quality.
@@ -74,6 +75,20 @@ Two rules they share, and they are the point of the file count:
   *bite-checked*: crippling the mechanism must collapse the two arms together.
   An advantage that appears on every problem is a bug in the oracle, so where the
   advantage genuinely vanishes the test says so instead of hiding it.
+
+One more benchmark rides in the same gate but answers a *product* question
+rather than an algorithm one: `tests/open_range.rs`, which compares the
+manual diagnose → widen → warm-start loop with a fixed range on misplaced-optimum
+and control problems (including a
+log-scaled arm — the one shape `Var` grew its `log` flag for) and reports the
+gap to each problem's known optimum. Its third arm drives the
+same problems with the *automatic* growth policy, so the manual loop and the
+policy are compared on trials-to-threshold under one harness.
+`cargo test --locked -p atune_bench --test open_range -- --nocapture` prints the table.
+Its sibling `tests/calibration.rs` is a calibration sweep: it measures
+the pressure-threshold's detection and false-fire margins per problem and
+sampler, printing medians and asserting only the established facts (`Tpe`
+detects a misplaced bound, `Random` never does, smooth controls stay silent).
 
 ## 3. The kurobako solver adapter (`atune-solver`)
 
@@ -181,9 +196,10 @@ established:
   (`CONDITIONAL`), and **multi-step / pruning problems** — the solver always asks
   for evaluation to the last step.
 
-CI has no kurobako binary, so what the live run proved is held in place by data
-rather than prose: `tests/fixtures/kurobako-0.2.10/` stores the exact bytes
-kurobako sent (its `README.md` records the version, recipes and date), and
+The ordinary atune_bench test gate has no kurobako binary; the scheduled
+benchmark job installs one separately. What the live run proved is held in
+place by data rather than prose: `tests/fixtures/kurobako-0.2.10/` stores the
+exact bytes kurobako sent (its `README.md` records the version, recipes and date), and
 `--test kurobako_wire` replays them through the real binary — asserting the
 message-for-message answers, the `exp` invariance between the plain and
 `ln`-wrapped captures, the half-open discrete boundary, and byte-identical
@@ -197,12 +213,12 @@ handling and framing.
 ### Reproducing the live run
 
 ```console
-$ cargo build --release -p atune_bench --bin atune-solver
+$ cargo build --locked --release -p atune_bench --bin atune-solver
 
 # kurobako needs an absolute path, and the target directory is configurable
 # (`CARGO_TARGET_DIR`, `.cargo/config.toml`), so ask cargo where it put the
 # binary rather than assuming `./target`.
-$ TARGET=$(cargo metadata --format-version 1 --no-deps \
+$ TARGET=$(cargo metadata --locked --format-version 1 --no-deps \
     | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 
 # The `--` is required, or kurobako parses `--sampler tpe` as its own flags.
@@ -223,12 +239,15 @@ $ cat result.json | kurobako report
 Swap `"$ACKLEY"` for `"$LN_ACKLEY"` or `"$SPHERE"` for the log-uniform and
 discrete runs; `kurobako problem zdt 1` is the multi-objective refusal.
 
-## The published benchmark suite
+## The committed benchmark suite
 
 The single-solver invocation above is the adapter's own smoke test. The *full*
 matrix — every atune arm against an Optuna reference arm on the same problems,
-budget and seeds, distilled into the published benchmark page — lives in
+budget and seeds, distilled into the candidate benchmark page — lives in
 [`bench/`](bench/README.md), with its own README, its reproduction script, and
 the committed `summary.json` / `RESULTS.md` / `benchmark.html` of the last run.
-Nothing in `bench/` is compiled by any crate or run by CI; it produces an
-artifact, on demand, from the binary this crate builds.
+Nothing in `bench/` is compiled into any crate. The scheduled and manually
+dispatched benchmark workflow runs it when the external harness is available;
+the resulting artifact is a candidate until a reviewed change replaces the
+committed `summary.json`, `RESULTS.md`, `benchmark.html`, and generated docs
+blocks. It can also be run on demand from the binary this crate builds.

@@ -4,7 +4,7 @@
 //!
 //! `hone`'s interaction model, modernized: no daemon and no RPC stack, because
 //! the journal file *is* the coordination point ([tune any
-//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). Eleven subcommands:
+//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). Twelve subcommands:
 //!
 //! - `run` — the headline one-shot tuner: sample the `--param` distributions,
 //!   substitute them into a child process's argument vector and environment, run
@@ -20,6 +20,9 @@
 //! - `top` — a live terminal view of a study (ratatui), read-only, no server;
 //! - `report` — a self-contained static HTML report of a study;
 //! - `importance` — rank a study's parameters by in-house PED-ANOVA importance;
+//! - `doctor` — read a study and report findings that likely cost you budget:
+//!   a crowded bound, an inert parameter, a scale that hides the optimum, a
+//!   sampler that no longer fits;
 //! - `serve` — expose a study over TCP so remote workers share it through
 //!  `RemoteStorage`; the one subcommand that *is* a server, and the only
 //!   one whose default (loopback) and non-loopback-opt-in warning are a security
@@ -41,6 +44,7 @@
 pub mod cli;
 
 mod common;
+mod doctor;
 mod export;
 mod handshake;
 mod import;
@@ -108,5 +112,6 @@ fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Report(args) => report_html::report(args),
         Command::Importance(args) => importance::importance(args),
         Command::Serve(args) => serve::serve(args),
+        Command::Doctor(args) => doctor::doctor(args),
     }
 }

@@ -5,6 +5,7 @@ use super::{
     StudyView, TerminalOutcome, TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage,
     TrialNumber, TrialOwnerToken, TrialState, TrialTemplate, combine_errors, terminal_state,
 };
+use crate::telemetry::OperationId;
 
 impl Study {
     /// Completes a trial with its objective values.
@@ -99,6 +100,11 @@ impl Study {
                 trial.id, trial.study, self.id
             )));
         }
+        // Capture the worker operation before any terminal path consumes the
+        // per-trial map. External finalization commonly has NONE, because the
+        // operation may belong to another process; a live map entry is carried
+        // through the complete outbox drain when one exists.
+        let operation = self.trial_operation(token.trial_id());
         let key = OutboxKey::from_token(token);
         let terminal_state = terminal_state(&outcome);
         let lifecycle = self.lifecycle()?;
@@ -141,8 +147,7 @@ impl Study {
                 }
             };
             if let Err(error) = lifecycle.terminal_with_intent(
-                TerminalRequest::new(token, outcome)
-                    .with_operation(self.trial_operation(token.trial_id())),
+                TerminalRequest::new(token, outcome).with_operation(operation),
                 intent,
             ) {
                 if matches!(error, Error::LeaseLost) {
@@ -174,7 +179,7 @@ impl Study {
                 operation: self.end_trial_operation(trial.id),
             });
         }
-        self.process_outbox(key)
+        self.process_outbox(key, operation)
     }
 
     /// Suspends a trial, keeping its checkpoint — the execution of
@@ -334,8 +339,9 @@ impl Study {
         context: &str,
     ) -> Result<()> {
         let failure = TerminalOutcome::Failed(format!("{context}: {primary}"));
+        let operation = self.trial_operation(trial);
         match lifecycle.terminal_with_intent(
-            TerminalRequest::new(token, failure).with_operation(self.trial_operation(trial)),
+            TerminalRequest::new(token, failure).with_operation(operation),
             intent,
         ) {
             Ok(key) => {
@@ -348,7 +354,7 @@ impl Study {
                     to: TrialState::Failed,
                     operation: self.end_trial_operation(trial),
                 });
-                match self.process_outbox(key) {
+                match self.process_outbox(key, operation) {
                     Ok(()) => Err(primary),
                     Err(cleanup) => Err(combine_errors(
                         "failed lifecycle recovery cleanup",
@@ -369,6 +375,10 @@ impl Study {
 
     /// Commits terminal outcome plus initial callback/effect state, then drives
     /// its durable outbox. A failed atomic commit leaves `ctx` live and usable.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the durable outbox phase machine keeps its ordered recovery steps together"
+    )]
     pub(super) fn terminal_ctx(
         &self,
         ctx: &mut TrialCtx<'_>,
@@ -379,6 +389,10 @@ impl Study {
         let token = ctx.owner_token()?;
         let key = OutboxKey::from_token(token);
         let terminal_state = terminal_state(&outcome);
+        // The operation is owned by the running trial. Read it before the
+        // terminal event below removes it, then use the same value for every
+        // outbox request in this live drain.
+        let operation = self.trial_operation(meta.id);
         let lifecycle = self.lifecycle()?;
         let committed_now = if let Some(record) = lifecycle.get_outbox(key)? {
             if record.key != key {
@@ -413,8 +427,7 @@ impl Study {
                 }
             };
             if let Err(error) = lifecycle.terminal_with_intent(
-                TerminalRequest::new(token, outcome)
-                    .with_operation(self.trial_operation(token.trial_id())),
+                TerminalRequest::new(token, outcome).with_operation(operation),
                 intent,
             ) {
                 if matches!(error, Error::LeaseLost) {
@@ -448,7 +461,7 @@ impl Study {
                 operation: self.end_trial_operation(meta.id),
             });
         }
-        self.process_outbox(key)
+        self.process_outbox(key, operation)
     }
 
     /// Builds state and effects that must commit with the terminal outcome.
@@ -493,20 +506,26 @@ impl Study {
     pub fn recover_finalizations(&self) -> Result<()> {
         for record in self.lifecycle()?.list_outbox()? {
             if self.storage.get_trial(record.key.trial_id())?.study == self.id {
-                self.process_outbox(record.key)?;
+                // Recovery has no live caller operation. NONE is intentional:
+                // replay identity and telemetry identity must not masquerade
+                // as a worker lifecycle correlation.
+                self.process_outbox(record.key, OperationId::NONE)?;
             }
         }
         Ok(())
     }
 
     /// Drives one outbox from its durable phase cursor.
-    fn process_outbox(&self, key: OutboxKey) -> Result<()> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the durable outbox phase machine keeps its ordered recovery steps together"
+    )]
+    fn process_outbox(&self, key: OutboxKey, operation: OperationId) -> Result<()> {
         let mut context: Option<(StudyView, FrozenTrial)> = None;
         // How many phases this drain had to replay. Zero is the healthy steady
         // state — the record was already `Done` — and anything above it is work
         // a previous process left behind, which is what "outbox lag" names.
         let mut replayed = 0_u64;
-        let operation = self.trial_operation(key.trial_id());
         loop {
             let record = self
                 .lifecycle()?
@@ -527,7 +546,8 @@ impl Study {
                     if let Some(state) = self.sampler.state()? {
                         request = request.with_sampler_state(state);
                     }
-                    self.lifecycle()?.advance_outbox(request)?;
+                    self.lifecycle()?
+                        .advance_outbox_with_operation(request, operation)?;
                 }
                 OutboxPhase::Sampler => {
                     self.restore_seam_state()?;
@@ -564,22 +584,27 @@ impl Study {
                     if let Some(state) = self.scheduler.state()? {
                         request = request.with_scheduler_state(state);
                     }
-                    self.lifecycle()?.advance_outbox(request)?;
+                    self.lifecycle()?
+                        .advance_outbox_with_operation(request, operation)?;
                 }
                 OutboxPhase::Scheduler => {
-                    self.lifecycle()?
-                        .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Scheduler))?;
+                    self.lifecycle()?.advance_outbox_with_operation(
+                        OutboxAdvanceRequest::new(key, OutboxPhase::Scheduler),
+                        operation,
+                    )?;
                 }
                 OutboxPhase::Resume => {
-                    self.lifecycle()?
-                        .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Resume))?;
+                    self.lifecycle()?.advance_outbox_with_operation(
+                        OutboxAdvanceRequest::new(key, OutboxPhase::Resume),
+                        operation,
+                    )?;
                 }
                 OutboxPhase::Effects => {
-                    self.replay_outbox_effects(&record)?;
-                    if self
-                        .lifecycle()?
-                        .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Effects))?
-                        == OutboxPhase::Effects
+                    self.replay_outbox_effects(&record, operation)?;
+                    if self.lifecycle()?.advance_outbox_with_operation(
+                        OutboxAdvanceRequest::new(key, OutboxPhase::Effects),
+                        operation,
+                    )? == OutboxPhase::Effects
                     {
                         crate::telemetry::record(
                             crate::telemetry::Metric::OutboxLag,
@@ -591,7 +616,7 @@ impl Study {
                     }
                 }
                 OutboxPhase::Done => {
-                    self.rehydrate_outbox_effects(&record)?;
+                    self.rehydrate_outbox_effects(&record, operation)?;
                     crate::telemetry::record(
                         crate::telemetry::Metric::OutboxLag,
                         crate::telemetry::Outcome::Ok,
@@ -605,7 +630,11 @@ impl Study {
     }
 
     /// Executes pending durable effects and acknowledges only completed work.
-    fn replay_outbox_effects(&self, record: &crate::storage::OutboxRecord) -> Result<()> {
+    fn replay_outbox_effects(
+        &self,
+        record: &crate::storage::OutboxRecord,
+        operation: OperationId,
+    ) -> Result<()> {
         for intent in &record.intent.effects {
             let effect_key = intent.key(record.key);
             if record.completed_effects.contains(&effect_key) {
@@ -633,11 +662,16 @@ impl Study {
                             }
                         }
                     }
-                    self.lifecycle()?
-                        .complete_outbox_effect(OutboxEffectCompletion::new(effect_key))?;
+                    self.lifecycle()?.complete_outbox_effect_with_operation(
+                        OutboxEffectCompletion::new(effect_key),
+                        operation,
+                    )?;
                 }
                 OutboxEffect::CreateReplacement(spec) => {
-                    match self.lifecycle()?.create_replacement(effect_key)? {
+                    match self
+                        .lifecycle()?
+                        .create_replacement_with_operation(effect_key, operation)?
+                    {
                         ReplacementOutcome::Created(reservation) => {
                             self.reserved.fetch_add(1, Ordering::SeqCst);
                             self.queue_replacement(reservation, spec)?;
@@ -655,14 +689,18 @@ impl Study {
 
     /// Reconstructs volatile dispatch queues from durable completed effects.
     /// This closes the crash window between effect acknowledgement and queueing.
-    fn rehydrate_outbox_effects(&self, record: &crate::storage::OutboxRecord) -> Result<()> {
+    fn rehydrate_outbox_effects(
+        &self,
+        record: &crate::storage::OutboxRecord,
+        operation: OperationId,
+    ) -> Result<()> {
         for intent in &record.intent.effects {
             match &intent.effect {
                 OutboxEffect::Resume { trial } => self.enqueue_resume_if_paused(*trial)?,
                 OutboxEffect::CreateReplacement(spec) => {
                     let outcome = self
                         .lifecycle()?
-                        .create_replacement(intent.key(record.key))?;
+                        .create_replacement_with_operation(intent.key(record.key), operation)?;
                     if let ReplacementOutcome::Created(reservation) = outcome {
                         self.reserved.fetch_add(1, Ordering::SeqCst);
                         self.queue_replacement(reservation, spec)?;

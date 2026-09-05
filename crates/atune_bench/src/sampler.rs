@@ -211,7 +211,15 @@ impl SamplerKind {
             Self::Tpe => Arc::new(Tpe::new()),
             Self::Gp => Arc::new(GpEi::new()),
             Self::Cmaes => Arc::new(Cmaes::new()),
-            Self::Auto => atune::auto_sampler(space, budget, directions),
+            // The bench harness never carries a growth policy, and `auto`
+            // with an empty one is exactly the historical ladder; the sole
+            // fallible arm (multi-objective under a policy) is therefore
+            // unreachable, closed with the robust default rather than a
+            // panic.
+            Self::Auto => {
+                atune::auto_sampler(space, budget, directions, &atune::space::SpacePolicy::new())
+                    .unwrap_or_else(|_| Arc::new(Tpe::new()))
+            }
         }
     }
 }

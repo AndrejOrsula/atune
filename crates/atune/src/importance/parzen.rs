@@ -171,6 +171,14 @@ fn cap_steps(rounded_cells: f64) -> usize {
 
 /// numpy's `linspace(a, b, n)`: `grids[i] = i * step + a`, with the final point
 /// pinned to `b` exactly so the endpoint never drifts by a rounding bit.
+///
+/// `b - a` overflows to infinity for a range wider than `f64::MAX` — legal for
+/// any two finite bounds — which would make every interior point `±∞` and leave
+/// the grid unsorted, so the [`slice::partition_point`] in [`numeric_counts`]
+/// would fold every value into one arbitrary cell. Halving both ends before
+/// subtracting keeps the difference inside `f64` (the true span is at most
+/// `2·f64::MAX`) and doubling the quotient restores the stride, exactly as
+/// `atune_core`'s transform layer does for the same reason.
 fn linspace(a: f64, b: f64, n: usize) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
@@ -178,7 +186,12 @@ fn linspace(a: f64, b: f64, n: usize) -> Vec<f64> {
     if n == 1 {
         return vec![a];
     }
-    let step = (b - a) / usize_to_f64(n - 1);
+    let span = b - a;
+    let step = if span.is_finite() {
+        span / usize_to_f64(n - 1)
+    } else {
+        (b.mul_add(0.5, -(a * 0.5)) / usize_to_f64(n - 1)) * 2.0
+    };
     let mut grids: Vec<f64> = (0..n).map(|i| usize_to_f64(i).mul_add(step, a)).collect();
     grids[n - 1] = b;
     grids

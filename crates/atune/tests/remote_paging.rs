@@ -32,11 +32,14 @@
     reason = "a scale scenario reads better as one narrative than as split halves"
 )]
 
+use atune::remote::{ServeConfig, serve_with};
 use atune::storage::RemoteStorage;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::storage::{Cursor, MemStorage, Scope, StateBlob, Storage, SyncPage};
+use atune_core::storage::{
+    Cursor, MemStorage, Scope, SnapshotRequest, StateBlob, Storage, StorageSnapshot, SyncPage,
+};
 use atune_core::study::StudyConfig;
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
@@ -63,7 +66,7 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// `wire::WIRE_VERSION` — the protocol version this build speaks.
-const WIRE_VERSION: u32 = 3;
+const WIRE_VERSION: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // fixtures
@@ -168,6 +171,115 @@ fn serve_backend(backend: Arc<dyn Storage>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || atune::remote::serve(backend, listener));
+    addr
+}
+
+/// A one-connection forwarding proxy that pauses after the first incomplete
+/// `GetTrial` response. The test releases it only after overwriting the same
+/// intermediate in the backend, making the between-pages interleaving exact.
+fn trial_page_proxy(
+    backend_addr: SocketAddr,
+) -> (SocketAddr, Receiver<()>, Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let handle = thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let backend = TcpStream::connect(backend_addr).unwrap();
+        let mut client_reader = BufReader::new(client.try_clone().unwrap());
+        let mut client_writer = client;
+        let mut backend_reader = BufReader::new(backend.try_clone().unwrap());
+        let mut backend_writer = backend;
+        let mut client_line = String::new();
+        let mut backend_line = String::new();
+        let mut paused = false;
+        loop {
+            client_line.clear();
+            if client_reader.read_line(&mut client_line).unwrap() == 0 {
+                break;
+            }
+            backend_writer.write_all(client_line.as_bytes()).unwrap();
+            backend_writer.flush().unwrap();
+            backend_line.clear();
+            if backend_reader.read_line(&mut backend_line).unwrap() == 0 {
+                break;
+            }
+            if !paused {
+                let incomplete_trial = serde_json::from_str::<serde_json::Value>(&backend_line)
+                    .ok()
+                    .and_then(|frame| frame.get("result").cloned())
+                    .and_then(|result| result.get("Ok").cloned())
+                    .and_then(|ok| ok.get("Trial").cloned())
+                    .is_some_and(|trial| trial.get("session").is_some());
+                if incomplete_trial {
+                    paused = true;
+                    seen_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+            }
+            client_writer.write_all(backend_line.as_bytes()).unwrap();
+            client_writer.flush().unwrap();
+        }
+    });
+    (addr, seen_rx, release_tx, handle)
+}
+
+/// The snapshot equivalent of [`trial_page_proxy`]. It pauses the first
+/// incomplete snapshot page while a second client creates a filler page
+/// session, evicting the original token from a one-entry server cache.
+fn snapshot_page_proxy(
+    backend_addr: SocketAddr,
+) -> (SocketAddr, Receiver<()>, Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let handle = thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let backend = TcpStream::connect(backend_addr).unwrap();
+        let mut client_reader = BufReader::new(client.try_clone().unwrap());
+        let mut client_writer = client;
+        let mut backend_reader = BufReader::new(backend.try_clone().unwrap());
+        let mut backend_writer = backend;
+        let mut client_line = String::new();
+        let mut backend_line = String::new();
+        let mut paused = false;
+        loop {
+            client_line.clear();
+            if client_reader.read_line(&mut client_line).unwrap() == 0 {
+                break;
+            }
+            backend_writer.write_all(client_line.as_bytes()).unwrap();
+            backend_writer.flush().unwrap();
+            backend_line.clear();
+            if backend_reader.read_line(&mut backend_line).unwrap() == 0 {
+                break;
+            }
+            if !paused {
+                let incomplete_snapshot = serde_json::from_str::<serde_json::Value>(&backend_line)
+                    .ok()
+                    .and_then(|frame| frame.get("result").cloned())
+                    .and_then(|result| result.get("Ok").cloned())
+                    .and_then(|ok| ok.get("Snapshot").cloned())
+                    .is_some_and(|snapshot| snapshot.get("session").is_some());
+                if incomplete_snapshot {
+                    paused = true;
+                    seen_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+            }
+            client_writer.write_all(backend_line.as_bytes()).unwrap();
+            client_writer.flush().unwrap();
+        }
+    });
+    (addr, seen_rx, release_tx, handle)
+}
+
+fn serve_backend_with_config(backend: Arc<dyn Storage>, config: ServeConfig) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || serve_with(backend, listener, config));
     addr
 }
 
@@ -337,9 +449,9 @@ fn a_sync_page_carrying_an_over_budget_trial_reconstructs_it_completely() {
 // 3. pagination under concurrent writes
 // ---------------------------------------------------------------------------
 
-/// A writer thread mutating trials between pages must not make a paged reader
-/// lose a trial, see one twice within a page, or end on a cursor a full re-read
-/// disagrees with.
+/// A writer thread mutating trials after the first page is materialized must
+/// not make a paged reader mix revisions. The writes belong to a later cursor
+/// and are observed only by a subsequent read.
 ///
 /// Synchronization is a channel round trip per page, never a sleep: the reader
 /// asks the writer to commit exactly one mutation, waits for the ack, and only
@@ -347,7 +459,7 @@ fn a_sync_page_carrying_an_over_budget_trial_reconstructs_it_completely() {
 /// every run and on every machine, while the write really does land in another
 /// thread between two server-side pages.
 #[test]
-fn pagination_under_concurrent_writes_loses_no_trial_and_repeats_none_within_a_page() {
+fn pagination_under_concurrent_writes_keeps_one_pinned_revision() {
     const TRIALS: usize = 24;
     const PAGE: usize = 4;
     const MUTATIONS: usize = 3;
@@ -376,6 +488,9 @@ fn pagination_under_concurrent_writes_loses_no_trial_and_repeats_none_within_a_p
     });
 
     let remote = RemoteStorage::serve_embedded(shared(&backend)).unwrap();
+    let (initial, initial_cursor) = backend.sync(study, Cursor::BEGIN).unwrap();
+    let mut initial_trials = BTreeMap::new();
+    fold(&mut initial_trials, initial);
     let mut folded: BTreeMap<TrialId, (u64, FrozenTrial)> = BTreeMap::new();
     let mut sightings: BTreeMap<TrialId, usize> = BTreeMap::new();
     let mut cursor = Cursor::BEGIN;
@@ -423,38 +538,36 @@ fn pagination_under_concurrent_writes_loses_no_trial_and_repeats_none_within_a_p
     );
     let repeated = sightings.values().filter(|count| **count > 1).count();
     assert_eq!(
-        repeated, MUTATIONS,
-        "each mutated trial must reappear exactly once more, so the walk really is \
-         being asked to reconcile a duplicate"
+        repeated, 0,
+        "the public cursor walk must preserve one server-pinned revision"
     );
-
-    // The walk's end cursor must agree with a fresh full re-read: same feed,
-    // same stopping point.
-    let (all, all_cursor) = remote.sync(study, Cursor::BEGIN).unwrap();
-    let mut reference = BTreeMap::new();
-    fold(&mut reference, all);
     assert_eq!(
-        all_cursor, cursor,
-        "the paged walk must end where a full read does"
+        cursor, initial_cursor,
+        "the pinned walk ends at its materialized cursor"
     );
     assert_eq!(
         folded.len(),
-        reference.len(),
-        "the paged fold and the full read must cover the same trials"
+        initial_trials.len(),
+        "the pinned walk must cover the materialized trial set"
     );
-    for (id, (_, trial)) in &reference {
+    for (id, (_, trial)) in &initial_trials {
         assert_eq!(
             &folded[id].1, trial,
-            "trial {id} folded from pages differs from the full read"
+            "trial {id} folded from pages differs from the pinned revision"
         );
     }
     let (tail, tail_cursor) = remote.sync(study, cursor).unwrap();
-    assert!(tail.is_empty(), "the walk must owe nothing at its cursor");
-    assert_eq!(tail_cursor, cursor);
+    assert_eq!(
+        tail.len(),
+        MUTATIONS,
+        "later writes belong to the next cursor"
+    );
+    assert!(tail_cursor > cursor);
 }
 
-/// A trial mutated *between two pages of the client's own `sync` loop* is
-/// returned exactly once, as its latest snapshot.
+/// A trial overwritten after the backend produces the first snapshot is
+/// returned exactly once, from that immutable revision. It is not mixed with
+/// the newer state written before the first page reaches the client.
 ///
 /// `Storage::sync` hides paging from the caller, so the duplicate a concurrent
 /// write creates has to be resolved inside `RemoteStorage`. Reaching that
@@ -464,7 +577,7 @@ fn pagination_under_concurrent_writes_loses_no_trial_and_repeats_none_within_a_p
 /// thread and waits for it. No sleep and no race — the mutation is guaranteed
 /// to land between page one and page two.
 #[test]
-fn a_trial_mutated_between_two_client_pages_is_deduplicated_to_its_latest_snapshot() {
+fn a_trial_mutated_after_snapshot_is_not_mixed_into_later_pages() {
     // Over the wire's 512-trial default page bound, so the client's internal
     // loop needs a second page even for tiny trials.
     const TRIALS: usize = 600;
@@ -478,14 +591,16 @@ fn a_trial_mutated_between_two_client_pages_is_deduplicated_to_its_latest_snapsh
         .collect();
     // A trial page one certainly carries.
     let victim = trials[0];
+    let expected = inner.get_trial(victim).unwrap();
 
     let (page_served, on_page): (Sender<()>, Receiver<()>) = channel();
     let (resume, resumed): (Sender<()>, Receiver<()>) = channel();
     let writer_backend = Arc::clone(&inner);
     let writer: JoinHandle<()> = thread::spawn(move || {
-        // Exactly one mutation, immediately after exactly the first page.
+        // Exactly one step overwrite, immediately after exactly the first
+        // snapshot. The pinned session must retain the old value.
         if on_page.recv().is_ok() {
-            writer_backend.report(victim, 1, &[-1.0]).unwrap();
+            writer_backend.report(victim, 0, &[-1.0]).unwrap();
             resume.send(()).unwrap();
         }
         // The hook signals only once; this returns when it drops its sender.
@@ -494,7 +609,9 @@ fn a_trial_mutated_between_two_client_pages_is_deduplicated_to_its_latest_snapsh
 
     let hooked = Arc::new(HookedBackend {
         inner: Arc::clone(&inner),
-        after_page: Mutex::new(Some((page_served, resumed))),
+        after_snapshot: Mutex::new(Some((page_served, resumed))),
+        block_sync: None,
+        block_snapshot: None,
     });
     let remote = RemoteStorage::serve_embedded(hooked).unwrap();
 
@@ -517,17 +634,102 @@ fn a_trial_mutated_between_two_client_pages_is_deduplicated_to_its_latest_snapsh
     let latest = deltas
         .iter()
         .find(|delta| delta.trial.id == victim)
-        .expect("the mutated trial must be in the feed");
+        .expect("the victim trial must be in the feed");
     assert_eq!(
-        latest.trial,
-        inner.get_trial(victim).unwrap(),
-        "the surviving snapshot must be the later one, not the stale page-one copy"
+        latest.trial, expected,
+        "the pinned snapshot must not mix the post-snapshot step overwrite"
     );
+    let overwritten = inner.get_trial(victim).unwrap();
+    assert_eq!(overwritten.intermediates.len(), 1);
+    assert_eq!(overwritten.intermediates[0], (0, vec![-1.0]));
+    assert_ne!(
+        overwritten, expected,
+        "the scheduled writer must commit a later overwritten revision"
+    );
+}
+
+/// A `GetTrial` continuation must stay on the server's first immutable trial
+/// revision. The overwrite is scheduled after page one is fully materialized
+/// and before that page reaches the client; a fresh live read for page two
+/// would therefore mix the old and new value at the same step.
+#[test]
+fn get_trial_overwrite_between_pages_never_mixes_revisions() {
+    const REPORTS: u64 = 16_385;
+    let backend = Arc::new(MemStorage::new());
+    let study = backend
+        .create_study(StudyConfig::new("get-trial-between-pages"))
+        .unwrap();
+    let trial = dense_trial(&backend, study, REPORTS, 1, 0x4400);
+    let expected = backend.get_trial(trial).unwrap();
+    let server = serve_backend(shared(&backend));
+    let (proxy, seen_rx, release_tx, proxy_thread) = trial_page_proxy(server);
+    let reader = thread::spawn(move || {
+        let remote = RemoteStorage::connect(proxy).unwrap();
+        remote.get_trial(trial)
+    });
+
+    seen_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the first incomplete GetTrial page must reach the proxy");
+    backend.report(trial, 0, &[-99.0]).unwrap();
+    release_tx.send(()).unwrap();
+
+    let reconstructed = reader
+        .join()
+        .expect("the GetTrial reader joined")
+        .expect("the pinned walk must complete");
+    proxy_thread.join().unwrap();
+    assert_eq!(reconstructed, expected);
+    assert_eq!(reconstructed.intermediates[0], expected.intermediates[0]);
     assert_eq!(
-        latest.trial.intermediates.len(),
-        2,
-        "the mutation written between the two pages must be visible"
+        backend.get_trial(trial).unwrap().intermediates[0],
+        (0, vec![-99.0])
     );
+}
+
+/// `read_snapshot` owns the original request and may restart a whole walk when
+/// its server token is evicted. This exercises that path directly: the first
+/// snapshot page is held at a proxy, a filler `sync_limited` page evicts its
+/// one-entry session, and the public call must restart from the original
+/// cursor rather than append a new revision to the partial result.
+#[test]
+fn read_snapshot_restarts_after_page_session_eviction() {
+    let backend = Arc::new(MemStorage::new());
+    let study = backend
+        .create_study(StudyConfig::new("snapshot-session-eviction"))
+        .unwrap();
+    for _ in 0..513 {
+        backend.create_trial(study, None).unwrap();
+    }
+    let config = ServeConfig::new().with_max_page_session_entries(1);
+    let server = serve_backend_with_config(shared(&backend), config);
+    let (proxy, seen_rx, release_tx, proxy_thread) = snapshot_page_proxy(server);
+    let reader = thread::spawn(move || {
+        let remote = RemoteStorage::connect(proxy).unwrap();
+        remote.read_snapshot(&SnapshotRequest::new(study))
+    });
+
+    seen_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the first snapshot page must reach the proxy");
+    let filler = RemoteStorage::connect(server).unwrap();
+    let filler_page = filler
+        .sync_limited(study, Cursor::BEGIN, 1)
+        .expect("the filler page must create a replacement session");
+    assert!(filler_page.more, "the filler must retain a live page token");
+    release_tx.send(()).unwrap();
+
+    let snapshot = reader
+        .join()
+        .expect("the snapshot reader joined")
+        .expect("the snapshot must restart within its bounded budget");
+    proxy_thread.join().unwrap();
+    assert_eq!(snapshot.deltas().len(), 513);
+    assert_eq!(
+        snapshot.consistency(),
+        atune_core::storage::SnapshotConsistency::Atomic
+    );
+    assert!(snapshot.outboxes().is_empty());
 }
 
 /// A [`Storage`] that delegates to a `MemStorage` and, once, lets another
@@ -538,8 +740,25 @@ fn a_trial_mutated_between_two_client_pages_is_deduplicated_to_its_latest_snapsh
 #[derive(Debug)]
 struct HookedBackend {
     inner: Arc<MemStorage>,
-    /// Taken by the first `sync_limited` that reports `more`; `None` after.
-    after_page: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// Taken by the first snapshot read; `None` after.
+    after_snapshot: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// Optional barrier that holds the backend's first sync call open while a
+    /// control-plane lifecycle request proves it can still make progress.
+    block_sync: Option<Arc<BlockingSync>>,
+    /// Optional barrier after the backend materializes one canonical snapshot.
+    block_snapshot: Option<Arc<BlockingSnapshot>>,
+}
+
+#[derive(Debug)]
+struct BlockingSync {
+    entered: Mutex<Option<Sender<()>>>,
+    release: Mutex<Receiver<()>>,
+}
+
+#[derive(Debug)]
+struct BlockingSnapshot {
+    entered: Mutex<Option<Sender<()>>>,
+    release: Mutex<Receiver<()>>,
 }
 
 impl Storage for HookedBackend {
@@ -580,30 +799,314 @@ impl Storage for HookedBackend {
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
         self.inner.get_state(scope)
     }
-    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
-        self.inner.sync(study, cursor)
-    }
-    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
-        let page = self.inner.sync_limited(study, cursor, max_trials)?;
-        if page.more {
-            // This page's contents are already decided, so releasing the writer
-            // here models a commit that happens after the page was read and
-            // before the next request arrives.
-            let hook = self
-                .after_page
+    fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
+        let snapshot = self.inner.read_snapshot(request)?;
+        if let Some(block) = &self.block_snapshot {
+            if let Some(sender) = block
+                .entered
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some((served, resumed)) = hook {
-                served.send(()).unwrap();
-                resumed.recv().unwrap();
+                .take()
+            {
+                sender.send(()).unwrap();
             }
+            block
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .unwrap();
+        }
+        Ok(snapshot)
+    }
+    fn trial_lifecycle(&self) -> Option<&dyn atune_core::storage::TrialLifecycleStorage> {
+        self.inner.trial_lifecycle()
+    }
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        if let Some(block) = &self.block_sync {
+            if let Some(sender) = block
+                .entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                sender.send(()).unwrap();
+            }
+            block
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .unwrap();
+        }
+        let page = self.inner.sync(study, cursor)?;
+        let hook = self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((served, resumed)) = hook {
+            served.send(()).unwrap();
+            resumed.recv().unwrap();
         }
         Ok(page)
+    }
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
+        self.inner.sync_limited(study, cursor, max_trials)
     }
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.inner.get_trial(trial)
     }
+}
+
+/// A canonical snapshot keeps its pending-finalization record at the revision
+/// materialized before another worker advances that record. The side-state
+/// page is deliberately after the trial-page boundary, so the check covers a
+/// continuation rather than only the first response.
+#[test]
+fn a_pinned_snapshot_keeps_pending_outbox_before_a_between_page_refresh() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FinalizationIntent, OutboxAdvanceRequest, OutboxPhase,
+        ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+    };
+
+    let inner = Arc::new(MemStorage::new());
+    let study = inner
+        .create_study(StudyConfig::new("snapshot-outbox-refresh"))
+        .unwrap();
+    for _ in 0..513 {
+        inner.create_trial(study, None).unwrap();
+    }
+    let lifecycle = inner.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1_000)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("the lifecycle budget admits one trial"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(73),
+            10,
+        ))
+        .unwrap();
+    let outbox = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed("pending".to_owned())),
+            FinalizationIntent::new(),
+        )
+        .unwrap();
+
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let hooked = Arc::new(HookedBackend {
+        inner: Arc::clone(&inner),
+        after_snapshot: Mutex::new(None),
+        block_sync: None,
+        block_snapshot: Some(Arc::new(BlockingSnapshot {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        })),
+    });
+    let remote = Arc::new(RemoteStorage::serve_embedded(hooked).unwrap());
+    let reader_remote = Arc::clone(&remote);
+    let reader = thread::spawn(move || {
+        reader_remote.read_snapshot(&SnapshotRequest::new(study).with_outbox())
+    });
+
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the snapshot must materialize before the refresh");
+    assert_eq!(
+        lifecycle.get_outbox(outbox).unwrap().unwrap().phase,
+        OutboxPhase::Initial
+    );
+    assert_eq!(
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(outbox, OutboxPhase::Initial))
+            .unwrap(),
+        OutboxPhase::Sampler
+    );
+    release_tx.send(()).unwrap();
+
+    let snapshot = reader.join().expect("the snapshot reader joined").unwrap();
+    assert_eq!(snapshot.outboxes().len(), 1);
+    assert_eq!(
+        snapshot.outboxes()[0].phase,
+        OutboxPhase::Initial,
+        "the pinned snapshot must retain the pre-refresh outbox phase"
+    );
+    assert_eq!(
+        lifecycle.get_outbox(outbox).unwrap().unwrap().phase,
+        OutboxPhase::Sampler,
+        "the between-page refresh must still commit to the live backend"
+    );
+}
+
+/// The data connection may spend minutes in a page read, but lease/control
+/// traffic uses a lazy second socket and must not wait behind that call.
+#[test]
+fn a_blocked_data_page_does_not_block_lifecycle_control_traffic() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let inner = Arc::new(MemStorage::new());
+    let study = inner
+        .create_study(StudyConfig::new("control-progress"))
+        .unwrap();
+    let lifecycle = inner.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
+            study,
+            Some(1),
+        ))
+        .unwrap()
+    {
+        atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
+        atune_core::storage::ReservationOutcome::Exhausted => {
+            panic!("fresh budget must have capacity")
+        }
+    };
+    let token = lifecycle
+        .claim(atune_core::storage::ClaimRequest::new(
+            atune_core::storage::ClaimTarget::Reservation(reservation),
+            atune_core::id::WorkerId::new(1),
+            10,
+        ))
+        .unwrap();
+    let trial = reservation.trial_id();
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let hooked = Arc::new(HookedBackend {
+        inner: Arc::clone(&inner),
+        after_snapshot: Mutex::new(None),
+        block_sync: Some(Arc::new(BlockingSync {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        })),
+        block_snapshot: None,
+    });
+    let remote = Arc::new(RemoteStorage::serve_embedded(hooked).unwrap());
+
+    let data_remote = Arc::clone(&remote);
+    let data = thread::spawn(move || data_remote.sync(study, Cursor::BEGIN));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the data request must reach the blocked backend");
+
+    let control_remote = Arc::clone(&remote);
+    let (control_tx, control_rx) = channel();
+    thread::spawn(move || {
+        let result = control_remote
+            .trial_lifecycle()
+            .expect("the MemStorage lifecycle capability is advertised")
+            .renew(atune_core::storage::RenewRequest::new(token, 20));
+        control_tx.send(result).unwrap();
+    });
+    let observation = control_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("lifecycle control traffic must bypass the blocked data page")
+        .expect("the existing lease must be renewable");
+    assert_eq!(observation.trial_id(), trial);
+
+    release_tx.send(()).unwrap();
+    let (deltas, _) = data.join().expect("data request thread joined").unwrap();
+    assert_eq!(deltas.len(), 1);
+}
+
+/// The public cursor-only continuation API cannot identify two equal walks by
+/// call-site. A second same-identity walk is rejected while the first is in
+/// flight, so neither caller can consume the other's server-pinned token.
+#[test]
+fn same_cursor_sync_walks_do_not_alias_a_page_session() {
+    let inner = Arc::new(MemStorage::new());
+    let study = inner
+        .create_study(StudyConfig::new("same-cursor-walks"))
+        .unwrap();
+    for _ in 0..3 {
+        inner.create_trial(study, None).unwrap();
+    }
+
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let hooked = Arc::new(HookedBackend {
+        inner: Arc::clone(&inner),
+        after_snapshot: Mutex::new(None),
+        block_sync: Some(Arc::new(BlockingSync {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        })),
+        block_snapshot: None,
+    });
+    let remote = Arc::new(RemoteStorage::serve_embedded(hooked).unwrap());
+    let first_remote = Arc::clone(&remote);
+    let first = thread::spawn(move || first_remote.sync_limited(study, Cursor::BEGIN, 1));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the first walk must reach the backend barrier");
+
+    let conflict = remote.sync_limited(study, Cursor::BEGIN, 1);
+    assert!(matches!(
+        conflict,
+        Err(Error::Conflict(message)) if message.contains("already in flight")
+    ));
+
+    release_tx.send(()).unwrap();
+    let first_page = first.join().expect("first walk thread joined").unwrap();
+    assert_eq!(first_page.deltas.len(), 1);
+    assert!(first_page.more);
+}
+
+/// If the server evicts a continuation while a caller is between pages, the
+/// cursor-only API cannot safely restart at that middle cursor. It returns a
+/// typed restart-required error and never exposes a post-overwrite page that
+/// could be appended to the old partial result.
+#[test]
+fn an_evicted_sync_limited_session_requires_a_whole_walk_restart() {
+    let backend = Arc::new(MemStorage::new());
+    let study = backend
+        .create_study(StudyConfig::new("evicted-sync-limited"))
+        .unwrap();
+    let victim = dense_trial(&backend, study, 1, 1, 0x5500);
+    backend.create_trial(study, None).unwrap();
+    backend.create_trial(study, None).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = ServeConfig::new().with_max_page_session_entries(1);
+    let server_backend: Arc<dyn Storage> = backend.clone();
+    thread::spawn(move || serve_with(server_backend, listener, config));
+
+    let first = RemoteStorage::connect(addr).unwrap();
+    let first_page = first.sync_limited(study, Cursor::BEGIN, 1).unwrap();
+    assert!(first_page.more);
+    let expected = first_page
+        .deltas
+        .iter()
+        .find(|delta| delta.trial.id == victim)
+        .map(|delta| delta.trial.clone());
+
+    // Change the already observed trial, then force a different server-side
+    // materialization. Its session occupies the sole cache slot and evicts
+    // `first_page`'s token.
+    backend.report(victim, 0, &[-7.0]).unwrap();
+    let second = RemoteStorage::connect(addr).unwrap();
+    let second_page = second.sync_limited(study, Cursor::BEGIN, 1).unwrap();
+    assert!(second_page.more);
+
+    let error = first
+        .sync_limited(study, first_page.cursor, 1)
+        .expect_err("an evicted continuation must not restart at its middle cursor");
+    assert!(matches!(
+        error,
+        Error::Storage(message)
+            if message.contains("sync_limited page session restart required")
+                && message.contains("discard partial pages")
+    ));
+    assert_eq!(expected.map(|trial| trial.intermediates.len()), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -776,11 +1279,22 @@ fn the_server_refuses_a_peer_announcing_an_older_wire_version_and_closes() {
     let _ = writer.write_all(b"\"CatalogList\"\n");
     let _ = writer.flush();
     let mut rest = Vec::new();
-    reader.read_to_end(&mut rest).unwrap();
-    assert!(
-        rest.is_empty(),
-        "the server must close on a refused handshake, not answer: {rest:?}"
-    );
+    // Two endings satisfy that claim, and which one arrives is a race this test
+    // cannot win. The request above is written to a socket the server is
+    // closing without reading; if it lands in the receive queue *before* the
+    // close, POSIX requires the close to send an `RST` rather than a `FIN`, and
+    // the read below then fails with `ConnectionReset` instead of reporting
+    // end-of-file. Both mean "closed without answering" — the only outcome this
+    // test forbids is a *reply* — so both pass, and an `unwrap` here made the
+    // faster half of a kernel race a red build.
+    match reader.read_to_end(&mut rest) {
+        Ok(_) => assert!(
+            rest.is_empty(),
+            "the server must close on a refused handshake, not answer: {rest:?}"
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(err) => panic!("the stream must end, by EOF or by reset, not by {err}"),
+    }
 }
 
 /// A raw peer that completes only the handshake, used to put a hostile or

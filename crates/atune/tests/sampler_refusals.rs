@@ -1,0 +1,117 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "an integration test may panic"
+)]
+//! Open search spaces are asserted mechanically over the built-in
+//! samplers: a study with an open search space
+//! refuses every bound-coupled sampler at `create`, and the refusal
+//! criterion is a checkable predicate rather than a hand-kept list — so a
+//! future sampler with persisted state cannot join the allowed set by
+//! omission.
+
+use std::sync::Arc;
+
+use atune::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
+use atune::space::{Distribution, ParamSpec, SpaceSchema};
+use atune::{Budget, Error, Study, StudyConfig};
+use atune_core::space::{Open, SpacePolicy};
+
+/// The space the snapshotting sampler is built over — discrete, so
+/// `Grid::new` accepts it.
+fn grid_space() -> SpaceSchema {
+    SpaceSchema::new([ParamSpec::new("k", Distribution::int(0, 4).unwrap()).unwrap()]).unwrap()
+}
+
+/// the refusal criterion, exactly as production applies it: clause 1 is
+/// the sampler's own declaration, clause 2 is `state()` being `Some`.
+fn refused(sampler: &dyn Sampler) -> bool {
+    sampler.snapshots_space() || sampler.state().unwrap().is_some()
+}
+
+/// Every constructible built-in, by name, under the features this test was
+/// compiled with.
+fn registry() -> Vec<(&'static str, Arc<dyn Sampler>)> {
+    #[allow(
+        unused_mut,
+        reason = "the pushes below are feature-gated; a featureless build never mutates"
+    )]
+    let mut all: Vec<(&'static str, Arc<dyn Sampler>)> = vec![
+        ("Random", Arc::new(Random::new())),
+        ("Qmc", Arc::new(Qmc::new())),
+        ("Tpe", Arc::new(Tpe::new())),
+        ("Grid", Arc::new(Grid::new(grid_space()).unwrap())),
+        ("Nsga2", Arc::new(Nsga2::new())),
+        ("Dehb", Arc::new(Dehb::new(1, 9).unwrap())),
+    ];
+    #[cfg(feature = "gp")]
+    all.push(("GpEi", Arc::new(atune::sampler::GpEi::default())));
+    #[cfg(feature = "cmaes")]
+    all.push(("Cmaes", Arc::new(atune::sampler::Cmaes::new())));
+    #[cfg(feature = "carbs")]
+    all.push(("Carbs", Arc::new(atune::sampler::Carbs::default())));
+    all
+}
+
+/// The registry sweep: the refused set is exactly the four bound-coupled
+/// built-ins (of those compiled in), and — the fail-closed half — any
+/// sampler whose `state()` is `Some` is refused, so a new stateful sampler
+/// is refused by default rather than allowed by omission.
+#[test]
+fn the_refusal_criterion_partitions_the_built_ins() {
+    let expected_refused = ["Grid", "Cmaes", "Dehb", "Nsga2"];
+    for (name, sampler) in registry() {
+        let want = expected_refused.contains(&name);
+        assert_eq!(
+            refused(sampler.as_ref()),
+            want,
+            "`{name}` should be {}",
+            if want { "refused" } else { "allowed" },
+        );
+        if sampler.state().unwrap().is_some() {
+            assert!(
+                expected_refused.contains(&name),
+                "`{name}` persists state but is missing from the refusal set",
+            );
+        }
+    }
+}
+
+/// The refusal fires at `create`, before a single trial runs, and names the
+/// conflict (: `Unsupported`, not `InvalidSpace` — the space is
+/// well-formed, the sampler cannot honour a growing one).
+#[test]
+fn a_bound_coupled_sampler_is_refused_at_create() {
+    let policy = SpacePolicy::new()
+        .insert("k", Open::new(Distribution::int(0, 4).unwrap()).up())
+        .unwrap();
+    let refused_at_create: Vec<(&str, Arc<dyn Sampler>)> = vec![
+        ("Grid", Arc::new(Grid::new(grid_space()).unwrap())),
+        ("Nsga2", Arc::new(Nsga2::new())),
+        ("Dehb", Arc::new(Dehb::new(1, 9).unwrap())),
+        #[cfg(feature = "cmaes")]
+        ("Cmaes", Arc::new(atune::sampler::Cmaes::new())),
+    ];
+    for (name, sampler) in refused_at_create {
+        let err = Study::builder()
+            .sampler(sampler)
+            .policy(policy.clone())
+            .budget(Budget::trials(4))
+            .create(StudyConfig::new(format!("refuse-{name}")).with_space(grid_space()))
+            .err()
+            .unwrap_or_else(|| panic!("`{name}` with an open space must not create"));
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "`{name}`: expected Unsupported, got {err}",
+        );
+    }
+
+    // And an allowed sampler with the same policy creates fine.
+    Study::builder()
+        .sampler(Arc::new(Tpe::new()))
+        .policy(policy)
+        .budget(Budget::trials(4))
+        .create(StudyConfig::new("allow-tpe").with_space(grid_space()))
+        .expect("Tpe recomputes from history and must be allowed");
+}

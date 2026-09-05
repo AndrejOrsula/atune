@@ -55,10 +55,11 @@
 //!
 //! # Concurrency and portability
 //!
-//! Three checks spawn threads:
+//! Four checks spawn threads:
 //! [`check_race_free_trial_numbering`],
 //! [`check_exactly_one_thread_wins_a_transition`] and
-//! [`check_sync_survives_interleaved_writers`]. They exist unconditionally so
+//! [`check_sync_survives_interleaved_writers`], plus
+//! [`check_study_catalog_create_if_empty_is_atomic`]. They exist unconditionally so
 //! that the macro's expansion does not depend on your crate's feature set, but
 //! their bodies compile only with `atune_core`'s `system` feature on a
 //! non-`wasm` target. Everywhere else — a `wasm32` build, a

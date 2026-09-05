@@ -13,8 +13,20 @@
 //! A journal file is externally shaped input in the only sense that matters: it
 //! is bytes that outlive the process that wrote them, and the process that reads
 //! them cannot assume anything about how the writer died, what a filesystem
-//! flushed, or what a backup tool did to the file in between. The three
-//! properties here treat it that way.
+//! flushed, or what a backup tool did to the file in between. The properties
+//! here treat it that way.
+//!
+//! # The two histories
+//!
+//! [`replaying_a_journal_from_disk_reproduces_the_memory_backend_that_ran_the_same_operations`]
+//! and the two fault properties generate **raw CRUD** histories.
+//! [`a_journal_replays_the_lifecycle_history_the_memory_backend_performed`]
+//! generates **ownership** histories — reserve, claim, renew, fence,
+//! stale-failure, terminal and the finalization outbox — against the same
+//! model. They are separate languages because a lifecycle-managed trial refuses
+//! raw CRUD by design, so an interleaved sequence would spend most of its ops
+//! bouncing off the `managed` marker; see [`LifeOp`] for the full argument and
+//! for what that separation leaves uncovered.
 //!
 //! # How this complements `journal_recovery.rs`
 //!
@@ -49,12 +61,21 @@ use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage::lifecycle::{
+    AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
+    FencedMutationRequest, FinalizedStateRequest, RenewRequest, ReserveAndCreateRequest,
+    TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
+};
 use atune_core::storage::{
-    Cursor, Durability, JournalOptions, JournalStorage, MemStorage, Scope, StateBlob, Storage,
+    Cursor, Durability, FinalizationIntent, JournalOptions, JournalStorage, MemStorage,
+    OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
+    OutboxPhase, ReplacementOutcome, ReplacementSpec, ReservationOutcome, Scope, StateBlob,
+    Storage,
 };
 use atune_core::study::{Direction, StudyConfig};
-use atune_core::trial::TrialState;
+use atune_core::trial::{TrialState, TrialTemplate};
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,18 +87,23 @@ use std::sync::Arc;
 /// Cases for the model-equivalence property.
 ///
 /// Every case writes a real file and reopens it, so a case costs real I/O
-/// rather than the microseconds a `MemStorage` case costs. Measured at 1.7 s
-/// for the property, i.e. ~35 ms per case, almost all of it filesystem work.
+/// rather than the microseconds a `MemStorage` case costs — ~35 ms per case,
+/// almost all of it filesystem work.
 const EQUIVALENCE_CASES: u32 = 48;
 
 /// Cases for the two fault properties.
 ///
 /// Each case builds a journal **and then reopens it once per sampled fault**,
 /// so the cost multiplier is `FAULT_CASES × FAULTS_PER_CASE` — 32 × up to 5 is
-/// ~160 replays per property, measured at 1.3 s and 2.6 s. Coverage here is
+/// ~160 replays per property. Coverage here is
 /// bought with the *product*, not with the case count alone, which is why the
 /// case count is the lower of the two numbers: five cuts of one journal explore
 /// more of the fault space than one cut of five journals costs less to reach.
+///
+/// Each case now builds its journal from **both** generated languages, so the
+/// file is roughly twice as long and carries every lifecycle record kind; the
+/// count is unchanged because the extra coverage came from the record mix, not
+/// from more journals.
 const FAULT_CASES: u32 = 32;
 
 /// Sampled faults per generated journal — see [`FAULT_CASES`].
@@ -119,16 +145,10 @@ fn options(clock: &Arc<ManualClock>) -> JournalOptions {
     JournalOptions::new()
         .worker(WorkerId::new(0))
         .clock(Arc::clone(clock) as Arc<dyn Clock>)
-        // `Os` rather than the default `Record`, and it costs these properties
-        // nothing. `Record` `fsync`s after every single record, which is what
-        // makes "a call that returned is on the disk" true for a process that
-        // may be `SIGKILL`ed at any instant — and no property here is killed at
-        // any instant. Each one builds a journal, *drops the handle* (which
-        // flushes), and only then reads or damages the bytes, so the file
-        // content under test is byte-identical either way. Keeping `Record`
-        // cost 20 s of `fsync` round trips across the file against 5.7 s
-        // without, for no additional coverage; `journal_recovery.rs` keeps
-        // `Record`, where the real `kill -9` makes the difference observable.
+        // `Os` is sufficient here: each case drops its handle before it reads
+        // or damages the bytes, and no case claims evidence about a machine
+        // crash. The recovery integration test covers the stronger Record
+        // setting at the actual process-kill boundary.
         .durability(Durability::Os)
         // Automatic snapshots are off so that a `Snapshot` op is the *only*
         // thing that writes the sidecar: a property that samples faults needs
@@ -290,6 +310,15 @@ enum Outcome {
     Number(u64),
     Study(u64),
     Err(&'static str),
+    /// A lifecycle return rendered through `Debug`.
+    ///
+    /// The lifecycle entry points answer with eight different value types
+    /// (tokens, observations, phases, reservation and replacement outcomes),
+    /// every one of which is part of the contract both backends must honour.
+    /// Rendering rather than enumerating them keeps the whole return value in
+    /// the comparison — a backend that got the epoch right and the heartbeat
+    /// sequence wrong would survive a variant-only check.
+    Rendered(String),
 }
 
 fn label(error: &Error) -> &'static str {
@@ -301,6 +330,15 @@ fn label(error: &Error) -> &'static str {
         Error::InvalidSpace(_) => "InvalidSpace",
         Error::Unsupported(_) => "Unsupported",
         Error::Storage(_) => "Storage",
+        // The two rejection variants the lifecycle surface is built on. Without
+        // them both collapse into `Other` together with everything else, and a
+        // backend that refused a forged token as `LostRace` where the model
+        // refused it as `LeaseLost` would compare equal — which would defeat
+        // the fencing half of
+        // [`a_journal_replays_the_lifecycle_history_the_memory_backend_performed`],
+        // the half that is the whole reason to generate forged tokens at all.
+        Error::LeaseLost => "LeaseLost",
+        Error::LostRace => "LostRace",
         _ => "Other",
     }
 }
@@ -308,6 +346,15 @@ fn label(error: &Error) -> &'static str {
 fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcome {
     match result {
         Ok(value) => ok(value),
+        Err(error) => Outcome::Err(label(&error)),
+    }
+}
+
+/// [`outcome`] for the lifecycle returns, which have no shared shape to project
+/// onto — see [`Outcome::Rendered`].
+fn rendered<T: std::fmt::Debug>(result: Result<T, Error>) -> Outcome {
+    match result {
+        Ok(value) => Outcome::Rendered(format!("{value:?}")),
         Err(error) => Outcome::Err(label(&error)),
     }
 }
@@ -559,17 +606,16 @@ const MAX_STUDIES: u64 = 8;
 /// # The one field that is normalized away, and why
 ///
 /// [`FrozenTrial::worker`] is blanked before rendering, because the two
-/// reference backends **do not agree on it** and this property is not the place
-/// to decide which is right. `JournalStorage` stamps it — the appending worker
-/// on `create_trial`, and again on every transition into `Running`
-/// ("ownership moves with the transition") — while `MemStorage` never writes
-/// the field at all, and `FrozenTrial::worker`'s own documentation still says
-/// it is "**Reserved, and `None` on every trial the current implementation produces**". Comparing it
-/// would make this property fail on the very first generated `create_trial` for
-/// a reason that has nothing to do with replay fidelity, which is what it is
-/// here to measure. The divergence itself is reported separately; it is a
-/// `Storage`-contract question (a backend-independent field that two backends
-/// fill differently), not a journal-format one.
+/// reference backends legitimately disagree on it. `JournalStorage` stamps it —
+/// the appending worker on `create_trial`, and again on every transition into
+/// `Running` ("ownership moves with the transition") — while `MemStorage` has no
+/// worker identity of its own to stamp and writes the field only when a
+/// lifecycle claim names one. That is a documented property of the field rather
+/// than a defect: the identity belongs to the *handle*, not to the history, so
+/// it is not a cross-backend record invariant and `FrozenTrial::worker` says as
+/// much. Comparing it would make this property fail on the very first generated
+/// `create_trial` for a reason that has nothing to do with replay fidelity,
+/// which is what it is here to measure.
 ///
 /// [`FrozenTrial::worker`]: atune_core::trial::FrozenTrial::worker
 fn canonical(storage: &dyn Storage) -> String {
@@ -640,6 +686,37 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
                     trial.study.get()
                 ));
             }
+            // The *third* read path. A lease observation is assembled from the
+            // durable ownership block, which a snapshot persists as an array
+            // separate from the trial records — so this is a comparison one
+            // corrupted byte in the sidecar can break without breaking either
+            // record's own grammar. Every trial has an observation, managed or
+            // not; an unmanaged one reads as the zero lease, which is why the
+            // observation must at least *exist* for a trial the feed reports.
+            //
+            // Only one direction of the owner comparison is a law, and the
+            // asymmetry is the point. A claim writes the lease owner and the
+            // trial's `worker` together, so a lease that names an owner pins
+            // the record's worker. The converse is false twice over: a raw
+            // `try_transition` into `Running` stamps `worker` with the *writing*
+            // worker and creates no lease at all, and `terminal`, `pause` and
+            // `fail_stale` each clear the lease owner while leaving `worker` as
+            // the provenance of who last ran the trial. Asserting the converse
+            // would fail on an ordinary finished trial.
+            if let Some(life) = storage.trial_lifecycle() {
+                let observed = life
+                    .observe(trial.id)
+                    .map_err(|err| format!("observe({}) failed: {err}", trial.id.get()))?;
+                if let Some(owner) = observed.owner()
+                    && trial.worker != Some(owner)
+                {
+                    return Err(format!(
+                        "trial {} is leased to {owner:?} but its record names worker {:?}",
+                        trial.id.get(),
+                        trial.worker
+                    ));
+                }
+            }
             // A trial's objective arity is the study's direction count. Replay
             // validates this explicitly, so a study that opens must honour it.
             if let Some(values) = &trial.values
@@ -664,6 +741,35 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
                         trial.id.get()
                     ));
                 }
+            }
+        }
+    }
+    // A finalization outbox is keyed by the trial it finalizes, and the snapshot
+    // persists the outbox array separately from the trial array — so a record
+    // naming a trial no study reports is a study contradicting itself, however
+    // well-formed each half is on its own.
+    if let Some(life) = storage.trial_lifecycle() {
+        let mut known = BTreeSet::new();
+        for raw in 0..MAX_STUDIES {
+            let study = StudyId::new(raw);
+            if storage.study_config(study).is_err() {
+                continue;
+            }
+            let (deltas, _) = storage
+                .sync(study, Cursor::BEGIN)
+                .map_err(|err| format!("sync of study {raw} failed: {err}"))?;
+            known.extend(deltas.iter().map(|delta| delta.trial.id));
+        }
+        let records = life
+            .list_outbox()
+            .map_err(|err| format!("list_outbox failed: {err}"))?;
+        for record in records {
+            if !known.contains(&record.key.trial_id()) {
+                return Err(format!(
+                    "outbox {:?} finalizes trial {} that no study reports",
+                    record.key,
+                    record.key.trial_id().get()
+                ));
             }
         }
     }
@@ -787,9 +893,18 @@ proptest! {
     /// the states the writer actually passed through. That statement is exactly
     /// "a record that was never finished is a record that never happened",
     /// independent of how many records there are or what they contain.
+    ///
+    /// The history is woven from **both** generated languages (see [`MixedOp`]),
+    /// so the record kinds a cut can tear include the lifecycle ones — a claim
+    /// carrying its initial parameters and state, a fence, a stale-failure with
+    /// its finalization intent, a terminal with its outbox — and the state
+    /// membership is checked through [`lifecycle_canonical`], which keeps the
+    /// owner, the lease observation and the outbox listing that [`canonical`]
+    /// drops.
     #[test]
     fn cutting_a_generated_journal_at_any_offset_recovers_a_state_the_writer_actually_held(
         ops in sequence_strategy(),
+        life_ops in life_sequence_strategy(),
         cuts in prop::collection::vec(0u16..=u16::MAX, 1..=FAULTS_PER_CASE),
     ) {
         let dir = TempDir::new("truncate");
@@ -800,17 +915,19 @@ proptest! {
         // the surviving records, which is correct but is a different claim; the
         // sweep this complements also runs snapshot-free.
         let ops: Vec<Op> = ops.into_iter().filter(|op| !matches!(op, Op::Snapshot)).collect();
+        let ops = interleave(ops, life_ops);
 
         let journal = JournalStorage::with_options(&path, options(&clock))?;
         let mut ctx = Ctx::default();
+        let mut life_ctx = LifeCtx::default();
         // Every state the writer passed through, starting from the empty one a
         // header-only file recovers — the seeding writes records too, and a cut
         // can land inside them.
-        let mut prefixes = vec![canonical(&journal)];
-        seed_with(&journal, &mut ctx, |storage| prefixes.push(canonical(storage)));
+        let mut prefixes = vec![lifecycle_canonical(&journal)];
+        seed_with(&journal, &mut ctx, |storage| prefixes.push(lifecycle_canonical(storage)));
         for op in &ops {
-            apply(&journal, &mut ctx, op);
-            prefixes.push(canonical(&journal));
+            apply_mixed(&journal, &mut ctx, &mut life_ctx, op);
+            prefixes.push(lifecycle_canonical(&journal));
             clock.advance(10);
         }
         drop(journal);
@@ -835,7 +952,7 @@ proptest! {
                 .map_err(|err| TestCaseError::fail(format!(
                     "a journal cut to {at} of {} bytes must still open: {err}", full.len()
                 )))?;
-            let observed = canonical(&recovered);
+            let observed = lifecycle_canonical(&recovered);
             prop_assert!(
                 prefixes.contains(&observed),
                 "cutting to {} bytes recovered a state the writer never held:\n{}",
@@ -844,11 +961,11 @@ proptest! {
             );
             // A recovered journal is not a museum piece: it must be writable,
             // and the write must itself survive a reopen.
-            let before = canonical(&recovered);
+            let before = lifecycle_canonical(&recovered);
             drop(recovered);
             let again = reopen(&cut_path, &clock)?;
             prop_assert_eq!(
-                canonical(&again),
+                lifecycle_canonical(&again),
                 before,
                 "replaying the same cut file twice gave two different studies"
             );
@@ -894,18 +1011,28 @@ proptest! {
     #[test]
     fn a_single_byte_change_anywhere_in_a_journal_is_a_typed_error_or_a_self_consistent_study(
         ops in sequence_strategy(),
+        life_ops in life_sequence_strategy(),
         faults in prop::collection::vec((0u16..=u16::MAX, any::<u8>(), any::<bool>()), 1..=FAULTS_PER_CASE),
     ) {
         let dir = TempDir::new("corrupt");
         let path = dir.join("study.jsonl");
         let clock = Arc::new(ManualClock::new(1_000));
 
+        // Both languages (see [`MixedOp`]), so the byte under the mutation can
+        // belong to an owner epoch, a heartbeat sequence, an outbox phase or a
+        // finalization intent as readily as to a parameter value — and, in the
+        // sidecar, to the durable ownership block a snapshot persists
+        // *separately* from the trial record, which is the one place a single
+        // byte can make two read paths disagree.
+        let ops = interleave(ops, life_ops);
+
         let journal = JournalStorage::with_options(&path, options(&clock))?;
         let mut ctx = Ctx::default();
+        let mut life_ctx = LifeCtx::default();
         seed(&journal, &mut ctx);
         for op in &ops {
-            apply(&journal, &mut ctx, op);
-            if matches!(op, Op::Snapshot) {
+            apply_mixed(&journal, &mut ctx, &mut life_ctx, op);
+            if matches!(op, MixedOp::Crud(Op::Snapshot)) {
                 journal.snapshot()?;
             }
             clock.advance(10);
@@ -1007,5 +1134,734 @@ proptest! {
             let _ = std::fs::remove_file(&case_snapshot);
             let _ = std::fs::remove_file(work.join(&format!("case-{nth}.jsonl.lock")));
         }
+    }
+}
+
+// =========================================================================
+// the lifecycle language
+// =========================================================================
+
+/// Cases for the lifecycle-equivalence property.
+///
+/// A case costs what an [`EQUIVALENCE_CASES`] case costs plus the mid-history
+/// reopens its sequence asks for, and it runs every op twice — once per
+/// backend. All four properties together measure at ~7.5 s.
+///
+/// Higher than the other three because the surface needs a *chain* before it
+/// says anything: an outbox record exists only after a reserve, a claim and a
+/// terminal-with-intent have all landed on the same trial, and the phase
+/// ladder, the effect-key idempotency and the external acknowledgement all sit
+/// behind that record. At 32 cases the whole outbox half of the property was
+/// reached about a dozen times; the tally on [`life_op_strategy`] is what this
+/// count buys.
+const LIFECYCLE_CASES: u32 = 96;
+
+/// One generated lifecycle call.
+///
+/// Kept separate from [`Op`] rather than folded into it, for two reasons. The
+/// smaller one is that [`op_strategy`]'s weights are pinned by a measurement
+/// and by a checked-in regression seed, and any change to that strategy
+/// silently repoints the seed at a different sequence. The larger one is that
+/// the two languages barely mix: a lifecycle-managed trial refuses raw CRUD by
+/// design, so an interleaved sequence would spend most of its ops being
+/// rejected on the `managed` marker rather than exercising either surface.
+///
+/// The bound that leaves is worth stating: the two fault properties above
+/// generate their journals from [`op_strategy`], so the lifecycle record kinds
+/// — reserve, claim, renew, fence, stale-failure, terminal, outbox — are
+/// covered here against *replay* but are not yet covered against *truncation
+/// and corruption*. Extending the fault properties to a second generator is the
+/// natural next step and is not done here.
+///
+/// Unlike [`Op`], this language deliberately generates rejections as well as
+/// acceptances. Fencing is the whole point of the surface: a token that should
+/// be refused and is not is the failure mode, and it is only observable if
+/// forged tokens are generated. `skew` selects between the live token and three
+/// forgeries — a bumped epoch, a stale epoch, and a foreign worker.
+#[derive(Debug, Clone)]
+enum LifeOp {
+    Reserve {
+        study: u8,
+        budget: u8,
+    },
+    Abandon {
+        trial: u8,
+    },
+    Claim {
+        trial: u8,
+        worker: u8,
+        paused: bool,
+        params: bool,
+        state: bool,
+    },
+    Renew {
+        token: u8,
+        skew: u8,
+    },
+    Fenced {
+        token: u8,
+        skew: u8,
+        mutation: u8,
+        raw: u8,
+    },
+    Terminal {
+        token: u8,
+        skew: u8,
+        outcome: u8,
+        intent: bool,
+    },
+    FailStale {
+        trial: u8,
+        forge: bool,
+    },
+    AdvanceOutbox {
+        key: u8,
+        jump: bool,
+        effects: bool,
+    },
+    CompleteEffect {
+        key: u8,
+        effect: u8,
+    },
+    CreateReplacement {
+        key: u8,
+        effect: u8,
+    },
+    FinalizedState {
+        trial: u8,
+        version: u8,
+    },
+    /// Drop the handle and replay the file. The model is untouched, which is
+    /// the claim: a reopen must be invisible in the state it reconstructs.
+    Reopen,
+}
+
+/// The op mix.
+///
+/// The weights and the two skewed booleans were tuned against a tally of every
+/// op's outcome, printed once during development and then deleted, exactly as
+/// [`op_strategy`]'s were. At these weights it reads, over one run of the
+/// property:
+///
+/// - **`Claim`** — 264 accepted against 308 `LeaseLost`, so the single-owner
+///   rule is exercised from both sides rather than one;
+/// - **the fences** — 612 `LeaseLost` refusals across `renew`, `fenced_mutate`
+///   and `terminal`, against 80 + 46 + 80 accepted, which is the ratio the
+///   forged-token generation is there to produce;
+/// - **`Terminal`** — 66 reaching `terminal_with_intent`, i.e. 66 outbox
+///   records for the outbox ops to work on;
+/// - **the outbox** — 28 phase advances (`Sampler`, `Scheduler` and `Resume`
+///   all reached) against 62 skip conflicts, 26 effect acknowledgements, and 8
+///   replacements created with 2 idempotent replays — the effect key doing its
+///   job as the idempotency key;
+/// - **`fail_stale`** — 26 race wins against 200 losses, the conditional
+///   holding in both directions.
+///
+/// The bound that leaves: the ladder's last two phases (`Effects`, `Done`) need
+/// a five-op chain *after* an outbox exists and are reached rarely. The
+/// deterministic walk in the conformance suite covers them; this property
+/// covers the interleavings around them.
+///
+/// Two of the numbers are not obvious and neither is decoration.
+///
+/// `paused` is skewed hard towards `false` because a uniform coin sent half of
+/// every claim at [`ClaimTarget::Paused`], and a trial is only paused if a
+/// `Fenced`/`Pause` happened to land on it first — so half the claims were
+/// spent on a target that almost never existed. The paused arm is the
+/// epoch-advancing reclaim and has to stay reachable, which is why it is skewed
+/// rather than dropped.
+///
+/// `intent` is skewed towards `true` because [`Self::terminal_with_intent`] is
+/// the *only* way an outbox record comes into existence, and every one of
+/// `AdvanceOutbox`, `CompleteEffect` and `CreateReplacement` is a no-op without
+/// one. At a uniform coin the whole outbox surface — the phase ladder, the
+/// effect-key idempotency, the external acknowledgement — was reached a handful
+/// of times in the entire property.
+fn life_op_strategy() -> impl Strategy<Value = LifeOp> {
+    prop_oneof![
+        4 => (any::<u8>(), any::<u8>()).prop_map(|(study, budget)| LifeOp::Reserve { study, budget }),
+        1 => any::<u8>().prop_map(|trial| LifeOp::Abandon { trial }),
+        5 => (any::<u8>(), any::<u8>(), prop::bool::weighted(0.2), any::<bool>(), any::<bool>())
+            .prop_map(|(trial, worker, paused, params, state)| LifeOp::Claim {
+                trial,
+                worker,
+                paused,
+                params,
+                state,
+            }),
+        2 => (any::<u8>(), any::<u8>()).prop_map(|(token, skew)| LifeOp::Renew { token, skew }),
+        4 => (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>())
+            .prop_map(|(token, skew, mutation, raw)| LifeOp::Fenced { token, skew, mutation, raw }),
+        3 => (any::<u8>(), any::<u8>(), any::<u8>(), prop::bool::weighted(0.85))
+            .prop_map(|(token, skew, outcome, intent)| LifeOp::Terminal { token, skew, outcome, intent }),
+        2 => (any::<u8>(), any::<bool>()).prop_map(|(trial, forge)| LifeOp::FailStale { trial, forge }),
+        4 => (any::<u8>(), prop::bool::weighted(0.25), any::<bool>())
+            .prop_map(|(key, jump, effects)| LifeOp::AdvanceOutbox { key, jump, effects }),
+        2 => (any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CompleteEffect { key, effect }),
+        2 => (any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CreateReplacement { key, effect }),
+        1 => (any::<u8>(), 0u8..3).prop_map(|(trial, version)| LifeOp::FinalizedState { trial, version }),
+        1 => Just(LifeOp::Reopen),
+    ]
+}
+
+fn life_sequence_strategy() -> impl Strategy<Value = Vec<LifeOp>> {
+    prop::collection::vec(life_op_strategy(), 12..48)
+}
+
+/// The generated indices resolved against what a lifecycle prefix created.
+///
+/// Both backends run the same sequence and derive identities the same way, so
+/// the two contexts stay in lockstep; keeping them separate (rather than
+/// sharing one) is what makes a divergence in *identity* visible as a
+/// divergence in outcome rather than silently steering both backends to the
+/// same trial.
+#[derive(Default)]
+struct LifeCtx {
+    trials: Vec<TrialId>,
+    tokens: Vec<TrialOwnerToken>,
+    outboxes: Vec<OutboxKey>,
+}
+
+/// How many studies [`seed`] puts on disk before the first generated op.
+const SEEDED_STUDIES: u64 = 2;
+
+/// How far back a generated index may reach.
+///
+/// A uniform pick over everything a prefix ever created looks fair and starves
+/// the property: a trial is claimable once and a token is live until its trial
+/// terminates, so as the history grows, a uniform pick lands on a spent one
+/// almost every time. Measured over the same sequences, uniform gave 64
+/// accepted claims against 132 refusals and reached `terminal_with_intent` four
+/// times in the whole property — leaving the outbox ladder, the replacement
+/// idempotency key and the effect acknowledgements essentially untested, since
+/// every one of them needs an outbox record to exist first.
+///
+/// Reaching only into the last few keeps the accepted path fed without
+/// weakening the rejected one: `skew` decides whether a token is forged, and it
+/// is generated independently of which token is picked.
+const RECENT: usize = 3;
+
+/// The index `raw` selects, counting back from the newest — see [`RECENT`].
+fn recent(len: usize, raw: u8) -> usize {
+    let window = len.min(RECENT);
+    len - 1 - (usize::from(raw) % window)
+}
+
+impl LifeCtx {
+    fn trial(&self, raw: u8) -> Option<TrialId> {
+        (!self.trials.is_empty()).then(|| self.trials[recent(self.trials.len(), raw)])
+    }
+
+    /// The token at `raw`, forged according to `skew`.
+    ///
+    /// Two of the four cases return the live token so the accepted path stays
+    /// well fed; the other two are the fences.
+    fn token(&self, raw: u8, skew: u8) -> Option<TrialOwnerToken> {
+        if self.tokens.is_empty() {
+            return None;
+        }
+        let live = self.tokens[recent(self.tokens.len(), raw)];
+        Some(match skew % 4 {
+            0 | 1 => live,
+            2 => TrialOwnerToken::from_parts(
+                live.trial_id(),
+                live.worker(),
+                live.epoch().wrapping_add(1),
+            ),
+            _ => TrialOwnerToken::from_parts(
+                live.trial_id(),
+                WorkerId::new(u64::from(skew) + 900),
+                live.epoch(),
+            ),
+        })
+    }
+
+    fn outbox(&self, raw: u8) -> Option<OutboxKey> {
+        (!self.outboxes.is_empty()).then(|| self.outboxes[recent(self.outboxes.len(), raw)])
+    }
+}
+
+/// A lifecycle parameter write, always inside its own distribution.
+fn life_param(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
+    param_entry(param, raw)
+}
+
+fn life_blob(tag: &str, version: u8) -> StateBlob {
+    StateBlob::new(tag, u32::from(version), serde_json::json!({ "v": version }))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per generated operation; splitting the dispatch would hide \
+              the language it implements"
+)]
+fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome {
+    // The journal honours a reopen; the model cannot and must not need to.
+    if matches!(op, LifeOp::Reopen) {
+        return Outcome::Skipped;
+    }
+    let Some(life) = storage.trial_lifecycle() else {
+        return Outcome::Err("Unsupported");
+    };
+    match *op {
+        LifeOp::Reopen => Outcome::Skipped,
+        LifeOp::Reserve { study, budget } => {
+            // Both seeded studies, so a generated `Complete` meets a
+            // single-objective study and a two-objective one alike: the arity
+            // check on a terminal outcome is a rejection both backends have to
+            // agree on, and it is only reachable if reservations land on both.
+            let study = StudyId::new(u64::from(study) % SEEDED_STUDIES);
+            // A `None` budget always creates; a small one exercises `Exhausted`,
+            // which is a durable-record decision and therefore a replay concern.
+            let max = (budget % 3 != 0).then(|| u64::from(budget % 9));
+            let result =
+                life.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, max));
+            if let Ok(ReservationOutcome::Created(reservation)) = &result {
+                ctx.trials.push(reservation.trial_id());
+            }
+            rendered(result)
+        }
+        LifeOp::Abandon { trial } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.abandon(AbandonRequest::new(
+                TrialReservation::from_parts(trial),
+                "generated abandon",
+            )))
+        }
+        LifeOp::Claim {
+            trial,
+            worker,
+            paused,
+            params,
+            state,
+        } => {
+            let Some(id) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let target = if paused {
+                ClaimTarget::Paused(id)
+            } else {
+                ClaimTarget::Reservation(TrialReservation::from_parts(id))
+            };
+            let mut request =
+                ClaimRequest::new(target, WorkerId::new(u64::from(worker) % 4), 1_000);
+            if params {
+                request = request.with_params(vec![life_param(worker, trial)]);
+            }
+            if state {
+                request = request.with_state(Scope::Trial(id), life_blob("prop-life", worker % 3));
+            }
+            let result = life.claim(request);
+            if let Ok(token) = &result {
+                ctx.tokens.push(*token);
+            }
+            rendered(result)
+        }
+        LifeOp::Renew { token, skew } => {
+            let Some(token) = ctx.token(token, skew) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.renew(RenewRequest::new(token, 2_000 + u64::from(skew))))
+        }
+        LifeOp::Fenced {
+            token,
+            skew,
+            mutation,
+            raw,
+        } => {
+            let Some(token) = ctx.token(token, skew) else {
+                return Outcome::Skipped;
+            };
+            // One arm per `FencedMutation` variant: each is its own record kind.
+            let mutation = match mutation % 6 {
+                0 => FencedMutation::WriteParams(vec![life_param(raw, mutation)]),
+                1 => FencedMutation::Report {
+                    step: u64::from(raw % 4),
+                    values: vec![f64::from(raw) / 8.0],
+                },
+                2 => FencedMutation::SetUserAttr {
+                    key: ATTR_KEYS[usize::from(raw) % ATTR_KEYS.len()].to_owned(),
+                    value: serde_json::json!({ "raw": raw }),
+                },
+                3 => FencedMutation::PutState {
+                    scope: Scope::Trial(token.trial_id()),
+                    blob: life_blob("prop-life", raw % 3),
+                },
+                4 => FencedMutation::Pause,
+                _ => FencedMutation::PauseWithState {
+                    sampler_state: Some(life_blob("prop-sampler", raw % 3)),
+                    scheduler_state: Some(life_blob("prop-scheduler", raw % 3)),
+                },
+            };
+            rendered(life.fenced_mutate(FencedMutationRequest::new(token, mutation)))
+        }
+        LifeOp::Terminal {
+            token,
+            skew,
+            outcome,
+            intent,
+        } => {
+            let Some(token) = ctx.token(token, skew) else {
+                return Outcome::Skipped;
+            };
+            let result = match outcome % 3 {
+                0 => TerminalOutcome::Complete(vec![f64::from(outcome) / 4.0]),
+                1 => TerminalOutcome::Pruned,
+                _ => TerminalOutcome::Failed("generated failure".to_owned()),
+            };
+            let request = TerminalRequest::new(token, result);
+            if !intent {
+                return rendered(life.terminal(request));
+            }
+            // Both effect kinds, so the outbox ops below have something of each
+            // to reach: a resume is acknowledged externally, a replacement is
+            // executed through `create_replacement`.
+            let finalization = FinalizationIntent::new()
+                .with_sampler_state(life_blob("prop-sampler", outcome % 3))
+                .with_effect(OutboxEffectIntent::resume(0, token.trial_id()))
+                .with_effect(OutboxEffectIntent::replacement(
+                    1,
+                    ReplacementSpec::new(
+                        TrialTemplate::default(),
+                        u32::from(outcome % 3),
+                        Some(token.trial_id()),
+                    )
+                    .with_max_trials((outcome % 4 == 0).then_some(4)),
+                ));
+            let result = life.terminal_with_intent(request, finalization);
+            if let Ok(key) = &result {
+                ctx.outboxes.push(*key);
+            }
+            rendered(result)
+        }
+        LifeOp::FailStale { trial, forge } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let Ok(observation) = life.observe(trial) else {
+                return Outcome::Skipped;
+            };
+            // A forged observation is a lost race, which must commit nothing —
+            // the other half of the conditional's contract.
+            let observation = if forge {
+                atune_core::storage::lifecycle::LeaseObservation::from_parts(
+                    observation.trial_id(),
+                    observation.state(),
+                    observation.owner(),
+                    observation.epoch().wrapping_add(1),
+                    observation.heartbeat_millis(),
+                    observation.heartbeat_seq(),
+                )
+            } else {
+                observation
+            };
+            rendered(life.fail_stale(FailStaleRequest::new(
+                observation,
+                10_000,
+                1_000,
+                "generated stale failure",
+            )))
+        }
+        LifeOp::AdvanceOutbox { key, jump, effects } => {
+            let Some(key) = ctx.outbox(key) else {
+                return Outcome::Skipped;
+            };
+            // The request names the phase being *committed*, so walking the
+            // ladder means passing the record's own cursor. `jump` names a
+            // later one instead, which must be the documented skip conflict.
+            let phase = match life.get_outbox(key) {
+                Ok(Some(record)) if !jump => record.phase,
+                Ok(Some(record)) => record.phase.next().unwrap_or(OutboxPhase::Done),
+                _ => OutboxPhase::Initial,
+            };
+            let mut request = OutboxAdvanceRequest::new(key, phase);
+            if effects {
+                // Id 7 rather than 0 or 1: reusing an id with a different
+                // payload is a *different* rule (replay divergence), and mixing
+                // the two would make this op's outcome depend on which fired.
+                request
+                    .effects
+                    .push(OutboxEffectIntent::resume(7, key.trial_id()));
+            }
+            rendered(life.advance_outbox(request))
+        }
+        LifeOp::CompleteEffect { key, effect } => {
+            let Some(key) = ctx.outbox(key) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.complete_outbox_effect(OutboxEffectCompletion::new(
+                OutboxEffectKey::new(key, u32::from(effect)),
+            )))
+        }
+        LifeOp::CreateReplacement { key, effect } => {
+            let Some(key) = ctx.outbox(key) else {
+                return Outcome::Skipped;
+            };
+            let result = life.create_replacement(OutboxEffectKey::new(key, u32::from(effect)));
+            if let Ok(
+                ReplacementOutcome::Created(reservation)
+                | ReplacementOutcome::AlreadyCreated(reservation),
+            ) = &result
+                && !ctx.trials.contains(&reservation.trial_id())
+            {
+                ctx.trials.push(reservation.trial_id());
+            }
+            rendered(result)
+        }
+        LifeOp::FinalizedState { trial, version } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.put_finalized_state(FinalizedStateRequest::new(
+                trial,
+                Scope::Trial(trial),
+                life_blob("prop-final", version),
+            )))
+        }
+    }
+}
+
+/// Everything a reader can observe of a lifecycle study.
+///
+/// Deliberately **not** [`canonical`], which blanks `FrozenTrial::worker` before
+/// comparing. That masking is sound for [`Op`] sequences — nothing in that
+/// language can set an owner, so the field is always `None` — but a claim is
+/// precisely a write to it, and comparing a lifecycle history through
+/// `canonical` would drop the one field the surface exists to maintain. The
+/// lease observation and the outbox listing are added for the same reason: they
+/// are durable state with no route into the `sync` feed.
+///
+/// A pure function of the storage, with no [`LifeCtx`] to tell it which trials
+/// exist — it takes them from the `sync` feed. That is what lets the fault
+/// properties use it: the set of states a writer passed through has to be
+/// rendered the same way as the state a *damaged* file recovers, and a damaged
+/// file has no writer's context to hand.
+fn lifecycle_canonical(storage: &dyn Storage) -> String {
+    render_lifecycle(storage, true)
+}
+
+/// [`lifecycle_canonical`] without the per-trial reads.
+///
+/// The full render costs a `observe` and a `get_state` **per trial**, so using
+/// it after every op makes the comparison `O(ops × trials)` and dominated the
+/// property's wall clock (12.3 s of it). The digest keeps everything the `sync`
+/// feed carries — which already includes `worker`, `state` and the heartbeat —
+/// plus the one whole-storage outbox listing, and drops only the lease's
+/// `epoch`/`heartbeat_seq` and the per-trial blobs.
+///
+/// Those two are not left unchecked. An epoch or heartbeat-sequence divergence
+/// is returned *by value* from the very next `claim`, `renew` or `observe`, and
+/// the outcome of every op is compared; and the full render still runs at every
+/// mid-history reopen and at the end of every case, which is where a divergence
+/// that never surfaced through a return value would be caught.
+fn lifecycle_digest(storage: &dyn Storage) -> String {
+    render_lifecycle(storage, false)
+}
+
+fn render_lifecycle(storage: &dyn Storage, deep: bool) -> String {
+    let mut out = String::new();
+    let life = storage.trial_lifecycle();
+    for raw in 0..MAX_STUDIES {
+        let study = StudyId::new(raw);
+        let Ok(cfg) = storage.study_config(study) else {
+            continue;
+        };
+        let (mut deltas, cursor) = storage
+            .sync(study, Cursor::BEGIN)
+            .expect("sync of a study that has a config must succeed");
+        deltas.sort_by_key(|delta| delta.trial.number.get());
+        let _ = writeln!(out, "[{raw}] {cfg:?} cursor={cursor:?}");
+        for delta in deltas {
+            let trial = delta.trial.id;
+            let _ = writeln!(out, "  seq={} {:?}", delta.seq, delta.trial);
+            if !deep {
+                continue;
+            }
+            if let Some(life) = life {
+                let _ = writeln!(
+                    out,
+                    "    observe = {:?}",
+                    life.observe(trial).map_err(|error| label(&error))
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    state = {:?}",
+                storage
+                    .get_state(Scope::Trial(trial))
+                    .map_err(|error| label(&error))
+            );
+        }
+    }
+    if let Some(life) = life {
+        let _ = writeln!(
+            out,
+            "  outbox = {:?}",
+            life.list_outbox().map_err(|error| label(&error))
+        );
+    }
+    for raw in 0..MAX_STUDIES {
+        let study = StudyId::new(raw);
+        for scope in [Scope::Sampler(study), Scope::Scheduler(study)] {
+            if let Ok(Some(blob)) = storage.get_state(scope.clone()) {
+                let _ = writeln!(out, "  {scope:?} = {blob:?}");
+            }
+        }
+    }
+    out
+}
+
+// =========================================================================
+// the two languages, woven together for the fault properties
+// =========================================================================
+
+/// One op from either language.
+///
+/// The equivalence properties keep the two languages apart, because a
+/// lifecycle-managed trial refuses raw CRUD and an interleaved *contract* test
+/// would mostly be measuring that refusal. The **fault** properties want the
+/// opposite: what they damage is a file, and a file that carries only one
+/// record family leaves the other family's encodings untested. Weaving the two
+/// also puts lifecycle records everywhere in the byte stream rather than in a
+/// trailing block, so a sampled cut or a sampled byte lands inside a claim, a
+/// fence or an outbox record as readily as inside a `create-trial`.
+///
+/// The two families act on disjoint trials — CRUD on the ones `create_trial`
+/// made, lifecycle on the ones `reserve_and_create_if_budget` reserved — so
+/// weaving them changes what is *on disk* without changing what either language
+/// means.
+#[derive(Debug, Clone)]
+enum MixedOp {
+    Crud(Op),
+    Life(LifeOp),
+}
+
+/// Weaves the two generated sequences into one history, alternating.
+///
+/// `Op::Snapshot` survives (the corruption property needs a sidecar to damage);
+/// `LifeOp::Reopen` does not, because it writes no record and the fault
+/// properties own the journal handle themselves.
+fn interleave(ops: Vec<Op>, life_ops: Vec<LifeOp>) -> Vec<MixedOp> {
+    let mut out = Vec::with_capacity(ops.len() + life_ops.len());
+    let mut crud = ops.into_iter();
+    let mut life = life_ops
+        .into_iter()
+        .filter(|op| !matches!(op, LifeOp::Reopen));
+    loop {
+        let (next_crud, next_life) = (crud.next(), life.next());
+        if next_crud.is_none() && next_life.is_none() {
+            return out;
+        }
+        out.extend(next_crud.map(MixedOp::Crud));
+        out.extend(next_life.map(MixedOp::Life));
+    }
+}
+
+fn apply_mixed(
+    storage: &dyn Storage,
+    ctx: &mut Ctx,
+    life_ctx: &mut LifeCtx,
+    op: &MixedOp,
+) -> Outcome {
+    match op {
+        MixedOp::Crud(op) => apply(storage, ctx, op),
+        MixedOp::Life(op) => apply_life(storage, life_ctx, op),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(LIFECYCLE_CASES))]
+
+    /// **Invariant.** The equivalence above, extended to the **lifecycle**
+    /// surface: for any sequence of ownership operations, the journal returns
+    /// what `MemStorage` returns, and a journal replayed from disk — at any
+    /// point in the sequence, not only at its end — is the backend that
+    /// performed them.
+    ///
+    /// This is the concurrency-critical half of the storage contract and it was
+    /// the half no generated sequence reached. `property_storage.rs` runs its
+    /// generator against `MemStorage` alone, so the journal's lifecycle records
+    /// were never compared against a model; the sequences next door in this
+    /// file never emit a lifecycle op at all. What covered leases, epochs,
+    /// fences and the finalization outbox was the scripted conformance suite —
+    /// one fixed history, which is the right shape for pinning a rule and the
+    /// wrong shape for finding the interleaving nobody wrote down.
+    ///
+    /// The generated forgeries are what make the fencing rules observable:
+    /// roughly half the tokens handed to `renew`, `fenced_mutate` and
+    /// `terminal` carry a bumped epoch, a stale epoch or a foreign worker, and
+    /// a backend that accepted one would diverge from the model that refused
+    /// it. The same holds for the observation `fail_stale` compares: a forged
+    /// one must lose the race and commit nothing, on both backends alike.
+    #[test]
+    fn a_journal_replays_the_lifecycle_history_the_memory_backend_performed(
+        ops in life_sequence_strategy(),
+    ) {
+        let dir = TempDir::new("lifecycle");
+        let path = dir.join("study.jsonl");
+        let clock = Arc::new(ManualClock::new(1_000));
+
+        let model = MemStorage::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let mut journal = JournalStorage::with_options(&path, options(&clock))?;
+
+        let mut model_ctx = Ctx::default();
+        let mut journal_ctx = Ctx::default();
+        seed(&model, &mut model_ctx);
+        seed(&journal, &mut journal_ctx);
+
+        let mut model_life = LifeCtx::default();
+        let mut journal_life = LifeCtx::default();
+
+        for (index, op) in ops.iter().enumerate() {
+            if matches!(op, LifeOp::Reopen) {
+                drop(journal);
+                journal = reopen(&path, &clock)?;
+                prop_assert_eq!(
+                    lifecycle_canonical(&journal),
+                    lifecycle_canonical(&model),
+                    "op {}: a journal reopened mid-history is not the state the writer held",
+                    index
+                );
+                continue;
+            }
+
+            let expected = apply_life(&model, &mut model_life, op);
+            let observed = apply_life(&journal, &mut journal_life, op);
+            prop_assert_eq!(
+                &expected,
+                &observed,
+                "op {} ({:?}) differed between the model and the journal",
+                index,
+                op
+            );
+            // A divergence in derived identity would otherwise steer the two
+            // backends onto different trials from here on, turning one wrong
+            // answer into a flood of unrelated ones.
+            prop_assert_eq!(
+                (model_life.trials.len(), model_life.tokens.len(), model_life.outboxes.len()),
+                (journal_life.trials.len(), journal_life.tokens.len(), journal_life.outboxes.len()),
+                "op {} left the two backends holding different identities",
+                index
+            );
+            prop_assert_eq!(
+                lifecycle_digest(&journal),
+                lifecycle_digest(&model),
+                "op {} ({:?}) left the journal in a different state from the model",
+                index,
+                op
+            );
+            clock.advance(10);
+        }
+
+        let in_memory = lifecycle_canonical(&model);
+        drop(journal);
+        let recovered = reopen(&path, &clock)?;
+        prop_assert_eq!(
+            lifecycle_canonical(&recovered),
+            in_memory,
+            "a lifecycle journal replayed from disk must be the study the model holds"
+        );
     }
 }

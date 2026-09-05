@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
-use crate::pareto::{Point, constrained_dominates, pareto_front_indices};
+use crate::pareto::{Point, pareto_front_indices, quality_cmp};
 use crate::space::SpaceSchema;
 use crate::storage::Cursor;
 use crate::study::Direction;
@@ -178,9 +178,14 @@ impl StudyView {
                 None => true,
                 // Strict: a tie answers `false`, so the incumbent (the lower
                 // trial number, since iteration is by number) keeps the slot.
-                Some((_, incumbent)) => {
-                    constrained_dominates(candidate, incumbent, &self.directions)
-                }
+                Some((incumbent_trial, incumbent)) => quality_cmp(
+                    candidate,
+                    trial.number.get(),
+                    incumbent,
+                    incumbent_trial.number.get(),
+                    &self.directions,
+                )
+                .is_lt(),
             };
             if better {
                 best = Some((trial, candidate));

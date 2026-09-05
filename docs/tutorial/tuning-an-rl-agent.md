@@ -12,9 +12,10 @@ evaluation protocol** with a held-out test stage — and about reading its outpu
 honestly.
 
 !!! note "What you will actually run here"
-    The program on this page is not an agent. It is a small, fast objective
-    whose optimum *moves with the seed*, which is the property of an RL
-    environment that matters here, and it runs in a second on any machine.
+    The program on this page is not an agent. It is a small deterministic
+    objective whose optimum *moves with the seed*, which is the property of an RL
+    environment that matters here, making it a compact stand-in for this
+    tutorial.
 
     This repository has no runnable RL example: the internal harness that drives
     a real agent is unpublished and needs a second project built alongside it.
@@ -24,7 +25,7 @@ honestly.
 
 ## Why one seed is not enough
 
-The concrete version of the problem, from this project's own RL work: a cheap
+The concrete version of the problem, from this project's own RL work: a
 soft actor-critic recipe on CartPole, at a fixed budget, returned mean scores of
 roughly **183, 86 and 119** on seeds 0, 1 and 2. Same code, same configuration,
 same budget. Any two configurations compared on one seed apiece at that budget
@@ -84,7 +85,7 @@ own:
 
 Sixty trials, three tune seeds, two test seeds, aggregated with the
 interquartile mean, and the top ten re-evaluated. The interesting part of the
-output is the last column:
+output is the last column (abridged to six of the ten rows):
 
 | Trial | Tune value | Test value | Gap |
 |---|---|---|---|

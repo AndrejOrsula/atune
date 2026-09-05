@@ -1,0 +1,1007 @@
+// Without the `sqlite` feature the backend does not exist and this whole file
+// compiles away; keep the empty crate documentation-clean.
+#![allow(missing_docs)]
+#![cfg(feature = "sqlite")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    reason = "a failing assertion is the point of a test"
+)]
+//! `SqliteStorage` against `MemStorage`, over a **generated** history.
+//!
+//! The law is the one [`property_journal.rs`] asserts for the journal: two
+//! backends fed the same sequence of operations must answer every call the same
+//! way and end in the same observable state. Here it is asserted for the third
+//! `Storage` implementation, which had no randomized coverage — `SQLite` is a
+//! separate transactional rewrite of every rule the other two encode in Rust,
+//! so the shapes that break it are the ones a hand-written case does not think
+//! to write down: a conditional `UPDATE` whose `WHERE` is one clause short, a
+//! row read outside the transaction that decides on it, an epoch fence spelled
+//! in SQL rather than in a match.
+//!
+//! # How this complements `sqlite_storage.rs`
+//!
+//! That file runs the **deterministic conformance suites** — the shared
+//! `Storage` and `TrialLifecycleStorage` batteries, plus the backend's own
+//! concerns (`busy_timeout`, read-only handles, on-disk reopen). Every case in
+//! it is one someone chose. This chooses none of them: it interleaves the two
+//! languages — raw CRUD and the ownership ladder of reserve, claim, renew,
+//! fence, heartbeat, stale-failure, terminal and the finalization outbox —
+//! and compares after *every* operation, not only at the end.
+//!
+//! # What is compared
+//!
+//! Per operation: the returned value, rendered through `Debug`; the number of
+//! identities each language is holding; and [`digest`], a full rendering of both
+//! backends' observable state. At the end, [`canonical`]. A divergence is
+//! therefore attributed to the operation that caused it rather than to the
+//! sequence as a whole.
+//!
+//! # The two normalizations, and why each is not a hole
+//!
+//! **Identities are compared as ranks.** A backend picks its own ids and the
+//! contract lets it: `MemStorage` numbers studies and trials from `0`, while
+//! `SqliteStorage` numbers them from `1` because they are rowids. Every id in a
+//! rendering — including the ones nested inside owner tokens, reservations and
+//! outbox effect payloads — is rewritten to the position of that identity in
+//! creation order, so the *relationships* are compared and the numbering is not.
+//! Nothing is dropped: an operation that named the wrong trial still names a
+//! different rank.
+//!
+//! **[`FrozenTrial::worker`] is blanked**, for the reason its own documentation
+//! gives: the worker identity belongs to the handle, not to the history, so the
+//! field is not a cross-backend record invariant. `SqliteStorage` has an
+//! identity ([`SqliteOptions::worker`]) and stamps it; `MemStorage` has none and
+//! writes the field only when a lifecycle claim names one. That rule is asserted
+//! directly by [`the_worker_stamp_follows_the_backend_identity`] rather than
+//! left implicit in the blanking.
+//!
+//! [`FrozenTrial::worker`]: atune_core::trial::FrozenTrial::worker
+//! [`SqliteOptions::worker`]: atune::storage::SqliteOptions::worker
+//! [`property_journal.rs`]: https://github.com/AndrejOrsula/atune
+
+use atune::atune_core;
+use atune_core::clock::{Clock, ManualClock};
+use atune_core::error::Error;
+use atune_core::id::{StudyId, TrialId, WorkerId};
+use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage::{
+    AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
+    FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage,
+    OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
+    OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome, TerminalRequest,
+    TrialOwnerToken, TrialReservation,
+};
+use atune_core::study::{Direction, StudyConfig};
+use atune_core::trial::{TrialState, TrialTemplate};
+use proptest::prelude::*;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+const MAX_STUDIES: u64 = 8;
+const RECENT: usize = 3;
+const PARAMS: [&str; 4] = ["lr", "wd", "units", "opt"];
+const ATTR_KEYS: [&str; 3] = ["dataset", "commit", "notes"];
+
+const PROGRESS: [TrialState; 6] = [
+    TrialState::Running,
+    TrialState::Complete,
+    TrialState::Pruned,
+    TrialState::Paused,
+    TrialState::Waiting,
+    TrialState::Failed,
+];
+
+// =========================================================================
+// the two backends
+// =========================================================================
+
+fn backends() -> (Arc<ManualClock>, MemStorage, atune::storage::SqliteStorage) {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let model = MemStorage::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let options = atune::storage::SqliteOptions::new()
+        .clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .worker(WorkerId::new(0));
+    let db = atune::storage::SqliteStorage::in_memory_with(options).expect("in-memory database");
+    (clock, model, db)
+}
+
+// =========================================================================
+// outcomes
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Skipped,
+    Bool(bool),
+    Unit,
+    Number(u64),
+    Err(&'static str),
+    Rendered(String),
+}
+
+fn label(error: &Error) -> &'static str {
+    match error {
+        Error::Conflict(_) => "Conflict",
+        Error::NotFound(_) => "NotFound",
+        Error::Incompatible { .. } => "Incompatible",
+        Error::OutOfRange { .. } => "OutOfRange",
+        Error::InvalidSpace(_) => "InvalidSpace",
+        Error::Unsupported(_) => "Unsupported",
+        Error::Storage(_) => "Storage",
+        Error::LeaseLost => "LeaseLost",
+        Error::LostRace => "LostRace",
+        _ => "Other",
+    }
+}
+
+fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcome {
+    match result {
+        Ok(value) => ok(value),
+        Err(error) => Outcome::Err(label(&error)),
+    }
+}
+
+fn rendered<T: std::fmt::Debug>(result: Result<T, Error>) -> Outcome {
+    match result {
+        Ok(value) => Outcome::Rendered(format!("{value:?}")),
+        Err(error) => Outcome::Err(label(&error)),
+    }
+}
+
+// =========================================================================
+// the CRUD language
+// =========================================================================
+
+#[derive(Debug, Clone)]
+enum Op {
+    CreateTrial { study: u8 },
+    Advance { trial: u8, choice: u8 },
+    WriteParams { trial: u8, param: u8, raw: u8 },
+    Report { trial: u8, step: u8, raw: u8 },
+    SetValues { trial: u8, raw: u8 },
+    SetError { trial: u8 },
+    Heartbeat { trial: u8, at: u16 },
+    PutState { trial: u8, scope: u8, version: u8 },
+    StudyUserAttr { study: u8, key: u8 },
+    TrialUserAttr { trial: u8, key: u8 },
+}
+
+fn param_entry(param: u8, raw: u8) -> (String, Distribution, ParamValue) {
+    let index = usize::from(param) % PARAMS.len();
+    let unit = f64::from(raw) / 255.0;
+    let (dist, value) = match index {
+        0 => (
+            Distribution::float(0.0, 1.0).unwrap(),
+            ParamValue::F64(unit),
+        ),
+        1 => (
+            Distribution::float_log(1e-6, 1e-1).unwrap(),
+            ParamValue::F64(1e-6 * 10f64.powi(i32::from(raw % 6))),
+        ),
+        2 => (
+            Distribution::int(1, 128).unwrap(),
+            ParamValue::I64(i64::from(1 + raw % 128)),
+        ),
+        _ => (
+            Distribution::cat_labels(["adam", "sgd", "rmsprop"]).unwrap(),
+            ParamValue::Cat(u32::from(raw % 3)),
+        ),
+    };
+    (PARAMS[index].to_owned(), dist, value)
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        5 => any::<u8>().prop_map(|study| Op::CreateTrial { study }),
+        8 => (any::<u8>(), any::<u8>()).prop_map(|(trial, choice)| Op::Advance { trial, choice }),
+        6 => (any::<u8>(), any::<u8>(), any::<u8>())
+            .prop_map(|(trial, param, raw)| Op::WriteParams { trial, param, raw }),
+        4 => (any::<u8>(), 0u8..4, any::<u8>())
+            .prop_map(|(trial, step, raw)| Op::Report { trial, step, raw }),
+        3 => (any::<u8>(), any::<u8>()).prop_map(|(trial, raw)| Op::SetValues { trial, raw }),
+        2 => any::<u8>().prop_map(|trial| Op::SetError { trial }),
+        2 => (any::<u8>(), any::<u16>()).prop_map(|(trial, at)| Op::Heartbeat { trial, at }),
+        3 => (any::<u8>(), 0u8..4, 0u8..3)
+            .prop_map(|(trial, scope, version)| Op::PutState { trial, scope, version }),
+        2 => (any::<u8>(), 0u8..3).prop_map(|(study, key)| Op::StudyUserAttr { study, key }),
+        2 => (any::<u8>(), 0u8..3).prop_map(|(trial, key)| Op::TrialUserAttr { trial, key }),
+    ]
+}
+
+#[derive(Default)]
+struct Ctx {
+    studies: Vec<StudyId>,
+    trials: Vec<TrialId>,
+}
+
+impl Ctx {
+    fn trial(&self, raw: u8) -> Option<TrialId> {
+        (!self.trials.is_empty()).then(|| self.trials[usize::from(raw) % self.trials.len()])
+    }
+
+    fn study(&self, raw: u8) -> StudyId {
+        self.studies[usize::from(raw) % self.studies.len()]
+    }
+}
+
+/// The two studies every sequence starts from.
+///
+/// The ids are **returned**, not assumed: `MemStorage` numbers studies from `0`
+/// and `SqliteStorage` from `1` (its rowid), so a hard-coded `StudyId::new(0)`
+/// addresses a different study on each backend — or none at all.
+fn seed(storage: &dyn Storage) -> Vec<StudyId> {
+    let mut ids = Vec::new();
+    for (index, multi) in [(0usize, false), (1usize, true)] {
+        let mut cfg = StudyConfig::new(format!("prop-{index}")).with_seed(index as u64);
+        if multi {
+            cfg = cfg
+                .with_directions([Direction::Minimize, Direction::Maximize])
+                .expect("two directions are valid");
+        }
+        ids.push(
+            storage
+                .create_study(cfg)
+                .expect("a fresh study is creatable"),
+        );
+    }
+    ids
+}
+
+fn apply(storage: &dyn Storage, ctx: &mut Ctx, op: &Op) -> Outcome {
+    match *op {
+        Op::CreateTrial { study } => {
+            let study = ctx.study(study);
+            match storage.create_trial(study, None) {
+                Ok(record) => {
+                    ctx.trials.push(record.id);
+                    Outcome::Number(record.number.get())
+                }
+                Err(error) => Outcome::Err(label(&error)),
+            }
+        }
+        Op::Advance { trial, choice } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let Ok(current) = storage.get_trial(trial).map(|frozen| frozen.state) else {
+                return Outcome::Skipped;
+            };
+            let legal: Vec<TrialState> = PROGRESS
+                .into_iter()
+                .filter(|next| current.can_transition_to(*next))
+                .collect();
+            if legal.is_empty() {
+                return Outcome::Skipped;
+            }
+            let next = if choice < 128 {
+                legal[0]
+            } else {
+                legal[usize::from(choice) % legal.len()]
+            };
+            outcome(storage.try_transition(trial, current, next), Outcome::Bool)
+        }
+        Op::WriteParams { trial, param, raw } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            outcome(
+                storage.write_params(trial, &[param_entry(param, raw)]),
+                |()| Outcome::Unit,
+            )
+        }
+        Op::Report { trial, step, raw } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let values = match raw % 4 {
+                0 => vec![f64::from(raw) / 32.0],
+                1 => vec![f64::NAN],
+                2 => vec![f64::NEG_INFINITY, f64::from(raw)],
+                _ => vec![],
+            };
+            outcome(storage.report(trial, u64::from(step), &values), |()| {
+                Outcome::Unit
+            })
+        }
+        Op::SetValues { trial, raw } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let arity = storage
+                .get_trial(trial)
+                .and_then(|frozen| storage.study_config(frozen.study))
+                .map_or(1, |cfg| cfg.directions().len());
+            let base = f64::from(raw) / 16.0;
+            let values: Vec<f64> = (0..arity)
+                .map(|i| if i == 0 { base } else { -base })
+                .collect();
+            outcome(storage.set_values(trial, &values), |()| Outcome::Unit)
+        }
+        Op::SetError { trial } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            outcome(storage.set_error(trial, "generated failure"), |()| {
+                Outcome::Unit
+            })
+        }
+        Op::Heartbeat { trial, at } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            outcome(storage.heartbeat(trial, u64::from(at)), |()| Outcome::Unit)
+        }
+        Op::PutState {
+            trial,
+            scope,
+            version,
+        } => {
+            let Some(trial_id) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let Ok(study) = storage.get_trial(trial_id).map(|frozen| frozen.study) else {
+                return Outcome::Skipped;
+            };
+            let scope = match scope {
+                0 => Scope::Trial(trial_id),
+                1 => Scope::Study(study),
+                2 => Scope::Sampler(study),
+                _ => Scope::Named(study, "prop-blob".to_owned()),
+            };
+            let blob = StateBlob::new(
+                "prop",
+                u32::from(version),
+                serde_json::json!({ "v": version }),
+            );
+            outcome(storage.put_state(scope, blob), |()| Outcome::Unit)
+        }
+        Op::StudyUserAttr { study, key } => {
+            let study = ctx.study(study);
+            let key = ATTR_KEYS[usize::from(key) % ATTR_KEYS.len()];
+            outcome(
+                storage.set_study_user_attr(study, key, serde_json::json!({ "k": key })),
+                |()| Outcome::Unit,
+            )
+        }
+        Op::TrialUserAttr { trial, key } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let key = ATTR_KEYS[usize::from(key) % ATTR_KEYS.len()];
+            outcome(
+                storage.set_trial_user_attr(trial, key, serde_json::json!([key, 1])),
+                |()| Outcome::Unit,
+            )
+        }
+    }
+}
+
+// =========================================================================
+// the lifecycle language
+// =========================================================================
+
+#[derive(Debug, Clone)]
+enum LifeOp {
+    Reserve {
+        study: u8,
+        budget: u8,
+    },
+    Abandon {
+        trial: u8,
+    },
+    Claim {
+        trial: u8,
+        worker: u8,
+        paused: bool,
+        params: bool,
+        state: bool,
+    },
+    Renew {
+        token: u8,
+        skew: u8,
+    },
+    Fenced {
+        token: u8,
+        skew: u8,
+        mutation: u8,
+        raw: u8,
+    },
+    Terminal {
+        token: u8,
+        skew: u8,
+        outcome: u8,
+        intent: bool,
+    },
+    FailStale {
+        trial: u8,
+        forge: bool,
+    },
+    AdvanceOutbox {
+        key: u8,
+        jump: bool,
+        effects: bool,
+    },
+    CompleteEffect {
+        key: u8,
+        effect: u8,
+    },
+    CreateReplacement {
+        key: u8,
+        effect: u8,
+    },
+    FinalizedState {
+        trial: u8,
+        version: u8,
+    },
+}
+
+fn life_op_strategy() -> impl Strategy<Value = LifeOp> {
+    prop_oneof![
+        4 => (any::<u8>(), any::<u8>()).prop_map(|(study, budget)| LifeOp::Reserve { study, budget }),
+        1 => any::<u8>().prop_map(|trial| LifeOp::Abandon { trial }),
+        5 => (any::<u8>(), any::<u8>(), prop::bool::weighted(0.2), any::<bool>(), any::<bool>())
+            .prop_map(|(trial, worker, paused, params, state)| LifeOp::Claim {
+                trial, worker, paused, params, state,
+            }),
+        2 => (any::<u8>(), any::<u8>()).prop_map(|(token, skew)| LifeOp::Renew { token, skew }),
+        4 => (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>())
+            .prop_map(|(token, skew, mutation, raw)| LifeOp::Fenced { token, skew, mutation, raw }),
+        3 => (any::<u8>(), any::<u8>(), any::<u8>(), prop::bool::weighted(0.85))
+            .prop_map(|(token, skew, outcome, intent)| LifeOp::Terminal { token, skew, outcome, intent }),
+        2 => (any::<u8>(), any::<bool>()).prop_map(|(trial, forge)| LifeOp::FailStale { trial, forge }),
+        4 => (any::<u8>(), prop::bool::weighted(0.25), any::<bool>())
+            .prop_map(|(key, jump, effects)| LifeOp::AdvanceOutbox { key, jump, effects }),
+        2 => (any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CompleteEffect { key, effect }),
+        2 => (any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CreateReplacement { key, effect }),
+        1 => (any::<u8>(), 0u8..3).prop_map(|(trial, version)| LifeOp::FinalizedState { trial, version }),
+    ]
+}
+
+#[derive(Default)]
+struct LifeCtx {
+    studies: Vec<StudyId>,
+    trials: Vec<TrialId>,
+    tokens: Vec<TrialOwnerToken>,
+    outboxes: Vec<OutboxKey>,
+}
+
+fn recent(len: usize, raw: u8) -> usize {
+    let window = len.min(RECENT);
+    len - 1 - (usize::from(raw) % window)
+}
+
+impl LifeCtx {
+    fn trial(&self, raw: u8) -> Option<TrialId> {
+        (!self.trials.is_empty()).then(|| self.trials[recent(self.trials.len(), raw)])
+    }
+
+    fn token(&self, raw: u8, skew: u8) -> Option<TrialOwnerToken> {
+        if self.tokens.is_empty() {
+            return None;
+        }
+        let live = self.tokens[recent(self.tokens.len(), raw)];
+        Some(match skew % 4 {
+            0 | 1 => live,
+            2 => TrialOwnerToken::from_parts(
+                live.trial_id(),
+                live.worker(),
+                live.epoch().wrapping_add(1),
+            ),
+            _ => TrialOwnerToken::from_parts(
+                live.trial_id(),
+                WorkerId::new(u64::from(skew) + 900),
+                live.epoch(),
+            ),
+        })
+    }
+
+    fn outbox(&self, raw: u8) -> Option<OutboxKey> {
+        (!self.outboxes.is_empty()).then(|| self.outboxes[recent(self.outboxes.len(), raw)])
+    }
+
+    fn study(&self, raw: u8) -> StudyId {
+        self.studies[usize::from(raw) % self.studies.len()]
+    }
+}
+
+fn life_blob(tag: &str, version: u8) -> StateBlob {
+    StateBlob::new(tag, u32::from(version), serde_json::json!({ "v": version }))
+}
+
+fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome {
+    let Some(life) = storage.trial_lifecycle() else {
+        return Outcome::Err("Unsupported");
+    };
+    match *op {
+        LifeOp::Reserve { study, budget } => {
+            let study = ctx.study(study);
+            let max = (budget % 3 != 0).then(|| u64::from(budget % 9));
+            let result =
+                life.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, max));
+            if let Ok(ReservationOutcome::Created(reservation)) = &result {
+                ctx.trials.push(reservation.trial_id());
+            }
+            rendered(result)
+        }
+        LifeOp::Abandon { trial } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.abandon(AbandonRequest::new(
+                TrialReservation::from_parts(trial),
+                "generated abandon",
+            )))
+        }
+        LifeOp::Claim {
+            trial,
+            worker,
+            paused,
+            params,
+            state,
+        } => {
+            let Some(id) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let target = if paused {
+                ClaimTarget::Paused(id)
+            } else {
+                ClaimTarget::Reservation(TrialReservation::from_parts(id))
+            };
+            let mut request =
+                ClaimRequest::new(target, WorkerId::new(u64::from(worker) % 4), 1_000);
+            if params {
+                request = request.with_params(vec![param_entry(worker, trial)]);
+            }
+            if state {
+                request = request.with_state(Scope::Trial(id), life_blob("prop-life", worker % 3));
+            }
+            let result = life.claim(request);
+            if let Ok(token) = &result {
+                ctx.tokens.push(*token);
+            }
+            rendered(result)
+        }
+        LifeOp::Renew { token, skew } => {
+            let Some(token) = ctx.token(token, skew) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.renew(RenewRequest::new(token, 2_000 + u64::from(skew))))
+        }
+        LifeOp::Fenced {
+            token,
+            skew,
+            mutation,
+            raw,
+        } => {
+            let Some(token) = ctx.token(token, skew) else {
+                return Outcome::Skipped;
+            };
+            let mutation = match mutation % 6 {
+                0 => FencedMutation::WriteParams(vec![param_entry(raw, mutation)]),
+                1 => FencedMutation::Report {
+                    step: u64::from(raw % 4),
+                    values: vec![f64::from(raw) / 8.0],
+                },
+                2 => FencedMutation::SetUserAttr {
+                    key: ATTR_KEYS[usize::from(raw) % ATTR_KEYS.len()].to_owned(),
+                    value: serde_json::json!({ "raw": raw }),
+                },
+                3 => FencedMutation::PutState {
+                    scope: Scope::Trial(token.trial_id()),
+                    blob: life_blob("prop-life", raw % 3),
+                },
+                4 => FencedMutation::Pause,
+                _ => FencedMutation::PauseWithState {
+                    sampler_state: Some(life_blob("prop-sampler", raw % 3)),
+                    scheduler_state: Some(life_blob("prop-scheduler", raw % 3)),
+                },
+            };
+            rendered(life.fenced_mutate(FencedMutationRequest::new(token, mutation)))
+        }
+        LifeOp::Terminal {
+            token,
+            skew,
+            outcome,
+            intent,
+        } => {
+            let Some(token) = ctx.token(token, skew) else {
+                return Outcome::Skipped;
+            };
+            let result = match outcome % 3 {
+                0 => TerminalOutcome::Complete(vec![f64::from(outcome) / 4.0]),
+                1 => TerminalOutcome::Pruned,
+                _ => TerminalOutcome::Failed("generated failure".to_owned()),
+            };
+            let request = TerminalRequest::new(token, result);
+            if !intent {
+                return rendered(life.terminal(request));
+            }
+            let finalization = FinalizationIntent::new()
+                .with_sampler_state(life_blob("prop-sampler", outcome % 3))
+                .with_effect(OutboxEffectIntent::resume(0, token.trial_id()))
+                .with_effect(OutboxEffectIntent::replacement(
+                    1,
+                    ReplacementSpec::new(
+                        TrialTemplate::default(),
+                        u32::from(outcome % 3),
+                        Some(token.trial_id()),
+                    )
+                    .with_max_trials((outcome % 4 == 0).then_some(4)),
+                ));
+            let result = life.terminal_with_intent(request, finalization);
+            if let Ok(key) = &result {
+                ctx.outboxes.push(*key);
+            }
+            rendered(result)
+        }
+        LifeOp::FailStale { trial, forge } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            let Ok(observation) = life.observe(trial) else {
+                return Outcome::Skipped;
+            };
+            let observation = if forge {
+                LeaseObservation::from_parts(
+                    observation.trial_id(),
+                    observation.state(),
+                    observation.owner(),
+                    observation.epoch().wrapping_add(1),
+                    observation.heartbeat_millis(),
+                    observation.heartbeat_seq(),
+                )
+            } else {
+                observation
+            };
+            rendered(life.fail_stale(FailStaleRequest::new(
+                observation,
+                10_000,
+                1_000,
+                "generated stale failure",
+            )))
+        }
+        LifeOp::AdvanceOutbox { key, jump, effects } => {
+            let Some(key) = ctx.outbox(key) else {
+                return Outcome::Skipped;
+            };
+            let phase = match life.get_outbox(key) {
+                Ok(Some(record)) if !jump => record.phase,
+                Ok(Some(record)) => record.phase.next().unwrap_or(OutboxPhase::Done),
+                _ => OutboxPhase::Initial,
+            };
+            let mut request = OutboxAdvanceRequest::new(key, phase);
+            if effects {
+                request
+                    .effects
+                    .push(OutboxEffectIntent::resume(7, key.trial_id()));
+            }
+            rendered(life.advance_outbox(request))
+        }
+        LifeOp::CompleteEffect { key, effect } => {
+            let Some(key) = ctx.outbox(key) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.complete_outbox_effect(OutboxEffectCompletion::new(
+                OutboxEffectKey::new(key, u32::from(effect)),
+            )))
+        }
+        LifeOp::CreateReplacement { key, effect } => {
+            let Some(key) = ctx.outbox(key) else {
+                return Outcome::Skipped;
+            };
+            let result = life.create_replacement(OutboxEffectKey::new(key, u32::from(effect)));
+            if let Ok(
+                ReplacementOutcome::Created(reservation)
+                | ReplacementOutcome::AlreadyCreated(reservation),
+            ) = &result
+                && !ctx.trials.contains(&reservation.trial_id())
+            {
+                ctx.trials.push(reservation.trial_id());
+            }
+            rendered(result)
+        }
+        LifeOp::FinalizedState { trial, version } => {
+            let Some(trial) = ctx.trial(trial) else {
+                return Outcome::Skipped;
+            };
+            rendered(life.put_finalized_state(FinalizedStateRequest::new(
+                trial,
+                Scope::Trial(trial),
+                life_blob("prop-final", version),
+            )))
+        }
+    }
+}
+
+// =========================================================================
+// rendering
+// =========================================================================
+
+/// Everything a reader can observe, with `worker` blanked.
+///
+/// `MemStorage` never writes `FrozenTrial::worker`; `SqliteStorage` stamps its
+/// handle's id. That disagreement is a `Storage`-contract question, not a
+/// backend-fidelity one, and it is reported separately by
+/// [`worker_field_divergence`] rather than being allowed to mask everything else.
+/// Rewrites every backend-assigned identity as its **rank**.
+///
+/// `MemStorage` numbers studies and trials from `0`; `SqliteStorage` numbers
+/// them from `1`, because they are rowids. Both are legal — the `Storage`
+/// contract lets a backend choose its identities — so a differential has to
+/// compare structure rather than the numbers themselves. Both backends run the
+/// same sequence and assign monotonically, so ascending id order is the same
+/// correspondence on each, and replacing largest-first keeps `TrialId(1)` from
+/// matching inside `TrialId(12)`.
+fn normalize_ids(text: &str, studies: &[u64], trials: &[u64]) -> String {
+    let mut out = text.to_owned();
+    for (rank, id) in studies.iter().enumerate().rev() {
+        out = out.replace(&format!("StudyId({id})"), &format!("StudyId(#{rank})"));
+    }
+    for (rank, id) in trials.iter().enumerate().rev() {
+        out = out.replace(&format!("TrialId({id})"), &format!("TrialId(#{rank})"));
+    }
+    out
+}
+
+/// Every study and trial identity the storage currently holds, ascending.
+fn identities(storage: &dyn Storage) -> (Vec<u64>, Vec<u64>) {
+    let mut studies = Vec::new();
+    let mut trials = Vec::new();
+    for raw in 0..MAX_STUDIES {
+        let study = StudyId::new(raw);
+        if storage.study_config(study).is_err() {
+            continue;
+        }
+        studies.push(raw);
+        let (deltas, _) = storage.sync(study, Cursor::BEGIN).expect("sync succeeds");
+        trials.extend(deltas.iter().map(|delta| delta.trial.id.get()));
+    }
+    trials.sort_unstable();
+    trials.dedup();
+    (studies, trials)
+}
+
+fn render(storage: &dyn Storage, deep: bool) -> String {
+    let (studies, trials) = identities(storage);
+    let mut out = String::new();
+    let life = storage.trial_lifecycle();
+    for (rank, raw) in studies.iter().enumerate() {
+        let study = StudyId::new(*raw);
+        let Ok(cfg) = storage.study_config(study) else {
+            continue;
+        };
+        let (mut deltas, cursor) = storage
+            .sync(study, Cursor::BEGIN)
+            .expect("sync of a study that has a config must succeed");
+        deltas.sort_by_key(|delta| delta.trial.number.get());
+        let _ = writeln!(
+            out,
+            "[#{rank}] {cfg:?} cursor_present={}",
+            cursor != Cursor::BEGIN
+        );
+        for delta in deltas {
+            let trial = delta.trial.id;
+            let mut frozen = delta.trial;
+            frozen.worker = None;
+            let _ = writeln!(out, "  {frozen:?}");
+            if !deep {
+                continue;
+            }
+            if let Some(life) = life {
+                let _ = writeln!(
+                    out,
+                    "    observe = {:?}",
+                    life.observe(trial).map_err(|error| label(&error))
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    state = {:?}",
+                storage
+                    .get_state(Scope::Trial(trial))
+                    .map_err(|error| label(&error))
+            );
+        }
+        let _ = writeln!(out, "  attrs = {:?}", storage.study_user_attrs(study).ok());
+    }
+    if let Some(life) = life {
+        let mut listed = life.list_outbox().map_err(|error| label(&error));
+        if let Ok(records) = &mut listed {
+            records.sort_by_key(|record| (record.key.trial_id().get(), record.key.epoch()));
+        }
+        let _ = writeln!(out, "  outbox = {listed:?}");
+    }
+    for raw in &studies {
+        let study = StudyId::new(*raw);
+        for scope in [Scope::Sampler(study), Scope::Scheduler(study)] {
+            if let Ok(Some(blob)) = storage.get_state(scope.clone()) {
+                let _ = writeln!(out, "  {scope:?} = {blob:?}");
+            }
+        }
+    }
+    normalize_ids(&out, &studies, &trials)
+}
+
+fn canonical(storage: &dyn Storage) -> String {
+    render(storage, true)
+}
+
+fn digest(storage: &dyn Storage) -> String {
+    render(storage, false)
+}
+
+/// The `worker` field, which the two backends genuinely disagree about.
+fn worker_field(storage: &dyn Storage) -> Vec<(u64, Option<u64>)> {
+    let mut out = Vec::new();
+    for raw in 0..MAX_STUDIES {
+        let study = StudyId::new(raw);
+        if storage.study_config(study).is_err() {
+            continue;
+        }
+        let (deltas, _) = storage.sync(study, Cursor::BEGIN).expect("sync succeeds");
+        for delta in deltas {
+            out.push((
+                delta.trial.number.get(),
+                delta.trial.worker.map(WorkerId::get),
+            ));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// A returned value with its backend's identities replaced by ranks, so two
+/// backends that number their rows differently still compare.
+fn normalize_outcome(outcome: Outcome, storage: &dyn Storage) -> Outcome {
+    match outcome {
+        Outcome::Rendered(text) => {
+            let (studies, trials) = identities(storage);
+            Outcome::Rendered(normalize_ids(&text, &studies, &trials))
+        }
+        other => other,
+    }
+}
+
+// =========================================================================
+// the woven language
+// =========================================================================
+
+#[derive(Debug, Clone)]
+enum MixedOp {
+    Crud(Op),
+    Life(LifeOp),
+}
+
+fn interleave(ops: Vec<Op>, life_ops: Vec<LifeOp>) -> Vec<MixedOp> {
+    let mut mixed = Vec::with_capacity(ops.len() + life_ops.len());
+    let mut crud = ops.into_iter();
+    let mut life = life_ops.into_iter();
+    loop {
+        let a = crud.next();
+        let b = life.next();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(op) = a {
+            mixed.push(MixedOp::Crud(op));
+        }
+        if let Some(op) = b {
+            mixed.push(MixedOp::Life(op));
+        }
+    }
+    mixed
+}
+
+fn apply_mixed(
+    storage: &dyn Storage,
+    ctx: &mut Ctx,
+    life_ctx: &mut LifeCtx,
+    op: &MixedOp,
+) -> Outcome {
+    match op {
+        MixedOp::Crud(op) => apply(storage, ctx, op),
+        MixedOp::Life(op) => apply_life(storage, life_ctx, op),
+    }
+}
+
+// =========================================================================
+// the properties
+// =========================================================================
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// `SqliteStorage` answers every generated call exactly as `MemStorage` does,
+    /// and ends in the same observable state.
+    #[test]
+    fn sqlite_matches_the_memory_backend_over_a_generated_history(
+        ops in prop::collection::vec(op_strategy(), 6..36),
+        life_ops in prop::collection::vec(life_op_strategy(), 12..48),
+    ) {
+        let (_clock, model, db) = backends();
+        let model_studies = seed(&model);
+        let db_studies = seed(&db);
+
+        let mut model_ctx = Ctx { studies: model_studies.clone(), trials: Vec::new() };
+        let mut db_ctx = Ctx { studies: db_studies.clone(), trials: Vec::new() };
+        let mut model_life = LifeCtx { studies: model_studies, ..LifeCtx::default() };
+        let mut db_life = LifeCtx { studies: db_studies, ..LifeCtx::default() };
+
+        for (index, op) in interleave(ops, life_ops).iter().enumerate() {
+            let expected =
+                normalize_outcome(apply_mixed(&model, &mut model_ctx, &mut model_life, op), &model);
+            let actual =
+                normalize_outcome(apply_mixed(&db, &mut db_ctx, &mut db_life, op), &db);
+            prop_assert_eq!(
+                &expected, &actual,
+                "op {} {:?} diverged", index, op
+            );
+            prop_assert_eq!(
+                model_ctx.trials.len(), db_ctx.trials.len(),
+                "op {} {:?} left a different number of CRUD trials", index, op
+            );
+            prop_assert_eq!(
+                (model_life.trials.len(), model_life.tokens.len(), model_life.outboxes.len()),
+                (db_life.trials.len(), db_life.tokens.len(), db_life.outboxes.len()),
+                "op {} {:?} left a different lifecycle identity count", index, op
+            );
+            prop_assert_eq!(
+                digest(&model), digest(&db),
+                "op {} {:?} left divergent observable state", index, op
+            );
+        }
+
+        prop_assert_eq!(canonical(&model), canonical(&db), "final state diverged");
+    }
+}
+
+/// The one field [`canonical`] blanks, asserted here instead so that the rule
+/// [`FrozenTrial::worker`] documents cannot drift silently.
+///
+/// Four trials created and never leased. The `SQLite` handle has a worker
+/// identity and stamps it on the row it inserts; the memory backend has none, so
+/// nothing has named a worker yet and the field stays unset. Neither is a
+/// defect, and asserting both is what makes the blanking above a *documented*
+/// exemption rather than a swept-away divergence.
+///
+/// [`FrozenTrial::worker`]: atune_core::trial::FrozenTrial::worker
+#[test]
+fn the_worker_stamp_follows_the_backend_identity() {
+    let (_clock, model, db) = backends();
+    let mut model_ctx = Ctx {
+        studies: seed(&model),
+        trials: Vec::new(),
+    };
+    let mut db_ctx = Ctx {
+        studies: seed(&db),
+        trials: Vec::new(),
+    };
+    for study in 0..2u8 {
+        for _ in 0..2 {
+            apply(&model, &mut model_ctx, &Op::CreateTrial { study });
+            apply(&db, &mut db_ctx, &Op::CreateTrial { study });
+        }
+    }
+
+    let model_workers = worker_field(&model);
+    assert_eq!(model_workers.len(), 4, "four trials were created");
+    assert!(
+        model_workers.iter().all(|(_, worker)| worker.is_none()),
+        "no claim has named a worker, so the memory backend must leave the field \
+         unset: {model_workers:?}"
+    );
+
+    let db_workers = worker_field(&db);
+    assert_eq!(db_workers.len(), 4, "four trials were created");
+    assert!(
+        db_workers
+            .iter()
+            .all(|(_, worker)| *worker == Some(db.worker().get())),
+        "the SQLite handle must stamp its own worker on every trial it creates: \
+         {db_workers:?}"
+    );
+}

@@ -506,3 +506,119 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
         .unwrap();
     assert!(deltas.iter().all(|delta| delta.trial.user_attrs.is_empty()));
 }
+
+/// The policy-bearing golden: a study whose
+/// growth policy writes one `atune.space_policy.*` blob per open parameter,
+/// pinned byte for byte in its own fixture so the blob's on-disk encoding —
+/// kind, version, and `Open`'s serde shape — cannot drift silently. A study
+/// with no open parameter writes no blob at all, which is why the ordinary
+/// v5 golden above is unchanged and needs no serde guard.
+fn policy_golden_path() -> PathBuf {
+    goldens_dir().join("journal_policy_v5.jsonl")
+}
+
+/// Drives a fixed two-parameter open study through the **public** surface:
+/// `StudyBuilder::policy` at create (the slot writes), then one deterministic
+/// ask/tell so the golden also carries an ordinary trial beside the blobs.
+fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
+    use atune_core::space::{Open, ParamSpec, SpacePolicy, Spread};
+    use atune_core::study::Study;
+
+    let options = JournalOptions::new()
+        .worker(WorkerId::new(0))
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .durability(Durability::Record)
+        .snapshot_every(None);
+    let storage: Arc<dyn Storage> =
+        Arc::new(JournalStorage::with_options(path, options).expect("journal opens"));
+
+    let schema = atune_core::space::SpaceSchema::new([
+        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-2).unwrap()).unwrap(),
+        ParamSpec::new(
+            "width",
+            Open::around_int(256, Spread::Times(2.0)).seed().clone(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let policy = SpacePolicy::new()
+        .insert("lr", Open::log(1e-5..=1e-2).up().limit(..=1.0))
+        .unwrap()
+        .insert("width", Open::around_int(256, Spread::Times(2.0)))
+        .unwrap();
+
+    let study = Study::builder()
+        .storage(storage)
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .policy(policy)
+        .create(
+            StudyConfig::new("policy-golden")
+                .with_seed(7)
+                .with_space(schema),
+        )
+        .expect("create writes the policy blobs");
+
+    clock.advance(10);
+    let mut ctx = study.ask().unwrap().unwrap();
+    ctx.suggest_declared("lr").unwrap();
+    ctx.suggest_declared("width").unwrap();
+    study.tell(ctx, 0.25.into()).unwrap();
+}
+
+#[test]
+fn a_policy_bearing_study_produces_its_own_byte_golden() {
+    let dir = TempDir::new("policy");
+    let path = dir.join("policy.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    build_policy_study(&path, &clock);
+
+    let produced = normalise(&std::fs::read(&path).unwrap());
+
+    if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
+        std::fs::write(policy_golden_path(), produced.as_bytes()).unwrap();
+        eprintln!("blessed golden at {}", policy_golden_path().display());
+        return;
+    }
+
+    let golden = String::from_utf8(
+        std::fs::read(policy_golden_path())
+            .expect("the policy golden must exist; regenerate with ATUNE_BLESS_JOURNAL_GOLDEN=1"),
+    )
+    .expect("the golden is UTF-8");
+    assert_eq!(
+        produced, golden,
+        "the policy-blob encoding drifted; if intended, bless with ATUNE_BLESS_JOURNAL_GOLDEN=1"
+    );
+}
+
+/// The policy golden replays: a fresh handle on the same journal reads both
+/// slots back equal to what was declared — the on-demand read, across a
+/// process boundary in miniature.
+#[test]
+fn the_policy_golden_journal_replays_its_policy() {
+    use atune_core::space::{Open, Spread};
+    use atune_core::study::{Study, StudyLocator};
+
+    let dir = TempDir::new("policy-replay");
+    let path = dir.join("policy.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    build_policy_study(&path, &clock);
+
+    let storage: Arc<dyn Storage> = Arc::new(JournalStorage::open(&path).unwrap());
+    let atune_core::study::StudyLoadOutcome::Loaded(id) = StudyLocator::new(&*storage)
+        .find_only()
+        .expect("locator reads")
+    else {
+        panic!("the golden journal holds exactly one study");
+    };
+    let study = Study::builder().storage(storage).load(id).unwrap();
+    assert_eq!(
+        study.policy_for("lr").unwrap(),
+        Some(Open::log(1e-5..=1e-2).up().limit(..=1.0))
+    );
+    assert_eq!(
+        study.policy_for("width").unwrap(),
+        Some(Open::around_int(256, Spread::Times(2.0)))
+    );
+    assert_eq!(study.policy_for("dropout").unwrap(), None);
+}

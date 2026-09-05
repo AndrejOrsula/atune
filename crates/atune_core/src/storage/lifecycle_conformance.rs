@@ -14,7 +14,7 @@
 )]
 
 use crate::error::Error;
-use crate::id::{StudyId, WorkerId};
+use crate::id::{StudyId, TrialId, WorkerId};
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
 use crate::space::{Distribution, ParamValue};
 use crate::storage::lifecycle::{
@@ -207,7 +207,7 @@ pub fn check_claim_and_heartbeat(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 pub fn check_abandon(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
     let study = make_study(&*storage, "lifecycle-abandon", &[Direction::Minimize]);
-    let reservation = make_reservation(&*storage, study, Some(1));
+    let reservation = make_reservation(&*storage, study, Some(2));
     assert!(
         lifecycle(&*storage)
             .abandon(AbandonRequest::new(
@@ -762,6 +762,813 @@ pub fn check_pause_with_state_atomicity(new_storage: &dyn Fn() -> Box<dyn Storag
     assert!(second.epoch() > first.epoch());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum StateSlot {
+    Sampler,
+    Scheduler,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StateMismatch {
+    WrongKind,
+    Older,
+    Newer,
+}
+
+const STATE_MISMATCHES: [StateMismatch; 3] = [
+    StateMismatch::WrongKind,
+    StateMismatch::Older,
+    StateMismatch::Newer,
+];
+
+fn hostile_state(slot: StateSlot, mismatch: StateMismatch) -> StateBlob {
+    let (kind, data) = match slot {
+        StateSlot::Sampler => ("sampler", serde_json::json!({"generation": 2})),
+        StateSlot::Scheduler => ("scheduler", serde_json::json!({"rung": 2})),
+    };
+    match mismatch {
+        StateMismatch::WrongKind => StateBlob::new(format!("foreign-{kind}"), 1, data),
+        StateMismatch::Older => StateBlob::new(kind, 0, data),
+        StateMismatch::Newer => StateBlob::new(kind, 2, data),
+    }
+}
+
+fn pause_with_hostile_state(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+    slot: StateSlot,
+    mismatch: StateMismatch,
+) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "lifecycle-pause-compatibility",
+        &[Direction::Minimize],
+    );
+    let reservation = make_reservation(&*storage, study, Some(1));
+    let trial = reservation.trial_id();
+    let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
+    let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
+    storage
+        .put_state(Scope::Sampler(study), sampler.clone())
+        .expect("pause sampler baseline");
+    storage
+        .put_state(Scope::Scheduler(study), scheduler.clone())
+        .expect("pause scheduler baseline");
+    let token = claim(&*storage, reservation, 1, 1);
+    let before_trial = storage.get_trial(trial).expect("pause baseline trial");
+    let before_cursor = storage
+        .sync(study, Cursor::BEGIN)
+        .expect("pause baseline cursor")
+        .1;
+    let hostile = hostile_state(slot, mismatch);
+    let request = match slot {
+        StateSlot::Sampler => FencedMutationRequest::new(
+            token,
+            FencedMutation::PauseWithState {
+                sampler_state: Some(hostile),
+                scheduler_state: None,
+            },
+        ),
+        StateSlot::Scheduler => FencedMutationRequest::new(
+            token,
+            FencedMutation::PauseWithState {
+                sampler_state: None,
+                scheduler_state: Some(hostile),
+            },
+        ),
+    };
+    assert!(matches!(
+        lifecycle(&*storage).fenced_mutate(request),
+        Err(Error::Incompatible { .. })
+    ));
+    assert_eq!(
+        storage.get_trial(trial).expect("pause rejected trial"),
+        before_trial
+    );
+    assert_eq!(
+        storage
+            .get_state(Scope::Sampler(study))
+            .expect("pause sampler"),
+        Some(sampler)
+    );
+    assert_eq!(
+        storage
+            .get_state(Scope::Scheduler(study))
+            .expect("pause scheduler"),
+        Some(scheduler)
+    );
+    assert_eq!(
+        storage
+            .sync(study, before_cursor)
+            .expect("pause rejected cursor")
+            .1,
+        before_cursor
+    );
+}
+
+fn malformed_pause_baseline(slot: StateSlot) -> (StateBlob, StateBlob, StateBlob) {
+    use crate::sampler::{Nsga2, Sampler};
+
+    match slot {
+        StateSlot::Sampler => {
+            let baseline = Nsga2::new()
+                .state()
+                .expect("encode sampler baseline")
+                .expect("stateful sampler baseline");
+            let malformed = StateBlob::new(
+                baseline.kind.clone(),
+                baseline.version,
+                serde_json::json!("not-an-nsga2-state"),
+            );
+            (
+                baseline,
+                StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1})),
+                malformed,
+            )
+        }
+        StateSlot::Scheduler => (
+            StateBlob::new("sampler", 1, serde_json::json!({"generation": 1})),
+            StateBlob::new(
+                crate::scheduler::FREEZE_THAW_BLOB_KIND,
+                crate::scheduler::FREEZE_THAW_BLOB_VERSION,
+                serde_json::json!({"curves": {}}),
+            ),
+            StateBlob::new(
+                crate::scheduler::FREEZE_THAW_BLOB_KIND,
+                crate::scheduler::FREEZE_THAW_BLOB_VERSION,
+                serde_json::json!("not-a-freeze-thaw-state"),
+            ),
+        ),
+    }
+}
+
+fn assert_concrete_restore_rejects(slot: StateSlot, malformed: &StateBlob) {
+    use crate::sampler::{Nsga2, Sampler};
+    use crate::scheduler::{FreezeThaw, Scheduler};
+
+    match slot {
+        StateSlot::Sampler => assert!(
+            Nsga2::new().restore_state(malformed).is_err(),
+            "concrete sampler restore must reject malformed same-header data"
+        ),
+        StateSlot::Scheduler => assert!(
+            FreezeThaw::new(1)
+                .expect("concrete scheduler")
+                .restore_state(malformed)
+                .is_err(),
+            "concrete scheduler restore must reject malformed same-header data"
+        ),
+    }
+}
+
+fn pause_with_malformed_state(new_storage: &dyn Fn() -> Box<dyn Storage>, slot: StateSlot) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "lifecycle-pause-malformed",
+        &[Direction::Minimize],
+    );
+    let (sampler, scheduler, malformed) = malformed_pause_baseline(slot);
+    let reservation = make_reservation(&*storage, study, Some(1));
+    let trial = reservation.trial_id();
+    storage
+        .put_state(Scope::Sampler(study), sampler.clone())
+        .expect("malformed pause sampler baseline");
+    storage
+        .put_state(Scope::Scheduler(study), scheduler.clone())
+        .expect("malformed pause scheduler baseline");
+    let token = claim(&*storage, reservation, 1, 1);
+    let request = match slot {
+        StateSlot::Sampler => FencedMutationRequest::new(
+            token,
+            FencedMutation::PauseWithState {
+                sampler_state: Some(malformed.clone()),
+                scheduler_state: None,
+            },
+        ),
+        StateSlot::Scheduler => FencedMutationRequest::new(
+            token,
+            FencedMutation::PauseWithState {
+                sampler_state: None,
+                scheduler_state: Some(malformed.clone()),
+            },
+        ),
+    };
+    lifecycle(&*storage)
+        .fenced_mutate(request)
+        .expect("same-header malformed pause state is opaque");
+    assert_eq!(
+        storage
+            .get_trial(trial)
+            .expect("malformed pause trial")
+            .state,
+        TrialState::Paused
+    );
+    match slot {
+        StateSlot::Sampler => {
+            assert_eq!(
+                storage
+                    .get_state(Scope::Sampler(study))
+                    .expect("malformed pause sampler"),
+                Some(malformed.clone())
+            );
+            assert_eq!(
+                storage
+                    .get_state(Scope::Scheduler(study))
+                    .expect("malformed pause scheduler"),
+                Some(scheduler)
+            );
+        }
+        StateSlot::Scheduler => {
+            assert_eq!(
+                storage
+                    .get_state(Scope::Sampler(study))
+                    .expect("malformed pause sampler"),
+                Some(sampler)
+            );
+            assert_eq!(
+                storage
+                    .get_state(Scope::Scheduler(study))
+                    .expect("malformed pause scheduler"),
+                Some(malformed.clone())
+            );
+        }
+    }
+    assert_concrete_restore_rejects(slot, &malformed);
+}
+
+fn advance_outbox_to_hostile_phase(
+    storage: &dyn Storage,
+    key: OutboxKey,
+    phase: OutboxPhase,
+    sampler: &StateBlob,
+    scheduler: &StateBlob,
+) {
+    if phase >= OutboxPhase::Sampler {
+        assert_eq!(
+            lifecycle(storage)
+                .advance_outbox(
+                    OutboxAdvanceRequest::new(key, OutboxPhase::Initial)
+                        .with_sampler_state(sampler.clone())
+                        .with_scheduler_state(scheduler.clone()),
+                )
+                .expect("outbox initial phase"),
+            OutboxPhase::Sampler
+        );
+    }
+    if phase >= OutboxPhase::Scheduler {
+        assert_eq!(
+            lifecycle(storage)
+                .advance_outbox(
+                    OutboxAdvanceRequest::new(key, OutboxPhase::Sampler)
+                        .with_sampler_state(sampler.clone()),
+                )
+                .expect("outbox sampler phase"),
+            OutboxPhase::Scheduler
+        );
+    }
+}
+
+struct HostileOutboxBaseline {
+    study: StudyId,
+    trial: TrialId,
+    key: OutboxKey,
+    phase: OutboxPhase,
+    sampler: StateBlob,
+    scheduler: StateBlob,
+}
+
+fn assert_hostile_outbox_preserved(
+    storage: &dyn Storage,
+    baseline: HostileOutboxBaseline,
+    slot: StateSlot,
+    hostile: StateBlob,
+) {
+    let HostileOutboxBaseline {
+        study,
+        trial,
+        key,
+        phase,
+        sampler,
+        scheduler,
+    } = baseline;
+    let before_trial = storage.get_trial(trial).expect("outbox baseline trial");
+    let before_outbox = lifecycle(storage)
+        .get_outbox(key)
+        .expect("outbox baseline read")
+        .expect("outbox baseline");
+    let before_cursor = storage
+        .sync(study, Cursor::BEGIN)
+        .expect("outbox baseline cursor")
+        .1;
+    let request = match slot {
+        StateSlot::Sampler => OutboxAdvanceRequest::new(key, phase).with_sampler_state(hostile),
+        StateSlot::Scheduler => OutboxAdvanceRequest::new(key, phase).with_scheduler_state(hostile),
+    };
+    assert!(matches!(
+        lifecycle(storage).advance_outbox(request),
+        Err(Error::Incompatible { .. })
+    ));
+    assert_eq!(
+        storage.get_trial(trial).expect("outbox rejected trial"),
+        before_trial
+    );
+    assert_eq!(
+        lifecycle(storage)
+            .get_outbox(key)
+            .expect("outbox rejected read")
+            .expect("outbox rejected record"),
+        before_outbox
+    );
+    assert_eq!(
+        storage
+            .get_state(Scope::Sampler(study))
+            .expect("outbox sampler"),
+        Some(sampler)
+    );
+    assert_eq!(
+        storage
+            .get_state(Scope::Scheduler(study))
+            .expect("outbox scheduler"),
+        Some(scheduler)
+    );
+    assert_eq!(
+        storage
+            .sync(study, before_cursor)
+            .expect("outbox rejected cursor")
+            .1,
+        before_cursor
+    );
+}
+
+fn outbox_with_hostile_state(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+    phase: OutboxPhase,
+    slot: StateSlot,
+    mismatch: StateMismatch,
+) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "lifecycle-outbox-compatibility",
+        &[Direction::Minimize],
+    );
+    let reservation = make_reservation(&*storage, study, Some(2));
+    let trial = reservation.trial_id();
+    let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
+    let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
+    storage
+        .put_state(Scope::Sampler(study), sampler.clone())
+        .expect("outbox sampler baseline");
+    storage
+        .put_state(Scope::Scheduler(study), scheduler.clone())
+        .expect("outbox scheduler baseline");
+    let token = claim(&*storage, reservation, 1, 1);
+    let effect = OutboxEffectIntent::replacement(
+        7,
+        ReplacementSpec::new(crate::trial::TrialTemplate::default(), 1, Some(trial)),
+    );
+    let key = lifecycle(&*storage)
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+            FinalizationIntent::new()
+                .with_sampler_state(sampler.clone())
+                .with_scheduler_state(scheduler.clone())
+                .with_effect(effect),
+        )
+        .expect("outbox intent");
+    advance_outbox_to_hostile_phase(&*storage, key, phase, &sampler, &scheduler);
+    assert_hostile_outbox_preserved(
+        &*storage,
+        HostileOutboxBaseline {
+            study,
+            trial,
+            key,
+            phase,
+            sampler,
+            scheduler,
+        },
+        slot,
+        hostile_state(slot, mismatch),
+    );
+}
+
+fn outbox_with_malformed_state(
+    new_storage: &dyn Fn() -> Box<dyn Storage>,
+    phase: OutboxPhase,
+    slot: StateSlot,
+) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "lifecycle-outbox-malformed",
+        &[Direction::Minimize],
+    );
+    let (sampler, scheduler, malformed) = malformed_pause_baseline(slot);
+    let reservation = make_reservation(&*storage, study, Some(2));
+    let trial = reservation.trial_id();
+    storage
+        .put_state(Scope::Sampler(study), sampler.clone())
+        .expect("malformed outbox sampler baseline");
+    storage
+        .put_state(Scope::Scheduler(study), scheduler.clone())
+        .expect("malformed outbox scheduler baseline");
+    let token = claim(&*storage, reservation, 1, 1);
+    let key = lifecycle(&*storage)
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+            FinalizationIntent::new()
+                .with_sampler_state(sampler.clone())
+                .with_scheduler_state(scheduler.clone()),
+        )
+        .expect("malformed outbox intent");
+    advance_outbox_to_hostile_phase(&*storage, key, phase, &sampler, &scheduler);
+    let request = match (phase, slot) {
+        (OutboxPhase::Initial, StateSlot::Sampler) => OutboxAdvanceRequest::new(key, phase)
+            .with_sampler_state(malformed.clone())
+            .with_scheduler_state(scheduler.clone()),
+        (OutboxPhase::Initial, StateSlot::Scheduler) => OutboxAdvanceRequest::new(key, phase)
+            .with_sampler_state(sampler.clone())
+            .with_scheduler_state(malformed.clone()),
+        (OutboxPhase::Sampler, StateSlot::Sampler) => {
+            OutboxAdvanceRequest::new(key, phase).with_sampler_state(malformed.clone())
+        }
+        (OutboxPhase::Scheduler, StateSlot::Scheduler) => {
+            OutboxAdvanceRequest::new(key, phase).with_scheduler_state(malformed.clone())
+        }
+        _ => panic!("invalid malformed outbox matrix case"),
+    };
+    let next = lifecycle(&*storage)
+        .advance_outbox(request)
+        .expect("same-header malformed outbox state is opaque");
+    assert_eq!(next, phase.next().expect("malformed outbox next phase"));
+    let record = lifecycle(&*storage)
+        .get_outbox(key)
+        .expect("malformed outbox read")
+        .expect("malformed outbox record");
+    assert_eq!(record.phase, next);
+    let intent_state = match slot {
+        StateSlot::Sampler => record.intent.sampler_state.as_ref(),
+        StateSlot::Scheduler => record.intent.scheduler_state.as_ref(),
+    };
+    assert_eq!(intent_state, Some(&malformed));
+    match slot {
+        StateSlot::Sampler => {
+            assert_eq!(
+                storage
+                    .get_state(Scope::Sampler(study))
+                    .expect("malformed outbox sampler"),
+                Some(malformed.clone())
+            );
+            assert_eq!(
+                storage
+                    .get_state(Scope::Scheduler(study))
+                    .expect("malformed outbox scheduler"),
+                Some(scheduler)
+            );
+        }
+        StateSlot::Scheduler => {
+            assert_eq!(
+                storage
+                    .get_state(Scope::Sampler(study))
+                    .expect("malformed outbox sampler"),
+                Some(sampler)
+            );
+            assert_eq!(
+                storage
+                    .get_state(Scope::Scheduler(study))
+                    .expect("malformed outbox scheduler"),
+                Some(malformed.clone())
+            );
+        }
+    }
+    assert_eq!(
+        storage
+            .get_trial(trial)
+            .expect("malformed outbox trial")
+            .state,
+        TrialState::Complete
+    );
+    assert_concrete_restore_rejects(slot, &malformed);
+}
+
+fn check_claim_state_contract(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "claim-state-compatibility",
+        &[Direction::Minimize],
+    );
+    // Seed the predicted checkpoint slot before lifecycle management claims
+    // the trial. Raw trial-scoped state is intentionally blocked once the
+    // reservation exists, and ids differ between backends.
+    let seed = storage
+        .create_trial(study, None)
+        .expect("seed id for checkpoint scope");
+    let predicted = TrialId::new(seed.id.get() + 1);
+    let scope = crate::checkpoint::checkpoint_scope(study, predicted);
+    let baseline = StateBlob::new(
+        crate::checkpoint::CHECKPOINT_BLOB_KIND,
+        crate::checkpoint::CHECKPOINT_BLOB_VERSION,
+        serde_json::json!({"refs": {}}),
+    );
+    storage
+        .put_state(scope.clone(), baseline.clone())
+        .expect("pre-reservation checkpoint state");
+    let reservation = make_reservation(&*storage, study, Some(2));
+    assert_eq!(reservation.trial_id(), predicted);
+    let before_trial = storage
+        .get_trial(reservation.trial_id())
+        .expect("claim baseline trial");
+    let before_cursor = storage
+        .sync(study, Cursor::BEGIN)
+        .expect("claim baseline cursor")
+        .1;
+    let incompatible_claim = lifecycle(&*storage).claim(
+        ClaimRequest::new(ClaimTarget::Reservation(reservation), WorkerId::new(1), 1).with_state(
+            scope.clone(),
+            StateBlob::new("different-checkpoint", 1, serde_json::json!({"refs": {}})),
+        ),
+    );
+    assert!(
+        matches!(&incompatible_claim, Err(Error::Incompatible { .. })),
+        "claim result: {incompatible_claim:?}"
+    );
+    assert_eq!(
+        storage
+            .get_trial(reservation.trial_id())
+            .expect("claim rejected trial"),
+        before_trial
+    );
+    assert_eq!(
+        storage.get_state(scope.clone()).expect("claim state"),
+        Some(baseline)
+    );
+    assert_eq!(
+        storage
+            .sync(study, before_cursor)
+            .expect("claim rejected cursor")
+            .1,
+        before_cursor
+    );
+    let malformed = StateBlob::new(
+        crate::checkpoint::CHECKPOINT_BLOB_KIND,
+        crate::checkpoint::CHECKPOINT_BLOB_VERSION,
+        serde_json::json!("not-a-checkpoint-map"),
+    );
+    let token = lifecycle(&*storage)
+        .claim(
+            ClaimRequest::new(ClaimTarget::Reservation(reservation), WorkerId::new(1), 1)
+                .with_state(scope.clone(), malformed.clone()),
+        )
+        .expect("same-header opaque claim");
+    assert_eq!(token.trial_id(), reservation.trial_id());
+    assert_eq!(
+        storage
+            .get_state(scope.clone())
+            .expect("malformed claim state"),
+        Some(malformed)
+    );
+    assert!(
+        crate::checkpoint::CHECKPOINT_STATE
+            .read::<crate::checkpoint::TrialCheckpoints>(&*storage, study, reservation.trial_id())
+            .is_err(),
+        "concrete checkpoint restore must reject malformed same-header data"
+    );
+}
+
+fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: bool) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        if stale {
+            "stale-intent-compatibility"
+        } else {
+            "terminal-intent-compatibility"
+        },
+        &[Direction::Minimize],
+    );
+    let reservation = make_reservation(&*storage, study, Some(1));
+    let trial = reservation.trial_id();
+    let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
+    let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
+    storage
+        .put_state(Scope::Sampler(study), sampler.clone())
+        .expect("intent sampler baseline");
+    storage
+        .put_state(Scope::Scheduler(study), scheduler.clone())
+        .expect("intent scheduler baseline");
+    let token = claim(&*storage, reservation, 1, 1);
+    let intent = FinalizationIntent::new()
+        .with_sampler_state(hostile_state(StateSlot::Sampler, StateMismatch::WrongKind))
+        .with_scheduler_state(hostile_state(StateSlot::Scheduler, StateMismatch::Newer));
+    let before = storage.get_trial(trial).expect("intent baseline trial");
+    let cursor = storage
+        .sync(study, Cursor::BEGIN)
+        .expect("intent baseline cursor")
+        .1;
+    let result = if stale {
+        let observation = lifecycle(&*storage)
+            .observe(trial)
+            .expect("intent observation");
+        lifecycle(&*storage)
+            .fail_stale(FailStaleRequest::new(observation, 100, 1, "stale").with_intent(intent))
+            .map(|_| ())
+    } else {
+        lifecycle(&*storage)
+            .terminal_with_intent(
+                TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+                intent,
+            )
+            .map(|_| ())
+    };
+    assert!(matches!(result, Err(Error::Incompatible { .. })));
+    assert_eq!(
+        storage.get_trial(trial).expect("intent rejected trial"),
+        before
+    );
+    assert_eq!(
+        storage
+            .get_state(Scope::Sampler(study))
+            .expect("intent sampler"),
+        Some(sampler)
+    );
+    assert_eq!(
+        storage
+            .get_state(Scope::Scheduler(study))
+            .expect("intent scheduler"),
+        Some(scheduler)
+    );
+    assert_eq!(
+        storage
+            .sync(study, cursor)
+            .expect("intent rejected cursor")
+            .1,
+        cursor
+    );
+    assert!(
+        lifecycle(&*storage)
+            .list_outbox()
+            .expect("intent outboxes")
+            .is_empty()
+    );
+}
+
+fn check_finalized_state_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "finalized-state-compatibility",
+        &[Direction::Minimize],
+    );
+    let reservation = make_reservation(&*storage, study, Some(1));
+    let trial = reservation.trial_id();
+    let token = claim(&*storage, reservation, 1, 1);
+    lifecycle(&*storage)
+        .terminal(TerminalRequest::new(
+            token,
+            TerminalOutcome::Complete(vec![0.5]),
+        ))
+        .expect("finalized terminal");
+    let scope = crate::seed_protocol::fan_scope(study, trial);
+    let baseline = StateBlob::new(
+        crate::seed_protocol::FAN_BLOB_KIND,
+        1,
+        serde_json::json!({"tune": [], "test": []}),
+    );
+    lifecycle(&*storage)
+        .put_finalized_state(FinalizedStateRequest::new(
+            trial,
+            scope.clone(),
+            baseline.clone(),
+        ))
+        .expect("finalized baseline");
+    assert!(matches!(
+        lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
+            trial,
+            scope.clone(),
+            StateBlob::new("different-fan", 1, serde_json::json!({})),
+        )),
+        Err(Error::Incompatible { .. })
+    ));
+    assert_eq!(
+        storage.get_state(scope).expect("finalized state"),
+        Some(baseline)
+    );
+}
+
+fn check_replacement_compatibility(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    let storage = new_storage();
+    let study = make_study(
+        &*storage,
+        "replacement-state-compatibility",
+        &[Direction::Minimize],
+    );
+    let reservation = make_reservation(&*storage, study, Some(2));
+    let trial = reservation.trial_id();
+    let token = claim(&*storage, reservation, 1, 1);
+    let effect = OutboxEffectIntent::replacement(
+        1,
+        ReplacementSpec::new(crate::trial::TrialTemplate::default(), 1, Some(trial)),
+    );
+    let key = lifecycle(&*storage)
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed("retry".into())),
+            FinalizationIntent::new().with_effect(effect.clone()),
+        )
+        .expect("replacement terminal");
+    let replacement_scope = crate::storage::replacement_scope(study, TrialId::new(trial.get() + 1));
+    let replacement_baseline = StateBlob::new("different-replacement", 1, serde_json::json!({}));
+    storage
+        .put_state(replacement_scope.clone(), replacement_baseline.clone())
+        .expect("pre-replacement opaque state");
+    let before_cursor = storage
+        .sync(study, Cursor::BEGIN)
+        .expect("replacement cursor")
+        .1;
+    assert!(matches!(
+        lifecycle(&*storage).create_replacement(effect.key(key)),
+        Err(Error::Incompatible { .. })
+    ));
+    assert_eq!(
+        storage
+            .get_state(replacement_scope)
+            .expect("replacement state"),
+        Some(replacement_baseline)
+    );
+    assert_eq!(
+        storage
+            .sync(study, before_cursor)
+            .expect("replacement rejected cursor")
+            .1,
+        before_cursor
+    );
+    assert_eq!(
+        lifecycle(&*storage)
+            .get_outbox(key)
+            .expect("replacement outbox")
+            .unwrap()
+            .completed_effects,
+        Vec::new()
+    );
+}
+
+/// Checks that state-bearing lifecycle writes reject incompatible canonical
+/// headers before changing any trial, cursor, or outbox state.
+pub fn check_state_compatibility_matrix(new_storage: &dyn Fn() -> Box<dyn Storage>) {
+    for slot in [StateSlot::Sampler, StateSlot::Scheduler] {
+        for mismatch in STATE_MISMATCHES {
+            pause_with_hostile_state(new_storage, slot, mismatch);
+        }
+        pause_with_malformed_state(new_storage, slot);
+    }
+    // Initial writes carry both seam states; the later callback phases carry
+    // only their own state. Resume and Effects intentionally have no state
+    // header payload; their no-state progression is covered by the replay
+    // checks below.
+    for mismatch in STATE_MISMATCHES {
+        outbox_with_hostile_state(
+            new_storage,
+            OutboxPhase::Initial,
+            StateSlot::Sampler,
+            mismatch,
+        );
+        outbox_with_hostile_state(
+            new_storage,
+            OutboxPhase::Initial,
+            StateSlot::Scheduler,
+            mismatch,
+        );
+        outbox_with_hostile_state(
+            new_storage,
+            OutboxPhase::Sampler,
+            StateSlot::Sampler,
+            mismatch,
+        );
+        outbox_with_hostile_state(
+            new_storage,
+            OutboxPhase::Scheduler,
+            StateSlot::Scheduler,
+            mismatch,
+        );
+    }
+    for (phase, slot) in [
+        (OutboxPhase::Initial, StateSlot::Sampler),
+        (OutboxPhase::Initial, StateSlot::Scheduler),
+        (OutboxPhase::Sampler, StateSlot::Sampler),
+        (OutboxPhase::Scheduler, StateSlot::Scheduler),
+    ] {
+        outbox_with_malformed_state(new_storage, phase, slot);
+    }
+
+    check_claim_state_contract(new_storage);
+    for stale in [false, true] {
+        intent_with_hostile_state(new_storage, stale);
+    }
+    check_finalized_state_compatibility(new_storage);
+    check_replacement_compatibility(new_storage);
+}
+
 /// Checks terminal arity validation, atomicity, and all supported outcomes.
 pub fn check_terminal_atomicity(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     let storage = new_storage();
@@ -961,10 +1768,10 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
     ] {
         let request = match phase {
             OutboxPhase::Sampler => OutboxAdvanceRequest::new(key, phase).with_sampler_state(
-                StateBlob::new("sampler", 2, serde_json::json!({"generation": 6})),
+                StateBlob::new("sampler", 1, serde_json::json!({"generation": 6})),
             ),
             OutboxPhase::Scheduler => OutboxAdvanceRequest::new(key, phase).with_scheduler_state(
-                StateBlob::new("scheduler", 2, serde_json::json!({"rung": 4})),
+                StateBlob::new("scheduler", 1, serde_json::json!({"rung": 4})),
             ),
             _ => OutboxAdvanceRequest::new(key, phase),
         };
@@ -1088,6 +1895,7 @@ pub fn check_outbox_fault_order_and_replay(new_storage: &dyn Fn() -> Box<dyn Sto
         .expect("final outbox read")
         .expect("final outbox");
     assert_eq!(record.phase, OutboxPhase::Done);
+    assert_eq!(record.intent.effects, vec![effect]);
     assert_eq!(record.completed_effects, vec![effect_key]);
     assert_eq!(
         lifecycle(&*storage)
@@ -1116,7 +1924,7 @@ pub fn check_finalized_state(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     ));
     assert!(matches!(
         lifecycle(&*storage).put_finalized_state(FinalizedStateRequest::new(
-            crate::id::TrialId::new(u64::MAX),
+            TrialId::new(u64::MAX),
             Scope::Trial(trial),
             blob.clone(),
         )),
@@ -1327,6 +2135,7 @@ pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     check_pause_and_reclaim_epoch(new_storage);
     check_pause_with_state_atomicity(new_storage);
     check_terminal_atomicity(new_storage);
+    check_state_compatibility_matrix(new_storage);
     run_outbox_all(new_storage);
 }
 
@@ -1345,6 +2154,7 @@ macro_rules! lifecycle_conformance_tests {
             check_constraint_arity,
             check_pause_and_reclaim_epoch,
             check_terminal_atomicity,
+            check_state_compatibility_matrix,
         );
     };
     (@emit $factory:expr, $($check:ident),+ $(,)?) => {
@@ -1409,6 +2219,703 @@ mod tests {
     #[test]
     fn the_memory_oracle_passes_the_lifecycle_suite() {
         run_all(&(|| Box::new(MemStorage::new()) as Box<dyn Storage>));
+    }
+
+    #[cfg(feature = "system")]
+    mod journal_durability {
+        use super::*;
+        use crate::storage::{JournalStorage, TrialReservation};
+        use crate::trial::TrialTemplate;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn journal(tag: &str) -> (JournalStorage, PathBuf, PathBuf) {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "atune-lifecycle-journal-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).expect("create journal test directory");
+            let path = root.join("study.jsonl");
+            let storage = JournalStorage::open(&path).expect("open journal");
+            (storage, root, path)
+        }
+
+        fn directory_snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+            fn visit(root: &Path, directory: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+                for entry in std::fs::read_dir(directory)
+                    .expect("read journal test directory")
+                    .flatten()
+                {
+                    let path = entry.path();
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("journal path is under its test directory")
+                        .to_path_buf();
+                    if entry.file_type().expect("journal test entry type").is_dir() {
+                        entries.push((relative.clone(), None));
+                        visit(root, &path, entries);
+                    } else {
+                        entries.push((relative, Some(std::fs::read(path).expect("read journal"))));
+                    }
+                }
+            }
+
+            let mut entries = Vec::new();
+            visit(root, root, &mut entries);
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            entries
+        }
+
+        fn preserve_on_incompatible<T>(
+            storage: &JournalStorage,
+            root: &Path,
+            operation: impl FnOnce(&JournalStorage) -> Result<T>,
+        ) {
+            storage.snapshot().expect("write baseline journal snapshot");
+            let before = directory_snapshot(root);
+            let result = operation(storage);
+            match result {
+                Err(Error::Incompatible { .. }) => {}
+                Err(error) => panic!("expected incompatible rejection, got {error:?}"),
+                Ok(_) => panic!("incompatible lifecycle request unexpectedly succeeded"),
+            }
+            assert_eq!(
+                directory_snapshot(root),
+                before,
+                "rejected lifecycle request changed journal bytes or sidecars"
+            );
+        }
+
+        fn reservation(
+            storage: &JournalStorage,
+            study: StudyId,
+            max_trials: u64,
+        ) -> TrialReservation {
+            match storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(max_trials)))
+                .expect("reserve journal trial")
+            {
+                ReservationOutcome::Created(reservation) => reservation,
+                ReservationOutcome::Exhausted => {
+                    panic!("journal reservation unexpectedly exhausted")
+                }
+            }
+        }
+
+        fn claim(
+            storage: &JournalStorage,
+            reservation: TrialReservation,
+        ) -> crate::storage::TrialOwnerToken {
+            storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .claim(ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new(7),
+                    10,
+                ))
+                .expect("claim journal trial")
+        }
+
+        fn seed_seams(storage: &JournalStorage, study: StudyId) {
+            storage
+                .put_state(
+                    Scope::Sampler(study),
+                    StateBlob::new("sampler", 1, serde_json::json!({"generation": 1})),
+                )
+                .expect("seed sampler state");
+            storage
+                .put_state(
+                    Scope::Scheduler(study),
+                    StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1})),
+                )
+                .expect("seed scheduler state");
+        }
+
+        #[test]
+        #[allow(
+            clippy::too_many_lines,
+            reason = "one durable journal matrix covers every state-bearing lifecycle rejection"
+        )]
+        fn incompatible_lifecycle_requests_preserve_journal_bytes_and_sidecars() {
+            {
+                let (storage, root, _) = journal("claim");
+                let study = make_study(&storage, "journal-claim-durable", &[Direction::Minimize]);
+                let seed = storage.create_trial(study, None).expect("seed trial");
+                let predicted = TrialId::new(seed.id.get() + 1);
+                let scope = crate::checkpoint::checkpoint_scope(study, predicted);
+                storage
+                    .put_state(
+                        scope.clone(),
+                        StateBlob::new("checkpoint", 1, serde_json::json!({"refs": {}})),
+                    )
+                    .expect("seed claim state");
+                let reservation = reservation(&storage, study, 2);
+                assert_eq!(reservation.trial_id(), predicted);
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage.trial_lifecycle().expect("journal lifecycle").claim(
+                        ClaimRequest::new(
+                            ClaimTarget::Reservation(reservation),
+                            WorkerId::new(7),
+                            10,
+                        )
+                        .with_state(
+                            scope,
+                            StateBlob::new("other-checkpoint", 1, serde_json::json!({})),
+                        ),
+                    )
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove claim journal directory");
+            }
+
+            {
+                let (storage, root, _) = journal("fenced");
+                let study = make_study(&storage, "journal-fenced-durable", &[Direction::Minimize]);
+                seed_seams(&storage, study);
+                let token = claim(&storage, reservation(&storage, study, 1));
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .fenced_mutate(FencedMutationRequest::new(
+                            token,
+                            FencedMutation::PauseWithState {
+                                sampler_state: Some(StateBlob::new(
+                                    "other-sampler",
+                                    1,
+                                    serde_json::json!({}),
+                                )),
+                                scheduler_state: Some(StateBlob::new(
+                                    "scheduler",
+                                    2,
+                                    serde_json::json!({}),
+                                )),
+                            },
+                        ))
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove fenced journal directory");
+            }
+
+            {
+                let (storage, root, _) = journal("terminal");
+                let study =
+                    make_study(&storage, "journal-terminal-durable", &[Direction::Minimize]);
+                seed_seams(&storage, study);
+                let token = claim(&storage, reservation(&storage, study, 1));
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .terminal_with_intent(
+                            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+                            FinalizationIntent::new().with_sampler_state(StateBlob::new(
+                                "other-sampler",
+                                1,
+                                serde_json::json!({}),
+                            )),
+                        )
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove terminal journal directory");
+            }
+
+            {
+                let (storage, root, _) = journal("stale");
+                let study = make_study(&storage, "journal-stale-durable", &[Direction::Minimize]);
+                seed_seams(&storage, study);
+                let reservation = reservation(&storage, study, 1);
+                let token = claim(&storage, reservation);
+                let observation = storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .observe(token.trial_id())
+                    .expect("observe journal trial");
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .fail_stale(
+                            FailStaleRequest::new(observation, 100, 1, "stale").with_intent(
+                                FinalizationIntent::new().with_scheduler_state(StateBlob::new(
+                                    "other-scheduler",
+                                    1,
+                                    serde_json::json!({}),
+                                )),
+                            ),
+                        )
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove stale journal directory");
+            }
+
+            {
+                let (storage, root, _) = journal("advance");
+                let study = make_study(&storage, "journal-advance-durable", &[Direction::Minimize]);
+                seed_seams(&storage, study);
+                let token = claim(&storage, reservation(&storage, study, 1));
+                let key = storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .terminal_with_intent(
+                        TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+                        FinalizationIntent::new()
+                            .with_sampler_state(StateBlob::new(
+                                "sampler",
+                                1,
+                                serde_json::json!({"generation": 1}),
+                            ))
+                            .with_scheduler_state(StateBlob::new(
+                                "scheduler",
+                                1,
+                                serde_json::json!({"rung": 1}),
+                            )),
+                    )
+                    .expect("terminal intent");
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .advance_outbox(
+                            OutboxAdvanceRequest::new(key, OutboxPhase::Initial)
+                                .with_sampler_state(StateBlob::new(
+                                    "other-sampler",
+                                    1,
+                                    serde_json::json!({}),
+                                )),
+                        )
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove advance journal directory");
+            }
+
+            {
+                let (storage, root, _) = journal("replacement");
+                let study = make_study(
+                    &storage,
+                    "journal-replacement-durable",
+                    &[Direction::Minimize],
+                );
+                let reservation = reservation(&storage, study, 2);
+                let trial = reservation.trial_id();
+                let token = claim(&storage, reservation);
+                let effect = OutboxEffectIntent::replacement(
+                    1,
+                    ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
+                );
+                let key = storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .terminal_with_intent(
+                        TerminalRequest::new(token, TerminalOutcome::Failed("retry".into())),
+                        FinalizationIntent::new().with_effect(effect.clone()),
+                    )
+                    .expect("replacement intent");
+                let scope = crate::storage::replacement_scope(study, TrialId::new(trial.get() + 1));
+                storage
+                    .put_state(
+                        scope,
+                        StateBlob::new("other-replacement", 1, serde_json::json!({})),
+                    )
+                    .expect("seed replacement state");
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .create_replacement(effect.key(key))
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove replacement journal directory");
+            }
+
+            {
+                let (storage, root, _) = journal("finalized");
+                let study = make_study(
+                    &storage,
+                    "journal-finalized-durable",
+                    &[Direction::Minimize],
+                );
+                let reservation = reservation(&storage, study, 1);
+                let trial = reservation.trial_id();
+                let token = claim(&storage, reservation);
+                storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .terminal(TerminalRequest::new(
+                        token,
+                        TerminalOutcome::Complete(vec![0.5]),
+                    ))
+                    .expect("terminal");
+                let scope = Scope::Trial(trial);
+                storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .put_finalized_state(FinalizedStateRequest::new(
+                        trial,
+                        scope.clone(),
+                        StateBlob::new("fan", 1, serde_json::json!({"held_out": []})),
+                    ))
+                    .expect("finalized baseline");
+                preserve_on_incompatible(&storage, &root, |storage| {
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .put_finalized_state(FinalizedStateRequest::new(
+                            trial,
+                            scope,
+                            StateBlob::new("other-fan", 1, serde_json::json!({})),
+                        ))
+                });
+                drop(storage);
+                std::fs::remove_dir_all(root).expect("remove finalized journal directory");
+            }
+        }
+
+        fn journal_pause_hostile(slot: StateSlot, mismatch: StateMismatch) {
+            let (storage, root, _) = journal("matrix-pause");
+            let study = make_study(&storage, "journal-matrix-pause", &[Direction::Minimize]);
+            seed_seams(&storage, study);
+            let reservation = reservation(&storage, study, 1);
+            let token = claim(&storage, reservation);
+            let hostile = hostile_state(slot, mismatch);
+            let request = match slot {
+                StateSlot::Sampler => FencedMutationRequest::new(
+                    token,
+                    FencedMutation::PauseWithState {
+                        sampler_state: Some(hostile),
+                        scheduler_state: None,
+                    },
+                ),
+                StateSlot::Scheduler => FencedMutationRequest::new(
+                    token,
+                    FencedMutation::PauseWithState {
+                        sampler_state: None,
+                        scheduler_state: Some(hostile),
+                    },
+                ),
+            };
+            preserve_on_incompatible(&storage, &root, |storage| {
+                storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .fenced_mutate(request)
+            });
+            drop(storage);
+            std::fs::remove_dir_all(root).expect("remove matrix pause journal directory");
+        }
+
+        fn journal_advance_to_phase(
+            storage: &JournalStorage,
+            key: OutboxKey,
+            phase: OutboxPhase,
+            sampler: &StateBlob,
+            scheduler: &StateBlob,
+        ) {
+            if phase >= OutboxPhase::Sampler {
+                assert_eq!(
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .advance_outbox(
+                            OutboxAdvanceRequest::new(key, OutboxPhase::Initial)
+                                .with_sampler_state(sampler.clone())
+                                .with_scheduler_state(scheduler.clone()),
+                        )
+                        .expect("advance journal initial phase"),
+                    OutboxPhase::Sampler
+                );
+            }
+            if phase >= OutboxPhase::Scheduler {
+                assert_eq!(
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .advance_outbox(
+                            OutboxAdvanceRequest::new(key, OutboxPhase::Sampler)
+                                .with_sampler_state(sampler.clone()),
+                        )
+                        .expect("advance journal sampler phase"),
+                    OutboxPhase::Scheduler
+                );
+            }
+        }
+
+        fn journal_outbox_hostile(phase: OutboxPhase, slot: StateSlot, mismatch: StateMismatch) {
+            let (storage, root, _) = journal("matrix-outbox");
+            let study = make_study(&storage, "journal-matrix-outbox", &[Direction::Minimize]);
+            seed_seams(&storage, study);
+            let reservation = reservation(&storage, study, 2);
+            let trial = reservation.trial_id();
+            let token = claim(&storage, reservation);
+            let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}));
+            let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 1}));
+            let effect = OutboxEffectIntent::replacement(
+                7,
+                ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
+            );
+            let key = storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .terminal_with_intent(
+                    TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.5])),
+                    FinalizationIntent::new()
+                        .with_sampler_state(sampler.clone())
+                        .with_scheduler_state(scheduler.clone())
+                        .with_effect(effect),
+                )
+                .expect("journal terminal intent");
+            journal_advance_to_phase(&storage, key, phase, &sampler, &scheduler);
+            let hostile = hostile_state(slot, mismatch);
+            let request = match (phase, slot) {
+                (OutboxPhase::Initial, StateSlot::Sampler) => OutboxAdvanceRequest::new(key, phase)
+                    .with_sampler_state(hostile)
+                    .with_scheduler_state(scheduler),
+                (OutboxPhase::Initial, StateSlot::Scheduler) => {
+                    OutboxAdvanceRequest::new(key, phase)
+                        .with_sampler_state(sampler)
+                        .with_scheduler_state(hostile)
+                }
+                (OutboxPhase::Sampler, StateSlot::Sampler) => {
+                    OutboxAdvanceRequest::new(key, phase).with_sampler_state(hostile)
+                }
+                (OutboxPhase::Scheduler, StateSlot::Scheduler) => {
+                    OutboxAdvanceRequest::new(key, phase).with_scheduler_state(hostile)
+                }
+                _ => panic!("invalid hostile outbox matrix case"),
+            };
+            preserve_on_incompatible(&storage, &root, |storage| {
+                storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .advance_outbox(request)
+            });
+            drop(storage);
+            std::fs::remove_dir_all(root).expect("remove matrix outbox journal directory");
+        }
+
+        #[test]
+        fn hostile_pause_and_outbox_matrix_preserves_journal_durability() {
+            for slot in [StateSlot::Sampler, StateSlot::Scheduler] {
+                for mismatch in STATE_MISMATCHES {
+                    journal_pause_hostile(slot, mismatch);
+                }
+            }
+            for (phase, slot) in [
+                (OutboxPhase::Initial, StateSlot::Sampler),
+                (OutboxPhase::Initial, StateSlot::Scheduler),
+                (OutboxPhase::Sampler, StateSlot::Sampler),
+                (OutboxPhase::Scheduler, StateSlot::Scheduler),
+            ] {
+                for mismatch in STATE_MISMATCHES {
+                    journal_outbox_hostile(phase, slot, mismatch);
+                }
+            }
+        }
+
+        fn corrupt_complete_payload(bytes: &[u8]) -> Vec<u8> {
+            let mut changed = false;
+            let mut output = Vec::with_capacity(bytes.len());
+            for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let newline = line.ends_with(b"\n");
+                let body = line.strip_suffix(b"\n").unwrap_or(line);
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(body).expect("valid journal line");
+                if value
+                    .get("op")
+                    .and_then(|op| op.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("lifecycle-terminal")
+                {
+                    value["op"]["outcome"]["kind"] = serde_json::Value::String("complete".into());
+                    value["op"]["outcome"]["values"] = serde_json::Value::Array(Vec::new());
+                    output.extend(serde_json::to_vec(&value).expect("encode corrupt journal line"));
+                    changed = true;
+                } else {
+                    output.extend_from_slice(body);
+                }
+                if newline {
+                    output.push(b'\n');
+                }
+            }
+            assert!(changed, "journal contains a terminal lifecycle record");
+            output
+        }
+
+        fn forge_terminal_sampler_schema(bytes: &[u8]) -> Vec<u8> {
+            let mut changed = false;
+            let mut output = Vec::with_capacity(bytes.len());
+            for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let newline = line.ends_with(b"\n");
+                let body = line.strip_suffix(b"\n").unwrap_or(line);
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(body).expect("valid journal line");
+                if value
+                    .get("op")
+                    .and_then(|op| op.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("lifecycle-terminal")
+                {
+                    let state = value
+                        .get_mut("op")
+                        .and_then(|op| op.get_mut("intent"))
+                        .and_then(|intent| intent.get_mut("sampler_state"))
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("terminal record carries sampler state");
+                    state.insert(
+                        "kind".into(),
+                        serde_json::Value::String("forged-sampler".into()),
+                    );
+                    state.insert(
+                        "version".into(),
+                        serde_json::Value::Number(serde_json::Number::from(99)),
+                    );
+                    output.extend(serde_json::to_vec(&value).expect("encode forged journal line"));
+                    changed = true;
+                } else {
+                    output.extend_from_slice(body);
+                }
+                if newline {
+                    output.push(b'\n');
+                }
+            }
+            assert!(changed, "journal contains a terminal lifecycle record");
+            output
+        }
+
+        #[test]
+        fn malformed_complete_outbox_payload_does_not_mutate_journal_files() {
+            let (storage, root, path) = journal("malformed-outbox");
+            let study = make_study(&storage, "journal-malformed-outbox", &[Direction::Minimize]);
+            let reservation = reservation(&storage, study, 1);
+            let token = claim(&storage, reservation);
+            storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .terminal(TerminalRequest::new(
+                    token,
+                    TerminalOutcome::Complete(vec![0.5]),
+                ))
+                .expect("terminal");
+            storage.snapshot().expect("write journal snapshot");
+            drop(storage);
+
+            let corrupted = corrupt_complete_payload(&std::fs::read(&path).expect("read journal"));
+            std::fs::write(&path, corrupted).expect("write malformed journal payload");
+            let before = directory_snapshot(&root);
+            let result = JournalStorage::open(&path);
+            match result {
+                Err(Error::Conflict(_)) => {}
+                Err(error) => panic!("unexpected malformed-payload error: {error:?}"),
+                Ok(_) => panic!("malformed complete payload unexpectedly opened"),
+            }
+            assert_eq!(
+                directory_snapshot(&root),
+                before,
+                "malformed outbox payload changed journal bytes or sidecars"
+            );
+            std::fs::remove_dir_all(root).expect("remove malformed journal directory");
+        }
+
+        #[test]
+        fn forged_incompatible_lifecycle_state_is_rejected_without_snapshot_mutation() {
+            let (storage, root, path) = journal("forged-state");
+            let study = make_study(&storage, "journal-forged-state", &[Direction::Minimize]);
+            seed_seams(&storage, study);
+            let token = claim(&storage, reservation(&storage, study, 1));
+            storage.snapshot().expect("write pre-terminal snapshot");
+            storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .terminal_with_intent(
+                    TerminalRequest::new(token, TerminalOutcome::Failed("forged".into())),
+                    FinalizationIntent::new().with_sampler_state(StateBlob::new(
+                        "sampler",
+                        1,
+                        serde_json::json!({"generation": 1}),
+                    )),
+                )
+                .expect("terminal intent");
+            drop(storage);
+
+            let forged =
+                forge_terminal_sampler_schema(&std::fs::read(&path).expect("read journal"));
+            std::fs::write(&path, forged).expect("write forged journal record");
+            let before = directory_snapshot(&root);
+            let result = JournalStorage::open(&path);
+            assert!(
+                matches!(result, Err(Error::Incompatible { .. })),
+                "got {result:?}"
+            );
+            assert_eq!(
+                directory_snapshot(&root),
+                before,
+                "rejected replay changed journal bytes or snapshot sidecar"
+            );
+            std::fs::remove_dir_all(root).expect("remove forged journal directory");
+        }
+
+        #[test]
+        fn newly_discovered_effect_keeps_journal_outbox_pending() {
+            let (storage, root, _) = journal("new-effect");
+            let study = make_study(&storage, "journal-new-effect", &[Direction::Minimize]);
+            let reservation = reservation(&storage, study, 2);
+            let trial = reservation.trial_id();
+            let token = claim(&storage, reservation);
+            let key = storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .terminal_with_intent(
+                    TerminalRequest::new(token, TerminalOutcome::Failed("retry".into())),
+                    FinalizationIntent::default(),
+                )
+                .expect("terminal");
+            for phase in [
+                OutboxPhase::Initial,
+                OutboxPhase::Sampler,
+                OutboxPhase::Scheduler,
+                OutboxPhase::Resume,
+            ] {
+                assert_eq!(
+                    storage
+                        .trial_lifecycle()
+                        .expect("journal lifecycle")
+                        .advance_outbox(OutboxAdvanceRequest::new(key, phase))
+                        .expect("advance journal phase"),
+                    phase.next().expect("phase has a successor")
+                );
+            }
+            let effect = OutboxEffectIntent::replacement(
+                1,
+                ReplacementSpec::new(TrialTemplate::default(), 1, Some(trial)),
+            );
+            assert_eq!(
+                storage
+                    .trial_lifecycle()
+                    .expect("journal lifecycle")
+                    .advance_outbox(
+                        OutboxAdvanceRequest::new(key, OutboxPhase::Effects)
+                            .with_effect(effect.clone()),
+                    )
+                    .expect("discover journal effect"),
+                OutboxPhase::Effects
+            );
+            let record = storage
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .get_outbox(key)
+                .expect("read journal outbox")
+                .expect("journal outbox");
+            assert_eq!(record.phase, OutboxPhase::Effects);
+            assert_eq!(record.intent.effects, vec![effect]);
+            assert!(record.completed_effects.is_empty());
+            drop(storage);
+            std::fs::remove_dir_all(root).expect("remove new-effect journal directory");
+        }
     }
 
     #[derive(Debug, Default)]

@@ -138,10 +138,16 @@ pub struct FrozenTrial {
     pub heartbeat_millis: Option<u64>,
     /// How many times this trial has been retried.
     ///
-    /// **Reserved, and `0` on every trial the current implementation produces**, for the same reason as
-    /// [`worker`](FrozenTrial::worker): no [`Storage`](crate::storage::Storage)
-    /// method writes it. The study loop records retry lineage as typed state
-    /// instead — see [`RetryRecord`](crate::study::RetryRecord).
+    /// Written by the fail-over path, not by the study loop. When a policy
+    /// requeues a trial it took from a dead worker, the
+    /// [`ReplacementSpec`](crate::storage::ReplacementSpec) handed to the
+    /// finalization outbox carries the failed trial's count plus one, and the
+    /// backend stamps that onto the replacement it creates. A trial nobody
+    /// failed over therefore reads `0`, and all backends agree.
+    ///
+    /// This is only the *count*. Which trial replaced which, and why, is
+    /// recorded by the study loop as typed state — see
+    /// [`RetryRecord`](crate::study::RetryRecord).
     pub retries: u32,
     /// Why the trial failed, if it did. Preserved for failed trials on
     /// purpose. Written through
@@ -149,20 +155,28 @@ pub struct FrozenTrial {
     pub error: Option<String>,
     /// The worker that owns (or last owned) the trial.
     ///
-    /// **Reserved, and `None` on every trial the current implementation produces.** The frozen
-    /// [`Storage`](crate::storage::Storage) seam has no method that writes it,
-    /// and growing the seam for it is future work: ownership only becomes
-    /// meaningful once the journal backend brings heartbeat-driven fail-over,
-    /// which is what needs to know whose trial a stale heartbeat belongs to.
-    /// [`StudyBuilder::worker`](crate::study::StudyBuilder::worker) sets a
-    /// handle's identity today, but nothing stamps it here.
+    /// **Ownership moves with the transition into
+    /// [`Running`](TrialState::Running).** Whoever starts a trial — or restarts
+    /// one after a fail-over — is stamped here, and a worker that merely
+    /// *adjudicates* somebody else's stale trial is not, which is what stops a
+    /// sweeping process from being recorded as the owner of every trial it
+    /// failed over.
+    /// [`TrialLifecycleStorage::claim`](crate::storage::TrialLifecycleStorage::claim)
+    /// stamps the claimant for the same reason. A backend that has a worker
+    /// identity also stamps it at creation, so a freshly created trial names the
+    /// process that created it rather than reading `None`.
     ///
-    /// The field exists now for the same reason [`parent`](FrozenTrial::parent)
-    /// does — so that future changes do not have to change the record format to grow it —
-    /// and is documented as unwritten rather than quietly wrong, exactly as the
-    /// retry lineage is (`retries` has no writer either; the study loop records
-    /// it as typed state, see
-    /// [`RetryRecord`](crate::study::RetryRecord)).
+    /// **It is not a cross-backend invariant**, because that identity belongs to
+    /// the *handle* rather than to the history:
+    /// [`JournalStorage`](crate::storage::JournalStorage) takes it from
+    /// [`JournalOptions::worker`](crate::storage::JournalOptions::worker) and
+    /// `atune::storage::SqliteStorage` from `SqliteOptions::worker`, while
+    /// [`MemStorage`](crate::storage::MemStorage) has no identity at all — every
+    /// handle to it is the same process — so it stamps only the claim, and a
+    /// trial it created but never leased stays `None`. One sequence of
+    /// operations replayed against two backends may therefore differ here
+    /// legitimately, which is why the differential suites blank the field before
+    /// comparing records.
     pub worker: Option<WorkerId>,
     /// The trial this one was forked from, copied verbatim from the
     /// [`TrialTemplate`] it was created with.

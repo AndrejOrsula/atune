@@ -35,17 +35,47 @@ const GRID_TOLERANCE: f64 = 1e-9;
 /// instead of aborting the process on a capacity overflow.
 pub const MAX_GRID_POINTS: u64 = 1 << 20;
 
+/// How many whole steps fit between `lo` and `hi`, without forming their span.
+///
+/// The direct `(hi - lo) / step` overflows to infinity for a perfectly legal
+/// pair of finite bounds — `[-f64::MAX, f64::MAX]` is the extreme case, but any
+/// range wider than `f64::MAX` does it. That infinity is indistinguishable from
+/// the *other* way the quotient goes non-finite (a subnormal `step`, where the
+/// grid really is finer than `f64` can index), and the two want opposite
+/// answers: an over-wide span has an ordinary, indexable grid, while an
+/// over-fine step has none.
+///
+/// Halving both ends before subtracting keeps the difference inside `f64` (the
+/// true span is at most `2·f64::MAX`) and doubling the quotient restores the
+/// count, so only a genuinely unindexable grid still comes back non-finite.
+/// Every view of one grid — [`Distribution::contains`],
+/// [`cardinality`](Distribution::cardinality),
+/// [`from_unit`](Distribution::from_unit) and the normalization — divides
+/// through here, so they cannot disagree about which cell a value sits in.
+fn cells_between(hi: f64, lo: f64, step: f64) -> f64 {
+    let span = hi - lo;
+    if span.is_finite() {
+        span / step
+    } else {
+        // Scaling by a power of two is exact for every normal operand, so this
+        // costs no accuracy the subsequent division does not already cost.
+        (hi.mul_add(0.5, -(lo * 0.5)) / step) * 2.0
+    }
+}
+
 /// The cell count `n` and the exact last grid point of a stepped float range.
 ///
-/// The `high` bound is treated as on-grid when `(high - low) / step` is within
+/// The `high` bound is treated as on-grid when the cell count is within
 /// [`GRID_TOLERANCE`] of an integer — in which case `high` itself is returned
 /// verbatim as the last grid point, so no arithmetic can make it drift.
 /// Otherwise the count is floored and the last grid point is `low + n * step`.
 ///
 /// Returns `None` when the cell count is not finite: the grid is then finer
-/// than `f64` can index, and callers saturate rather than collapse.
+/// than `f64` can index, and callers saturate rather than collapse. A span too
+/// *wide* for `f64` is not that case and does not land here — see
+/// [`cells_between`].
 fn float_grid(low: f64, high: f64, step: f64) -> Option<(f64, f64)> {
-    let cells = (high - low) / step;
+    let cells = cells_between(high, low, step);
     if !cells.is_finite() {
         return None;
     }
@@ -383,6 +413,81 @@ impl Distribution {
         }
     }
 
+    /// `true` when `self` could have been produced by growing `seed` —
+    /// same kind, same `log` flag, same step/choice structure, bounds a
+    /// superset, and (for a stepped support) a grid still anchored so that
+    /// every point `seed` supported remains supported.
+    ///
+    /// A *predicate*, deliberately not on the suggest hot path (
+    /// deleted it from there): the monotonicity property test and `atune
+    /// doctor` are its consumers.
+    #[must_use]
+    #[allow(
+        clippy::similar_names,
+        reason = "the seed's fields deliberately mirror the live ones, field for field"
+    )]
+    pub fn is_expansion_of(&self, seed: &Self) -> bool {
+        match (self, seed) {
+            (
+                Self::Float {
+                    low,
+                    high,
+                    log,
+                    step,
+                },
+                Self::Float {
+                    low: seed_low,
+                    high: seed_high,
+                    log: seed_log,
+                    step: seed_step,
+                },
+            ) => {
+                if log != seed_log || step.is_some() != seed_step.is_some() {
+                    return false;
+                }
+                if *low > *seed_low || *high < *seed_high {
+                    return false;
+                }
+                match (step, seed_step) {
+                    (Some(step), Some(seed_step)) => {
+                        // Same grid pitch (compared as the stored bits, not
+                        // as arithmetic — the pitch is frozen, never
+                        // derived), and the anchor moved by a whole number
+                        // of steps (or not at all).
+                        step.to_bits() == seed_step.to_bits()
+                            && ((seed_low - low) / step).fract().abs() < f64::EPSILON
+                    }
+                    _ => true,
+                }
+            }
+            (
+                Self::Int {
+                    low,
+                    high,
+                    log,
+                    step,
+                },
+                Self::Int {
+                    low: seed_low,
+                    high: seed_high,
+                    log: seed_log,
+                    step: seed_step,
+                },
+            ) => {
+                log == seed_log
+                    && step == seed_step
+                    && *low <= *seed_low
+                    && *high >= *seed_high
+                    && (i128::from(*seed_low) - i128::from(*low))
+                        .rem_euclid(i128::from((*step).max(1)))
+                        == 0
+            }
+            // A categorical or boolean support cannot grow at all, so
+            // the only "expansion" is identity.
+            (a, b) => a == b,
+        }
+    }
+
     /// `true` if `log` scaling is in effect.
     #[must_use]
     pub const fn is_log(&self) -> bool {
@@ -508,7 +613,7 @@ impl Distribution {
                     return false;
                 }
                 step.is_none_or(|step| {
-                    let cells = (v - low) / step;
+                    let cells = cells_between(*v, *low, step);
                     if !cells.is_finite() {
                         // The grid is finer than `f64` can index (a subnormal
                         // step overflows the division to infinity, and
@@ -793,7 +898,9 @@ impl Distribution {
                             // Neither operand can be NaN: `raw`, `low` and
                             // `step` are finite and `step > 0` (validated), and
                             // `float_grid` only returns finite counts.
-                            let cells = ((raw - low) / step).clamp(0.0, max_cells).round();
+                            let cells = cells_between(raw, *low, *step)
+                                .clamp(0.0, max_cells)
+                                .round();
                             if cells >= max_cells {
                                 last
                             } else {
@@ -1631,6 +1738,66 @@ mod tests {
         }
         assert!(!unindexable.contains(&f(1.5)), "the bounds still apply");
         assert!(!unindexable.contains(&f(f64::NAN)));
+    }
+
+    /// A stepped range whose *span* overflows `f64` still has an ordinary grid.
+    ///
+    /// The two ways `(high - low) / step` goes non-finite want opposite
+    /// answers, and conflating them is what this pins. A subnormal `step`
+    /// means the grid is finer than `f64` can index, so every in-range value
+    /// counts as on it (the case above). A span wider than `f64::MAX` — legal
+    /// for any two finite bounds, `[-f64::MAX, f64::MAX]` being the extreme —
+    /// means nothing of the sort: the grid is perfectly indexable, and each
+    /// individual `(v - low) / step` stays finite.
+    ///
+    /// Computing the count from the raw span made the second case look like
+    /// the first. `float_grid` returned `None`, so the constructor left `high`
+    /// off its own grid, `cardinality` saturated at `u64::MAX`, and — the part
+    /// that reached a user — `from_unit` skipped the snap while `contains`,
+    /// whose own subtraction does not overflow, still applied it. The two
+    /// disagreed, so [`crate::sampler::Random`]'s draw failed the study loop's
+    /// `contains` guard and **every trial of such a study died** with
+    /// `Error::Sampler`. See [`cells_between`].
+    #[test]
+    fn a_span_too_wide_for_f64_still_has_an_indexable_grid() {
+        for (low, high, step) in [
+            (f64::MIN, 1e300, 1e300),
+            (-1e300, f64::MAX, 1e300),
+            (f64::MIN, f64::MAX, 1e300),
+            (f64::MIN, 1e300, f64::MAX),
+        ] {
+            let d = Distribution::float_step(low, high, step).unwrap();
+            let count = d
+                .cardinality()
+                .expect("a stepped float always reports a count");
+            assert!(
+                count < u64::MAX,
+                "{d:?} saturated its count: the span is wide, not the grid fine"
+            );
+
+            // The normalized bound is itself a grid point, which is the whole
+            // promise of *stepped ranges are normalized*.
+            let Distribution::Float { high: last, .. } = d else {
+                panic!("float_step built a non-float");
+            };
+            assert!(d.contains(&f(last)), "{d:?} excludes its own high bound");
+
+            // And the closure property the type documents: every `from_unit`
+            // output is a point of the support, not merely inside the bounds.
+            for k in 0..=200_u32 {
+                let u = f64::from(k) / 200.0;
+                let v = d.from_unit(u).unwrap();
+                assert!(
+                    d.contains(&v),
+                    "{d:?}: from_unit({u}) produced the off-grid {v:?}"
+                );
+                let back = d.to_unit(&v).unwrap();
+                assert!(
+                    back.is_finite() && (0.0..=1.0).contains(&back),
+                    "{d:?}: to_unit round trip left the unit interval at {back}"
+                );
+            }
+        }
     }
 
     #[test]

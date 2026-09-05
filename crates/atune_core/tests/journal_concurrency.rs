@@ -284,10 +284,17 @@ fn wait_all(children: Vec<Child>) -> Vec<i32> {
     children
         .into_iter()
         .map(|mut c| {
-            c.wait()
-                .expect("reap child")
-                .code()
-                .expect("child exited via a code")
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = c.try_wait().expect("poll child") {
+                    break status.code().expect("child exited via a code");
+                }
+                if Instant::now() >= deadline {
+                    let _ = c.kill();
+                    panic!("diagnostic timeout: child did not exit");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         })
         .collect()
 }

@@ -19,7 +19,7 @@ use crate::scheduler::{
 use crate::seed_protocol::{
     FAN_STATE, ReplicateFan, ReplicateResult, SeedProtocol, aggregate_columns, overfit_gap,
 };
-use crate::space::{Assignment, ParamValue, SpaceSchema};
+use crate::space::{Assignment, Distribution, GrowthReplay, ParamValue, SpacePolicy, SpaceSchema};
 use crate::storage::outbox::REPLACEMENT_STATE;
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{
@@ -31,7 +31,8 @@ use crate::storage::{
 };
 use crate::study::observer::{StudyEvent, StudyObserver, emit as emit_event};
 use crate::study::runtime::{LeaseGuard, TrialRuntime, WriteScope, sole_value};
-use crate::study::{Budget, StudyConfig, StudyView};
+use crate::study::space_policy;
+use crate::study::{Budget, StudyConfig, StudySnapshot, StudyView};
 use crate::telemetry::OperationId;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
@@ -310,6 +311,11 @@ pub struct Study {
     protocol: SeedProtocol,
     /// The incrementally maintained snapshot; one sync per decision point.
     view: Mutex<StudyView>,
+    /// The growth state: the on-demand
+    /// per-parameter policy reads, memoised, and the replayed growth cache —
+    /// a sibling of [`view`](Study::view) under the same one-lock-per-
+    /// decision-point discipline.
+    growth: Mutex<GrowthCache>,
     /// Trials waiting to be created, with the attempt number each carries.
     queue: Mutex<VecDeque<Queued>>,
     /// Retry/fork records already durably created by an outbox effect and
@@ -415,8 +421,9 @@ impl Study {
 
     /// This handle's worker identity.
     ///
-    /// **Reserved and unwritten in **: see
-    /// [`StudyBuilder::worker`] — nothing stamps it onto a trial record yet.
+    /// Set by [`StudyBuilder::worker`], and stamped onto
+    /// [`FrozenTrial::worker`](crate::trial::FrozenTrial::worker) by every lease
+    /// this handle claims.
     #[must_use]
     pub const fn worker(&self) -> WorkerId {
         self.worker
@@ -560,6 +567,200 @@ impl Study {
         }
     }
 
+    /// Persists `policy` into this study's per-parameter slots — the
+    /// create-time half of declaring open parameters, shared by [`StudyBuilder::policy`] and every surface that
+    /// creates its study through
+    /// [`StudyLocator`](crate::study::StudyLocator) rather than
+    /// [`StudyBuilder::create`] (the CLI does).
+    ///
+    /// Each [`Open`](crate::space::Open) is validated,
+    /// and a policy naming a *declared* parameter must seed exactly the
+    /// declared distribution — the range has one home, not two. Writing is
+    /// per-parameter and replace-on-write, so re-registering an **equal**
+    /// policy is idempotent; refusing a *disagreement* with an already-stored
+    /// slot is the suggest-time and resume-time comparison's job, not
+    /// this method's.
+    ///
+    /// An empty policy writes nothing at all — the property that keeps every
+    /// existing journal golden byte-identical.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`]/[`Error::Unsupported`] from validation, or
+    /// [`Error::Storage`] on a backend fault.
+    pub fn register_policy(&self, policy: &SpacePolicy) -> Result<()> {
+        if !policy.is_empty() {
+            self.refuse_bound_coupled_sampler()?;
+        }
+        for (name, open) in policy.iter() {
+            open.validate()?;
+            if let Some(declared) = self
+                .config
+                .space()
+                .and_then(|space| space.distribution(name))
+                && declared != open.seed()
+            {
+                return Err(Error::InvalidSpace(format!(
+                    "the policy for `{name}` seeds {seed}, but the declared space says \
+                     {declared}: an open parameter's seed is its declared range, stated once",
+                    seed = open.seed(),
+                )));
+            }
+        }
+        for (name, open) in policy.iter() {
+            space_policy::write(&*self.storage, self.id, name, open)?;
+        }
+        Ok(())
+    }
+
+    /// Open search spaces: a bound-coupled sampler cannot honour a
+    /// growing space, so a study that has (or is registering) a policy
+    /// refuses it — clause 1 for a sampler that enumerates a construction
+    /// snapshot (`Grid`), clause 2 for one that persists bound-relative
+    /// state (`Cmaes`, `Dehb`, `Nsga2`, and fail-closed any future sampler
+    /// whose [`state`](crate::sampler::Sampler::state) is `Some`).
+    fn refuse_bound_coupled_sampler(&self) -> Result<()> {
+        if self.sampler.snapshots_space() {
+            return Err(Error::Unsupported(
+                "this study declares an open search space, and the configured sampler (Grid) \
+                 enumerates a snapshot of the space it was constructed with — a growing bound \
+                 would change the grid's cardinality underneath it; use a \
+                 stateless-by-recomputation sampler (Random, Qmc, Tpe, GpEi, Carbs)"
+                    .into(),
+            ));
+        }
+        if self.sampler.state()?.is_some() {
+            return Err(Error::Unsupported(
+                "this study declares an open search space, and the configured sampler persists \
+                 bound-relative state that a moved bound would silently reinterpret; use a \
+                 stateless-by-recomputation sampler (Random, Qmc, Tpe, GpEi, Carbs)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The ask-time space with growth applied (the one new line, seen
+    /// from the handle): consults the per-parameter policy slots on demand,
+    /// advances the replayed growth cache over the view, emits a
+    /// [`StudyEvent::SpaceGrowthDecided`] per new decision, and returns the
+    /// widened space — or `space` untouched when no parameter is open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when a policy exists and either the study is
+    /// multi-objective or the sampler persists bound-relative state
+    /// (the mechanical clause — a fail-closed default for any future
+    /// stateful sampler); otherwise storage faults from the slot reads.
+    /// The distribution `name` would be asked under **right now**: `seed`
+    /// widened by the replayed growth rule, or `seed` itself when no policy
+    /// names `name` — the scripted `join_and_sample` has no lease to
+    /// interpose on, so it asks the handle
+    /// directly and must record the widened range, not the caller's seed).
+    ///
+    /// Emits the same growth-decision events an ordinary ask would, so a
+    /// scripted study's decisions are observable too.
+    ///
+    /// # Errors
+    ///
+    /// As the ask-path widening: [`Error::Unsupported`] for a stateful
+    /// sampler or a multi-objective study under a policy, or a storage
+    /// fault from the on-demand policy reads.
+    pub fn live_distribution(&self, name: &str, seed: &Distribution) -> Result<Distribution> {
+        let view = self.view()?;
+        let schema = SpaceSchema::new([crate::space::ParamSpec::new(name, seed.clone())?])?;
+        let widened = self.widened_space(&view, schema, OperationId::next())?;
+        Ok(widened
+            .distribution(name)
+            .cloned()
+            .unwrap_or_else(|| seed.clone()))
+    }
+
+    pub(crate) fn widened_space(
+        &self,
+        view: &StudyView,
+        space: SpaceSchema,
+        operation: OperationId,
+    ) -> Result<SpaceSchema> {
+        let mut cache = match self.growth.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.refresh_policy(&*self.storage, self.id, self.config.space(), view)?;
+        if cache.policy.is_empty() {
+            return Ok(space);
+        }
+        // the two clauses, fail-closed — also asserted at `create` by
+        // `register_policy`; re-checked here because a policy can be born
+        // mid-study by a define-by-run first use, which has no create moment.
+        self.refuse_bound_coupled_sampler()?;
+        if self.config.directions().len() > 1 {
+            return Err(Error::Unsupported(
+                "multi-objective growth is unsupported: NSGA-II is the only front-ranking \
+                 built-in and it persists a bound-relative population; the advisory half \
+                 (`atune doctor`) still reads multi-objective studies"
+                    .into(),
+            ));
+        }
+
+        let policy = cache.policy.clone();
+        let replay_stale = cache
+            .replay
+            .as_ref()
+            .is_none_or(|replay| !replay.covers(&policy));
+        if replay_stale {
+            cache.replay = Some(GrowthReplay::new(&policy, self.config.directions()));
+            cache.emitted = 0;
+        }
+        let Some(mut replay) = cache.replay.take() else {
+            return Ok(space);
+        };
+        // Growth is an observer decision, so it must see the same hydrated
+        // population as `best_trial` and the other canonical readers. Keep
+        // the raw view above for sampler/scheduler seams and policy-name
+        // discovery; only the growth replay consumes the side-state-bearing
+        // snapshot.
+        let snapshot = self.snapshot()?;
+        replay.advance(snapshot.view());
+
+        let widened = crate::space::widen_with(&replay, &policy, space)?;
+        // one event per new decision, the parameter as an index into
+        // the widened space's name-sorted list.
+        let mut sorted: Vec<&str> = widened.names().collect();
+        sorted.sort_unstable();
+        let decisions = replay.decisions();
+        for decision in decisions.iter().skip(cache.emitted) {
+            let param = sorted
+                .iter()
+                .position(|name| *name == decision.name)
+                .and_then(|index| u32::try_from(index).ok())
+                .unwrap_or(u32::MAX);
+            self.emit(StudyEvent::SpaceGrowthDecided {
+                study: self.id,
+                param,
+                side: decision.side,
+                reason: decision.reason,
+                operation,
+            });
+        }
+        cache.emitted = decisions.len();
+        cache.replay = Some(replay);
+        Ok(widened)
+    }
+
+    /// Reads the stored policy slot for `name`, if one was ever declared —
+    /// the read half of [`register_policy`](Study::register_policy), for the
+    /// CLI's resume comparison and `atune doctor`'s policy
+    /// reporting.
+    ///
+    /// # Errors
+    ///
+    /// A foreign blob kind or a future version is [`Error::Incompatible`];
+    /// [`Error::Storage`] on a backend fault or an undecodable payload.
+    pub fn policy_for(&self, name: &str) -> Result<Option<crate::space::Open>> {
+        space_policy::read(&*self.storage, self.id, name)
+    }
+
     /// The retry policy failed trials are subject to.
     #[must_use]
     pub const fn retry_policy(&self) -> RetryPolicy {
@@ -596,6 +797,22 @@ impl Study {
         Ok(guard.clone())
     }
 
+    /// A canonical hydrated observation of the study.
+    ///
+    /// Constraints, replicate fans, space policies, and pending terminal
+    /// finalizations are read with the trials through one storage snapshot
+    /// request. Built-in backends provide one read epoch; compatible custom
+    /// backends expose [`crate::storage::SnapshotConsistency::BestEffort`]
+    /// through the returned snapshot instead of making an atomicity claim.
+    /// Samplers and schedulers continue to use the lighter raw [`view`](Self::view).
+    ///
+    /// # Errors
+    ///
+    /// A storage read or side-state decoding error.
+    pub fn snapshot(&self) -> Result<StudySnapshot> {
+        StudySnapshot::read(self.storage.as_ref(), self.id, &self.config)
+    }
+
     /// The best trial of a single-objective study, if there is one —
     /// **feasibility first**.
     ///
@@ -612,16 +829,15 @@ impl Study {
     ///
     /// # Cost
     ///
-    /// A **reporting** call: one sync plus one
-    /// [`get_state`](Storage::get_state) per visible trial, exactly as
-    /// [`pareto_front`](Study::pareto_front) costs. It is not a per-suggest path.
+    /// A **reporting** call through one storage snapshot request. It is not a
+    /// per-suggest path.
     ///
     /// # Errors
     ///
     /// As [`view`](Study::view), plus [`Error::Storage`] if a constraint blob
     /// cannot be decoded.
     pub fn best_trial(&self) -> Result<Option<FrozenTrial>> {
-        Ok(self.pareto_view()?.best().cloned())
+        Ok(self.snapshot()?.best_trial().cloned())
     }
 
     /// How many trials the study has, in any state.
@@ -689,8 +905,11 @@ impl Study {
     ///
     /// **`≤ 0` is satisfied, `> 0` is violated**
     /// ([`pareto::constraint`](crate::pareto::constraint)). `Ok(None)` when the
-    /// trial declared none — which is *not* the same as declaring an empty list,
-    /// and is *not* the same as being feasible.
+    /// trial declared none. Calling
+    /// [`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints)
+    /// with an empty list is also undeclared: it is a no-op and creates no
+    /// canonical state. An undeclared trial is distinct from a declared trial
+    /// whose values are all satisfied.
     ///
     /// # Errors
     ///
@@ -698,7 +917,7 @@ impl Study {
     pub fn trial_constraints(&self, trial: TrialId) -> Result<Option<Vec<f64>>> {
         Ok(CONSTRAINT_STATE
             .read::<TrialConstraints>(self.storage.as_ref(), self.id, trial)?
-            .map(|constraints| constraints.values))
+            .and_then(|constraints| (!constraints.values.is_empty()).then_some(constraints.values)))
     }
 
     /// The study's **Pareto front**: the non-dominated set of completed trials.
@@ -718,21 +937,20 @@ impl Study {
     ///
     /// # Cost
     ///
-    /// This is a **reporting** call, not a hot path. It syncs the view once and
-    /// then, if any trial of this handle has recorded constraints, reads one
-    /// state blob per candidate trial to attach them (storage cannot carry them
-    /// on the record — see
-    /// [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints)),
-    /// exactly as [`trial_with_fan`](Study::trial_with_fan) does for the
-    /// replicate fan. Ranking itself is `O(M·N²)`.
+    /// This is a **reporting** call through one storage snapshot request, not a
+    /// hot path. Ranking itself is `O(M·N²)`.
     ///
     /// # Errors
     ///
     /// As [`view`](Study::view), plus [`Error::Storage`] if a constraint blob
     /// cannot be decoded.
     pub fn pareto_front(&self) -> Result<Vec<FrozenTrial>> {
-        let view = self.pareto_view()?;
-        Ok(view.pareto_front().into_iter().cloned().collect())
+        Ok(self
+            .snapshot()?
+            .pareto_front()
+            .into_iter()
+            .cloned()
+            .collect())
     }
 
     /// The **nadir point** of the study's comparable trials: the componentwise
@@ -748,7 +966,7 @@ impl Study {
     ///
     /// As [`view`](Study::view).
     pub fn nadir_point(&self) -> Result<Option<Vec<f64>>> {
-        Ok(self.view()?.nadir_point())
+        Ok(self.snapshot()?.nadir_point())
     }
 
     /// The **hypervolume** the study's Pareto front covers, bounded by
@@ -768,35 +986,15 @@ impl Study {
     /// objectives, where an exact computation would take exponential time and is
     /// refused rather than silently attempted.
     pub fn hypervolume(&self, reference: &[f64]) -> Result<f64> {
-        self.pareto_view()?.hypervolume(reference)
-    }
-
-    /// A view whose trials carry their recorded constraint values.
-    ///
-    /// Storage cannot write constraints onto a trial record (the seam is
-    /// frozen), so the read-side Pareto answers attach them here — one
-    /// [`get_state`](Storage::get_state) per visible trial, the same shape as
-    /// [`trial_with_fan`](Study::trial_with_fan).
-    ///
-    /// This is deliberately storage-authoritative: a study resumed in a fresh
-    /// process must still see constraint blobs written by an earlier handle.
-    fn pareto_view(&self) -> Result<StudyView> {
-        let mut view = self.view()?;
-        let candidates: Vec<FrozenTrial> = view.visible().cloned().collect();
-        for mut trial in candidates {
-            if let Some(values) = self.trial_constraints(trial.id)? {
-                trial.constraints = values;
-                view.upsert(trial);
-            }
-        }
-        Ok(view)
+        self.snapshot()?.hypervolume(reference)
     }
 
     /// The study's fork genealogy — the population tree a forking scheduler
     /// (such as [`Pbt`](crate::scheduler::Pbt)) builds.
     ///
-    /// Syncs the view once and reconstructs, per trial, its parent and the
-    /// recovered explore perturbation (the parameter difference from its parent).
+    /// Reads one hydrated snapshot and reconstructs, per trial, its parent and
+    /// the recovered explore perturbation (the parameter difference from its
+    /// parent).
     /// This is the inspectable lineage the design calls the headline PBT
     /// artifact and the tree the GUI renders ([read the
     /// genealogy](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)); the pure
@@ -805,9 +1003,10 @@ impl Study {
     ///
     /// # Errors
     ///
-    /// As [`view`](Study::view).
+    /// As [`snapshot`](Study::snapshot).
     pub fn lineage(&self) -> Result<Vec<crate::study::LineageEntry>> {
-        Ok(crate::study::fork_lineage(&self.view()?))
+        let snapshot = self.snapshot()?;
+        Ok(crate::study::fork_lineage(snapshot.view()))
     }
 
     /// Locks the view, reporting poisoning as a storage fault.
@@ -983,6 +1182,11 @@ pub struct StudyBuilder {
     /// by [`create`](StudyBuilder::create) — [`load`](StudyBuilder::load) takes
     /// the stored config's protocol, so the config is the single source of truth.
     protocol: Option<SeedProtocol>,
+    /// The growth policy to persist for a **newly created** study — one
+    /// [`Scope::Named`](crate::storage::Scope::Named) slot per parameter
+    /// and is consulted only by [`create`](StudyBuilder::create);
+    /// [`load`](StudyBuilder::load) reads slots on demand, never this field.
+    policy: SpacePolicy,
 }
 
 impl core::fmt::Debug for StudyBuilder {
@@ -994,6 +1198,7 @@ impl core::fmt::Debug for StudyBuilder {
             .field("parallelism", &self.parallelism)
             .field("retry", &self.retry)
             .field("protocol", &self.protocol)
+            .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
 }
@@ -1020,6 +1225,7 @@ impl StudyBuilder {
             parallelism: 1,
             retry: RetryPolicy::none(),
             protocol: None,
+            policy: SpacePolicy::new(),
         }
     }
 
@@ -1030,6 +1236,12 @@ impl StudyBuilder {
     /// first program, a test and a study whose results are read before the
     /// process exits — and wrong for anything durable, resumable or shared
     /// between processes. Call this for those.
+    ///
+    /// A backend used for `Study`-driven trial execution must expose
+    /// [`TrialLifecycleStorage`] through [`Storage::trial_lifecycle`]. The base
+    /// [`Storage`] trait alone supports direct CRUD and observation, but
+    /// [`Study::ask`] and [`Study::optimize`] return [`Error::Unsupported`] when
+    /// the atomic lifecycle capability is absent.
     #[must_use]
     pub fn storage(mut self, storage: Arc<dyn Storage>) -> Self {
         self.storage = Some(storage);
@@ -1071,17 +1283,21 @@ impl StudyBuilder {
 
     /// Names this handle among the study's workers.
     ///
-    /// **Reserved, and unwritten.** The identity is carried by the handle
-    /// and readable through [`Study::worker`], but nothing stamps it onto a
-    /// trial record: the frozen [`Storage`] seam has no method that could, and
-    /// that extension is deferred. Until then
-    /// [`FrozenTrial::worker`](crate::trial::FrozenTrial::worker) is `None` on
-    /// every trial this crate produces — the same situation as
-    /// [`FrozenTrial::retries`](crate::trial::FrozenTrial::retries), whose
-    /// lineage the loop records as typed state instead (see [`RetryRecord`]).
-    /// Journal storage brings heartbeat-driven fail-over, which is the feature that
-    /// needs "who owns this trial" to be durable — and is therefore the
-    /// release that gives this field a writer.
+    /// Two workers sharing a study must not share an id: it is what a lease
+    /// names as its owner, what
+    /// [`FrozenTrial::worker`](crate::trial::FrozenTrial::worker) records, and
+    /// therefore what tells a fail-over sweep — and a human reading the study —
+    /// whose trial a stale heartbeat belongs to. The identity is readable back
+    /// through [`Study::worker`], and every lease this handle claims stamps it
+    /// onto the trial record.
+    ///
+    /// It names the *handle*, not the [`Storage`] behind it. A backend that
+    /// carries its own worker option
+    /// ([`JournalOptions::worker`](crate::storage::JournalOptions::worker),
+    /// `SqliteOptions::worker`) stamps that one on the writes it performs
+    /// itself — see
+    /// [`FrozenTrial::worker`](crate::trial::FrozenTrial::worker) for the full
+    /// rule.
     #[must_use]
     pub const fn worker(mut self, worker: WorkerId) -> Self {
         self.worker = worker;
@@ -1138,6 +1354,27 @@ impl StudyBuilder {
         self
     }
 
+    /// Declares this study's growth policy — which parameters are open, and
+    /// how.
+    ///
+    /// Create-time plumbing, exactly as [`sampler`](StudyBuilder::sampler) is:
+    /// [`create`](StudyBuilder::create) persists one
+    /// [`Scope::Named`](crate::storage::Scope::Named) slot per named
+    /// parameter, and [`load`](StudyBuilder::load) ignores this field — a
+    /// resumed handle reads the stored slots on demand, so the storage is the
+    /// single source of truth. [`StudyConfig`] is untouched.
+    ///
+    /// Every [`Open`](crate::space::Open) is validated at
+    /// [`create`](StudyBuilder::create)
+    /// and a policy naming a *declared* parameter must
+    /// seed exactly the declared distribution — the range has one home, not
+    /// two.
+    #[must_use]
+    pub fn policy(mut self, policy: SpacePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// Creates a new study in storage.
     ///
     /// # Errors
@@ -1161,9 +1398,11 @@ impl StudyBuilder {
         let cfg = cfg.with_scheduler_capability(capability);
         self.validate_fan_scheduler(&cfg)?;
         let storage = self.backend();
+        let policy = core::mem::take(&mut self.policy);
         let id = storage.create_study(cfg.clone())?;
         let view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
         let study = self.assemble(id, cfg, view, 0);
+        study.register_policy(&policy)?;
         // A fresh study has no persisted seam state, so this is a no-op — but it
         // is the same call the resume path makes, so the two are symmetric and a
         // stateful sampler/scheduler is restored the moment it exists.
@@ -1281,7 +1520,72 @@ impl StudyBuilder {
             resume_queue: Mutex::new(VecDeque::new()),
             reserved: AtomicU64::new(existing_trials),
             operations: Mutex::new(BTreeMap::new()),
+            growth: Mutex::new(GrowthCache::default()),
         }
+    }
+}
+
+/// The handle's growth state.
+#[derive(Debug, Default)]
+struct GrowthCache {
+    /// Every policy slot read so far.
+    policy: SpacePolicy,
+    /// Names whose slot was read and found absent. A name later *seen in a
+    /// trial* is re-read once (another worker may have registered it
+    /// define-by-run — a state write advances no cursor, so the trial is
+    /// the only signal this worker gets) and then trusted.
+    absent: std::collections::BTreeSet<String>,
+    /// Absent names already re-read after appearing in a trial.
+    confirmed_closed: std::collections::BTreeSet<String>,
+    /// The replayed growth state, rebuilt when the known policy set grows.
+    replay: Option<GrowthReplay>,
+    /// How many replay decisions have been emitted as events.
+    emitted: usize,
+}
+
+impl GrowthCache {
+    /// the on-demand reads: consult the slot of every name this worker
+    /// can currently see — the declared space, the policy already known,
+    /// and every name any visible trial records — memoising both presence
+    /// and absence.
+    fn refresh_policy(
+        &mut self,
+        storage: &dyn Storage,
+        study: StudyId,
+        declared: Option<&SpaceSchema>,
+        view: &StudyView,
+    ) -> Result<()> {
+        let mut candidates: std::collections::BTreeSet<String> = declared
+            .map(|space| space.names().map(str::to_owned).collect())
+            .unwrap_or_default();
+        for trial in view.all() {
+            for (name, _) in &trial.params {
+                if !self.confirmed_closed.contains(name) && self.policy.get(name).is_none() {
+                    candidates.insert(name.to_owned());
+                }
+            }
+        }
+        for name in candidates {
+            if self.policy.get(&name).is_some() || self.confirmed_closed.contains(&name) {
+                continue;
+            }
+            let seen_before = self.absent.contains(&name);
+            match space_policy::read(storage, study, &name)? {
+                Some(open) => {
+                    self.absent.remove(&name);
+                    self.policy = core::mem::take(&mut self.policy).insert(name, open)?;
+                }
+                None if seen_before => {
+                    // Second miss, and the name is in a trial now: closed.
+                    self.absent.remove(&name);
+                    self.confirmed_closed.insert(name);
+                }
+                None => {
+                    self.absent.insert(name);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1779,7 +2083,8 @@ mod telemetry_tests {
                 | StudyEvent::OptimizationStarted { operation, .. }
                 | StudyEvent::OptimizationFinished { operation, .. }
                 | StudyEvent::TrialStateChanged { operation, .. }
-                | StudyEvent::TrialAbandoned { operation, .. } => operation,
+                | StudyEvent::TrialAbandoned { operation, .. }
+                | StudyEvent::SpaceGrowthDecided { operation, .. } => operation,
             })
             .collect()
     }
@@ -1920,10 +2225,22 @@ mod telemetry_tests {
     struct CountingSubscriber {
         /// Events seen on the study target.
         seen: Arc<AtomicUsize>,
+        /// How many times `enabled` was consulted at all, on any target.
+        ///
+        /// Not part of any claim — it exists so that a failure of the
+        /// `seen > 0` guard below carries the one fact that separates its two
+        /// possible causes. `asked == 0` means this subscriber was never
+        /// consulted, so the events went somewhere else (another thread, or a
+        /// dispatcher that got there first); `asked > 0` means it was consulted
+        /// and answered, and the study emitted nothing on its target. The two
+        /// need entirely different investigations, and the first time this
+        /// assertion fired in the wild it said neither.
+        asked: Arc<AtomicUsize>,
     }
 
     impl tracing::Subscriber for CountingSubscriber {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            self.asked.fetch_add(1, Ordering::Relaxed);
             metadata.target() == "atune_core::study"
         }
 
@@ -1967,19 +2284,110 @@ mod telemetry_tests {
         (study.trial_count().unwrap(), drawn)
     }
 
+    /// Raises the process-global `tracing` state once, so a *scoped* subscriber
+    /// can be heard at all.
+    ///
+    /// `tracing`'s macros consult the global max-level filter and the cached
+    /// per-callsite `Interest` before they consult any subscriber, and both are
+    /// derived from the **global** default — which, with only
+    /// `with_default` in play, is `NoSubscriber`. A permissive global default
+    /// installed once puts those two gates in a state where the scoped
+    /// subscribers this module relies on are actually asked.
+    fn open_the_global_gates() {
+        struct Permissive;
+        impl tracing::Subscriber for Permissive {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // Err means another test won the race and set one first, which is
+            // just as good: what matters is that *a* global default exists.
+            let _ = tracing::subscriber::set_global_default(Permissive);
+        });
+    }
+
+    /// # Why this test opens the global gates first
+    ///
+    /// The `seen > 0` guard below used to fail intermittently, and the hunt for
+    /// why is worth keeping, because the two obvious answers were both wrong.
+    ///
+    /// It is a meta-check: the real claim is the `assert_eq!` under it, and that
+    /// never failed. Nothing about the study was ever wrong when it fired —
+    /// `dark_trials` and `lit_trials` were both 4 on every occurrence.
+    ///
+    /// **Reproduction.** Rare under default features: 1 failure in 11 full
+    /// `--workspace` runs, and 0 in 75 targeted runs of this binary — idle,
+    /// under saturating CPU load, and under `--all-features`. Reliable under
+    /// `--no-default-features`, at roughly 3 in 20: that build has a different
+    /// test set, so a different test wins the race to touch these callsites
+    /// first, which is itself evidence about the mechanism.
+    ///
+    /// **What [`CountingSubscriber::asked`] established.** It counts every
+    /// consultation of `enabled`, on any target. On every observed failure it
+    /// was `0` — the events were not being filtered out by target, they were
+    /// not reaching a dispatcher at all. `tracing`'s macros consult the global
+    /// max-level filter and the cached per-callsite `Interest` *before* any
+    /// subscriber, and both are process-wide state derived from the **global**
+    /// default, which `with_default` — a scoped dispatcher — does not set.
+    ///
+    /// **Two hypotheses, measured and rejected.**
+    ///
+    /// 1. A sibling test's target-filtered subscriber
+    ///    (`telemetry::tests::Capture` or `study::loop_tests::Seen`, which both
+    ///    answer `false` for `atune_core::study`) poisoning the interest cache
+    ///    with `Interest::never()`. Installing exactly such a subscriber over a
+    ///    full `run()` first, then this one, still saw events.
+    /// 2. `tracing::callsite::rebuild_interest_cache()` inside the closure — the
+    ///    API that exists for this. It made things *worse*: 8 failures in 40
+    ///    against a 3-in-20 baseline, with `asked` then reading 1 or 2. The
+    ///    rebuild consults this subscriber for a callsite or two and the study's
+    ///    own events still do not, which is what recomputing the global max
+    ///    level from `NoSubscriber` would look like.
+    ///
+    /// [`open_the_global_gates`] is what the evidence pointed at instead, and it
+    /// holds: **0 failures in 80** consecutive `--no-default-features` runs
+    /// where about twelve were expected, plus 15 clean default-feature runs.
+    /// `asked` stays, because it is the field that turned "sometimes red" into a
+    /// diagnosis.
+    ///
+    /// The same mechanism, and the same fix, reached `crates/atune/tests/
+    /// remote_telemetry.rs` afterwards: a *scoped* capture in a fresh process
+    /// is inaudible until something raises those gates, which there made the
+    /// first test of that binary fail 10 runs out of 10 under
+    /// `--test-threads=1`. The helper cannot be shared — they are different
+    /// binaries — so it is written out twice, deliberately.
     #[test]
     fn installing_a_subscriber_changes_nothing_a_caller_can_observe() {
+        open_the_global_gates();
         let dark = run("telemetry-off");
 
         let seen = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
         let subscriber = CountingSubscriber {
             seen: Arc::clone(&seen),
+            asked: Arc::clone(&asked),
         };
         let lit = tracing::subscriber::with_default(subscriber, || run("telemetry-on"));
 
         assert!(
             seen.load(Ordering::Relaxed) > 0,
-            "the subscriber really was installed, so the comparison means something"
+            "the subscriber really was installed, so the comparison means something \
+             [DIAG asked={} thread={:?} dark_trials={} lit_trials={}]",
+            asked.load(Ordering::Relaxed),
+            std::thread::current().id(),
+            dark.0,
+            lit.0
         );
         assert_eq!(
             dark, lit,

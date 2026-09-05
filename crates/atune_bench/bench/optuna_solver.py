@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """A kurobako *solver* adapter for Optuna, used as the reference arm of atune's
 benchmark suite.
 

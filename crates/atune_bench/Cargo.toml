@@ -43,7 +43,7 @@ doc = false
 # never quietly grows a clock/thread/fs dependency.
 atune_core = { workspace = true }
 # The CMA-ES benchmark oracle uses the facade's optional `cmaes` feature.
-atune = { workspace = true, features = ["cmaes", "gp", "importance", "pb2", "carbs"] }
+atune = { workspace = true, features = ["cmaes", "diagnose", "gp", "importance", "pb2", "carbs"] }
 # The forest-fANOVA oracle cross-checks importance rankings against an
 # INDEPENDENT importance estimator the in-house PED-ANOVA is cross-checked
 # against for ranking agreement. This is the one place the `fanova` crate

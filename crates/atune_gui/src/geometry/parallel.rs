@@ -46,12 +46,14 @@ pub(crate) struct ParallelCoords {
 
 /// Builds the parallel-coordinates plot for objective `obj`.
 pub(crate) fn parallel_coords(view: &StudyView, obj: usize) -> ParallelCoords {
+    let objective_count = view.directions().len();
     let trials: Vec<&atune_core::trial::FrozenTrial> = view
         .completed()
         .filter(|t| {
-            t.objective_value()
-                .and_then(|v| v.get(obj))
-                .is_some_and(|v| v.is_finite())
+            t.objective_value().is_some_and(|values| {
+                values.len() == objective_count
+                    && values.get(obj).is_some_and(|value| value.is_finite())
+            })
         })
         .collect();
 
@@ -200,5 +202,18 @@ mod tests {
             "several hyperparameters plus the objective"
         );
         assert!(!pc.lines.is_empty());
+    }
+
+    #[test]
+    fn a_trial_with_wrong_objective_arity_is_omitted_from_scalar_coordinates() {
+        let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
+        let mut wrong = trial(0, 0.1, 16, 5.0);
+        wrong.values = Some(vec![5.0, 6.0]);
+        view.upsert(wrong);
+
+        assert!(
+            parallel_coords(&view, 0).lines.is_empty(),
+            "a scalar coordinate plot must not accept a multi-objective trial"
+        );
     }
 }

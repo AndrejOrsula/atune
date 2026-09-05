@@ -47,11 +47,13 @@ use atune_core::id::{StudyId, WorkerId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
     ClaimRequest, ClaimTarget, Cursor, Durability, FencedMutation, FencedMutationRequest,
-    JournalOptions, JournalStorage, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob,
-    Storage,
+    FinalizationIntent, JournalOptions, JournalStorage, OutboxEffectIntent, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
+    TerminalRequest,
 };
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::TrialState;
+use atune_core::trial::TrialTemplate;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -450,6 +452,42 @@ fn replay_rejects_a_transition_whose_from_is_not_current() {
 
     let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "from");
+}
+
+#[test]
+fn replay_rejects_a_lifecycle_claim_whose_from_is_not_current() {
+    let dir = TempDir::new("semantic-claim-from");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
+    let study = storage.create_study(StudyConfig::new("semantic")).unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("reservation should fit"),
+    };
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            2_000,
+        ))
+        .unwrap();
+    drop(storage);
+
+    rewrite_log(&path, |lines| {
+        let claim = lines
+            .iter_mut()
+            .find(|line| line["op"]["kind"] == "lifecycle-claim")
+            .unwrap();
+        claim["op"]["from"] = Value::String("Running".to_owned());
+    });
+
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "claim applied to non-claimable");
 }
 
 #[test]
@@ -861,7 +899,17 @@ fn a_real_sigkill_child_leaves_a_recoverable_journal() {
     // …then let a handful more accumulate, and kill it dead mid-run.
     std::thread::sleep(Duration::from_millis(150));
     child.kill().expect("SIGKILL the child");
-    let status = child.wait().expect("reap the child");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the killed child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("diagnostic timeout: SIGKILLed child did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert!(
         !status.success(),
         "a SIGKILLed worker does not exit cleanly"
@@ -1011,4 +1059,182 @@ fn reopened_floats_are_bit_for_bit_identical() {
             "intermediate value drifted on reopen"
         );
     }
+}
+
+// =========================================================================
+// forged snapshots — the finalization outbox
+// =========================================================================
+
+/// Builds a snapshot-backed journal whose folded state carries one finalization
+/// outbox, and returns the log and sidecar paths for forging.
+///
+/// The effect is a *replacement* rather than a resume, so the fixture needs no
+/// second, paused trial to give the effect a legal target.
+fn journal_with_an_outbox(
+    dir: &TempDir,
+    clock: &Arc<ManualClock>,
+    directions: &[Direction],
+    outcome: TerminalOutcome,
+) -> (PathBuf, PathBuf) {
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let storage = JournalStorage::with_options(&path, options(clock)).unwrap();
+    let study = storage
+        .create_study(
+            StudyConfig::new("outbox")
+                .with_directions(directions.to_vec())
+                .unwrap(),
+        )
+        .unwrap();
+    let life = storage.trial_lifecycle().unwrap();
+    let ReservationOutcome::Created(reservation) = life
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    else {
+        panic!("an unbudgeted reservation must be created");
+    };
+    let source = reservation.trial_id();
+    let token = life
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(3),
+            1_000,
+        ))
+        .unwrap();
+    let intent = FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+        1,
+        ReplacementSpec::new(TrialTemplate::default(), 1, Some(source)),
+    ));
+    life.terminal_with_intent(TerminalRequest::new(token, outcome), intent)
+        .unwrap();
+    storage.snapshot().unwrap();
+    drop(storage);
+    (path, snapshot_path)
+}
+
+/// The default fixture: one single-objective study, one failed trial, one
+/// outbox holding one outstanding replacement effect.
+fn forged_outbox_case(tag: &str) -> (TempDir, Arc<ManualClock>, PathBuf, PathBuf) {
+    let dir = TempDir::new(tag);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (path, snapshot_path) = journal_with_an_outbox(
+        &dir,
+        &clock,
+        &[Direction::Minimize],
+        TerminalOutcome::Failed("forged fixture".to_owned()),
+    );
+    (dir, clock, path, snapshot_path)
+}
+
+/// The outbox key names a trial the snapshot does not carry.
+///
+/// The log path refuses this in `apply_outbox_replacement`; before the snapshot
+/// gained its own outbox validation, folding the same claim through the sidecar
+/// accepted it, and `list_outbox` handed back a record finalizing a trial no
+/// study reports.
+#[test]
+fn snapshot_reconstruction_rejects_an_outbox_for_an_unknown_trial() {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case("semantic-outbox-trial");
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["outboxes"][0]["key"]["trial"] = serde_json::json!(99);
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "unknown trial");
+}
+
+/// Two records for one trial and epoch collapse onto a single slot on restore,
+/// so the later would silently replace the earlier.
+#[test]
+fn snapshot_reconstruction_rejects_a_repeated_outbox() {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case("semantic-outbox-repeat");
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        let first = snapshot["state"]["outboxes"][0].clone();
+        snapshot["state"]["outboxes"]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "repeats the outbox");
+}
+
+/// A completion naming an effect the intent never discovered.
+#[test]
+fn snapshot_reconstruction_rejects_an_outbox_completing_an_unknown_effect() {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case("semantic-outbox-effect");
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["outboxes"][0]["completed_effects"] = serde_json::json!([{
+            "outbox": { "trial": 0, "worker": 3, "epoch": 1 },
+            "effect": 7,
+        }]);
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "unknown effect");
+}
+
+/// `Effects` is the phase that waits, and a done record can take no further
+/// effects, so a finished record with an outstanding one is a state no writer
+/// passed through.
+#[test]
+fn snapshot_reconstruction_rejects_a_done_outbox_with_an_outstanding_effect() {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case("semantic-outbox-done");
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["outboxes"][0]["phase"] = serde_json::json!("Done");
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "effect(s) complete");
+}
+
+/// A terminal outcome carries final values, and their arity is the study's
+/// direction count — the same rule the trial record is already held to.
+#[test]
+fn snapshot_reconstruction_rejects_an_outbox_with_the_wrong_final_value_arity() {
+    let dir = TempDir::new("semantic-outbox-values");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (path, snapshot_path) = journal_with_an_outbox(
+        &dir,
+        &clock,
+        &[Direction::Minimize, Direction::Maximize],
+        TerminalOutcome::Complete(vec![0.25, 0.75]),
+    );
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["outboxes"][0]["terminal"]["Complete"] = serde_json::json!([0.25]);
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "final value");
+}
+
+/// A replacement result whose parent outbox is not in the snapshot.
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_for_an_unknown_outbox() {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case("semantic-replacement-outbox");
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["replacement_effects"] = serde_json::json!([{
+            "effect": {
+                "outbox": { "trial": 0, "worker": 3, "epoch": 9 },
+                "effect": 1,
+            },
+            "trial": 0,
+        }]);
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "unknown outbox");
+}
+
+/// Reserving the replacement and marking its effect complete are one step, so a
+/// recorded replacement whose effect is still outstanding is a torn half of it.
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_whose_effect_is_incomplete() {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case("semantic-replacement-torn");
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        snapshot["state"]["replacement_effects"] = serde_json::json!([{
+            "effect": {
+                "outbox": { "trial": 0, "worker": 3, "epoch": 1 },
+                "effect": 1,
+            },
+            "trial": 0,
+        }]);
+    });
+    let error = JournalStorage::with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, "not marked complete");
 }

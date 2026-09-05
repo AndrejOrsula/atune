@@ -16,6 +16,7 @@
 
 mod check_api_links;
 mod check_guide_links;
+mod check_lints;
 mod error;
 mod generate_all;
 mod generated_doc;
@@ -54,6 +55,25 @@ enum Task {
     /// installed. With `--rust-golden`, only the Rust arms run and each is
     /// compared to its committed golden, which needs nothing but the workspace and
     /// therefore belongs in the fast per-push gate.
+    ///
+    /// # If it dies before printing anything
+    ///
+    /// `error while loading shared libraries: libpython3.NN.so.1.0` is the
+    /// loader, not this command. `atune_dev` links `atune_python`, which embeds
+    /// a real interpreter, so the binary needs `libpython` at *load* time —
+    /// before `main` runs, which is why the message names neither a crate nor a
+    /// task. A system interpreter usually leaves it somewhere the loader
+    /// already looks; a `uv`- or `pyenv`-managed one does not. Fix by pointing
+    /// the loader at that interpreter's own library directory:
+    ///
+    /// ```text
+    /// LD_LIBRARY_PATH=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))') \
+    ///     cargo dev check-parity
+    /// ```
+    ///
+    /// Written down here because the failure is met while running *this*, and a
+    /// bare loader error is exactly the kind of message somebody spends an hour
+    /// on twice.
     CheckParity {
         /// Compare each Rust arm to its committed golden instead of to Python.
         #[arg(long)]
@@ -93,6 +113,23 @@ enum Task {
     /// a page-relative one is verifiable. Needs no build artefact, so it belongs
     /// in the fast per-push gate.
     CheckGuideLinks,
+    /// Assert that `atune_py`'s hand-copied lint table still mirrors the
+    /// workspace's, and that its `unsafe` is still only the recorded operations.
+    ///
+    /// `atune_py` is the one crate that cannot write `[lints] workspace = true`
+    /// — inheriting would re-impose `unsafe_code = "forbid"`, which its `PyO3`
+    /// bridge cannot build under — so it copies the whole table with that single
+    /// value relaxed to `deny`. Nothing else notices when the two drift, and the
+    /// crate that would silently stop enforcing a lint is the only one in the
+    /// workspace that writes `unsafe`.
+    ///
+    /// The second half bounds what the relaxation bought. `deny` is overridable
+    /// from inside the crate by an `#[allow(unsafe_code)]` on any item, so the
+    /// manifest permits `unsafe` without saying how much; the command parses the
+    /// crate's sources and holds every hand-written `unsafe` to a written-down
+    /// inventory. Reads two manifests and one small source tree, so it belongs
+    /// in the fast per-push gate.
+    CheckLints,
 }
 
 fn main() -> ExitCode {
@@ -106,6 +143,7 @@ fn main() -> ExitCode {
             "api-link target(s)",
         ),
         Task::CheckGuideLinks => (check_guide_links::run(), "guide citation(s)"),
+        Task::CheckLints => (check_lints::run(), "lint-mirror finding(s)"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

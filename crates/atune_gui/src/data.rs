@@ -1,12 +1,13 @@
 //! The read-only snapshot every view renders.
 //!
 //! A [`StudyData`] is a [`StudyView`] — the trials, directions and space — with
-//! the two things a view needs that a bare snapshot read does not carry: the
-//! per-seed replicate fans attached onto each trial, and the precomputed
-//! PED-ANOVA importances. It is built once (from the bundled demo, or, natively,
-//! from a study file through the facade) and then only *read*; the GUI never
-//! writes a study.
+//! precomputed PED-ANOVA importances. Native loading copies the already hydrated
+//! view from [`StudyReader`], so per-seed replicate fans and constraints arrive
+//! with the same immutable observation used for ranking. It is built once (from
+//! the bundled demo, or, natively, from a study file through the facade) and
+//! then only *read*; the GUI never writes a study.
 
+use atune_core::storage::{OutboxRecord, SnapshotConsistency};
 use atune_core::study::StudyView;
 
 /// One study, ready to render.
@@ -14,34 +15,49 @@ use atune_core::study::StudyView;
 pub(crate) struct StudyData {
     /// A human label for the study selector.
     pub name: String,
+    /// Human-readable origin shown in the read-only status line.
+    pub source: String,
+    /// Consistency guarantee attached to the observation.
+    pub consistency: SnapshotConsistency,
+    /// Durable terminal finalizations that have not reached `Done`.
+    pub pending_finalizations: Vec<OutboxRecord>,
     /// The trials, with replicate fans attached where the study has them.
     pub view: StudyView,
     /// Normalized PED-ANOVA importances for objective 0, most important first;
     /// empty for a multi-objective study.
     pub importances: Vec<(String, f64)>,
+    /// The doctor's advisory findings as display lines (see
+    /// [`crate::findings`]), precomputed for the same reason the
+    /// importances are.
+    pub findings: Vec<String>,
 }
 
 impl StudyData {
-    /// Loads a study from a storage spec through the facade's `open_storage`
-    /// (`:memory:`, an `*.atj` journal, a `*.db`/`*.sqlite` database, or an
-    /// `atune://host:port` server, subject to the build's features), attaching
-    /// each trial's replicate fan and computing the importances.
+    /// Loads a study from a storage spec through the facade's
+    /// `open_storage_read_only` (journal, `SQLite`, or remote observer backend as
+    /// supported by this build), attaching each trial's replicate fan and
+    /// computing the importances.
     ///
     /// Native only — the wasm build reads the embedded demo and never touches a
     /// filesystem or a socket.
     ///
+    /// The remote `atune://` observer has no authentication or TLS. Use it only
+    /// on loopback or a private VPN with firewall and cloud/network ACLs; put
+    /// an mTLS-authenticated proxy in front when authentication or TLS is
+    /// required.
+    ///
     /// # Errors
     ///
-    /// Anything [`open_storage`](atune::open_storage) or
-    /// [`Study::load`](atune_core::study::Study::load) reports — a spec whose
+    /// Anything [`open_storage_read_only`](atune::open_storage_read_only) or
+    /// [`StudyReader`](atune_core::study::StudyReader) reports — a spec whose
     /// backend this build lacks, a missing/ambiguous catalog, or an importance
     /// computation failure.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load(spec: &str) -> atune::Result<Self> {
         use atune_core::error::Error;
-        use atune_core::study::{Study, StudyLoadOutcome, StudyLocator};
+        use atune_core::study::{StudyLoadOutcome, StudyLocator, StudyReader};
 
-        let storage = atune::open_storage(spec)?;
+        let storage = atune::open_storage_read_only(spec)?;
         let study_id = match StudyLocator::new(storage.as_ref()).find_only()? {
             StudyLoadOutcome::Loaded(id) => id,
             StudyLoadOutcome::NotFound => {
@@ -53,30 +69,498 @@ impl StudyData {
                 )));
             }
         };
-        let study = Study::builder().storage(storage).load(study_id)?;
+        let reader = StudyReader::new(storage, study_id)?;
+        let name = reader.config().name().to_owned();
 
-        // Start from the synced view, then attach each trial's replicate fan
-        // (storage leaves `replicates` empty — the fan lives in a state blob).
-        let mut view = study.view()?;
-        let trials: Vec<atune_core::trial::FrozenTrial> = view.all().cloned().collect();
-        for mut trial in trials {
-            if let Some(fan) = study.trial_fan(trial.id)? {
-                trial.replicates = fan.tune;
-                view.upsert(trial);
-            }
-        }
+        // `StudyReader` has already hydrated the canonical view with constraint
+        // values and replicate fans. Copy that one observation; do not perform
+        // an N+1 per-trial fan read that could disagree with its epoch.
+        let snapshot = reader.snapshot();
+        let view = snapshot.view().clone();
+        let consistency = snapshot.consistency();
+        let pending_finalizations = snapshot.pending_finalizations().to_vec();
 
         let importances = if view.directions().len() == 1 {
-            let raw = atune::importance::param_importances(&view, 0)?;
+            let raw = atune::importance::param_importances_snapshot(snapshot, 0)?;
             atune::importance::normalized(&raw)
         } else {
             Vec::new()
         };
 
+        let findings = crate::findings::finding_lines_snapshot(snapshot);
         Ok(Self {
-            name: spec.to_owned(),
+            name,
+            source: display_source(spec),
+            consistency,
+            pending_finalizations,
             view,
             importances,
+            findings,
         })
+    }
+}
+
+/// Native canonical-fixture helpers shared by GUI unit tests.
+///
+/// The source journals live in `atune_core` so every surface consumes the same
+/// immutable bytes. Tests copy one journal into an owned temporary directory
+/// before opening it; the checked-in source is never a writable target.
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
+#[allow(
+    clippy::expect_used,
+    reason = "canonical fixture helper failures should identify the missing test input"
+)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
+    const FIXTURE_DIR: &str = "../atune_core/tests/fixtures/canonical";
+    const MANIFEST_BYTES: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../atune_core/tests/fixtures/canonical/manifest.json"
+    ));
+    const SINGLE_BYTES: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../atune_core/tests/fixtures/canonical/single.atj"
+    ));
+    const MULTI_BYTES: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../atune_core/tests/fixtures/canonical/multi.atj"
+    ));
+
+    fn fixture_bytes(name: &str) -> Option<&'static [u8]> {
+        match name {
+            "single.atj" => Some(SINGLE_BYTES),
+            "multi.atj" => Some(MULTI_BYTES),
+            _ => None,
+        }
+    }
+
+    fn fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(FIXTURE_DIR)
+            .join(name)
+    }
+
+    /// A copied canonical journal and its source, with cleanup owned by the
+    /// test that created it.
+    pub(crate) struct FixtureCopy {
+        source: PathBuf,
+        copied: PathBuf,
+        root: PathBuf,
+    }
+
+    impl FixtureCopy {
+        /// The copied journal path, suitable for the read-only GUI loader.
+        pub(crate) fn path(&self) -> &Path {
+            &self.copied
+        }
+
+        /// The checked-in source path, retained for byte-preservation checks.
+        pub(crate) fn source(&self) -> &Path {
+            &self.source
+        }
+
+        /// A UTF-8 storage spec for the copied journal.
+        pub(crate) fn spec(&self) -> &str {
+            self.copied
+                .to_str()
+                .expect("temporary fixture path is UTF-8")
+        }
+    }
+
+    impl Drop for FixtureCopy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Copies one exact embedded canonical journal to an owned temporary
+    /// directory, after verifying the checked-in source bytes.
+    pub(crate) fn copy_fixture(name: &str) -> FixtureCopy {
+        assert_manifest_bytes();
+        let source = fixture_path(name);
+        let source_bytes = std::fs::read(&source).expect("read canonical fixture source");
+        assert_eq!(
+            source_bytes,
+            fixture_bytes(name).expect("fixture is embedded in the canonical manifest"),
+            "checked-in canonical fixture differs from embedded bytes"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "atune-gui-canonical-{}-{}-{name}",
+            std::process::id(),
+            next_serial()
+        ));
+        std::fs::create_dir(&root).expect("create GUI canonical fixture directory");
+        let copied = root.join(name);
+        let embedded = fixture_bytes(name).expect("fixture is embedded in the canonical manifest");
+        std::fs::write(&copied, embedded).expect("copy embedded GUI fixture");
+        assert_eq!(
+            std::fs::read(&copied).expect("read copied canonical fixture"),
+            embedded,
+            "copied canonical fixture must retain identical bytes"
+        );
+        FixtureCopy {
+            source,
+            copied,
+            root,
+        }
+    }
+
+    /// Verifies the checked-in manifest is the exact embedded manifest.
+    pub(crate) fn assert_manifest_bytes() {
+        let source =
+            std::fs::read(fixture_path("manifest.json")).expect("read canonical fixture manifest");
+        assert_eq!(
+            source, MANIFEST_BYTES,
+            "checked-in canonical manifest differs from embedded bytes"
+        );
+    }
+    fn next_serial() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Keeps the source useful in the sidebar without echoing URL userinfo into
+/// the rendered UI or a screenshot. Storage specs should not contain
+/// credentials, but the display boundary remains defensive for copied URLs.
+#[cfg(not(target_arch = "wasm32"))]
+fn display_source(spec: &str) -> String {
+    let visible = spec
+        .split_once("://")
+        .and_then(|(scheme, rest)| {
+            let authority_end = rest
+                .find(|character| ['/', '?', '#'].contains(&character))
+                .unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let (_, host) = authority.rsplit_once('@')?;
+            Some(format!(
+                "{scheme}://<redacted>@{host}{}",
+                &rest[authority_end..]
+            ))
+        })
+        .unwrap_or_else(|| spec.to_owned());
+    format!("storage `{visible}`")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "the fixture is a deterministic native integration probe"
+)]
+mod tests {
+    use super::{StudyData, display_source};
+    use atune::space::Scale;
+    use atune::storage::JournalStorage;
+    use atune::study::{Direction, Study, StudyConfig};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn native_loader_keeps_constraints_on_the_canonical_view() {
+        let path = std::env::temp_dir().join(format!(
+            "atune-gui-constrained-{}-{}.atj",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let cleanup = Cleanup(path.clone());
+        let storage = Arc::new(JournalStorage::open(&path).unwrap());
+        let study = Study::builder()
+            .storage(storage.clone())
+            .create(
+                StudyConfig::new("gui-constrained")
+                    .with_directions([Direction::Minimize])
+                    .unwrap(),
+            )
+            .unwrap();
+
+        for (objective, constraint) in [(-100.0, Some(5.0)), (10.0, Some(-1.0)), (-1_000.0, None)] {
+            let mut ctx = study.ask().unwrap().unwrap();
+            ctx.suggest_f64("x", 0.0..=100.0, Scale::Linear).unwrap();
+            if let Some(value) = constraint {
+                ctx.record_constraints(&[value]).unwrap();
+            }
+            study.tell(ctx, objective.into()).unwrap();
+        }
+        drop(study);
+        drop(storage);
+
+        let spec = path.to_str().expect("temp path is UTF-8");
+        let data = StudyData::load(spec).unwrap();
+        assert_eq!(data.name, "gui-constrained");
+        assert_eq!(
+            data.view.best().map(|trial| trial.number.get()),
+            Some(1),
+            "a feasible trial beats attractive infeasible and undeclared trials"
+        );
+        assert_eq!(data.source, format!("storage `{spec}`"));
+        assert_eq!(
+            data.view
+                .get(atune::id::TrialNumber::new(0))
+                .unwrap()
+                .constraints,
+            vec![5.0]
+        );
+        assert_eq!(
+            data.view
+                .get(atune::id::TrialNumber::new(1))
+                .unwrap()
+                .constraints,
+            vec![-1.0]
+        );
+        assert!(
+            data.view
+                .get(atune::id::TrialNumber::new(2))
+                .unwrap()
+                .constraints
+                .is_empty(),
+            "the undeclared trial remains distinguishable"
+        );
+        drop(cleanup);
+    }
+
+    #[test]
+    fn source_display_redacts_url_userinfo() {
+        assert_eq!(
+            display_source("atune://alice:secret@example.test:9000/study"),
+            "storage `atune://<redacted>@example.test:9000/study`"
+        );
+        assert_eq!(
+            display_source("experiments/run.atj"),
+            "storage `experiments/run.atj`"
+        );
+    }
+
+    #[test]
+    fn canonical_manifest_bytes_are_pinned() {
+        super::test_support::assert_manifest_bytes();
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the canonical fixture assertion keeps one complete observer contract together"
+    )]
+    fn native_loader_reads_the_canonical_single_snapshot_without_mutation() {
+        use super::test_support::copy_fixture;
+        use atune::diagnose::Diagnosis;
+        use atune::importance::{normalized, param_importances_snapshot};
+        use atune_core::id::{StudyId, TrialNumber};
+        use atune_core::storage::{JournalStorage, Storage};
+        use atune_core::study::StudyReader;
+        use atune_core::trial::TrialState;
+
+        let fixture = copy_fixture("single.atj");
+        let source_before = std::fs::read(fixture.source()).expect("read source before load");
+        let copied_before = std::fs::read(fixture.path()).expect("read copy before load");
+        let data = StudyData::load(fixture.spec()).expect("load canonical single fixture");
+
+        assert_eq!(data.name, "canonical-single");
+        assert_eq!(data.source, format!("storage `{}`", fixture.spec()));
+        assert_eq!(
+            data.consistency,
+            atune_core::storage::SnapshotConsistency::Atomic
+        );
+        assert_eq!(data.view.len(), 45);
+        assert_eq!(data.view.completed().count(), 44);
+        assert_eq!(
+            data.view.best().map(|trial| trial.number),
+            Some(TrialNumber::new(1)),
+            "the feasible winner outranks the attractive infeasible trial"
+        );
+        assert_eq!(
+            data.view
+                .pareto_front()
+                .into_iter()
+                .map(|trial| trial.number)
+                .collect::<Vec<_>>(),
+            vec![TrialNumber::new(1)]
+        );
+
+        assert_eq!(
+            data.view
+                .get(TrialNumber::new(0))
+                .expect("infeasible trial")
+                .constraints,
+            vec![1.0]
+        );
+        assert_eq!(
+            data.view
+                .get(TrialNumber::new(1))
+                .expect("feasible trial")
+                .constraints,
+            vec![-1.0]
+        );
+        for number in [42, 43] {
+            assert!(
+                data.view
+                    .get(TrialNumber::new(number))
+                    .expect("undeclared fixture trial")
+                    .constraints
+                    .is_empty(),
+                "trial {number} is semantically undeclared"
+            );
+        }
+        let malformed = data
+            .view
+            .get(TrialNumber::new(44))
+            .expect("malformed-objective fixture trial");
+        assert_eq!(malformed.state, TrialState::Pruned);
+        assert_eq!(malformed.objective_value().map(<[f64]>::len), Some(2));
+
+        let storage = Arc::new(
+            JournalStorage::open_read_only(fixture.path()).expect("open copied fixture read-only"),
+        );
+        let reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
+            .expect("hydrate copied canonical fixture");
+        let expected_importances = normalized(
+            &param_importances_snapshot(reader.snapshot(), 0).expect("canonical importance"),
+        );
+        assert_eq!(data.importances, expected_importances);
+        assert!(
+            data.importances.iter().all(|(_, value)| value.is_finite()),
+            "malformed objective does not poison importance"
+        );
+        let diagnosis = Diagnosis::compute_snapshot(reader.snapshot(), None);
+        assert_eq!(diagnosis.completed, 44);
+        assert!(!diagnosis.insufficient_data);
+        assert_eq!(
+            data.findings,
+            super::super::findings::finding_lines_snapshot(reader.snapshot())
+        );
+        assert!(
+            !data.findings.is_empty(),
+            "canonical diagnosis has a display state"
+        );
+
+        assert_eq!(
+            std::fs::read(fixture.source()).expect("read source after load"),
+            source_before,
+            "GUI read loading must not mutate the checked-in fixture"
+        );
+        assert_eq!(
+            std::fs::read(fixture.path()).expect("read copy after load"),
+            copied_before,
+            "GUI read loading must not mutate its copied fixture"
+        );
+    }
+
+    #[test]
+    fn native_loader_keeps_explicit_empty_and_absent_constraints_undeclared() {
+        use super::test_support::copy_fixture;
+        use atune_core::id::{StudyId, TrialId, TrialNumber};
+        use atune_core::pareto::constraint::{CONSTRAINT_BLOB_KIND, constraint_scope};
+        use atune_core::storage::{JournalStorage, SnapshotRequest, Storage};
+        use atune_core::study::StudyReader;
+
+        let fixture = copy_fixture("single.atj");
+        let data = StudyData::load(fixture.spec()).expect("load canonical single fixture");
+        assert!(
+            data.view
+                .get(TrialNumber::new(42))
+                .expect("explicit empty")
+                .constraints
+                .is_empty()
+        );
+        assert!(
+            data.view
+                .get(TrialNumber::new(43))
+                .expect("absent state")
+                .constraints
+                .is_empty()
+        );
+
+        let storage = Arc::new(
+            JournalStorage::open_read_only(fixture.path()).expect("open copied fixture read-only"),
+        );
+        let reader = StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0))
+            .expect("hydrate copied canonical fixture");
+        let raw = storage
+            .read_snapshot(
+                &SnapshotRequest::new(StudyId::new(0)).with_trial_state_kind(CONSTRAINT_BLOB_KIND),
+            )
+            .expect("read canonical constraint state");
+        assert!(
+            raw.state(&constraint_scope(StudyId::new(0), TrialId::new(42)))
+                .is_some(),
+            "explicit empty state remains persisted"
+        );
+        assert!(
+            raw.state(&constraint_scope(StudyId::new(0), TrialId::new(43)))
+                .is_none(),
+            "absent state remains absent"
+        );
+        assert!(reader.snapshot().view().get(TrialNumber::new(42)).is_some());
+        assert!(reader.snapshot().view().get(TrialNumber::new(43)).is_some());
+    }
+
+    #[test]
+    fn native_loader_reads_the_canonical_multi_front_and_malformed_trial_safely() {
+        use super::test_support::copy_fixture;
+        use atune_core::id::TrialNumber;
+        use atune_core::trial::TrialState;
+
+        let fixture = copy_fixture("multi.atj");
+        let data = StudyData::load(fixture.spec()).expect("load canonical multi fixture");
+        assert_eq!(data.name, "canonical-multi");
+        assert_eq!(data.view.len(), 8);
+        assert_eq!(data.view.completed().count(), 7);
+        assert!(
+            data.view.best().is_none(),
+            "multi-objective has no scalar winner"
+        );
+        assert_eq!(
+            data.view
+                .pareto_front()
+                .into_iter()
+                .map(|trial| trial.number)
+                .collect::<Vec<_>>(),
+            vec![TrialNumber::new(1), TrialNumber::new(2)],
+            "feasible front excludes the attractive infeasible trial"
+        );
+        assert!(
+            !data
+                .view
+                .pareto_front()
+                .iter()
+                .any(|trial| trial.number == TrialNumber::new(0))
+        );
+        for number in [5, 6] {
+            assert!(
+                data.view
+                    .get(TrialNumber::new(number))
+                    .expect("undeclared fixture trial")
+                    .constraints
+                    .is_empty()
+            );
+        }
+        let malformed = data
+            .view
+            .get(TrialNumber::new(7))
+            .expect("malformed-objective fixture trial");
+        assert_eq!(malformed.state, TrialState::Pruned);
+        assert_eq!(malformed.objective_value().map(<[f64]>::len), Some(1));
+        assert!(
+            data.importances.is_empty(),
+            "multi-objective importance is omitted"
+        );
+        assert!(
+            !data.findings.is_empty(),
+            "canonical diagnosis has a display state"
+        );
     }
 }

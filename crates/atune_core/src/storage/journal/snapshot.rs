@@ -20,7 +20,10 @@
 //! - **It is written atomically**: to a temporary file in the same directory,
 //!   `fsync`ed, then `rename`d over the old one — the rename is atomic on
 //!   POSIX filesystems and on NFS. A reader sees the old snapshot or the new
-//!   one, never a half-written one.
+//!   one, never a half-written one. The containing directory is `fsync`ed after
+//!   the rename too ([`durable_dir`](super::durable_dir)), which is what makes
+//!   the *name* durable and not only the bytes; that call is best-effort here,
+//!   because losing a cache to a machine crash costs a replay and nothing more.
 //! - **It cannot corrupt the log**, which is a separate file that snapshot
 //!   writing only ever reads.
 //!
@@ -112,7 +115,14 @@ pub(super) fn store(path: &Path, snapshot: &Snapshot) -> Result<()> {
             "journal snapshot {}: publishing: {err}",
             path.display()
         ))
-    })
+    })?;
+    // Makes the *name* durable, not only the bytes behind it. Ignored rather
+    // than propagated: a snapshot is a cache over a journal whose records were
+    // each synced on their own, so a publication lost to a machine crash costs
+    // one full replay and nothing else. Failing the caller's mutation over a
+    // slow cache would be the worse trade. See `super::durable_dir`.
+    let _ = super::durable_dir::sync_containing_dir(path);
+    Ok(())
 }
 
 /// The temporary file a snapshot is staged in.

@@ -22,10 +22,15 @@ pub(crate) struct SlicePoint {
 /// The `(parameter, objective)` points for `param`, over the completed trials
 /// that set it, in trial-number order.
 pub(crate) fn slice_points(view: &StudyView, param: &str, obj: usize) -> Vec<SlicePoint> {
+    let objective_count = view.directions().len();
     view.completed()
         .filter_map(|t| {
             let raw = t.params.get(param).map(encode)?;
-            let value = t.objective_value().and_then(|v| v.get(obj)).copied()?;
+            let values = t.objective_value()?;
+            if values.len() != objective_count {
+                return None;
+            }
+            let value = values.get(obj).copied()?;
             (raw.is_finite() && value.is_finite()).then_some(SlicePoint { raw, value })
         })
         .collect()
@@ -129,5 +134,18 @@ mod tests {
         let data = &demo::demo_studies()[0];
         let points = slice_points(&data.view, "lr", 0);
         assert!(points.len() >= 3, "several trials set lr");
+    }
+
+    #[test]
+    fn a_trial_with_wrong_objective_arity_is_omitted_from_scalar_slice() {
+        let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
+        let mut wrong = trial(0, 0.1, 5.0);
+        wrong.values = Some(vec![5.0, 6.0]);
+        view.upsert(wrong);
+
+        assert!(
+            slice_points(&view, "lr", 0).is_empty(),
+            "a scalar slice must not accept a multi-objective trial"
+        );
     }
 }

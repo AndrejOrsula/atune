@@ -1,0 +1,3 @@
+# Direct pins for release runtime and installed-artifact smoke environments.
+pip==25.3
+numpy==2.2.6

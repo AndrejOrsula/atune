@@ -176,7 +176,7 @@ path properly.
 
 | Optuna | Here instead |
 |---|---|
-| `GPSampler` | A Gaussian-process sampler (`GpEi`) exists in the core but is **not exposed to Python**; from Python, `Tpe` is the model-based answer |
+| `GPSampler` | A Gaussian-process sampler (`GpEi`) exists in Rust (facade, behind the `gp` feature) but is **not exposed to Python**; from Python, `Tpe` is the model-based answer |
 | `BruteForceSampler`, `NSGAIIISampler`, `PartialFixedSampler` | Nothing equivalent. The seven Python samplers, and the two Rust-only ones, are in the [catalogue](../reference/catalog.md#samplers) |
 | `ThresholdPruner`, a *named* `NopPruner` | Nothing equivalent; omitting `scheduler=` is the no-op |
 | `optuna.visualization` | [`atune report`](../reference/cli.md#atune-report), [`atune top`](../reference/cli.md#atune-top) and the GUI — from outside Python, over the study file |
@@ -194,7 +194,10 @@ project exists: the **multi-seed CRN protocol**, whose
 {{ api("atune.Study.reevaluate") }} re-runs the best configurations on *held-out*
 seeds ([multi-seed RL protocol](multi-seed-rl-protocol.md)); schedulers that
 **pause and fork** rather than only stopping, with the lineage recorded
-([population-based training](population-based-training.md)); and a
+([population-based training](population-based-training.md));
+**open search spaces** — `trial.suggest_open_float(...)` declares a bound as a
+guess and the range *grows during the study* when the evidence crowds it
+([open search spaces](../concepts/search-spaces.md#open-search-spaces)); and a
 [determinism contract](../concepts/determinism.md) that is asserted across both
 language bindings on every push.
 

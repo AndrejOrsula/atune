@@ -52,6 +52,30 @@ pub enum StudyEvent {
         /// The `load` call this event belongs to.
         operation: OperationId,
     },
+    /// The growth rule took a decision for one side of one open parameter
+    /// — a movement (`Crowding`,
+    /// `VetoRolledBack`) or a brake, one variant for all seven
+    /// [`GrowthReason`](crate::space::GrowthReason)s, so a live consumer can tell "not crowded" from
+    /// "crowded and braked".
+    ///
+    /// Carries an **index, not a name, and no bounds**: this enum holds
+    /// identifiers and state only (the privacy contract above), and a bound
+    /// is unmistakably experiment data. `param` indexes the **name-sorted**
+    /// parameter list of the widened space — the only ordering defined for
+    /// both declared and define-by-run spaces — and each trial's own
+    /// recorded `distributions` remain the authoritative range record.
+    SpaceGrowthDecided {
+        /// Storage-local study identity.
+        study: StudyId,
+        /// Index into the name-sorted parameter list of the widened space.
+        param: u32,
+        /// The side the decision concerns.
+        side: crate::space::Side,
+        /// What was decided.
+        reason: crate::space::GrowthReason,
+        /// The ask this decision was taken under.
+        operation: OperationId,
+    },
     /// An [`optimize`](super::Study::optimize) run started.
     OptimizationStarted {
         /// Storage-local study identity.
@@ -141,6 +165,10 @@ where
 pub struct TracingObserver;
 
 impl StudyObserver for TracingObserver {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one structured-log arm per event variant; splitting would scatter the mapping"
+    )]
     fn on_event(&self, event: &StudyEvent) {
         match *event {
             StudyEvent::StudyCreated {
@@ -168,6 +196,22 @@ impl StudyObserver for TracingObserver {
                 operation = operation.get(),
                 event = "study_loaded",
                 "study loaded"
+            ),
+            StudyEvent::SpaceGrowthDecided {
+                study,
+                param,
+                side,
+                reason,
+                operation,
+            } => tracing::info!(
+                target: "atune_core::study",
+                study_id = study.get(),
+                param_index = param,
+                side = ?side,
+                reason = ?reason,
+                operation = operation.get(),
+                event = "space_growth_decided",
+                "space growth decided"
             ),
             StudyEvent::OptimizationStarted {
                 study,

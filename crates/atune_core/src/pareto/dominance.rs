@@ -3,6 +3,7 @@
 use crate::pareto::Point;
 use crate::pareto::constraint::{is_feasible, total_violation};
 use crate::study::Direction;
+use core::cmp::Ordering;
 
 /// Whether `values` can take part in a comparison at all.
 ///
@@ -162,6 +163,80 @@ pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction
     }
 }
 
+/// Compares two single-objective candidates by the canonical study quality.
+///
+/// `Ordering::Less` means that `a` is preferred. The comparison is the total
+/// order used by hydrated observers and growth replay:
+///
+/// 1. a declared constraint vector outranks an undeclared candidate;
+/// 2. feasible declared candidates outrank infeasible ones;
+/// 3. two infeasible declared candidates compare by total positive violation;
+/// 4. objective direction compares candidates that are otherwise tied; and
+/// 5. trial number is the deterministic final tie-break.
+///
+/// The objective is intentionally *not* consulted when two infeasible
+/// candidates have equal violation. Such candidates tie under the canonical
+/// feasibility relation, so trial number must break that tie before objective
+/// order can make the result depend on an unrelated value.
+pub(crate) fn quality_cmp(
+    a: Point<'_>,
+    a_trial: u64,
+    b: Point<'_>,
+    b_trial: u64,
+    directions: &[Direction],
+) -> Ordering {
+    let a_valid = is_comparable(a.values, directions);
+    let b_valid = is_comparable(b.values, directions);
+    match (a_valid, b_valid) {
+        (false, false) => return a_trial.cmp(&b_trial),
+        (false, true) => return Ordering::Greater,
+        (true, false) => return Ordering::Less,
+        (true, true) => {}
+    }
+
+    match (a.constraints, b.constraints) {
+        (None, None) => objective_cmp(a.values, b.values, directions).then(a_trial.cmp(&b_trial)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(a_constraints), Some(b_constraints)) => {
+            // Hydrated snapshots reject ragged canonical rows before reaching
+            // this comparator. A raw view can still be assembled by callers;
+            // keep that case deterministic and refuse to infer a schema.
+            if a_constraints.len() != b_constraints.len() {
+                return a_trial.cmp(&b_trial);
+            }
+            match (is_feasible(a_constraints), is_feasible(b_constraints)) {
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => total_violation(a_constraints)
+                    .total_cmp(&total_violation(b_constraints))
+                    .then(a_trial.cmp(&b_trial)),
+                (true, true) => {
+                    objective_cmp(a.values, b.values, directions).then(a_trial.cmp(&b_trial))
+                }
+            }
+        }
+    }
+}
+
+/// Compares objective vectors when a total order is meaningful. Growth and
+/// study-best callers provide exactly one direction; a multi-objective caller
+/// gets the deterministic trial-number fallback rather than an invented
+/// objective priority.
+fn objective_cmp(a: &[f64], b: &[f64], directions: &[Direction]) -> Ordering {
+    let [direction] = directions else {
+        return Ordering::Equal;
+    };
+    match direction {
+        // `StudyView` historically used ordinary `<`/`>` comparisons. Keep
+        // their signed-zero equality and finite/infinite ordering while the
+        // comparability gate above excludes the only value for which
+        // `partial_cmp` can return `None`.
+        Direction::Minimize => a[0].partial_cmp(&b[0]).unwrap_or(Ordering::Equal),
+        Direction::Maximize => b[0].partial_cmp(&a[0]).unwrap_or(Ordering::Equal),
+    }
+}
+
 /// Deb's **fast non-dominated sort**: partitions `points` into fronts, front `0`
 /// being the non-dominated (Pareto) set.
 ///
@@ -297,4 +372,21 @@ pub fn pareto_front_indices(points: &[Point<'_>], directions: &[Direction]) -> V
         .into_iter()
         .next()
         .unwrap_or_default()
+}
+
+/// Selects the constraint-preferred population without considering objectives.
+///
+/// This is the constraint layer of [`constrained_dominates`]: declared results
+/// outrank undeclared ones, feasible results outrank infeasible ones, and when
+/// feasibility is absent the least total violation survives. Equal-status
+/// candidates remain together so their real objectives can rank them later.
+/// Different declared widths remain incomparable, exactly as in the canonical
+/// relation.
+pub(crate) fn constraint_front_indices(constraints: &[&[f64]]) -> Vec<usize> {
+    let neutral_objective = [0.0];
+    let points: Vec<Point<'_>> = constraints
+        .iter()
+        .map(|values| Point::new(&neutral_objective, values))
+        .collect();
+    pareto_front_indices(&points, &[Direction::Minimize])
 }

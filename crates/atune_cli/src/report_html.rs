@@ -18,7 +18,9 @@ use core::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 
+use atune::diagnose::Diagnosis;
 use atune::id::StudyId;
+use atune::storage::SnapshotConsistency;
 use atune::study::StudyView;
 use atune::trial::{FrozenTrial, TrialState};
 
@@ -40,7 +42,7 @@ use crate::summary::{self, StudySummary};
 /// output cannot be written.
 pub(crate) fn report(args: &ReportArgs) -> CliResult<()> {
     let study = common::load_study_read_only(&args.study)?;
-    let summary = StudySummary::from_study(&study)?;
+    let summary = StudySummary::from_reader(&study)?;
     let html = render_html(&summary);
 
     // One writer, chosen by whether `--out` names a file; the stdout lock is
@@ -80,15 +82,6 @@ fn plot_y(frac: f64) -> f64 {
     CHART_H - M_BOTTOM - frac * (CHART_H - M_TOP - M_BOTTOM)
 }
 
-/// Normalizes a value into `[0, 1]` over `[lo, hi]`, centring a zero-width range.
-fn norm(value: f64, lo: f64, hi: f64) -> f64 {
-    if (hi - lo).abs() <= f64::EPSILON {
-        0.5
-    } else {
-        (value - lo) / (hi - lo)
-    }
-}
-
 /// The min and max of a data series (both `0.0` for an empty one — never used).
 fn minmax(values: impl Iterator<Item = f64>) -> (f64, f64) {
     values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
@@ -119,11 +112,15 @@ pub(crate) fn render_html(summary: &StudySummary) -> String {
     out.push_str("</style>\n</head>\n<body>\n");
 
     push_header(&mut out, summary);
+    push_consistency(&mut out, summary);
     push_cards(&mut out, summary);
+    push_pending(&mut out, summary);
     push_best(&mut out, summary);
+    push_pareto(&mut out, summary);
     push_history(&mut out, summary);
     push_parameters(&mut out, summary);
     push_importance(&mut out, summary);
+    push_findings(&mut out, summary);
     push_trials(&mut out, summary);
 
     out.push_str(
@@ -201,6 +198,56 @@ fn push_card(out: &mut String, n: usize, label: &str) {
     );
 }
 
+/// A best-effort backend read is still useful, but it must be visible in the
+/// human report rather than being mistaken for one atomic observation.
+fn push_consistency(out: &mut String, summary: &StudySummary) {
+    if summary.consistency == SnapshotConsistency::BestEffort {
+        out.push_str(
+            "<p><strong>Snapshot consistency: BestEffort</strong> — this observation may span concurrent writes.</p>\n",
+        );
+    }
+}
+
+/// Pending terminal finalizations, rendered as state rather than work. An
+/// observer reports the phase and acknowledged effect ids but never advances
+/// the outbox.
+fn push_pending(out: &mut String, summary: &StudySummary) {
+    let pending: Vec<_> = summary
+        .pending_finalizations
+        .iter()
+        .filter(|record| !record.phase.is_done())
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "<h2>Pending finalizations ({})</h2>", pending.len());
+    out.push_str(
+        "<div class=\"tablewrap\"><table>\n<thead><tr><th>trial</th><th>worker</th><th>epoch</th><th>phase</th><th>completed effects</th></tr></thead>\n<tbody>\n",
+    );
+    for record in pending {
+        let completed = if record.completed_effects.is_empty() {
+            "none".to_owned()
+        } else {
+            record
+                .completed_effects
+                .iter()
+                .map(|key| key.effect_id().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{:?}</code></td><td><code>{}</code></td></tr>",
+            record.key.trial_id().get(),
+            record.key.worker().get(),
+            record.key.epoch(),
+            record.phase,
+            esc(&completed),
+        );
+    }
+    out.push_str("</tbody>\n</table></div>\n");
+}
+
 /// The best trial and its parameters.
 fn push_best(out: &mut String, summary: &StudySummary) {
     out.push_str("<h2>Best trial</h2>\n");
@@ -208,7 +255,7 @@ fn push_best(out: &mut String, summary: &StudySummary) {
         let msg = if summary.is_multi_objective() {
             format!(
                 "This study has {} objectives — there is no single best trial (see the Pareto \
-                 front in the trials table below).",
+                 front below).",
                 summary.directions.len()
             )
         } else {
@@ -233,6 +280,38 @@ fn push_best(out: &mut String, summary: &StudySummary) {
             "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>",
             esc(name),
             esc(&common::render_value(trial.distributions.get(name), param))
+        );
+    }
+    out.push_str("</tbody>\n</table></div>\n");
+}
+
+/// The canonical multi-objective front. A multi-objective study has no single
+/// winner, so the report lists the constrained front in trial-number order;
+/// when every declared candidate is infeasible, that same front is the
+/// least-violating set rather than an empty result.
+fn push_pareto(out: &mut String, summary: &StudySummary) {
+    if !summary.is_multi_objective() || summary.pareto_front.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "<h2>Pareto front ({})</h2>",
+        summary.pareto_front.len()
+    );
+    if summary.pareto_front_is_least_violating() {
+        out.push_str(
+            "<p class=\"caption\">No feasible trial; showing the least-violating front.</p>\n",
+        );
+    }
+    out.push_str(
+        "<div class=\"tablewrap\"><table>\n<thead><tr><th>#</th><th>objective</th></tr></thead>\n<tbody>\n",
+    );
+    for trial in &summary.pareto_front {
+        let _ = writeln!(
+            out,
+            "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>",
+            trial.number.get(),
+            esc(&summary::objective_cell(trial)),
         );
     }
     out.push_str("</tbody>\n</table></div>\n");
@@ -404,6 +483,67 @@ fn importance_of(summary: &StudySummary) -> atune::Result<Vec<(String, f64)>> {
     Ok(atune::normalized(&raw))
 }
 
+/// The `atune doctor` findings, rendered into the report. This view
+/// needs only the advisory engine.
+///
+/// Like [`push_importance`], a pure function of the [`StudySummary`]: the
+/// [`StudyView`] is rebuilt from the summary's trials and handed, with its
+/// persisted policy, to deterministic [`Diagnosis::compute_with_policy`], so
+/// the section stays golden-testable. The sampler is `None` — a report has no `--sampler`
+/// flag and a study records no sampler — so the two sampler-dependent
+/// findings are omitted exactly as `atune doctor` without `--sampler` omits
+/// them, and the caption says where to get them. Works unchanged on a
+/// multi-objective study (the advisory engine ranks its Pareto front).
+fn push_findings(out: &mut String, summary: &StudySummary) {
+    out.push_str("<h2>Findings</h2>\n");
+    let mut view = StudyView::new(StudyId::new(0), summary.directions.clone(), None);
+    for trial in &summary.trials {
+        view.upsert(trial.clone());
+    }
+    let diagnosis = Diagnosis::compute_with_policy(&view, None, &summary.policy);
+    if diagnosis.insufficient_data {
+        let _ = writeln!(
+            out,
+            "<p class=\"empty\">Too few trials to say anything yet ({} completed; the doctor \
+             needs at least {}).</p>",
+            diagnosis.completed,
+            atune::diagnose::MIN_TRIALS_TO_DIAGNOSE,
+        );
+        return;
+    }
+    if diagnosis.findings.is_empty() {
+        let _ = writeln!(
+            out,
+            "<p class=\"empty\">{} completed trial(s) checked: nothing looks like it is \
+             costing you budget.</p>",
+            diagnosis.completed,
+        );
+        return;
+    }
+    out.push_str("<div class=\"tablewrap\"><table>\n<thead><tr><th>parameter</th><th>finding</th><th>fix</th></tr></thead>\n<tbody>\n");
+    for finding in &diagnosis.findings {
+        let parameter = finding.parameter.as_deref().map_or_else(
+            || "<em>study</em>".to_owned(),
+            |name| format!("<code>{}</code>", esc(name)),
+        );
+        let mut fix = esc(&finding.fix.description);
+        if let Some(param_line) = &finding.fix.param_line {
+            let _ = write!(fix, " — try <code>{}</code>", esc(param_line));
+        }
+        let _ = writeln!(
+            out,
+            "<tr><td>{parameter}</td><td>{}</td><td>{fix}</td></tr>",
+            esc(&finding.message),
+        );
+    }
+    out.push_str("</tbody>\n</table></div>\n");
+    out.push_str(
+        "<p class=\"caption\">Advice from <code>atune doctor</code>, computed without a \
+         configured sampler; run <code>atune doctor --sampler …</code> for the two \
+         sampler-dependent findings.</p>\n",
+    );
+}
+
 /// The full trials table, in trial-number order.
 fn push_trials(out: &mut String, summary: &StudySummary) {
     let _ = writeln!(out, "<h2>Trials ({})</h2>", summary.trials.len());
@@ -411,16 +551,40 @@ fn push_trials(out: &mut String, summary: &StudySummary) {
         out.push_str("<p class=\"empty\">No trials yet.</p>\n");
         return;
     }
-    out.push_str("<div class=\"tablewrap\"><table>\n<thead><tr><th>#</th><th>state</th><th>objective</th><th>params</th></tr></thead>\n<tbody>\n");
-    for trial in &summary.trials {
-        let _ = writeln!(
-            out,
-            "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td></tr>",
-            trial.number.get(),
-            summary::state_label(trial.state),
-            esc(&summary::objective_cell(trial)),
-            esc(&params_html(trial)),
+    if summary.is_multi_objective() {
+        out.push_str(
+            "<div class=\"tablewrap\"><table>\n<thead><tr><th>#</th><th>state</th><th>objective</th><th>front</th><th>params</th></tr></thead>\n<tbody>\n",
         );
+    } else {
+        out.push_str(
+            "<div class=\"tablewrap\"><table>\n<thead><tr><th>#</th><th>state</th><th>objective</th><th>params</th></tr></thead>\n<tbody>\n",
+        );
+    }
+    for trial in &summary.trials {
+        if summary.is_multi_objective() {
+            let marker = if summary.is_on_pareto_front(trial.number.get()) {
+                "front"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{marker}</td><td><code>{}</code></td></tr>",
+                trial.number.get(),
+                summary::state_label(trial.state),
+                esc(&summary::objective_cell(trial)),
+                esc(&params_html(trial)),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td></tr>",
+                trial.number.get(),
+                summary::state_label(trial.state),
+                esc(&summary::objective_cell(trial)),
+                esc(&params_html(trial)),
+            );
+        }
     }
     out.push_str("</tbody>\n</table></div>\n");
 }
@@ -449,7 +613,12 @@ fn chart_svg(points: &[(f64, f64)], connect: bool) -> String {
     let (ymin, ymax) = minmax(points.iter().map(|p| p.1));
     let mapped: Vec<(f64, f64)> = points
         .iter()
-        .map(|&(x, y)| (plot_x(norm(x, xmin, xmax)), plot_y(norm(y, ymin, ymax))))
+        .map(|&(x, y)| {
+            (
+                plot_x(summary::norm(x, xmin, xmax)),
+                plot_y(summary::norm(y, ymin, ymax)),
+            )
+        })
         .collect();
 
     let mut svg = format!(
@@ -549,9 +718,13 @@ fn esc(text: &str) -> String {
 )]
 mod tests {
     use super::render_html;
-    use crate::summary::StudySummary;
+    use crate::summary::{self, StudySummary};
     use atune::id::{StudyId, TrialId, TrialNumber};
     use atune::space::{Distribution, ParamValue};
+    use atune::storage::{
+        FinalizationIntent, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
+        SnapshotConsistency, TerminalOutcome,
+    };
     use atune::study::{Direction, StudyConfig, StudyView};
     use atune::trial::{FrozenTrial, TrialState};
 
@@ -662,6 +835,74 @@ mod tests {
         assert!(html.contains("maximize"), "direction");
         assert!(html.contains("Trials (4)"), "trial count");
         assert!(html.contains("<svg"), "an inline SVG chart");
+        assert!(
+            !html.contains("Snapshot consistency: BestEffort"),
+            "the established atomic summary has no exceptional warning"
+        );
+    }
+
+    #[test]
+    fn report_uses_the_constrained_incumbent_for_best_and_history() {
+        let summary = summary::constrained_fixture();
+        assert_eq!(
+            summary.history.last().copied(),
+            Some((3, 10.0)),
+            "the hydrated constrained history ends at the feasible trial"
+        );
+        let html = render_html(&summary);
+        assert!(
+            html.contains("<strong>Trial #1</strong> · objective = <code>10</code>"),
+            "the feasible trial, not an attractive infeasible/undeclared one, is best"
+        );
+    }
+
+    #[test]
+    fn report_renders_pending_finalization_state_without_processing_it() {
+        let config = StudyConfig::new("pending");
+        let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        let mut summary = StudySummary::from_view(&config, &view);
+        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        let pending = OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Effects,
+            intent: FinalizationIntent::default(),
+            completed_effects: vec![OutboxEffectKey::new(key, 11)],
+        };
+        summary.pending_finalizations.push(pending.clone());
+        let mut done = pending;
+        done.phase = OutboxPhase::Done;
+        summary.pending_finalizations.push(done);
+
+        let html = render_html(&summary);
+        assert!(html.contains("Pending finalizations (1)"));
+        assert!(html.contains(">Effects</code>"));
+        assert!(html.contains(">11</code>"));
+    }
+
+    #[test]
+    fn report_labels_best_effort_observation_and_pending_effects() {
+        let config = StudyConfig::new("best-effort");
+        let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        let mut summary = StudySummary::from_view(&config, &view);
+        summary.consistency = SnapshotConsistency::BestEffort;
+        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        summary.pending_finalizations.push(OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Effects,
+            intent: FinalizationIntent::default(),
+            completed_effects: vec![OutboxEffectKey::new(key, 11)],
+        });
+
+        let html = render_html(&summary);
+        assert!(
+            html.contains("Snapshot consistency: BestEffort"),
+            "the report must not present a best-effort read as atomic"
+        );
+        assert!(html.contains("Pending finalizations (1)"));
+        assert!(html.contains(">Effects</code>"));
+        assert!(html.contains(">11</code>"));
     }
 
     #[test]
@@ -807,6 +1048,57 @@ mod tests {
     }
 
     #[test]
+    fn a_span_that_overflows_never_reaches_the_svg_as_a_coordinate() {
+        // `Distribution::float(-f64::MAX, f64::MAX)` is a legal space, so a
+        // completed trial may sit at each end of it. `hi - lo` then overflows,
+        // `value - lo` overflows with it, and the direct quotient is `inf/inf`
+        // — a `NaN` the input filters in `chart_svg` cannot see, because they
+        // check the operands and this is manufactured from two finite ones.
+        let config = StudyConfig::new("wide")
+            .with_seed(1)
+            .with_directions([Direction::Maximize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Maximize], None);
+        let wide = |number: u64, value: f64, lr: f64| {
+            let mut t =
+                FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+            t.state = TrialState::Complete;
+            t.values = Some(vec![value]);
+            t.params.insert("lr", ParamValue::F64(lr));
+            t.distributions.insert(
+                "lr".to_owned(),
+                Distribution::float(-f64::MAX, f64::MAX).unwrap(),
+            );
+            t
+        };
+        // Both axes are stressed at once: the objective series spans the whole
+        // `f64` range, and so does the parameter the scatter plots against.
+        view.upsert(wide(0, -f64::MAX, -f64::MAX));
+        view.upsert(wide(1, 0.0, 0.0));
+        view.upsert(wide(2, f64::MAX, f64::MAX));
+
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        assert!(html.contains("<svg"), "the charts still render");
+        for bad in ["\"NaN\"", "NaN,", ",NaN", "=\"NaN", "\"inf\"", "\"-inf\""] {
+            assert!(
+                !html.contains(bad),
+                "an overflowing span leaked into the SVG as `{bad}`"
+            );
+        }
+
+        // Finite is not enough on its own: rejecting the `NaN` at the end and
+        // centring everything would also pass the check above, and would draw
+        // every trial of that study on one point. The scaled path has to keep
+        // both endpoints reachable — pinned on the shared helper in `summary`.
+        let (lo, hi) = (-f64::MAX, f64::MAX);
+        assert_eq!(
+            (summary::norm(lo, lo, hi), summary::norm(hi, lo, hi)),
+            (0.0, 1.0),
+            "both endpoints stay reachable"
+        );
+    }
+
+    #[test]
     fn report_escapes_user_text() {
         let config = StudyConfig::new("<script>alert(1)</script>")
             .with_directions([Direction::Minimize])
@@ -861,6 +1153,43 @@ mod tests {
     }
 
     #[test]
+    fn report_lists_the_canonical_constrained_pareto_front_in_trial_order() {
+        let config = StudyConfig::new("multi-constrained")
+            .with_directions([Direction::Minimize, Direction::Minimize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Minimize], None);
+        let cases = [
+            (0, vec![0.0, 0.0], vec![5.0]),
+            (1, vec![9.0, 1.0], vec![1.0]),
+            (2, vec![1.0, 9.0], vec![1.0]),
+            (3, vec![2.0, 2.0], vec![2.0]),
+            (4, vec![0.0, 0.0], Vec::new()),
+        ];
+        for (number, values, constraints) in cases {
+            let mut trial = trial(number, TrialState::Complete, Some(0.0), 0.5);
+            trial.values = Some(values);
+            trial.constraints = constraints;
+            view.upsert(trial);
+        }
+
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        let section = html
+            .split_once("<h2>Pareto front (2)")
+            .and_then(|(_, rest)| rest.split_once("<h2>Optimization history</h2>"))
+            .map(|(section, _)| section)
+            .expect("Pareto section body");
+        assert!(
+            section.contains("least-violating"),
+            "front note:\n{section}"
+        );
+        assert!(section.contains(">1</code>") && section.contains(">2</code>"));
+        assert!(
+            section.find(">1</code>") < section.find(">2</code>"),
+            "front rows stay in trial-number order:\n{section}"
+        );
+    }
+
+    #[test]
     fn importance_notes_when_no_parameters_are_shared() {
         // Three completed, finite-objective trials that share no parameter: the
         // intersection search space is empty, so `param_importances` returns an
@@ -889,6 +1218,110 @@ mod tests {
         assert!(
             !html.contains("PED-ANOVA importance, normalized"),
             "no importance table is rendered when nothing is shared"
+        );
+    }
+
+    /// The findings section: a pressed bound renders as a table row with
+    /// the paste-ready suggestion, a healthy study renders the all-clear note,
+    /// and a small study renders the too-few-trials note — the same three
+    /// states `atune doctor` itself reports.
+    #[test]
+    fn the_findings_section_reports_a_pressed_bound_with_its_try_line() {
+        let config = StudyConfig::new("pressed").with_seed(7);
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        for number in 0..16_u64 {
+            // The four best (lowest-objective) trials crowd `lr`'s upper
+            // bound in log space; the rest sit mid-range.
+            let lr = if number < 4 { 9e-2 } else { 1e-3 };
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "sixteen small trial numbers convert exactly"
+            )]
+            view.upsert(trial(number, TrialState::Complete, Some(number as f64), lr));
+        }
+        let html = render_html(&StudySummary::from_view(&config, &view));
+
+        let section = html
+            .split_once("<h2>Findings</h2>")
+            .expect("findings section")
+            .1
+            .split_once("</table>")
+            .expect("findings table")
+            .0;
+        assert!(
+            section.contains("upper bound") && section.contains("crowded"),
+            "no boundary finding rendered:\n{section}"
+        );
+        assert!(
+            section.contains("try <code>lr=loguniform("),
+            "no paste-ready suggestion rendered:\n{section}"
+        );
+    }
+
+    #[test]
+    fn the_findings_section_notes_clean_and_insufficient_studies() {
+        let config = StudyConfig::new("clean").with_seed(7);
+
+        // Sixteen trials, best ones interior and spread: the all-clear note.
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        let spread = [1e-4, 5e-4, 5e-3, 2e-2];
+        for number in 0..16_u64 {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "sixteen small trial numbers convert exactly"
+            )]
+            let objective = number as f64;
+            let lr = spread
+                .get(usize::try_from(number).unwrap())
+                .copied()
+                .unwrap_or(1e-3);
+            view.upsert(trial(number, TrialState::Complete, Some(objective), lr));
+        }
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        assert!(
+            html.contains("nothing looks like it is costing you budget"),
+            "expected the all-clear note"
+        );
+
+        // Three trials: the too-few note.
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        for number in 0..3_u64 {
+            view.upsert(trial(number, TrialState::Complete, Some(1.0), 1e-3));
+        }
+        let html = render_html(&StudySummary::from_view(&config, &view));
+        assert!(
+            html.contains("Too few trials to say anything yet"),
+            "expected the too-few-trials note"
+        );
+    }
+
+    #[test]
+    fn the_findings_section_uses_the_persisted_growth_policy() {
+        use atune::space::{Open, SpacePolicy};
+
+        let config = StudyConfig::new("policy-aware").with_seed(7);
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        for number in 0..16_u64 {
+            let lr = if number < 4 { 99.5 } else { 50.0 };
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "sixteen small trial numbers convert exactly"
+            )]
+            view.upsert(trial(number, TrialState::Complete, Some(number as f64), lr));
+        }
+        let mut summary = StudySummary::from_view(&config, &view);
+        summary.policy = SpacePolicy::new()
+            .insert("lr", Open::linear(0.0..=100.0).up().limit(..=150.0))
+            .unwrap();
+
+        let html = render_html(&summary);
+        assert!(
+            html.contains("lr&#39;s upper bound stopped growing: LimitReached"),
+            "persisted policy must make GrowthStopped visible:\n{html}"
+        );
+        assert!(
+            !html.contains("widen lr's upper bound"),
+            "a braked side must not also emit policy-free boundary advice:\n{html}"
         );
     }
 }

@@ -100,6 +100,9 @@
 //!   `atune:tune_replicates` / `atune:test_replicates`;
 //! - a **failed trial's error text** (Optuna's `FrozenTrial` has no error field)
 //!   → `atune:error`;
+//! - a trial's canonical constraint vector → `atune:constraints`; each fan
+//!   replicate carries its own constraint vector in the corresponding
+//!   replicate object;
 //! - retry count, worker id, fork parent → `atune:retries` / `atune:worker` /
 //!   `atune:parent_trial_id` when set.
 //!
@@ -124,7 +127,7 @@ use std::io::{self, Write};
 
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol};
-use atune_core::study::{Study, StudyConfig};
+use atune_core::study::{Study, StudyConfig, StudyReader};
 use atune_core::trial::FrozenTrial;
 use atune_core::{UserAttrs, validate_user_attr_key};
 
@@ -138,7 +141,7 @@ use mapping::{
 pub use import::{ImportReport, import_journal};
 pub use mapping::EXPORT_WORKER_ID;
 #[cfg(feature = "optuna-rdb")]
-pub use rdb::export_study_rdb;
+pub use rdb::{export_reader_rdb, export_study_rdb};
 
 /// One trial to export, paired with its multi-seed fan (if it has one).
 ///
@@ -177,10 +180,10 @@ impl<'a> ExportTrial<'a> {
 
 /// Reads a study through its handle and writes it as an Optuna journal file.
 ///
-/// Loads the study's configuration and every trial (each with its per-seed fan
-/// attached from storage) and streams the op log to `writer`. This is the
-/// convenience most callers want — the CLI's `atune export --optuna` is a thin
-/// shell over it.
+/// Loads the study's configuration and one canonical hydrated snapshot (each
+/// trial carries its persisted constraints and per-seed fan) and streams the
+/// op log to `writer`. This is the convenience most callers want — the CLI's
+/// `atune export --optuna` is a thin shell over it.
 ///
 /// # Errors
 ///
@@ -189,16 +192,45 @@ impl<'a> ExportTrial<'a> {
 pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
     let config = study.config();
     let user_attrs = study.user_attrs()?;
-    let view = study.view()?;
+    let snapshot = study.snapshot()?;
+    let view = snapshot.view();
 
     // `all()` is already ordered by trial number; collect owned snapshots so the
     // fans can be fetched and then borrowed by the writer.
     let trials: Vec<FrozenTrial> = view.all().cloned().collect();
     let fans: Vec<Option<ReplicateFan>> = trials
         .iter()
-        .map(|trial| study.trial_fan(trial.id))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|trial| snapshot.trial_fan(trial.id).cloned())
+        .collect();
 
+    let exports: Vec<ExportTrial<'_>> = trials
+        .iter()
+        .zip(fans.iter())
+        .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
+        .collect();
+
+    write_journal_with_attrs(writer, config, &user_attrs, &exports)
+        .map_err(|err| Error::Storage(format!("optuna export write failed: {err}")))
+}
+
+/// Reads a non-recovering [`StudyReader`] and writes it as an Optuna journal.
+///
+/// This is the observer counterpart to [`export_study`]. It uses only the
+/// reader's already-hydrated snapshot, so an incomplete terminal finalization
+/// remains pending in its source journal.
+///
+/// # Errors
+///
+/// [`Error::Storage`] on a source read fault or if the write fails.
+pub fn export_reader<W: Write>(reader: &StudyReader, writer: W) -> Result<()> {
+    let config = reader.config();
+    let user_attrs = reader.user_attrs()?;
+    let snapshot = reader.snapshot();
+    let trials: Vec<FrozenTrial> = snapshot.view().all().cloned().collect();
+    let fans: Vec<Option<ReplicateFan>> = trials
+        .iter()
+        .map(|trial| snapshot.trial_fan(trial.id).cloned())
+        .collect();
     let exports: Vec<ExportTrial<'_>> = trials
         .iter()
         .zip(fans.iter())
@@ -425,6 +457,10 @@ fn trial_user_attrs(config: &StudyConfig, export: &ExportTrial<'_>) -> Vec<(Stri
         Json::Str(trial.id.get().to_string()),
     ));
 
+    if let Some(constraints) = trial.declared_constraints() {
+        attrs.push(("atune:constraints".into(), float_array(constraints)));
+    }
+
     if let Some(error) = &trial.error {
         attrs.push(("atune:error".into(), Json::Str(error.clone())));
     }
@@ -480,13 +516,25 @@ fn serde_value_to_json(value: &serde_json::Value) -> Json {
             } else if let Some(value) = value.as_u64() {
                 Json::UInt(value)
             } else {
-                // This workspace does not enable serde_json's arbitrary-
-                // precision feature. A Number that is neither i64 nor u64 is
-                // therefore constructed from a finite f64 and must expose it.
-                let Some(value) = value.as_f64() else {
-                    unreachable!("finite serde_json number has no f64 representation")
-                };
-                Json::Float(value)
+                // A `Number` that is neither `i64` nor `u64` was built from a
+                // finite `f64` and answers `as_f64`, *while* serde_json's
+                // arbitrary-precision feature is off. That premise is not local:
+                // cargo unifies features across a graph, so any crate downstream
+                // may turn `arbitrary-precision` on, and then a `Number` holds
+                // the literal's own text and declines the ones it cannot render
+                // finitely. What flows through here is a foreign database being
+                // imported, so the number is not ours to have assumed about.
+                //
+                // Parsing the literal back is total and needs no assumption:
+                // Rust's `f64` parser accepts every JSON number, and maps one
+                // that overflows to an infinity — which this writer renders as
+                // Python's bare `Infinity`, exactly the value Optuna's own
+                // `json.loads` reader would have produced for that text.
+                Json::Float(
+                    value
+                        .as_f64()
+                        .unwrap_or_else(|| value.to_string().parse::<f64>().unwrap_or(f64::NAN)),
+                )
             }
         }
         serde_json::Value::String(value) => Json::Str(value.clone()),
@@ -502,7 +550,8 @@ fn serde_value_to_json(value: &serde_json::Value) -> Json {
     }
 }
 
-/// A fan of replicates as a JSON array of `{replicate, seed, values[, intermediates]}`.
+/// A fan of replicates as a JSON array of
+/// `{replicate, seed, values[, constraints, intermediates]}`.
 fn replicates_json(replicates: &[ReplicateResult]) -> Json {
     Json::Array(
         replicates
@@ -517,6 +566,9 @@ fn replicates_json(replicates: &[ReplicateResult]) -> Json {
                     ("seed".into(), Json::Str(replicate.seed.to_string())),
                     ("values".into(), float_array(&replicate.values)),
                 ];
+                if !replicate.constraints.is_empty() {
+                    fields.push(("constraints".into(), float_array(&replicate.constraints)));
+                }
                 if !replicate.intermediates.is_empty() {
                     fields.push((
                         "intermediates".into(),
@@ -756,10 +808,17 @@ mod tests {
         let mut t = trial(0, 9);
         t.state = TrialState::Complete;
         t.values = Some(vec![383.0]); // the aggregate the sampler ranks
+        t.constraints = vec![0.5];
 
         let mut fan = ReplicateFan::from_tune(vec![
-            ReplicateResult::new(0, 111, vec![380.0]),
-            ReplicateResult::new(1, 222, vec![386.0]),
+            ReplicateResult {
+                constraints: vec![-1.0],
+                ..ReplicateResult::new(0, 111, vec![380.0])
+            },
+            ReplicateResult {
+                constraints: vec![0.5],
+                ..ReplicateResult::new(1, 222, vec![386.0])
+            },
         ]);
         fan.test = vec![ReplicateResult::new(0, 999, vec![370.0])];
 
@@ -777,6 +836,15 @@ mod tests {
         assert_eq!(
             create["user_attrs"]["atune:test_replicates"][0]["seed"],
             "999"
+        );
+        assert_eq!(
+            create["user_attrs"]["atune:constraints"],
+            serde_json::json!([0.5])
+        );
+        assert_eq!(
+            tune[1]["constraints"],
+            serde_json::json!([0.5]),
+            "per-seed constraint evidence must remain in the exported fan"
         );
     }
 

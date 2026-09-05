@@ -6,16 +6,15 @@
 # raw results plus kurobako's report.
 #
 # This is the reproduction script for the numbers in `bench/RESULTS.md`. It is
-# off the shipped path: nothing in the crate's compiled surface depends on it,
-# and CI does not run it (kurobako is an external binary and the Optuna arm
-# needs a Python environment). Run it by hand when the samplers change.
+# off the shipped crate path: nothing in the compiled surface depends on it.
+# Scheduled and manually dispatched benchmark CI runs it when kurobako and the
+# Optuna Python environment are available; run it locally when samplers change.
 #
 # Requirements:
-#   - `kurobako` on PATH. Install the version the committed results were produced
-#     with: `cargo install kurobako --version 0.2.10 --locked`. The script warns
-#     but does not stop if another version is found — kurobako's own scheduling,
-#     seeding and problem definitions are part of the measurement, so a different
-#     harness version is a different experiment.
+#   - `kurobako` on PATH. The committed historical summary does not record the
+#     native harness version. Set `KUROBAKO_PIN` when a run has an explicit
+#     expected harness pin; otherwise the script records the installed version
+#     without asserting an unavailable historical value.
 #   - a release build of atune-solver (this script builds it)
 #   - optional: a Python with `optuna`, `kurobako` and `cmaes` for the
 #     reference arm — pass its interpreter as $PYTHON. Without it the suite
@@ -38,21 +37,43 @@ PYTHON=${PYTHON:-}
 REPO_ROOT=${REPO_ROOT:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}
 SOLVER=${SOLVER:-}
 
+# Snapshot the source tree before the default output directory is created. This
+# keeps generated files from turning an otherwise clean source tree into a dirty
+# benchmark claim. `summarize.py` receives the same snapshot as an override for
+# its environment provenance.
+if SOURCE_GIT_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null); then
+    :
+else
+    SOURCE_GIT_SHA=""
+fi
+if SOURCE_GIT_STATUS=$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null); then
+    SOURCE_GIT_STATUS_AVAILABLE=true
+else
+    SOURCE_GIT_STATUS_AVAILABLE=false
+fi
+if [[ -z "$SOURCE_GIT_SHA" || "$SOURCE_GIT_STATUS_AVAILABLE" != true ]]; then
+    SOURCE_GIT_DIRTY=unknown
+elif [[ -n "$SOURCE_GIT_STATUS" ]]; then
+    SOURCE_GIT_DIRTY=true
+else
+    SOURCE_GIT_DIRTY=false
+fi
+
 mkdir -p "$OUT"
 
 command -v kurobako >/dev/null || { echo "kurobako not on PATH"; exit 1; }
-KUROBAKO_PIN=${KUROBAKO_PIN:-0.2.10}
+KUROBAKO_PIN=${KUROBAKO_PIN:-}
 kurobako_version=$(kurobako --version | awk '{print $2}')
 echo "kurobako: $kurobako_version"
-if [[ "$kurobako_version" != "$KUROBAKO_PIN" ]]; then
-    echo "WARNING: the committed results were produced with kurobako $KUROBAKO_PIN;" >&2
-    echo "         this is $kurobako_version, so the numbers are not comparable." >&2
+if [[ -n "$KUROBAKO_PIN" && "$kurobako_version" != "$KUROBAKO_PIN" ]]; then
+    echo "WARNING: requested kurobako pin is $KUROBAKO_PIN; this is $kurobako_version." >&2
+    echo "         the numbers are not directly comparable." >&2
 fi
 
 if [[ -z "$SOLVER" ]]; then
     echo "building atune-solver (release)..."
-    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p atune_bench --bin atune-solver --release >/dev/null
-    SOLVER=$(cargo metadata --manifest-path "$REPO_ROOT/Cargo.toml" --format-version 1 --no-deps \
+    cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p atune_bench --bin atune-solver --release >/dev/null
+    SOLVER=$(cargo metadata --locked --manifest-path "$REPO_ROOT/Cargo.toml" --format-version 1 --no-deps \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/atune-solver
 fi
 [[ -x "$SOLVER" ]] || { echo "atune-solver not executable at $SOLVER"; exit 1; }
@@ -101,9 +122,9 @@ echo "arms:     ${#solvers[@]} ($optuna_note)"
 #
 # The sigopt/evalset collection ships inside kurobako, so the suite needs no
 # downloaded dataset and is reproducible anywhere. The spread is deliberate:
-# convex/separable (sphere), multimodal (ackley, rastrigin, weierstrass),
-# ill-conditioned valleys (rosenbrock-log), and the two classic BO benchmarks
-# (branin02, hartmann6), at 2-8 dimensions.
+# convex/separable (sphere), multimodal (ackley, rastrigin, weierstrass,
+# six-hump-camel, styblinski-tang), ill-conditioned valleys (rosenbrock-log),
+# and the two classic BO benchmarks (branin02, hartmann6), at 2-11 dimensions.
 #
 # The last entry is domain-kind coverage rather than landscape coverage: a
 # log-uniform problem (kurobako's `ln` wrapper). The all-integer problem lives
@@ -187,10 +208,20 @@ kurobako run --parallelism "$PARALLELISM" < "$OUT/studies.json" > "$OUT/result.j
 kurobako report < "$OUT/result.json" > "$OUT/report.md"
 
 # Distil in the same breath: the provenance the page cites (versions, seeds,
-# repeats) is read out of the run itself, so joining these two halves by hand is
-# how a page ends up captioned with argparse defaults instead of what ran.
+# repeats, and the immutable environment snapshot) is read out of the run
+# itself, so joining these two halves by hand is how a page ends up captioned
+# with argparse defaults instead of what ran. The run date and measured commit
+# are the two facts the records cannot carry, so the script is the one place
+# they are stamped (a dirty worktree is marked, because numbers from an
+# uncommitted tree cannot be traced to a commit alone).
+RUN_COMMIT="$SOURCE_GIT_SHA"
+if [[ "$SOURCE_GIT_DIRTY" == true && -n "$RUN_COMMIT" ]]; then
+    RUN_COMMIT="$RUN_COMMIT+dirty"
+fi
 "$(dirname "$0")/summarize.py" --result "$OUT/result.json" --out "${ARTIFACTS:-$OUT}" \
-    --kurobako-version "$kurobako_version"
+    --kurobako-version "$kurobako_version" --run-date "$(date -I)" --commit "$RUN_COMMIT" \
+    --repo-root "$REPO_ROOT" --python "$PYTHON" \
+    --source-git-sha "$SOURCE_GIT_SHA" --source-git-dirty "$SOURCE_GIT_DIRTY"
 
 echo "done:"
 echo "  $OUT/result.json  ($(du -h "$OUT/result.json" | cut -f1))"

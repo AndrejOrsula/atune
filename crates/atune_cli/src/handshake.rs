@@ -20,7 +20,7 @@ use atune::atune_core::storage::{
 use atune::exec::{ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_WORKER};
 use atune::id::{StudyId, TrialId, WorkerId};
 use atune::sampler::Sampler;
-use atune::space::{Distribution, dsl};
+use atune::space::{Distribution, ParamSpec, SpacePolicy, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
 use atune::study::{Study, StudyConfig, StudyCreateOutcome, StudyLocator};
 use atune::trial::TrialState;
@@ -55,7 +55,7 @@ struct PendingSession {
 /// [`CliError::Atune`] for DSL, lifecycle, storage, or sampler failures.
 pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     let path = resolve_study_path(args.study.clone())?;
-    let dist = dsl::parse(&args.spec)?;
+    let (dist, open) = dsl::parse_growing(&args.spec)?;
     let storage = open_journal(&path)?;
     let pending = resolve_session_identity(&path)?;
     let sampler_kind = pending
@@ -64,7 +64,7 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     let sampler = build_sampler(sampler_kind, None)?;
     reject_stateful_script_sampler(&sampler)?;
 
-    let existing_id = locate_study(&storage)?;
+    let existing_id = locate_study(storage.as_ref())?;
     if pending.is_some() && existing_id.is_none() {
         return Err(CliError::usage(
             "scripted handoff names a study that does not exist in this journal",
@@ -79,10 +79,20 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
             .sampler(Arc::clone(&sampler))
             .load(id)?
     } else {
-        let cfg = StudyConfig::new(study_name(&path, args.study_name.as_deref()))
+        let mut cfg = StudyConfig::new(study_name(&path, args.study_name.as_deref()))
             .with_seed(args.seed)
             .with_directions([direction(args.maximize)])?
             .with_scheduler_capability(ScriptedSchedulerCapability::Nop);
+        // An `open` spec declares the parameter: the fresh study gets a
+        // one-parameter declared space, which is what lets `suggest_declared`
+        // — the study-owned spelling — resolve it now and grow it later. A
+        // closed spec keeps the historical caller-owned shape untouched.
+        if open.is_some() {
+            cfg = cfg.with_space(SpaceSchema::new([ParamSpec::new(
+                args.name.clone(),
+                dist.clone(),
+            )?])?);
+        }
         let id = match StudyLocator::new(&*storage).create_if_empty(cfg)? {
             StudyCreateOutcome::Created(id) => id,
             StudyCreateOutcome::Occupied => {
@@ -99,9 +109,25 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     require_scripted_scheduler(study.config())?;
     study.recover_finalizations()?;
 
+    let declared_open = if let Some(open) = open {
+        if study.policy_for(&args.name)?.is_none() {
+            study.register_policy(&SpacePolicy::new().insert(args.name.clone(), open)?)?;
+        }
+        true
+    } else {
+        false
+    };
+
     let value_text = match resolve_ask_target(&study, &path, &storage, pending)? {
         Some(session) => join_and_sample(&storage, &sampler, &study, &session, &args.name, &dist)?,
-        None => create_and_sample(&study, sampler_kind, &path, &args.name, &dist)?,
+        None => create_and_sample(
+            &study,
+            sampler_kind,
+            &path,
+            &args.name,
+            &dist,
+            declared_open,
+        )?,
     };
 
     // Only the value on stdout — a shell captures exactly this and nothing else.
@@ -169,13 +195,17 @@ fn join_and_sample(
 
     let view = study.view()?;
     let meta = frozen.meta(study.config().seed());
-    let value = sampler.sample_independent(&view, &meta, name, dist)?;
+    // the second trap, fixed at its own door: this path has no lease to
+    // interpose on, so it widens here — sampling from, recording, and
+    // rendering against the **live** range, never the caller's seed.
+    let dist = study.live_distribution(name, dist)?;
+    let value = sampler.sample_independent(&view, &meta, name, &dist)?;
     reject_stateful_script_sampler(sampler)?;
     lifecycle(storage)?.fenced_mutate(FencedMutationRequest::new(
         session.token(),
         FencedMutation::WriteParams(vec![(name.to_owned(), dist.clone(), value)]),
     ))?;
-    Ok(common::render_value(Some(dist), &value))
+    Ok(common::render_value(Some(&dist), &value))
 }
 
 /// Creates and durably hands off a fresh scripted operation.
@@ -185,6 +215,7 @@ fn create_and_sample(
     path: &Path,
     name: &str,
     dist: &Distribution,
+    declared_open: bool,
 ) -> CliResult<String> {
     let mut ctx = study
         .ask()?
@@ -223,7 +254,16 @@ fn create_and_sample(
 
     // The pointer is intentionally published before `suggest`: a sampler or
     // distribution fault can now be retried by joining this exact owner.
-    let value = ctx.suggest(name, dist)?;
+    //
+    // An open spec resolves through the study-owned spelling — the study
+    // declared the parameter at create, and a caller-owned range on a
+    // policy-open parameter is exactly what refuses. A closed spec
+    // keeps the caller-owned range it always had.
+    let value = if declared_open {
+        ctx.suggest_declared(name)?
+    } else {
+        ctx.suggest(name, dist)?
+    };
     // The context is released only after the complete identity is fsync'd and
     // atomically renamed into place.
     drop(ctx);

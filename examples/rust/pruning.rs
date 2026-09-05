@@ -178,6 +178,7 @@ fn main() -> Result<()> {
     })?;
     // --8<-- [end:study]
 
+    // --8<-- [start:counts]
     let view = study.view()?;
     let total = view.len();
     let pruned = view
@@ -188,6 +189,7 @@ fn main() -> Result<()> {
         .all()
         .filter(|trial| trial.state == TrialState::Complete)
         .count();
+    // --8<-- [end:counts]
 
     let best = study
         .best_trial()?

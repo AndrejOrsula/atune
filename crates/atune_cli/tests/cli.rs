@@ -58,14 +58,21 @@ fn main() {
 }
 "#;
 
-/// Compiles the toy child once and returns its path.
+/// Compiles the toy child once and returns its invocation-unique path.
+///
+/// `CARGO_TARGET_TMPDIR` is shared by concurrent invocations of this test
+/// binary. Process-qualified names prevent two `rustc` processes from writing
+/// the same source or output file. Dead predecessors are swept best-effort so
+/// the isolation does not accumulate helper binaries indefinitely.
 fn child_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let src = tmp.join("cli_child.rs");
+        let pid = std::process::id();
+        sweep_dead_children(&tmp, pid);
+        let src = tmp.join(format!("cli_child-{pid}.rs"));
         std::fs::write(&src, CHILD_SRC).expect("write the child source");
-        let bin = tmp.join(format!("cli_child{}", std::env::consts::EXE_SUFFIX));
+        let bin = tmp.join(format!("cli_child-{pid}{}", std::env::consts::EXE_SUFFIX));
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let status = std::process::Command::new(rustc)
             .arg("--edition=2021")
@@ -76,9 +83,40 @@ fn child_bin() -> PathBuf {
             .status()
             .expect("run rustc (it must be on PATH)");
         assert!(status.success(), "compiling the test child failed");
+        let _ = std::fs::remove_file(&src);
         bin
     })
     .clone()
+}
+
+/// Removes helper files owned by test processes that no longer exist.
+///
+/// On hosts without `/proc`, do nothing instead of guessing whether a sibling
+/// process still owns a file.
+fn sweep_dead_children(tmp: &Path, self_pid: u32) {
+    if !Path::new("/proc").is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("cli_child-") else {
+            continue;
+        };
+        let stem = rest
+            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .unwrap_or(rest)
+            .trim_end_matches(".rs");
+        let Ok(pid) = stem.parse::<u32>() else {
+            continue;
+        };
+        if pid != self_pid && !PathBuf::from(format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A fresh `atune` command.
@@ -588,6 +626,10 @@ fn the_prune_exit_code_records_a_pruned_trial() {
 fn a_timeout_kills_a_slow_child_and_fails_the_trial() {
     let dir = TempDir::new().unwrap();
     let study = journal(&dir, "timeout.atj");
+    // Helper compilation is test setup, not timeout behavior. Resolve it before
+    // starting the deadline measurement so a loaded compiler cannot look like
+    // a child-cleanup regression.
+    let program = child();
 
     let started = std::time::Instant::now();
     atune()
@@ -602,15 +644,16 @@ fn a_timeout_kills_a_slow_child_and_fails_the_trial() {
             "--param",
             "x=uniform(0,1)",
             "--",
-            &child(),
+            &program,
             "--x={x}",
         ])
         .env("CHILD_SLEEP_MS", "10000")
         .assert()
         .success();
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "the timeout did not kill the child promptly"
+        elapsed < std::time::Duration::from_secs(5),
+        "the timeout did not kill the child promptly: run phase took {elapsed:?}"
     );
 
     let trials = trials_json(&study);
@@ -1094,4 +1137,160 @@ fn tell_without_a_current_trial_is_a_usage_error() {
         .assert()
         .code(2)
         .stderr(predicates::str::contains("no current trial"));
+}
+
+/// The open search spaces declaration surface on the flagship path:
+/// `--param 'x=…, open'` parses, registers the per-parameter policy slot,
+/// prints the open-parameters notice, and a resume passing a
+/// **contradicting** policy is refused while an equal one — or
+/// no `--param` at all — resumes cleanly.
+#[test]
+fn an_open_param_records_its_policy_and_a_disagreeing_resume_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let study = dir.path().join("open.atj");
+    let open_spec = "x=uniform(0, 1, open=up, limit=..=8.0)";
+
+    let assert = atune()
+        .args(["run", "--study"])
+        .arg(&study)
+        .args(["--trials", "3", "--seed", "7", "--param", open_spec, "--"])
+        .arg(child())
+        .arg("--x={x}")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8");
+    assert!(
+        stdout.contains("1 open parameter(s) recorded"),
+        "the open-parameters notice must print:\n{stdout}"
+    );
+
+    // Equal policy on resume: accepted.
+    atune()
+        .args(["run", "--study"])
+        .arg(&study)
+        .args(["--trials", "4", "--seed", "7", "--param", open_spec, "--"])
+        .arg(child())
+        .arg("--x={x}")
+        .assert()
+        .success();
+
+    // Disagreeing policy (a different limit: the refusal, naming it.
+    let assert = atune()
+        .args(["run", "--study"])
+        .arg(&study)
+        .args([
+            "--trials",
+            "5",
+            "--seed",
+            "7",
+            "--param",
+            "x=uniform(0, 1, open=up, limit=..=9.0)",
+            "--",
+        ])
+        .arg(child())
+        .arg("--x={x}")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("fixed when it is first declared"),
+        "the refusal names the write-once rule:\n{stderr}"
+    );
+
+    // No --param at all: the stored space and policy are reused.
+    atune()
+        .args(["run", "--study"])
+        .arg(&study)
+        .args(["--trials", "5", "--seed", "7", "--"])
+        .arg(child())
+        .arg("--x={x}")
+        .assert()
+        .success();
+}
+
+/// through the flagship binary: a bound-coupled sampler and an open
+/// declaration refuse together at create, before a single trial spawns —
+/// `Grid` is the CLI-reachable one (clause 1: it enumerates a construction
+/// snapshot, so its `state()` is `None` and only the sampler's own
+/// declaration can catch it).
+#[test]
+fn an_open_param_with_the_grid_sampler_is_refused_at_create() {
+    let dir = TempDir::new().expect("temp dir");
+    let study = dir.path().join("open-grid.atj");
+    let assert = atune()
+        .args(["run", "--study"])
+        .arg(&study)
+        .args([
+            "--trials",
+            "3",
+            "--seed",
+            "7",
+            "--sampler",
+            "grid",
+            "--param",
+            "x=int(0, 4, open=up, limit=..=32)",
+            "--",
+        ])
+        .arg(child())
+        .arg("--x={x}")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("open search space") && stderr.contains("snapshot"),
+        "the refusal names the sampler conflict:\n{stderr}"
+    );
+}
+
+/// The scripted handshake's open surface: an `open`
+/// spec on a fresh `ask` declares a one-parameter space plus its policy and
+/// resolves through the study-owned spelling; a later closed spelling for
+/// the same name is the refusal, surfaced through the CLI.
+#[test]
+fn an_open_ask_declares_and_a_closed_respelling_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let study = dir.path().join("ask-open.atj");
+
+    // Fresh ask with an open spec: declared, registered, sampled from seed.
+    let assert = atune()
+        .args(["ask", "--study"])
+        .arg(&study)
+        .args(["lr", "loguniform(1e-5, 1e-2, open=up)"])
+        .assert()
+        .success();
+    let value: f64 = String::from_utf8(assert.get_output().stdout.clone())
+        .expect("utf8")
+        .trim()
+        .parse()
+        .expect("ask prints a float");
+    assert!((1e-5..=1e-2).contains(&value), "seed-range draw: {value}");
+    atune()
+        .args(["tell", "--study"])
+        .arg(&study)
+        .arg("0.5")
+        .assert()
+        .success();
+
+    // A later ask spelling the same parameter *closed* contradicts the
+    // stored policy: the refusal names the fix rather than silently
+    // reinterpreting.
+    let assert = atune()
+        .args(["ask", "--study"])
+        .arg(&study)
+        .args(["lr", "loguniform(1e-5, 1e-2)"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("declared open"),
+        "the refusal explains the policy: {stderr}"
+    );
+
+    // The open spelling keeps working, trial after trial.
+    atune()
+        .args(["ask", "--study"])
+        .arg(&study)
+        .args(["lr", "loguniform(1e-5, 1e-2, open=up)"])
+        .assert()
+        .success();
 }

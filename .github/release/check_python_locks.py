@@ -1,0 +1,230 @@
+"""Validate and refresh-check the release Python lock files.
+
+Every release Python environment starts from a small exact ``.in`` file and a
+committed universal wheel lock.  The lock is the independent hash authority;
+the workflow never turns a newly downloaded wheel into its own trust anchor.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+LOCK_SPECS = (
+    (
+        Path("crates/atune_py/tests/typing/requirements.in"),
+        Path("crates/atune_py/tests/typing/requirements.txt"),
+    ),
+    (
+        Path(".github/release/python-bootstrap-requirements.in"),
+        Path(".github/release/python-bootstrap-requirements.txt"),
+    ),
+    (
+        Path(".github/release/python-build-constraints.in"),
+        Path(".github/release/python-build-constraints.txt"),
+    ),
+    (
+        Path(".github/release/python-runtime-requirements.in"),
+        Path(".github/release/python-runtime-requirements.txt"),
+    ),
+    (
+        Path(".github/release/python-docs-build-requirements.in"),
+        Path(".github/release/python-docs-build-requirements.txt"),
+    ),
+    (
+        Path(".github/release/python-benchmark-requirements.in"),
+        Path(".github/release/python-benchmark-requirements.txt"),
+    ),
+    (
+        Path(".github/release/sbom-tool-requirements.in"),
+        Path(".github/release/sbom-tool-requirements.txt"),
+    ),
+    (
+        Path(".github/release/sbom-validator-requirements.in"),
+        Path(".github/release/sbom-validator-requirements.txt"),
+    ),
+)
+
+COMPAT_BUILD_CONSTRAINTS = Path(".github/release/python-build-constraints-compat.txt")
+
+DIRECT_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s#]+)$")
+LOCK_LINE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s#]+)(?:\s*;[^#]+)?(?:\s*\\)?$"
+)
+HASH_LINE = re.compile(r"^\s*--hash=sha256:([0-9a-f]{64})\s*\\?\s*$")
+
+
+def normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def parse_direct(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = DIRECT_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"{path}: line {number} is not an exact pin: {raw!r}")
+        name = normalize(match.group(1))
+        if name in result:
+            raise ValueError(f"{path}: duplicate package {name!r}")
+        result[name] = match.group(2)
+    return result
+
+
+def parse_lock(path: Path) -> dict[str, set[str]]:
+    result: dict[str, set[str]] = {}
+    package: tuple[str, str] | None = None
+    hashes: list[str] = []
+
+    def finish() -> None:
+        if package is None:
+            return
+        name, version = package
+        if not hashes:
+            raise ValueError(f"{path}: {name} lacks complete sha256 hashes")
+        result.setdefault(name, set()).add(version)
+
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        hash_match = HASH_LINE.fullmatch(line)
+        if hash_match is not None:
+            if package is None:
+                raise ValueError(f"{path}: hash without package on line {number}")
+            hashes.append(hash_match.group(1))
+            continue
+        package_match = LOCK_LINE.fullmatch(line)
+        if package_match is None:
+            raise ValueError(f"{path}: malformed lock line {number}: {raw!r}")
+        finish()
+        name = normalize(package_match.group(1))
+        package = (name, package_match.group(2))
+        hashes = []
+    finish()
+    if not result:
+        raise ValueError(f"{path}: no locked packages")
+    return result
+
+
+def check_shape(input_path: Path, lock_path: Path) -> list[str]:
+    failures: list[str] = []
+    if not input_path.is_file():
+        return [f"missing direct input: {input_path}"]
+    if not lock_path.is_file():
+        return [f"missing lock: {lock_path}"]
+    try:
+        direct = parse_direct(input_path)
+    except ValueError as error:
+        return [str(error)]
+    try:
+        locked = parse_lock(lock_path)
+    except ValueError as error:
+        return [str(error)]
+    for name, version in direct.items():
+        versions = locked.get(name, set())
+        if version not in versions:
+            failures.append(
+                f"{lock_path}: {name} direct pin {version!r} is not locked "
+                f"({sorted(versions)!r})"
+            )
+    return failures
+
+
+def check_compatibility_constraints() -> list[str]:
+    source = ROOT / Path(".github/release/python-build-constraints.in")
+    compat = ROOT / COMPAT_BUILD_CONSTRAINTS
+    if not compat.is_file():
+        return [f"missing compatibility constraints: {compat}"]
+    try:
+        expected = parse_direct(source)
+        actual = parse_direct(compat)
+    except ValueError as error:
+        return [str(error)]
+    if actual != expected:
+        return [
+            f"{compat}: exact pins differ from {source}: " f"{actual!r} != {expected!r}"
+        ]
+    return []
+
+
+def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
+    relative_input = input_path.as_posix()
+    relative_lock = lock_path.as_posix()
+    compile_command = (
+        "uv pip compile --upgrade --universal --generate-hashes --only-binary=:all: "
+        f"{relative_input} --output-file {relative_lock}"
+    )
+    with tempfile.TemporaryDirectory(prefix="atune-python-lock-") as directory:
+        candidate = Path(directory) / lock_path.name
+        command = [
+            "uv",
+            "pip",
+            "compile",
+            "--upgrade",
+            "--universal",
+            "--generate-hashes",
+            "--only-binary=:all:",
+            relative_input,
+            "--custom-compile-command",
+            compile_command,
+            "--output-file",
+            str(candidate),
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as error:
+            return [f"could not run uv for {input_path}: {error}"]
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()
+            return [f"uv lock resolution failed for {input_path}: {detail}"]
+        generated = candidate.read_text(encoding="utf-8")
+    committed = lock_path.read_text(encoding="utf-8")
+    if generated == committed:
+        return []
+    diff = "".join(
+        difflib.unified_diff(
+            committed.splitlines(keepends=True),
+            generated.splitlines(keepends=True),
+            fromfile=str(lock_path),
+            tofile="fresh uv resolution",
+        )
+    )
+    return [
+        f"{lock_path} is stale; regenerate with `{compile_command}`\n{diff[:12000]}"
+    ]
+
+
+def main() -> int:
+    failures: list[str] = []
+    failures.extend(check_compatibility_constraints())
+    for input_path, lock_path in LOCK_SPECS:
+        failures.extend(check_shape(input_path, lock_path))
+    if not failures:
+        for input_path, lock_path in LOCK_SPECS:
+            failures.extend(check_freshness(input_path, lock_path))
+    if failures:
+        for failure in failures:
+            print(f"error: {failure}", file=sys.stderr)
+        return 1
+    print(f"fresh hash-locked release Python inputs: {len(LOCK_SPECS)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

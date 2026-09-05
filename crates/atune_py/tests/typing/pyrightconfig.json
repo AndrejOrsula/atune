@@ -1,0 +1,8 @@
+{
+  "include": ["consumer.py"],
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "strict",
+  "reportMissingModuleSource": "none",
+  "venvPath": "/tmp",
+  "venv": "atune-typing-venv"
+}

@@ -54,7 +54,7 @@ from a tool whose storage is a *registry* of studies will otherwise assume the w
 model and find out by miscounting trials.
 
 There is no registry because nothing needs one. A study's identity is the spec you
-opened, so `atune tune --study s.atj` needs no `--study-name`, an
+opened, so `atune run --study s.atj` needs no `--study-name`, an
 `atune://host:port` worker needs no lookup step, and there is no name to collide
 over. Four things follow, and each is a promise rather than a limitation:
 
@@ -89,13 +89,14 @@ operational, never semantic. No backend gives you a different study; each gives
 you a different set of costs. The
 [storage catalogue](../reference/catalog.md#storage-backends) names each one's
 Rust type and the cargo feature that gates it, and not all of them are on in a
-default build. What it cannot tell you is which one you want:
+default build. What it cannot tell you is which one you want; these are
+structural costs, not throughput guarantees:
 
 | Backend | Reach | What it buys | What it costs |
 |---|---|---|---|
 | In memory | Threads in one process | Nothing to configure, nothing left behind, and it is the reference the others are calibrated against | The study dies with the process |
-| Journal file | Processes on a shared filesystem | Resume is replay; no daemon; a study you can `grep`; crash tolerance by construction; works over NFS | Reading costs a replay of the log, and there are no indexed queries |
-| SQLite | Many workers on **one host** | Indexed queries, a long study that stays cheap to read, real SQL for tooling | Does not work over NFS, and the bundled engine costs a C compile |
+| Journal file | Processes on a shared filesystem | Resume is replay; no daemon; a study you can `grep`; crash tolerance by construction; designed for NFS with a mount-specific live test | Reading replays the log; broad summaries still materialize history, and there are no indexed queries; an untested NFS export is not certified |
+| SQLite | Many workers on **one host** | Indexed targeted queries and real SQL for tooling | Broad summaries still materialize required history; it does not work over NFS, and the bundled engine costs a C compile |
 | Remote | Many machines, no shared filesystem | Wraps *any* other backend and serves it over TCP | A round trip per operation, and **no authentication and no encryption** — it binds to localhost unless you say otherwise |
 
 The remote backend wrapping any other is worth a second look: remote-over-journal
@@ -104,16 +105,17 @@ workers reach it" are independent choices.
 
 ## Naming one
 
-Every one of them is named by a single string, and the same string works from
-Rust, from Python's `create_study(storage=…)` and from any CLI command that takes
-a `--storage` spec:
+The Rust facade and CLI name each backend with a single string. Python's
+`create_study(storage=…)` and `load_study(…)` accept the in-memory, journal and
+SQLite forms below; the Python wheel does not enable the facade's `remote`
+feature, so `atune://` is not a Python locator:
 
 | Spec | Backend |
 |---|---|
 | `:memory:` | In memory. This is the default when you say nothing. |
 | `study.atj` | A journal file — the extension is what selects it |
 | `study.db`, `study.sqlite`, `study.sqlite3` | SQLite |
-| `atune://host:port` | A remote server |
+| `atune://host:port` | A remote server (Rust and CLI only) |
 
 Naming a backend your build does not have is a clear error saying which cargo
 feature is missing, not a mysterious failure — and never a silent fallback.
@@ -135,8 +137,10 @@ prints:
 
 {{ code_block("resume", section="resume") }}
 
-Both tabs do the same thing, and neither names a study id: the spec is the
-identity, exactly as [above](#one-storage-spec-one-study).
+Both tabs do the same thing, and neither supplies an id it had to look up: the
+Rust arm passes the constant id `0` that a single-study journal always has, the
+Python arm passes none at all — the spec is the identity, exactly as
+[above](#one-storage-spec-one-study).
 
 ## Several workers, one study
 
@@ -160,17 +164,98 @@ it is [`atune serve`](../reference/cli.md#atune-serve), which takes a spec of it
 own — so what the workers talk to and what actually holds the study stay two
 separate decisions.
 
+Remote telemetry separates client-side serialization from service time. The
+`atune::metrics` target emits `remote_queue_time` as whole microseconds waiting
+for that handle's socket mutex and `remote_request_latency` as whole
+microseconds after acquisition, including transport, backend work, and any
+lifecycle reconnect/replay. Their shared `operation` value joins the two events;
+it is not a metric label. Lifecycle traffic uses a separate lazy control socket,
+so a blocked data-page read cannot hold its channel, although calls within each
+channel still serialize. `remote_page_restart` counts the one bounded retry
+after an immutable page session expires or is evicted. `remote_replay_eviction`
+counts completed lifecycle results removed by the entry or byte cap: eviction
+shortens replay availability and never authorizes automatic re-execution. These
+events expose a workload's shape; atune claims no remote latency or throughput
+threshold without controlled measurement.
+
 Whichever you pick, running trials write **heartbeats**. Failover requires the
 same owner/epoch/heartbeat observation to remain unchanged for one sweeper-local
 grace period, then atomically records one failed outcome and durable replacement
 intent when requeue is enabled. A renewal racing that commit leaves either the
 live owner intact or exactly one complete stale failure.
 
+The Journal's write shape is intentionally visible in its cost model. Every
+mutation stages the full current JSONL image and atomically replaces the
+canonical path. For a current image of `B` bytes, that mutation copies
+`O(B)` bytes; over `N` mutations the cumulative copied volume is
+`Σ O(B_i)`, potentially `O(N²)` as the image grows. `journal_bytes_staged` and
+`journal_canonical_size` report those sizes; they do not imply a throughput
+bound. Prefer SQLite for a long local-disk run, and retain Journal for the
+shared-filesystem case.
+
+Both Journal durability modes sync the complete staged image before its
+atomic rename. `Durability::Record` also requests a sync of the containing
+directory after publication where the platform supports it; `Durability::Os`
+leaves that directory metadata to filesystem policy. These calls describe the
+local requests, not proof of power-loss behavior for a particular filesystem or
+NFS export.
+
+`journal_lock_wait` reports the append-lock acquisition call after the
+process-local mutex has been acquired, including filesystem retries, as one
+terminal duration event. It does not measure time queued on that in-process
+mutex. A successful acquisition after a holder is `contended`; a terminal
+timeout is `failed`, even though it waited. It is not a per-retry count.
+
+The live-trial lease and stale-trial policy use different cadences. A system
+build renews each active Journal lifecycle lease every one second. Journal's default
+`heartbeat_interval_millis` is 30 seconds and only derives the 60-second
+stale-trial grace (twice that interval), unless `stale_after_millis` is set.
+The 30-second policy value does not slow the one-second durable renewals, and
+Journal persists each renewal without coalescing. With `P` live Journal trials,
+the configured cadence nominally adds `P` durable renewal mutations per second,
+each with the full-image staging shape above.
+
+`lease_renewal_latency` and `active_trial_leases` describe lifecycle trial
+leases. They do not instrument the journal append-lock sidecar renewer, whose
+filesystem lease is a separate mechanism.
+
+Read-only observers also pay a structural refresh cost. `StudyReader::refresh`
+and the `atune top` loop rebuild a full hydrated `StudySnapshot`, including
+trial history, requested side state, and pending finalizations, on each
+refresh. The observer then clones/orders trials, scans history, rebuilds
+immediate-mode geometry. If a consumer requests the snapshot's Pareto front,
+the `O(M·N²)` multi-objective comparison remains for `N` comparable trials and
+`M` objectives. `atune report` pays its full summary once; `atune top` pays the
+full summary on every refresh. A front view pays its comparison cost when
+requested. These are structural costs, not benchmarked throughput claims.
+
+Policy-aware growth replay consumes the policy map carried by that same
+snapshot. Exact snapshot backends enumerate every persisted policy slot in the
+read; a source-compatible `BestEffort` fallback cannot enumerate named state,
+so it can replay only names already known from the configured space or trial
+records and may miss a policy-only slot written concurrently. That is a
+completeness boundary, not a throughput claim.
+
+Hydration's batching claim has a deliberate boundary. Exact built-in backends
+(Memory, Journal, and SQLite) and remote over an exact built-in backend fulfill
+one `read_snapshot` call from one backend read epoch (remote may page that
+immutable result). A custom backend that relies on the source-compatible
+default is marked `BestEffort`:
+each pass makes one `sync` trial-list read, one `get_state` call for every
+concrete requested scope, one `list_outbox` call when its lifecycle capability
+is available, and one `get_trial` call for every listed outbox record. If a
+returned trial introduces a policy name absent from the immutable
+configuration, hydration makes at most one second pass with the discovered
+names. This is a bounded call shape, not a throughput guarantee; the marker
+still permits concurrent writes between those separate reads. `StudyReader::user_attrs()`
+is a separate `study_user_attrs` read, outside the snapshot epoch, so combining
+it with a snapshot can observe mixed-epoch metadata.
+
 [Resume and scale](../howto/resume-and-scale.md) is the recipe.
 
 ## Writing your own backend
 
-The storage seam is a trait with thirteen methods and a written contract, and
+The storage seam is a trait with twenty methods and a written contract, and
 the contract is not left as prose: a **conformance suite** ships behind a cargo
 feature, and running it against your backend produces one test per invariant, so
 a failure names the invariant you broke rather than saying that the suite
@@ -178,8 +263,8 @@ failed. It covers numbering under real thread contention, the transition matrix,
 immutability, the parameter-write gate, report ordering, state blobs and the
 synchronisation cursor.
 
-Two backends in this repository are themselves customers of it, and one of them
-runs the whole suite over TCP. [Extending: storage](../extending/storage.md)
+All four backends in this repository are themselves customers of it, and one of
+them runs the whole suite over TCP. [Extending: storage](../extending/storage.md)
 walks through it.
 
 ## Where to go next

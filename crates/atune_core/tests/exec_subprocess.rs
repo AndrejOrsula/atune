@@ -121,13 +121,32 @@ fn main() {
 const NO_ARGS: [&str; 0] = [];
 
 /// Compiles the helper child once and returns its path.
+///
+/// # Why the file names carry a process id
+///
+/// `CARGO_TARGET_TMPDIR` is a fixed path for this test target, so every run of
+/// this binary — including two started by *different* `cargo test` invocations
+/// against the same `target/` — resolves it identically. Without the pid, two
+/// such runs write one source file and point two `rustc` processes at one `-o`,
+/// and the loser dies with `compiling the test child failed` in whichever test
+/// happened to touch [`child_bin`] first. Nothing is wrong with the code under
+/// test when that happens, which is exactly what makes it expensive: the
+/// failing test name is arbitrary, and it reproduces only while another sweep
+/// is running.
+///
+/// This is not hypothetical, and it is not rare on a shared `target/`: four
+/// simultaneous runs of this binary failed 4 for 4, naming three different
+/// tests. Cargo serializes the test binaries *within* one invocation and
+/// promises nothing across invocations, so the isolation has to come from here.
 fn child_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let src = tmp.join("exec_child.rs");
+        let pid = std::process::id();
+        sweep_dead_children(&tmp, pid);
+        let src = tmp.join(format!("exec_child-{pid}.rs"));
         std::fs::write(&src, CHILD_SRC).expect("write the child source");
-        let bin = tmp.join(format!("exec_child{}", std::env::consts::EXE_SUFFIX));
+        let bin = tmp.join(format!("exec_child-{pid}{}", std::env::consts::EXE_SUFFIX));
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let status = Command::new(rustc)
             .arg("--edition=2021")
@@ -137,9 +156,46 @@ fn child_bin() -> PathBuf {
             .status()
             .expect("run rustc to build the test child (rustc must be on PATH)");
         assert!(status.success(), "compiling the test child failed");
+        // The source has done its job; only the binary is needed from here.
+        let _ = std::fs::remove_file(&src);
         bin
     })
     .clone()
+}
+
+/// Removes `exec_child-*` files left by runs that have since exited.
+///
+/// Naming the helper after the process is what stops two runs colliding, and
+/// its cost is that every run leaves a four-megabyte binary behind — unbounded
+/// growth in a directory nobody thinks to look in, which is a poor trade for
+/// fixing a race. Each run therefore tidies up after its dead predecessors: a
+/// pid with no live process cannot still be using its copy.
+///
+/// Best-effort throughout. A file that cannot be read or removed is skipped
+/// rather than failing a test run over housekeeping, and a live sibling's files
+/// are left strictly alone. On a system without `/proc` nothing is claimed dead,
+/// so the sweep does nothing rather than guess.
+fn sweep_dead_children(tmp: &Path, self_pid: u32) {
+    if !PathBuf::from("/proc").is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("exec_child-") else {
+            continue;
+        };
+        // `exec_child-1234` and `exec_child-1234.rs` both belong to pid 1234.
+        let Ok(pid) = rest.trim_end_matches(".rs").parse::<u32>() else {
+            continue;
+        };
+        if pid != self_pid && !PathBuf::from(format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A unique, freshly created directory under the test's temp dir.

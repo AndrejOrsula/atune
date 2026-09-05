@@ -2,7 +2,7 @@
 //!
 //! Both entry points need something to render with no file present — native so
 //! the app opens to a populated window, wasm because a browser has no filesystem
-//! — and the headless tests need fixed data. [`demo_studies`] builds two studies
+//! — and the headless tests need fixed data. [`demo_studies`] builds three studies
 //! **entirely from constants** (no RNG, no clock, no I/O), so it is byte-for-byte
 //! reproducible on every machine and every run:
 //!
@@ -19,17 +19,19 @@
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::seed_protocol::ReplicateResult;
 use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage::SnapshotConsistency;
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 
 use crate::data::StudyData;
 
-/// The two bundled demo studies: `[single-objective PBT, two-objective Pareto]`.
+/// The three bundled demo studies:
+/// `[single-objective PBT, two-objective Pareto, grown open range]`.
 ///
 /// Deterministic: two calls return equal [`StudyData`], which the app and the
 /// determinism test both rely on.
 pub(crate) fn demo_studies() -> Vec<StudyData> {
-    vec![pbt_demo(), pareto_demo()]
+    vec![pbt_demo(), pareto_demo(), growth_demo()]
 }
 
 // --------------------------------------------------------------------- PBT ---
@@ -105,10 +107,15 @@ fn pbt_demo() -> StudyData {
     let raw = atune::importance::param_importances(&view, 0).unwrap_or_default();
     let importances = atune::importance::normalized(&raw);
 
+    let findings = crate::findings::finding_lines(&view);
     StudyData {
         name: "demo · PBT (single-objective)".to_owned(),
+        source: "bundled demo data".to_owned(),
+        consistency: SnapshotConsistency::Atomic,
+        pending_finalizations: Vec::new(),
         view,
         importances,
+        findings,
     }
 }
 
@@ -208,10 +215,78 @@ fn pareto_demo() -> StudyData {
         trial.values = Some(vec![error, latency]);
         view.upsert(trial);
     }
+    let findings = crate::findings::finding_lines(&view);
     StudyData {
         name: "demo · error vs latency (two-objective)".to_owned(),
+        source: "bundled demo data".to_owned(),
+        consistency: SnapshotConsistency::Atomic,
+        pending_finalizations: Vec::new(),
         view,
         importances: Vec::new(),
+        findings,
+    }
+}
+
+// -------------------------------------------------------------- growth ---
+
+/// The trials of the open-range demo:
+/// `(number, x, recorded upper bound, loss)`.
+///
+/// The story the bounds-over-time view is for: the seed guessed `[0, 10]`,
+/// the study grew the upper bound `10 → 20 → 40 → 80` as the best trials
+/// crowded it, and the optimum near `x = 60` only became reachable after the
+/// third move. Each trial records the range it was actually drawn from,
+/// exactly as a live open study would (`docs/concepts/search-spaces.md`,
+/// *Open search spaces*).
+const GROWTH_TRIALS: &[(u64, f64, f64, f64)] = &[
+    (0, 2.0, 10.0, 3.36),
+    (1, 9.6, 10.0, 2.54),
+    (2, 9.9, 10.0, 2.51),
+    (3, 9.2, 10.0, 2.58),
+    (4, 18.4, 20.0, 1.73),
+    (5, 19.7, 20.0, 1.62),
+    (6, 12.5, 20.0, 2.26),
+    (7, 19.9, 20.0, 1.61),
+    (8, 38.6, 40.0, 0.46),
+    (9, 39.8, 40.0, 0.41),
+    (10, 31.0, 40.0, 0.84),
+    (11, 39.5, 40.0, 0.42),
+    (12, 61.3, 80.0, 0.02),
+    (13, 58.9, 80.0, 0.01),
+    (14, 72.4, 80.0, 0.15),
+    (15, 60.2, 80.0, 0.00),
+];
+
+/// A single-parameter study whose recorded ranges widen mid-run — the demo
+/// for the bounds-over-time view (and an honest slice/history subject too).
+fn growth_demo() -> StudyData {
+    let study = StudyId::new(2);
+    let mut view = StudyView::new(study, vec![Direction::Minimize], None);
+    for &(number, x, high, loss) in GROWTH_TRIALS {
+        let mut trial = base_trial(study, number, None);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![loss]);
+        trial.params.insert("x", ParamValue::F64(x));
+        trial.distributions.insert(
+            "x".to_owned(),
+            Distribution::Float {
+                low: 0.0,
+                high,
+                log: false,
+                step: None,
+            },
+        );
+        view.upsert(trial);
+    }
+    let findings = crate::findings::finding_lines(&view);
+    StudyData {
+        name: "demo · open range (grown 10 → 80)".to_owned(),
+        source: "bundled demo data".to_owned(),
+        consistency: SnapshotConsistency::Atomic,
+        pending_finalizations: Vec::new(),
+        view,
+        importances: Vec::new(),
+        findings,
     }
 }
 
@@ -239,9 +314,9 @@ mod tests {
     }
 
     #[test]
-    fn the_two_studies_have_the_expected_shape() {
+    fn the_bundled_studies_have_the_expected_shape() {
         let studies = demo_studies();
-        assert_eq!(studies.len(), 2);
+        assert_eq!(studies.len(), 3);
 
         // Single-objective PBT study: completed + running trials, a fork tree.
         let pbt = &studies[0];
@@ -261,6 +336,24 @@ mod tests {
             pareto.view.pareto_front().len(),
             5,
             "five non-dominated trials"
+        );
+
+        // The open-range study: recorded upper bounds actually widen, so the
+        // bounds-over-time view has something true to draw.
+        let grown = &studies[2];
+        let highs: Vec<f64> = grown
+            .view
+            .completed()
+            .filter_map(|t| match t.distributions.get("x") {
+                Some(atune_core::space::Distribution::Float { high, .. }) => Some(*high),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(highs.len(), super::GROWTH_TRIALS.len());
+        assert_eq!(highs.iter().copied().fold(f64::NAN, f64::max), 80.0);
+        assert!(
+            highs.first() == Some(&10.0),
+            "the seed ceiling opens the strip"
         );
     }
 

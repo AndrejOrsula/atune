@@ -12,6 +12,10 @@
 //! Do not depend on this crate directly. The generated code names the `atune`
 //! facade (`::atune::…`), which re-exports both the [`Space`] trait and this
 //! derive, so a crate using `#[derive(Space)]` must have `atune` in scope.
+//! If it is in scope under another name — a dependency renamed in `Cargo.toml`,
+//! `tuner = { package = "atune" }` — say so once on the struct:
+//! `#[space(crate = ::tuner)]`. That is the only `#[space(...)]` key a struct
+//! takes; every key in the table below belongs on a field.
 //!
 //! [`Space`]: https://docs.rs/atune/latest/atune/trait.Space.html
 //!
@@ -110,6 +114,7 @@ pub fn derive_space(input: TokenStream) -> TokenStream {
 /// Expands the derive, or returns a spanned error to be rendered as
 /// [`compile_error!`].
 fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let krate = crate_path(input)?;
     let fields = named_fields(input)?;
     let plans = fields
         .iter()
@@ -122,6 +127,21 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let declares = plans.iter().filter_map(FieldPlan::declare);
     let decodes = plans.iter().map(FieldPlan::decode);
     let encodes = plans.iter().filter_map(FieldPlan::encode);
+    let policies: Vec<TokenStream2> = plans.iter().filter_map(FieldPlan::policy_insert).collect();
+    // `policy()` is generated only when a field opts in, so a derive without
+    // `open`/`around` expands to exactly the tokens it always has and takes
+    // the trait's empty default.
+    let policy_fn = if policies.is_empty() {
+        TokenStream2::new()
+    } else {
+        quote! {
+            fn policy() -> __atune::Result<__atune::space::SpacePolicy> {
+                let mut __policy = __atune::space::SpacePolicy::new();
+                #( #policies )*
+                ::core::result::Result::Ok(__policy)
+            }
+        }
+    };
 
     let default_binding = if plans.iter().any(FieldPlan::needs_struct_default) {
         quote! { let __default = <Self as ::core::default::Default>::default(); }
@@ -129,36 +149,84 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         TokenStream2::new()
     };
 
+    // Every generated path goes through the `__atune` alias bound right here,
+    // so the facade is named in exactly ONE place. The wrapping `const _` is
+    // what makes that legal without leaking the alias into the caller's module:
+    // an `impl` inside a const item is a normal item, and the `use` dies with
+    // the block.
     Ok(quote! {
-        #[automatically_derived]
-        #[allow(
-            unused_qualifications,
-            clippy::used_underscore_binding,
-            clippy::cast_possible_truncation,
-            clippy::unnecessary_wraps,
-            clippy::too_many_lines,
-        )]
-        impl #impl_generics ::atune::space::Space for #ident #ty_generics #where_clause {
-            fn schema() -> ::atune::Result<::atune::space::SpaceSchema> {
-                let mut __schema = ::atune::space::SpaceSchema::empty();
-                #( #declares )*
-                ::core::result::Result::Ok(__schema)
-            }
+        const _: () = {
+            use #krate as __atune;
 
-            fn decode(__assignment: &::atune::space::Assignment) -> ::atune::Result<Self> {
-                #default_binding
-                ::core::result::Result::Ok(Self {
-                    #( #decodes )*
-                })
-            }
+            #[automatically_derived]
+            #[allow(
+                unused_qualifications,
+                clippy::used_underscore_binding,
+                clippy::cast_possible_truncation,
+                clippy::unnecessary_wraps,
+                clippy::too_many_lines,
+            )]
+            impl #impl_generics __atune::space::Space for #ident #ty_generics #where_clause {
+                fn schema() -> __atune::Result<__atune::space::SpaceSchema> {
+                    let mut __schema = __atune::space::SpaceSchema::empty();
+                    #( #declares )*
+                    ::core::result::Result::Ok(__schema)
+                }
 
-            fn encode(&self) -> ::atune::space::Assignment {
-                let mut __params = ::atune::space::Assignment::new();
-                #( #encodes )*
-                __params
+                fn decode(__assignment: &__atune::space::Assignment) -> __atune::Result<Self> {
+                    #default_binding
+                    ::core::result::Result::Ok(Self {
+                        #( #decodes )*
+                    })
+                }
+
+                fn encode(&self) -> __atune::space::Assignment {
+                    let mut __params = __atune::space::Assignment::new();
+                    #( #encodes )*
+                    __params
+                }
+
+                #policy_fn
             }
-        }
+        };
     })
+}
+
+/// The path the generated code reaches the facade through.
+///
+/// Defaults to `::atune`, which is right for every ordinary user: the facade
+/// re-exports both this derive and the `Space` trait it implements.
+///
+/// `#[space(crate = some::path)]` on the **struct** overrides it, for the two
+/// situations where `::atune` is not a name that resolves — a dependency renamed
+/// in `Cargo.toml` (`tuner = { package = "atune" }`), and code generated inside
+/// the facade's own tree. Without the escape hatch the derive is simply
+/// unusable in both, with a "failed to resolve: use of unresolved crate
+/// `atune`" that names a crate the user never wrote.
+fn crate_path(input: &DeriveInput) -> syn::Result<syn::Path> {
+    let mut path: Option<syn::Path> = None;
+    for attr in &input.attrs {
+        if !attr.path().is_ident("space") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("crate") {
+                // Deliberately narrow: a *container* `#[space(...)]` has exactly
+                // one key. Naming the field-level keys here would suggest they
+                // do something on a struct, and they do not.
+                return Err(meta.error(
+                    "the only `#[space(...)]` key on a struct is `crate` (every other key \
+                     belongs on a field)",
+                ));
+            }
+            if path.is_some() {
+                return Err(meta.error("`#[space(crate = ...)]` is given more than once"));
+            }
+            path = Some(meta.value()?.parse()?);
+            Ok(())
+        })?;
+    }
+    Ok(path.unwrap_or_else(|| syn::parse_quote!(::atune)))
 }
 
 /// Extracts the named fields of a struct, or errors for every other shape.
@@ -236,6 +304,32 @@ enum PlanKind {
     },
     /// A field excluded from the schema.
     Fixed(FixedSource),
+    /// A float field declared by centre and spread: the
+    /// seed distribution is *computed* by [`Open::around`] at schema time,
+    /// so the derive stores the ingredients rather than bounds.
+    Around { is_f32: bool },
+}
+
+/// A field's growth declaration (`open` / `around` / `limit`), carried
+/// beside its [`PlanKind`] because openness never changes how a value is
+/// decoded or encoded — only what `policy()` reports and how `schema()`
+/// seeds an `around` field.
+struct Openness {
+    sides: SidesSpec,
+    limit: (Option<Expr>, Option<Expr>),
+    around: Option<AroundPlan>,
+}
+
+/// The `around = centre` ingredients.
+struct AroundPlan {
+    center: Expr,
+    spread: SpreadPlan,
+}
+
+/// Exactly one of `times = …` / `plus = …`.
+enum SpreadPlan {
+    Times(Expr),
+    Plus(Expr),
 }
 
 /// One field's fully-resolved plan.
@@ -243,6 +337,7 @@ struct FieldPlan {
     ident: syn::Ident,
     name: String,
     kind: PlanKind,
+    openness: Option<Openness>,
 }
 
 impl FieldPlan {
@@ -254,7 +349,7 @@ impl FieldPlan {
                 "#[derive(Space)] supports only named fields",
             ));
         };
-        let raw = RawSpace::parse(field)?;
+        let mut raw = RawSpace::parse(field)?;
         if !raw.present {
             return Err(syn::Error::new_spanned(
                 &ident,
@@ -263,9 +358,48 @@ impl FieldPlan {
                 ),
             ));
         }
-        let kind = resolve_kind(&ident, &field.ty, raw)?;
+        let openness = resolve_openness(&ident, &field.ty, &mut raw)?;
+        let kind = if let Some(Openness {
+            around: Some(_), ..
+        }) = &openness
+        {
+            match TyKind::classify(&field.ty) {
+                TyKind::Float { is_f32 } => PlanKind::Around { is_f32 },
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        &ident,
+                        "`around` declares a continuous float seed; use `range = low..=high` with `open` for an integer field",
+                    ));
+                }
+            }
+        } else {
+            resolve_kind(&ident, &field.ty, raw)?
+        };
+        if openness.is_some()
+            && matches!(
+                kind,
+                PlanKind::Bool | PlanKind::Cat { .. } | PlanKind::Fixed(_)
+            )
+        {
+            return Err(syn::Error::new_spanned(
+                &ident,
+                match kind {
+                    PlanKind::Fixed(_) => {
+                        "`open` cannot be combined with `fixed`: a fixed field is not sampled at all"
+                    }
+                    _ => {
+                        "`open` is not valid on a `bool` or `choices` field: a categorical cannot grow (adding a choice is a different parameter)"
+                    }
+                },
+            ));
+        }
         let name = ident.to_string();
-        Ok(Self { ident, name, kind })
+        Ok(Self {
+            ident,
+            name,
+            kind,
+            openness,
+        })
     }
 
     /// `true` if `decode` must materialize the struct's [`Default`].
@@ -277,6 +411,27 @@ impl FieldPlan {
     /// field.
     fn declare(&self) -> Option<TokenStream2> {
         let name = &self.name;
+        let Some(dist) = self.dist_tokens() else {
+            // `Fixed` declares nothing; `Around` declares the seed its own
+            // `Open` computes, so schema and policy cannot drift.
+            if !matches!(self.kind, PlanKind::Around { .. }) {
+                return None;
+            }
+            let open = self.open_tokens()?;
+            return Some(quote! {
+                {
+                    let __open = #open;
+                    __schema.declare(#name, __open.seed().clone())?;
+                }
+            });
+        };
+        Some(quote! { __schema.declare(#name, #dist)?; })
+    }
+
+    /// The `Distribution` constructor tokens for a range/choices/bool field —
+    /// `None` for `Fixed` (no declaration) and `Around` (seed computed by
+    /// [`Open::around`], see `declare`).
+    fn dist_tokens(&self) -> Option<TokenStream2> {
         let dist = match &self.kind {
             PlanKind::Float {
                 low,
@@ -289,7 +444,7 @@ impl FieldPlan {
                     || quote! { ::core::option::Option::None },
                     |step| quote! { ::core::option::Option::Some(#step) },
                 );
-                quote! { ::atune::space::Distribution::new_float(#low, #high, #log, #step)? }
+                quote! { __atune::space::Distribution::new_float(#low, #high, #log, #step)? }
             }
             PlanKind::Int {
                 low,
@@ -301,15 +456,58 @@ impl FieldPlan {
                 let step = step
                     .as_ref()
                     .map_or_else(|| quote! { 1i64 }, |step| quote! { #step });
-                quote! { ::atune::space::Distribution::new_int(#low, #high, #log, #step)? }
+                quote! { __atune::space::Distribution::new_int(#low, #high, #log, #step)? }
             }
-            PlanKind::Bool => quote! { ::atune::space::Distribution::boolean() },
+            PlanKind::Bool => quote! { __atune::space::Distribution::boolean() },
             PlanKind::Cat { labels, .. } => {
-                quote! { ::atune::space::Distribution::cat_labels([#(#labels),*])? }
+                quote! { __atune::space::Distribution::cat_labels([#(#labels),*])? }
             }
-            PlanKind::Fixed(_) => return None,
+            PlanKind::Fixed(_) | PlanKind::Around { .. } => return None,
         };
-        Some(quote! { __schema.declare(#name, #dist)?; })
+        Some(dist)
+    }
+
+    /// The `Open` builder expression for this field, or `None` when it is
+    /// closed — shared by `schema()`'s `around` seeding and `policy()`.
+    fn open_tokens(&self) -> Option<TokenStream2> {
+        let openness = self.openness.as_ref()?;
+        let base = if let Some(AroundPlan { center, spread }) = &openness.around {
+            let spread = match spread {
+                SpreadPlan::Times(times) => quote! { __atune::space::Spread::Times(#times) },
+                SpreadPlan::Plus(plus) => quote! { __atune::space::Spread::Plus(#plus) },
+            };
+            quote! { __atune::space::Open::around(#center, #spread) }
+        } else {
+            let dist = self.dist_tokens()?;
+            quote! { __atune::space::Open::new(#dist) }
+        };
+        let sides = match openness.sides {
+            SidesSpec::Up => quote! { .up() },
+            SidesSpec::Down => quote! { .down() },
+            SidesSpec::Both => TokenStream2::new(),
+        };
+        let low = openness
+            .limit
+            .0
+            .as_ref()
+            .map_or_else(TokenStream2::new, |low| {
+                quote! { .limit(#low..) }
+            });
+        let high = openness
+            .limit
+            .1
+            .as_ref()
+            .map_or_else(TokenStream2::new, |high| quote! { .limit(..=#high) });
+        Some(quote! { #base #sides #low #high })
+    }
+
+    /// The `policy()` statement declaring this field open, or `None` for a
+    /// closed field.
+    fn policy_insert(&self) -> Option<TokenStream2> {
+        self.openness.as_ref()?;
+        let name = &self.name;
+        let open = self.open_tokens()?;
+        Some(quote! { __policy = __policy.insert(#name, #open)?; })
     }
 
     /// The `decode` field initializer (`ident: <expr>,`).
@@ -317,20 +515,20 @@ impl FieldPlan {
         let ident = &self.ident;
         let name = &self.name;
         let value = match &self.kind {
-            PlanKind::Float { is_f32: false, .. } => {
+            PlanKind::Float { is_f32: false, .. } | PlanKind::Around { is_f32: false } => {
                 let body = quote! {
-                    ::atune::space::ParamValue::F64(__x) => __x,
+                    __atune::space::ParamValue::F64(__x) => __x,
                 };
                 decode_match(name, "float", &body)
             }
-            PlanKind::Float { is_f32: true, .. } => {
+            PlanKind::Float { is_f32: true, .. } | PlanKind::Around { is_f32: true } => {
                 let body = quote! {
-                    ::atune::space::ParamValue::F64(__x) => {
+                    __atune::space::ParamValue::F64(__x) => {
                         let __narrowed = __x as f32;
                         if __x.is_finite() && __narrowed.is_finite() {
                             __narrowed
                         } else {
-                            return ::core::result::Result::Err(::atune::Error::OutOfRange {
+                            return ::core::result::Result::Err(__atune::Error::OutOfRange {
                                 param: ::std::string::String::from(#name),
                                 detail: ::std::format!("{} is out of range for `f32`", __x),
                             });
@@ -344,15 +542,15 @@ impl FieldPlan {
                 ..
             } => {
                 let body = quote! {
-                    ::atune::space::ParamValue::I64(__x) => __x,
+                    __atune::space::ParamValue::I64(__x) => __x,
                 };
                 decode_match(name, "integer", &body)
             }
             PlanKind::Int { ty, .. } => {
                 let ty_str = quote!(#ty).to_string();
                 let body = quote! {
-                    ::atune::space::ParamValue::I64(__x) => <#ty as ::core::convert::TryFrom<i64>>::try_from(__x)
-                        .map_err(|_| ::atune::Error::OutOfRange {
+                    __atune::space::ParamValue::I64(__x) => <#ty as ::core::convert::TryFrom<i64>>::try_from(__x)
+                        .map_err(|_| __atune::Error::OutOfRange {
                             param: ::std::string::String::from(#name),
                             detail: ::std::format!("{} is out of range for `{}`", __x, #ty_str),
                         })?,
@@ -361,7 +559,7 @@ impl FieldPlan {
             }
             PlanKind::Bool => {
                 let body = quote! {
-                    ::atune::space::ParamValue::Bool(__x) => __x,
+                    __atune::space::ParamValue::Bool(__x) => __x,
                 };
                 decode_match(name, "boolean", &body)
             }
@@ -372,9 +570,9 @@ impl FieldPlan {
                     quote! { #index => #value, }
                 });
                 let cat = quote! {
-                    ::atune::space::ParamValue::Cat(__idx) => match __idx {
+                    __atune::space::ParamValue::Cat(__idx) => match __idx {
                         #( #arms )*
-                        __bad => return ::core::result::Result::Err(::atune::Error::OutOfRange {
+                        __bad => return ::core::result::Result::Err(__atune::Error::OutOfRange {
                             param: ::std::string::String::from(#name),
                             detail: ::std::format!("choice index {} is out of range 0..{}", __bad, #count),
                         }),
@@ -398,35 +596,35 @@ impl FieldPlan {
         let ident = &self.ident;
         let name = &self.name;
         let insert = match &self.kind {
-            PlanKind::Float { is_f32: false, .. } => {
-                quote! { ::atune::space::ParamValue::F64(self.#ident) }
+            PlanKind::Float { is_f32: false, .. } | PlanKind::Around { is_f32: false } => {
+                quote! { __atune::space::ParamValue::F64(self.#ident) }
             }
-            PlanKind::Float { is_f32: true, .. } => {
-                quote! { ::atune::space::ParamValue::F64(::core::convert::From::from(self.#ident)) }
+            PlanKind::Float { is_f32: true, .. } | PlanKind::Around { is_f32: true } => {
+                quote! { __atune::space::ParamValue::F64(::core::convert::From::from(self.#ident)) }
             }
             PlanKind::Int {
                 conv: IntConv::Identity,
                 ..
-            } => quote! { ::atune::space::ParamValue::I64(self.#ident) },
+            } => quote! { __atune::space::ParamValue::I64(self.#ident) },
             PlanKind::Int {
                 conv: IntConv::Widening,
                 ..
             } => {
-                quote! { ::atune::space::ParamValue::I64(::core::convert::From::from(self.#ident)) }
+                quote! { __atune::space::ParamValue::I64(::core::convert::From::from(self.#ident)) }
             }
             PlanKind::Int {
                 conv: IntConv::Checked,
                 ty,
                 ..
             } => quote! {
-                ::atune::space::ParamValue::I64(
+                __atune::space::ParamValue::I64(
                     <i64 as ::core::convert::TryFrom<#ty>>::try_from(self.#ident).unwrap_or(i64::MAX)
                 )
             },
-            PlanKind::Bool => quote! { ::atune::space::ParamValue::Bool(self.#ident) },
+            PlanKind::Bool => quote! { __atune::space::ParamValue::Bool(self.#ident) },
             PlanKind::Cat { values, .. } => {
                 let index = cat_encode_index(ident, values);
-                quote! { ::atune::space::ParamValue::Cat(#index) }
+                quote! { __atune::space::ParamValue::Cat(#index) }
             }
             PlanKind::Fixed(_) => return None,
         };
@@ -441,14 +639,14 @@ fn decode_match(name: &str, kind: &str, value_arm: &TokenStream2) -> TokenStream
         {
             let __value = match __assignment.get(#name) {
                 ::core::option::Option::Some(__found) => __found,
-                ::core::option::Option::None => return ::core::result::Result::Err(::atune::Error::OutOfRange {
+                ::core::option::Option::None => return ::core::result::Result::Err(__atune::Error::OutOfRange {
                     param: ::std::string::String::from(#name),
                     detail: ::std::string::String::from("not present in the assignment"),
                 }),
             };
             match *__value {
                 #value_arm
-                __other => return ::core::result::Result::Err(::atune::Error::OutOfRange {
+                __other => return ::core::result::Result::Err(__atune::Error::OutOfRange {
                     param: ::std::string::String::from(#name),
                     detail: ::std::format!(#expected, __other),
                 }),
@@ -476,6 +674,7 @@ fn cat_encode_index(ident: &syn::Ident, values: &[Expr]) -> TokenStream2 {
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     reason = "tests may panic on an invalid expansion"
 )]
 mod tests {
@@ -495,6 +694,237 @@ mod tests {
         assert!(generated.contains("is_finite"));
         assert!(generated.contains("OutOfRange"));
     }
+
+    /// The message a rejected struct produces, as the user would read it.
+    fn rejection(input: &syn::DeriveInput) -> String {
+        expand(input)
+            .expect_err("this struct must not expand")
+            .to_string()
+    }
+
+    #[test]
+    fn the_facade_is_named_once_and_reached_through_an_alias() {
+        // The property that makes the escape hatch below a one-line change
+        // rather than a rewrite: the generated body says `__atune`, and the
+        // single `use` at the top is what binds it.
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space(range = 0.0..=1.0)]
+                value: f64,
+            }
+        };
+        let generated = expand(&input).unwrap().to_string();
+        assert_eq!(
+            generated.matches(":: atune").count(),
+            1,
+            "exactly one mention of the facade, in the alias: {generated}"
+        );
+        assert!(
+            generated.contains("use :: atune as __atune"),
+            "and it is the alias binding: {generated}"
+        );
+    }
+
+    #[test]
+    fn a_renamed_dependency_is_reachable_through_the_crate_attribute() {
+        // `tuner = { package = "atune" }` in a downstream `Cargo.toml` makes
+        // `::atune` a name that does not resolve, and the derive has no way to
+        // learn the new one on its own.
+        let input: syn::DeriveInput = parse_quote! {
+            #[space(crate = ::tuner)]
+            struct Config {
+                #[space(range = 0.0..=1.0)]
+                value: f64,
+            }
+        };
+        let generated = expand(&input).unwrap().to_string();
+        assert!(
+            generated.contains("use :: tuner as __atune"),
+            "the override is what the alias binds: {generated}"
+        );
+        assert!(
+            !generated.contains(":: atune ::"),
+            "and nothing still reaches the default path: {generated}"
+        );
+    }
+
+    #[test]
+    fn a_container_attribute_other_than_crate_is_refused_by_name() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[space(range = 0.0..=1.0)]
+            struct Config {
+                #[space(range = 0.0..=1.0)]
+                value: f64,
+            }
+        };
+        assert!(
+            rejection(&input).contains("the only `#[space(...)]` key on a struct is `crate`"),
+            "a field key on the struct says so rather than being ignored: {}",
+            rejection(&input)
+        );
+    }
+
+    // The messages below are a public surface: they are what a user sees when
+    // the derive rejects their struct, and nothing else in the tree compiles a
+    // rejected struct to check them. Pinned by text, so rewording one is a
+    // deliberate edit rather than a silent change to the worst moment of using
+    // this macro.
+
+    #[test]
+    fn a_non_struct_shape_is_rejected_with_the_way_out_named() {
+        // Each shape gets its own way out rather than one generic refusal, and
+        // that is the part worth keeping: a user who wrote an enum wants to be
+        // told about `choices`, not about named-field structs in the abstract.
+        let enum_input: syn::DeriveInput = parse_quote! {
+            enum Config { A, B }
+        };
+        assert!(
+            rejection(&enum_input).contains("`#[space(choices = [...])]`"),
+            "an enum is pointed at the attribute that does accept it: {}",
+            rejection(&enum_input)
+        );
+        let tuple_input: syn::DeriveInput = parse_quote! {
+            struct Config(#[space(range = 0.0..=1.0)] f64);
+        };
+        assert!(
+            rejection(&tuple_input).contains("named"),
+            "a tuple struct is told fields must be named: {}",
+            rejection(&tuple_input)
+        );
+    }
+
+    #[test]
+    fn a_field_with_no_attribute_is_rejected_rather_than_dropped() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space(range = 0.0..=1.0)]
+                tuned: f64,
+                forgotten: f64,
+            }
+        };
+        let message = rejection(&input);
+        assert!(
+            message.contains("#[space"),
+            "the message names the attribute that is missing: {message}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_lists_the_keys_that_exist() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space(foo = 1)]
+                value: f64,
+            }
+        };
+        let message = rejection(&input);
+        for key in [
+            "range", "log", "step", "choices", "fixed", "open", "limit", "around", "times", "plus",
+        ] {
+            assert!(
+                message.contains(key),
+                "the message offers `{key}` instead of only refusing: {message}"
+            );
+        }
+    }
+
+    /// the rejected combinations, each with a spanned `compile_error!` —
+    /// the four the draft named and the four an implementer would not think
+    /// to add, plus the `around` family's own arity rules. The one *legal*
+    /// combination the table warns against over-restricting (`open` with
+    /// `step`) is asserted at the end.
+    #[test]
+    fn the_open_family_rejections_each_name_their_reason() {
+        let cases: [(syn::DeriveInput, &str); 10] = [
+            (
+                parse_quote! { struct C { #[space(open)] flag: bool, } },
+                "cannot grow",
+            ),
+            (
+                parse_quote! { struct C { #[space(choices = ["a", "b"], open)] pick: String, } },
+                "cannot grow",
+            ),
+            (
+                parse_quote! { struct C { #[space(fixed, open)] pinned: f64, } },
+                "`fixed`",
+            ),
+            (
+                parse_quote! { struct C { #[space(around = 3e-4, range = 1e-5..=1e-2, times = 10.0)] lr: f64, } },
+                "two ways of saying the same seed",
+            ),
+            (
+                parse_quote! { struct C { #[space(range = 1e-5..=1e-2, open = up, limit = 1e-8..)] lr: f64, } },
+                "contradicts `open = up`",
+            ),
+            (
+                parse_quote! { struct C { #[space(range = 1e-5..=1e-2, limit = ..=1.0)] lr: f64, } },
+                "`limit` without `open`",
+            ),
+            (
+                parse_quote! { struct C { #[space(around = 3e-4, times = 10.0, log)] lr: f64, } },
+                "already implies",
+            ),
+            (
+                parse_quote! { struct C { #[space(around = 3e-4, times = 10.0, step = 0.1)] lr: f64, } },
+                "`step` cannot be combined",
+            ),
+            (
+                parse_quote! { struct C { #[space(around = 3e-4)] lr: f64, } },
+                "needs its spread",
+            ),
+            (
+                parse_quote! { struct C { #[space(range = 1..=512, times = 2.0)] width: i64, } },
+                "`around`'s spread",
+            ),
+        ];
+        for (input, expected) in cases {
+            let message = rejection(&input);
+            assert!(
+                message.contains(expected),
+                "expected the rejection to mention `{expected}`, got: {message}"
+            );
+        }
+
+        // Legal: an open *stepped* range — handles stepped growth, so
+        // the derive must not over-restrict it by symmetry with `around`.
+        let stepped_open: syn::DeriveInput = parse_quote! {
+            struct C {
+                #[space(range = 0.0..=1.0, step = 0.25, open = up)]
+                q: f64,
+            }
+        };
+        expand(&stepped_open).expect("an open stepped range is legal");
+    }
+
+    #[test]
+    fn an_exclusive_range_is_rejected_with_the_inclusive_form_shown() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space(range = 0.0..1.0)]
+                value: f64,
+            }
+        };
+        assert!(
+            rejection(&input).contains("low..=high"),
+            "the message shows the form to write: {}",
+            rejection(&input)
+        );
+    }
+
+    #[test]
+    fn the_name_value_spelling_of_the_attribute_is_corrected() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space = 1]
+                value: f64,
+            }
+        };
+        assert!(
+            rejection(&input).contains("use `#[space(...)]`, not `#[space = ...]`"),
+            "{}",
+            rejection(&input)
+        );
+    }
 }
 
 /// The raw, unvalidated contents of a field's `#[space(...)]` attributes.
@@ -506,6 +936,20 @@ struct RawSpace {
     step: Option<Expr>,
     choices: Option<Vec<Expr>>,
     fixed: Option<FixedSource>,
+    open: Option<SidesSpec>,
+    limit: Option<(Option<Expr>, Option<Expr>)>,
+    around: Option<Expr>,
+    times: Option<Expr>,
+    plus: Option<Expr>,
+}
+
+/// Which side(s) an `open` attribute names — `open` bare is both, `open = up`
+/// / `open = down` one side, mirroring the DSL.
+#[derive(Clone, Copy)]
+enum SidesSpec {
+    Up,
+    Down,
+    Both,
 }
 
 impl RawSpace {
@@ -554,12 +998,73 @@ impl RawSpace {
                 FixedSource::StructDefault
             });
             Ok(())
+        } else if meta.path.is_ident("open") {
+            // Bare `open` means both sides — the same peek `fixed` uses for
+            // its own bare-versus-`= value` split.
+            self.open = Some(if meta.input.peek(syn::Token![=]) {
+                let side: syn::Ident = meta.value()?.parse()?;
+                match side.to_string().as_str() {
+                    "up" => SidesSpec::Up,
+                    "down" => SidesSpec::Down,
+                    other => {
+                        return Err(syn::Error::new_spanned(
+                            side,
+                            format!(
+                                "`open = {other}` is not a side: write `open`, `open = up`, or `open = down`"
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                SidesSpec::Both
+            });
+            Ok(())
+        } else if meta.path.is_ident("limit") {
+            let range: ExprRange = meta.value()?.parse()?;
+            self.limit = Some(limit_bounds(&range)?);
+            Ok(())
+        } else if meta.path.is_ident("around") {
+            self.around = Some(meta.value()?.parse()?);
+            Ok(())
+        } else if meta.path.is_ident("times") {
+            self.times = Some(meta.value()?.parse()?);
+            Ok(())
+        } else if meta.path.is_ident("plus") {
+            self.plus = Some(meta.value()?.parse()?);
+            Ok(())
         } else {
             Err(meta.error(
-                "unknown `#[space(...)]` key (expected `range`, `log`, `step`, `choices`, or `fixed`)",
+                "unknown `#[space(...)]` key (expected `range`, `log`, `step`, `choices`, `fixed`, `open`, `limit`, `around`, `times`, or `plus`)",
             ))
         }
     }
+}
+
+/// Extracts the bounds of a `limit = ...` attribute — **deliberately not**
+/// [`range_bounds`]: a limit is meaningfully half-bounded (`limit = ..=1.0`
+/// caps one side), which `range_bounds` refuses by design, so the obvious
+/// reuse would reject the flagship spelling. Inclusive limits only:
+/// a ceiling that cannot be reached is not what anyone means by a limit
+fn limit_bounds(range: &ExprRange) -> syn::Result<(Option<Expr>, Option<Expr>)> {
+    // An upper bound must be attainable, so it is spelled `..=high` — but a
+    // lower-only limit has no end to be inclusive *of*, and its only Rust
+    // spelling (`low..`) parses as half-open. Require `..=` exactly when an
+    // end exists.
+    if range.end.is_some() && !matches!(range.limits, RangeLimits::Closed(_)) {
+        return Err(syn::Error::new_spanned(
+            range,
+            "a `#[space(limit = ...)]` upper bound must be inclusive: write `..=high` or `low..=high`",
+        ));
+    }
+    let low = range.start.as_deref().cloned();
+    let high = range.end.as_deref().cloned();
+    if low.is_none() && high.is_none() {
+        return Err(syn::Error::new_spanned(
+            range,
+            "`limit` needs at least one bound: `low..`, `..=high`, or `low..=high`",
+        ));
+    }
+    Ok((low, high))
 }
 
 /// Extracts the inclusive bounds of a `range = low..=high` attribute.
@@ -577,6 +1082,115 @@ fn range_bounds(range: &ExprRange) -> syn::Result<(Expr, Expr)> {
         syn::Error::new_spanned(range, "`range` needs an upper bound: `low..=high`")
     })?;
     Ok((low, high))
+}
+
+/// Resolves a field's growth declaration, consuming the openness keys out of
+/// `raw` — the eight rejected combinations, at compile time with a span.
+fn resolve_openness(
+    ident: &syn::Ident,
+    _ty: &Type,
+    raw: &mut RawSpace,
+) -> syn::Result<Option<Openness>> {
+    let open = raw.open.take();
+    let limit = raw.limit.take();
+    let around = raw.around.take();
+    let times = raw.times.take();
+    let plus = raw.plus.take();
+
+    if around.is_none() {
+        if let Some(spread) = times.as_ref().or(plus.as_ref()) {
+            return Err(syn::Error::new_spanned(
+                spread,
+                "`times`/`plus` are `around`'s spread: write `around = centre` beside it",
+            ));
+        }
+        if open.is_none() {
+            if limit.is_some() {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    "`limit` without `open` silently does nothing: a limit is only meaningful on a growing side",
+                ));
+            }
+            return Ok(None);
+        }
+        let sides = open.unwrap_or(SidesSpec::Both);
+        let limit = limit.unwrap_or((None, None));
+        reject_limit_on_a_closed_side(ident, sides, &limit)?;
+        return Ok(Some(Openness {
+            sides,
+            limit,
+            around: None,
+        }));
+    }
+
+    // The `around` family.
+    let Some(center) = around else {
+        return Ok(None);
+    };
+    if raw.range.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`around` cannot be combined with `range`: they are two ways of saying the same seed",
+        ));
+    }
+    if raw.log {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`around` cannot be combined with `log`: `around … times` already implies a log seed, and `around … plus` a linear one",
+        ));
+    }
+    if raw.step.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`around` builds its own continuous seed from the centre and spread; `step` cannot be combined with it",
+        ));
+    }
+    let spread = match (times, plus) {
+        (Some(times), None) => SpreadPlan::Times(times),
+        (None, Some(plus)) => SpreadPlan::Plus(plus),
+        (Some(_), Some(_)) => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`around` takes exactly one spread: `times = f` (multiplicative) or `plus = d` (additive), not both",
+            ));
+        }
+        (None, None) => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`around` needs its spread: add `times = f` (multiplicative) or `plus = d` (additive)",
+            ));
+        }
+    };
+    let sides = open.unwrap_or(SidesSpec::Both);
+    let limit = limit.unwrap_or((None, None));
+    reject_limit_on_a_closed_side(ident, sides, &limit)?;
+    Ok(Some(Openness {
+        sides,
+        limit,
+        around: Some(AroundPlan { center, spread }),
+    }))
+}
+
+/// the side rule at compile time: a limit on a side `sides` never lets
+/// move is refused with a span rather than at the first run.
+fn reject_limit_on_a_closed_side(
+    ident: &syn::Ident,
+    sides: SidesSpec,
+    limit: &(Option<Expr>, Option<Expr>),
+) -> syn::Result<()> {
+    if matches!(sides, SidesSpec::Up) && limit.0.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "a `limit` lower bound contradicts `open = up`: that side never moves, so its limit could never matter",
+        ));
+    }
+    if matches!(sides, SidesSpec::Down) && limit.1.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "a `limit` upper bound contradicts `open = down`: that side never moves, so its limit could never matter",
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves a validated [`PlanKind`] from a field's type and raw attributes.

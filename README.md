@@ -18,6 +18,12 @@ command-line tool that can tune a program it knows nothing about.
   (ASHA, Hyperband, DEHB), population-based training (PBT, PB2), freeze-thaw,
   in-loop online tuning, and multi-seed evaluation protocols — because one seed
   does not settle whether one configuration beats another.
+- **A search space that can admit it was wrong.** A range declared `open`
+  grows while the study runs when the best trials crowd its edge — bounded by
+  an explicit limit, rolled back if the new region only fails, every move
+  journaled and printed as it happens. The overnight run no longer dies on a
+  guessed bound, and `atune doctor` gives the same evidence as advice when
+  you would rather move it yourself.
 - **Reproducible by construction.** With a stateless sampler the parameters of
   trial *n* are a pure function of the study seed, *n* and the search space, so
   changing the thread count changes the wall clock and nothing else. That is a

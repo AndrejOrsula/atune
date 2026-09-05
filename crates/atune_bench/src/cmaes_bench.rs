@@ -645,7 +645,7 @@ pub fn run(searcher: Searcher, landscape: &Landscape, budget: u64, seed: u64) ->
     study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let mut point = Assignment::new();
         for spec in problem.schema() {
-            let value = ctx.suggest(spec.name(), spec.distribution())?;
+            let value = ctx.suggest_declared(spec.name())?;
             point.insert(spec.name(), value);
         }
         Ok(problem.eval(&point).into())
@@ -671,7 +671,7 @@ pub fn run_cmaes(landscape: &Landscape, budget: u64, seed: u64) -> Result<(RunRe
     study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let mut point = Assignment::new();
         for spec in problem.schema() {
-            let value = ctx.suggest(spec.name(), spec.distribution())?;
+            let value = ctx.suggest_declared(spec.name())?;
             point.insert(spec.name(), value);
         }
         Ok(problem.eval(&point).into())

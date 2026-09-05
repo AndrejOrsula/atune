@@ -9,14 +9,18 @@ on:
     inputs:
       live_tier:
         description: >-
-          Run the environment-gated live tier. Only meaningful on a runner that
-          rather than reporting a pass it did not earn.
+          Run the live NFS test with the configured gymnasium_rs checkout. The job fails if a required environment is unavailable.
         type: boolean
         default: false
       live_runner:
-        description: The runner label carrying ATUNE_NFS_DIR.
+        description: >-
+          Runner label for the configured NFS directory and pinned gymnasium_rs checkout.
         type: string
         default: self-hosted
+      gymnasium_rs_commit:
+        description: Full pinned gymnasium_rs commit expected on the live runner.
+        type: string
+        default: ""
 
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
@@ -26,10 +30,15 @@ permissions:
   contents: read
 
 env:
-  MSRV: "1.92"
+  # Exact toolchain selectors keep the release gate reproducible. The action is
+  # pinned below; this value is the compiler input it installs.
+  MSRV: "1.92.0"
   CARGO_TERM_COLOR: always
   # Written down so an advisory verdict is reproducible; see the `deny` job.
   CARGO_DENY: "0.20.2"
+  CARGO_MACHETE: "0.9.2"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_LINUX_X64_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 
 jobs:
   release_gate:
@@ -40,14 +49,14 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
@@ -57,21 +66,27 @@ jobs:
       # now hard-require a discoverable Python with a SHARED libpython. This is a
       # link-time requirement the probe-and-skip pattern cannot soften.
       # `setup-python`'s CPython is built `--enable-shared`, which is exactly
-      # what pyo3 needs; `numpy` is the runtime import `atune_py`'s
-      # `trials_dataframe` test exercises (it probe-skips if absent, but the
-      # gate must actually run it). 3.10 is the abi3 floor.
-      - uses: actions/setup-python@v5
+      # what pyo3 needs; the hash-locked runtime input supplies the `numpy`
+      # dependency that `atune_py`'s `trials_dataframe` test exercises (it
+      # probe-skips if absent, but the gate must actually run it). 3.10 is the
+      # abi3 floor.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.10"
+          python-version: "3.10.12"
 
       - name: Python deps for the embedded atune_py gate
-        run: python -m pip install --upgrade pip numpy
+        run: >-
+          python -m pip install --disable-pip-version-check --require-hashes
+          --only-binary=:all:
+          -r .github/release/python-runtime-requirements.txt
 
+      # `cargo fmt` has no dependency resolution and its CLI does not accept
+      # Cargo's `--locked` flag.
       - name: cargo fmt
         run: cargo fmt --all --check
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       # This step is also ****, the CLI-documentation gate: `--all-targets`
       # builds and runs `crates/atune_cli/tests/cli_docs.rs`, the `trycmd` suite
@@ -82,58 +97,129 @@ jobs:
       # ever loses `--all-targets`, goes with it (along with 57 other test
       # targets).
       - name: cargo test
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
 
       # `--all-targets` deliberately EXCLUDES doctests, so this step is not
       # redundant: without it the doc examples — which are the executable
       # statement of several load-bearing contracts — are never even compiled.
       - name: cargo test --doc
-        run: cargo test --workspace --doc
+        run: cargo test --locked --workspace --doc
 
       # The storage conformance suite lives behind `cfg(any(feature =
       # "conformance", test))`, so the workspace doctest run above never even
       # compiles its examples — and those examples ARE the "write your own
       # Storage backend" guide. Without this step it can rot silently.
       - name: cargo test -p atune_core --features conformance --doc
-        run: cargo test -p atune_core --features conformance --doc
+        run: cargo test --locked -p atune_core --features conformance --doc
 
-      # `cargo test --workspace --all-targets` uses DEFAULT features, so a
-      # feature-gated module's tests are compiled by clippy (`--all-features`)
-      # but never RUN. CMA-ES lives behind the facade's `cmaes` feature
-      # and carries the state-seam acceptance test, so it gets its own
-      # run — targets and doctests both.
+      # What the steps below add, and what they do NOT add.
+      #
+      # They do not rescue tests from never running. `cargo test --workspace`
+      # takes each package's default features but then UNIFIES features across
+      # the workspace, and members ask for plenty: `atune_cli` wants
+      # optuna-compat/optuna-rdb/remote/importance, `atune_bench` wants
+      # cmaes/gp/pb2/carbs, `atune_py` wants cmaes. The `atune` in the workspace
+      # run is therefore already built with all of them, and every gated
+      # module's tests run there — measurable with
+      # `cargo test --workspace --all-targets -- --list | grep cmaes::`.
+      #
+      # What that build cannot show is whether a feature stands ALONE. A module
+      # that compiles only because a sibling feature happened to be enabled is
+      # green in the unified build and broken for the user who enables just this
+      # one — and `--all-features` clippy cannot see it either, since it enables
+      # everything. These steps are the solo build of each feature, which is the
+      # configuration a downstream crate actually gets.
+      #
+      # CMA-ES lives behind the facade's `cmaes` feature and carries the
+      # state-seam acceptance test — targets and doctests both.
       - name: cargo test -p atune --features cmaes
-        run: cargo test -p atune --features cmaes --all-targets
+        run: cargo test --locked -p atune --features cmaes --all-targets
 
       - name: cargo test -p atune --features cmaes --doc
-        run: cargo test -p atune --features cmaes --doc
+        run: cargo test --locked -p atune --features cmaes --doc
 
       # Same reason as CMA-ES above: `SqliteStorage` lives behind the
       # facade's `sqlite` feature, and its acceptance criterion is the shared
-      # storage conformance suite — which the default-feature workspace run
-      # compiles nothing of. Without this step the whole backend is only ever
-      # type-checked, never executed.
+      # storage conformance suite. In the workspace run `sqlite` arrives only
+      # transitively, through `optuna-rdb`; this is the one build that proves
+      # the backend needs nothing but its own feature.
       - name: cargo test -p atune --features sqlite
-        run: cargo test -p atune --features sqlite --all-targets
+        run: cargo test --locked -p atune --features sqlite --all-targets
 
       - name: cargo test -p atune --features sqlite --doc
-        run: cargo test -p atune --features sqlite --doc
+        run: cargo test --locked -p atune --features sqlite --doc
+
+      # Same reason again, and the widest surface: the wire protocol, the paging
+      # and chunking, the admission caps, the replay ledger and the byte-level
+      # mutation properties all live behind `remote`. In the workspace run they
+      # arrive alongside optuna-compat, optuna-rdb and importance, because
+      # `atune_cli` asks for all four together; nothing else ever builds the
+      # distributed backend on its own.
+      - name: cargo test -p atune --features remote
+        run: cargo test --locked -p atune --features remote --all-targets
+
+      - name: cargo test -p atune --features remote --doc
+        run: cargo test --locked -p atune --features remote --doc
+
+      # The remaining six features, which had no solo step at all. Same argument
+      # as the three above — the unified workspace build runs their tests but
+      # cannot show that any of them stands alone — and the gap was a gap in the
+      # guard rather than in the property: all six were measured green before
+      # these steps were written. `gp` is the one that matters most, because
+      # `pb2` and `carbs` both imply it, so a `gp` that needed a sibling feature
+      # would take two more features down with it.
+      #
+      # `--all-targets` only: a second doctest step per feature would double six
+      # builds to catch a class of error the three steps above already cover, and
+      # the workspace `--doc` run compiles these modules' doctests under the
+      # unified build. Named here so the narrower coverage is a decision on the
+      # record rather than an oversight.
+      - name: cargo test -p atune --features gp
+        run: cargo test --locked -p atune --features gp --all-targets
+
+      - name: cargo test -p atune --features pb2
+        run: cargo test --locked -p atune --features pb2 --all-targets
+
+      - name: cargo test -p atune --features carbs
+        run: cargo test --locked -p atune --features carbs --all-targets
+
+      - name: cargo test -p atune --features importance
+        run: cargo test --locked -p atune --features importance --all-targets
+
+      - name: cargo test -p atune --features optuna-compat
+        run: cargo test --locked -p atune --features optuna-compat --all-targets
+
+      - name: cargo test -p atune --features optuna-rdb
+        run: cargo test --locked -p atune --features optuna-rdb --all-targets
+
+      # `diagnose` is the tenth solo-feature step and, like `cmaes`/`sqlite`/
+      # `remote` above rather than the six features just above it, earns both
+      # a solo `--all-targets` run and a solo `--doc` run: it is `atune
+      # doctor`'s entire advisory engine and the stable `--format json`
+      # contract it renders, which is worth
+      # checking on its own rather than only through the unified workspace
+      # build.
+      - name: cargo test -p atune --features diagnose
+        run: cargo test --locked -p atune --features diagnose --all-targets
+
+      - name: cargo test -p atune --features diagnose --doc
+        run: cargo test --locked -p atune --features diagnose --doc
 
       # Per-package, because a workspace-wide `--no-default-features` is a
       # no-op here: `atune_cli` depends on `atune` with `features = ["system"]`,
       # and feature unification would re-enable `atune_core/system` anyway.
       # Only selecting `atune_core` alone actually isolates it.
       - name: cargo test -p atune_core --no-default-features
-        run: cargo test -p atune_core --all-targets --no-default-features
+        run: cargo test --locked -p atune_core --all-targets --no-default-features
 
       - name: cargo test -p atune_core --doc --no-default-features
-        run: cargo test -p atune_core --doc --no-default-features
+        run: cargo test --locked -p atune_core --doc --no-default-features
 
       - name: cargo clippy -p atune_core --no-default-features
-        run: cargo clippy -p atune_core --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --locked -p atune_core --all-targets --no-default-features -- -D warnings
 
       - name: cargo check -p atune --no-default-features
-        run: cargo check -p atune --all-targets --no-default-features
+        run: cargo check --locked -p atune --all-targets --no-default-features
 
       # ---------------------------------------------------------------------
       # Documentation gates that need nothing but the workspace. Anything needing a
@@ -144,6 +230,10 @@ jobs:
       # drift check is 0.63 s to compile `toml_edit` + `atune_dev` and ~0.05 s
       # to run the generators.
       # ---------------------------------------------------------------------
+
+      # `cargo dev` is the repository's custom cargo subcommand; its CLI does
+      # not accept Cargo's `--locked` flag, and these checks do not resolve the
+      # dependency graph themselves.
 
       # +. All NINE generators, not eight: `api-links` needs no built
       # wheel either, measured under `env -i`, so the whole set is
@@ -187,8 +277,25 @@ jobs:
       - name: every guide link resolves
         run: cargo dev check-guide-links
 
+      # `atune_py` is the one crate that cannot write `[lints] workspace =
+      # true`: inheriting would re-impose `unsafe_code = "forbid"`, which its
+      # PyO3 bridge cannot build under. It copies the whole table instead, with
+      # that single value relaxed to `deny`. A copy holds only until somebody
+      # edits the original — and the crate that would silently stop enforcing a
+      # new workspace lint is the only one here that writes `unsafe`.
+      #
+      # The same command bounds what that relaxation bought. `deny` is not
+      # `forbid`: it can be overridden from inside the crate by an
+      # `#[allow(unsafe_code)]` on any item, which is how every existing
+      # operation is written, so the manifest permits `unsafe` without saying how
+      # much. The check parses `crates/atune_py/src` and holds every hand-written
+      # `unsafe` to the inventory in `check_lints.rs`. Two manifests and one
+      # small source tree, so it still costs nothing.
+      - name: mirrored lints — atune_py still enforces the workspace table
+        run: cargo dev check-lints
+
       - name: cargo doc
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --locked --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -200,9 +307,37 @@ jobs:
       # `cmaes` and every feature added after them, which a `--features sqlite`
       # step would not.
       - name: cargo doc --all-features
-        run: cargo doc --workspace --no-deps --all-features
+        run: cargo doc --locked --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
+
+      # What actually reaches crates.io. `--list --locked` resolves the manifest
+      # and walks the include/exclude rules without needing the dependencies to
+      # be published, which makes this fast push gate runnable before the first
+      # release. The dispatch-only release-staging workflow performs full
+      # archive verification with disposable same-workspace dependency patches.
+      #
+      # It is not a formality. Three things this repository actually relies on
+      # are decided by that walk and by nothing else in the gate: the per-crate
+      # `LICENSE-MIT`/`LICENSE-APACHE` symlinks resolve to regular files in the
+      # tarball, `crates/atune/examples -> ../../examples/rust` publishes the
+      # examples the guide cites, and `readme`/`license-file`/`include` name
+      # paths that exist. All three were verified by hand once, in
+      # over the result.
+      #
+      # The `grep` is the half `--list` alone would not catch: the command
+      # succeeds on a crate that silently ships no licence at all.
+      - name: cargo package --list — the published crates still package
+        run: |
+          set -euo pipefail
+          for crate in atune_core atune_derive atune atune_cli; do
+            listing="$(cargo package --locked --list -p "$crate" --allow-dirty)"
+            echo "$listing" | grep -qx 'LICENSE-MIT' \
+              || { echo "::error::$crate would publish without LICENSE-MIT"; exit 1; }
+            echo "$listing" | grep -qx 'LICENSE-APACHE' \
+              || { echo "::error::$crate would publish without LICENSE-APACHE"; exit 1; }
+            echo "$crate: $(echo "$listing" | wc -l) files"
+          done
 
       - name: git diff whitespace check
         run: git diff --check
@@ -217,19 +352,19 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
       - name: cargo check (wasm32-unknown-unknown)
-        run: cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features
+        run: cargo check --locked -p atune_core --target wasm32-unknown-unknown --no-default-features
 
       # The GUI ships its OWN wasm target: the browser build is a `cdylib`
       # that mounts eframe on glow → WebGL2 and reads the embedded demo study,
@@ -237,7 +372,7 @@ jobs:
       # only (no `system`, no `faer`, no `rusqlite`). The `atune_core`-only check
       # above never compiles it, so `atune_gui` needs a gate of its own.
       - name: cargo check atune_gui (wasm32-unknown-unknown)
-        run: cargo check -p atune_gui --target wasm32-unknown-unknown --no-default-features
+        run: cargo check --locked -p atune_gui --target wasm32-unknown-unknown --no-default-features
 
   # ---------------------------------------------------------------- slow tier
   #
@@ -251,13 +386,13 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
@@ -265,16 +400,16 @@ jobs:
       # loop already ran the rest, and running them twice would double the cost
       # of the tier that exists because cost is the problem.
       - name: slow tier — the GP sweep and heavy oracles
-        run: cargo test -p atune_bench --release -- --ignored --nocapture
+        run: cargo test --locked -p atune_bench --release -- --ignored --nocapture
         env:
           RUST_BACKTRACE: "1"
 
   # ---------------------------------------------------------------- live tier
   #
   # Tests that need a machine this repository does not own: a real shared
-  # suites are already written and already proven — the NFS suite against a real NFSv4
-  # mount, the Oniro suite against a pinned sibling commit — so this job schedules and
-  # retains them, it does not reimplement them.
+  # suites are already written, so this job schedules them and retains enough
+  # environment identity to make a current result auditable. Historical /
+  # runs do not prove the current commit or deployment.
   #
   # Manual on purpose: a hosted runner has neither prerequisite, so a scheduled
   # run would fail for the wrong reason every time and teach everyone to ignore
@@ -285,27 +420,62 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.live_tier
     runs-on: ${{ inputs.live_runner }}
     timeout-minutes: 180
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
 
-      - name: refuse to pretend — both prerequisites must be real
+      - name: refuse to pretend — both prerequisites must be real and pinned
+        id: live_preflight
         run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux || { echo "the NFS live test requires Linux"; exit 1; }
+          test -r /proc/self/mountinfo || { echo "/proc/self/mountinfo is unreadable"; exit 1; }
+          test -z "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" || { echo "the atune checkout is dirty"; exit 1; }
           test -n "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR is unset; the NFS claim stays open"; exit 1; }
           test -d "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR=${ATUNE_NFS_DIR} is not a directory"; exit 1; }
           nfs_type=$(findmnt --raw --target "${ATUNE_NFS_DIR}" --noheadings --output FSTYPE)
           test "$nfs_type" = nfs4 || { echo "ATUNE_NFS_DIR is $nfs_type, not NFSv4"; exit 1; }
           nfs_options=$(findmnt --raw --target "${ATUNE_NFS_DIR}" --noheadings --output OPTIONS)
           case ",$nfs_options," in *,vers=4.2,*) ;; *) echo "ATUNE_NFS_DIR lacks NFSv4.2 mount option: $nfs_options" >&2; exit 1 ;; esac
+          test "${ATUNE_NFS_DIR#/}" != "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR must be absolute"; exit 1; }
+          nfs_dir=$(realpath "${ATUNE_NFS_DIR}")
+          test -w "${nfs_dir}" || { echo "ATUNE_NFS_DIR=${nfs_dir} is not writable"; exit 1; }
+          nfs_type=$(findmnt --raw --target "${nfs_dir}" --noheadings --output FSTYPE)
+          case "${nfs_type}" in nfs|nfs4) ;; *) echo "ATUNE_NFS_DIR=${nfs_dir} is ${nfs_type}, not nfs or nfs4"; exit 1 ;; esac
+          test -n "${GYMNASIUM_RS_REPO}" || { echo "GYMNASIUM_RS_REPO is unset"; exit 1; }
+          git -C "${GYMNASIUM_RS_REPO}" rev-parse --is-inside-work-tree >/dev/null
+          printf '%s\n' "${EXPECTED_GYMNASIUM_RS_COMMIT}" | grep -Eq '^[0-9a-f]{40}$' || { echo "gymnasium_rs_commit must be a full lowercase commit SHA"; exit 1; }
+          test "$(git -C "${GYMNASIUM_RS_REPO}" rev-parse HEAD)" = "${EXPECTED_GYMNASIUM_RS_COMMIT}" || { echo "GYMNASIUM_RS_REPO is not at the pinned commit"; exit 1; }
+          test -z "$(git -C "${GYMNASIUM_RS_REPO}" status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" || { echo "GYMNASIUM_RS_REPO is dirty"; exit 1; }
+          {
+            echo "atune_commit=$(git rev-parse HEAD)"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            echo "nfs_directory=${nfs_dir}"
+            findmnt --raw --target "${nfs_dir}" --noheadings --output TARGET,FSTYPE,SOURCE,OPTIONS
+            echo "gymnasium_rs_commit=$(git -C "${GYMNASIUM_RS_REPO}" rev-parse HEAD)"
+            git -C "${GYMNASIUM_RS_REPO}" submodule status --recursive
+          } | tee live-environment.txt
         env:
           ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
+          GYMNASIUM_RS_REPO: ${{ vars.GYMNASIUM_RS_REPO }}
+          EXPECTED_GYMNASIUM_RS_COMMIT: ${{ inputs.gymnasium_rs_commit }}
 
       - name: live tier — the real shared filesystem
-        run: cargo test -p atune_core --test journal_nfs -- --ignored --nocapture 2>&1 | tee live-nfs.log
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --locked -p atune_core --test journal_nfs -- --ignored --nocapture 2>&1 | tee live-nfs.log
+          status=$?
+          set -e
+          printf '\nexit_code=%s\n' "${status}" | tee -a live-nfs.log
+          exit "${status}"
         env:
           ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
           RUST_BACKTRACE: "1"
@@ -315,10 +485,11 @@ jobs:
       # question about which sibling commit a claim was made against.
       - name: retain the live evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: live-tier-${{ github.run_id }}
           path: |
+            live-environment.txt
             live-nfs.log
           retention-days: 90
 
@@ -330,17 +501,18 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # A pinned version, installed here, rather than `cargo-deny-action@v2`,
+      # A pinned version, installed here, rather than a floating major action
+      # tag,
       # whose floating tag resolves to whatever `cargo-deny` it ships that day.
       # That float is not cosmetic: 0.18.2 cannot parse a CVSS 4.0 advisory
       # record (`RUSTSEC-2025-0138`) and fails the whole advisory database, so a
@@ -352,4 +524,120 @@ jobs:
         run: cargo install cargo-deny --version ${{ env.CARGO_DENY }} --locked
 
       - name: cargo deny
-        run: cargo deny check advisories bans licenses sources
+        # `--locked` keeps cargo-deny from resolving or changing the committed
+        # Cargo.lock while it audits the lockfile and manifests directly.
+        run: cargo deny --locked check advisories bans licenses sources
+
+      # The report is a gate, never deletion authority. The contributor policy
+      # names the target/feature/build-script false-positive review required
+      # before changing any edge. Pinning the tool makes a future report change
+      # reviewable instead of inheriting whatever release is current that day.
+      - name: install the pinned cargo-machete
+        run: cargo install cargo-machete --version ${{ env.CARGO_MACHETE }} --locked
+
+      - name: no unexplained unused dependency
+        run: cargo machete
+
+  secret_scan:
+    name: full-history and worktree secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: install checksum-pinned gitleaks
+        shell: bash
+        run: |
+          set -euxo pipefail
+          install_root="$RUNNER_TEMP/gitleaks"
+          archive="$install_root/gitleaks.tar.gz"
+          mkdir -p "$install_root"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o "$archive"
+          actual_sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          test "$actual_sha256" = "$GITLEAKS_LINUX_X64_SHA256"
+          tar -xzf "$archive" -C "$install_root"
+          "$install_root/gitleaks" version > "$RUNNER_TEMP/gitleaks-version.txt"
+
+      - name: scan every Git revision and the checked-out tree
+        shell: bash
+        run: |
+          set -euxo pipefail
+          tool="$RUNNER_TEMP/gitleaks/gitleaks"
+          history="$RUNNER_TEMP/gitleaks-history.json"
+          worktree="$RUNNER_TEMP/gitleaks-worktree.json"
+          commits="$RUNNER_TEMP/gitleaks-commits.txt"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          git rev-list --all | LC_ALL=C sort > "$commits"
+          "$tool" git --no-banner --no-color --redact=100 --log-level error \
+            --log-opts=--all --report-format json --report-path "$history" .
+          "$tool" dir --no-banner --no-color --redact=100 --log-level error --max-target-megabytes 50 \
+            --report-format json --report-path "$worktree" .
+          python3 - "$RUNNER_TEMP/gitleaks-metadata.json" "$history" "$worktree" "$commits" "$GITHUB_SHA" <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          output, history, worktree, commits, commit = map(Path, sys.argv[1:])
+          reports = {}
+          for name, path in (("history", history), ("worktree", worktree)):
+              findings = json.loads(path.read_text(encoding="utf-8"))
+              if findings:
+                  raise SystemExit(f"{name} secret report is unexpectedly non-empty")
+              reports[name] = {
+                  "findings": 0,
+                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+              }
+          commit_lines = commits.read_text(encoding="utf-8").splitlines()
+          ignore = Path(".gitleaksignore")
+          version = subprocess.check_output(
+              [os.environ["RUNNER_TEMP"] + "/gitleaks/gitleaks", "version"],
+              text=True,
+          ).strip()
+          if version != os.environ["GITLEAKS_VERSION"]:
+              raise SystemExit(f"unexpected gitleaks version: {version}")
+          payload = {
+              "schema": "atune-gitleaks-evidence/v1",
+              "checked_commit": str(commit),
+              "tool": "gitleaks",
+              "requested_version": os.environ["GITLEAKS_VERSION"],
+              "reported_version": version,
+              "binary_archive_sha256": os.environ["GITLEAKS_LINUX_X64_SHA256"],
+              "history_scope": "git rev-list --all",
+              "commit_count": len(commit_lines),
+              "commit_set_sha256": hashlib.sha256(commits.read_bytes()).hexdigest(),
+              "ignore_file": str(ignore),
+              "ignore_sha256": hashlib.sha256(ignore.read_bytes()).hexdigest(),
+              "redaction_percent": 100,
+              "reports": reports,
+          }
+          output.write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      # Never upload a non-empty finding report. `--redact=100` protects the
+      # obvious fields, but an unmatched surrounding line or commit message is
+      # still security-sensitive until a maintainer reviews it.
+      - name: retain successful redacted secret-scan evidence
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gitleaks-evidence-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/gitleaks-version.txt
+            ${{ runner.temp }}/gitleaks-history.json
+            ${{ runner.temp }}/gitleaks-worktree.json
+            ${{ runner.temp }}/gitleaks-commits.txt
+            ${{ runner.temp }}/gitleaks-metadata.json
+          if-no-files-found: error
+          retention-days: 90

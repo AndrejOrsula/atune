@@ -9,6 +9,14 @@
 //! database, or `:memory:`); the client is a fourth backend that passes the same
 //! conformance suite as the other three.
 //!
+//! # Target support
+//!
+//! This module is functional on native hosts. It is also compile-checked with
+//! `remote` explicitly enabled on `wasm32-unknown-unknown`, where Rust provides
+//! `std` but operating-system services such as `std::net` return errors. That
+//! configuration is compile evidence only; it is not a browser network
+//! transport. The ordinary no-default-features WASM build excludes this module.
+//!
 //! # Shape
 //!
 //! - `wire` — the protocol: the request/response grammar, the `WireError` that
@@ -23,14 +31,17 @@
 //!
 //! # Failure modes (kept aligned, never silently wrong)
 //!
-//! - **Paged reads, not a cap to trip over.** The two reads whose size the study
-//!   — not the protocol — decides are paged: `sync` carries a per-request
-//!   `PageLimit` (trials, intermediate reports and bytes) and answers with a
-//!   `more` flag, and `get_trial` resumes at an intermediate index, so a trial
-//!   denser than one frame is still retrievable, one window at a time. The
-//!   server measures each page with a counting writer *before* building it, so
-//!   the response it allocates is bounded by the requested budget rather than by
-//!   the study's history.
+//! - **Paged reads, not a cap to trip over.** Reads whose size the study — not
+//!   the protocol — decides are paged: `sync`, `get_trial`, and canonical
+//!   `read_snapshot` carry a per-request `PageLimit` (trials, intermediate
+//!   reports and bytes), retain one server-pinned revision, and answer with a
+//!   `more` flag. A trial denser than one frame is still retrievable, one window
+//!   at a time. The server measures each page with a counting writer *before*
+//!   building it, and bounds retained page sessions by entries, bytes, and idle
+//!   lifetime. The current [`Storage`](atune_core::storage::Storage) `sync` and snapshot seams materialize a
+//!   complete backend result before the page cache can admit it; the cache bound
+//!   therefore limits retained encoded accounting, not that transient backend
+//!   allocation or the page/session container overhead.
 //! - **Frame cap, both directions.** Every frame *read* is capped at 64 MiB so a
 //!   peer cannot size an allocation, and every frame *write* is capped too: an
 //!   over-cap frame is never transmitted, because the peer's reader rejects it at
@@ -47,11 +58,25 @@
 //!   desynced socket. Lifecycle V1 calls carry an operation id; they instead
 //!   reconnect and replay the exact request against the server ledger, so a
 //!   committed reservation or claim is not orphaned by a lost response.
+//! - **A number per call, so an *offset* stream is not a silent one.** The rules
+//!   above all catch a stream that is broken. None of them can catch one that is
+//!   merely shifted — a peer emitting one surplus frame leaves every later
+//!   answer well-formed and one call late, and the client has no way to notice
+//!   if a response is identified only by its position. Since wire 4 the client
+//!   stamps each request with a per-connection sequence number and the server
+//!   echoes it, so an offset stream is a mismatch on the very next call and
+//!   poisons the connection instead of returning another call's `Ok`.
 //! - **I/O timeout.** Both sides set a generous read/write timeout, so a *silent*
-//!   partition (no FIN/RST — the tailscale/VPN case) fails the in-flight call and
+//!   partition (no FIN/RST — the private-VPN case) fails the in-flight call and
 //!   releases the shared connection `Mutex` rather than wedging every thread on
 //!   the handle forever; a stalled server handler thread likewise returns and
 //!   frees itself.
+//! - **Connect deadline.** Once address resolution yields, all resolved TCP
+//!   endpoints share one ten-second connect budget and the handshake has its
+//!   own five-second absolute deadline. Rust's standard `ToSocketAddrs`
+//!   resolver has no cancellation hook, so hostname DNS can still block before
+//!   that budget; callers needing a strict resolver bound should pass a
+//!   pre-resolved [`SocketAddr`](std::net::SocketAddr).
 //! - **Faithful validation.** `create_study` validates the config client-side, so
 //!   a config the wrapped backend would reject (e.g. a non-finite risk-aversion λ
 //!   that JSON encodes as `null`) fails with the *same* typed error the
@@ -65,20 +90,20 @@
 //!   never blocks behind it. A slot is held by a guard, so a handler that ends
 //!   any way at all — including by panicking — gives its capacity back.
 //! - **Bounded replay ledger.** The completed-lifecycle-mutation ledger that
-//!   makes a replayed operation idempotent is capacity-bounded
-//!   ([`ServeConfig::max_replay_entries`]) and evicts oldest-first. Eviction has
-//!   a real cost — a replay whose entry is gone re-executes — so the bound sits
-//!   orders of magnitude above the live replay window rather than at a memory
-//!   target; see the server's own documentation for the argument.
+//!   makes a replayed operation idempotent is bounded by entries and bytes
+//!   ([`ServeConfig::max_replay_entries`]). It evicts oldest-first; a replay
+//!   whose entry is gone fails closed with a typed unavailable result and never
+//!   re-executes a mutation. Durable receipts are intentionally not promised.
 //!
 //! # Security posture (see [add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/))
 //!
-//! No authentication, no encryption: identity is the network's job (tailscale /
-//! VPN / trusted LAN). Consequences, all deliberate: [`serve`] binds
+//! No authentication, no TLS, and no encryption are provided. [`serve`] binds
 //! [`DEFAULT_BIND`] (loopback) unless told otherwise; a non-loopback bind is an
-//! explicit opt-in the CLI warns about; and every frame read is capped (64 MiB)
-//! so a peer cannot size an allocation (the no-unbounded-allocation ground
-//! rule, applied to the network).
+//! explicit opt-in and must be protected by a private VPN plus firewall,
+//! cloud/network ACL, or an mTLS proxy. Network reachability is not an
+//! identity check. Every frame read is capped (64 MiB) so a peer cannot size an
+//! unbounded framing allocation (the no-unbounded-allocation safety rule,
+//! applied to the network).
 
 mod client;
 mod server;
@@ -86,6 +111,8 @@ mod wire;
 
 pub use client::RemoteStorage;
 pub use server::{
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_REPLAY_ENTRIES, ServeConfig, serve, serve_with,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PAGE_SESSION_BYTES, DEFAULT_MAX_PAGE_SESSION_ENTRIES,
+    DEFAULT_MAX_REPLAY_BYTES, DEFAULT_MAX_REPLAY_ENTRIES, DEFAULT_PAGE_SESSION_TTL, ServeConfig,
+    serve, serve_with,
 };
 pub use wire::DEFAULT_BIND;

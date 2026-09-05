@@ -64,7 +64,11 @@ Four parts of that command line are the whole interface:
   *orders of magnitude* between its bounds, which is what a gain, a learning rate
   or a tolerance wants. `int(1, 9)`, `choice(fast, small)`, `bool`, and a bare
   `0.001` for a value that should be recorded but not tuned, are the rest of the
-  notation.
+  base notation — and any range may end in the growth suffix
+  (`uniform(0, 10, open=up, limit=..=200)`), declaring a bound that grows
+  while the study runs; the
+  [DSL reference](https://andrejorsula.github.io/atune/latest/reference/space-dsl/)
+  has the grammar.
 - **Everything after `--`** is the command line to run, with `{kp}` and `{ki}`
   standing in for the sampled values. Substitution is argv-level: each rendered
   value becomes one element of the child's argument vector, never a fragment of a

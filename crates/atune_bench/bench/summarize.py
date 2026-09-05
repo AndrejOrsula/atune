@@ -7,15 +7,18 @@ This script reduces it to three things that are worth keeping:
 
 * `summary.json` — per (solver, problem): the mean best-so-far curve and the
   per-repeat final values **keyed by seed**, plus the provenance (versions,
-  seed, repeats) the page cites. A few hundred kilobytes, and enough to redraw
-  the page without the raw run.
+  seed, repeats, and measured environment) the page cites. A few hundred
+  kilobytes, and enough to redraw the page without the raw run.
 * `RESULTS.md`   — the human-readable tables.
 * `benchmark.html` — a self-contained page (inline SVG, no scripts, no fonts,
-  no network) for publishing.
+  no network) for publishing. The explanation page's marked aggregate and
+  Ackley tables are rendered from the same summary by `--write`.
 
 Usage:
     ./summarize.py --result out/result.json --out bench/ # distil + render
     ./summarize.py --summary bench/summary.json --out bench/ # re-render only
+    ./summarize.py --summary bench/summary.json --check # check generated outputs
+    ./summarize.py --summary bench/summary.json --write # update generated outputs
 
 Deliberately dependency-free: it runs on a bare Python 3 with no venv, so the
 page can be rebuilt on any machine that has the summary.
@@ -63,10 +66,16 @@ earlier draft and silently moved the published table:
 """
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import platform
+import re
 import statistics
+import subprocess
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 # The arm every "did the model help?" claim is measured against. kurobako's own
@@ -77,6 +86,210 @@ BASELINE = "kurobako-random"
 BASELINE_FALLBACK = "atune-random"
 # The arm the suite exists to compare against.
 REFERENCE = "optuna-tpe"
+
+# The public explanation page intentionally carries one small, readable table
+# from the much larger benchmark artifact. Keep its replacement boundaries
+# stable so a check can prove that the prose around it was not regenerated.
+PUBLIC_ACKLEY_PROBLEM = "sigopt/evalset/Ackley(dim=6)"
+PUBLIC_SUMMARY_PATH = "crates/atune_bench/bench/summary.json"
+PUBLIC_AGGREGATE_BEGIN = (
+    "<!-- BEGIN GENERATED BENCHMARK TABLE: cross-problem-aggregate -->"
+)
+PUBLIC_AGGREGATE_END = "<!-- END GENERATED BENCHMARK TABLE: cross-problem-aggregate -->"
+PUBLIC_AGGREGATE_TABLE_HEADER = (
+    "| Arm | normalized (0 = best) | mean rank | win rate vs `kurobako-random` | "
+    "win rate vs `optuna-tpe` | note |"
+)
+PUBLIC_ACKLEY_BEGIN = "<!-- BEGIN GENERATED BENCHMARK TABLE: ackley-dim-6 -->"
+PUBLIC_ACKLEY_END = "<!-- END GENERATED BENCHMARK TABLE: ackley-dim-6 -->"
+PUBLIC_ACKLEY_TABLE_HEADER = (
+    "| Arm | best (mean ± sd) | repeats | solver time / study |"
+)
+GENERATED_BLOCK_RE = re.compile(
+    r"<!-- (?:BEGIN|END) GENERATED BENCHMARK TABLE:\s*.*?\s*-->"
+)
+GENERATED_BLOCK_PREFIX_RE = re.compile(r"<!-- (?:BEGIN|END) GENERATED BENCHMARK TABLE:")
+PROVENANCE_SCHEMA = 1
+PROVENANCE_PACKAGES = ("optuna", "scipy", "cmaes", "numpy", "kurobako")
+_UNSET = object()
+PYTHON_PROVENANCE_PROBE = """
+import importlib.metadata as metadata
+import json
+import sys
+
+names = ("optuna", "scipy", "cmaes", "numpy", "kurobako")
+result = {"executable": sys.executable, "version": sys.version.split()[0]}
+for name in names:
+    try:
+        result[name] = metadata.version(name)
+    except metadata.PackageNotFoundError:
+        result[name] = None
+print(json.dumps(result, sort_keys=True))
+""".strip()
+
+
+def _default_command_runner(command):
+    """Run a metadata-only command without invoking a shell."""
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip()
+
+
+def _text_or_none(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _version_from_output(output):
+    """Extract a version token, leaving an unparsable result unavailable."""
+    output = _text_or_none(output)
+    if output is None:
+        return None
+    for token in reversed(output.split()):
+        token = token.strip(",;()")
+        if re.fullmatch(
+            r"v?(?:\d+\.)+\d+(?:(?:[.-]?)[A-Za-z][0-9A-Za-z.-]*)?"
+            r"(?:\+[0-9A-Za-z.-]+)?",
+            token,
+        ):
+            return token.lstrip("v")
+    return None
+
+
+def _cpu_model_from_text(cpuinfo_text):
+    read_host_cpuinfo = cpuinfo_text is None
+    if cpuinfo_text is None:
+        try:
+            cpuinfo_text = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+        except OSError:
+            return _text_or_none(platform.processor())
+    for line in cpuinfo_text.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key.strip().lower() in {"model name", "hardware", "machine"}:
+            model = _text_or_none(value)
+            if model is not None:
+                return model
+    if read_host_cpuinfo and cpuinfo_text:
+        return _text_or_none(platform.processor())
+    return None
+
+
+def collect_provenance(
+    repo_root=None,
+    *,
+    run_command=_default_command_runner,
+    environment=None,
+    now=None,
+    platform_info=None,
+    cpuinfo_text=None,
+    cpu_count=_UNSET,
+    python_executable=None,
+    kurobako_version=None,
+    git_sha=_UNSET,
+    git_dirty=_UNSET,
+):
+    """Collect immutable run provenance, using ``None`` for unavailable facts.
+
+    The command runner and environment are injectable so schema tests can prove
+    both successful and unavailable metadata without running a benchmark or
+    depending on this host's toolchain. ``python_executable`` is the interpreter
+    used by the optional Optuna arm, not necessarily this script's interpreter.
+    """
+    repo_root = Path.cwd() if repo_root is None else Path(repo_root)
+    environment = os.environ if environment is None else environment
+    if python_executable is None:
+        python_executable = environment.get("PYTHON")
+    python_executable = _text_or_none(python_executable)
+
+    if platform_info is None:
+        platform_info = {
+            "os": platform.system(),
+            "arch": platform.machine(),
+            "kernel": platform.release(),
+        }
+    else:
+        platform_info = dict(platform_info)
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    timestamp_utc = now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    raw_sha = (
+        _text_or_none(run_command(["git", "-C", str(repo_root), "rev-parse", "HEAD"]))
+        if git_sha is _UNSET
+        else _text_or_none(git_sha)
+    )
+    git_sha = (
+        raw_sha.lower()
+        if raw_sha and re.fullmatch(r"[0-9a-fA-F]{40}", raw_sha)
+        else None
+    )
+    if git_dirty is _UNSET:
+        raw_status = run_command(["git", "-C", str(repo_root), "status", "--porcelain"])
+        git_dirty = None if raw_status is None else bool(raw_status.strip())
+    elif not isinstance(git_dirty, bool) and git_dirty is not None:
+        git_dirty = None
+
+    raw_rust = run_command(["rustc", "--version", "--verbose"])
+    rust_toolchain = _text_or_none(raw_rust)
+    if kurobako_version is None:
+        raw_kurobako = run_command(["kurobako", "--version"])
+    else:
+        raw_kurobako = kurobako_version
+    kuroba_binary = _version_from_output(raw_kurobako)
+
+    python = {"executable": None, "version": None}
+    packages = {name: None for name in PROVENANCE_PACKAGES}
+    if python_executable is not None:
+        raw_python = run_command([python_executable, "-c", PYTHON_PROVENANCE_PROBE])
+        if raw_python is not None:
+            try:
+                python_data = json.loads(raw_python)
+            except (TypeError, ValueError):
+                python_data = {}
+            if not isinstance(python_data, dict):
+                python_data = {}
+            python["executable"] = _text_or_none(python_data.get("executable"))
+            python["version"] = _text_or_none(python_data.get("version"))
+            for name in PROVENANCE_PACKAGES:
+                packages[name] = _text_or_none(python_data.get(name))
+
+    actual_cpu_count = os.cpu_count() if cpu_count is _UNSET else cpu_count
+    if (
+        not isinstance(actual_cpu_count, int)
+        or isinstance(actual_cpu_count, bool)
+        or actual_cpu_count <= 0
+    ):
+        actual_cpu_count = None
+
+    return {
+        "schema": PROVENANCE_SCHEMA,
+        "timestamp_utc": timestamp_utc,
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "os": _text_or_none(platform_info.get("os")),
+        "arch": _text_or_none(platform_info.get("arch")),
+        "kernel": _text_or_none(platform_info.get("kernel")),
+        "cpu_model": _cpu_model_from_text(cpuinfo_text),
+        "cpu_count": actual_cpu_count,
+        "rust_toolchain": rust_toolchain,
+        "python": python,
+        "packages": packages,
+        "kurobako_binary": kuroba_binary,
+    }
 
 
 def read_studies(path: Path):
@@ -538,6 +751,16 @@ def render_markdown(summary, agg, common, omitted, tied, meta) -> str:
         f"seeds: {meta['seed_range']}",
         f"- arms: {len(summary['solvers'])}; problems: {len(summary['problems'])} "
         f"({len(common)} used for the cross-problem aggregate)",
+        *(
+            [
+                "- run: "
+                + " at commit ".join(
+                    p for p in (meta["run_date"], meta["run_commit"]) if p
+                )
+            ]
+            if meta["run_date"] or meta["run_commit"]
+            else []
+        ),
         "",
         "## Cross-problem aggregate",
         "",
@@ -556,10 +779,11 @@ def render_markdown(summary, agg, common, omitted, tied, meta) -> str:
         vs_base = a["win_rate"].get(base)
         vs_ref = a["win_rate"].get(REFERENCE)
         note = "deterministic (ignores the seed)" if a["deterministic"] else ""
+        note_cell = f" {note}" if note else ""
         lines.append(
             f"| `{solver}` | {norm} | {rank} | "
             f"{'—' if vs_base is None else f'{vs_base:.0%}'} | "
-            f"{'—' if vs_ref is None else f'{vs_ref:.0%}'} | {note} |"
+            f"{'—' if vs_ref is None else f'{vs_ref:.0%}'} |{note_cell} |"
         )
 
     if omitted:
@@ -589,7 +813,7 @@ def render_markdown(summary, agg, common, omitted, tied, meta) -> str:
         tag = (
             ""
             if summary["problems"][problem].get("aggregate", True)
-            else "  *(not aggregated)*"
+            else " *(not aggregated)*"
         )
         lines += [
             f"### {problem}{tag}",
@@ -604,6 +828,432 @@ def render_markdown(summary, agg, common, omitted, tied, meta) -> str:
             )
         lines.append("")
     return "\n".join(lines)
+
+
+def _public_provenance_lines(summary, source_digest, source_path):
+    provenance = summary.get("provenance", {})
+    provenance = provenance if isinstance(provenance, dict) else {}
+    run = provenance.get("run", {})
+    run = run if isinstance(run, dict) else {}
+    run_parts = [part for part in (run.get("date"), run.get("commit")) if part]
+    run_stamp = " at commit ".join(run_parts) if run_parts else "unknown"
+    provenance_json = json.dumps(
+        provenance,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    environment = provenance.get("environment")
+    environment = environment if isinstance(environment, dict) else {}
+    python_environment = environment.get("python")
+    python_environment = (
+        python_environment if isinstance(python_environment, dict) else {}
+    )
+    package_environment = environment.get("packages")
+    package_environment = (
+        package_environment if isinstance(package_environment, dict) else {}
+    )
+
+    def available(value):
+        return value if value is not None and value != "" else "unavailable"
+
+    environment_json = json.dumps(
+        {
+            "schema": available(environment.get("schema")),
+            "timestamp_utc": available(environment.get("timestamp_utc")),
+            "git_sha": available(environment.get("git_sha")),
+            "git_dirty": available(environment.get("git_dirty")),
+            "os": available(environment.get("os")),
+            "arch": available(environment.get("arch")),
+            "kernel": available(environment.get("kernel")),
+            "cpu_model": available(environment.get("cpu_model")),
+            "cpu_count": available(environment.get("cpu_count")),
+            "rust_toolchain": available(environment.get("rust_toolchain")),
+            "python": {
+                "executable": available(python_environment.get("executable")),
+                "version": available(python_environment.get("version")),
+            },
+            "packages": {
+                name: available(package_environment.get(name))
+                for name in PROVENANCE_PACKAGES
+            },
+            "kurobako_binary": available(environment.get("kurobako_binary")),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return [
+        f"<!-- Source artifact: `{source_path}` -->",
+        f"<!-- Source SHA-256: {source_digest or 'unknown'} -->",
+        f"<!-- Artifact run: {run_stamp} -->",
+        f"<!-- Artifact provenance: {provenance_json} -->",
+        f"<!-- Environment provenance: {environment_json} -->",
+    ]
+
+
+def _render_public_table(
+    summary,
+    *,
+    begin,
+    end,
+    header,
+    separator,
+    rows,
+    source_digest,
+    source_path,
+):
+    return "\n".join(
+        [
+            begin,
+            *_public_provenance_lines(summary, source_digest, source_path),
+            "",
+            header,
+            separator,
+            *rows,
+            end,
+        ]
+    )
+
+
+def render_public_cross_problem_table(
+    summary: dict,
+    *,
+    source_digest: str = "",
+    source_path: str = PUBLIC_SUMMARY_PATH,
+) -> str:
+    """Render the aggregate table quoted by the explanation page."""
+    aggregate_rows, _common, _omitted, _tied = aggregate(summary)
+    base = baseline_arm(summary)
+    rows = []
+    for solver in ordered_solvers(summary, aggregate_rows):
+        arm = aggregate_rows[solver]
+        vs_base = arm["win_rate"].get(base)
+        vs_ref = arm["win_rate"].get(REFERENCE)
+        note = "deterministic (ignores the seed)" if arm["deterministic"] else ""
+        normalized = "—" if arm["normalized"] is None else f"{arm['normalized']:.3f}"
+        mean_rank = "—" if arm["mean_rank"] is None else f"{arm['mean_rank']:.2f}"
+        baseline_rate = "—" if vs_base is None else f"{vs_base:.0%}"
+        reference_rate = "—" if vs_ref is None else f"{vs_ref:.0%}"
+        note_cell = f" {note}" if note else ""
+        rows.append(
+            f"| `{solver}` | {normalized} | {mean_rank} | {baseline_rate} | "
+            f"{reference_rate} |{note_cell} |"
+        )
+    return _render_public_table(
+        summary,
+        begin=PUBLIC_AGGREGATE_BEGIN,
+        end=PUBLIC_AGGREGATE_END,
+        header=PUBLIC_AGGREGATE_TABLE_HEADER,
+        separator="|---|---:|---:|---:|---:|---|",
+        rows=rows,
+        source_digest=source_digest,
+        source_path=source_path,
+    )
+
+
+def render_public_ackley_table(
+    summary: dict,
+    *,
+    source_digest: str = "",
+    source_path: str = PUBLIC_SUMMARY_PATH,
+) -> str:
+    """Render the Ackley table quoted by the explanation page."""
+    cells = sorted(
+        (
+            cell
+            for cell in summary.get("cells", {}).values()
+            if cell.get("problem") == PUBLIC_ACKLEY_PROBLEM
+        ),
+        key=lambda cell: (cell["mean_final"], cell["solver"]),
+    )
+    if not cells:
+        raise ValueError(f"summary has no cells for {PUBLIC_ACKLEY_PROBLEM!r}")
+    rows = [
+        f"| `{cell['solver']}` | {cell['mean_final']:.6g} ± {cell['sd_final']:.3g} "
+        f"| {cell['repeats']} | {cell['mean_solver_seconds'] * 1000:.1f} ms |"
+        for cell in cells
+    ]
+    return _render_public_table(
+        summary,
+        begin=PUBLIC_ACKLEY_BEGIN,
+        end=PUBLIC_ACKLEY_END,
+        header=PUBLIC_ACKLEY_TABLE_HEADER,
+        separator="|---|---:|---:|---:|",
+        rows=rows,
+        source_digest=source_digest,
+        source_path=source_path,
+    )
+
+
+PUBLIC_BLOCKS = (
+    (PUBLIC_AGGREGATE_BEGIN, PUBLIC_AGGREGATE_END),
+    (PUBLIC_ACKLEY_BEGIN, PUBLIC_ACKLEY_END),
+)
+
+
+def _document_markers_are_valid(document: str) -> bool:
+    """Reject unknown, empty-label, and unterminated generated markers."""
+    prefixes = GENERATED_BLOCK_PREFIX_RE.findall(document)
+    markers = GENERATED_BLOCK_RE.findall(document)
+    if len(prefixes) != len(markers):
+        return False
+    known_markers = {marker for pair in PUBLIC_BLOCKS for marker in pair}
+    return all(marker in known_markers for marker in markers)
+
+
+def _replace_public_block(document, generated, begin, end, header, headings):
+    begin_count = document.count(begin)
+    end_count = document.count(end)
+    if begin_count or end_count:
+        if begin_count != 1 or end_count != 1:
+            raise ValueError("benchmark table markers must occur exactly once")
+        start = document.index(begin)
+        end_marker = document.find(end, start)
+        if end_marker < 0:
+            raise ValueError("benchmark table markers are out of order")
+        finish = end_marker + len(end)
+        return document[:start] + generated + document[finish:]
+
+    heading_end = max(
+        (
+            document.find(heading) + len(heading)
+            for heading in headings
+            if document.find(heading) >= 0
+        ),
+        default=-1,
+    )
+    table_start = document.find(header, heading_end)
+    if table_start < 0:
+        raise ValueError(f"documentation has no table for {header!r}")
+
+    table_end = table_start
+    for line in document[table_start:].splitlines(keepends=True):
+        if not line.startswith("|"):
+            break
+        table_end += len(line)
+    suffix = document[table_end:]
+    separator = (
+        "\n" if suffix.startswith("\n") and not suffix.startswith("\n\n") else ""
+    )
+    return document[:table_start] + generated + separator + suffix
+
+
+def public_benchmark_tables_match(document: str, generated_blocks: dict) -> bool:
+    """Return whether every known generated block exactly matches its render."""
+    if not _document_markers_are_valid(document):
+        return False
+    for begin, end in PUBLIC_BLOCKS:
+        generated = generated_blocks.get(begin)
+        if generated is None:
+            continue
+        if document.count(begin) != 1 or document.count(end) != 1:
+            return False
+        start = document.index(begin)
+        end_marker = document.find(end, start)
+        if end_marker < 0:
+            return False
+        finish = end_marker + len(end)
+        if document[start:finish] != generated:
+            return False
+    return True
+
+
+def replace_public_benchmark_tables(document: str, generated_blocks: dict) -> str:
+    """Replace all generated blocks, bootstrapping unmarked tables."""
+    if not _document_markers_are_valid(document):
+        markers = GENERATED_BLOCK_RE.findall(document)
+        if len(GENERATED_BLOCK_PREFIX_RE.findall(document)) != len(markers):
+            raise ValueError(
+                "documentation contains malformed generated benchmark markers"
+            )
+        known_markers = {marker for pair in PUBLIC_BLOCKS for marker in pair}
+        unknown_markers = sorted(
+            set(marker for marker in markers if marker not in known_markers)
+        )
+        raise ValueError(
+            "documentation contains generated benchmark blocks without a renderer: "
+            + ", ".join(unknown_markers)
+        )
+
+    document = _replace_public_block(
+        document,
+        generated_blocks[PUBLIC_AGGREGATE_BEGIN],
+        PUBLIC_AGGREGATE_BEGIN,
+        PUBLIC_AGGREGATE_END,
+        PUBLIC_AGGREGATE_TABLE_HEADER,
+        ("### Cross-problem aggregate",),
+    )
+    return _replace_public_block(
+        document,
+        generated_blocks[PUBLIC_ACKLEY_BEGIN],
+        PUBLIC_ACKLEY_BEGIN,
+        PUBLIC_ACKLEY_END,
+        PUBLIC_ACKLEY_TABLE_HEADER,
+        ("### " + PUBLIC_ACKLEY_PROBLEM, "### One problem in full"),
+    )
+
+
+def render_public_benchmark_blocks(
+    summary, *, source_digest="", source_path=PUBLIC_SUMMARY_PATH
+):
+    return {
+        PUBLIC_AGGREGATE_BEGIN: render_public_cross_problem_table(
+            summary,
+            source_digest=source_digest,
+            source_path=source_path,
+        ),
+        PUBLIC_ACKLEY_BEGIN: render_public_ackley_table(
+            summary,
+            source_digest=source_digest,
+            source_path=source_path,
+        ),
+    }
+
+
+def public_ackley_table_matches(document: str, generated: str) -> bool:
+    """Return whether the Ackley block matches, with all markers validated."""
+    if not _document_markers_are_valid(document):
+        return False
+    return public_benchmark_tables_match(
+        document,
+        {PUBLIC_ACKLEY_BEGIN: generated},
+    )
+
+
+def replace_public_ackley_table(document: str, generated: str) -> str:
+    """Replace the Ackley block, bootstrapping the first marked render."""
+    if not _document_markers_are_valid(document):
+        raise ValueError(
+            "documentation contains malformed or unknown generated benchmark markers"
+        )
+    return _replace_public_block(
+        document,
+        generated,
+        PUBLIC_ACKLEY_BEGIN,
+        PUBLIC_ACKLEY_END,
+        PUBLIC_ACKLEY_TABLE_HEADER,
+        ("### " + PUBLIC_ACKLEY_PROBLEM, "### One problem in full"),
+    )
+
+
+def replace_public_cross_problem_table(document: str, generated: str) -> str:
+    """Replace the cross-problem aggregate block, bootstrapping its table."""
+    if not _document_markers_are_valid(document):
+        raise ValueError(
+            "documentation contains malformed or unknown generated benchmark markers"
+        )
+    return _replace_public_block(
+        document,
+        generated,
+        PUBLIC_AGGREGATE_BEGIN,
+        PUBLIC_AGGREGATE_END,
+        PUBLIC_AGGREGATE_TABLE_HEADER,
+        ("### Cross-problem aggregate",),
+    )
+
+
+def update_public_ackley_doc(
+    summary_path: Path, docs_path: Path, *, write: bool
+) -> bool:
+    """Check or update the public benchmark tables from one committed summary.
+
+    Returns ``True`` when the document already matched (or was updated) and
+    ``False`` only for check-mode drift. The caller owns the CLI exit status.
+    """
+    source_bytes = summary_path.read_bytes()
+    summary = json.loads(source_bytes)
+    generated_blocks = render_public_benchmark_blocks(
+        summary,
+        source_digest=hashlib.sha256(source_bytes).hexdigest(),
+    )
+    document = docs_path.read_text(encoding="utf-8")
+    if public_benchmark_tables_match(document, generated_blocks):
+        return True
+    if not write:
+        return False
+    updated = replace_public_benchmark_tables(document, generated_blocks)
+    docs_path.write_text(updated, encoding="utf-8")
+    return True
+
+
+def render_generated_outputs(summary: dict) -> dict:
+    """Render every committed output owned by a distilled summary."""
+    agg, common, omitted, tied = aggregate(summary)
+    replay_args = argparse.Namespace(
+        run_date="",
+        commit="",
+    )
+    meta = build_meta(summary, replay_args)
+    return {
+        "RESULTS.md": render_markdown(summary, agg, common, omitted, tied, meta),
+        "benchmark.html": render_html(summary, agg, common, omitted, tied, meta),
+    }
+
+
+def generated_output_mismatches(
+    summary_path: Path,
+    artifact_dir: Path,
+    docs_path: Path,
+):
+    """List stale outputs derived from one summary, including docs blocks."""
+    source_bytes = summary_path.read_bytes()
+    summary = json.loads(source_bytes)
+    rendered = render_generated_outputs(summary)
+    mismatches = []
+
+    expected_summary = source_bytes
+    summary_output = artifact_dir / "summary.json"
+    try:
+        actual_summary = summary_output.read_bytes()
+    except OSError:
+        actual_summary = None
+    if actual_summary != expected_summary:
+        mismatches.append("summary.json")
+
+    for name, expected in rendered.items():
+        path = artifact_dir / name
+        try:
+            actual = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            actual = None
+        if actual != expected:
+            mismatches.append(name)
+
+    generated_blocks = render_public_benchmark_blocks(
+        summary,
+        source_digest=hashlib.sha256(source_bytes).hexdigest(),
+    )
+    try:
+        document = docs_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        document = None
+    if document is None or not public_benchmark_tables_match(
+        document, generated_blocks
+    ):
+        mismatches.append(docs_path.name)
+    return mismatches
+
+
+def write_generated_outputs(
+    summary_path: Path,
+    artifact_dir: Path,
+    docs_path: Path,
+) -> None:
+    """Write generated RESULTS/HTML and every generated documentation block."""
+    source_bytes = summary_path.read_bytes()
+    summary = json.loads(source_bytes)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "summary.json").write_bytes(source_bytes)
+    for name, rendered in render_generated_outputs(summary).items():
+        (artifact_dir / name).write_text(rendered, encoding="utf-8")
+    generated_blocks = render_public_benchmark_blocks(
+        summary,
+        source_digest=hashlib.sha256(source_bytes).hexdigest(),
+    )
+    document = docs_path.read_text(encoding="utf-8")
+    docs_path.write_text(
+        replace_public_benchmark_tables(document, generated_blocks),
+        encoding="utf-8",
+    )
 
 
 PAGE_CSS = """
@@ -721,7 +1371,10 @@ def render_html(summary, agg, common, omitted, tied, meta) -> str:
 (Optuna {meta['optuna_version']}), run through Optuna's own benchmark harness
 (<code>kurobako {meta['kurobako_version']}</code>) on {len(summary['problems'])} problems &times;
 {meta['repeats']} repeats at a budget of {meta['budget']} trials. Lower is better everywhere;
-every arm of a given (problem, repeat) sees the same seed, so the comparisons are paired.</p>
+every arm of a given (problem, repeat) sees the same seed, so the comparisons are paired.{
+    f" Run {meta['run_date']}" if meta['run_date'] else ""}{
+    f" at commit <code>{meta['run_commit']}</code>" if meta['run_commit'] else ""}{
+    "." if meta['run_date'] or meta['run_commit'] else ""}</p>
 
 <h2>Cross-problem aggregate</h2>
 <p class="lede">Over the {len(common)} problems every arm ran. <code>normalized</code> is 0 for the
@@ -765,6 +1418,17 @@ def build_meta(summary, args) -> dict:
             optuna = version.split("optuna=")[1].split(",")[0].strip()
             break
     repeats = max((c["repeats"] for c in summary["cells"].values()), default=0)
+    # The run stamp persisted by main() at distil time wins over the command
+    # line, so a `--summary` replay keeps the original run's identity.
+    run = provenance.get("run", {})
+    environment = provenance.get("environment")
+    if isinstance(environment, dict):
+        kuroba_version = environment.get("kurobako_binary") or "(unavailable)"
+    else:
+        # Historical summaries predate environment provenance. Preserve their
+        # measured values, but do not recover a harness version from a CLI
+        # default that was never persisted in the artifact.
+        kuroba_version = "(unavailable)"
     return {
         "repeats": repeats,
         "seed_range": (
@@ -773,9 +1437,11 @@ def build_meta(summary, args) -> dict:
             else (str(seeds[0]) if seeds else "?")
         ),
         "budget": ", ".join(str(b) for b in summary["budget"]),
-        "kurobako_version": args.kurobako_version,
+        "kurobako_version": kuroba_version,
         "problem_versions": ", ".join(provenance.get("problem_versions") or ["?"]),
         "optuna_version": optuna or "(absent)",
+        "run_date": run.get("date") or args.run_date,
+        "run_commit": run.get("commit") or args.commit,
     }
 
 
@@ -785,28 +1451,135 @@ def main() -> None:
     parser.add_argument(
         "--summary", type=Path, help="a previously distilled summary.json"
     )
+    parser.add_argument("--out", type=Path, help="directory for the artifacts")
+    public_mode = parser.add_mutually_exclusive_group()
+    public_mode.add_argument(
+        "--check",
+        action="store_true",
+        help="check all generated outputs against --summary",
+    )
+    public_mode.add_argument(
+        "--write",
+        action="store_true",
+        help="update all generated outputs from --summary",
+    )
     parser.add_argument(
-        "--out", type=Path, required=True, help="directory for the artifacts"
+        "--docs",
+        "--public-doc",
+        dest="public_doc",
+        type=Path,
+        default=Path("docs/explanation/benchmarks.md"),
+        help="public benchmark explanation page (for --check/--write)",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        help="repository root for git provenance (defaults to the current directory)",
+    )
+    parser.add_argument(
+        "--python",
+        dest="python_executable",
+        help="Python interpreter used by the optional Optuna arm",
+    )
+    parser.add_argument(
+        "--source-git-sha",
+        help="full source-tree git SHA captured before output creation",
+    )
+    parser.add_argument(
+        "--source-git-dirty",
+        choices=("true", "false", "unknown"),
+        help="source-tree dirty state captured before output creation",
     )
     parser.add_argument(
         "--kurobako-version",
-        default="0.2.10",
-        help="the harness version, which kurobako does not stamp into its records",
+        help="the installed kurobako harness version, when already measured",
+    )
+    parser.add_argument(
+        "--run-date",
+        default="",
+        help="the date the suite ran (ISO), stamped into the provenance because "
+        "neither kurobako's records nor the artifacts carry one otherwise",
+    )
+    parser.add_argument(
+        "--commit",
+        default="",
+        help="the measured tree's commit (append `+dirty` when the worktree "
+        "was not clean), stamped for the same reason as --run-date",
     )
     args = parser.parse_args()
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    if args.check or args.write:
+        if args.result or not args.summary:
+            parser.error("--check/--write require --summary and do not accept --result")
+        artifact_dir = args.out or args.summary.parent
+        if args.write:
+            write_generated_outputs(
+                args.summary,
+                artifact_dir,
+                args.public_doc,
+            )
+            mismatches = []
+        else:
+            mismatches = generated_output_mismatches(
+                args.summary,
+                artifact_dir,
+                args.public_doc,
+            )
+        if mismatches:
+            raise SystemExit(
+                f"generated benchmark output drift: {', '.join(mismatches)}; "
+                f"run --write with --summary {args.summary}"
+            )
+        print(
+            f"{'updated' if args.write else 'checked'} generated benchmark outputs "
+            f"in {artifact_dir} and {args.public_doc} from {args.summary}"
+        )
+        return
+
+    if not args.out:
+        parser.error("--out is required unless --check or --write is used")
+    if not args.result and not args.summary:
+        parser.error("pass --result or --summary")
+
     written = ["RESULTS.md", "benchmark.html"]
     if args.result:
         summary = distil(args.result)
+        source_git_dirty = _UNSET
+        if args.source_git_dirty is not None:
+            source_git_dirty = {
+                "true": True,
+                "false": False,
+                "unknown": None,
+            }[args.source_git_dirty]
+        summary.setdefault("provenance", {})["environment"] = collect_provenance(
+            repo_root=args.repo_root,
+            environment=os.environ,
+            python_executable=args.python_executable,
+            kurobako_version=args.kurobako_version,
+            git_sha=(_UNSET if args.source_git_sha is None else args.source_git_sha),
+            git_dirty=source_git_dirty,
+        )
+        args.out.mkdir(parents=True, exist_ok=True)
+        # Persist the run stamp inside the summary, so a later `--summary`
+        # replay re-renders the pages with the ORIGINAL run's date and commit
+        # rather than the replay's.
+        if args.run_date or args.commit:
+            summary.setdefault("provenance", {})["run"] = {
+                "date": args.run_date,
+                "commit": args.commit,
+            }
         (args.out / "summary.json").write_text(
             json.dumps(summary, indent=1, sort_keys=True)
         )
         written.insert(0, "summary.json")
     elif args.summary:
-        summary = json.loads(args.summary.read_text())
+        source_bytes = args.summary.read_bytes()
+        summary = json.loads(source_bytes)
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "summary.json").write_bytes(source_bytes)
+        written.insert(0, "summary.json")
     else:
-        raise SystemExit("pass --result or --summary")
+        raise AssertionError("validated --result/--summary above")
 
     agg, common, omitted, tied = aggregate(summary)
     meta = build_meta(summary, args)

@@ -1115,7 +1115,7 @@ pub fn run_with_population(
     study.optimize(move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
         let mut point = Assignment::new();
         for spec in evaluated.schema() {
-            let value = ctx.suggest(spec.name(), spec.distribution())?;
+            let value = ctx.suggest_declared(spec.name())?;
             point.insert(spec.name(), value);
         }
         let constraints = evaluated.constraints(&point);

@@ -28,10 +28,24 @@ pub(crate) struct SeedCurve {
 /// Empty when the trial carries no fan (a single-seed trial) or reports nothing
 /// for `obj`.
 pub(crate) fn seed_curves(trial: &FrozenTrial, obj: usize) -> Vec<SeedCurve> {
+    if obj != 0 {
+        return Vec::new();
+    }
     trial
         .replicates
         .iter()
         .filter_map(|rep| {
+            // The painter is the scalar band view. Reject a partially written
+            // or multi-objective replicate rather than plotting one component
+            // of an objective vector whose declared width is unknown here.
+            if rep.values.len() != 1
+                || rep
+                    .intermediates
+                    .iter()
+                    .any(|(_, values)| values.len() != 1)
+            {
+                return None;
+            }
             let mut points: Vec<(f64, f64)> = rep
                 .intermediates
                 .iter()
@@ -274,5 +288,19 @@ mod tests {
         let curves = seed_curves(with_fan, 0);
         assert!(curves.len() >= 2, "several seeds to draw a band across");
         assert!(!band_envelope(&curves).is_empty());
+    }
+
+    #[test]
+    fn a_replicate_with_wrong_objective_arity_is_omitted_from_scalar_curves() {
+        let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
+        t.state = TrialState::Complete;
+        let mut replicate = ReplicateResult::new(0, 7, vec![0.9, 1.1]);
+        replicate.intermediates = vec![(1, vec![0.8, 1.2])];
+        t.replicates = vec![replicate];
+
+        assert!(
+            seed_curves(&t, 0).is_empty(),
+            "a scalar band must not accept a multi-objective replicate"
+        );
     }
 }

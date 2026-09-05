@@ -16,19 +16,23 @@ property of the study rather than something you build around it.
 
 {{ code_block("multiseed", section="study") }}
 
-Four decisions, all on the study rather than in your objective:
+Four decisions, all on the study rather than in your objective. Rust spells
+all four on the `SeedProtocol` builder, as the listing shows; Python takes
+them as `create_study` keywords with lowercase string values:
 
 - **`n_seeds`** — how many tuning replicates each trial runs. Each replicate gets
   its own seed, derived from the study seed so the whole thing stays reproducible.
 - **`n_test_seeds`** — held-out seeds, disjoint from the tuning ones. Nothing tunes
   on these.
-- **the aggregator** — how replicates collapse to one number. `Iqm` (interquartile
-  mean) discards the extremes; `MeanMinusStd` penalises variance directly; `Mean`
-  and `Median` are the obvious ones.
-- **the pairing** — whether trials share tuning seeds (`Paired`, the default) or
-  draw independent ones. Paired is a variance-reduction trick: comparing two
-  configurations on the *same* seeds removes the seed's contribution from the
-  comparison.
+- **the aggregator** (`aggregate=`) — how replicates collapse to one number:
+  `"iqm"` (interquartile mean, `Iqm` in Rust) discards the extremes;
+  `"mean_minus_std"` (`MeanMinusStd`) penalises variance directly; `"mean"`
+  and `"median"` are the obvious ones. (The CLI flag spells the second
+  `mean-minus-std`.)
+- **the pairing** (`pairing=`) — whether trials share tuning seeds
+  (`"paired"`/`Paired`, the default) or draw independent ones. Paired is a
+  variance-reduction trick: comparing two configurations on the *same* seeds
+  removes the seed's contribution from the comparison.
 
 Your objective does not change shape. It is called once per replicate and returns
 one number; the fan and the aggregation happen around it.
@@ -36,9 +40,8 @@ one number; the fan and the aggregation happen around it.
 ## Re-evaluate on held-out seeds
 
 Tuning-set performance is optimistic by construction — you selected on it. The
-held-out seeds are what tell you how much of your improvement was real:
-
-{{ code_block("multiseed", section="parity") }}
+held-out seeds are what tell you how much of your improvement was real — the
+listing above already ends with the call: `study.reevaluate(objective, k)`.
 
 `reevaluate` takes the top *k* trials by tuning score, runs them on the test
 seeds, and reports both numbers. The **gap** between them is the interesting

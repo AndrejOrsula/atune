@@ -2,8 +2,11 @@
 //!
 //! Usage: `atune_gui [STUDY]`, where `STUDY` is an optional storage spec
 //! (`study.atj`, `study.db`, `atune://host:port`, `:memory:`); with no argument
-//! it opens the bundled deterministic demo. On `wasm32` the browser entry is the
-//! library's `start`, so this binary's `main` is an empty stub there.
+//! it opens the bundled deterministic demo. The remote `atune://` observer has
+//! no authentication or TLS: use loopback or a private VPN with firewall and
+//! cloud/network ACLs, or put an mTLS-authenticated proxy in front when those
+//! protections are required. On `wasm32` the browser entry is the library's
+//! `start`, so this binary's `main` is an empty stub there.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,6 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Installs native stderr diagnostics while preserving host-owned subscribers.
 #[cfg(not(target_arch = "wasm32"))]
 fn init_tracing() {
+    // The GUI's native subscriber enables `tracing-log`, so eframe's `log!`
+    // diagnostics reach this same stderr stream instead of the no-op logger.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("atune_gui=warn"));
     drop(

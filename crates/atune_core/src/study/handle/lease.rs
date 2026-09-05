@@ -160,6 +160,16 @@ impl Study {
                 self.release_trial_slot();
                 Ok(None)
             }
+            // `start_trial` returns this only on the two paths guarded by
+            // `durable_replacement`, which is set only when it was handed a
+            // `pending` reservation — and this call site passes `None`. So the
+            // branch is not reachable through this function, and the panic
+            // records that rather than inventing a recovery for a state that
+            // would mean the guard had been removed underneath it.
+            #[expect(
+                clippy::unreachable,
+                reason = "no pending reservation is passed, so no replacement can be unavailable"
+            )]
             Ok(StartTrial::ReplacementUnavailable) => {
                 unreachable!("ordinary trial creation has no replacement reservation")
             }
@@ -310,6 +320,22 @@ impl Study {
                 ));
             }
         };
+        // the one new line: the ask-time space with growth applied — a
+        // no-op returning `space` untouched for every study without an open
+        // parameter.
+        let space = match self.widened_space(&view, space, operation) {
+            Ok(space) => space,
+            Err(error) => {
+                return Err(self.reservation_failure(
+                    lifecycle,
+                    reservation,
+                    Some(record.number),
+                    error,
+                    durable_replacement,
+                    operation,
+                ));
+            }
+        };
         let drawn = match self.sampler.sample_relative(&view, &meta, &space) {
             Ok(assignment) => assignment,
             Err(error) => {
@@ -415,7 +441,7 @@ impl Study {
             }
         };
         let lease =
-            match LeaseGuard::start(Arc::clone(&self.storage), Arc::clone(&self.clock), token) {
+            match LeaseGuard::start(&self.storage, Arc::clone(&self.clock), token, operation) {
                 Ok(lease) => lease,
                 Err(error) => {
                     let cleanup =
@@ -447,6 +473,7 @@ impl Study {
             TrialRuntime {
                 study: self.id,
                 storage: &*self.storage,
+                operation,
                 lease: Some(lease),
                 sampler: &*self.sampler,
                 scheduler: &*self.scheduler,
@@ -455,6 +482,7 @@ impl Study {
                 relative,
                 fixed,
                 resolved: Assignment::new(),
+                policy_memo: BTreeMap::new(),
                 recorded: BTreeMap::new(),
                 attempt,
                 pruned: false,
@@ -663,25 +691,23 @@ impl Study {
                 }
             };
 
-            let lease = match LeaseGuard::start(
-                Arc::clone(&self.storage),
-                Arc::clone(&self.clock),
-                token,
-            ) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    let rollback = self.rollback_resumed_claim(lifecycle, target, token, &error);
-                    return Err(match rollback {
-                        Ok(()) => error,
-                        Err(cleanup) => combine_errors(
-                            "resume setup failed and rollback cleanup failed",
-                            &error,
-                            &cleanup,
-                        ),
-                    });
-                }
-            };
-            let ctx = match self.build_resume_ctx(record, lease) {
+            let lease =
+                match LeaseGuard::start(&self.storage, Arc::clone(&self.clock), token, operation) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        let rollback =
+                            self.rollback_resumed_claim(lifecycle, target, token, &error);
+                        return Err(match rollback {
+                            Ok(()) => error,
+                            Err(cleanup) => combine_errors(
+                                "resume setup failed and rollback cleanup failed",
+                                &error,
+                                &cleanup,
+                            ),
+                        });
+                    }
+                };
+            let ctx = match self.build_resume_ctx(record, lease, operation) {
                 Ok(ctx) => ctx,
                 Err(error) => {
                     let rollback = self.rollback_resumed_claim(lifecycle, target, token, &error);
@@ -752,7 +778,12 @@ impl Study {
     /// configuration is settled). The trial resumes from its **own** latest
     /// checkpoint reference, exposed through
     /// [`TrialCtx::parent_checkpoint`](crate::objective::TrialCtx::parent_checkpoint).
-    fn build_resume_ctx(&self, record: FrozenTrial, lease: LeaseGuard) -> Result<TrialCtx<'_>> {
+    fn build_resume_ctx(
+        &self,
+        record: FrozenTrial,
+        lease: LeaseGuard,
+        operation: OperationId,
+    ) -> Result<TrialCtx<'_>> {
         let target = record.id;
         let view = self.view()?;
         let meta = record.meta(self.config.seed());
@@ -767,15 +798,22 @@ impl Study {
             TrialRuntime {
                 study: self.id,
                 storage: &*self.storage,
+                operation,
                 lease: Some(lease),
                 sampler: &*self.sampler,
                 scheduler: &*self.scheduler,
                 view,
                 space: SpaceSchema::empty(),
                 relative: Assignment::new(),
+                // The trial's recorded distributions ride along (evaluated
+                // before `record.params` moves the record): a resumed
+                // objective that must render a categorical needs the choices
+                // its recorded index points into, and the trial's own audit
+                // trail is the one honest source.
+                recorded: record.distributions.clone(),
                 fixed: record.params,
                 resolved: Assignment::new(),
-                recorded: BTreeMap::new(),
+                policy_memo: BTreeMap::new(),
                 attempt: 0,
                 pruned: false,
                 paused: false,

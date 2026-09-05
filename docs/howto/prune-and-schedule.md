@@ -14,15 +14,19 @@ attached to the study.
 ## Report intermediate values
 
 An objective that never reports cannot be pruned — there is nothing for the
-scheduler to look at. Reporting is one call per step, and the return value is what
-makes it work:
+scheduler to look at. Reporting is one call per step against the curve being
+trained:
 
 {{ code_block("pruning", section="objective") }}
 
-`report` hands back a decision and `?` propagates it. When the scheduler says
-stop, the objective returns early and the study records the trial as **pruned**
-with its last intermediate value as its objective value. That last detail matters
-more than it looks — see [the curve](#the-curve-must-improve-with-the-resource).
+In Rust the call is `ctx.report(step, &values)?` — it sits inside the study
+listing below — and when the scheduler says stop, that call returns the
+[pruned sentinel](../reference/errors.md#errortrialpruned) that `?`
+propagates. In Python the same moment is `trial.report(value, step)` raising
+`atune.Pruned`, as the listing above shows. Either way the objective returns
+early and the study records the trial as **pruned** with its last intermediate
+value as its objective value. That last detail matters more than it looks —
+see [the curve](#the-curve-must-improve-with-the-resource).
 
 The step you report at is a *resource*: an epoch, a batch, a fold, a simulated
 second. It must increase, and it must mean the same thing on every trial, because
@@ -75,13 +79,15 @@ its best-so-far instead.
 
 Pruning is easy to configure and easy to configure into a no-op.
 
-{{ code_block("pruning", section="parity") }}
+{{ code_block("pruning", section="counts") }}
 
-The counts tell you whether the pruner ran at all. Zero pruned trials means the
-scheduler never fired — usually a ladder no trial reached, or reports at steps the
-ladder does not contain. Almost everything pruned usually means a ladder too
-aggressive for how noisy the objective is, and `WilcoxonPruner` is the answer to
-that rather than a gentler ladder.
+The example prints those counts in its human-readable summary (the
+`trials : … complete, … pruned` line), and that count is what tells you
+whether the pruner ran at all.
+Zero pruned trials means the scheduler never fired — usually a ladder no trial
+reached, or reports at steps the ladder does not contain. Almost everything
+pruned usually means a ladder too aggressive for how noisy the objective is,
+and `WilcoxonPruner` is the answer to that rather than a gentler ladder.
 
 From the command line, `atune trials` shows each trial's state, so pruned and
 complete trials are distinguishable without writing code — see the

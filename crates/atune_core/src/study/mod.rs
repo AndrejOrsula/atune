@@ -4,7 +4,8 @@
 //! the trials evaluated so far. This module owns both halves:
 //!
 //! - the *data*: the [`StudyConfig`] a study is created from, its [`Budget`],
-//!   and the [`StudyView`] snapshot samplers and schedulers see;
+//!   the raw [`StudyView`] samplers and schedulers see, and the hydrated
+//!   [`StudySnapshot`] observers use;
 //! - the *driving*: [`Study`], the handle that binds storage, sampler,
 //!   scheduler and clock together and turns them into ask/tell and
 //!   [`optimize`](Study::optimize).
@@ -17,11 +18,14 @@
 //! decision points are `ask` and each terminal `tell`.
 
 pub(crate) mod runtime;
+pub(crate) mod space_policy;
 
 mod handle;
 mod lineage;
 mod locator;
 mod observer;
+mod reader;
+mod snapshot;
 mod view;
 
 #[cfg(test)]
@@ -31,6 +35,8 @@ pub use handle::{FinalReport, ReevalEntry, RetryPolicy, RetryRecord, Study, Stud
 pub use lineage::{LineageEntry, fork_lineage};
 pub use locator::StudyLocator;
 pub use observer::{StudyEvent, StudyObserver, TracingObserver};
+pub use reader::StudyReader;
+pub use snapshot::StudySnapshot;
 pub use view::StudyView;
 
 // The identity data types live beside the storage capability, but are

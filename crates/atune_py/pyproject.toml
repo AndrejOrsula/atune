@@ -9,8 +9,9 @@ description = "Rust-native, RL-first hyperparameter optimization for Python"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0 OR MIT" }
 readme = "README.md"
-# `Study.trials_dataframe()` returns numpy arrays, so numpy is a hard runtime
-# dependency (the Rust `numpy` crate binds its C-API). The floor is
+# `Study.trials_dataframe()` returns NumPy numeric columns alongside Python
+# object-list columns, so NumPy is a hard runtime dependency (the Rust `numpy`
+# crate binds its C-API). The floor is
 # conservative; the crate builds against numpy 0.29 which supports numpy >= 1.x.
 dependencies = ["numpy>=1.21"]
 
@@ -18,5 +19,10 @@ dependencies = ["numpy>=1.21"]
 # The wheel build turns the extension-module feature on (it is off by default so
 # the crate's embedded-Python Rust tests can link libpython); see Cargo.toml.
 features = ["extension-module"]
-# The compiled module is `atune`.
-module-name = "atune"
+# Mixed Rust/Python layout: the package shim and generated sibling stubs live
+# under `python/atune`, while the native extension is `atune/atune` with the
+# platform's native-extension suffix.
+# Keeping the extension one level below the package avoids the import shadowing
+# pitfall documented by maturin and lets all three generated stubs ship.
+python-source = "python"
+module-name = "atune.atune"

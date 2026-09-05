@@ -186,6 +186,22 @@ mod tests {
     }
 
     #[test]
+    fn same_header_opaque_state_is_preserved_but_concrete_restore_rejects_payload() {
+        let storage = MemStorage::new();
+        let study = storage.create_study(StudyConfig::new("opaque")).unwrap();
+        let trial = storage.create_trial(study, None).unwrap().id;
+        let scope = FAN.scope(study, trial);
+        let malformed = StateBlob::new(FAN.kind, FAN.version, serde_json::json!("not-a-fan"));
+
+        storage.put_state(scope.clone(), malformed.clone()).unwrap();
+        assert_eq!(storage.get_state(scope.clone()).unwrap(), Some(malformed));
+        assert!(matches!(
+            FAN.read::<Vec<u64>>(&storage, study, trial),
+            Err(Error::Storage(_))
+        ));
+    }
+
+    #[test]
     fn legacy_shared_v1_is_read_when_the_canonical_key_is_absent() {
         let storage = MemStorage::new();
         let study = storage.create_study(StudyConfig::new("legacy")).unwrap();

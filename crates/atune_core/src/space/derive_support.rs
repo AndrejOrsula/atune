@@ -154,4 +154,22 @@ pub trait Space: Sized {
     /// Fields excluded from the schema (fixed fields, under the derive) are
     /// omitted, so the result round-trips through [`decode`](Space::decode).
     fn encode(&self) -> Assignment;
+
+    /// The growth policy this space declares — which parameters are open,
+    /// and how.
+    ///
+    /// Defaulted to the empty policy, so a hand-written implementation and
+    /// every derive without an `open`/`around` field change nothing. The
+    /// derive overrides it when a field opts in; hand it to
+    /// [`StudyBuilder::policy`](crate::study::StudyBuilder) alongside
+    /// [`schema`](Space::schema).
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`SpacePolicy::insert`](crate::space::SpacePolicy::insert)'s
+    /// validation rejects — typically
+    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace).
+    fn policy() -> Result<crate::space::SpacePolicy> {
+        Ok(crate::space::SpacePolicy::new())
+    }
 }

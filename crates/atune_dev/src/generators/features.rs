@@ -25,8 +25,9 @@ use toml_edit::{DocumentMut, Item, Table};
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "features";
 
-/// The manifests whose features are published, facade first: it is the crate a
-/// user depends on, and `atune_core`'s two features are forwarded through it.
+/// The manifests whose publishable features are documented, facade first: it
+/// is the crate a user depends on, and `atune_core`'s two features are
+/// forwarded through it.
 const MANIFESTS: &[&str] = &["crates/atune/Cargo.toml", "crates/atune_core/Cargo.toml"];
 
 /// Generates the feature reference page.

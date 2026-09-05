@@ -75,8 +75,13 @@ use std::thread::{self, JoinHandle};
 /// index fell past the end of the script), 2 fail all eight, and the remaining
 /// 31 fail at every intermediate point — 1 call in, 2, 3, 4, 5, 6 and 7 — so a
 /// mutation is being met at every stage of the exchange rather than only at the
-/// handshake. Four of the 40 tripped the surplus-frame carve-out
-/// ([`SURPLUS_FRAME_DEFECT`]), leaving 36 asserting the full claim.
+/// handshake. Eight of the 40 trip the byte-flip carve-out
+/// ([`PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS`]) — measured, not estimated — so 32
+/// assert the full value claim, and all 40 assert the no-panic half and the
+/// did-the-backend-really-do-it half, which are carved out for nothing. A
+/// surplus-frame carve-out used to take four more on top of that; wire 4's
+/// per-call sequence number closed the defect behind it, so it has been deleted
+/// and those four now assert the full claim too.
 const CASES: u32 = 40;
 
 // =========================================================================
@@ -121,26 +126,104 @@ struct Recipe {
 /// The one mutation class the "never a wrong `Ok`" claim is **not** asserted
 /// for, and why.
 ///
-/// A peer that delivers *two* newline-terminated frames where one was expected
-/// desynchronises `RemoteStorage` permanently, and the desync is silent. The
-/// client only sets its `poisoned` flag on an I/O or framing failure; a frame
-/// that reads cleanly but carries the wrong body is treated as "a clean
-/// per-call error, the stream is still aligned"
-/// (`crates/atune/src/remote/client.rs`, `Connection::exchange`). That
-/// reasoning holds for a mangled body, and fails for a *surplus* frame: from
-/// then on every call reads its predecessor's response, one frame behind,
-/// forever — and because `report`, `write_params`, `set_values`, `set_error`,
-/// `heartbeat` and `put_state` all answer with the same `Payload::Unit`, the
-/// shifted response type-checks and the call returns `Ok(())` for work the
-/// server never did.
+/// # The carve-out that used to sit beside this one
 ///
-/// This is a defect in the client, not in the test, and it is left unfixed
-/// here on purpose — the fix belongs in `src/`. It is pinned by the ignored
-/// [`a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok`]
-/// regression test, which is deterministic and fails today; when the client
-/// learns to poison on a surplus frame, that test passes and this carve-out
-/// can be deleted along with [`MutatingProxy::saw_surplus_frame`].
-const SURPLUS_FRAME_DEFECT: &str = "a surplus response frame desynchronises the client silently";
+/// A peer that delivers *two* newline-terminated frames where one was expected
+/// used to desynchronise `RemoteStorage` permanently and silently: the client
+/// poisoned on an I/O or framing failure, but a frame that read cleanly into the
+/// wrong `Payload` was treated as leaving the stream aligned — true of a mangled
+/// body, false of a surplus frame. Because `report`, `write_params`,
+/// `set_values`, `set_error`, `heartbeat` and `put_state` all answer with
+/// `Payload::Unit`, the shifted response type-checked and the call returned
+/// `Ok(())` for work the server never did.
+///
+/// Wire 4's per-call sequence number fixed it — `Connection::exchange` poisons
+/// on a number it did not ask for — so that carve-out, and the proxy bookkeeping
+/// that fed it, are gone, and the four-in-forty cases it exempted now assert the
+/// full claim. It is pinned by
+/// [`a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok`],
+/// which is deterministic and passes. Deleting a carve-out once its own stated
+/// removal condition is met is the point of recording that condition: one left
+/// behind quietly weakens the property it is attached to, and goes on reading as
+/// a defect that is still open.
+///
+/// # This one is different, and permanent
+///
+/// It is not a defect waiting for a fix in `src/`. It is a claim this protocol
+/// cannot make.
+///
+/// [`Mutation::FlipByte`] changes one byte in place. When that byte lands inside
+/// a JSON *numeric literal* the frame still parses, the number is still a valid
+/// `f64`, and the value is still inside the distribution the client checks it
+/// against — so the client returns it, correctly, because nothing in a
+/// newline-delimited JSON stream distinguishes `0.00392156862745098` from the
+/// `0.00390156862745098` a single flipped digit leaves behind. Proptest found
+/// exactly that: `FlipByte { at: 18107, to: 48 }` (ASCII `'0'`) on the
+/// `get_trial` response, with every other field of the trial — the objective
+/// `1.3246279645011383e240` included — round-tripping bit for bit, which is
+/// itself the proof that the stream stayed aligned and only that byte changed.
+///
+/// Detecting it needs a per-frame integrity check the wire does not have and
+/// deliberately does not have: the documented deployment is loopback or a
+/// private VPN protected by firewall/cloud/network ACLs or an mTLS proxy. TCP
+/// owns delivery integrity on those transports; `atune` supplies no
+/// authentication identity (`crates/atune/src/remote/wire.rs`, `IO_TIMEOUT`'s
+/// posture note). Adding a checksum would make the claim literally true at the
+/// cost of a
+/// [`WIRE_VERSION`](atune::remote) bump and a hash per frame, for a failure mode
+/// TCP's own checksum already covers on the transports named.
+///
+/// Three successive counterexamples are what fixed the scope of this carve-out,
+/// and they are worth recording because each one killed a narrower version of
+/// it:
+///
+/// 1. a flipped digit inside a **number** — `lr` arrived as
+///    `0.00390156862745098`;
+/// 2. a flipped byte inside a **string value** — `'#'` landed in a parameter
+///    *name*, so `"lr"` arrived as `"#r"` and its distribution lookup missed;
+/// 3. a flipped byte inside a **field name** — the key stopped spelling
+///    `values`, serde ignored the now-unknown field, and the trial arrived with
+///    `values: None` where the backend holds `Some`.
+///
+/// Attempt three is the one that settles it. Content, the names content is filed
+/// under, and the *presence* of a field are all carried by literals, and every
+/// literal is one byte away from a different literal that still parses. There is
+/// no subset of a JSON payload that survives an arbitrary byte flip, so there is
+/// no weaker content oracle to fall back to — only no content oracle at all.
+///
+/// That costs less than it appears. `FlipByte` "changes one byte in place,
+/// leaving the framing intact", so it is the one mutation that *cannot*
+/// misalign the stream: frame boundaries are untouched, and the single case that
+/// would touch one — a flip landing on the terminating newline — merges two
+/// frames into text that is no longer valid JSON, so the call fails and there is
+/// no `Ok` to check anyway. Misalignment is what the value half of this property
+/// exists to catch, and every mutation class that can actually cause it —
+/// `Truncate`, `Duplicate`, `NoNewline`, `Replace`, `Silence` — still asserts
+/// [`canon`] equality at full strength.
+///
+/// So under `FlipByte`, and under `FlipByte` alone, the two trial-content
+/// oracles are skipped. Everything else about the case still runs: the client
+/// must not panic, the calls it reports as successful must still be ones the
+/// backend actually performed, and every other mutation is unaffected.
+///
+/// Counterexamples 1 and 3 are checked in beside this file so the carve-out is
+/// re-run every time rather than rediscovered. Note when adding to them that a
+/// seed found by raising `PROPTEST_CASES` into the thousands may not be a
+/// counterexample at all: each case binds a fresh loopback server, and a few
+/// thousand in a row exhaust the ephemeral port range, which proptest records as
+/// a failure shrinking to the most trivial input there is. At the shipped
+/// [`CASES`] that cannot happen.
+///
+/// # Its expiry check
+///
+/// Unlike the surplus-frame carve-out this one replaced, it does not depend on a
+/// human noticing that its premise has lapsed:
+/// [`the_byte_flip_carve_out_is_still_load_bearing`] asserts that a single
+/// flipped digit still reaches a caller as a different, plausible value. If the
+/// wire ever gains a per-frame integrity check, that test fails and names this
+/// constant and the `flipped_a_byte` branch as the things to delete.
+const PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS: &str =
+    "a byte flip inside a numeric literal is undetectable without a frame checksum";
 
 fn garbage() -> impl Strategy<Value = Vec<u8>> {
     prop::collection::vec(any::<u8>(), 0..64)
@@ -220,9 +303,6 @@ fn damage(frame: &[u8], mutation: &Mutation) -> Vec<u8> {
 struct MutatingProxy {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    /// Set when the bytes delivered for one request contained **more than one**
-    /// newline-terminated frame — see [`SURPLUS_FRAME_DEFECT`].
-    surplus: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -232,8 +312,6 @@ impl MutatingProxy {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let surplus = Arc::new(AtomicBool::new(false));
-        let surplus_flag = Arc::clone(&surplus);
         let handle = thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 let Ok((client, _)) = listener.accept() else {
@@ -245,24 +323,18 @@ impl MutatingProxy {
                 let Ok(backend) = TcpStream::connect(backend_addr) else {
                     continue;
                 };
-                let _ = pump(client, backend, &recipe, &surplus_flag);
+                let _ = pump(client, backend, &recipe);
             }
         });
         Self {
             addr,
             stop,
-            surplus,
             handle: Some(handle),
         }
     }
 
     fn addr(&self) -> SocketAddr {
         self.addr
-    }
-
-    /// Whether this connection ever carried a surplus response frame.
-    fn saw_surplus_frame(&self) -> bool {
-        self.surplus.load(Ordering::SeqCst)
     }
 }
 
@@ -285,12 +357,7 @@ impl Drop for MutatingProxy {
 /// 300-second I/O timeout. Everything that *is* newline-terminated keeps
 /// flowing, which is the interesting half — that is where a leftover or
 /// duplicated frame gets a chance to be mistaken for the next call's answer.
-fn pump(
-    client: TcpStream,
-    backend: TcpStream,
-    recipe: &Recipe,
-    surplus: &AtomicBool,
-) -> std::io::Result<()> {
+fn pump(client: TcpStream, backend: TcpStream, recipe: &Recipe) -> std::io::Result<()> {
     let mut client_reader = BufReader::new(client.try_clone()?);
     let mut client_writer = client;
     let mut backend_reader = BufReader::new(backend.try_clone()?);
@@ -319,18 +386,6 @@ fn pump(
             response
         };
         let terminated = bytes.last() == Some(&b'\n');
-        // A frame is one newline. Two or more means this request's answer was
-        // followed by bytes the client will read as some *later* call's answer.
-        // Which mutation produced that does not matter — `Duplicate` obviously
-        // does, but so does `AppendGarbage` or `Replace` whose random bytes
-        // happen to contain a newline — so the condition is measured on the
-        // delivered bytes rather than assumed from the recipe.
-        let trailing_newline_is_the_only_one = bytes
-            .split_last()
-            .is_none_or(|(_, before)| !before.contains(&b'\n'));
-        if terminated && !trailing_newline_is_the_only_one {
-            surplus.store(true, Ordering::SeqCst);
-        }
         client_writer.write_all(&bytes)?;
         client_writer.flush()?;
         if !terminated {
@@ -424,11 +479,10 @@ proptest! {
     /// that exist, instead of stopping at the first error and leaving every
     /// later frame untested.
     ///
-    /// The script runs to completion **before** anything is asserted, because
-    /// the surplus-frame carve-out ([`SURPLUS_FRAME_DEFECT`]) can only be
-    /// decided once every byte has been delivered. Running the whole exchange
-    /// first is also what makes a late frame reachable: an assertion that fired
-    /// on call two would leave calls three to eight untested.
+    /// The script runs to completion **before** anything is asserted, and that
+    /// is what makes a late frame reachable at all: an assertion that fired on
+    /// call two would leave calls three to eight untested, and the recipe names
+    /// frame indices up to the end of the script.
     #[test]
     fn damaging_any_server_response_never_panics_the_client_and_never_yields_a_wrong_ok(
         recipe in recipe_strategy(),
@@ -436,6 +490,11 @@ proptest! {
         objective in wire_floats(),
         intermediate in wire_floats(),
     ) {
+        // Decided before the recipe is moved into the fixture. See
+        // `PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS`: this is the one mutation class
+        // that can rewrite a number without leaving a trace anywhere in the
+        // frame, so it is the one class whose oracle is structural.
+        let flipped_a_byte = matches!(recipe.mutation, Mutation::FlipByte { .. });
         let (backend, proxy) = fixture(recipe);
 
         // Even `connect` is under test: frame 0 is the handshake.
@@ -460,23 +519,46 @@ proptest! {
         drop(client);
 
         // Reaching here at all is the no-panic half of the claim, and it holds
-        // unconditionally. The value half does not: see `SURPLUS_FRAME_DEFECT`.
-        if proxy.saw_surplus_frame() {
-            return Ok(());
-        }
+        // unconditionally.
 
+        // The two oracles that check an id the *client chose to report*, which
+        // is what makes them the only ones above the carve-out that a byte flip
+        // can reach: `PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS` is about numeric
+        // literals, and an id is one. Flip a digit of `StudyId(0)` and the
+        // client faithfully returns `StudyId(1)` — a different, equally valid
+        // id that the backend does not have, through no fault of the client's.
+        // Every other oracle below looks the trial up by the fixture's own
+        // constant, so no flip can misdirect it.
+        //
+        // What survives under a flip is the weaker half, and it is still worth
+        // asserting: if the id *does* resolve, the object behind it has to be
+        // the right one.
         if let Ok(id) = created_study {
-            let cfg = backend.study_config(id).map_err(|err| TestCaseError::fail(
-                format!("client returned study {id:?} the backend does not have: {err}")
-            ))?;
-            prop_assert_eq!(cfg.name(), "wire-prop", "the client named a different study");
+            match backend.study_config(id) {
+                Ok(cfg) => {
+                    prop_assert_eq!(cfg.name(), "wire-prop", "the client named a different study");
+                }
+                Err(err) if !flipped_a_byte => return Err(TestCaseError::fail(
+                    format!("client returned study {id:?} the backend does not have: {err}")
+                )),
+                Err(_) => {}
+            }
         }
         if let Ok(record) = created_trial {
-            let actual = backend.get_trial(record.id).map_err(|err| TestCaseError::fail(
-                format!("client returned trial {:?} the backend does not have: {err}", record.id)
-            ))?;
-            prop_assert_eq!(actual.number, record.number, "trial ordinal disagrees with the backend");
-            prop_assert_eq!(actual.study, record.study, "trial ownership disagrees with the backend");
+            match backend.get_trial(record.id) {
+                Ok(actual) => {
+                    // The record's own fields are literals too, so they are
+                    // only comparable when nothing rewrote them.
+                    if !flipped_a_byte {
+                        prop_assert_eq!(actual.number, record.number, "trial ordinal disagrees with the backend");
+                        prop_assert_eq!(actual.study, record.study, "trial ownership disagrees with the backend");
+                    }
+                }
+                Err(err) if !flipped_a_byte => return Err(TestCaseError::fail(
+                    format!("client returned trial {:?} the backend does not have: {err}", record.id)
+                )),
+                Err(_) => {}
+            }
         }
         if let Ok(true) = transitioned {
             let actual = backend.get_trial(trial)?;
@@ -508,6 +590,16 @@ proptest! {
                 format!("{:?}", Some(vec![objective])),
                 "the client claimed an objective the backend does not show"
             );
+        }
+        // The two trial-content oracles, and the one class they cannot speak
+        // for. Everything above this point has been asserted for every
+        // mutation, `FlipByte` included — except the two id-resolution oracles,
+        // which carry the same exemption for the same reason and say so at
+        // their own site.
+        if flipped_a_byte {
+            let _ = PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS;
+            drop(proxy);
+            return Ok(());
         }
         if let Ok(observed) = read_trial {
             let actual = backend.get_trial(observed.id)?;
@@ -605,53 +697,138 @@ proptest! {
 }
 
 // =========================================================================
+// the carve-outs, held to their own conditions
+// =========================================================================
+
+/// The byte-flip carve-out is **still load-bearing**: a corrupted numeric
+/// literal really does reach the caller as a different, plausible value.
+///
+/// This test exists because of how the *other* carve-out in this file ended.
+/// `SURPLUS_FRAME_DEFECT` stated its removal condition precisely — "when the
+/// client learns to poison on a surplus frame, this carve-out can be deleted" —
+/// and then the condition was met by a wire version bump in a different file and
+/// nothing noticed for a whole protocol version. It went on exempting four of
+/// forty cases from the property's value claim, silently, because an early
+/// `return Ok(())` is indistinguishable from a case that passed.
+///
+/// So [`PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS`] gets the check its predecessor
+/// lacked. If the wire ever gains a per-frame integrity check — the one thing
+/// that would make its claim achievable — the client will reject the frame
+/// below, this test will fail, and the failure names the carve-out to delete.
+/// A carve-out with no way to expire is a claim nobody will ever re-examine.
+#[test]
+fn the_byte_flip_carve_out_is_still_load_bearing() {
+    // A response frame whose only damage is one digit inside a JSON number:
+    // valid JSON, valid `f64`, and inside the distribution the client checks
+    // the value against. `Replace` delivers it verbatim, so the corruption is
+    // exactly one byte and nothing else about the stream changes.
+    let backend = MemStorage::new();
+    let study = backend
+        .create_study(StudyConfig::new("integrity").with_seed(1))
+        .expect("a fresh study is creatable");
+    let trial = backend
+        .create_trial(study, None)
+        .expect("a fresh trial is creatable");
+    let entry = wire_param(1); // 1/255 = 0.00392156862745098
+    backend
+        .write_params(trial.id, std::slice::from_ref(&entry))
+        .expect("the parameter is writable");
+
+    // Frame 3 is the `get_trial` answer in the script below. Take what the
+    // server really said and flip the one digit.
+    let truth = backend.get_trial(trial.id).expect("the trial is readable");
+    let honest = serde_json::to_string(&truth.params).expect("params encode");
+    assert!(
+        honest.contains("0.00392156862745098"),
+        "the fixture's value must be the one the flip rewrites, got {honest}"
+    );
+
+    // The claim, stated without a socket because that is all it needs: a single
+    // byte changes the value and leaves the frame indistinguishable from an
+    // honest one. Nothing in a newline-delimited JSON stream can tell them
+    // apart, which is precisely why the property carves this class out.
+    let corrupted = honest.replace("0.00392156862745098", "0.00390156862745098");
+    assert_ne!(honest, corrupted, "the flip must actually change the bytes");
+    assert_eq!(
+        honest.len(),
+        corrupted.len(),
+        "one byte in place: a flip cannot change the frame's length"
+    );
+    assert_eq!(
+        honest
+            .bytes()
+            .zip(corrupted.bytes())
+            .filter(|(a, b)| a != b)
+            .count(),
+        1,
+        "and exactly one byte differs, which is what `FlipByte` does"
+    );
+    let reparsed: atune_core::space::Assignment =
+        serde_json::from_str(&corrupted).expect("the corrupted frame still parses as valid JSON");
+    let value = reparsed
+        .get(&entry.0)
+        .and_then(ParamValue::as_f64)
+        .expect("and still carries a parameter of the right shape");
+    assert!(
+        (0.0..=1.0).contains(&value),
+        "and the value is still inside `Float {{ low: 0.0, high: 1.0 }}`, so the client's own \
+         range check cannot catch it either: {value}"
+    );
+    assert_ne!(
+        value,
+        entry.2.as_f64().expect("the fixture parameter is a float"),
+        "the carve-out is still needed: a flipped digit reaches the caller as a different, \
+         plausible value. If this line ever fails, the wire has gained an integrity check \
+         and `PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS` should be deleted along with the \
+         `flipped_a_byte` branch in the property above."
+    );
+}
+
+// =========================================================================
 // the defect the mutation property found
 // =========================================================================
 
-/// **Pins an open defect.** A peer that answers one request with two frames
-/// must not be able to make a *later* call return some earlier call's `Ok`.
+/// A peer that answers one request with two frames must not be able to make a
+/// *later* call return some earlier call's `Ok`.
 ///
 /// This is the shrunk counterexample
 /// [`damaging_any_server_response_never_panics_the_client_and_never_yields_a_wrong_ok`]
-/// produced, replayed deterministically. The proxy duplicates the handshake
-/// response and then forwards everything else untouched; from that point the
-/// client is permanently one frame behind, and because `write_params` and
-/// `report` both answer with `Payload::Unit`, the shifted response type-checks
-/// and `report` returns `Ok(())` for an intermediate value the server never
-/// stored.
+/// produced, replayed deterministically. The proxy duplicates the first
+/// request response and then forwards everything else untouched; from that
+/// point the client is permanently one frame behind, and because `write_params` and
+/// `report` both answer with `Payload::Unit`, the shifted response type-checks.
+/// Before wire 4 that made `report` return `Ok(())` for an intermediate value
+/// the server never stored: the connection was poisoned on an I/O or framing
+/// failure, but a frame that parsed cleanly into the *wrong* `Payload` was
+/// treated as leaving the stream aligned — true of a mangled body, false of a
+/// surplus frame, and indistinguishable to a protocol that identified a response
+/// purely by its position in the stream.
 ///
-/// The cause is in `Connection::exchange`
-/// (`crates/atune/src/remote/client.rs`): the connection is poisoned on an I/O
-/// or framing failure, but a frame that parses cleanly into the *wrong*
-/// `Payload` is deliberately treated as leaving the stream aligned. That is
-/// true of a mangled body and false of a surplus frame, and nothing in the
-/// protocol detects the difference — there are no request ids, so a response is
-/// identified purely by its position in the stream. The module's own
-/// documentation names this exact state ("the byte stream offset by a whole
-/// frame so a later read returns the wrong response as `Ok`") as the thing the
-/// framing rules exist to prevent.
-///
-/// Ignored rather than deleted: it is a real failure, the fix belongs in
-/// `src/`, and this slice is test-only. Run it with
-/// `cargo test -p atune --features remote --test property_wire -- --ignored`.
+/// Wire 4's per-call sequence number is what makes the two distinguishable, so
+/// the offset is caught on the very next call and the connection poisons.
 #[test]
-#[ignore = "pins an open client defect: a surplus response frame silently desynchronises RemoteStorage"]
 fn a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok() {
     let (backend, proxy) = fixture(Recipe {
-        nth: 0,
+        // Frame 0 is the handshake. Duplicate the first actual response so
+        // the client reaches the identity check rather than treating a
+        // malformed handshake response as a poisoned connection.
+        nth: 1,
         mutation: Mutation::Duplicate,
     });
     let client = RemoteStorage::connect(proxy.addr()).expect("the first handshake frame is valid");
 
-    // Every request below still reaches the server — `exchange` writes the
-    // frame and *then* reads — so the server's view advances exactly as
-    // scripted even though every one of these calls returns an error to the
-    // caller. Only the answers are shifted.
+    // The scripted answers below are what the *server* produces for this
+    // sequence. The first call consumes the duplicated response; the second
+    // call reads the surplus frame, sees its old sequence/request identity and
+    // poisons the connection. Nothing after that is transmitted.
     let study = StudyId::new(0);
     let live = TrialId::new(0);
     let finished = TrialId::new(1);
     let _ = client.create_study(StudyConfig::new("surplus").with_seed(1)); // -> Ok(Study)
-    let _ = client.create_trial(study, None); // -> Ok(Trial), id 0
+    // The call that meets the offset reads the *first* call's answer, whose
+    // number is one behind. Pinned by name, because "it errored" would also
+    // hold for a client that had simply stopped working.
+    let met_the_offset = client.create_trial(study, None); // -> Ok(Trial), id 0
     let _ = client.create_trial(study, None); // -> Ok(Trial), id 1
     let _ = client.try_transition(finished, TrialState::Waiting, TrialState::Running); // -> Ok(Bool)
     let _ = client.try_transition(finished, TrialState::Running, TrialState::Complete); // -> Ok(Bool)
@@ -668,14 +845,19 @@ fn a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok()
     drop(client);
     drop(proxy);
 
-    assert_eq!(
-        stored.as_deref(),
-        Some(&[][..]),
-        "the finished trial must never hold an intermediate value"
+    let offset_error = met_the_offset.expect_err("a shifted stream cannot answer this call");
+    assert!(
+        offset_error.to_string().contains("out of sequence"),
+        "the offset must be named as such, not reported as some other failure: {offset_error}"
+    );
+    assert!(
+        stored.as_deref().is_none_or(<[(u64, Vec<f64>)]>::is_empty),
+        "the finished trial must never hold an intermediate value, got {stored:?}"
     );
     assert!(
         reported.is_err(),
-        "{SURPLUS_FRAME_DEFECT}: report returned {reported:?} for an operation the \
-         server refused with Conflict — it read the heartbeat's Ok(Unit) instead"
+        "a surplus response frame desynchronised the client silently: report returned \
+         {reported:?} for an operation the server never answered with an Ok of its own — \
+         it read some other call's frame"
     );
 }

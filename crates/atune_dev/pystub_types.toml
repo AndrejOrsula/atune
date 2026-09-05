@@ -1,4 +1,5 @@
-# The type annotations pyo3 cannot supply, for `crates/atune_py/atune.pyi`.
+# The type annotations pyo3 cannot supply, for the generated stubs under
+# `crates/atune_py/python/atune/`.
 #
 # the *live* `atune` module for the symbol set, the parameter names and defaults
 # (pyo3's derived `__text_signature__`) and the docstrings (pyo3's `__doc__`,
@@ -20,19 +21,20 @@
 # keyword-only.
 
 [stub]
-# Emitted verbatim at the top of the stub, in this order.
+# Candidate imports. The generator emits only names used by each module, in this
+# order, so strict checkers do not report package-only imports in sibling stubs.
 imports = [
   "from collections.abc import Callable, Sequence",
   "from enum import Enum",
-  "from types import ModuleType",
   "from typing import Any, TypeAlias, TypeVar",
   "",
   "import datetime",
   "import numpy.typing",
 ]
-# Emitted after the imports. `_T` makes `suggest_categorical` return the very
-# object the caller passed in, which is what the binding does (it stores the
-# `str(x)` label and hands back `choices[index]`) and what an `Any` would hide.
+# Candidate lines emitted after the imports when their names are referenced.
+# `_T` makes `suggest_categorical` return the very object the caller passed in,
+# which is what the binding does (it stores the `str(x)` label and hands back
+# `choices[index]`) and what an `Any` would hide.
 prelude = [
   "_T = TypeVar(\"_T\")",
   "JSONValue: TypeAlias = None | bool | int | float | str | list[\"JSONValue\"] | dict[str, \"JSONValue\"]",
@@ -44,12 +46,12 @@ prelude = [
 [constants]
 "atune.__version__" = "str"
 
-# Module members that are themselves modules. `ModuleType` is honest about what
-# they are; their *contents* are annotated under `[symbols]` below but cannot be
-# rendered into this single file — see the banner the generator writes.
+# Module members that are themselves modules. The package stub renders these as
+# imports of the sibling generated stubs; the output paths remain explicit table
+# data so a missing or stale module entry fails closed.
 [submodules]
-samplers = "ModuleType"
-schedulers = "ModuleType"
+samplers = "crates/atune_py/python/atune/samplers.pyi"
+schedulers = "crates/atune_py/python/atune/schedulers.pyi"
 
 # ---------------------------------------------------------------------------
 # atune
@@ -58,19 +60,17 @@ schedulers = "ModuleType"
 [symbols."atune.create_study"]
 returns = "Study"
 # `sampler`/`scheduler` are the opaque handles `atune.samplers` and
-# `atune.schedulers` produce. Their classes live in those submodules, which a
-# single-file package stub cannot name (the same limitation the banner records),
-# so the annotation is `Any` **by decision recorded here** rather than by the
-# generator degrading an unannotated symbol — which it never does.
-params = { direction = "str | Sequence[str] | None", sampler = "Any", scheduler = "Any", pruner = "Any", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float" }
+# `atune.schedulers` produce. The package stub imports those typed siblings, so
+# the annotations preserve the actual handle classes instead of falling back to
+# `Any`.
+params = { direction = "str | Sequence[str] | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float" }
 
-# The reopen half of one-study-per-storage-spec. `sampler`/`scheduler` are `Any`
-# for the same reason `create_study`'s are; the recorded knobs (`direction`,
+# The reopen half of one-study-per-storage-spec. The recorded knobs (`direction`,
 # `seed`, `metric_names`, the multi-seed group) are deliberately absent from the
 # signature, because they come back out of storage.
 [symbols."atune.load_study"]
 returns = "Study"
-params = { storage = "str", name = "str | None", study_name = "str | None", sampler = "Any", scheduler = "Any", pruner = "Any" }
+params = { storage = "str", name = "str | None", study_name = "str | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None" }
 
 # --- atune.Study -----------------------------------------------------------
 
@@ -163,11 +163,12 @@ returns = "StudyDirection"
 [symbols."atune.Study.metric_names"]
 returns = "list[str] | None"
 
-# One numpy array per column, all of equal length. numpy is a hard runtime
-# dependency of the wheel (`pyproject.toml`), so naming its types costs a type
-# checker nothing it does not already have.
+# Numeric columns are numpy arrays; state and categorical columns are Python
+# lists. All columns have equal length. numpy is a hard runtime dependency of
+# the wheel (`pyproject.toml`), so naming its types costs a type checker nothing
+# it does not already have.
 [symbols."atune.Study.trials_dataframe"]
-returns = "dict[str, numpy.typing.NDArray[Any]]"
+returns = "dict[str, numpy.typing.NDArray[Any] | list[Any]]"
 
 # --- atune.Trial -----------------------------------------------------------
 
@@ -236,6 +237,14 @@ params = { name = "str", low = "float", high = "float", log = "bool", step = "fl
 returns = "int"
 params = { name = "str", low = "int", high = "int", log = "bool", step = "int" }
 
+[symbols."atune.Trial.suggest_open_float"]
+returns = "float"
+params = { name = "str", low = "float | None", high = "float | None", log = "bool", around = "float | None", times = "float | None", plus = "float | None", sides = "str | None", limit = "tuple[float | None, float | None] | None" }
+
+[symbols."atune.Trial.suggest_open_int"]
+returns = "int"
+params = { name = "str", low = "int | None", high = "int | None", log = "bool", around = "int | None", times = "float | None", plus = "float | None", sides = "str | None", limit = "tuple[float | None, float | None] | None" }
+
 # --- atune.FrozenTrial -----------------------------------------------------
 
 [symbols."atune.FrozenTrial.error"]
@@ -293,6 +302,9 @@ returns = "float | None"
 [symbols."atune.FrozenTrial.values"]
 returns = "list[float] | None"
 
+[symbols."atune.FrozenTrial.constraints"]
+returns = "list[float] | None"
+
 # --- atune.ReevalReport / ReevalEntry / LineageNode ------------------------
 
 [symbols."atune.ReevalReport.best"]
@@ -331,7 +343,7 @@ returns = "float | None"
 # ---------------------------------------------------------------------------
 # atune.samplers
 #
-# Checked on every run, not rendered: see the banner in `atune.pyi`. `Random`'s
+# Rendered into `samplers.pyi` and checked on every run. `Random`'s
 # and `Tpe`'s `seed` keeps its `int | None` annotation because the keyword is
 # still *in* the signature — but passing it raises because determinism is
 # the *study* seed, and a keyword that was accepted and ignored made

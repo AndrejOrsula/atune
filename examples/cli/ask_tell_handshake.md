@@ -82,8 +82,10 @@ what order relative to any other worker.
 
 `--sampler tpe` works here too, and reads the study's finished trials the way
 `atune run` does. `tell` runs the same sampler/scheduler terminal callbacks and
-durable finalization outbox as the library. The scripted CLI exposes only its
-stateless samplers and no report-driven scheduler; stateful or pruning
+durable finalization outbox as the library. The scripted CLI exposes only
+samplers that persist no state between invocations — TPE re-derives everything
+from the study's recorded trials on each `ask` — and no report-driven
+scheduler; stateful or pruning
 composition uses `atune run` or the library rather than silently losing state.
 
 ### Several workers

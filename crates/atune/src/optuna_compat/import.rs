@@ -68,7 +68,8 @@
 //!   `Storage` writer (they are reserved on [`FrozenTrial`](atune_core::trial::FrozenTrial))
 //!   and are dropped, as is the multi-seed replicate fan
 //!   (`atune:tune_replicates` / `atune:test_replicates`), which is a per-trial
-//!   state-blob side channel out of scope for this slice.
+//!   state-blob side channel out of scope for this slice. Constraint vectors
+//!   (`atune:constraints`) are restored as typed constraint state.
 //! - **User attrs** round-trip as portable JSON at study and trial scope.
 //!   `atune:` is reserved for bridge-generated provenance; known keys are
 //!   interpreted as above and unknown reserved keys are reported as semantic
@@ -89,12 +90,16 @@ use std::io::BufRead;
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, WorkerId};
+use atune_core::pareto::{
+    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
+};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
     FinalizationIntent, OutboxAdvanceRequest, OutboxPhase, ReservationOutcome,
-    ReserveAndCreateRequest, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+    ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage,
 };
 use atune_core::study::{Direction, ResourceUnit, StudyConfig};
 use serde_json::Value;
@@ -180,14 +185,15 @@ impl ImportReport {
     }
 
     /// Records one typed incompatibility and its human-readable reason.
-    fn incompatible(&mut self, error: Error) {
-        match error {
-            Error::Incompatible { param, reason } => {
-                self.incompatible += 1;
-                self.note(format!("{param}: {reason}"));
-            }
-            _ => unreachable!("only Error::Incompatible may be recorded as skipped"),
-        }
+    ///
+    /// Takes the two parts rather than an [`Error`]: every caller either builds
+    /// them here or has already destructured an `Error::Incompatible`, so a
+    /// signature that could accept any other variant would only be describing a
+    /// case that has to be refused at run time. This one cannot be handed the
+    /// wrong error at all.
+    fn incompatible(&mut self, param: &str, reason: &str) {
+        self.incompatible += 1;
+        self.note(format!("{param}: {reason}"));
     }
 }
 
@@ -206,8 +212,10 @@ impl ImportReport {
 ///
 /// # Errors
 ///
-/// [`Error::Storage`] if a line cannot be read or is malformed, or if the
-/// destination backend faults while a study or trial is being written;
+/// [`Error::Storage`] if a line cannot be read or is malformed (including a
+/// ragged non-empty constraint width within one non-deleted source study, even
+/// when a row with that width would otherwise be skipped as incompatible), or
+/// if the destination backend faults while a study or trial is being written;
 /// [`Error::Unsupported`] if the destination lacks the atomic lifecycle
 /// capability. Only typed [`Error::Incompatible`] entries are counted in the
 /// returned [`ImportReport`] and skipped.
@@ -220,7 +228,8 @@ pub fn import_journal<R: BufRead>(reader: R, storage: &dyn Storage) -> Result<Im
     build_model(&ops, &mut studies, &mut trials, &mut report)?;
     report.parsed = trials.len();
 
-    // Stage every source trial before creating any destination record. This
+    // Stage and validate every source trial, including each study's
+    // constraint-width schema, before creating any destination record. This
     // makes malformed input a source error, not a partially imported study.
     let staged = stage_trials(&studies, &trials, &mut report)?;
     let configs = studies
@@ -325,6 +334,7 @@ struct StagedTrial {
     params: Vec<(String, Distribution, ParamValue)>,
     intermediates: Vec<(u64, Vec<f64>)>,
     user_attrs: UserAttrs,
+    constraints: Option<Vec<f64>>,
     outcome: StagedOutcome,
 }
 
@@ -389,10 +399,7 @@ fn build_model(
                     .get_mut(index)
                     .ok_or_else(|| malformed("DELETE_STUDY references an unknown study_id"))?;
                 study.deleted = true;
-                report.incompatible(incompatible(
-                    format!("study {index}"),
-                    "deleted study is not imported",
-                ));
+                report.incompatible(&format!("study {index}"), "deleted study is not imported");
             }
             Some(OP_SET_STUDY_USER_ATTR) => {
                 let index = study_index(op)
@@ -419,10 +426,10 @@ fn build_model(
                 op.get("system_attr")
                     .and_then(Value::as_object)
                     .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no object system_attr"))?;
-                report.incompatible(incompatible(
+                report.incompatible(
                     "study system attr",
                     "Optuna sampler state has no atune representation",
-                ));
+                );
             }
             Some(OP_CREATE_TRIAL) => {
                 let study = study_index(op)
@@ -469,15 +476,15 @@ fn build_model(
                 op.get("system_attr")
                     .and_then(Value::as_object)
                     .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR has no object system_attr"))?;
-                report.incompatible(incompatible(
+                report.incompatible(
                     "trial system attr",
                     "Optuna sampler state has no atune representation",
-                ));
+                );
             }
-            Some(other) => report.incompatible(incompatible(
-                format!("op code {other}"),
+            Some(other) => report.incompatible(
+                &format!("op code {other}"),
                 "Optuna operation is not represented by atune",
-            )),
+            ),
             None => return Err(malformed("operation has no integer op_code")),
         }
     }
@@ -616,10 +623,10 @@ fn populate_template(
             .as_object()
             .ok_or_else(|| malformed("template system_attrs is not an object"))?;
         if !system.is_empty() {
-            report.incompatible(incompatible(
+            report.incompatible(
                 "trial system attr",
                 "Optuna sampler state has no atune representation",
-            ));
+            );
         }
     }
     Ok(())
@@ -672,21 +679,91 @@ fn parse_directions(value: Option<&Value>) -> Result<Vec<Direction>> {
 /// The loop deliberately keeps validating the remainder of a trial after its
 /// first incompatibility. A malformed field must win over a later semantic
 /// incompatibility; otherwise malformed source data would be reported as a
-/// harmless skip.
+/// harmless skip. Once all trials have been validated, the source rows are
+/// checked for one exact non-empty constraint width per non-deleted source
+/// study. That schema pass includes rows whose other fields were skipped as
+/// typed incompatibilities.
 fn stage_trials(
     studies: &[PendingStudy],
     trials: &[PendingTrial],
     report: &mut ImportReport,
 ) -> Result<Vec<StagedTrial>> {
     let mut staged = Vec::with_capacity(trials.len());
+    let mut constraint_widths = Vec::with_capacity(trials.len());
     for (ordinal, trial) in trials.iter().enumerate() {
         match stage_trial(studies, ordinal, trial, report) {
-            Ok(trial) => staged.push(trial),
-            Err(error @ Error::Incompatible { .. }) => report.incompatible(error),
+            Ok(trial) => {
+                if let Some(constraints) = &trial.constraints {
+                    constraint_widths.push((trial.study, constraints.len()));
+                }
+                staged.push(trial);
+            }
+            Err(Error::Incompatible { param, reason }) => {
+                // Deleted studies are already excluded by stage_trial and
+                // retain their historical skip semantics. Every other
+                // incompatible source row still participates in the
+                // study-wide constraint schema check.
+                if studies.get(trial.study).is_some_and(|study| !study.deleted)
+                    && let Some(width) = source_constraint_width(trial)?
+                {
+                    constraint_widths.push((trial.study, width));
+                }
+                report.incompatible(&param, &reason);
+            }
             Err(error) => return Err(error),
         }
     }
+    validate_constraint_widths(studies, &constraint_widths)?;
     Ok(staged)
+}
+
+/// Validates the study-wide constraint schema before destination creation.
+///
+/// An empty vector is represented by `None` and remains undeclared. The first
+/// non-empty vector in each source study establishes that study's width; a
+/// later non-empty vector with another width is malformed source data rather
+/// than a trial-local incompatibility. Widths come from every non-deleted
+/// source row, including rows whose other fields returned
+/// `Error::Incompatible`. Keeping this pass after per-trial staging lets any
+/// malformed field win over a cross-trial incompatibility.
+fn validate_constraint_widths(
+    studies: &[PendingStudy],
+    constraint_widths: &[(usize, usize)],
+) -> Result<()> {
+    let mut widths = vec![None; studies.len()];
+    for &(study, width) in constraint_widths {
+        let expected = widths.get_mut(study).ok_or_else(|| {
+            malformed(format!(
+                "trial references unknown study {study} while validating constraints"
+            ))
+        })?;
+        match expected {
+            Some(expected) if *expected != width => {
+                return Err(malformed(format!(
+                    "study {study} has ragged constraint widths: expected {expected}, got {width}"
+                )));
+            }
+            None => *expected = Some(width),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reads the effective constraint width from a source row that was not staged.
+///
+/// `stage_trial` has already parsed this metadata before returning an
+/// incompatibility, so this second pass only retains the width and does not
+/// change report accounting. Repeating the last-write-wins walk keeps duplicate
+/// source attrs consistent with `trial_metadata`.
+fn source_constraint_width(trial: &PendingTrial) -> Result<Option<usize>> {
+    let mut width = None;
+    for (key, value) in &trial.user_attrs {
+        if key == "atune:constraints" {
+            width = parse_constraints(value)?.map(|constraints| constraints.len());
+        }
+    }
+    Ok(width)
 }
 
 /// Semantically validates one complete source trial without touching storage.
@@ -738,7 +815,7 @@ fn stage_trial(
         }
     }
 
-    let (error_text, user_attrs) = trial_metadata(trial, report)?;
+    let (error_text, constraints, user_attrs) = trial_metadata(trial, report)?;
     let outcome = match trial.state {
         Some(STATE_COMPLETE) => {
             let values = trial
@@ -821,6 +898,7 @@ fn stage_trial(
             .map(|(&step, &value)| (step, vec![value]))
             .collect(),
         user_attrs,
+        constraints,
         outcome,
     })
 }
@@ -864,7 +942,9 @@ fn reconstruct(
                 report.committed += 1;
                 report.trials = report.committed;
             }
-            Ok(TrialImportOutcome::Incompatible(error)) => report.incompatible(error),
+            Ok(TrialImportOutcome::Incompatible { param, reason }) => {
+                report.incompatible(&param, &reason);
+            }
             Err(error) => {
                 report.failed += 1;
                 return Err(error);
@@ -889,17 +969,17 @@ fn build_config(study: &PendingStudy, report: &mut ImportReport) -> StudyConfig 
             "atune:exported_by" => {}
             "atune:seed" => match value.as_str().and_then(|s| s.parse::<u64>().ok()) {
                 Some(seed) => config = config.with_seed(seed),
-                None => report.incompatible(incompatible(
+                None => report.incompatible(
                     "study attr `atune:seed`",
                     "value is not an unsigned integer",
-                )),
+                ),
             },
             "atune:resource_unit" => match value.as_str() {
                 Some(label) => config = config.with_resource_unit(resource_unit(label)),
-                None => report.incompatible(incompatible(
-                    "study attr `atune:resource_unit`",
-                    "value is not a string",
-                )),
+                None => {
+                    report
+                        .incompatible("study attr `atune:resource_unit`", "value is not a string");
+                }
             },
             "atune:metric_names" => match value.as_array() {
                 Some(array) => {
@@ -909,31 +989,28 @@ fn build_config(study: &PendingStudy, report: &mut ImportReport) -> StudyConfig 
                         .collect::<Option<Vec<String>>>()
                     {
                         Some(names) => metric_names = Some(names),
-                        None => report.incompatible(incompatible(
+                        None => report.incompatible(
                             "study attr `atune:metric_names`",
                             "array contains a non-string entry",
-                        )),
+                        ),
                     }
                 }
                 None => {
-                    report.incompatible(incompatible(
-                        "study attr `atune:metric_names`",
-                        "value is not an array",
-                    ));
+                    report.incompatible("study attr `atune:metric_names`", "value is not an array");
                 }
             },
             "atune:seed_protocol" => match parse_seed_protocol(value) {
                 Some(protocol) => config = config.with_seed_protocol(protocol),
-                None => report.incompatible(incompatible(
+                None => report.incompatible(
                     "study attr `atune:seed_protocol`",
                     "value is not a supported seed protocol",
-                )),
+                ),
             },
             other if other.starts_with("atune:") => {
-                report.incompatible(incompatible(
-                    format!("study attr `{other}`"),
+                report.incompatible(
+                    &format!("study attr `{other}`"),
                     "attribute has no atune representation",
-                ));
+                );
             }
             _ => {}
         }
@@ -942,10 +1019,10 @@ fn build_config(study: &PendingStudy, report: &mut ImportReport) -> StudyConfig 
     if let Some(names) = metric_names {
         match config.clone().with_metric_names(names) {
             Ok(updated) => config = updated,
-            Err(_) => report.incompatible(incompatible(
+            Err(_) => report.incompatible(
                 "study attr `atune:metric_names`",
                 "count does not match objective directions",
-            )),
+            ),
         }
     }
     config
@@ -1014,7 +1091,19 @@ fn parse_aggregate(label: &str) -> Option<Aggregate> {
 /// The result of one destination reconstruction attempt.
 enum TrialImportOutcome {
     Committed,
-    Incompatible(Error),
+    /// The trial was skipped for a reason the report names.
+    ///
+    /// Carries the two parts of an `Error::Incompatible` rather than the error
+    /// itself. The variant then *is* the classification: there is no second
+    /// place — a `was_incompatible` bool, a `matches!` at the boundary — that
+    /// can disagree with it, and the report cannot be handed a variant it has
+    /// no rule for.
+    Incompatible {
+        /// What could not be imported.
+        param: String,
+        /// Why, in the words the report prints.
+        reason: String,
+    },
 }
 
 /// Reconstructs one staged trial through the atomic lifecycle capability.
@@ -1031,8 +1120,8 @@ fn reconstruct_trial(
                     "unbounded Optuna import reservation was exhausted".to_owned(),
                 ));
             }
-            Err(error @ Error::Incompatible { .. }) => {
-                return Ok(TrialImportOutcome::Incompatible(error));
+            Err(Error::Incompatible { param, reason }) => {
+                return Ok(TrialImportOutcome::Incompatible { param, reason });
             }
             Err(error) => return Err(error),
         };
@@ -1047,6 +1136,38 @@ fn reconstruct_trial(
         Ok(token) => token,
         Err(error) => return after_reservation_failure(lifecycle, reservation, error),
     };
+
+    if let Some(values) = &trial.constraints {
+        let Ok(arity) = u32::try_from(values.len()) else {
+            return after_claim_failure(
+                lifecycle,
+                token,
+                Error::OutOfRange {
+                    param: "constraints".to_owned(),
+                    detail: "constraint vector has more than u32::MAX dimensions".to_owned(),
+                },
+            );
+        };
+        let blob = match StateBlob::encode(
+            CONSTRAINT_BLOB_KIND,
+            CONSTRAINT_BLOB_VERSION,
+            &TrialConstraints::new(values.clone()),
+        ) {
+            Ok(blob) => blob,
+            Err(error) => return after_claim_failure(lifecycle, token, error),
+        };
+        let request = FencedMutationRequest::new(
+            token,
+            FencedMutation::PutConstraints {
+                scope: constraint_scope(study, token.trial_id()),
+                blob,
+                arity,
+            },
+        );
+        if let Err(error) = lifecycle.fenced_mutate(request) {
+            return after_claim_failure(lifecycle, token, error);
+        }
+    }
 
     for (key, value) in &trial.user_attrs {
         let request = FencedMutationRequest::new(
@@ -1074,22 +1195,22 @@ fn reconstruct_trial(
         }
     }
 
-    let mutation = match &trial.outcome {
-        StagedOutcome::Unfinished => Some(FencedMutation::Pause),
-        StagedOutcome::Complete(_) | StagedOutcome::Pruned | StagedOutcome::Failed(_) => None,
-    };
-    if let Some(mutation) = mutation {
-        if let Err(error) = lifecycle.fenced_mutate(FencedMutationRequest::new(token, mutation)) {
-            return after_claim_failure(lifecycle, token, error);
-        }
-        return Ok(TrialImportOutcome::Committed);
-    }
-
+    // One match over the outcome, not two. The pair this replaced decided
+    // "pause or finalize" in the first and then re-read the same field in the
+    // second, where the paused case had already returned — so the second match
+    // needed an arm for a value that could not arrive, and said so with a panic.
+    // Returning from inside the arm that handles it leaves nothing to assert.
     let outcome = match &trial.outcome {
+        StagedOutcome::Unfinished => {
+            let pause = FencedMutationRequest::new(token, FencedMutation::Pause);
+            if let Err(error) = lifecycle.fenced_mutate(pause) {
+                return after_claim_failure(lifecycle, token, error);
+            }
+            return Ok(TrialImportOutcome::Committed);
+        }
         StagedOutcome::Complete(values) => TerminalOutcome::Complete(values.clone()),
         StagedOutcome::Pruned => TerminalOutcome::Pruned,
         StagedOutcome::Failed(reason) => TerminalOutcome::Failed(reason.clone()),
-        StagedOutcome::Unfinished => unreachable!("unfinished handled above"),
     };
     let request = TerminalRequest::new(token, outcome);
     let key = match lifecycle.terminal_with_intent(request, FinalizationIntent::default()) {
@@ -1126,7 +1247,6 @@ fn after_reservation_failure(
     reservation: atune_core::storage::TrialReservation,
     error: Error,
 ) -> Result<TrialImportOutcome> {
-    let was_incompatible = is_incompatible(&error);
     let cleanup_result = lifecycle.abandon(AbandonRequest::new(
         reservation,
         format!("Optuna import claim failed: {error}"),
@@ -1136,21 +1256,23 @@ fn after_reservation_failure(
         Ok(false) => return Err(Error::LostRace),
         Err(cleanup) => return Err(cleanup_failure(&error, &cleanup)),
     }
-    if was_incompatible {
-        Ok(TrialImportOutcome::Incompatible(error))
-    } else {
-        Err(error)
-    }
+    classify(error)
 }
 
 /// Converts a post-claim failure into a terminal cleanup, so an injected fault
 /// cannot strand the destination in `Running`. Cleanup itself must succeed.
+///
+/// The built-in fresh-destination path preflights source semantics and the
+/// study-wide constraint schema before creating any destination record, so a
+/// post-claim `Error::Incompatible` is not expected there. An injected or
+/// custom backend can still return one; after successful cleanup it is
+/// classified as a skipped incompatibility, with an explicit `Failed`
+/// tombstone left in the destination.
 fn after_claim_failure(
     lifecycle: &dyn TrialLifecycleStorage,
     token: atune_core::storage::TrialOwnerToken,
     error: Error,
 ) -> Result<TrialImportOutcome> {
-    let was_incompatible = is_incompatible(&error);
     let cleanup = TerminalRequest::new(
         token,
         TerminalOutcome::Failed(format!("Optuna import aborted: {error}")),
@@ -1160,11 +1282,7 @@ fn after_claim_failure(
     {
         return Err(cleanup_failure(&error, &cleanup_error));
     }
-    if was_incompatible {
-        Ok(TrialImportOutcome::Incompatible(error))
-    } else {
-        Err(error)
-    }
+    classify(error)
 }
 
 /// Preserves both the original operation error and a cleanup failure.
@@ -1174,18 +1292,30 @@ fn cleanup_failure(original: &Error, cleanup: &Error) -> Error {
     ))
 }
 
-/// Only this typed error is permitted to become an import skip.
-fn is_incompatible(error: &Error) -> bool {
-    matches!(error, Error::Incompatible { .. })
+/// Decides whether a failure is a skip or the end of the import.
+///
+/// Only `Error::Incompatible` becomes a skip; every other error stops the run.
+/// The two cleanup helpers both end here, so the decision is written once and
+/// they cannot drift — which is what the pair of `was_incompatible` booleans it
+/// replaced could do, each classifying an error before its own cleanup and
+/// rebuilding the outcome afterwards.
+fn classify(error: Error) -> Result<TrialImportOutcome> {
+    match error {
+        Error::Incompatible { param, reason } => {
+            Ok(TrialImportOutcome::Incompatible { param, reason })
+        }
+        other => Err(other),
+    }
 }
 
-/// Extracts a trial's `atune:error` (used only when it failed) and counts the
-/// rest of its user attrs that atune cannot store as typed incompatibilities.
+/// Extracts a trial's `atune:error` and typed constraints, and counts the rest
+/// of its user attrs that atune cannot store as typed incompatibilities.
 fn trial_metadata(
     trial: &PendingTrial,
     report: &mut ImportReport,
-) -> Result<(Option<String>, UserAttrs)> {
+) -> Result<(Option<String>, Option<Vec<f64>>, UserAttrs)> {
     let mut error = None;
+    let mut constraints = None;
     let mut user_attrs = UserAttrs::new();
     for (key, value) in &trial.user_attrs {
         match key.as_str() {
@@ -1197,32 +1327,66 @@ fn trial_metadata(
                         .to_owned(),
                 );
             }
+            "atune:constraints" => {
+                constraints = parse_constraints(value)?;
+            }
             // Provenance the round trip re-derives; dropped silently.
             "atune:trial_id" | "atune:aggregate" | "atune:exported_by" => {}
             "atune:retries" | "atune:worker" | "atune:parent_trial_id" => {
-                report.incompatible(incompatible(
-                    format!("trial attr `{key}`"),
+                report.incompatible(
+                    &format!("trial attr `{key}`"),
                     "reserved provenance has no lifecycle storage field",
-                ));
+                );
             }
             "atune:tune_replicates" | "atune:test_replicates" => {
-                report.incompatible(incompatible(
-                    format!("trial attr `{key}`"),
+                report.incompatible(
+                    &format!("trial attr `{key}`"),
                     "multi-seed side-channel is outside Optuna import scope",
-                ));
+                );
             }
             other if other.starts_with("atune:") => {
-                report.incompatible(incompatible(
-                    format!("trial attr `{other}`"),
+                report.incompatible(
+                    &format!("trial attr `{other}`"),
                     "attribute has no atune lifecycle representation",
-                ));
+                );
             }
             _ => {
                 user_attrs.insert(key.clone(), value.clone());
             }
         }
     }
-    Ok((error, user_attrs))
+    Ok((error, constraints, user_attrs))
+}
+
+/// Parses the finite constraint vector emitted by atune's exporters.
+///
+/// An empty vector means that no constraint was declared and therefore does
+/// not create a typed state blob. Non-finite values are rejected: atune's
+/// objective API never emits them, and accepting one here would make a
+/// malformed source look feasible after a lossy conversion.
+fn parse_constraints(value: &Value) -> Result<Option<Vec<f64>>> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| malformed("atune:constraints is not an array"))?;
+    let mut constraints = Vec::with_capacity(values.len());
+    for value in values {
+        let constraint = tolerant_f64(value)
+            .ok_or_else(|| malformed("atune:constraints contains a non-number"))?;
+        if !constraint.is_finite() {
+            return Err(malformed("atune:constraints contains a non-finite value"));
+        }
+        constraints.push(constraint);
+    }
+    if constraints.is_empty() {
+        return Ok(None);
+    }
+    if u32::try_from(constraints.len()).is_err() {
+        return Err(Error::OutOfRange {
+            param: "constraints".to_owned(),
+            detail: "constraint vector has more than u32::MAX dimensions".to_owned(),
+        });
+    }
+    Ok(Some(constraints))
 }
 
 // -------------------------------------------------------------- value mapping
@@ -1523,6 +1687,7 @@ mod tests {
     use super::{import_journal, sanitize_non_finite};
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId};
+    use atune_core::objective::{Outcome, TrialCtx};
     use atune_core::space::{Distribution, ParamValue};
     use atune_core::storage::{
         AbandonRequest, ClaimRequest, Cursor as StorageCursor, FailStaleRequest, FencedMutation,
@@ -1530,7 +1695,7 @@ mod tests {
         OutboxPhase, ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
         StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
     };
-    use atune_core::study::{Direction, StudyConfig};
+    use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
     use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
@@ -1611,8 +1776,366 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exported_constraints_import_as_typed_trial_state() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"constraints","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.5]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = Arc::new(MemStorage::new());
+        let report = import_journal(Cursor::new(text.as_bytes()), storage.as_ref()).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.incompatible, 0);
+
+        let reader = StudyReader::new(storage, StudyId::new(0)).unwrap();
+        let trial = reader
+            .snapshot()
+            .view()
+            .get(atune_core::id::TrialNumber::new(0))
+            .unwrap();
+        assert_eq!(trial.constraints, vec![0.5]);
+    }
+
+    #[test]
+    fn public_export_import_snapshot_preserves_constraints_best_and_front() {
+        let source_storage = Arc::new(MemStorage::new());
+        let source = Study::builder()
+            .storage(Arc::clone(&source_storage) as Arc<dyn Storage>)
+            .budget(Budget::trials(2))
+            .create(StudyConfig::new("snapshot-round-trip"))
+            .unwrap();
+        source
+            .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                let first = ctx.meta().number.get() == 0;
+                let constraints: &[f64] = if first { &[1.0] } else { &[-1.0] };
+                ctx.record_constraints(constraints)?;
+                let value = if first { 0.0 } else { 1.0 };
+                Ok(value.into())
+            })
+            .unwrap();
+
+        let source_snapshot = source.snapshot().unwrap();
+        let source_constraints: Vec<Vec<f64>> = source_snapshot
+            .view()
+            .all()
+            .map(|trial| trial.constraints.clone())
+            .collect();
+        let source_best = source_snapshot.best_trial().map(|trial| trial.number);
+        let source_front: Vec<_> = source_snapshot
+            .pareto_front()
+            .into_iter()
+            .map(|trial| trial.number)
+            .collect();
+
+        let mut journal = Vec::new();
+        crate::optuna_compat::export_study(&source, &mut journal).unwrap();
+
+        let destination_storage = Arc::new(MemStorage::new());
+        let report = import_journal(Cursor::new(journal), destination_storage.as_ref()).unwrap();
+        assert_eq!(report.committed, 2);
+        let destination = StudyReader::new(destination_storage, StudyId::new(0)).unwrap();
+        let imported_snapshot = destination.snapshot();
+        let imported_constraints: Vec<Vec<f64>> = imported_snapshot
+            .view()
+            .all()
+            .map(|trial| trial.constraints.clone())
+            .collect();
+
+        assert_eq!(imported_constraints, source_constraints);
+        assert_eq!(
+            imported_snapshot.best_trial().map(|trial| trial.number),
+            source_best
+        );
+        assert_eq!(
+            imported_snapshot
+                .pareto_front()
+                .into_iter()
+                .map(|trial| trial.number)
+                .collect::<Vec<_>>(),
+            source_front
+        );
+    }
+
+    #[test]
+    fn empty_constraint_vector_remains_undeclared() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"unconstrained","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = MemStorage::new();
+        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+
+        assert_eq!(report.committed, 1);
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn non_finite_constraint_is_rejected_before_destination_mutation() {
+        let text = format!(
+            concat!(
+                r#"{{"op_code":0,"study_name":"non-finite-constraint","directions":[1]}}"#,
+                "\n",
+                "{}",
+            ),
+            template_trial_line(
+                "1.0",
+                "{}",
+                "{}",
+                r#"{"atune:constraints":["@@atune_nonfinite:nan@@"]}"#,
+            ),
+        );
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("non-finite")));
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn ragged_constraint_widths_abort_before_destination_mutation() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"ragged","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.5]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":2.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.25,0.75]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("constraint")));
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn incompatible_and_accepted_ragged_rows_abort_before_destination_mutation() {
+        let unsupported =
+            serde_json::to_string(r#"{"name":"FutureDistribution","attributes":{}}"#).unwrap();
+        let text = format!(
+            concat!(
+                r#"{{"op_code":0,"study_name":"incompatible-ragged","directions":[1]}}"#,
+                "\n",
+                "{}",
+                "{}",
+            ),
+            template_trial_line(
+                "1.0",
+                &format!(r#"{{"x":{unsupported}}}"#),
+                r#"{"x":0}"#,
+                r#"{"atune:constraints":[0.5]}"#,
+            ),
+            template_trial_line("2.0", "{}", "{}", r#"{"atune:constraints":[0.25,0.75]}"#,),
+        );
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(
+            matches!(error, Error::Storage(reason) if reason.contains("ragged constraint widths"))
+        );
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn two_incompatible_ragged_rows_abort_before_destination_mutation() {
+        let unsupported =
+            serde_json::to_string(r#"{"name":"FutureDistribution","attributes":{}}"#).unwrap();
+        let text = format!(
+            concat!(
+                r#"{{"op_code":0,"study_name":"only-incompatible-ragged","directions":[1]}}"#,
+                "\n",
+                "{}",
+                "{}",
+            ),
+            template_trial_line(
+                "1.0",
+                &format!(r#"{{"x":{unsupported}}}"#),
+                r#"{"x":0}"#,
+                r#"{"atune:constraints":[0.5]}"#,
+            ),
+            template_trial_line(
+                "2.0",
+                &format!(r#"{{"x":{unsupported}}}"#),
+                r#"{"x":0}"#,
+                r#"{"atune:constraints":[0.25,0.75]}"#,
+            ),
+        );
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(
+            matches!(error, Error::Storage(reason) if reason.contains("ragged constraint widths"))
+        );
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_trial_wins_over_a_later_ragged_constraint_width() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"precedence","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.5]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":null,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.25,0.75]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = MemStorage::new();
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("complete trial 1")));
+        assert_eq!(storage.study_count().unwrap(), 0);
+        assert_eq!(storage.trial_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn constraint_widths_are_independent_between_source_studies() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"one-dimensional","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":0,"study_name":"two-dimensional","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.5]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":1,"state":1,"value":2.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.25,0.75]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = MemStorage::new();
+        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+
+        assert_eq!(report.studies, 2);
+        assert_eq!(report.committed, 2);
+        assert_eq!(report.incompatible, 0);
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap()
+                .unwrap()
+                .decode::<atune_core::pareto::TrialConstraints>()
+                .unwrap()
+                .values,
+            vec![0.5]
+        );
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(1),
+                    TrialId::new(1),
+                ))
+                .unwrap()
+                .unwrap()
+                .decode::<atune_core::pareto::TrialConstraints>()
+                .unwrap()
+                .values,
+            vec![0.25, 0.75]
+        );
+    }
+
+    #[test]
+    fn deleted_study_skips_constraint_metadata_and_width_validation() {
+        let text = format!(
+            concat!(
+                r#"{{"op_code":0,"study_name":"deleted","directions":[1]}}"#,
+                "\n",
+                "{}",
+                "{}",
+                "{}",
+                r#"{{"op_code":1,"study_id":0}}"#,
+                "\n",
+                r#"{{"op_code":0,"study_name":"surviving","directions":[1]}}"#,
+                "\n",
+                "{}",
+            ),
+            template_trial_line("1.0", "{}", "{}", r#"{"atune:constraints":[0.5]}"#),
+            template_trial_line("2.0", "{}", "{}", r#"{"atune:constraints":[0.25,0.75]}"#,),
+            template_trial_line("3.0", "{}", "{}", r#"{"atune:constraints":"historical"}"#,),
+            template_trial_line_for_study(1, "4.0", "{}", "{}", r#"{"atune:constraints":[-1.0]}"#,),
+        );
+        let storage = MemStorage::new();
+        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+
+        assert_eq!(report.parsed, 4);
+        assert_eq!(report.studies, 1);
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.incompatible, 4);
+        assert_eq!(storage.study_count().unwrap(), 1);
+        assert_eq!(storage.trial_count().unwrap(), 1);
+        let surviving = storage.get_trial(TrialId::new(0)).unwrap();
+        assert_eq!(surviving.single_objective_value(), Some(4.0));
+        assert_eq!(
+            storage
+                .get_state(atune_core::pareto::constraint_scope(
+                    StudyId::new(0),
+                    TrialId::new(0),
+                ))
+                .unwrap()
+                .unwrap()
+                .decode::<atune_core::pareto::TrialConstraints>()
+                .unwrap()
+                .values,
+            vec![-1.0]
+        );
+        assert!(storage.get_trial(TrialId::new(1)).is_err());
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FaultPoint {
+        Constraints,
         Report,
         Terminal,
         AbandonRace,
@@ -1780,6 +2303,14 @@ mod tests {
         }
 
         fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+            if matches!(&request.mutation, FencedMutation::PutConstraints { .. })
+                && self.take(FaultPoint::Constraints)
+            {
+                return Err(Error::Incompatible {
+                    param: "constraints".to_owned(),
+                    reason: "injected post-claim incompatibility".to_owned(),
+                });
+            }
             if matches!(&request.mutation, FencedMutation::Report { .. })
                 && self.take(FaultPoint::Report)
             {
@@ -1820,6 +2351,38 @@ mod tests {
             distribution = distribution,
             internal = internal,
         )
+    }
+
+    fn template_trial_line(
+        value: &str,
+        distributions: &str,
+        params: &str,
+        user_attrs: &str,
+    ) -> String {
+        template_trial_line_for_study(0, value, distributions, params, user_attrs)
+    }
+
+    fn template_trial_line_for_study(
+        study_id: usize,
+        value: &str,
+        distributions: &str,
+        params: &str,
+        user_attrs: &str,
+    ) -> String {
+        let line = serde_json::json!({
+            "op_code": 4,
+            "study_id": study_id,
+            "state": 1,
+            "value": serde_json::from_str::<serde_json::Value>(value).unwrap(),
+            "values": serde_json::Value::Null,
+            "distributions":
+                serde_json::from_str::<serde_json::Value>(distributions).unwrap(),
+            "params": serde_json::from_str::<serde_json::Value>(params).unwrap(),
+            "user_attrs": serde_json::from_str::<serde_json::Value>(user_attrs).unwrap(),
+            "system_attrs": {},
+            "intermediate_values": {},
+        });
+        format!("{}\n", serde_json::to_string(&line).unwrap())
     }
 
     #[test]
@@ -1891,6 +2454,33 @@ mod tests {
             TrialState::Failed
         );
         assert_eq!(storage.raw_trial_calls(), 0);
+    }
+
+    #[test]
+    fn post_claim_incompatibility_leaves_a_failed_tombstone_after_cleanup() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"fault-constraints","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.5]},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = FaultStorage::new(FaultPoint::Constraints);
+        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+
+        assert_eq!(report.studies, 1);
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.trials, 0);
+        assert_eq!(report.committed, 0);
+        assert_eq!(report.incompatible, 1);
+        assert_eq!(report.failed, 0);
+        let trial = storage.get_trial(TrialId::new(0)).unwrap();
+        assert_eq!(trial.state, TrialState::Failed);
+        assert!(
+            trial
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("injected post-claim incompatibility"))
+        );
     }
 
     #[test]

@@ -1,0 +1,1807 @@
+name: Release staging
+
+# A rehearsal of the release assembly, deliberately separate from the wheel and
+# documentation publishing workflows. It is manual-only: bounded-retention
+# matrix transport inputs and one immutable final evidence bundle are retained
+# for review, while no publication, signing, registry, Pages, or rollback target
+# is touched.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-staging
+  cancel-in-progress: false
+
+env:
+  LC_ALL: C
+  MSRV: "1.92.0"
+  CURRENT_RUST: "1.98.0"
+  PYTHON_VERSION: "3.10.12"
+  MATURIN_VERSION: "1.15.0"
+  PIP_VERSION: "25.3"
+  TRUNK_VERSION: "0.21.14"
+  UV_VERSION: "0.8.24"
+  CARGO_DENY: "0.20.2"
+  CARGO_CYCLONEDX_VERSION: "0.5.9"
+  CARGO_CYCLONEDX_CRATE_SHA256: "5d162f67705f0f5038759d73bf546a083bf30e8677c2e944b416bca48d9d69a8"
+  PY_CYCLONEDX_VERSION: "7.3.1"
+  PY_CYCLONEDX_WHEEL_SHA256: "8c5adccefd593e89c0500463649c232625cee8e38dae1a433e057dfa495eff08"
+  CYCLONEDX_SCHEMA_URL: "https://cyclonedx.org/schema/bom-1.5.schema.json"
+  CYCLONEDX_SCHEMA_SHA256: "a00fcba23a44b72179ac1f288be4c3529b59f6e1b3719709a40685f177516b46"
+  SBOM_VALIDATOR_VERSION: "4.25.1"
+  TRANSPORT_RETENTION_DAYS: "7"
+  EVIDENCE_RETENTION_DAYS: "90"
+  CARGO_TERM_COLOR: always
+  PYTHON_RUNTIME_REQUIREMENTS: .github/release/python-runtime-requirements.txt
+  PYTHON_DOCS_BUILD_REQUIREMENTS: .github/release/python-docs-build-requirements.txt
+  PYTHON_TYPING_REQUIREMENTS: crates/atune_py/tests/typing/requirements.txt
+  PYTHON_BOOTSTRAP_REQUIREMENTS: .github/release/python-bootstrap-requirements.txt
+  PYTHON_BUILD_CONSTRAINTS: .github/release/python-build-constraints.txt
+  PYTHON_BUILD_COMPAT_CONSTRAINTS: .github/release/python-build-constraints-compat.txt
+  PYTHON_SBOM_TOOL_REQUIREMENTS: .github/release/sbom-tool-requirements.txt
+  PYTHON_SBOM_VALIDATOR_REQUIREMENTS: .github/release/sbom-validator-requirements.txt
+
+jobs:
+  # Every supported host checks both compiler floors before the Linux assembly
+  # job can run. These are compile/package dry-runs, not publication checks.
+  preflight:
+    name: ${{ matrix.os }} / Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest,    os: linux-x86_64,   rust: "1.92.0" }
+          - { runner: ubuntu-latest,    os: linux-x86_64,   rust: "1.98.0" }
+          - { runner: ubuntu-24.04-arm, os: linux-aarch64,  rust: "1.92.0" }
+          - { runner: ubuntu-24.04-arm, os: linux-aarch64,  rust: "1.98.0" }
+          - { runner: macos-15-intel,   os: macos-x86_64,   rust: "1.92.0" }
+          - { runner: macos-15-intel,   os: macos-x86_64,   rust: "1.98.0" }
+          - { runner: macos-14,         os: macos-aarch64,  rust: "1.92.0" }
+          - { runner: macos-14,         os: macos-aarch64,  rust: "1.98.0" }
+          - { runner: windows-latest,   os: windows-x86_64, rust: "1.92.0" }
+          - { runner: windows-latest,   os: windows-x86_64, rust: "1.98.0" }
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: ${{ matrix.rust }}
+
+      - name: bottom-up crate dry-runs
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for package in atune_core atune_derive atune atune_cli; do
+            cargo check --locked --package "$package" --all-targets --all-features
+            cargo package --locked --package "$package" --list >/dev/null
+          done
+
+  # Native wheel jobs mirror the supported release matrix. Each job installs
+  # and type-checks its own wheel in clean environments before uploading the
+  # immutable input consumed by the Linux assembly job.
+  wheel_stage:
+    name: wheel (${{ matrix.platform.os }} ${{ matrix.platform.arch }})
+    needs: preflight
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          # ARM rows run on native hosted ARM runners so the install/import
+          # smoke is an executable test, not only a cross-built archive check.
+          - { runner: ubuntu-latest,   os: linux,   arch: x86_64, target: x86_64-unknown-linux-gnu,   manylinux: "2_17", python: "3.10.12" }
+          - { runner: ubuntu-24.04-arm, os: linux,   arch: aarch64, target: aarch64-unknown-linux-gnu,   manylinux: "2_17", python: "3.10.12" }
+          - { runner: macos-15-intel,  os: macos,   arch: x86_64, target: x86_64-apple-darwin,         manylinux: "",   python: "3.10.12" }
+          # setup-python has no 3.10.12 macOS arm64 asset; 3.10.11 is the
+          # oldest exact arm64 build and still exercises the abi3-py310 floor.
+          - { runner: macos-14,        os: macos,   arch: aarch64, target: aarch64-apple-darwin,         manylinux: "",   python: "3.10.11" }
+          # The final CPython 3.10 Windows installer is likewise 3.10.11.
+          - { runner: windows-latest,  os: windows, arch: x64,     target: x86_64-pc-windows-msvc,       manylinux: "",   python: "3.10.11" }
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.platform.python }}
+
+      - name: build supported abi3 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: build
+          maturin-version: v${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.CURRENT_RUST }}
+          args: --release --locked --out dist --manifest-path crates/atune_py/Cargo.toml
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+
+      - name: validate the exact wheel filename and WHEEL tags
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          python - "$wheel" "${{ matrix.platform.os }}" "${{ matrix.platform.arch }}" <<'PY'
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          wheel = Path(sys.argv[1])
+          os_name = sys.argv[2]
+          arch = sys.argv[3]
+          project = Path("crates/atune_py/pyproject.toml").read_text(encoding="utf-8")
+          name = re.search(r"^name = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          version = re.search(r"^version = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          normalized_name = re.sub(r"[-_.]+", "_", name)
+          parts = wheel.name[:-4].split("-")
+          if len(parts) < 5 or parts[0] != normalized_name or parts[1] != version:
+              raise SystemExit(f"unexpected wheel identity: {wheel.name}")
+          python_tag, abi_tag, platform_tag = parts[-3:]
+          if (python_tag, abi_tag) != ("cp310", "abi3"):
+              raise SystemExit(f"wheel is not cp310-abi3: {wheel.name}")
+          platform_tokens = platform_tag.split(".")
+          if os_name == "linux":
+              expected_platform = f"manylinux_2_17_{arch}"
+              if expected_platform not in platform_tokens:
+                  raise SystemExit(f"unexpected Linux wheel platform: {wheel.name}")
+          elif os_name == "macos":
+              expected_suffix = "x86_64" if arch == "x86_64" else "arm64"
+              if not all(token.startswith("macosx_") for token in platform_tokens):
+                  raise SystemExit(f"unexpected macOS wheel platform: {wheel.name}")
+              if not all(token.endswith(expected_suffix) for token in platform_tokens):
+                  raise SystemExit(f"unexpected macOS wheel architecture: {wheel.name}")
+          elif os_name == "windows":
+              if platform_tokens != ["win_amd64"]:
+                  raise SystemExit(f"unexpected Windows wheel platform: {wheel.name}")
+          else:
+              raise SystemExit(f"unsupported wheel OS: {os_name}")
+          expected_wheel_member = f"{normalized_name}-{version}.dist-info/WHEEL"
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_members = [member for member in archive.namelist() if member.endswith(".dist-info/WHEEL")]
+              if wheel_members != [expected_wheel_member]:
+                  raise SystemExit(f"unexpected WHEEL members: {wheel_members}")
+              wheel_text = archive.read(expected_wheel_member).decode("utf-8")
+          tags = [line.removeprefix("Tag: ").strip() for line in wheel_text.splitlines() if line.startswith("Tag: ")]
+          expected_tags = {f"cp310-abi3-{token}" for token in platform_tokens}
+          if set(tags) != expected_tags:
+              raise SystemExit(f"WHEEL tags do not match filename: {tags} != {sorted(expected_tags)}")
+          print(f"validated {wheel.name}: {sorted(expected_tags)}")
+          PY
+
+      - name: install and smoke-test the staged wheel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          python -m venv "$RUNNER_TEMP/atune-wheel-staging"
+          smoke_python="$RUNNER_TEMP/atune-wheel-staging/bin/python"
+          if [ "$RUNNER_OS" = Windows ]; then
+            smoke_python="$RUNNER_TEMP/atune-wheel-staging/Scripts/python.exe"
+          fi
+          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r "$GITHUB_WORKSPACE/$PYTHON_RUNTIME_REQUIREMENTS"
+          "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
+          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          echo "staged and installed: $wheel" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: type-check the installed wheel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          typing_venv="$RUNNER_TEMP/atune-typing-venv"
+          python -m venv "$typing_venv"
+          typing_python="$typing_venv/bin/python"
+          typing_pyright="$typing_venv/bin/pyright"
+          if [ "$RUNNER_OS" = Windows ]; then
+            typing_python="$typing_venv/Scripts/python.exe"
+            typing_pyright="$typing_venv/Scripts/pyright.exe"
+          fi
+          "$typing_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r "$GITHUB_WORKSPACE/$PYTHON_TYPING_REQUIREMENTS"
+          "$typing_python" -m pip install --disable-pip-version-check --force-reinstall --no-deps "$wheel"
+          fixture="$(mktemp -d "$RUNNER_TEMP/atune-typing-fixture.XXXXXX")"
+          cp crates/atune_py/tests/typing/consumer.py crates/atune_py/tests/typing/mypy.ini \
+            crates/atune_py/tests/typing/pyrightconfig.json "$fixture/"
+          "$typing_python" - "$wheel" <<'PY'
+          import sys
+          import zipfile
+
+          required = {
+              "atune/__init__.pyi",
+              "atune/samplers.pyi",
+              "atune/schedulers.pyi",
+              "atune/py.typed",
+          }
+          with zipfile.ZipFile(sys.argv[1]) as wheel:
+              members = set(wheel.namelist())
+          missing = sorted(required - members)
+          if missing:
+              raise SystemExit(f"wheel missing typing members: {missing}")
+          PY
+          "$typing_python" - "$fixture/pyrightconfig.json" "$typing_venv" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          config_path = Path(sys.argv[1])
+          venv = Path(sys.argv[2])
+          config = json.loads(config_path.read_text(encoding="utf-8"))
+          config["venvPath"] = str(venv.parent)
+          config["venv"] = venv.name
+          config_path.write_text(
+              json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          (
+            cd "$fixture"
+            PYTHONPATH='' "$typing_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+            PYTHONPATH='' "$typing_python" -m mypy --config-file mypy.ini .
+            PYTHONPATH='' "$typing_pyright" --project pyrightconfig.json
+          )
+
+      - name: write wheel staging metadata
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          python - "$wheel" "dist/wheel-staging-${{ matrix.platform.os }}-${{ matrix.platform.arch }}.json" \
+            "${{ matrix.platform.os }}" "${{ matrix.platform.arch }}" \
+            "${{ matrix.platform.target }}" "${{ matrix.platform.python }}" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          wheel, metadata, os_name, arch, target, python = sys.argv[1:]
+          wheel_path = Path(wheel)
+          with zipfile.ZipFile(wheel_path) as archive:
+              wheel_members = [
+                  member for member in archive.namelist()
+                  if member.endswith(".dist-info/WHEEL")
+              ]
+              if len(wheel_members) != 1:
+                  raise SystemExit("wheel metadata has an unexpected WHEEL member count")
+              wheel_tags = sorted(
+                  line.removeprefix("Tag: ").strip()
+                  for line in archive.read(wheel_members[0]).decode("utf-8").splitlines()
+                  if line.startswith("Tag: ")
+              )
+          payload = {
+              "schema": "atune-wheel-staging/v1",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "platform": {"os": os_name, "arch": arch, "target": target},
+              "python": python,
+              "wheel": wheel_path.name,
+              "sha256": hashlib.sha256(wheel_path.read_bytes()).hexdigest(),
+              "wheel_filename_validated": True,
+              "wheel_tags": wheel_tags,
+              "native_import_smoke": True,
+              "typing_smoke": True,
+          }
+          Path(metadata).write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-wheel-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: dist
+          if-no-files-found: error
+          retention-days: ${{ env.TRANSPORT_RETENTION_DAYS }}
+
+  # This is intentionally a separate, uncached supply-chain check. It installs
+  # the reviewed cargo-deny version into a fresh CARGO_HOME and records the
+  # exact checkout, tool version, advisory refresh policy, and exit status.
+  # The result is an input to assembly, not an advisory note after publication.
+  deny:
+    name: fresh cargo-deny staging check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - name: run fresh cargo-deny and record evidence
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/atune-cargo-deny-home
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/cargo-deny.log"
+          metadata="$RUNNER_TEMP/cargo-deny-metadata.json"
+          : > "$log"
+          if [ -e "$CARGO_HOME" ]; then
+            echo "cargo-deny CARGO_HOME is not fresh: $CARGO_HOME" | tee -a "$log"
+            exit 1
+          fi
+          mkdir -p "$CARGO_HOME"
+          export PATH="$CARGO_HOME/bin:$PATH"
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          cargo install cargo-deny --version "$CARGO_DENY" --locked 2>&1 | tee -a "$log"
+          install_status=${PIPESTATUS[0]}
+          check_status=$install_status
+          advisory_revision=""
+          advisory_remote=""
+          if [ "$install_status" -eq 0 ]; then
+            cargo deny --locked check advisories bans licenses sources 2>&1 | tee -a "$log"
+            check_status=${PIPESTATUS[0]}
+          fi
+          if [ "$check_status" -eq 0 ]; then
+            mapfile -t advisory_dbs < <(
+              find "$CARGO_HOME/advisory-dbs" -mindepth 1 -maxdepth 1 -type d -name 'advisory-db-*' -print
+            )
+            if [ "${#advisory_dbs[@]}" -ne 1 ]; then
+              echo "expected one freshly fetched RustSec database, found ${#advisory_dbs[@]}" | tee -a "$log"
+              check_status=1
+            else
+              advisory_revision=$(git -C "${advisory_dbs[0]}" rev-parse HEAD)
+              advisory_remote=$(git -C "${advisory_dbs[0]}" config --get remote.origin.url)
+              if [ "$advisory_remote" != "https://github.com/RustSec/advisory-db" ]; then
+                echo "unexpected advisory database remote: $advisory_remote" | tee -a "$log"
+                check_status=1
+              fi
+            fi
+          fi
+          export DENY_INSTALL_STATUS="$install_status"
+          export DENY_CHECK_STATUS="$check_status"
+          export DENY_ADVISORY_REVISION="$advisory_revision"
+          export DENY_ADVISORY_REMOTE="$advisory_remote"
+          actual_commit="$(git rev-parse HEAD)"
+          cp Cargo.lock "$RUNNER_TEMP/cargo-deny-Cargo.lock"
+          cp deny.toml "$RUNNER_TEMP/cargo-deny-deny.toml"
+          python3 - "$metadata" "$GITHUB_SHA" "$GITHUB_REF" <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          metadata, expected_commit, ref = sys.argv[1:]
+          actual_commit = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip()
+          version = subprocess.run(
+              ["cargo", "deny", "--version"],
+              check=False,
+              capture_output=True,
+              text=True,
+          ).stdout.strip()
+          cargo_lock_sha256 = hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest()
+          deny_config_sha256 = hashlib.sha256(Path("deny.toml").read_bytes()).hexdigest()
+          payload = {
+              "schema": "atune-cargo-deny-staging/v1",
+              "commit": expected_commit,
+              "checked_commit": actual_commit,
+              "ref": ref,
+              "tool": "cargo-deny",
+              "requested_version": os.environ["CARGO_DENY"],
+              "tool_version": version,
+              "cargo_home_isolated": True,
+              "advisory_database": "fetched into a fresh CARGO_HOME during this run",
+              "advisory_revision": os.environ["DENY_ADVISORY_REVISION"],
+              "advisory_remote": os.environ["DENY_ADVISORY_REMOTE"],
+              "cargo_lock_sha256": cargo_lock_sha256,
+              "deny_config_sha256": deny_config_sha256,
+              "checks": ["advisories", "bans", "licenses", "sources"],
+              "install_exit_code": int(os.environ["DENY_INSTALL_STATUS"]),
+              "check_exit_code": int(os.environ["DENY_CHECK_STATUS"]),
+              "log": "cargo-deny.log",
+          }
+          Path(metadata).write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          test "$actual_commit" = "$GITHUB_SHA"
+          exit "$check_status"
+
+      - name: retain cargo-deny evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-staging-cargo-deny-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cargo-deny.log
+            ${{ runner.temp }}/cargo-deny-metadata.json
+            ${{ runner.temp }}/cargo-deny-Cargo.lock
+            ${{ runner.temp }}/cargo-deny-deny.toml
+          if-no-files-found: error
+          retention-days: ${{ env.TRANSPORT_RETENTION_DAYS }}
+
+  # Linux is the deterministic assembly host for crate archives, the sdist,
+  # docs, rustdoc and the WASM demo. Every output is written outside the checkout;
+  # it has no publication, package-index, Pages, signing-key, or deployment
+  # step; transport uploads above feed this job, and its only assembled output
+  # is the final immutable evidence bundle.
+  assemble:
+    name: assemble local release evidence
+    needs: [preflight, wheel_stage, deny]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      ATUNE_STAGE: ${{ github.workspace }}/../atune-release-staging
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../atune-release-cargo-target
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: ${{ env.CURRENT_RUST }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: verify release Python lock freshness
+        run: python3 .github/release/check_python_locks.py
+
+      - name: verify documentation lock freshness
+        run: python3 docs/_build/check_requirements_lock.py
+
+      - name: install pinned documentation bundler
+        run: cargo install trunk --locked --version ${{ env.TRUNK_VERSION }}
+
+      - name: create disposable staging root
+        shell: bash
+        run: |
+          set -euxo pipefail
+          stage="$ATUNE_STAGE"
+          test ! -e "$stage"
+          mkdir -p "$stage/artifacts" "$stage/docs" "$stage/rollback" "$stage/wheel-metadata" "$stage/cargo-deny"
+
+      - name: download fresh cargo-deny evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-staging-cargo-deny-${{ github.run_id }}
+          path: ${{ env.ATUNE_STAGE }}/cargo-deny
+
+      - name: validate cargo-deny evidence belongs to this commit
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -s "$ATUNE_STAGE/cargo-deny/cargo-deny.log"
+          test -s "$ATUNE_STAGE/cargo-deny/cargo-deny-metadata.json"
+          test -s "$ATUNE_STAGE/cargo-deny/cargo-deny-Cargo.lock"
+          test -s "$ATUNE_STAGE/cargo-deny/cargo-deny-deny.toml"
+          cmp Cargo.lock "$ATUNE_STAGE/cargo-deny/cargo-deny-Cargo.lock"
+          cmp deny.toml "$ATUNE_STAGE/cargo-deny/cargo-deny-deny.toml"
+          python3 - "$ATUNE_STAGE/cargo-deny/cargo-deny-metadata.json" "$GITHUB_SHA" "$CARGO_DENY" <<'PY'
+          import hashlib
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if metadata["commit"] != sys.argv[2] or metadata["checked_commit"] != sys.argv[2]:
+              raise SystemExit("cargo-deny evidence does not match this commit")
+          if metadata["requested_version"] != sys.argv[3] or sys.argv[3] not in metadata["tool_version"]:
+              raise SystemExit("cargo-deny evidence uses an unexpected tool version")
+          if metadata["check_exit_code"] != 0:
+              raise SystemExit("cargo-deny evidence records a failed check")
+          if not metadata["cargo_home_isolated"]:
+              raise SystemExit("cargo-deny evidence is not from an isolated home")
+          if metadata["advisory_remote"] != "https://github.com/RustSec/advisory-db":
+              raise SystemExit("cargo-deny evidence used an unexpected advisory source")
+          if re.fullmatch(r"[0-9a-f]{40}", metadata["advisory_revision"]) is None:
+              raise SystemExit("cargo-deny evidence omitted the RustSec revision")
+          if metadata["cargo_lock_sha256"] != hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest():
+              raise SystemExit("cargo-deny evidence used a different Cargo.lock")
+          if metadata["deny_config_sha256"] != hashlib.sha256(Path("deny.toml").read_bytes()).hexdigest():
+              raise SystemExit("cargo-deny evidence used a different deny.toml")
+          PY
+
+      - name: download every natively tested wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-wheel-*
+          path: ${{ env.ATUNE_STAGE }}/wheel-inputs
+          merge-multiple: true
+
+      - name: validate and stage the tested wheel matrix
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - "$ATUNE_STAGE/wheel-inputs" "$ATUNE_STAGE" "$GITHUB_SHA" "$GITHUB_RUN_ID" <<'PY'
+          import hashlib
+          import json
+          import shutil
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          inputs = Path(sys.argv[1])
+          stage = Path(sys.argv[2])
+          commit = sys.argv[3]
+          run_id = sys.argv[4]
+          expected = {
+              ("linux", "x86_64"): "manylinux",
+              ("linux", "aarch64"): "manylinux",
+              ("macos", "x86_64"): "macosx",
+              ("macos", "aarch64"): "macosx",
+              ("windows", "x64"): "win_",
+          }
+          wheels = sorted(inputs.rglob("*.whl"))
+          metadata_files = sorted(inputs.rglob("wheel-staging-*.json"))
+          if len(wheels) != len(expected) or len(metadata_files) != len(expected):
+              raise SystemExit(
+                  f"expected {len(expected)} wheels and metadata files, "
+                  f"got {len(wheels)} and {len(metadata_files)}"
+              )
+          seen = set()
+          for metadata_path in metadata_files:
+              metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+              if metadata["schema"] != "atune-wheel-staging/v1":
+                  raise SystemExit(f"unexpected wheel metadata schema: {metadata_path}")
+              if metadata["commit"] != commit or metadata["run_id"] != run_id:
+                  raise SystemExit(f"wheel metadata does not match this run: {metadata_path}")
+              if not metadata["native_import_smoke"] or not metadata["typing_smoke"]:
+                  raise SystemExit(f"wheel smoke evidence is incomplete: {metadata_path}")
+              if not metadata["wheel_filename_validated"] or not metadata["wheel_tags"]:
+                  raise SystemExit(f"wheel tag evidence is incomplete: {metadata_path}")
+              platform = metadata["platform"]
+              key = (platform["os"], platform["arch"])
+              if key not in expected or key in seen:
+                  raise SystemExit(f"unexpected or duplicate wheel platform: {key}")
+              wheel_matches = [path for path in wheels if path.name == metadata["wheel"]]
+              if len(wheel_matches) != 1:
+                  raise SystemExit(f"wheel named by metadata is absent or duplicated: {metadata['wheel']}")
+              wheel = wheel_matches[0]
+              if hashlib.sha256(wheel.read_bytes()).hexdigest() != metadata["sha256"]:
+                  raise SystemExit(f"wheel checksum mismatch: {wheel}")
+              parts = wheel.name[:-4].split("-")
+              if len(parts) < 5 or parts[-3:-1] != ["cp310", "abi3"]:
+                  raise SystemExit(f"wheel tag does not match cp310-abi3: {wheel.name}")
+              platform_tokens = parts[-1].split(".")
+              if key[0] == "linux":
+                  expected_platform = f"manylinux_2_17_{key[1]}"
+                  if expected_platform not in platform_tokens:
+                      raise SystemExit(f"wheel platform does not match {key}: {wheel.name}")
+              elif key[0] == "macos":
+                  suffix = "x86_64" if key[1] == "x86_64" else "arm64"
+                  if not all(token.startswith("macosx_") and token.endswith(suffix) for token in platform_tokens):
+                      raise SystemExit(f"wheel platform does not match {key}: {wheel.name}")
+              elif platform_tokens != ["win_amd64"]:
+                  raise SystemExit(f"wheel platform does not match {key}: {wheel.name}")
+              with zipfile.ZipFile(wheel) as archive:
+                  wheel_members = [
+                      member for member in archive.namelist()
+                      if member.endswith(".dist-info/WHEEL")
+                  ]
+                  if len(wheel_members) != 1:
+                      raise SystemExit(f"wheel WHEEL metadata is incomplete: {wheel}")
+                  wheel_tags = [
+                      line.removeprefix("Tag: ").strip()
+                      for line in archive.read(wheel_members[0]).decode("utf-8").splitlines()
+                      if line.startswith("Tag: ")
+                  ]
+              if sorted(wheel_tags) != sorted(
+                  f"cp310-abi3-{token}" for token in platform_tokens
+              ):
+                  raise SystemExit(f"wheel WHEEL tags do not match filename: {wheel}")
+              seen.add(key)
+              shutil.copy2(wheel, stage / "artifacts" / wheel.name)
+              shutil.copy2(metadata_path, stage / "wheel-metadata" / metadata_path.name)
+          if seen != set(expected):
+              raise SystemExit(f"wheel platform set mismatch: {sorted(seen)}")
+          shutil.rmtree(inputs)
+          PY
+
+      - name: generated outputs are current
+        run: cargo dev generate-all --mode check
+
+      - name: every guide link resolves
+        run: cargo dev check-guide-links
+
+      - name: package every published crate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Verify every archive on the local package scratch directory. The
+          # dependent crates are not in crates.io before the first release, so
+          # only the resolver patches are disposable; archive verification is
+          # deliberately retained and must pass.
+          package_dir="$ATUNE_STAGE/packages"
+          mkdir -p "$package_dir"
+          for package in atune_core atune_derive atune atune_cli; do
+            case "$package" in
+              atune_core|atune_derive)
+                cargo package --locked --package "$package"
+                ;;
+              atune)
+                cargo package --locked --package "$package" \
+                  --config 'patch.crates-io.atune_core.path="crates/atune_core"' \
+                  --config 'patch.crates-io.atune_derive.path="crates/atune_derive"'
+                ;;
+              atune_cli)
+                cargo package --locked --package "$package" --config 'patch.crates-io.atune.path="crates/atune"' \
+                  --config 'patch.crates-io.atune_core.path="crates/atune_core"' \
+                  --config 'patch.crates-io.atune_derive.path="crates/atune_derive"'
+                ;;
+            esac
+            archive="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$CARGO_TARGET_DIR/package" "$package-*.crate")"
+            cp "$archive" "$ATUNE_STAGE/artifacts/"
+            tar -xzf "$archive" -C "$package_dir"
+          done
+
+      - name: consume staged crate archives in external consumers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          package_dir="$ATUNE_STAGE/packages"
+          for package in atune_core atune_derive atune atune_cli; do
+            archive="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts" "$package-*.crate")"
+            listing="$(tar -tzf "$archive")"
+            printf '%s\n' "$listing" | grep -Eq "^$package-[^/]+/Cargo.toml$"
+            printf '%s\n' "$listing" | grep -Eq "^$package-[^/]+/src/"
+            # Every published crate carries both licence texts. Only the
+            # facade has the examples symlink in its package contract; do not
+            # impose an examples requirement on crates that have none.
+            for license in LICENSE-MIT LICENSE-APACHE; do
+              printf '%s\n' "$listing" | grep -Eq "^$package-[^/]+/$license$" \
+                || { echo "::error::$package archive missing $license"; exit 1; }
+            done
+            if [ "$package" = atune ]; then
+              printf '%s\n' "$listing" | grep -Eq "^$package-[^/]+/examples/" \
+                || { echo "::error::$package archive missing examples"; exit 1; }
+            fi
+          done
+          consumers="$ATUNE_STAGE/consumers"
+          mkdir -p "$consumers"
+          python3 .github/release/stage_crate_consumers.py create --consumers "$consumers" --packages "$package_dir" \
+            --workspace "$GITHUB_WORKSPACE"
+          log="$ATUNE_STAGE/external-consumer-build.log"
+          : > "$log"
+          for package in atune_core atune_derive atune atune_cli; do
+            for feature_mode in default no-default; do
+              consumer="$consumers/$package-$feature_mode"
+              (cd "$consumer" && cargo generate-lockfile) 2>&1 | tee -a "$log"
+              (cd "$consumer" && cargo build --locked) 2>&1 | tee -a "$log"
+            done
+          done
+          plugin_consumer="$consumers/atune-plugin-example-packaged-core"
+          plugin_target="$RUNNER_TEMP/atune-plugin-consumer-target"
+          test ! -e "$plugin_target"
+          (cd "$plugin_consumer" && cargo generate-lockfile) 2>&1 | tee -a "$log"
+          (
+            cd "$plugin_consumer"
+            cargo metadata --locked --format-version 1 > cargo-metadata.json
+          )
+          python3 .github/release/stage_crate_consumers.py validate-plugin --consumer "$plugin_consumer" \
+            --source crates/atune_plugin_example --metadata "$plugin_consumer/cargo-metadata.json" \
+            --output "$plugin_consumer/plugin-validation.json"
+          cp "$plugin_consumer/Cargo.lock" "$ATUNE_STAGE/plugin-consumer-Cargo.lock"
+          (
+            cd "$plugin_consumer"
+            CARGO_TARGET_DIR="$plugin_target" cargo build --locked --package atune_plugin_example
+          ) 2>&1 | tee -a "$log"
+          (
+            cd "$plugin_consumer"
+            CARGO_TARGET_DIR="$plugin_target" cargo test --locked --package atune_plugin_example
+          ) 2>&1 | tee -a "$log"
+          python3 - "$ATUNE_STAGE/external-consumer-build.json" "$ATUNE_STAGE/artifacts" \
+            "$plugin_consumer/plugin-validation.json" "$GITHUB_SHA" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          output, artifacts, plugin_validation, commit = sys.argv[1:]
+          archives = []
+          for path in sorted(Path(artifacts).glob("*.crate")):
+              archives.append(
+                  {
+                      "name": path.name,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                  }
+              )
+          plugin = json.loads(Path(plugin_validation).read_text(encoding="utf-8"))
+          plugin["cargo_lock_evidence"] = "plugin-consumer-Cargo.lock"
+          lock_evidence = Path(output).parent / plugin["cargo_lock_evidence"]
+          if (
+              hashlib.sha256(lock_evidence.read_bytes()).hexdigest()
+              != plugin["cargo_lock_sha256"]
+          ):
+              raise SystemExit("retained plugin consumer lockfile hash mismatch")
+          plugin["build_passed"] = True
+          plugin["tests_passed"] = True
+          Path(output).write_text(
+              json.dumps(
+                  {
+                      "schema": "atune-external-consumer-build/v1",
+                      "commit": commit,
+                      "packages": archives,
+                      "consumers": [
+                          f"{package}-{feature_mode}"
+                          for package in ("atune_core", "atune_derive", "atune", "atune_cli")
+                          for feature_mode in ("default", "no-default")
+                      ] + ["atune-plugin-example-packaged-core"],
+                      "feature_modes": ["default", "no-default"],
+                      "commands": [
+                          "cargo generate-lockfile",
+                          "cargo build --locked",
+                      ],
+                      "plugin_consumer": plugin,
+                      "all_builds_passed": True,
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: build source distribution
+        shell: bash
+        run: |
+          set -euxo pipefail
+          build_venv="$RUNNER_TEMP/atune-release-build-venv"
+          uv venv --python "$PYTHON_VERSION" "$build_venv"
+          uv pip install --python "$build_venv/bin/python" --require-hashes --only-binary=:all: \
+            -r "$PYTHON_BOOTSTRAP_REQUIREMENTS"
+          # `maturin sdist` only archives sources and has no `--locked` flag;
+          # the isolated PEP 517 install below performs the actual Cargo build.
+          "$build_venv/bin/maturin" sdist --manifest-path crates/atune_py/Cargo.toml --out "$ATUNE_STAGE/artifacts"
+
+      - name: install a tested native wheel and the sdist in isolated environments
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts" '*manylinux*x86_64.whl')"
+          sdist="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts" '*.tar.gz')"
+          wheel_venv="$RUNNER_TEMP/atune-release-wheel-venv"
+          python -m venv "$wheel_venv"
+          "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r "$PYTHON_RUNTIME_REQUIREMENTS"
+          "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$wheel"
+          "$wheel_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          sdist_venv="$RUNNER_TEMP/atune-release-sdist-venv"
+          python -m venv "$sdist_venv"
+          "$sdist_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r "$PYTHON_RUNTIME_REQUIREMENTS"
+          # Keep pip's normal isolated PEP 517 build: the sdist is the artifact
+          # under test, and its declared maturin requirement owns the builder.
+          # pip 25.3 applies PIP_BUILD_CONSTRAINT to the isolated build
+          # environment; PIP_CONSTRAINT remains set to the exact plain
+          # compatibility constraints for older pip behavior while retaining
+          # PEP 517 isolation. The hashed build lock is downloaded first with
+          # --require-hashes, because hash options in a constraints file make
+          # pip require a hash for the local sdist before the build starts.
+          constraints="$GITHUB_WORKSPACE/$PYTHON_BUILD_CONSTRAINTS"
+          compat_constraints="$GITHUB_WORKSPACE/$PYTHON_BUILD_COMPAT_CONSTRAINTS"
+          staged_constraints="$ATUNE_STAGE/atune-sdist-build-constraints.txt"
+          staged_compat_constraints="$ATUNE_STAGE/atune-sdist-build-constraints-compat.txt"
+          cp "$constraints" "$staged_constraints"
+          cp "$compat_constraints" "$staged_compat_constraints"
+          expected_sdist="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          project = Path("crates/atune_py/pyproject.toml").read_text(encoding="utf-8")
+          name = re.search(r"^name = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          version = re.search(r"^version = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          print(f"{re.sub(r'[-_.]+', '_', name)}-{version}.tar.gz")
+          PY
+          )"
+          test "$(basename "$sdist")" = "$expected_sdist"
+          python3 - "$sdist" <<'PY'
+          import tarfile
+          import sys
+          from pathlib import Path
+
+          required = {
+              "atune/__init__.py",
+              "atune/__init__.pyi",
+              "atune/samplers.pyi",
+              "atune/schedulers.pyi",
+              "atune/py.typed",
+          }
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              members = set()
+              for member in archive.getmembers():
+                  path = Path(member.name)
+                  if not member.isfile() or len(path.parts) <= 1:
+                      continue
+                  relative = path.relative_to(path.parts[0])
+                  if relative.parts[:1] == ("python",):
+                      relative = relative.relative_to("python")
+                  members.add(relative.as_posix())
+          missing = sorted(required - members)
+          if missing:
+              raise SystemExit(f"sdist missing typing members: {missing}")
+          PY
+          builder_wheels="$RUNNER_TEMP/atune-sdist-builder-wheels"
+          mkdir -p "$builder_wheels"
+          "$sdist_venv/bin/python" -m pip download --disable-pip-version-check \
+            --require-hashes --only-binary=:all: --dest "$builder_wheels" -r "$constraints"
+          constraint_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$constraints")"
+          pip_version="$("$sdist_venv/bin/python" -m pip --version)"
+          case "$pip_version" in
+            "pip $PIP_VERSION "*) ;;
+            *) echo "unexpected pip version: $pip_version"; exit 1 ;;
+          esac
+          compat_constraint_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$compat_constraints")"
+          {
+            echo "pip_version=$pip_version"
+            echo "PIP_BUILD_CONSTRAINT=$compat_constraints"
+            echo "PIP_CONSTRAINT=$compat_constraints"
+            echo "constraint_sha256=$constraint_sha256; compat_constraint_sha256=$compat_constraint_sha256; effect=isolated PEP 517 maturin==$MATURIN_VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+          PIP_BUILD_CONSTRAINT="$compat_constraints" PIP_CONSTRAINT="$compat_constraints" \
+          PIP_FIND_LINKS="$builder_wheels" PIP_NO_INDEX=1 "$sdist_venv/bin/python" -m pip install \
+            --disable-pip-version-check --no-deps "$sdist"
+          "$sdist_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$sdist_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r "$PYTHON_TYPING_REQUIREMENTS"
+          sdist_fixture="$(mktemp -d "$RUNNER_TEMP/atune-sdist-typing-fixture.XXXXXX")"
+          cp crates/atune_py/tests/typing/consumer.py crates/atune_py/tests/typing/mypy.ini \
+            crates/atune_py/tests/typing/pyrightconfig.json "$sdist_fixture/"
+          "$sdist_venv/bin/python" - "$sdist_fixture/pyrightconfig.json" "$sdist_venv" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          config_path = Path(sys.argv[1])
+          venv = Path(sys.argv[2])
+          config = json.loads(config_path.read_text(encoding="utf-8"))
+          config["venvPath"] = str(venv.parent)
+          config["venv"] = venv.name
+          config_path.write_text(
+              json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          (
+            cd "$sdist_fixture"
+            PYTHONPATH='' "$sdist_venv/bin/python" -m mypy --config-file mypy.ini .
+            PYTHONPATH='' "$sdist_venv/bin/pyright" --project pyrightconfig.json
+          )
+          "$sdist_venv/bin/python" - "$ATUNE_STAGE/sdist-install-metadata.json" \
+            "$sdist" "$staged_constraints" "$staged_compat_constraints" "$expected_sdist" <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          output, sdist, constraints, compat_constraints, expected_sdist = sys.argv[1:]
+          pip_version = subprocess.check_output(
+              [sys.executable, "-m", "pip", "--version"], text=True
+          ).strip()
+          if not pip_version.startswith(f"pip {os.environ['PIP_VERSION']} "):
+              raise SystemExit(f"unexpected pip version: {pip_version}")
+          Path(output).write_text(
+              json.dumps(
+                  {
+                      "schema": "atune-sdist-install/v1",
+                      "commit": os.environ["GITHUB_SHA"],
+                      "artifact": Path(sdist).name,
+                      "expected_filename": expected_sdist,
+                      "artifact_sha256": hashlib.sha256(
+                          Path(sdist).read_bytes()
+                      ).hexdigest(),
+                      "pep517_isolated": True,
+                      "pip_pin": f"pip=={os.environ['PIP_VERSION']}",
+                      "pip_version": pip_version,
+                      "constraint_file": Path(constraints).name,
+                      "constraint_sha256": hashlib.sha256(
+                          Path(constraints).read_bytes()
+                      ).hexdigest(),
+                      "compatibility_constraint_file": Path(compat_constraints).name,
+                      "compatibility_constraint_sha256": hashlib.sha256(
+                          Path(compat_constraints).read_bytes()
+                      ).hexdigest(),
+                      "constraint_environment": [
+                          "PIP_BUILD_CONSTRAINT",
+                          "PIP_CONSTRAINT",
+                      ],
+                      "constraint_effect": (
+                          "pip 25.3 applied maturin exact to isolated PEP 517 build"
+                      ),
+                      "constraints": [
+                          f"maturin=={os.environ['MATURIN_VERSION']}",
+                          "numpy==2.2.6",
+                      ],
+                      "import_smoke": True,
+                      "typing_smoke": True,
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: build rustdoc and the WASM demo
+        shell: bash
+        run: |
+          set -euxo pipefail
+          RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-deps
+          test -s "$CARGO_TARGET_DIR/doc/atune/index.html"
+          (
+            cd crates/atune_gui
+            trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo" --public-url ./
+          )
+          test -s "$ATUNE_STAGE/docs/demo/index.html"
+          cp crates/atune_bench/bench/benchmark.html "$ATUNE_STAGE/docs/benchmark.html"
+
+      - name: assemble and validate the documentation site
+        shell: bash
+        run: |
+          set -euxo pipefail
+          docs_wheel="$(python3 - "$ATUNE_STAGE/artifacts" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          artifacts = Path(sys.argv[1])
+          candidates = sorted(
+              path
+              for path in artifacts.glob("*manylinux*x86_64.whl")
+              if path.is_file()
+          )
+          if len(candidates) != 1:
+              raise SystemExit(
+                  f"expected one manylinux x86_64 wheel, got {len(candidates)}"
+              )
+          wheel = candidates[0]
+          parts = wheel.name[:-4].split("-")
+          if len(parts) < 5 or parts[-3:-1] != ["cp310", "abi3"]:
+              raise SystemExit(f"staged docs wheel is not cp310-abi3: {wheel.name}")
+          platform_tokens = parts[-1].split(".")
+          expected_platform = "manylinux_2_17_x86_64"
+          if expected_platform not in platform_tokens:
+              raise SystemExit(f"staged docs wheel has an incompatible platform: {wheel.name}")
+          expected_tags = {
+              f"cp310-abi3-{token}" for token in platform_tokens
+          }
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_members = [
+                  member
+                  for member in archive.namelist()
+                  if member.endswith(".dist-info/WHEEL")
+              ]
+              if len(wheel_members) != 1:
+                  raise SystemExit("staged docs wheel has an unexpected WHEEL member count")
+              tags = {
+                  line.removeprefix("Tag: ").strip()
+                  for line in archive.read(wheel_members[0]).decode("utf-8").splitlines()
+                  if line.startswith("Tag: ")
+              }
+          if tags != expected_tags:
+              raise SystemExit(
+                  f"staged docs wheel tags do not match filename: {sorted(tags)} != "
+                  f"{sorted(expected_tags)}"
+              )
+          print(wheel)
+          PY
+          )"
+          docs_venv="$RUNNER_TEMP/atune-release-docs-venv"
+          uv venv --python "$PYTHON_VERSION" "$docs_venv"
+          docs_python="$docs_venv/bin/python"
+          uv pip install --python "$docs_python" --require-hashes --only-binary=:all: -r "$PYTHON_RUNTIME_REQUIREMENTS"
+          uv pip install --python "$docs_python" \
+            --require-hashes --only-binary=:all: -r "$PYTHON_DOCS_BUILD_REQUIREMENTS"
+          uv pip install --python "$docs_python" --require-hashes --only-binary=:all: -r docs/requirements.txt
+          "$docs_python" -m pip install --disable-pip-version-check --no-index --no-deps --force-reinstall "$docs_wheel"
+          "$docs_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          ATUNE_DOCS_REQUIRE_ARTEFACTS=1 \
+          ATUNE_DOCS_RUSTDOC="$CARGO_TARGET_DIR/doc" \
+          ATUNE_DOCS_DEMO="$ATUNE_STAGE/docs/demo" \
+          ATUNE_DOCS_BENCH="$ATUNE_STAGE/docs/benchmark.html" \
+          VIRTUAL_ENV="$docs_venv" \
+          PATH="$docs_venv/bin:$PATH" \
+            "$docs_python" -m mkdocs build --strict --site-dir "$ATUNE_STAGE/docs/site"
+          # `exclude_docs` also filters theme files. Assert the exact locked
+          # Material runtime set, including the JavaScript source that lychee
+          # does not inspect reliably.
+          for asset in \
+            assets/images/favicon.png \
+            assets/javascripts/bundle.d7400e89.min.js \
+            assets/javascripts/workers/search.2c215733.min.js \
+            assets/stylesheets/main.ec1eaa64.min.css \
+            assets/stylesheets/palette.ab4e12ef.min.css
+          do
+            test -s "$ATUNE_STAGE/docs/site/$asset"
+          done
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
+            --numeric-owner -C "$ATUNE_STAGE/docs/site" -czf "$ATUNE_STAGE/artifacts/docs-site.tar.gz" .
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner -C "$CARGO_TARGET_DIR/doc" -czf \
+            "$ATUNE_STAGE/artifacts/rustdoc.tar.gz" .
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
+            --numeric-owner -C "$ATUNE_STAGE/docs/demo" -czf "$ATUNE_STAGE/artifacts/wasm-demo.tar.gz" .
+
+      - name: every API link resolves to the assembled pages
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cargo dev check-api-links --doc-dir "$CARGO_TARGET_DIR/doc" --site-dir "$ATUNE_STAGE/docs/site"
+
+      # Keep this binary/version and the measured exclusions aligned with the
+      # documentation workflow's offline gate. The assembled site lives below
+      # the checkout, so pass its absolute path to the same action.
+      - name: no broken internal documentation link
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --offline
+            --no-progress
+            --exclude-path ${{ env.ATUNE_STAGE }}/docs/site/api/rust
+            --exclude-path ${{ env.ATUNE_STAGE }}/docs/site/404.html
+            '${{ env.ATUNE_STAGE }}/docs/site/**/*.html'
+          fail: true
+
+      - name: generate SBOM inputs with pinned reviewed tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          hash_file() {
+            python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1"
+          }
+          one_file() {
+            python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).rglob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$1" "$2"
+          }
+          package_dir="$ATUNE_STAGE/packages"
+          sbom_rust="$ATUNE_STAGE/sbom-rust"
+          mkdir -p "$sbom_rust"
+
+          # cargo-cyclonedx is installed from the exact crates.io crate with
+          # its lockfile. Each extracted release crate is scanned from its own
+          # package root, so workspace-only crates cannot enter the BOM.
+          cargo_tool_home="$RUNNER_TEMP/atune-cyclonedx-cargo-home"
+          mkdir -p "$cargo_tool_home"
+          export CARGO_HOME="$cargo_tool_home"
+          cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
+          export PATH="$cargo_tool_home/bin:$PATH"
+          cargo_tool_version="$(cargo cyclonedx -V)"
+          test "$cargo_tool_version" = "cargo-cyclonedx-cyclonedx $CARGO_CYCLONEDX_VERSION"
+          cargo_crates="$(one_file "$cargo_tool_home/registry/cache" "cargo-cyclonedx-$CARGO_CYCLONEDX_VERSION.crate")"
+          cargo_crate_sha256="$(hash_file "$cargo_crates")"
+          test "$cargo_crate_sha256" = "$CARGO_CYCLONEDX_CRATE_SHA256"
+          cargo_binary_sha256="$(hash_file "$cargo_tool_home/bin/cargo-cyclonedx")"
+
+          for package in atune_core atune_derive atune atune_cli; do
+            package_root="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_dir()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$package_dir" "$package-*")"
+            python3 - "$package_root" "$package_dir" "$package" <<'PY'
+          import sys
+          from pathlib import Path
+
+          root, package_dir, package = map(Path, sys.argv[1:])
+          patch_paths = {
+              "atune": ("atune_core", "atune_derive"),
+              "atune_cli": ("atune", "atune_core", "atune_derive"),
+          }.get(package, ())
+          if patch_paths:
+              lines = ["[patch.crates-io]"]
+              for dependency in patch_paths:
+                  dependency_root = next(package_dir.glob(f"{dependency}-*"))
+                  lines.append(
+                      f'{dependency} = {{ path = "{dependency_root}" }}'
+                  )
+              cargo_dir = root / ".cargo"
+              cargo_dir.mkdir()
+              (cargo_dir / "config.toml").write_text(
+                  "\n".join(lines) + "\n", encoding="utf-8"
+              )
+          PY
+            (cd "$package_root" && rm -f "release-$package.json" && \
+              cargo cyclonedx --format json --all-features --spec-version 1.5 --override-filename "release-$package")
+            test -s "$package_root/release-$package.json"
+            mv "$package_root/release-$package.json" "$sbom_rust/$package.json"
+          done
+
+          # The Python BOM scans a purpose-built environment containing the
+          # exact release runtime, PEP 517 builder, docs, and typing-checker
+          # closures. The staged wheel is installed from bytes already checked
+          # into this evidence directory, so the BOM names the tested subject.
+          python_env="$RUNNER_TEMP/atune-release-sbom-python-venv"
+          # An unseeded `uv venv` leaves no implicit setuptools/wheel
+          # installs. The bootstrap lock supplies every package used by this
+          # BOM environment, including pip, through verified hashes.
+          uv venv --python "$PYTHON_VERSION" "$python_env"
+          python_bin="$python_env/bin/python"
+          uv pip install --python "$python_bin" --require-hashes --only-binary=:all: -r "$PYTHON_BOOTSTRAP_REQUIREMENTS"
+          uv pip install --python "$python_bin" --require-hashes --only-binary=:all: -r "$PYTHON_TYPING_REQUIREMENTS"
+          # The documentation lock is universal and hash-locked; include its
+          # actual build closure in the same tool-generated Python BOM.
+          uv pip install --python "$python_bin" --require-hashes -r docs/requirements.txt
+          staged_wheel="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob("*manylinux*x86_64.whl") if x.is_file()); raise SystemExit(f"expected one staged atune wheel, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts")"
+          "$python_bin" -m pip install --disable-pip-version-check \
+            --no-index --no-deps --force-reinstall "$staged_wheel"
+          "$python_bin" -m pip freeze --all | sort > "$ATUNE_STAGE/sbom-python-environment.txt"
+          runtime_lock_sha256="$(hash_file "$PYTHON_RUNTIME_REQUIREMENTS")"
+          bootstrap_lock_sha256="$(hash_file "$PYTHON_BOOTSTRAP_REQUIREMENTS")"
+          build_constraints_sha256="$(hash_file "$PYTHON_BUILD_CONSTRAINTS")"
+          build_compat_constraints_sha256="$(hash_file "$PYTHON_BUILD_COMPAT_CONSTRAINTS")"
+          typing_lock_sha256="$(hash_file "$PYTHON_TYPING_REQUIREMENTS")"
+          sbom_tool_lock_sha256="$(hash_file "$PYTHON_SBOM_TOOL_REQUIREMENTS")"
+          sbom_validator_lock_sha256="$(hash_file "$PYTHON_SBOM_VALIDATOR_REQUIREMENTS")"
+          docs_lock_sha256="$(hash_file docs/requirements.txt)"
+
+          python_tool_venv="$RUNNER_TEMP/atune-cyclonedx-python-tool"
+          # This helper environment also starts empty. Install pip from the
+          # reviewed runtime lock before using its hash-locked wheelhouse
+          # download; no implicit setuptools/wheel bytes enter the SBOM tool path.
+          uv venv --python "$PYTHON_VERSION" "$python_tool_venv"
+          python_tool="$python_tool_venv/bin/python"
+          uv pip install --python "$python_tool" --require-hashes --only-binary=:all: -r "$PYTHON_RUNTIME_REQUIREMENTS"
+          tool_download="$RUNNER_TEMP/atune-cyclonedx-python-wheel"
+          mkdir -p "$tool_download"
+          "$python_tool" -m pip download --disable-pip-version-check \
+            --require-hashes --only-binary=:all: --dest "$tool_download" -r "$PYTHON_SBOM_TOOL_REQUIREMENTS"
+          python_tool_wheel="$(one_file "$tool_download" 'cyclonedx_bom-*.whl')"
+          python_tool_wheel_sha256="$(hash_file "$python_tool_wheel")"
+          test "$python_tool_wheel_sha256" = "$PY_CYCLONEDX_WHEEL_SHA256"
+          "$python_tool" -m pip install --disable-pip-version-check \
+            --no-index --find-links "$tool_download" --require-hashes \
+            --only-binary=:all: -r "$PYTHON_SBOM_TOOL_REQUIREMENTS"
+          python_tool_version="$("$python_tool" -m pip show cyclonedx-bom | sed -n 's/^Version: //p')"
+          test "$python_tool_version" = "$PY_CYCLONEDX_VERSION"
+          "$python_tool" -m cyclonedx_py --version >/dev/null 2>&1 || "$python_tool_venv/bin/cyclonedx-py" --version
+          "$python_tool_venv/bin/cyclonedx-py" environment "$python_bin" --sv 1.5 --output-reproducible --of JSON \
+            -o "$ATUNE_STAGE/sbom-python.json"
+          test -s "$ATUNE_STAGE/sbom-python.json"
+          python_tool_pip_version="$("$python_tool" -m pip --version)"
+          python3 - "$ATUNE_STAGE/sbom-tool-metadata.json" \
+            "$cargo_tool_version" "$cargo_crates" "$cargo_crate_sha256" \
+            "$cargo_binary_sha256" "$python_tool_version" \
+            "$python_tool_wheel" "$python_tool_wheel_sha256" \
+            "$python_tool_pip_version" "$runtime_lock_sha256" \
+            "$bootstrap_lock_sha256" "$build_constraints_sha256" \
+            "$build_compat_constraints_sha256" \
+            "$typing_lock_sha256" "$sbom_tool_lock_sha256" \
+            "$sbom_validator_lock_sha256" "$docs_lock_sha256" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          (
+              output,
+              cargo_version,
+              cargo_crate,
+              cargo_crate_sha256,
+              cargo_binary_sha256,
+              python_version,
+              python_wheel,
+              python_wheel_sha256,
+              python_pip_version,
+              runtime_lock_sha256,
+              bootstrap_lock_sha256,
+              build_constraints_sha256,
+              build_compat_constraints_sha256,
+              typing_lock_sha256,
+              sbom_tool_lock_sha256,
+              sbom_validator_lock_sha256,
+              docs_lock_sha256,
+          ) = sys.argv[1:]
+          lock_files = {
+              "crates/atune_py/tests/typing/requirements.txt": typing_lock_sha256,
+              ".github/release/python-runtime-requirements.txt": runtime_lock_sha256,
+              ".github/release/python-bootstrap-requirements.txt": bootstrap_lock_sha256,
+              ".github/release/python-build-constraints.txt": build_constraints_sha256,
+              ".github/release/python-build-constraints-compat.txt": build_compat_constraints_sha256,
+              ".github/release/sbom-tool-requirements.txt": sbom_tool_lock_sha256,
+              ".github/release/sbom-validator-requirements.txt": sbom_validator_lock_sha256,
+              "docs/requirements.txt": docs_lock_sha256,
+          }
+          for lock_path, expected_digest in lock_files.items():
+              actual_digest = hashlib.sha256(
+                  Path(lock_path).read_bytes()
+              ).hexdigest()
+              if actual_digest != expected_digest:
+                  raise SystemExit(f"release lock changed while recording SBOM: {lock_path}")
+          Path(output).write_text(
+              json.dumps(
+                  {
+                      "schema": "atune-sbom-tools/v1",
+                      "commit": os.environ["GITHUB_SHA"],
+                      "rust": {
+                          "tool": "cargo-cyclonedx",
+                          "version": cargo_version,
+                          "crate": Path(cargo_crate).name,
+                          "crate_sha256": cargo_crate_sha256,
+                          "binary_sha256": cargo_binary_sha256,
+                          "installer": (
+                              "cargo install cargo-cyclonedx "
+                              f"--version {os.environ['CARGO_CYCLONEDX_VERSION']} --locked"
+                          ),
+                          "source": "crates.io",
+                      },
+                      "python": {
+                          "tool": "cyclonedx-bom",
+                          "version": python_version,
+                          "wheel": Path(python_wheel).name,
+                          "wheel_sha256": python_wheel_sha256,
+                          "pip_version": python_pip_version,
+                          "installer": (
+                              "pip download/install --require-hashes "
+                              "from .github/release/sbom-tool-requirements.txt"
+                          ),
+                          "download_hashes_enforced": True,
+                          "source": "PyPI",
+                      },
+                      "closures": {
+                          "rust": [
+                              "atune_core",
+                              "atune_derive",
+                              "atune",
+                              "atune_cli",
+                          ],
+                          "python": [
+                              ".github/release/python-runtime-requirements.txt",
+                              ".github/release/python-bootstrap-requirements.txt",
+                              ".github/release/python-build-constraints.txt",
+                              "crates/atune_py/tests/typing/requirements.txt",
+                              "docs/requirements.txt",
+                              "staged atune wheel installed from artifacts",
+                          ],
+                          "lock_files": {
+                              path: {"sha256": digest}
+                              for path, digest in sorted(lock_files.items())
+                          },
+                          "workspace_scan": False,
+                      },
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: write manifest, checksums, SBOM and provenance policy
+        shell: bash
+        run: |
+          set -euxo pipefail
+          count_files() {
+            python3 -c 'from pathlib import Path; import sys; print(sum(1 for path in Path(sys.argv[1]).rglob(sys.argv[2]) if path.is_file()))' "$1" "$2"
+          }
+          # The staged set is deliberately closed: four published crate
+          # archives, five natively tested abi3 wheels, one sdist, and three
+          # documentation bundles. Anything extra is a release-process error,
+          # not an artifact to be silently carried into a later publication.
+          test "$(count_files "$ATUNE_STAGE/artifacts" '*')" -eq 13
+          for package in atune_core atune_derive atune atune_cli; do
+            test "$(count_files "$ATUNE_STAGE/artifacts" "$package-*.crate")" -eq 1
+          done
+          test "$(count_files "$ATUNE_STAGE/artifacts" '*.whl')" -eq 5
+          test "$(count_files "$ATUNE_STAGE/artifacts" '*.tar.gz')" -eq 4
+          test "$(count_files "$ATUNE_STAGE/wheel-metadata" 'wheel-staging-*.json')" -eq 5
+          test -s "$ATUNE_STAGE/external-consumer-build.json"
+          test -s "$ATUNE_STAGE/external-consumer-build.log"
+          test -s "$ATUNE_STAGE/plugin-consumer-Cargo.lock"
+          test -s "$ATUNE_STAGE/sdist-install-metadata.json"
+          test -s "$ATUNE_STAGE/atune-sdist-build-constraints.txt"
+          test -s "$ATUNE_STAGE/atune-sdist-build-constraints-compat.txt"
+          test -s "$ATUNE_STAGE/sbom-tool-metadata.json"
+          test -s "$ATUNE_STAGE/sbom-python.json"
+          test "$(count_files "$ATUNE_STAGE/sbom-rust" '*.json')" -eq 4
+          python3 - "$ATUNE_STAGE/sdist-install-metadata.json" "$ATUNE_STAGE/artifacts" \
+            "$GITHUB_SHA" "$MATURIN_VERSION" "$PIP_VERSION" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          metadata_path = Path(sys.argv[1])
+          artifacts = Path(sys.argv[2])
+          metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+          if metadata["commit"] != sys.argv[3]:
+              raise SystemExit("sdist install metadata does not match this commit")
+          if (
+              not metadata["pep517_isolated"]
+              or not metadata["import_smoke"]
+              or not metadata["typing_smoke"]
+          ):
+              raise SystemExit("sdist install evidence is incomplete")
+          if metadata["artifact"] != metadata["expected_filename"]:
+              raise SystemExit("sdist metadata filename expectation is inconsistent")
+          staged = artifacts / metadata["artifact"]
+          if not staged.is_file():
+              raise SystemExit("sdist named by metadata is absent from staged artifacts")
+          if hashlib.sha256(staged.read_bytes()).hexdigest() != metadata["artifact_sha256"]:
+              raise SystemExit("sdist checksum does not match staged bytes")
+          if f"maturin=={sys.argv[4]}" not in metadata["constraints"]:
+              raise SystemExit("sdist builder constraint is not the reviewed version")
+          if metadata["pip_pin"] != f"pip=={sys.argv[5]}" or not metadata["pip_version"].startswith(
+              f"pip {sys.argv[5]} "
+          ):
+              raise SystemExit("sdist install did not use the reviewed pip version")
+          if set(metadata["constraint_environment"]) != {
+              "PIP_BUILD_CONSTRAINT",
+              "PIP_CONSTRAINT",
+          }:
+              raise SystemExit("sdist build constraint environment is incomplete")
+          if "isolated PEP 517" not in metadata["constraint_effect"]:
+              raise SystemExit("sdist build constraint effect is not recorded")
+          constraint_file = metadata_path.parent / metadata["constraint_file"]
+          if hashlib.sha256(constraint_file.read_bytes()).hexdigest() != metadata["constraint_sha256"]:
+              raise SystemExit("sdist builder constraint evidence checksum mismatch")
+          compatibility_file = metadata_path.parent / metadata["compatibility_constraint_file"]
+          if hashlib.sha256(compatibility_file.read_bytes()).hexdigest() != metadata["compatibility_constraint_sha256"]:
+              raise SystemExit("sdist compatibility constraint evidence checksum mismatch")
+          PY
+          test -f "$ATUNE_STAGE/artifacts/docs-site.tar.gz"
+          test -f "$ATUNE_STAGE/artifacts/rustdoc.tar.gz"
+          test -f "$ATUNE_STAGE/artifacts/wasm-demo.tar.gz"
+          python3 - "$ATUNE_STAGE" <<'PY' > "$ATUNE_STAGE/SHA256SUMS"
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          stage = Path(sys.argv[1])
+          for path in sorted(
+              (stage / "artifacts").rglob("*"),
+              key=lambda item: item.relative_to(stage).as_posix(),
+          ):
+              if path.is_file():
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  print(f"{digest}  {path.relative_to(stage).as_posix()}")
+          PY
+          # Merge the standard CycloneDX BOMs emitted by the pinned Rust and
+          # Python tools. The validation immediately after this merger checks
+          # the official schema, unique references, SHA-256 hashes, and exact
+          # release-subject coverage; this is not a hand-built dependency BOM.
+          python3 - "$ATUNE_STAGE" "$GITHUB_SHA" "$GITHUB_REF" "$CYCLONEDX_SCHEMA_URL" "$CYCLONEDX_SCHEMA_SHA256" \
+            "$SBOM_VALIDATOR_VERSION" <<'PY'
+          import hashlib
+          import json
+          import sys
+          import uuid
+          from pathlib import Path
+
+          stage = Path(sys.argv[1])
+          commit = sys.argv[2]
+          ref = sys.argv[3]
+          schema_url, schema_sha256, validator_version = sys.argv[4:]
+          subjects = []
+          for path in sorted((stage / "artifacts").rglob("*")):
+              if not path.is_file():
+                  continue
+              data = path.read_bytes()
+              subjects.append(
+                  {
+                      "path": path.relative_to(stage).as_posix(),
+                      "sha256": hashlib.sha256(data).hexdigest(),
+                      "size": len(data),
+                  }
+              )
+          manifest = {
+              "schema": "atune-release-staging/v1",
+              "commit": sys.argv[2],
+              "ref": sys.argv[3],
+              "artifacts": subjects,
+          }
+          (stage / "manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          rust_boms = sorted((stage / "sbom-rust").glob("*.json"))
+          if {path.stem for path in rust_boms} != {
+              "atune_core",
+              "atune_derive",
+              "atune",
+              "atune_cli",
+          }:
+              raise SystemExit("Rust SBOM tool outputs do not cover every release crate")
+          python_bom = json.loads(
+              (stage / "sbom-python.json").read_text(encoding="utf-8")
+          )
+          python_component_names = {
+              component.get("name") for component in python_bom.get("components", [])
+          }
+          required_python_components = {"atune", "maturin", "numpy"}
+          if not required_python_components <= python_component_names:
+              raise SystemExit(
+                  "Python SBOM does not cover staged atune and build/runtime deps"
+              )
+          tool_metadata = json.loads(
+              (stage / "sbom-tool-metadata.json").read_text(encoding="utf-8")
+          )
+          if tool_metadata["commit"] != commit or not tool_metadata["closures"]["rust"]:
+              raise SystemExit("SBOM tool evidence does not match this staging run")
+          components_by_ref = {}
+          ref_maps = []
+
+          def stable_ref(component):
+              purl = component.get("purl")
+              if purl:
+                  return purl.split("?", 1)[0]
+              return component["bom-ref"]
+
+          def add_component(component, origin):
+              component = dict(component)
+              old_ref = component["bom-ref"]
+              new_ref = stable_ref(component)
+              component["bom-ref"] = new_ref
+              if component.get("purl"):
+                  component["purl"] = stable_ref(component)
+              if origin == "rust" and component["name"].startswith("atune") and component["name"] not in {
+                  "atune",
+                  "atune_core",
+                  "atune_derive",
+                  "atune_cli",
+              }:
+                  raise SystemExit(
+                      f"release SBOM leaked a non-release atune crate: {component['name']}"
+                  )
+              existing = components_by_ref.get(new_ref)
+              if existing is not None and (
+                  existing.get("name"), existing.get("version")
+              ) != (component.get("name"), component.get("version")):
+                  raise SystemExit(f"inconsistent component for {new_ref}")
+              if existing is None:
+                  components_by_ref[new_ref] = component
+              elif component.get("hashes") and not existing.get("hashes"):
+                  existing["hashes"] = component["hashes"]
+              return old_ref, new_ref
+
+          def merge_bom(bom, origin):
+              mapping = {}
+              root = bom.get("metadata", {}).get("component")
+              if root is not None:
+                  old, new = add_component(root, origin)
+                  mapping[old] = new
+              for component in bom.get("components", []):
+                  old, new = add_component(component, origin)
+                  mapping[old] = new
+              ref_maps.append(mapping)
+              return mapping
+
+          for bom_path in rust_boms:
+              merge_bom(
+                  json.loads(bom_path.read_text(encoding="utf-8")), "rust"
+              )
+          merge_bom(python_bom, "python")
+          dependencies_by_ref = {}
+          for bom, mapping in [
+              (json.loads(path.read_text(encoding="utf-8")), ref_maps[index])
+              for index, path in enumerate(rust_boms)
+          ] + [(python_bom, ref_maps[-1])]:
+              for dependency in bom.get("dependencies", []):
+                  ref = mapping.get(dependency["ref"], dependency["ref"])
+                  targets = dependencies_by_ref.setdefault(ref, set())
+                  targets.update(
+                      mapping.get(target, target)
+                      for target in dependency.get("dependsOn", [])
+                  )
+          components = list(components_by_ref.values())
+          subjects_as_components = []
+          for subject in subjects:
+              ref = f"artifact:{subject['path']}"
+              subjects_as_components.append(
+                  {
+                      "type": "file",
+                      "bom-ref": ref,
+                      "name": subject["path"],
+                      "hashes": [
+                          {"alg": "SHA-256", "content": subject["sha256"]}
+                      ],
+                      "properties": [
+                          {"name": "atune:release-subject", "value": "true"}
+                      ],
+                  }
+              )
+          components.extend(subjects_as_components)
+          components.sort(key=lambda item: item["bom-ref"])
+          dependencies = [
+              {"ref": ref, "dependsOn": sorted(targets)}
+              for ref, targets in sorted(dependencies_by_ref.items())
+          ]
+          tool_hash = hashlib.sha256(
+              (stage / "sbom-tool-metadata.json").read_bytes()
+          ).hexdigest()
+          python_environment_hash = hashlib.sha256(
+              (stage / "sbom-python-environment.txt").read_bytes()
+          ).hexdigest()
+          release_crates = {
+              component["name"]: component
+              for component in components
+              if component.get("purl", "").startswith("pkg:cargo/")
+              and component["name"] in {
+                  "atune",
+                  "atune_core",
+                  "atune_derive",
+                  "atune_cli",
+              }
+          }
+          if set(release_crates) != {
+              "atune",
+              "atune_core",
+              "atune_derive",
+              "atune_cli",
+          }:
+              raise SystemExit("tool-generated SBOM missed a release crate")
+          application_version = release_crates["atune"]["version"]
+          subject_digest = hashlib.sha256(
+              "".join(subject["sha256"] for subject in subjects).encode("ascii")
+          ).hexdigest()
+          serial = uuid.UUID(hex=hashlib.sha256(
+              (commit + subject_digest).encode("ascii")
+          ).hexdigest()[:32])
+          sbom = {
+              "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{serial}",
+              "version": 1,
+              "metadata": {
+                  "component": {
+                      "type": "application",
+                      "bom-ref": f"pkg:cargo/atune@{application_version}",
+                      "name": "atune",
+                      "version": application_version,
+                      "purl": f"pkg:cargo/atune@{application_version}",
+                  },
+                  "properties": [
+                      {"name": "atune:commit", "value": commit},
+                      {"name": "atune:ref", "value": ref},
+                      {"name": "atune:subject-digest", "value": subject_digest},
+                      {"name": "atune:sbom-tool-metadata-sha256", "value": tool_hash},
+                      {
+                          "name": "atune:rust-sbom-tool",
+                          "value": (
+                              f"{tool_metadata['rust']['tool']} "
+                              f"{tool_metadata['rust']['version']} "
+                              f"crate-sha256={tool_metadata['rust']['crate_sha256']}"
+                          ),
+                      },
+                      {
+                          "name": "atune:python-sbom-tool",
+                          "value": (
+                              f"{tool_metadata['python']['tool']} "
+                              f"{tool_metadata['python']['version']} "
+                              f"wheel-sha256={tool_metadata['python']['wheel_sha256']}"
+                          ),
+                      },
+                      {
+                          "name": "atune:python-environment-sha256",
+                          "value": python_environment_hash,
+                      },
+                      {
+                          "name": "atune:policy",
+                          "value": "Rust closures come from cargo-cyclonedx per extracted release crate; Python closure comes from cyclonedx-py over pinned runtime, build, and typing environments; no registry upload occurs in staging.",
+                      },
+                      {
+                          "name": "atune:protected-host-fetch-boundary",
+                          "value": "Package indexes, tool installers, and hosted runner binaries are fetched on the protected runner; this dispatch-only rehearsal publishes no artifact.",
+                      },
+                      {"name": "atune:cyclonedx-schema-url", "value": schema_url},
+                      {
+                          "name": "atune:cyclonedx-schema-sha256",
+                          "value": schema_sha256,
+                      },
+                      {
+                          "name": "atune:sbom-validator",
+                          "value": f"jsonschema=={validator_version}",
+                      },
+                  ],
+              },
+              "components": components,
+              "dependencies": dependencies,
+          }
+          (stage / "sbom.json").write_text(
+              json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          policy = {
+              "schema": "atune-provenance-policy/v1",
+              "commit": sys.argv[2],
+              "ref": sys.argv[3],
+              "hosted_attestation": "not produced by this read-only rehearsal; protected OIDC attestation is a maintainer publication gate",
+              "signing": "no repository-held signing key",
+              "subjects": subjects,
+          }
+          (stage / "provenance-policy.json").write_text(
+              json.dumps(policy, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          python3 - "$ATUNE_STAGE/sbom.json" "$ATUNE_STAGE/manifest.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sbom = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          if sbom["bomFormat"] != "CycloneDX" or sbom["specVersion"] != "1.5":
+              raise SystemExit("SBOM is not CycloneDX JSON 1.5")
+          if sbom["version"] != 1 or not sbom["serialNumber"].startswith("urn:uuid:"):
+              raise SystemExit("SBOM metadata is not a valid CycloneDX BOM header")
+          refs = [component["bom-ref"] for component in sbom["components"]]
+          if len(refs) != len(set(refs)):
+              raise SystemExit("SBOM contains duplicate bom-ref values")
+          known_refs = set(refs)
+          for dependency in sbom.get("dependencies", []):
+              if dependency["ref"] not in known_refs or any(
+                  ref not in known_refs for ref in dependency.get("dependsOn", [])
+              ):
+                  raise SystemExit("SBOM dependency graph references an unknown component")
+          subject_paths = {subject["path"] for subject in manifest["artifacts"]}
+          bom_subjects = {
+              component["name"].removeprefix("artifact:")
+              for component in sbom["components"]
+              if component["type"] == "file"
+          }
+          if bom_subjects != subject_paths:
+              raise SystemExit("SBOM subject files do not match the artifact manifest")
+          manifest_subjects = {
+              subject["path"]: subject["sha256"] for subject in manifest["artifacts"]
+          }
+          for component in sbom["components"]:
+              if component["type"] != "file":
+                  continue
+              path = component["name"]
+              hashes = component.get("hashes", [])
+              if len(hashes) != 1 or hashes[0]["content"] != manifest_subjects[path]:
+                  raise SystemExit(f"SBOM subject digest does not match staged bytes: {path}")
+          for component in sbom["components"]:
+              for digest in component.get("hashes", []):
+                  if digest["alg"] != "SHA-256" or len(digest["content"]) != 64:
+                      raise SystemExit("SBOM contains a non-SHA-256 component hash")
+          PY
+          # The extracted archives and disposable consumers have served their
+          # verification purpose; retain only their tool-produced BOMs and
+          # the compact build evidence in the immutable bundle.
+          rm -rf "$ATUNE_STAGE/packages" "$ATUNE_STAGE/consumers"
+
+      - name: validate SBOM against pinned CycloneDX schema
+        shell: bash
+        run: |
+          set -euxo pipefail
+          schema="$RUNNER_TEMP/cyclonedx-bom-1.5.schema.json"
+          curl --fail --location --silent --show-error --retry 3 "$CYCLONEDX_SCHEMA_URL" -o "$schema"
+          schema_sha256="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$schema")"
+          test "$schema_sha256" = "$CYCLONEDX_SCHEMA_SHA256"
+          validator_venv="$RUNNER_TEMP/atune-sbom-validator"
+          uv venv --python "$PYTHON_VERSION" "$validator_venv"
+          uv pip install --python "$validator_venv/bin/python" --require-hashes --only-binary=:all: \
+            -r "$PYTHON_SBOM_VALIDATOR_REQUIREMENTS"
+          "$validator_venv/bin/python" - "$schema" "$ATUNE_STAGE/sbom.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          from jsonschema import Draft7Validator
+
+          schema_path, sbom_path = sys.argv[1:]
+          schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+          Draft7Validator.check_schema(schema)
+          sbom = json.loads(Path(sbom_path).read_text(encoding="utf-8"))
+          errors = sorted(
+              Draft7Validator(schema).iter_errors(sbom),
+              key=lambda error: [str(part) for part in error.absolute_path],
+          )
+          if errors:
+              for error in errors[:20]:
+                  location = ".".join(str(part) for part in error.absolute_path)
+                  print(f"{location or '<root>'}: {error.message}")
+              raise SystemExit(f"CycloneDX schema validation failed ({len(errors)} errors)")
+          print("CycloneDX BOM validates against the pinned official 1.5 schema")
+          PY
+
+      - name: rehearse disposable docs and artifact rollback
+        shell: bash
+        run: |
+          set -euxo pipefail
+          before="$ATUNE_STAGE/rollback/before"
+          candidate="$ATUNE_STAGE/rollback/candidate"
+          current="$ATUNE_STAGE/rollback/current"
+          mkdir -p "$before" "$candidate" "$current"
+          printf '%s\n' old-docs > "$before/docs-alias"
+          printf '%s\n' old-artifact > "$before/artifact"
+          cp -a "$before/." "$current/"
+          printf '%s\n' staged-docs > "$candidate/docs-alias"
+          printf '%s\n' staged-artifact > "$candidate/artifact"
+          cp -a "$candidate/." "$current/"
+          cp -a "$before/." "$current/"
+          cmp "$before/docs-alias" "$current/docs-alias"
+          cmp "$before/artifact" "$current/artifact"
+          python3 - "$ATUNE_STAGE/rollback-rehearsal.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          Path(sys.argv[1]).write_text(
+              json.dumps(
+                  {
+                      "schema": "atune-rollback-rehearsal/v1",
+                      "target": "disposable runner staging directory",
+                      "restored": True,
+                      "remote_mutation": False,
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: print deterministic staging evidence
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -s "$ATUNE_STAGE/manifest.json"
+          test -s "$ATUNE_STAGE/SHA256SUMS"
+          test -s "$ATUNE_STAGE/sbom.json"
+          test -s "$ATUNE_STAGE/sbom-tool-metadata.json"
+          test -s "$ATUNE_STAGE/sbom-python.json"
+          test -s "$ATUNE_STAGE/sbom-python-environment.txt"
+          test -s "$ATUNE_STAGE/provenance-policy.json"
+          test -s "$ATUNE_STAGE/rollback-rehearsal.json"
+          test -s "$ATUNE_STAGE/cargo-deny/cargo-deny-metadata.json"
+          test -s "$ATUNE_STAGE/external-consumer-build.json"
+          python3 - "$ATUNE_STAGE/SHA256SUMS" "$ATUNE_STAGE" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          checksum_file, stage_root = map(Path, sys.argv[1:])
+          for line in checksum_file.read_text(encoding="utf-8").splitlines():
+              digest, separator, relative = line.partition("  ")
+              if separator != "  " or len(digest) != 64:
+                  raise SystemExit(f"malformed checksum entry: {line!r}")
+              path = stage_root / relative
+              if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                  raise SystemExit(f"staged artifact checksum mismatch: {relative}")
+          PY
+          {
+            cat "$ATUNE_STAGE/manifest.json"
+            cat "$ATUNE_STAGE/SHA256SUMS"
+            cat "$ATUNE_STAGE/atune-sdist-build-constraints.txt"
+            cat "$ATUNE_STAGE/atune-sdist-build-constraints-compat.txt"
+            cat "$ATUNE_STAGE/sdist-install-metadata.json"
+            cat "$ATUNE_STAGE/sbom-tool-metadata.json"
+            cat "$ATUNE_STAGE/sbom-python-environment.txt"
+            cat "$ATUNE_STAGE/cargo-deny/cargo-deny-metadata.json"
+            cat "$ATUNE_STAGE/sbom.json"
+            cat "$ATUNE_STAGE/provenance-policy.json"
+            cat "$ATUNE_STAGE/rollback-rehearsal.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The final evidence bundle is the only assembled output retained as a
+      # release candidate. Per-matrix wheel and cargo-deny artifacts are
+      # immutable, bounded-retention transport inputs; they are not publication
+      # outputs. Artifact v4 names are immutable; the run ID binds this bundle
+      # to the exact dispatch and its commit, while publication remains a
+      # separate maintainer-authorized action.
+      - name: retain one immutable staging evidence bundle
+        if: ${{ always() && env.ATUNE_STAGE != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-staging-evidence-${{ github.run_id }}
+          path: ${{ env.ATUNE_STAGE }}
+          if-no-files-found: error
+          retention-days: ${{ env.EVIDENCE_RETENTION_DAYS }}

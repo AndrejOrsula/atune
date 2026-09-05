@@ -1,13 +1,16 @@
 //! View 1 — optimization history + running trials.
 //!
-//! The completed trials' objective values plotted against trial number, with the
+//! The visible trials' objective values plotted against trial number, with the
 //! **incumbent** (best-so-far) curve overlaid — the standard convergence chart.
-//! Data comes straight from [`StudyView::completed`] and the study's
-//! [`Direction`]; the running count the app shows beside it is
+//! Data comes straight from [`StudyView::visible`] and the study's
+//! [`Direction`], using the same feasibility-first relation as
+//! [`StudyView::best`]; the running count the app shows beside it is
 //! [`StudyView::running`].
 
 use super::{P, index_fraction, norm};
+use atune_core::pareto::{Point, constrained_dominates};
 use atune_core::study::{Direction, StudyView};
+use atune_core::trial::FrozenTrial;
 
 /// One completed trial on the history chart.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,11 +24,28 @@ pub(crate) struct HistoryPoint {
     pub best: f64,
 }
 
-/// The completed trials of objective `0`, in trial-number order, each carrying
+/// The *visible* trials of objective `0`, in trial-number order, each carrying
 /// the running incumbent.
 ///
 /// A trial without a finite single-objective value is skipped (multi-objective
 /// studies have no single history curve — use the Pareto view instead).
+///
+/// # Why `visible` and not `completed`
+///
+/// [`StudyView::visible`] is `Complete` and `Pruned`; [`StudyView::completed`]
+/// is `Complete` alone. The distinction matters here because the app draws this
+/// curve directly beneath the `best:` label it takes from
+/// [`StudyView::best`] — which ranks over `visible`. Built from `completed`, the
+/// incumbent line stops at the best *completed* trial while the label states the
+/// best *visible* one, so a study whose best trial was pruned showed a number
+/// and a chart that disagreed, on screen, at the same time.
+///
+/// `visible` is `atune_core`'s definition of "the trials that count" and the one
+/// `atune report` and `atune top` also draw their curve over. A viewer's job is
+/// to ask that question, not to answer it again. [`pareto`](super::pareto) had
+/// already reached the same conclusion for the same reason — an overlay has to
+/// be backed by the population it is ranked out of — and this view is the copy
+/// that missed it.
 pub(crate) fn history(view: &StudyView) -> Vec<HistoryPoint> {
     let direction = view
         .directions()
@@ -33,23 +53,39 @@ pub(crate) fn history(view: &StudyView) -> Vec<HistoryPoint> {
         .copied()
         .unwrap_or(Direction::Minimize);
     let mut out = Vec::new();
-    let mut best: Option<f64> = None;
-    for trial in view.completed() {
-        let Some(value) = trial.single_objective_value() else {
+    let mut best: Option<&FrozenTrial> = None;
+    let directions = std::slice::from_ref(&direction);
+    for trial in view.visible() {
+        let Some(values) = trial.objective_value() else {
             continue;
         };
-        if !value.is_finite() {
+        if values.len() != 1 || !values[0].is_finite() {
             continue;
         }
-        let new_best = match best {
-            Some(current) if !direction.is_better(value, current) => current,
-            _ => value,
+        let candidate = Point::new(values, trial.constraints.as_slice());
+        let better = best.is_none_or(|incumbent| {
+            let Some(incumbent_values) = incumbent.objective_value() else {
+                return false;
+            };
+            constrained_dominates(
+                candidate,
+                Point::new(incumbent_values, incumbent.constraints.as_slice()),
+                directions,
+            )
+        });
+        if better {
+            best = Some(trial);
+        }
+        let Some(best_trial) = best else {
+            continue;
         };
-        best = Some(new_best);
+        let Some(best_value) = best_trial.single_objective_value() else {
+            continue;
+        };
         out.push(HistoryPoint {
             number: trial.number.get(),
-            value,
-            best: new_best,
+            value: values[0],
+            best: best_value,
         });
     }
     out
@@ -94,7 +130,8 @@ pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
 #[cfg(test)]
 #[allow(
     clippy::float_cmp,
-    reason = "geometry maps exact hand-computed constants"
+    clippy::expect_used,
+    reason = "geometry maps exact hand-computed constants, and a test may panic"
 )]
 mod tests {
     use super::{history, history_geometry};
@@ -157,6 +194,84 @@ mod tests {
         assert!(
             history(&view).is_empty(),
             "no single-objective value to plot"
+        );
+    }
+
+    #[test]
+    fn the_incumbent_reaches_the_best_the_app_prints_beside_it() {
+        // The app draws this curve directly under a `best:` label it takes from
+        // `StudyView::best`, which ranks over `visible` — `Complete` *and*
+        // `Pruned`. Built from `completed` alone the line stopped at the best
+        // completed trial, so a study whose best trial was pruned showed a
+        // number and a chart that disagreed, on screen, at the same time.
+        let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
+        view.upsert(completed(0, 5.0));
+        let mut pruned = completed(1, 1.0);
+        pruned.state = TrialState::Pruned;
+        view.upsert(pruned);
+        view.upsert(completed(2, 4.0));
+
+        let label = view
+            .best()
+            .and_then(FrozenTrial::single_objective_value)
+            .expect("a single-objective study has a best trial");
+        assert_eq!(label, 1.0, "core ranks a pruned trial into `best`");
+
+        let points = history(&view);
+        assert_eq!(
+            points.last().map(|p| p.best),
+            Some(label),
+            "the incumbent has to end where the label says it does"
+        );
+        assert_eq!(
+            points.iter().map(|p| p.number).collect::<Vec<_>>(),
+            [0, 1, 2],
+            "and the pruned trial is a plotted observation, not just an incumbent"
+        );
+    }
+
+    #[test]
+    fn constrained_trials_keep_infeasible_and_undeclared_values_out_of_the_incumbent() {
+        let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
+        let mut infeasible = completed(0, 0.0);
+        infeasible.constraints = vec![5.0];
+        view.upsert(infeasible);
+        let mut feasible = completed(1, 10.0);
+        feasible.constraints = vec![-1.0];
+        view.upsert(feasible);
+        view.upsert(completed(2, -100.0));
+        let mut later_infeasible = completed(3, -50.0);
+        later_infeasible.constraints = vec![1.0];
+        view.upsert(later_infeasible);
+
+        let points = history(&view);
+        assert_eq!(
+            points.iter().map(|point| point.best).collect::<Vec<_>>(),
+            [0.0, 10.0, 10.0, 10.0],
+            "feasibility-first ranking must not let attractive unchecked values win"
+        );
+        assert_eq!(
+            view.best().map(FrozenTrial::single_objective_value),
+            Some(Some(10.0))
+        );
+    }
+
+    #[test]
+    fn a_failed_trial_is_still_excluded() {
+        // Widening from `completed` to `visible` must not widen past it:
+        // `visible` is `Complete | Pruned`, and core's own wording is that
+        // "failed trials are deliberately excluded".
+        let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
+        view.upsert(completed(0, 5.0));
+        let mut failed = completed(1, -100.0);
+        failed.state = TrialState::Failed;
+        view.upsert(failed);
+
+        let points = history(&view);
+        assert_eq!(
+            points.iter().map(|p| p.number).collect::<Vec<_>>(),
+            [0],
+            "a failed trial is neither plotted nor allowed to become the incumbent"
         );
     }
 

@@ -36,12 +36,14 @@
     reason = "tests may panic, compare exact constants, embed verbatim Optuna golden data, and cast small test quantities"
 )]
 
-use super::{evaluate, normalized, param_importances};
+use super::{evaluate, normalized, param_importances, top_quantile};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
-use atune_core::space::{Assignment, Distribution, ParamValue};
-use atune_core::study::{Direction, StudyView};
+use atune_core::sampler::Grid;
+use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -77,6 +79,15 @@ fn view_of(trials: Vec<FrozenTrial>) -> StudyView {
     view
 }
 
+/// A two-objective view over the given trials.
+fn multi_view_of(trials: Vec<FrozenTrial>) -> StudyView {
+    let mut view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
+    for trial in trials {
+        view.upsert(trial);
+    }
+    view
+}
+
 /// Look a parameter's importance up by name.
 fn get(importances: &[(String, f64)], name: &str) -> f64 {
     importances
@@ -84,6 +95,221 @@ fn get(importances: &[(String, f64)], name: &str) -> f64 {
         .find(|(param, _)| param == name)
         .map(|(_, value)| *value)
         .unwrap_or_else(|| panic!("missing importance for `{name}`; got {importances:?}"))
+}
+
+/// Importance's target population follows canonical feasibility before the
+/// objective value: an attractive infeasible trial cannot enter the top set
+/// ahead of a feasible trial.
+#[test]
+fn constrained_target_population_excludes_infeasible_objective_winner() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let assignment = |value| {
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(value));
+        params
+    };
+    let mut infeasible = complete(
+        0,
+        assignment(0.0),
+        BTreeMap::from([(String::from("x"), dist.clone())]),
+        0.0,
+    );
+    infeasible.constraints = vec![1.0];
+    let mut feasible_a = complete(
+        1,
+        assignment(1.0),
+        BTreeMap::from([(String::from("x"), dist.clone())]),
+        10.0,
+    );
+    feasible_a.constraints = vec![-1.0];
+    let mut feasible_b = complete(
+        2,
+        assignment(2.0),
+        BTreeMap::from([(String::from("x"), dist)]),
+        20.0,
+    );
+    feasible_b.constraints = vec![-1.0];
+
+    let trials = vec![(&infeasible, 0.0), (&feasible_a, 10.0), (&feasible_b, 20.0)];
+    let top = top_quantile(&trials, Direction::Minimize);
+    assert_eq!(top, vec![1, 2]);
+}
+
+/// Equal violation is ordered only by trial number. An objective must not
+/// break an infeasible constraint tie, or target selection becomes sensitive
+/// to a dimension that has not reached feasibility.
+#[test]
+fn equal_constraint_violation_uses_trial_number_only() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let assignment = |value| {
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(value));
+        params
+    };
+    let mut first = complete(
+        0,
+        assignment(0.0),
+        BTreeMap::from([(String::from("x"), dist.clone())]),
+        10.0,
+    );
+    first.constraints = vec![1.0];
+    let mut second = complete(
+        1,
+        assignment(1.0),
+        BTreeMap::from([(String::from("x"), dist.clone())]),
+        0.0,
+    );
+    second.constraints = vec![1.0];
+    let mut third = complete(
+        2,
+        assignment(2.0),
+        BTreeMap::from([(String::from("x"), dist)]),
+        5.0,
+    );
+    third.constraints = vec![1.0];
+
+    let trials = vec![(&first, 10.0), (&second, 0.0), (&third, 5.0)];
+    assert_eq!(top_quantile(&trials, Direction::Minimize), vec![0, 1]);
+}
+
+/// The member boundary is trial-number ordered when an equal-violation group
+/// crosses the two-trial floor. Reversing the objectives inside that group
+/// must not admit a later trial past the boundary.
+#[test]
+fn equal_constraint_violation_uses_trial_number_at_cutoff() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let mut rows = Vec::new();
+    for number in 0..6u64 {
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(number as f64));
+        let value = if number == 0 {
+            50.0
+        } else {
+            (6 - number) as f64
+        };
+        let mut trial = complete(
+            number,
+            params,
+            BTreeMap::from([("x".to_owned(), dist.clone())]),
+            value,
+        );
+        trial.constraints = vec![if number == 0 { 0.5 } else { 1.0 }];
+        rows.push(trial);
+    }
+    let trials: Vec<(&FrozenTrial, f64)> = rows
+        .iter()
+        .map(|trial| (trial, trial.single_objective_value().unwrap()))
+        .collect();
+
+    assert_eq!(top_quantile(&trials, Direction::Minimize), vec![0, 1]);
+}
+
+/// The study-facing importance entry point reads one canonical hydrated
+/// snapshot; the raw `StudyView` function remains the compatibility seam.
+#[test]
+fn snapshot_importance_uses_the_hydrated_population() {
+    let space =
+        SpaceSchema::new([ParamSpec::new("x", Distribution::int(0, 2).unwrap()).unwrap()]).unwrap();
+    let study = Study::builder()
+        .sampler(Arc::new(Grid::new(space).unwrap()))
+        .budget(Budget::trials(3))
+        .create(StudyConfig::new("snapshot-importance"))
+        .unwrap();
+    study
+        .optimize(|ctx| {
+            let x = ctx.suggest_int("x", 0..=2, Scale::Linear)?;
+            ctx.record_constraints(if x == 0 { &[1.0] } else { &[-1.0] })?;
+            Ok(if x == 0 { 0.0 } else { 10.0 * x as f64 }.into())
+        })
+        .unwrap();
+
+    let snapshot = study.snapshot().unwrap();
+    let hydrated_trials: Vec<(&FrozenTrial, f64)> = snapshot
+        .view()
+        .completed()
+        .filter_map(|trial| trial.single_objective_value().map(|value| (trial, value)))
+        .collect();
+    assert_eq!(
+        top_quantile(&hydrated_trials, Direction::Minimize),
+        vec![1, 2]
+    );
+
+    let raw_view = study.view().unwrap();
+    let raw_trials: Vec<(&FrozenTrial, f64)> = raw_view
+        .completed()
+        .filter_map(|trial| trial.single_objective_value().map(|value| (trial, value)))
+        .collect();
+    assert_eq!(top_quantile(&raw_trials, Direction::Minimize), vec![0, 1]);
+    assert_eq!(
+        super::param_importances_snapshot(&snapshot, 0).unwrap(),
+        param_importances(snapshot.view(), 0).unwrap()
+    );
+}
+
+/// A completed trial with a finite extra objective is malformed for a
+/// single-objective study and must not alter its importances.
+#[test]
+fn single_objective_importance_rejects_extra_values() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let make = |number: u64, x: f64| {
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(x));
+        complete(
+            number,
+            params,
+            BTreeMap::from([("x".to_owned(), dist.clone())]),
+            x,
+        )
+    };
+    let valid: Vec<FrozenTrial> = (0..6).map(|number| make(number, number as f64)).collect();
+    let expected = param_importances(&view_of(valid.clone()), 0).unwrap();
+
+    let mut malformed = make(6, 10.0);
+    malformed.values = Some(vec![-100.0, 123.0]);
+    let mut with_malformed = valid;
+    with_malformed.push(malformed);
+
+    assert_eq!(
+        param_importances(&view_of(with_malformed), 0).unwrap(),
+        expected
+    );
+}
+
+/// A completed trial with a finite third objective is malformed for a
+/// two-objective study and must not alter either objective's importances.
+#[test]
+fn multi_objective_importance_rejects_extra_values() {
+    let dist = Distribution::float(0.0, 10.0).unwrap();
+    let make = |number: u64, x: f64| {
+        let mut params = Assignment::new();
+        params.insert("x", ParamValue::F64(x));
+        let mut trial = complete(
+            number,
+            params,
+            BTreeMap::from([("x".to_owned(), dist.clone())]),
+            x,
+        );
+        trial.values = Some(vec![x, 5.0 - x]);
+        trial
+    };
+    let valid: Vec<FrozenTrial> = (0..6).map(|number| make(number, number as f64)).collect();
+    let expected_minimize = param_importances(&multi_view_of(valid.clone()), 0).unwrap();
+    let expected_maximize = param_importances(&multi_view_of(valid.clone()), 1).unwrap();
+
+    let mut malformed = make(6, 10.0);
+    malformed.values = Some(vec![-100.0, 100.0, 999.0]);
+    let mut with_malformed = valid;
+    with_malformed.push(malformed);
+    let malformed_view = multi_view_of(with_malformed);
+
+    assert_eq!(
+        param_importances(&malformed_view, 0).unwrap(),
+        expected_minimize
+    );
+    assert_eq!(
+        param_importances(&malformed_view, 1).unwrap(),
+        expected_maximize
+    );
 }
 
 // --------------------------------------------------- 1. categorical golden
@@ -831,6 +1057,57 @@ impl SplitMix64 {
     fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
+}
+
+// ------------------------------------- 3b. a range wider than `f64::MAX`
+
+/// A float range whose *span* overflows `f64` still gets a usable grid.
+///
+/// `linspace` derived its stride from the raw `b - a`, which is infinite for
+/// any range wider than `f64::MAX` — legal for two finite bounds. Every
+/// interior grid point became `±∞`, so the grid was no longer sorted and the
+/// `searchsorted` in `numeric_counts` folded *every* observed value into one
+/// arbitrary cell. The parameter's top and local densities then came out
+/// identical whatever the data, and its importance collapsed to zero: the
+/// deciding parameter would be reported as the irrelevant one.
+///
+/// Here `wide` alone decides the objective and `narrow` is noise, so a working
+/// grid must rank `wide` strictly above it.
+#[test]
+fn a_float_range_wider_than_f64_max_still_resolves_importance() {
+    let wide = Distribution::float(f64::MIN, f64::MAX).unwrap();
+    let narrow = Distribution::float(0.0, 1.0).unwrap();
+    let dists: BTreeMap<String, Distribution> = [
+        ("wide".to_owned(), wide.clone()),
+        ("narrow".to_owned(), narrow.clone()),
+    ]
+    .into_iter()
+    .collect();
+
+    // Twenty trials whose objective is a monotone function of `wide` only.
+    let trials: Vec<FrozenTrial> = (0..20_u64)
+        .map(|n| {
+            let unit = f64::from(u32::try_from(n).unwrap()) / 19.0;
+            let w = wide.from_unit(unit).unwrap();
+            let value = w.as_f64().unwrap() / f64::MAX;
+            let mut params = Assignment::new();
+            params.insert("wide", w);
+            params.insert("narrow", ParamValue::F64(1.0 - unit));
+            complete(n, params, dists.clone(), value)
+        })
+        .collect();
+
+    let importances = param_importances(&view_of(trials), 0).unwrap();
+    let wide_importance = get(&importances, "wide");
+    let narrow_importance = get(&importances, "narrow");
+    assert!(
+        wide_importance.is_finite() && narrow_importance.is_finite(),
+        "importances must stay finite, got {importances:?}"
+    );
+    assert!(
+        wide_importance > narrow_importance,
+        "the deciding parameter must outrank the noise one, got {importances:?}"
+    );
 }
 
 // ----------------------------------------- 4. live-Optuna cross-check

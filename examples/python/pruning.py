@@ -172,9 +172,11 @@ def main() -> None:
     study.optimize(objective, n_trials=TRIALS, n_jobs=JOBS)
     # --8<-- [end:study]
 
+    # --8<-- [start:counts]
     states = [trial.state for trial in study.trials]
     n_pruned = sum(1 for state in states if state == "pruned")
     n_complete = sum(1 for state in states if state == "complete")
+    # --8<-- [end:counts]
     best = study.best_trial
     assert best is not None, "a completed study has a best trial"
     value = best.value

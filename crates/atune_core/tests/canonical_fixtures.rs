@@ -1,0 +1,588 @@
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::expect_used,
+    clippy::float_cmp,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    missing_docs,
+    reason = "fixture construction uses exact values and direct assertions"
+)]
+#![cfg(feature = "system")]
+//! Canonical persisted observations shared by the cross-surface tests.
+//!
+//! The checked-in journals are generated through the public `Storage` and
+//! `Study` seams below.  They are deliberately copied before any writable
+//! consumer opens them; the source bytes are immutable test input.
+
+use atune_core::clock::{Clock, ManualClock};
+use atune_core::id::{StudyId, TrialId, WorkerId};
+use atune_core::pareto::constraint::{
+    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
+};
+use atune_core::sampler::Grid;
+use atune_core::seed_protocol::{ReplicateFan, ReplicateResult, SeedProtocol};
+use atune_core::space::{Distribution, ParamValue, Scale, SpaceSchema};
+use atune_core::storage::{
+    Durability, JournalOptions, JournalStorage, SnapshotRequest, StateBlob, Storage,
+};
+use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
+use atune_core::trial::TrialState;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const VERSION_PLACEHOLDER: &str = "0.0.0-CANONICAL";
+const FIXTURE_DIR: &str = "tests/fixtures/canonical";
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    fixture_dir().join(name)
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "atune-canonical-fixture-{tag}-{}-{serial}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create fixture temp directory");
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn canonical_space() -> SpaceSchema {
+    SpaceSchema::new([
+        atune_core::space::ParamSpec::new("x", Distribution::int(0, 9).unwrap()).unwrap(),
+        atune_core::space::ParamSpec::new("y", Distribution::int(0, 9).unwrap()).unwrap(),
+    ])
+    .unwrap()
+}
+
+fn journal(path: &Path, clock: &Arc<ManualClock>) -> Arc<JournalStorage> {
+    Arc::new(
+        JournalStorage::with_options(
+            path,
+            JournalOptions::new()
+                .worker(WorkerId::new(7))
+                .clock(Arc::clone(clock) as Arc<dyn Clock>)
+                .durability(Durability::Record)
+                .snapshot_every(None),
+        )
+        .expect("open fixture journal"),
+    )
+}
+
+fn constraint_blob(values: Vec<f64>) -> StateBlob {
+    StateBlob::encode(
+        CONSTRAINT_BLOB_KIND,
+        CONSTRAINT_BLOB_VERSION,
+        &TrialConstraints::new(values),
+    )
+    .expect("encode fixture constraints")
+}
+
+struct RawComplete {
+    expected_number: u64,
+    x: i64,
+    y: i64,
+    values: Vec<f64>,
+    constraints: Option<Vec<f64>>,
+}
+
+fn raw_complete(
+    storage: &JournalStorage,
+    study: StudyId,
+    x_dist: &Distribution,
+    y_dist: &Distribution,
+    complete: RawComplete,
+) -> TrialId {
+    let RawComplete {
+        expected_number,
+        x,
+        y,
+        values,
+        constraints,
+    } = complete;
+    let record = storage
+        .create_trial(study, None)
+        .expect("create raw fixture trial");
+    assert_eq!(record.number.get(), expected_number);
+    assert_eq!(record.id, TrialId::new(expected_number));
+    storage
+        .try_transition(record.id, TrialState::Waiting, TrialState::Running)
+        .expect("start raw fixture trial");
+    storage
+        .write_params(
+            record.id,
+            &[
+                ("x".to_owned(), x_dist.clone(), ParamValue::I64(x)),
+                ("y".to_owned(), y_dist.clone(), ParamValue::I64(y)),
+            ],
+        )
+        .expect("write raw fixture parameters");
+    storage
+        .set_values(record.id, &values)
+        .expect("write raw fixture objective");
+    storage
+        .try_transition(record.id, TrialState::Running, TrialState::Complete)
+        .expect("finish raw fixture trial");
+    if let Some(values) = constraints {
+        storage
+            .put_state(constraint_scope(study, record.id), constraint_blob(values))
+            .expect("write raw fixture constraints");
+    }
+    record.id
+}
+
+fn raw_malformed(
+    storage: &JournalStorage,
+    study: StudyId,
+    expected_number: u64,
+    x_dist: &Distribution,
+    y_dist: &Distribution,
+    values: &[f64],
+) {
+    let record = storage
+        .create_trial(study, None)
+        .expect("create malformed fixture trial");
+    assert_eq!(record.number.get(), expected_number);
+    assert_eq!(record.id, TrialId::new(expected_number));
+    storage
+        .try_transition(record.id, TrialState::Waiting, TrialState::Running)
+        .expect("start malformed fixture trial");
+    storage
+        .write_params(
+            record.id,
+            &[
+                ("x".to_owned(), x_dist.clone(), ParamValue::I64(9)),
+                ("y".to_owned(), y_dist.clone(), ParamValue::I64(9)),
+            ],
+        )
+        .expect("write malformed fixture parameters");
+    // `report` intentionally accepts an arbitrary vector.  A pruned trial
+    // therefore supplies the persisted malformed objective without bypassing
+    // the writer's valid-final-value arity gate.
+    storage
+        .report(record.id, 1, values)
+        .expect("write malformed fixture report");
+    storage
+        .try_transition(record.id, TrialState::Running, TrialState::Pruned)
+        .expect("prune malformed fixture trial");
+}
+
+fn build_single(path: &Path) {
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let storage = journal(path, &clock);
+    let space = canonical_space();
+    let x_dist = space.distribution("x").unwrap().clone();
+    let y_dist = space.distribution("y").unwrap().clone();
+    let protocol = SeedProtocol::new().with_tune_seeds(2).with_test_seeds(2);
+    let config = StudyConfig::new("canonical-single")
+        .with_seed(0xCAFE_0001)
+        .with_seed_protocol(protocol)
+        .with_space(space.clone());
+
+    // Trials 0 and 1 are lifecycle-managed.  Keeping the canonical winner
+    // under the lifecycle capability makes the copied fixture suitable for the
+    // held-out reevaluation proof as well as for read-only observers.
+    let study = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .worker(WorkerId::new(7))
+        .sampler(Arc::new(Grid::new(space).unwrap()))
+        .budget(Budget::trials(2))
+        .create(config)
+        .expect("create canonical single study");
+    study
+        .optimize(|ctx| {
+            let number = ctx.meta().number.get();
+            let _x = ctx.suggest_int("x", 0..=9, Scale::Linear)?;
+            let _y = ctx.suggest_int("y", 0..=9, Scale::Linear)?;
+            let constraints = if number == 0 { [1.0] } else { [-1.0] };
+            ctx.record_constraints(&constraints)?;
+            let replicate = f64::from(ctx.replicate_index().unwrap_or(0));
+            let value = if number == 0 {
+                -100.0 + replicate
+            } else {
+                replicate
+            };
+            Ok(value.into())
+        })
+        .expect("populate lifecycle-managed fixture trials");
+    drop(study);
+
+    // Raw rows keep the persisted fixture small while exercising the frozen
+    // Storage surface's accepted intermediate/objective shapes.  Rows 2..=41
+    // are feasible and vary both parameters for importance/diagnosis.
+    for index in 0_u64..40 {
+        let x = i64::try_from(index % 10).unwrap();
+        let y = i64::try_from((index / 10) % 4).unwrap();
+        let value = 2.0 + (x as f64 - 4.0).abs() + (y as f64 * 0.25);
+        raw_complete(
+            &storage,
+            StudyId::new(0),
+            &x_dist,
+            &y_dist,
+            RawComplete {
+                expected_number: index + 2,
+                x,
+                y,
+                values: vec![value],
+                constraints: Some(vec![-1.0]),
+            },
+        );
+    }
+    // Explicit empty state is semantically undeclared, but remains distinct
+    // persisted evidence from the absent state on trial 43.
+    raw_complete(
+        &storage,
+        StudyId::new(0),
+        &x_dist,
+        &y_dist,
+        RawComplete {
+            expected_number: 42,
+            x: 0,
+            y: 0,
+            values: vec![50.0],
+            constraints: Some(Vec::new()),
+        },
+    );
+    // No constraint state at all: this is the undeclared case.
+    raw_complete(
+        &storage,
+        StudyId::new(0),
+        &x_dist,
+        &y_dist,
+        RawComplete {
+            expected_number: 43,
+            x: 1,
+            y: 1,
+            values: vec![51.0],
+            constraints: None,
+        },
+    );
+    raw_malformed(
+        &storage,
+        StudyId::new(0),
+        44,
+        &x_dist,
+        &y_dist,
+        &[52.0, -52.0],
+    );
+}
+
+fn build_multi(path: &Path) {
+    let clock = Arc::new(ManualClock::new(2_000_000));
+    let storage = journal(path, &clock);
+    let space = canonical_space();
+    let x_dist = space.distribution("x").unwrap().clone();
+    let y_dist = space.distribution("y").unwrap().clone();
+    let config = StudyConfig::new("canonical-multi")
+        .with_seed(0xCAFE_0002)
+        .with_directions([Direction::Minimize, Direction::Maximize])
+        .unwrap()
+        .with_metric_names(["loss", "reward"])
+        .unwrap()
+        .with_space(space);
+    let study = storage
+        .create_study(config)
+        .expect("create canonical multi study");
+
+    // #0 is attractive but infeasible. #1 and #2 are the canonical trade-off
+    // front; #3 and #4 are feasible but dominated.
+    for (number, x, y, values, constraints) in [
+        (0, 0, 0, vec![0.0, 100.0], Some(vec![1.0])),
+        (1, 1, 1, vec![1.0, 10.0], Some(vec![-1.0])),
+        (2, 2, 2, vec![2.0, 20.0], Some(vec![-1.0])),
+        (3, 3, 3, vec![3.0, 15.0], Some(vec![-1.0])),
+        (4, 4, 4, vec![4.0, 5.0], Some(vec![-1.0])),
+        (5, 5, 5, vec![5.0, 50.0], Some(Vec::new())),
+        (6, 6, 6, vec![6.0, 60.0], None),
+    ] {
+        raw_complete(
+            &storage,
+            study,
+            &x_dist,
+            &y_dist,
+            RawComplete {
+                expected_number: number,
+                x,
+                y,
+                values,
+                constraints,
+            },
+        );
+    }
+    raw_malformed(&storage, study, 7, &x_dist, &y_dist, &[52.0]);
+}
+
+fn normalise(bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8(bytes.to_vec()).expect("fixture journal is UTF-8");
+    let from = format!("\"atune\":\"{}\"", env!("CARGO_PKG_VERSION"));
+    text.replace(&from, &format!("\"atune\":\"{VERSION_PLACEHOLDER}\""))
+        .into_bytes()
+}
+
+fn generated(name: &str, build: fn(&Path)) -> Vec<u8> {
+    let dir = TempDir::new(name);
+    let path = dir.join("study.atj");
+    build(&path);
+    normalise(&std::fs::read(path).expect("read generated fixture"))
+}
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    format: u32,
+    single: StudyExpectation,
+    multi: StudyExpectation,
+}
+
+#[derive(Debug, Deserialize)]
+struct StudyExpectation {
+    file: String,
+    study_id: u64,
+    name: String,
+    trial_count: usize,
+    completed_count: usize,
+    order_first: u64,
+    order_last: u64,
+    best_trial_number: Option<u64>,
+    front_trial_numbers: Vec<u64>,
+    declared_infeasible: Vec<u64>,
+    declared_feasible_first: u64,
+    declared_feasible_last: u64,
+    explicit_empty: Vec<u64>,
+    undeclared: Vec<u64>,
+    malformed_objective: Vec<u64>,
+    malformed_objective_width: usize,
+    fan: Option<FanExpectation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FanExpectation {
+    trial_numbers: Vec<u64>,
+    tune_width: usize,
+    test_width: usize,
+}
+
+fn manifest() -> Manifest {
+    serde_json::from_slice(
+        &std::fs::read(fixture_path("manifest.json")).expect("read canonical fixture manifest"),
+    )
+    .expect("decode canonical fixture manifest")
+}
+
+fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
+    let source = fixture_path(&expectation.file);
+    let temp = TempDir::new("reader");
+    let copied = temp.join(&expectation.file);
+    std::fs::copy(&source, &copied).expect("copy canonical fixture before reading");
+    let storage = Arc::new(
+        JournalStorage::open_read_only(&copied).expect("open canonical fixture read-only"),
+    );
+    let reader = StudyReader::new(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        StudyId::new(expectation.study_id),
+    )
+    .expect("hydrate canonical fixture");
+
+    assert_eq!(reader.config().name(), expectation.name);
+    assert_eq!(
+        reader.snapshot().consistency(),
+        atune_core::storage::SnapshotConsistency::Atomic
+    );
+    assert_eq!(reader.view().len(), expectation.trial_count);
+    assert_eq!(
+        reader.view().completed().count(),
+        expectation.completed_count
+    );
+    let expected_order: Vec<u64> = (expectation.order_first..=expectation.order_last).collect();
+    let actual_order: Vec<u64> = reader
+        .view()
+        .all()
+        .map(|trial| {
+            assert_eq!(trial.id, TrialId::new(trial.number.get()));
+            trial.number.get()
+        })
+        .collect();
+    assert_eq!(actual_order, expected_order);
+    assert_eq!(
+        reader
+            .snapshot()
+            .best_trial()
+            .map(|trial| trial.number.get()),
+        expectation.best_trial_number
+    );
+    assert_eq!(
+        reader
+            .snapshot()
+            .pareto_front()
+            .into_iter()
+            .map(|trial| trial.number.get())
+            .collect::<Vec<_>>(),
+        expectation.front_trial_numbers
+    );
+
+    let raw = storage
+        .read_snapshot(
+            &SnapshotRequest::new(StudyId::new(expectation.study_id))
+                .with_trial_state_kind(CONSTRAINT_BLOB_KIND),
+        )
+        .expect("read raw canonical fixture snapshot");
+    for number in &expectation.declared_infeasible {
+        let trial = reader.view().get((*number).into()).unwrap();
+        assert_eq!(trial.constraints, vec![1.0]);
+        assert!(trial.objective_value().is_some());
+    }
+    for number in expectation.declared_feasible_first..=expectation.declared_feasible_last {
+        let trial = reader.view().get(number.into()).unwrap();
+        assert_eq!(trial.constraints, vec![-1.0]);
+    }
+    for number in &expectation.explicit_empty {
+        let trial = reader.view().get((*number).into()).unwrap();
+        assert!(trial.constraints.is_empty());
+        assert!(
+            raw.state(&constraint_scope(
+                StudyId::new(expectation.study_id),
+                TrialId::new(*number)
+            ))
+            .is_some()
+        );
+    }
+    for number in &expectation.undeclared {
+        let trial = reader.view().get((*number).into()).unwrap();
+        assert!(trial.constraints.is_empty());
+        assert!(
+            raw.state(&constraint_scope(
+                StudyId::new(expectation.study_id),
+                TrialId::new(*number)
+            ))
+            .is_none()
+        );
+    }
+    for number in &expectation.malformed_objective {
+        let trial = reader.view().get((*number).into()).unwrap();
+        assert_eq!(trial.state, TrialState::Pruned);
+        assert_eq!(
+            trial.objective_value().unwrap().len(),
+            expectation.malformed_objective_width
+        );
+        assert_ne!(
+            expectation.malformed_objective_width,
+            reader.config().directions().len()
+        );
+    }
+    if let Some(fan) = &expectation.fan {
+        for number in &fan.trial_numbers {
+            let hydrated = reader
+                .snapshot()
+                .trial_fan(TrialId::new(*number))
+                .expect("manifest fan trial exists");
+            assert_eq!(hydrated.tune.len(), fan.tune_width);
+            assert_eq!(hydrated.test.len(), fan.test_width);
+        }
+    }
+}
+
+#[test]
+fn canonical_fixture_bytes_reproduce_from_public_writers() {
+    let single = generated("single", build_single);
+    let multi = generated("multi", build_multi);
+    let single_again = generated("single-again", build_single);
+    let multi_again = generated("multi-again", build_multi);
+    if single != single_again {
+        let first_difference = single
+            .iter()
+            .zip(&single_again)
+            .position(|(left, right)| left != right)
+            .unwrap_or(single.len().min(single_again.len()));
+        panic!(
+            "single fixture is not deterministic: first difference at {first_difference}, lengths {} and {}",
+            single.len(),
+            single_again.len()
+        );
+    }
+    if multi != multi_again {
+        let first_difference = multi
+            .iter()
+            .zip(&multi_again)
+            .position(|(left, right)| left != right)
+            .unwrap_or(multi.len().min(multi_again.len()));
+        panic!(
+            "multi fixture is not deterministic: first difference at {first_difference}, lengths {} and {}",
+            multi.len(),
+            multi_again.len()
+        );
+    }
+
+    if std::env::var_os("ATUNE_BLESS_CANONICAL_FIXTURES").is_some() {
+        std::fs::create_dir_all(fixture_dir()).expect("create canonical fixture directory");
+        std::fs::write(fixture_path("single.atj"), &single)
+            .expect("write canonical single fixture");
+        std::fs::write(fixture_path("multi.atj"), &multi).expect("write canonical multi fixture");
+        return;
+    }
+
+    assert_eq!(
+        single,
+        std::fs::read(fixture_path("single.atj"))
+            .expect("single fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1")
+    );
+    assert_eq!(
+        multi,
+        std::fs::read(fixture_path("multi.atj"))
+            .expect("multi fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1")
+    );
+}
+
+#[test]
+fn canonical_fixture_manifest_matches_hydrated_snapshots() {
+    let manifest = manifest();
+    assert_eq!(manifest.format, 1);
+    assert_fixture_matches_manifest(&manifest.single);
+    assert_fixture_matches_manifest(&manifest.multi);
+}
+
+#[test]
+fn canonical_fixture_sources_are_not_mutated_by_reading() {
+    let manifest = manifest();
+    for expectation in [&manifest.single, &manifest.multi] {
+        let source = fixture_path(&expectation.file);
+        let before = std::fs::read(&source).expect("read fixture before observer");
+        assert_fixture_matches_manifest(expectation);
+        assert_eq!(
+            std::fs::read(&source).expect("read fixture after observer"),
+            before,
+            "read-only hydration must not mutate the checked-in source"
+        );
+    }
+}
+
+// Keep the fan constructors in the fixture source's semantic vocabulary: the
+// imports are also compile-time proof that cross-surface consumers can decode
+// the exact public state shape used by the journals.
+#[allow(dead_code)]
+fn fan_shape_example() -> ReplicateFan {
+    ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![1.0])])
+}

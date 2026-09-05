@@ -23,7 +23,7 @@ crate-type = ["cdylib", "rlib"]
 # `atune_gui`, so both emit `atune_gui.wasm` and `trunk` cannot tell which is the
 # entry point — `error: found more than one target artifact: ["atune_gui",
 # "atune_gui"]`. Gating the bin on `system`, which it genuinely needs (it loads
-# studies through the facade's system-gated `open_storage`), removes it from the
+# studies through the facade's system-gated `open_storage_read_only`), removes it from the
 # `--no-default-features` build the browser uses and leaves exactly one artefact.
 # The wasm `main` stub in `src/main.rs` is therefore no longer load-bearing for
 # `cargo check --target wasm32 --no-default-features`, which now skips this target
@@ -36,25 +36,27 @@ required-features = ["system"]
 [features]
 default = ["system"]
 # Native desktop shell: load studies from files / servers through the facade's
-# system-gated `open_storage`. Off = the wasm / embedded-demo build, which reads
-# only the bundled deterministic demo study and pulls no OS code.
-system = ["atune/system"]
+# system-gated `open_storage_read_only`. The native viewer includes all three
+# observer backends (journal, SQLite and remote); keeping them behind this one
+# feature means the `--no-default-features` wasm build pulls no OS/network/C edge.
+system = ["atune/system", "atune/sqlite", "atune/remote"]
 
 [dependencies]
 # The wasm-clean model layer: `StudyView`, `FrozenTrial`, `ReplicateFan`,
 # `fork_lineage`. The GUI reads these directly — `egui` never reaches
 # `atune_core`.
 atune_core.workspace = true
-# The facade, for PED-ANOVA importance (the wasm-clean `importance` feature,
-# which pulls only `libm`) and — under `system` — `open_storage` for native file
-# loading. `default-features` stays off (the workspace pin), so a wasm build
-# pulls no `faer`, no `rusqlite`, no `std::net`.
-atune = { workspace = true, features = ["importance"] }
+# The facade, for PED-ANOVA importance and the doctor's advisory engine (the
+# wasm-clean `importance` + `diagnose` features — `libm` and `serde`, nothing
+# OS-facing) and — under `system` — the journal, SQLite and remote observer
+# backends behind `open_storage_read_only` for native loading.
+# `default-features` stays off (the workspace pin), so a wasm build pulls no
+# `faer`, no `rusqlite`, no `std::net`.
+atune = { workspace = true, features = ["importance", "diagnose"] }
 # The immediate-mode GUI toolkit. `default-features = false` keeps it lean; every
 # chart is hand-drawn with `egui::Painter`, so there is no `egui_plot` edge and
 # each chart's geometry stays a pure, headless-testable function.
 egui = { version = "0.35", default-features = false }
-tracing.workspace = true
 
 # Native windowing + the glow / OpenGL backend. `x11` + `wayland` so the Linux
 # binary can open a window under either display server; both are loaded
@@ -65,8 +67,11 @@ eframe = { version = "0.35", default-features = false, features = [
     "default_fonts",
     "x11",
     "wayland",
+    "__screenshot",
 ] }
-tracing-subscriber.workspace = true
+# eframe emits native diagnostics through `log`; this existing subscriber
+# stack's compatibility feature forwards those records to the captured stderr.
+tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 
 # The browser build: eframe on glow → WebGL2, `default_fonts`, no winit/glutin.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -74,12 +79,16 @@ eframe = { version = "0.35", default-features = false, features = [
     "glow",
     "default_fonts",
 ] }
+# eframe's WebLogger API accepts this already-transitive logging type; keeping
+# it target-local avoids adding a logger to the wasm-clean model or native app.
+log = "0.4"
 # The `#[wasm_bindgen(start)]` entry point + the async `WebRunner::start` future.
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 # Reaching the `#egui_canvas` element and turning panics into readable console
 # messages instead of an opaque `unreachable`.
 web-sys = { version = "0.3", features = [
+    "console",
     "Document",
     "Element",
     "HtmlCanvasElement",

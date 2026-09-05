@@ -11,8 +11,10 @@
 //! and is `wasm32`-clean), the `*.atj` arm needs `system`, the `SQLite` arm
 //! needs `sqlite`, and the `atune://host:port` arm needs `remote`. A spec that
 //! names a backend this build was compiled without is a *typed* error naming
-//! the missing feature, not a compile error — the wasm gate never sees
-//! `JournalStorage`, `SqliteStorage` or `RemoteStorage`.
+//! the missing feature, not a compile error. The ordinary wasm gate excludes
+//! `JournalStorage`, `SqliteStorage`, and `RemoteStorage`; explicitly enabling
+//! `remote` on `wasm32-unknown-unknown` is compile-only because that target's
+//! `std::net` operations fail at runtime.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -92,11 +94,73 @@ pub fn open_storage(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     }
 }
 
+/// Opens an existing storage backend for observation only.
+///
+/// Unlike [`open_storage`], this front door never creates a file, acquires a
+/// writer lock, or migrates a database. It accepts existing `.atj` journals,
+/// `.db`/`.sqlite`/`.sqlite3` databases, and `atune://` endpoints through the
+/// remote observer role. `:memory:` remains unsupported because it has no
+/// persistent observation target.
+///
+/// The returned storage handle is still the backend-neutral [`Storage`] seam;
+/// pair it with [`crate::study::StudyReader`] for a complete non-recovering
+/// study read. Writable [`open_storage`] behavior is unchanged.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for `:memory:` or a remote endpoint that rejects
+/// observer negotiation, a typed feature error when a backend is not compiled
+/// in, or the underlying backend's read/open error for an existing file.
+pub fn open_storage_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    if spec == ":memory:" {
+        return Err(read_only_unsupported(
+            spec,
+            "the in-memory backend has no persistent observer target",
+        ));
+    }
+    if spec.starts_with("atune://") {
+        return open_remote_read_only(spec);
+    }
+    // Keep Optuna URL diagnostics aligned with the writable front door. These
+    // strings are not paths and must not accidentally reach a file backend.
+    if let Some(error) = optuna_url(spec) {
+        return Err(error);
+    }
+
+    let ext = Path::new(spec)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("atj") => open_journal_read_only(spec),
+        Some("db" | "sqlite" | "sqlite3") => open_sqlite_read_only(spec),
+        _ => Err(unknown_spec(spec)),
+    }
+}
+
 /// The `*.atj` arm, when `system` is available: create-or-open, exactly the
 /// constructor the CLI's `open_journal` uses so behavior stays consistent.
 #[cfg(feature = "system")]
 fn open_journal(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     Ok(Arc::new(atune_core::storage::JournalStorage::open(spec)?))
+}
+
+/// The `*.atj` read arm, when `system` is available: existing file only.
+#[cfg(feature = "system")]
+fn open_journal_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    Ok(Arc::new(
+        atune_core::storage::JournalStorage::open_read_only(spec)?,
+    ))
+}
+
+/// The `*.atj` read arm, when `system` is off: a typed error naming the feature.
+#[cfg(not(feature = "system"))]
+fn open_journal_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    Err(feature_unavailable(
+        "system",
+        "an `.atj` journal file for read-only observation",
+        spec,
+    ))
 }
 
 /// The `*.atj` arm, when `system` is off: a typed error naming the feature.
@@ -115,6 +179,24 @@ fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     Ok(Arc::new(crate::sqlite::SqliteStorage::open(spec)?))
 }
 
+/// The `SQLite` read arm, when `sqlite` is available: existing file only.
+#[cfg(feature = "sqlite")]
+fn open_sqlite_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    Ok(Arc::new(crate::sqlite::SqliteStorage::open_read_only(
+        spec,
+    )?))
+}
+
+/// The `SQLite` read arm, when `sqlite` is off: a typed error naming the feature.
+#[cfg(not(feature = "sqlite"))]
+fn open_sqlite_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    Err(feature_unavailable(
+        "sqlite",
+        "a SQLite database file for read-only observation (`.db`, `.sqlite`, `.sqlite3`)",
+        spec,
+    ))
+}
+
 /// The `SQLite` arm, when `sqlite` is off: a typed error naming the feature.
 #[cfg(not(feature = "sqlite"))]
 fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
@@ -131,6 +213,26 @@ fn open_sqlite(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     let addr = spec.strip_prefix("atune://").unwrap_or(spec);
     Ok(Arc::new(crate::remote::RemoteStorage::connect(addr)?))
+}
+
+/// The `atune://` read arm, when `remote` is available: negotiate the
+/// server-enforced observer role rather than opening a writable connection.
+#[cfg(feature = "remote")]
+fn open_remote_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    let addr = spec.strip_prefix("atune://").unwrap_or(spec);
+    Ok(Arc::new(crate::remote::RemoteStorage::connect_observer(
+        addr,
+    )?))
+}
+
+/// The `atune://` read arm, when `remote` is off: a typed error naming the
+/// missing feature.
+#[cfg(not(feature = "remote"))]
+fn open_remote_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
+    Err(read_only_unsupported(
+        spec,
+        "remote observation needs the `remote` feature",
+    ))
 }
 
 /// The `atune://` arm, when `remote` is off: a typed error naming the feature.
@@ -205,6 +307,12 @@ fn unknown_spec(spec: &str) -> Error {
     ))
 }
 
+fn read_only_unsupported(spec: &str, reason: &str) -> Error {
+    Error::Unsupported(format!(
+        "read-only storage spec `{spec}` is unsupported: {reason}"
+    ))
+}
+
 /// The error for a spec whose backend this build lacks: it names the missing
 /// feature and echoes the spec. Compiled only in the builds that can reach a
 /// disabled arm (any of the features off).
@@ -223,8 +331,12 @@ fn feature_unavailable(feature: &str, kind: &str, spec: &str) -> Error {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::open_storage;
+    use super::{open_storage, open_storage_read_only};
     use crate::study::StudyConfig;
+    #[cfg(any(feature = "system", feature = "sqlite"))]
+    use crate::study::StudyReader;
+    #[cfg(feature = "remote")]
+    use atune_core::storage::{MemStorage, Storage};
 
     // A unique temporary directory that removes itself on drop. The crate takes
     // no `tempfile` dependency (mirrors the pattern in `tests/sqlite_storage.rs`).
@@ -258,6 +370,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[cfg(all(feature = "system", unix))]
+    struct FileModeGuard {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(all(feature = "system", unix))]
+    impl Drop for FileModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(all(feature = "system", unix))]
+    fn read_only_file_mode(path: &std::path::Path, mode: u32) -> FileModeGuard {
+        use std::os::unix::fs::PermissionsExt as _;
+        let previous = std::fs::metadata(path)
+            .expect("read journal permissions")
+            .permissions()
+            .mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("set journal read-only permissions");
+        FileModeGuard {
+            path: path.to_path_buf(),
+            mode: previous,
+        }
+    }
+
+    #[cfg(any(feature = "system", feature = "sqlite"))]
+    fn storage_directory_entries(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .expect("read journal directory")
+            .map(|entry| entry.expect("directory entry").file_name())
+            .collect();
+        entries.sort();
+        entries
     }
 
     #[test]
@@ -303,6 +455,178 @@ mod tests {
             .expect("usable handle");
     }
 
+    #[cfg(feature = "system")]
+    #[test]
+    fn read_only_atj_does_not_create_a_missing_file() {
+        let dir = TempDir::new("journal-read-only-missing");
+        let path = dir.join("missing.atj");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let error = open_storage_read_only(spec)
+            .err()
+            .expect("a missing observer target must fail");
+        assert!(!path.exists(), "read-only opening never creates a journal");
+        assert!(error.to_string().contains("No such file"), "{error}");
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn read_only_atj_reopens_an_existing_study() {
+        let dir = TempDir::new("journal-read-only");
+        let path = dir.join("study.atj");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let id = open_storage(spec)
+            .expect("create journal")
+            .create_study(StudyConfig::new("observer"))
+            .expect("create study");
+        let before = std::fs::read(&path).expect("read journal before observer");
+        let observed = open_storage_read_only(spec).expect("open existing journal read-only");
+        assert_eq!(
+            observed.study_config(id).expect("read study"),
+            StudyConfig::new("observer")
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read journal after observer"),
+            before
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn read_only_atj_observes_an_active_writer_and_pending_outbox() {
+        let dir = TempDir::new("journal-read-only-active-writer");
+        let path = dir.join("study.atj");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let writer = open_storage(spec).expect("create journal writer");
+        let study = writer
+            .create_study(StudyConfig::new("active-observer"))
+            .expect("create study");
+        let lifecycle = writer
+            .trial_lifecycle()
+            .expect("journal lifecycle capability");
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
+                study, None,
+            ))
+            .expect("reserve trial")
+        {
+            atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
+            atune_core::storage::ReservationOutcome::Exhausted => {
+                panic!("unbounded budget cannot be exhausted")
+            }
+        };
+        let token = lifecycle
+            .claim(atune_core::storage::ClaimRequest::new(
+                atune_core::storage::ClaimTarget::Reservation(reservation),
+                atune_core::id::WorkerId::new(1),
+                1,
+            ))
+            .expect("claim trial");
+        let key = lifecycle
+            .terminal_with_intent(
+                atune_core::storage::TerminalRequest::new(
+                    token,
+                    atune_core::storage::TerminalOutcome::Complete(vec![0.5]),
+                ),
+                atune_core::storage::FinalizationIntent::new(),
+            )
+            .expect("commit pending finalization");
+        let before = std::fs::read(&path).expect("read journal before observer");
+        let before_entries = storage_directory_entries(&dir.path);
+
+        // Keep the writable facade handle alive: the observer must not need
+        // the writer lock, recover the pending outbox, or publish a side file.
+        let observed = open_storage_read_only(spec).expect("open while writer is alive");
+        let mut reader = StudyReader::new(observed, study).expect("hydrate active journal");
+        assert_eq!(reader.view().len(), 1);
+        assert_eq!(
+            reader.view().all().next().expect("completed trial").state,
+            atune_core::trial::TrialState::Complete
+        );
+        assert_eq!(reader.pending_finalizations().len(), 1);
+        assert_eq!(reader.pending_finalizations()[0].key, key);
+        assert_eq!(
+            reader.pending_finalizations()[0].phase,
+            atune_core::storage::OutboxPhase::Initial
+        );
+        reader.refresh().expect("refresh active journal");
+        assert_eq!(reader.pending_finalizations().len(), 1);
+        assert_eq!(
+            std::fs::read(&path).expect("read journal after observer"),
+            before
+        );
+        assert_eq!(storage_directory_entries(&dir.path), before_entries);
+    }
+
+    #[cfg(all(feature = "system", unix))]
+    #[test]
+    fn read_only_atj_opens_a_444_file_without_mutation() {
+        let dir = TempDir::new("journal-read-only-file");
+        let path = dir.join("study.atj");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let study = open_storage(spec)
+            .expect("create journal")
+            .create_study(StudyConfig::new("observer"))
+            .expect("create study");
+        let before = std::fs::read(&path).expect("read journal before observer");
+        let before_entries = storage_directory_entries(&dir.path);
+        let _restore_mode = read_only_file_mode(&path, 0o444);
+
+        let storage = open_storage_read_only(spec).expect("open read-only journal");
+        let reader = StudyReader::new(storage, study).expect("hydrate read-only journal");
+        assert_eq!(reader.config().name(), "observer");
+        assert!(reader.view().all().next().is_none());
+        assert_eq!(
+            std::fs::read(&path).expect("read journal after observer"),
+            before
+        );
+        assert_eq!(storage_directory_entries(&dir.path), before_entries);
+    }
+
+    #[test]
+    fn read_only_memory_and_remote_are_typed_errors() {
+        assert!(matches!(
+            open_storage_read_only(":memory:"),
+            Err(atune_core::error::Error::Unsupported(_))
+        ));
+        #[cfg(not(feature = "remote"))]
+        assert!(matches!(
+            open_storage_read_only("atune://127.0.0.1:9999"),
+            Err(atune_core::error::Error::Unsupported(_))
+        ));
+        #[cfg(feature = "remote")]
+        assert!(matches!(
+            open_storage_read_only("atune://127.0.0.1:9999"),
+            Err(atune_core::error::Error::Storage(_))
+        ));
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn read_only_remote_spec_connects_as_an_observer() {
+        use crate::remote::{ServeConfig, serve_with};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let backend = Arc::new(MemStorage::new());
+        let study = backend
+            .create_study(StudyConfig::new("facade-observer"))
+            .expect("create study before serving");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback server");
+        let address = listener.local_addr().expect("read loopback address");
+        std::thread::spawn(move || serve_with(backend, listener, ServeConfig::default()));
+
+        let spec = format!("atune://{address}");
+        let observed = open_storage_read_only(&spec).expect("observer facade opens remote");
+        assert_eq!(
+            observed.study_config(study).expect("observer reads study"),
+            StudyConfig::new("facade-observer")
+        );
+        assert!(matches!(
+            observed.set_study_user_attr(study, "blocked", serde_json::json!(true)),
+            Err(atune_core::error::Error::Unsupported(_))
+        ));
+    }
+
     #[cfg(feature = "sqlite")]
     #[test]
     fn db_spec_opens_and_is_usable() {
@@ -316,6 +640,111 @@ mod tests {
                 .expect("create a study");
             assert_eq!(storage.study_config(id).unwrap().name(), "sql");
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn read_only_sqlite_specs_do_not_create_missing_files() {
+        let dir = TempDir::new("sqlite-read-only-missing");
+        for name in ["missing.db", "missing.sqlite", "missing.sqlite3"] {
+            let path = dir.join(name);
+            let spec = path.to_str().expect("utf-8 temp path");
+            let error = open_storage_read_only(spec)
+                .err()
+                .expect("a missing observer target must fail");
+            assert!(!path.exists(), "read-only opening created {name}: {error}");
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn read_only_db_reopens_an_existing_study() {
+        let dir = TempDir::new("sqlite-read-only");
+        let path = dir.join("study.db");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let id = open_storage(spec)
+            .expect("create database")
+            .create_study(StudyConfig::new("observer"))
+            .expect("create study");
+        let observed = open_storage_read_only(spec).expect("open existing database read-only");
+        assert_eq!(
+            observed.study_config(id).expect("read study"),
+            StudyConfig::new("observer")
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn read_only_db_observes_an_active_writer_and_pending_outbox() {
+        let dir = TempDir::new("sqlite-read-only-active-writer");
+        let path = dir.join("study.db");
+        let spec = path.to_str().expect("utf-8 temp path");
+        let writer = open_storage(spec).expect("create database writer");
+        let study = writer
+            .create_study(StudyConfig::new("active-observer"))
+            .expect("create study");
+        let lifecycle = writer
+            .trial_lifecycle()
+            .expect("SQLite lifecycle capability");
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
+                study, None,
+            ))
+            .expect("reserve trial")
+        {
+            atune_core::storage::ReservationOutcome::Created(reservation) => reservation,
+            atune_core::storage::ReservationOutcome::Exhausted => {
+                panic!("unbounded budget cannot be exhausted")
+            }
+        };
+        let trial = reservation.trial_id();
+        let token = lifecycle
+            .claim(atune_core::storage::ClaimRequest::new(
+                atune_core::storage::ClaimTarget::Reservation(reservation),
+                atune_core::id::WorkerId::new(1),
+                1,
+            ))
+            .expect("claim trial");
+        let key = lifecycle
+            .terminal_with_intent(
+                atune_core::storage::TerminalRequest::new(
+                    token,
+                    atune_core::storage::TerminalOutcome::Complete(vec![0.5]),
+                ),
+                atune_core::storage::FinalizationIntent::new(),
+            )
+            .expect("commit pending finalization");
+        let before_trial = writer.get_trial(trial).expect("read trial before observer");
+        let before = std::fs::read(&path).expect("read database before observer");
+        let before_entries = storage_directory_entries(&dir.path);
+
+        // Keep the writable facade handle alive. SQLite may manage WAL/SHM
+        // contents while both handles are open; only the main file and names
+        // are part of this no-mutation assertion.
+        let observed = open_storage_read_only(spec).expect("open while writer is alive");
+        let mut reader = StudyReader::new(observed, study).expect("hydrate active database");
+        assert_eq!(reader.view().len(), 1);
+        assert_eq!(
+            reader.view().all().next().expect("completed trial"),
+            &before_trial
+        );
+        assert_eq!(reader.pending_finalizations().len(), 1);
+        assert_eq!(reader.pending_finalizations()[0].key, key);
+        assert_eq!(
+            reader.pending_finalizations()[0].phase,
+            atune_core::storage::OutboxPhase::Initial
+        );
+        reader.refresh().expect("refresh active database");
+        assert_eq!(reader.pending_finalizations().len(), 1);
+        assert_eq!(
+            writer.get_trial(trial).expect("read trial after observer"),
+            before_trial
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read database after observer"),
+            before
+        );
+        assert_eq!(storage_directory_entries(&dir.path), before_entries);
     }
 
     #[test]

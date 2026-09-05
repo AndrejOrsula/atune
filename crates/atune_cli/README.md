@@ -31,12 +31,14 @@ line as the objective; the sentinel `42`, changeable with `--prune-exit-code` �
 pruned; other nonzero → failed). `--seed`,
 `--sampler {random|tpe|qmc|grid}`, `--retry`, `--timeout` and `--maximize` wire
 the core policies through, and `--seeds`/`--test-seeds`/`--aggregate`/`--pairing`
-wire the multi-seed protocol. A `--timeout` kills the child's whole process
-group, so a wrapper script's grandchildren die with it.
+wire the multi-seed protocol. A `--param` range may end in the growth grammar —
+`uniform(0, 10, open=up, limit=..=200)` — declaring a bound that grows while
+the run goes, one printed line per decision. A `--timeout` kills the child's
+whole process group, so a wrapper script's grandchildren die with it.
 
 ## Subcommands
 
-Eleven, paired below where they are two halves of one job:
+Twelve, paired below where they are two halves of one job:
 
 | Subcommand | Purpose |
 |---|---|
@@ -46,6 +48,7 @@ Eleven, paired below where they are two halves of one job:
 | `top` | watch a study live in a terminal UI (read-only, no server) |
 | `report` | write a self-contained static HTML report of a study |
 | `importance` | rank the parameters by PED-ANOVA importance |
+| `doctor` | report findings that likely cost you budget, each with a fix — `--format json` for scripts, exit `3` on findings so CI can gate on it |
 | `export` | export to an Optuna journal or RDB-SQLite (for optuna-dashboard) |
 | `import` | import an Optuna journal into any atune backend |
 | `serve` | expose a study to remote workers over the network |

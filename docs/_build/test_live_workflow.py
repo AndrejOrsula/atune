@@ -1,0 +1,472 @@
+"""Static contracts for live, artifact, and supply-chain workflows."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import re
+import runpy
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from yaml.constructor import ConstructorError
+from yaml.nodes import MappingNode
+from yaml.resolver import BaseResolver
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/rust.yml"
+RELEASE_WORKFLOW = ROOT / ".github/workflows/release-staging.yml"
+WHEEL_WORKFLOW = ROOT / ".github/workflows/wheels.yml"
+CONSUMER_TOOL = ROOT / ".github/release/stage_crate_consumers.py"
+CONSUMERS = runpy.run_path(CONSUMER_TOOL)
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects silently overwritten mapping keys."""
+
+
+def construct_unique_mapping(
+    loader: UniqueKeyLoader, node: MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    """Construct one mapping after proving every key is unique."""
+
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueKeyLoader.add_constructor(
+    BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
+)
+
+
+def live_job() -> dict[str, Any]:
+    """Return the live job from the checked-in workflow."""
+
+    parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    return parsed["jobs"]["live"]
+
+
+def test_workflows_have_no_duplicate_yaml_keys() -> None:
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+
+
+def test_embedded_python_in_workflows_parses() -> None:
+    heredoc = re.compile(r"<<'(?P<delimiter>[A-Z][A-Z0-9_]*)'")
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in parsed.get("jobs", {}).items():
+            for step in job.get("steps", []):
+                lines = step.get("run", "").splitlines()
+                cursor = 0
+                while cursor < len(lines):
+                    match = heredoc.search(lines[cursor])
+                    if match is None:
+                        cursor += 1
+                        continue
+                    delimiter = match.group("delimiter")
+                    start = cursor + 1
+                    cursor = start
+                    while cursor < len(lines) and lines[cursor] != delimiter:
+                        cursor += 1
+                    assert cursor < len(lines), (
+                        f"{path}:{job_name}:{step.get('name')} has an "
+                        f"unterminated {delimiter} heredoc"
+                    )
+                    source = "\n".join(lines[start:cursor]) + "\n"
+                    ast.parse(
+                        source,
+                        filename=f"{path}:{job_name}:{step.get('name')}",
+                    )
+                    cursor += 1
+
+
+def named_step(name: str) -> dict[str, Any]:
+    """Return one uniquely named live-workflow step."""
+
+    matches = [step for step in live_job()["steps"] if step.get("name") == name]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_live_test_pipelines_cannot_hide_a_cargo_failure() -> None:
+    script = named_step("live tier — the real shared filesystem")["run"]
+    assert "cargo test --locked -p atune_core --test journal_nfs" in script
+    assert "2>&1 | tee live-nfs.log" in script
+    assert re.search(r"(?m)^\s*set\s+(?:[-+][^\s]+\s+)*pipefail\b", script)
+    assert "status=$?" in script
+    assert 'exit "${status}"' in script
+    assert "exit_code=%s" in script
+
+def test_live_preflight_and_artifact_cover_the_external_identity() -> None:
+    preflight = named_step(
+        "refuse to pretend — both prerequisites must be real and pinned"
+    )
+    script = preflight["run"]
+    for required in (
+        "/proc/self/mountinfo",
+        "ATUNE_NFS_DIR",
+        'findmnt --raw --target "${ATUNE_NFS_DIR}"',
+        'test "$nfs_type" = nfs4',
+        "vers=4.2",
+        "EXPECTED_GYMNASIUM_RS_COMMIT",
+        "grep -Eq '^[0-9a-f]{40}$'",
+        'git -C "${GYMNASIUM_RS_REPO}" rev-parse HEAD',
+        'git -C "${GYMNASIUM_RS_REPO}" status',
+    ):
+        assert required in script
+    for retired_private_sibling in (
+        "EXPECTED_ONIRO_COMMIT",
+        "ONIRO_CLI",
+        "ONIRO_REPO",
+    ):
+        assert retired_private_sibling not in script
+
+    retained_step = named_step("retain the live evidence")
+    retained = retained_step.get("run", "") + retained_step.get("with", {}).get(
+        "path", ""
+    )
+    assert "live-environment.txt" in retained
+    assert "live-nfs.log" in retained
+    assert "live-oniro.log" not in retained
+    assert "target/tmp/spike-*" not in retained
+
+def test_every_workflow_tee_pipeline_enables_pipefail() -> None:
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in parsed.get("jobs", {}).items():
+            for step in job.get("steps", []):
+                script = step.get("run", "")
+                for pipeline in re.finditer(r"\|\s*tee\b", script):
+                    prefix = script[: pipeline.start()]
+                    assert re.search(
+                        r"(?m)^\s*set\s+(?:[-+][^\s]+\s+)*pipefail\b", prefix
+                    ), f"{path}:{job_name}:{step.get('name')} lacks active pipefail"
+
+def test_every_external_action_uses_an_immutable_commit() -> None:
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in parsed.get("jobs", {}).items():
+            for step in job.get("steps", []):
+                action = step.get("uses", "")
+                if not action or action.startswith(("./", "docker://")):
+                    continue
+                reference = action.rsplit("@", maxsplit=1)[-1]
+                assert re.fullmatch(
+                    r"[0-9a-f]{40}", reference
+                ), f"{path}:{job_name}:{action} is not commit-pinned"
+
+
+def test_staging_advisory_evidence_names_revision_and_policy_inputs() -> None:
+    parsed = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    steps = parsed["jobs"]["deny"]["steps"]
+    run = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "run fresh cargo-deny and record evidence"
+    )
+    for required in (
+        "advisory_revision",
+        "advisory_remote",
+        "cargo_lock_sha256",
+        "deny_config_sha256",
+    ):
+        assert required in run
+
+    retained = next(
+        step["with"]["path"]
+        for step in steps
+        if step.get("name") == "retain cargo-deny evidence"
+    )
+    assert "cargo-deny-Cargo.lock" in retained
+    assert "cargo-deny-deny.toml" in retained
+
+
+def test_rust_dependency_inventory_uses_a_pinned_tool() -> None:
+    parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert parsed["env"]["CARGO_MACHETE"] == "0.9.2"
+    steps = parsed["jobs"]["deny"]["steps"]
+    install = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "install the pinned cargo-machete"
+    )
+    assert install == (
+        "cargo install cargo-machete --version ${{ env.CARGO_MACHETE }} --locked"
+    )
+    run = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "no unexplained unused dependency"
+    )
+    assert run == "cargo machete"
+
+
+def test_secret_scan_is_pinned_redacted_and_covers_full_history() -> None:
+    parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert parsed["env"]["GITLEAKS_VERSION"] == "8.30.1"
+    assert re.fullmatch(r"[0-9a-f]{64}", parsed["env"]["GITLEAKS_LINUX_X64_SHA256"])
+    job = parsed["jobs"]["secret_scan"]
+    checkout = next(
+        step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    )
+    assert checkout["with"]["fetch-depth"] == 0
+    install = next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "install checksum-pinned gitleaks"
+    )
+    assert "GITLEAKS_LINUX_X64_SHA256" in install
+    assert 'test "$actual_sha256"' in install
+    scan = next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "scan every Git revision and the checked-out tree"
+    )
+    for required in (
+        "git rev-list --all",
+        'test -z "$(git status --porcelain)"',
+        "--redact=100",
+        "--log-opts=--all",
+        '"$tool" dir',
+        "commit_set_sha256",
+        "ignore_sha256",
+        '"findings": 0',
+    ):
+        assert required in scan
+    retained = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "retain successful redacted secret-scan evidence"
+    )
+    assert retained["if"] == "success()"
+
+
+def test_staging_and_release_wheel_matrices_match() -> None:
+    def platforms(path: Path, job: str) -> list[tuple[str, ...]]:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return [
+            tuple(
+                platform[key]
+                for key in ("runner", "os", "arch", "target", "manylinux", "python")
+            )
+            for platform in parsed["jobs"][job]["strategy"]["matrix"]["platform"]
+        ]
+
+    expected = [
+        (
+            "ubuntu-latest",
+            "linux",
+            "x86_64",
+            "x86_64-unknown-linux-gnu",
+            "2_17",
+            "3.10.12",
+        ),
+        (
+            "ubuntu-24.04-arm",
+            "linux",
+            "aarch64",
+            "aarch64-unknown-linux-gnu",
+            "2_17",
+            "3.10.12",
+        ),
+        (
+            "macos-15-intel",
+            "macos",
+            "x86_64",
+            "x86_64-apple-darwin",
+            "",
+            "3.10.12",
+        ),
+        (
+            "macos-14",
+            "macos",
+            "aarch64",
+            "aarch64-apple-darwin",
+            "",
+            "3.10.11",
+        ),
+        (
+            "windows-latest",
+            "windows",
+            "x64",
+            "x86_64-pc-windows-msvc",
+            "",
+            "3.10.11",
+        ),
+    ]
+    assert platforms(RELEASE_WORKFLOW, "wheel_stage") == expected
+    assert platforms(WHEEL_WORKFLOW, "abi3-wheels") == expected
+
+
+def test_staging_paths_share_one_checkout_external_root() -> None:
+    parsed = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    assemble = parsed["jobs"]["assemble"]
+    assert assemble["env"]["ATUNE_STAGE"] == (
+        "${{ github.workspace }}/../atune-release-staging"
+    )
+    create = next(
+        step["run"]
+        for step in assemble["steps"]
+        if step.get("name") == "create disposable staging root"
+    )
+    assert 'stage="$ATUNE_STAGE"' in create
+    assert 'test ! -e "$stage"' in create
+    assert "RUNNER_TEMP/atune-release-staging" not in create
+
+    path_values = [step.get("with", {}).get("path", "") for step in assemble["steps"]]
+    assert "${{ env.ATUNE_STAGE }}/cargo-deny" in path_values
+    assert "${{ env.ATUNE_STAGE }}/wheel-inputs" in path_values
+    assert "${{ env.ATUNE_STAGE }}" in path_values
+
+
+def plugin_package_metadata() -> dict[str, Any]:
+    """Resolved fields inherited by the checked-in plugin manifest."""
+
+    return {
+        "name": "atune_plugin_example",
+        "version": "0.1.0",
+        "authors": ["Test Author <test@example.invalid>"],
+        "edition": "2024",
+        "rust_version": "1.92",
+        "license": "Apache-2.0 OR MIT",
+        "repository": "https://example.invalid/atune",
+    }
+
+
+def generated_plugin_consumer(tmp_path: Path) -> Path:
+    """Create all staged consumer layouts around fake extracted packages."""
+
+    packages = tmp_path / "packages"
+    for name in ("atune_core", "atune_derive", "atune", "atune_cli"):
+        package = packages / f"{name}-0.1.0"
+        package.mkdir(parents=True)
+        (package / "Cargo.toml").write_text(f"# staged {name}\n", encoding="utf-8")
+    consumers = tmp_path / "consumers"
+    CONSUMERS["create_consumers"](consumers, packages, ROOT, plugin_package_metadata())
+    return consumers / "atune-plugin-example-packaged-core"
+
+
+def plugin_cargo_metadata(consumer: Path) -> dict[str, Any]:
+    """Cargo metadata shape for the isolated no-default-features consumer."""
+
+    plugin_manifest = (consumer / "crates/atune_plugin_example/Cargo.toml").resolve()
+    core_manifest = (consumer / "crates/atune_core/Cargo.toml").resolve()
+    return {
+        "packages": [
+            {
+                "name": "atune_plugin_example",
+                "id": "path+file:///consumer#atune_plugin_example@0.1.0",
+                "source": None,
+                "manifest_path": str(plugin_manifest),
+                "dependencies": [
+                    {
+                        "name": "atune_core",
+                        "source": None,
+                        "uses_default_features": False,
+                        "features": [],
+                        "path": str(core_manifest.parent),
+                    }
+                ],
+            },
+            {
+                "name": "atune_core",
+                "id": "path+file:///consumer#atune_core@0.1.0",
+                "source": None,
+                "manifest_path": str(core_manifest),
+                "dependencies": [],
+            },
+        ],
+        "resolve": {
+            "nodes": [
+                {
+                    "id": "path+file:///consumer#atune_plugin_example@0.1.0",
+                    "features": [],
+                },
+                {
+                    "id": "path+file:///consumer#atune_core@0.1.0",
+                    "features": [],
+                },
+            ]
+        },
+    }
+
+
+def test_staged_plugin_consumer_uses_real_source_and_packaged_core(
+    tmp_path: Path,
+) -> None:
+    consumer = generated_plugin_consumer(tmp_path)
+    source = ROOT / "crates/atune_plugin_example"
+    staged = consumer / "crates/atune_plugin_example"
+    assert (staged / "Cargo.toml").read_bytes() == (source / "Cargo.toml").read_bytes()
+    assert (staged / "src/lib.rs").read_bytes() == (source / "src/lib.rs").read_bytes()
+    assert CONSUMERS["source_tree_sha256"](staged) == CONSUMERS["source_tree_sha256"](
+        source
+    )
+    assert (consumer / "crates/atune_core/Cargo.toml").read_text(
+        encoding="utf-8"
+    ) == "# staged atune_core\n"
+    assert "default-features = false" in (staged / "Cargo.toml").read_text(
+        encoding="utf-8"
+    )
+    root_manifest = (consumer / "Cargo.toml").read_text(encoding="utf-8")
+    assert 'members = ["crates/atune_plugin_example"]' in root_manifest
+    assert 'exclude = ["crates/atune_core"]' in root_manifest
+    assert root_manifest.endswith(CONSUMERS["lint_sections"](ROOT / "Cargo.toml"))
+
+
+def test_plugin_consumer_validation_rejects_feature_leakage(tmp_path: Path) -> None:
+    consumer = generated_plugin_consumer(tmp_path)
+    source = ROOT / "crates/atune_plugin_example"
+    (consumer / "Cargo.lock").write_text("# generated lock\n", encoding="utf-8")
+    metadata = plugin_cargo_metadata(consumer)
+    evidence = CONSUMERS["validate_plugin_metadata"](consumer, source, metadata)
+    assert evidence["resolved_atune_core_features"] == []
+    assert evidence["atune_core_default_features"] is False
+    assert evidence["source_tree_files"] == len(CONSUMERS["source_files"](source))
+
+    leaked = copy.deepcopy(metadata)
+    leaked["resolve"]["nodes"][1]["features"] = ["default", "system"]
+    with pytest.raises(ValueError, match="features are not empty"):
+        CONSUMERS["validate_plugin_metadata"](consumer, source, leaked)
+
+    defaulted = copy.deepcopy(metadata)
+    defaulted["packages"][0]["dependencies"][0]["uses_default_features"] = True
+    with pytest.raises(ValueError, match="enables default features"):
+        CONSUMERS["validate_plugin_metadata"](consumer, source, defaulted)
+
+
+def test_release_staging_runs_packaged_core_plugin_build_and_tests() -> None:
+    parsed = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    script = next(
+        step["run"]
+        for step in parsed["jobs"]["assemble"]["steps"]
+        if step.get("name") == "consume staged crate archives in external consumers"
+    )
+    for required in (
+        ".github/release/stage_crate_consumers.py create",
+        "atune-plugin-example-packaged-core",
+        ".github/release/stage_crate_consumers.py validate-plugin",
+        "cargo build --locked --package atune_plugin_example",
+        "cargo test --locked --package atune_plugin_example",
+        'CARGO_TARGET_DIR="$plugin_target"',
+        "plugin-consumer-Cargo.lock",
+        "retained plugin consumer lockfile hash mismatch",
+        'plugin["tests_passed"] = True',
+    ):
+        assert required in script

@@ -51,6 +51,12 @@ python = "multiobjective.py"
 compare = "parity-block"
 
 [[pair]]
+name = "open_range"
+rust = "open_range"
+python = "open_range.py"
+compare = "parity-block"
+
+[[pair]]
 name = "resume"
 rust = "resume"
 python = "resume.py"

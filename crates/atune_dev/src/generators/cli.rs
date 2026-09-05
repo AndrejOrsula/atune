@@ -10,7 +10,8 @@
 //! Two deliberate omissions, both to keep the page about *atune*:
 //!
 //! - the `help` subcommand clap synthesises (`atune help <cmd>`) is not a
-//! subcommand of atune's, and the count of eleven excludes it;
+//!   subcommand of atune's, and the subcommand count (twelve since
+//!   `doctor`) excludes it;
 //! - a `hide`-flagged command or argument is absent from `--help` and is absent
 //!   here for the same reason.
 //!

@@ -13,9 +13,10 @@ Nothing here writes a file or opens a socket.
 The objective is the 2-D **Rastrigin** function, the standard multimodal test
 problem: a quadratic bowl with a cosine ripple laid over it. Its minimum is 0 at
 the origin, and it is surrounded by local minima that a hill climber falls into
-and never leaves. It is a good first objective for two reasons. It is hard
-enough that the search is doing real work, and it is cheap enough that 256
-evaluations finish while you watch.
+and never leaves. It is a good first objective because the search does real
+work while each evaluation remains a small, self-contained numerical
+calculation. The example uses a fixed budget of 256 evaluations; its wall-clock
+time depends on the machine and build profile.
 
 Here it is, taken unedited from the example file — every code block on this site
 is a region of a program that CI compiles and runs, so a listing here cannot
@@ -79,7 +80,7 @@ this:
 |---|---|
 | Trials, threads, seed | 256 trials on 4 threads, seed 42 |
 | Best trial | `#151`, `f = 1.865055` |
-| Its parameters | `x = 1.0340826850426423`, `y = -0.053727985074534676` |
+| Its parameters | `x = 1.0340826850426426`, `y = -0.05372798507453446` |
 
 Run it again and you get trial 151 again. Run it on one thread, or on sixteen,
 and you still get trial 151. That is the point of the seed, and it is the one

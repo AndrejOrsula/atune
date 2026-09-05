@@ -322,7 +322,7 @@ fn a_study_optimizes_a_derived_space_with_tpe() {
             // config the objective actually computes on.
             let mut point = Assignment::new();
             for spec in &schema {
-                point.insert(spec.name(), ctx.suggest(spec.name(), spec.distribution())?);
+                point.insert(spec.name(), ctx.suggest_declared(spec.name())?);
             }
             let cfg = Rastrigin2::decode(&point)?;
             let bowl = |v: f64| v.mul_add(v, -10.0 * (std::f64::consts::TAU * v).cos());
@@ -404,4 +404,71 @@ fn f32_fields_round_trip_exactly_one_way_and_to_precision_the_other() {
         ParamValue::F64(f64::from(before as f32)),
         "but it must be exactly the f32-narrowing of the original: {before} -> {after}"
     );
+}
+
+/// The derive's open search spaces surface: `open`/`around`/`limit`
+/// lower to the same `Open` values every other surface produces, `policy()`
+/// reports them, `schema()` seeds an `around` field from its own computed
+/// seed, and the whole thing drives a study end to end through
+/// `StudyBuilder::policy` — with the refusal proving the policy is
+/// live, not decorative.
+#[test]
+fn the_derive_declares_open_parameters_and_the_study_enforces_them() {
+    use atune::space::{Open, Space, Spread};
+
+    #[derive(Debug, Default, atune::Space)]
+    struct Config {
+        #[space(log, range = 1e-5..=1e-2, open = up, limit = ..=1.0)]
+        lr: f64,
+        #[space(around = 0.99, plus = 0.009)]
+        gamma: f64,
+        #[space(range = 64..=512)]
+        width: i64,
+    }
+
+    let policy = Config::policy().unwrap();
+    let lr = policy.get("lr").expect("lr is open");
+    assert_eq!(
+        *lr,
+        Open::log(1e-5..=1e-2).up().limit(..=1.0),
+        "the derive lowers to the same `Open` the Rust builder writes"
+    );
+    let gamma = policy.get("gamma").expect("around declares gamma open");
+    assert_eq!(*gamma, Open::around(0.99, Spread::Plus(0.009)));
+    assert!(policy.get("width").is_none(), "width stays closed");
+
+    // `schema()` seeds the `around` field from the policy's own computed
+    // seed, so the two surfaces cannot drift.
+    let schema = Config::schema().unwrap();
+    assert_eq!(
+        schema.distribution("gamma"),
+        Some(gamma.seed()),
+        "the declared seed IS `Open::around`'s seed"
+    );
+
+    // End to end: the policy is live on a real study.
+    let study = Study::builder()
+        .policy(Config::policy().unwrap())
+        .create(StudyConfig::new("derived-open").with_space(schema))
+        .unwrap();
+    let mut ctx = study.ask().unwrap().unwrap();
+    let decoded = Config::decode(&{
+        let mut all = Assignment::new();
+        for name in ["lr", "gamma", "width"] {
+            all.insert(name, ctx.suggest_declared(name).unwrap());
+        }
+        all
+    })
+    .unwrap();
+    assert!((1e-5..=1e-2).contains(&decoded.lr));
+    assert!((0.981..=0.999).contains(&decoded.gamma));
+    study.tell(ctx, 0.0.into()).unwrap();
+
+    // The refusal bites: a caller-owned range on the derive-opened field.
+    let mut ctx = study.ask().unwrap().unwrap();
+    assert!(
+        ctx.suggest_f64("lr", 1e-5..=1e-2, Scale::Log).is_err(),
+        "a closed suggest on a derive-opened parameter must be refused"
+    );
+    study.tell_failed(ctx, "refused as designed").unwrap();
 }

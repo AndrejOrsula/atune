@@ -57,9 +57,11 @@
 //!
 //! Either way the lock is advisory: it only excludes other `atune` writers.
 //! Nothing stops `echo >> study.jsonl`, and nothing is meant to.
+use super::durable_dir;
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
+use crate::telemetry::{Metric, OperationId, Outcome, duration_micros, record};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +73,28 @@ const MAX_BACKOFF: Duration = Duration::from_millis(25);
 
 /// The first sleep between attempts.
 const MIN_BACKOFF: Duration = Duration::from_micros(200);
+
+/// Records one terminal append-lock acquisition result.
+fn record_lock_acquisition(started: Instant, outcome: Outcome) {
+    record(
+        Metric::JournalLockWait,
+        outcome,
+        duration_micros(started.elapsed()),
+        OperationId::NONE,
+    );
+}
+
+/// Marks only an acquisition that eventually succeeded after contention.
+/// Terminal timeout and setup failures remain `Failed`, even when the call
+/// spent time waiting for a holder; the terminal outcome and wait duration are
+/// then both truthful.
+fn acquisition_outcome(contended: bool, terminal: Outcome) -> Outcome {
+    if contended && terminal == Outcome::Ok {
+        Outcome::Contended
+    } else {
+        terminal
+    }
+}
 
 /// The process-local part of a lease nonce. The process id is mixed in below,
 /// so separate worker processes do not start with the same nonce sequence.
@@ -146,6 +170,7 @@ impl FileLock {
         let grace = Duration::from_millis(grace_millis);
         let mut backoff = MIN_BACKOFF;
         let mut observation = None;
+        let mut contended = false;
 
         loop {
             let now_millis = clock.now_millis();
@@ -168,6 +193,7 @@ impl FileLock {
                     continue;
                 }
                 Err(err) => {
+                    record_lock_acquisition(started, Outcome::Failed);
                     return Err(Error::Storage(format!(
                         "journal lock {}: {err}",
                         path.display()
@@ -186,6 +212,7 @@ impl FileLock {
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(&append_ticket);
+                    record_lock_acquisition(started, Outcome::Failed);
                     return Err(Error::Storage(format!(
                         "journal lock {}: {err}",
                         path.display()
@@ -207,17 +234,23 @@ impl FileLock {
                         Ok(parts) => parts,
                         Err(err) => {
                             lease.release();
+                            record_lock_acquisition(
+                                started,
+                                acquisition_outcome(contended, Outcome::Failed),
+                            );
                             return Err(Error::Storage(format!(
                                 "journal lock {}: cannot start renewal: {err}",
                                 path.display()
                             )));
                         }
                     };
-                    return Ok(Self {
+                    let acquired = Self {
                         lease,
                         stop: Some(stop),
                         renewer: Some(renewer),
-                    });
+                    };
+                    record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Ok));
+                    return Ok(acquired);
                 }
                 Ok(false) => {
                     discard_candidate(&candidate, &heartbeat_path);
@@ -226,6 +259,10 @@ impl FileLock {
                 Err(err) => {
                     discard_candidate(&candidate, &heartbeat_path);
                     let _ = std::fs::remove_file(&append_ticket);
+                    record_lock_acquisition(
+                        started,
+                        acquisition_outcome(contended, Outcome::Failed),
+                    );
                     return Err(Error::Storage(format!(
                         "journal lock {}: {err}",
                         path.display()
@@ -241,12 +278,17 @@ impl FileLock {
             // never auto-broken: their wall-clock timestamp cannot prove that
             // the old writer is abandoned under clock skew or long work.
             let Some(held) = read_owner(path) else {
+                contended = true;
                 observation = None;
                 if remove_empty_lease_directory(path) {
                     backoff = MIN_BACKOFF;
                     continue;
                 }
                 if started.elapsed() >= timeout {
+                    record_lock_acquisition(
+                        started,
+                        acquisition_outcome(contended, Outcome::Failed),
+                    );
                     return Err(Error::Storage(format!(
                         "journal lock {} is unreadable: timed out after {timeout_millis} ms",
                         path.display()
@@ -256,6 +298,7 @@ impl FileLock {
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             };
+            contended = true;
             let may_break = if is_lease_directory(path) {
                 unchanged_for_grace(&mut observation, held, grace)
             } else {
@@ -270,6 +313,7 @@ impl FileLock {
             if started.elapsed() >= timeout {
                 let held = read_owner(path)
                     .map_or_else(|| "an unreadable owner".to_owned(), Owner::describe);
+                record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Failed));
                 return Err(Error::Storage(format!(
                     "journal lock {} is held by {held}: timed out after {timeout_millis} ms",
                     path.display()
@@ -326,13 +370,27 @@ struct LeaseObservation {
 }
 
 /// Returns true only after one identity/epoch has remained visible locally for
-/// the full grace period. The observation intentionally ignores `at_millis`;
-/// that value comes from another process's potentially skewed wall clock.
+/// the full grace period. A zero grace explicitly means one complete
+/// observation is enough, which gives deterministic hand-off tests and an
+/// operator-controlled immediate-reclaim policy. The observation intentionally
+/// ignores `at_millis`; that value comes from another process's potentially
+/// skewed wall clock.
 fn unchanged_for_grace(
     observation: &mut Option<LeaseObservation>,
     owner: Owner,
     grace: Duration,
 ) -> bool {
+    if grace.is_zero() {
+        *observation = Some(LeaseObservation {
+            identity: LeaseIdentity {
+                worker: owner.worker,
+                nonce: owner.nonce,
+            },
+            epoch: owner.epoch,
+            first_seen: Instant::now(),
+        });
+        return true;
+    }
     let now = Instant::now();
     let same = observation.as_ref().is_some_and(|previous| {
         previous.identity
@@ -760,6 +818,18 @@ fn prepare_candidate(candidate: &Path, heartbeat: &Path, owner: &Owner) -> std::
         let _ = std::fs::remove_file(heartbeat);
         return Err(err);
     }
+    // The claim's *bytes* are durable (`create_owner_file` syncs them); its
+    // name is an entry in `candidate`, and publication renames that directory
+    // whole. So the directory's own metadata has to land before the rename can
+    // publish a lease that contains it — otherwise a crash can leave a
+    // published, empty lease directory, which is the one shape this protocol
+    // reads as "not yet initialized". See `super::durable_dir`.
+    if let Err(err) = durable_dir::sync_containing_dir(&claim) {
+        let _ = std::fs::remove_file(&claim);
+        let _ = std::fs::remove_dir(candidate);
+        let _ = std::fs::remove_file(heartbeat);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -773,7 +843,22 @@ fn publish_candidate(candidate: &Path, path: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     match std::fs::rename(candidate, path) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            // Best-effort, and deliberately so. The rename has already WON: the
+            // lease exists, this process holds it, and the caller's error path
+            // discards `candidate` — which no longer exists — while unlinking
+            // the heartbeat. Returning an error here would therefore strand a
+            // published lease with no renewer behind it, and every other worker
+            // would have to wait out the grace period for a lock nobody holds.
+            //
+            // What is given up is smaller than that by far: the entry's bytes
+            // are already synced, so only a machine crash can lose the *name*,
+            // and a lease lost that way reads as absent — free to claim, which
+            // is right, because the worker that published it is the one the
+            // crash just killed. See `super::durable_dir`.
+            let _ = durable_dir::sync_containing_dir(path);
+            Ok(true)
+        }
         Err(_err) if path.symlink_metadata().is_ok() => Ok(false),
         Err(err) => Err(err),
     }
@@ -807,6 +892,16 @@ fn replace_owner_file(path: &Path, owner: &Owner) -> std::io::Result<()> {
         create_owner_file(&temp, owner)?;
         std::fs::rename(&temp, path)
     })();
+    if result.is_ok() {
+        // After the rename, for the same reason as `publish_candidate`: the
+        // caller turns any error from here into `status.lost = true`, so
+        // propagating would drop a lease this process still holds in order to
+        // report a durability it merely failed to *improve*. A crash that loses
+        // the renewal reverts the sidecar to the previous epoch, which reads as
+        // a lease closer to expiry than it is — a possible takeover, never a
+        // wrong one. See `super::durable_dir`.
+        let _ = durable_dir::sync_containing_dir(path);
+    }
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -985,13 +1080,127 @@ fn break_stale(path: &Path, held: &Owner) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests may panic"
+)]
 mod tests {
     use super::{FileLock, Owner, break_stale};
     use crate::clock::{Clock, ManualClock};
     use crate::id::WorkerId;
+    use crate::telemetry::METRICS_TARGET;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    #[derive(Debug)]
+    struct PanicSubscriber;
+
+    impl tracing::Subscriber for PanicSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {
+            panic!("injected lock telemetry subscriber panic");
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturedOutcome {
+        metric: String,
+        outcome: String,
+    }
+
+    impl tracing::field::Visit for CapturedOutcome {
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "metric" => self.metric = value.to_owned(),
+                "outcome" => self.outcome = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct OutcomeCapture {
+        events: Arc<Mutex<Vec<CapturedOutcome>>>,
+    }
+
+    impl tracing::Subscriber for OutcomeCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == METRICS_TARGET
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut captured = CapturedOutcome::default();
+            event.record(&mut captured);
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(captured);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn open_global_metrics_gate() {
+        #[derive(Debug)]
+        struct Permissive;
+
+        impl tracing::Subscriber for Permissive {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, _event: &tracing::Event<'_>) {}
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        static OPEN: std::sync::Once = std::sync::Once::new();
+        OPEN.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Permissive);
+        });
+    }
 
     fn lock(path: &std::path::Path, worker: u64, clock: &Arc<ManualClock>, grace: u64) -> FileLock {
         let clock: Arc<dyn Clock> = clock.clone();
@@ -1016,6 +1225,57 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn subscriber_panic_after_lock_acquisition_releases_the_lease() {
+        open_global_metrics_gate();
+        let dir = super::super::tests::temp_dir("lock-telemetry-panic");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(2_000));
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            tracing::subscriber::with_default(PanicSubscriber, || {
+                let _ = FileLock::acquire(&path, WorkerId::new(1), &clock_dyn, 10, 50);
+            });
+        }));
+        assert!(result.is_err(), "lock telemetry panic must propagate");
+        assert!(
+            path.symlink_metadata().is_err(),
+            "RAII lock must release after a success-record panic"
+        );
+    }
+
+    #[test]
+    fn stale_takeover_records_a_contended_success() {
+        open_global_metrics_gate();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dir = super::super::tests::temp_dir("lock-contended-success");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(3_000));
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        tracing::subscriber::with_default(
+            OutcomeCapture {
+                events: Arc::clone(&events),
+            },
+            || {
+                let mut held =
+                    FileLock::acquire(&path, WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+                held.stop_renewer_for_test();
+                let stolen = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
+                    .expect("zero grace permits deterministic stale takeover");
+                drop(held);
+                drop(stolen);
+            },
+        );
+        let outcomes: Vec<String> = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| event.metric == "journal_lock_wait")
+            .map(|event| event.outcome.clone())
+            .collect();
+        assert_eq!(outcomes, ["ok", "contended"]);
     }
 
     #[test]
@@ -1108,7 +1368,7 @@ mod tests {
         // must make it a no-op.
         break_stale(&path, &observed);
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
-        assert!(super::read_owner(&path).unwrap().nonce != observed.nonce);
+        assert_ne!(super::read_owner(&path).unwrap().nonce, observed.nonce);
         drop(old);
         drop(successor);
     }
@@ -1121,8 +1381,15 @@ mod tests {
 
         let mut old = lock(&path, 1, &clock, 10);
         stop_renewer(&mut old);
+        // Model a killed holder: the renewer has stopped and its heartbeat
+        // sidecar is gone. The successor uses explicit zero grace so this
+        // hand-off does not depend on scheduler progress through a real-time
+        // observation window.
+        std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(3_011);
-        let successor = lock(&path, 2, &clock, 10);
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
+            .expect("zero grace makes stale hand-off deterministic");
 
         assert!(matches!(
             old.assert_current(),
@@ -1261,15 +1528,22 @@ mod tests {
 
         let mut held = lock(&path, 1, &clock, 10);
         stop_renewer(&mut held);
+        // Model a killed holder: once its renewer has stopped, remove the
+        // heartbeat sidecar so the contender observes only the immutable
+        // claim left in the lease directory. This keeps the stale takeover
+        // proof independent of a scheduler race with the renewal interval.
+        std::fs::remove_file(&held.lease.heartbeat_path).unwrap();
         // Same clock reading, so the lock is nowhere near stale: the second
         // acquisition must time out rather than steal it.
         let held_clock: Arc<dyn Clock> = clock.clone();
         let err = FileLock::acquire(&path, WorkerId::new(2), &held_clock, 60_000, 5).unwrap_err();
         assert!(err.to_string().contains("worker#1"), "{err}");
 
-        // After the local grace period, the same lock is a corpse and is
-        // broken even though its wall-clock timestamp is irrelevant.
-        let stolen = lock(&path, 2, &clock, 10);
+        // A zero grace makes the second unchanged observation sufficient. The
+        // acquisition still uses its bounded retry timeout, but assumes no
+        // elapsed wall-clock grace interval.
+        let stolen = FileLock::acquire(&path, WorkerId::new(2), &held_clock, 0, 50)
+            .expect("zero grace makes stale handoff deterministic");
         // `held` is now a lock the holder no longer owns; dropping it is the
         // documented residual of breaking, and it must not panic.
         drop(held);

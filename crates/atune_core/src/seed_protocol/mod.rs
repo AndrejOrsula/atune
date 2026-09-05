@@ -543,6 +543,88 @@ impl ReplicateFan {
         }
     }
 
+    /// Checks the shape guaranteed by the live tune-fan producer.
+    ///
+    /// A same-version blob still needs semantic validation after decoding.
+    /// Tune rows are the sampler-visible evidence, so when present they must
+    /// be non-empty, numbered contiguously, match the study's objective arity,
+    /// contain aligned finite intermediate reports, and agree on constraint
+    /// shape. A fan-free study may acquire a test-only fan during re-evaluation;
+    /// that producer-valid shape has no tune rows and is checked structurally.
+    /// Held-out rows intentionally keep wrong-arity and non-finite objective
+    /// values as diagnostic evidence; only their replicate numbering is
+    /// structural here.
+    pub(crate) fn validate_for_study(&self, objective_arity: usize) -> Result<()> {
+        if objective_arity == 0 {
+            return Err(Error::Conflict(
+                "a fan cannot attach to a study with no objectives".into(),
+            ));
+        }
+        if self.tune.is_empty() {
+            validate_replicate_numbers("test", &self.test)?;
+            if self.test.is_empty() {
+                return Err(Error::Conflict(
+                    "a replicate fan must contain tune or test rows".into(),
+                ));
+            }
+            return Ok(());
+        }
+        validate_replicate_numbers("tune", &self.tune)?;
+        validate_replicate_numbers("test", &self.test)?;
+
+        for row in &self.tune {
+            if row.values.len() != objective_arity {
+                return Err(Error::Conflict(format!(
+                    "fan tune replicate {} has {} objective values; expected {objective_arity}",
+                    row.replicate,
+                    row.values.len()
+                )));
+            }
+            if row.intermediates.iter().any(|(_, values)| {
+                values.len() != objective_arity || values.iter().any(|value| !value.is_finite())
+            }) {
+                return Err(Error::Conflict(format!(
+                    "fan tune replicate {} has an invalid intermediate shape",
+                    row.replicate
+                )));
+            }
+        }
+
+        let expected_steps = sorted_steps(&self.tune[0]);
+        if self
+            .tune
+            .iter()
+            .skip(1)
+            .any(|row| sorted_steps(row) != expected_steps)
+        {
+            return Err(Error::Conflict(
+                "fan tune replicates must report the same resource steps".into(),
+            ));
+        }
+
+        let constraint_arity = self.tune[0].constraints.len();
+        if self
+            .tune
+            .iter()
+            .any(|row| row.constraints.len() != constraint_arity)
+        {
+            return Err(Error::Conflict(
+                "fan tune replicates must use the same constraint dimensions".into(),
+            ));
+        }
+        if self
+            .tune
+            .iter()
+            .flat_map(|row| row.constraints.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(Error::Conflict(
+                "fan tune constraints must be finite".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The per-replicate values of objective dimension `index`, across the tune
     /// replicates.
     #[must_use]
@@ -574,6 +656,25 @@ impl ReplicateFan {
     pub fn test_aggregate(&self, aggregate: Aggregate) -> Result<f64> {
         aggregate.apply(&self.test_column(0))
     }
+}
+
+fn validate_replicate_numbers(kind: &str, rows: &[ReplicateResult]) -> Result<()> {
+    for (index, row) in rows.iter().enumerate() {
+        let expected = u32::try_from(index).unwrap_or(u32::MAX);
+        if row.replicate != expected {
+            return Err(Error::Conflict(format!(
+                "fan {kind} rows must be numbered contiguously: expected {expected}, got {}",
+                row.replicate
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sorted_steps(row: &ReplicateResult) -> Vec<u64> {
+    let mut steps: Vec<u64> = row.intermediates.iter().map(|(step, _)| *step).collect();
+    steps.sort_unstable();
+    steps
 }
 
 /// The `index`-th value of every replicate that has one.

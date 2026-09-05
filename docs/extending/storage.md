@@ -20,11 +20,37 @@ state is a typed, versioned blob rather than a junk drawer. Atomic lifecycle and
 study-catalog behavior are opt-in capabilities, so a backend can implement the
 base seam without pretending it can safely provide either.
 
+**The base `Storage` trait alone is not enough to run the normal study loop.**
+It supports direct CRUD and observation, but every `Study`-driven trial requires
+the atomic `TrialLifecycleStorage` capability returned by
+`Storage::trial_lifecycle`. Without it, `ask`/`optimize` fails with
+`Error::Unsupported`; never reconstruct reserve, claim, renew, or fenced writes
+from separate CRUD calls. A third-party backend intended for optimization must
+implement that capability as well as the base trait.
+
 [Storage](../concepts/storage.md) explains all of that from the user's side, and
 it is worth reading first — this page assumes it. One property is worth repeating
 here because it is a requirement on *your code* rather than a feature of the
 system: **storage never reads a clock.** Timestamps are handed in by the caller,
 which is what lets a test drive a time-bounded study deterministically.
+
+### Snapshot compatibility
+
+Implementing the existing storage methods without overriding
+`Storage::read_snapshot` remains source-compatible. The default result is
+`SnapshotConsistency::BestEffort`, not an atomic observation. Per pass it does
+one `sync` trial-list read, one `get_state` call per concrete requested scope,
+and, when outbox reads are requested and the lifecycle capability is present,
+one `list_outbox` call plus one `get_trial` call per listed record. Named-prefix
+state cannot be enumerated by this fallback. `StudySnapshot` may make one
+additional pass when returned trial parameters reveal policy names not present
+in the immutable configuration; it does not retry discovery indefinitely.
+
+Exact built-in backends (Memory, Journal, and SQLite) provide the one-epoch
+`Atomic` result. A remote wrapper can retain that guarantee only when it wraps
+an exact backend; a custom backend using the fallback remains `BestEffort`.
+`StudyReader::user_attrs()` is a separate metadata read and is not covered by
+the snapshot epoch.
 
 ## The suite is the guide
 
@@ -51,7 +77,7 @@ resolve. The facade's own SQLite suite names `atune_core` for that reason.
 another's state.
 
 **It gives you one test per invariant.**
-`atune_core::storage_conformance_tests!(factory)` expands to thirty-two `#[test]`
+`atune_core::storage_conformance_tests!(factory)` expands to thirty-four `#[test]`
 functions, each named after the invariant it pins. Put the call in its own module — the macro defines items with fixed names.
 A single-test variant, `run_all`, exists for a smoke check.
 
@@ -78,13 +104,13 @@ subtly lossy translation layer would break.
 Four checks spawn threads — atomic empty-catalog creation when that capability
 exists, race-free trial numbering, exactly-one-winner transitions, and
 interleaved writers under a sync cursor. They use barriers rather than sleeps,
-so they are deterministic and fast, and they exist unconditionally so that the
+so their ordering is deterministic, and they exist unconditionally so that the
 macro's expansion never depends on your crate's feature set.
 
 Their bodies compile only where there are threads to race with. On `wasm32`, or in
 a `--no-default-features` build, they become no-ops. `runs_concurrent_checks()`
 reports which build you are in, and the honest use of it is an assertion in
-whichever build you consider your release gate. Thirty-two tests still pass in a
+whichever build you consider your release gate. Thirty-four tests still pass in a
 build where the concurrent checks assert nothing, and that is worse than a failure,
 because it looks like success.
 
@@ -103,11 +129,14 @@ own one-study-per-file convention without guessing an ID.
 By handing it over directly: the study builder takes an `Arc<dyn Storage>`, and
 yours goes exactly where a built-in would.
 
-What will *not* pick it up is a spec string. `:memory:`, `study.atj`, `study.db`
-and `atune://host:port` are matched by a closed function in the facade, and that
-function is what the CLI's `--study` flag and Python's `create_study(storage=…)`
-both go through. So an out-of-tree backend is usable from Rust and is not reachable
-from the CLI or from Python — worth knowing before you plan a deployment around it.
+What will *not* pick it up is a spec string. `:memory:`, `study.atj`,
+`study.db`/`study.sqlite` and `atune://host:port` are matched by a closed
+function in the facade. The CLI's `--study` flag goes through that function;
+Python's `create_study(storage=…)` accepts the in-memory, journal and SQLite
+forms, but the Python wheel does not enable the facade's `remote` feature and
+therefore does not accept `atune://host:port`. So an out-of-tree backend is
+usable from Rust and is not reachable from the CLI or from Python — worth
+knowing before you plan a deployment around it.
 
 ## Where to go next
 

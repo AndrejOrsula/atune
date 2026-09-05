@@ -4,6 +4,16 @@
 //! the shape Optuna's journal reader expects. They are the load-bearing half of
 //! the export: get these wrong and Optuna either refuses the file or shows the
 //! wrong numbers.
+//!
+//! **An open search space exports its trials, not its policy.** A grown
+//! study's trials are exported faithfully — each carries the distribution it
+//! was actually drawn from (the per-trial `CREATE_TRIAL` shape below is what
+//! lets drifted ranges through) — but the space policy itself (`Open`: the
+//! sides, the limit, the growth knobs) has no Optuna counterpart and is
+//! **dropped**. The export stays lossless about what happened and silent
+//! about what was declared: a re-imported study is a closed one, which is
+//! also the honest shape — a policy is write-once at first declaration, and
+//! an import is a new study, not a resumed one.
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::Direction;
 use atune_core::trial::TrialState;

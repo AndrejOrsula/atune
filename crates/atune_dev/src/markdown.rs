@@ -442,9 +442,9 @@ fn relative_prefix(generator: &'static str, page: &str) -> Result<String> {
             generator,
             format!(
                 "`{page}` carries a `{SITE_PAGE_PREFIX}…` link but is not a Markdown page under \
-                 `{DOCS_DIR}`, so there is no page-relative form of it. A generated artefact \
-                 outside the site — `crates/atune_py/atune.pyi` is the one that exists — is read \
-                 where a relative site path means nothing and keeps the absolute URL"
+                 `{DOCS_DIR}`, so there is no page-relative form of it. The generated Python \
+                 stubs under `crates/atune_py/python/atune/` are read where a relative site path \
+                 means nothing and keep the absolute URL"
             ),
         ));
     };
@@ -741,11 +741,13 @@ mod tests {
 
     #[test]
     fn prose_with_no_site_url_is_returned_unchanged_even_off_the_site() {
-        // The early return matters: `crates/atune_py/atune.pyi` is a generated file
-        // outside `docs/`, and it must not fail merely for existing.
+        // The early return matters: the Python stubs under
+        // `crates/atune_py/python/atune/` are generated files outside `docs/`,
+        // and they must not fail merely for existing.
         let text = "no links here";
         assert_eq!(
-            site_links_page_relative("t", "crates/atune_py/atune.pyi", text).unwrap(),
+            site_links_page_relative("t", "crates/atune_py/python/atune/__init__.pyi", text)
+                .unwrap(),
             text
         );
     }
@@ -779,8 +781,12 @@ mod tests {
     #[test]
     fn a_site_url_on_a_page_outside_docs_fails_closed() {
         let text = format!("[a]({SITE_PAGE_PREFIX}concepts/storage/)");
-        let error =
-            site_links_page_relative("pystub", "crates/atune_py/atune.pyi", &text).unwrap_err();
+        let error = site_links_page_relative(
+            "pystub-init",
+            "crates/atune_py/python/atune/__init__.pyi",
+            &text,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()

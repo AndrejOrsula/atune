@@ -11,10 +11,10 @@ use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
 use atune::optuna_compat;
-use atune::study::Study;
 
 use crate::cli::ExportArgs;
-use crate::common::{CliError, CliResult, locate_study, open_journal_read_only};
+use crate::common::{self, CliError, CliResult};
+use crate::summary;
 
 /// Runs `atune export` (`--optuna` and/or `--optuna-rdb`).
 ///
@@ -27,7 +27,9 @@ use crate::common::{CliError, CliResult, locate_study, open_journal_read_only};
 ///   stdout dump);
 /// - the Optuna **RDB-sqlite** database to the `--optuna-rdb` path, when given.
 ///
-/// The two outputs are independent; giving both writes both.
+/// The two outputs are independent; giving both writes both. Best-effort
+/// snapshot reads and pending finalizations are reported on stderr, never
+/// mixed into the Optuna journal stream or file schema.
 ///
 /// # Errors
 ///
@@ -35,25 +37,21 @@ use crate::common::{CliError, CliResult, locate_study, open_journal_read_only};
 /// [`CliError::Atune`] on a backend or export fault; [`CliError::Io`] if the
 /// journal output file cannot be written.
 pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
-    if !args.study.exists() {
+    if !common::is_remote_storage_spec(&args.study) && !args.study.exists() {
         return Err(no_study(args));
     }
-    let storage = open_journal_read_only(&args.study)?;
-    let Some(study_id) = locate_study(&storage)? else {
-        return Err(no_study(args));
-    };
-    let study = Study::builder().storage(storage).load(study_id)?;
+    let reader = common::load_study_read_only(&args.study)?;
 
     // The RDB-sqlite database (a file; never stdout).
     if let Some(path) = args.optuna_rdb.as_deref() {
-        optuna_compat::export_study_rdb(&study, path)?;
+        optuna_compat::export_reader_rdb(&reader, path)?;
     }
 
     // The journal. Written unless the invocation asked *only* for the database.
     match (args.optuna.as_deref(), args.optuna_rdb.is_some()) {
         (Some(path), _) if path != Path::new("-") => {
             let mut writer = BufWriter::new(File::create(path)?);
-            optuna_compat::export_study(&study, &mut writer)?;
+            optuna_compat::export_reader(&reader, &mut writer)?;
             writer.flush()?;
         }
         // Explicit `-`, or no journal path while no database was requested either:
@@ -61,12 +59,13 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
         (Some(_), _) | (None, false) => {
             let stdout = io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
-            optuna_compat::export_study(&study, &mut writer)?;
+            optuna_compat::export_reader(&reader, &mut writer)?;
             writer.flush()?;
         }
         // Only `--optuna-rdb`: the database is the whole output.
         (None, true) => {}
     }
+    summary::emit_observer_status(reader.consistency(), reader.pending_finalizations());
     Ok(())
 }
 

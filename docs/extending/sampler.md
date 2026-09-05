@@ -23,7 +23,7 @@ it yourself with `cargo run -p atune --example custom_sampler`.
 
 ## What the trait asks for
 
-Seven methods, of which **four you must write** and three have defaults that are
+Eight methods, of which **four you must write** and four have defaults that are
 already correct for a stateless sampler:
 
 | Method | Required | What it does |
@@ -34,6 +34,7 @@ already correct for a stateless sampler:
 | `reseed` | yes | Reseeds *auxiliary* randomness so two workers do not draw the same numbers. Per-trial seeds arrive through the trial instead, so for a stateless sampler the correct body is empty — and every built-in sampler's body is empty today, because nothing in the study loop calls it. Do not build a design that needs it. |
 | `after_trial` | no | Called once a trial reaches a terminal state. Where a history-dependent sampler updates its model. An error here does not fail the trial. |
 | `state` | no | The sampler's persistable state, or `None`. The framework writes it to storage so another process can pick the study up. |
+| `snapshots_space` | no | Answers whether the sampler takes a one-time snapshot of the space at construction, as `Grid` does. The default `false` is correct unless yours enumerates a fixed set up front — a study that declares an [open search space](../concepts/search-spaces.md#open-search-spaces) refuses a snapshotting sampler at `create`, exactly as it refuses one whose `state()` is `Some` (a model in fixed-box coordinates cannot follow a growing bound). |
 | `restore_state` | no | Called **once**, before any sampling, when a study is created or resumed. |
 
 The trait is object-safe and `Send + Sync`: a study holds one `Arc<dyn Sampler>`
@@ -47,8 +48,8 @@ the two names it does not carry are `atune_core::seed::seed_for_name` (the
 per-name mixing, deliberately one path segment away) and
 `atune_core::study::Study`, which you need to *run* a study in a test of your
 sampler. Against the facade, as the example does, `atune::prelude::*` carries
-`Study` and the built-ins, and `Assignment`, `StudyView` and `TrialMeta` come from
-`atune::{space, study, trial}`.
+`Study`, `StudyView` and the built-ins, and `Assignment` and `TrialMeta` come
+from `atune::{space, trial}`.
 
 ## The implementation
 

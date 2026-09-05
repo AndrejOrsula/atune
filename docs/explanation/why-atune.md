@@ -42,7 +42,7 @@ contract exactly, including where it stops holding.
 
 What makes it more than a promise is how it is checked. The library's own tests
 assert the same parameter sequence across 1, 4 and 8 threads; on top of that, a
-**cross-language parity gate** runs the Rust and Python versions of five
+**cross-language parity gate** runs the Rust and Python versions of seven
 examples and requires their results to be equal *to the bit* — same trial
 number, same parameters, same objective value compared as raw `f64` bits. A
 sampler change that alters the answer in one language and not the other cannot
@@ -63,6 +63,28 @@ Three ways to declare a space, one engine underneath:
 Parameters are keyed by **name** and carry a typed value model rather than being
 collapsed into one numeric union, which is what lets a study be resumed and
 correlated across processes.
+
+### A wrong range can fix itself while the study runs
+
+Every declaration above accepts one more word: `open`. A range declared open
+starts at its seed exactly as a closed one would, and **grows during the
+study** whenever the best trials crowd one of its edges — bounded by an
+explicit `limit`, an expansion cap, a failure veto that rolls a bad expansion
+back, and the zero line for a range that must keep its sign. The wrong guess
+that normally costs an overnight run gets corrected at the trial where the
+evidence appears, not the morning after.
+
+What makes this shippable rather than a heuristic: every trial's record keeps
+the range it was *actually* drawn from, every decision is a study event
+(`atune run` prints one line per move, `atune top` logs each bound movement,
+and the GUI charts the bounds over time), a single worker with a fixed seed
+replays the growth decisions identically, and the configurations that cannot
+follow a moving bound are refused at `create` rather than silently degraded —
+`Grid` and the population/covariance samplers, and a multi-objective study
+under any open policy. For a study you would rather only diagnose,
+[`atune doctor`](../reference/cli.md#atune-doctor) reports the same evidence
+as advice instead. The concept page has the
+[full contract](../concepts/search-spaces.md#open-search-spaces).
 
 ### The reinforcement-learning protocol is part of the study
 
@@ -89,8 +111,9 @@ kinds live behind one seam; the catalogue of what ships is on the
 ### A tuner small enough to live inside the training loop
 
 {{ api("atune::OnlineTuner") }} adapts hyperparameters *between updates of a single run* instead of
-across trials, at a cost per decision small enough for a real-time loop. It is a
-different shape of tuning from a study, and it is in the same library.
+across trials. It is a different shape of tuning from a study, and it is in the
+same library; whether a particular loop meets its latency budget depends on the
+objective and deployment, not on an unmeasured promise here.
 
 ### One core, three surfaces, and a way out
 
@@ -112,9 +135,9 @@ usually has one anyway:
 - **Not a cluster manager.** Distribution is mediated by shared storage and
   worker processes. There is no scheduler daemon, and launching onto a cluster
   is somebody else's adapter.
-- **Not a neural-architecture-search framework.** Conditional and categorical
-  spaces cover simple architecture choices; supernets and weight sharing are out
-  of scope.
+- **Not a neural-architecture-search framework.** Categorical parameters and
+  define-by-run branching cover simple architecture choices; supernets and
+  weight sharing are out of scope.
 - **Not an experiment tracker.** There is a study viewer, not a metrics
   platform; exporters are the integration point.
 - **Not an AutoML pipeline system.** No feature engineering, no model-selection

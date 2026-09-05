@@ -1,0 +1,131 @@
+//! View 9 — doctor findings in the GUI.
+//!
+//! The same advisory engine as `atune doctor` and the report's *Findings*
+//! section runs here as text lines. Native study loading uses
+//! [`Diagnosis::compute_snapshot`] over the canonical hydrated snapshot;
+//! bundled browser demos use [`Diagnosis::compute`] over their immutable
+//! [`StudyView`]. Both paths use sampler `None` — a viewer has no
+//! `--sampler` flag and a study records no sampler, so the two
+//! sampler-dependent findings are omitted exactly as `atune doctor` without
+//! `--sampler` omits them. The closing caption says where to get them. The
+//! three states mirror the doctor and the report: findings, all-clear, or
+//! too-few-trials.
+//!
+//! The lines are **precomputed once** into [`StudyData`](crate::data::StudyData)
+//! rather than per frame, for the same reason the importances are: the
+//! engine's `Inert` rule runs PED-ANOVA, which has no business inside an
+//! immediate-mode redraw.
+
+use atune::diagnose::{Diagnosis, MIN_TRIALS_TO_DIAGNOSE};
+#[cfg(not(target_arch = "wasm32"))]
+use atune_core::study::StudySnapshot;
+use atune_core::study::StudyView;
+
+/// Renders the diagnosis of `view` as display lines — one finding per
+/// stanza (message, fix, optional paste-ready `try:`), or the single
+/// all-clear / too-few line.
+pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
+    finding_lines_for(&Diagnosis::compute(view, None))
+}
+
+/// Renders findings from one canonical hydrated observer snapshot. The policy,
+/// constraints, and trial population therefore come from the same observation
+/// as the GUI's best, history, Pareto, and importance views.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
+    finding_lines_for(&Diagnosis::compute_snapshot(snapshot, None))
+}
+
+fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
+    if diagnosis.insufficient_data {
+        return vec![format!(
+            "Too few trials to say anything yet ({} completed; the doctor needs at least {}).",
+            diagnosis.completed, MIN_TRIALS_TO_DIAGNOSE,
+        )];
+    }
+    if diagnosis.findings.is_empty() {
+        return vec![format!(
+            "{} completed trial(s) checked: nothing looks like it is costing you budget.",
+            diagnosis.completed,
+        )];
+    }
+    let mut lines = Vec::new();
+    for finding in &diagnosis.findings {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        let subject = finding.parameter.as_deref().unwrap_or("study");
+        lines.push(format!("{subject}: {}", finding.message));
+        lines.push(format!("  fix: {}", finding.fix.description));
+        if let Some(param_line) = &finding.fix.param_line {
+            lines.push(format!("  try: {param_line}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(
+        "Advice from `atune doctor`, computed without a configured sampler; run \
+         `atune doctor --sampler ...` for the two sampler-dependent findings."
+            .to_owned(),
+    );
+    lines
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests may panic")]
+mod tests {
+    use super::finding_lines;
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::space::{Distribution, ParamValue};
+    use atune_core::study::{Direction, StudyView};
+    use atune_core::trial::{FrozenTrial, TrialState};
+
+    const STUDY: StudyId = StudyId::new(0);
+
+    fn trial(number: u64, x: f64, value: f64) -> FrozenTrial {
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![value]);
+        trial.params.insert("x", ParamValue::F64(x));
+        trial
+            .distributions
+            .insert("x".to_owned(), Distribution::float(0.0, 100.0).unwrap());
+        trial
+    }
+
+    /// A pressed bound earns a boundary finding with its paste-ready line;
+    /// the caption closes the list.
+    #[test]
+    fn a_pressed_bound_yields_a_finding_stanza() {
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        for n in 0..16_u32 {
+            // The best values crowd the upper band; the rest sit interior.
+            let x = if n < 8 {
+                99.0 + f64::from(n) * 0.1
+            } else {
+                f64::from(n) * 5.0
+            };
+            view.upsert(trial(u64::from(n), x, -x));
+        }
+        let lines = finding_lines(&view);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("x:") && text.contains("try: x="),
+            "a boundary finding with its Try line:\n{text}"
+        );
+        assert!(
+            text.contains("atune doctor"),
+            "the caption routes to the CLI:\n{text}"
+        );
+    }
+
+    /// Below the doctor floor the view says so instead of guessing.
+    #[test]
+    fn too_few_trials_say_so() {
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        view.upsert(trial(0, 5.0, 1.0));
+        let lines = finding_lines(&view);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Too few trials"), "{}", lines[0]);
+    }
+}

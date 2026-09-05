@@ -5,3 +5,6 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc cb4d6f20ab64d6984137865a5b4b060a320e7f9ff1badf998ac70d2d80ce605b # shrinks to recipe = Recipe { nth: 0, mutation: Duplicate }, raw = 0, objective = 0.0, intermediate = 0.0
+cc 066a8bba7a36d39c2d8119d77c3ec43f976a6941b2e27b58eaab20f52a4aa0fd # shrinks to recipe = Recipe { nth: 7, mutation: FlipByte { at: 18107, to: 48 } }, raw = 1, objective = 1.3246279645011383e240, intermediate = 0.0
+cc 18f69d5422e3cb26a4b7785bda630ea9bca97bdc656729d52b7da45f20de5876 # shrinks to recipe = Recipe { nth: 7, mutation: FlipByte { at: 33078, to: 32 } }, raw = 1, objective = -0.0, intermediate = 3.965609682850051e-98
+cc d2bc246a1834fe9057c9b08d9b6221ad0b94df9831e7695b61f9b826e52b463d # shrinks to recipe = Recipe { nth: 1, mutation: FlipByte { at: 57344, to: 48 } }, raw = 0, objective = 0.0, intermediate = 0.0

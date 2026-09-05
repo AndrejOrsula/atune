@@ -19,7 +19,7 @@ Concretely, a study handle binds all of this:
 
 | It owns | Which means | Default if you say nothing |
 |---|---|---|
-| A configuration | Name, seed, one or more directions, an optional declared space, the unit its resources are counted in, and the multi-seed protocol | Named by you; seed `0`; a single `Minimize`; no declared space; resources counted in steps; one seed per trial |
+| A configuration | Name, seed, one or more directions, an optional declared space, optional metric names, the unit its resources are counted in, and the multi-seed protocol | Named by you; seed `0`; a single `Minimize`; no declared space; unnamed metrics; resources counted in steps; one seed per trial |
 | Storage | Where trials are written and read back from | In memory — the study dies with the process |
 | A sampler | Proposes the parameters of the next trial | Random search |
 | A scheduler | Watches a running trial's intermediate reports and may stop, pause or fork it | A scheduler that never intervenes |

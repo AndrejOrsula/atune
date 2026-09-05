@@ -140,6 +140,9 @@ unused_qualifications = "warn"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+# Midpoint formulas in sampler math deliberately preserve their established
+# floating-point evaluation order; the generic Clippy rewrite is not neutral.
+manual_midpoint = "allow"
 # No panics on library paths. These are `warn` (hence CI errors)
 # rather than `deny`/`forbid` so that test modules and provably-infallible
 # spots can opt out locally with `#[allow(clippy::unwrap_used)]` (+ a comment
@@ -150,3 +153,10 @@ panic = "warn"
 
 # `todo!` in this workspace is now a real defect rather than a declared gap.
 todo = "warn"
+unimplemented = "warn"
+# `unreachable!` is a panic too, and it was outside the four lints above — so
+# the rule "no panics on library paths" had a spelling it did not cover. Each
+# surviving site now carries its own `#[expect]` and the argument for why the
+# branch cannot be taken, which is the point: an unreachable branch is a claim,
+# and a claim belongs next to its reason rather than in a macro name.
+unreachable = "warn"

@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use atune_facade::objective::TrialCtx;
 use atune_facade::seed::Stream;
-use atune_facade::space::{CatChoices, Distribution};
+use atune_facade::space::{CatChoices, Distribution, Open, Spread};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
@@ -175,6 +175,101 @@ impl Trial {
                 .as_i64()
                 .ok_or_else(|| AtuneError::new_err(format!("parameter `{name}` is not an integer")))
         })
+    }
+
+    /// Suggests a float whose range **may exceed the seed you pass** — the
+    /// define-by-run declaration of an open parameter.
+    /// Exactly one seed form must be given:
+    ///
+    /// - `(low, high)`, with `log=True` for a logarithmic seed; or
+    /// - `around=` with exactly one of `times=` (multiplicative, log-scaled)
+    ///   or `plus=` (additive, linear).
+    ///
+    /// `sides` restricts growth to `"up"` or `"down"` (both by default), and
+    /// `limit=(low, high)` caps growth per side — pass `None` for an
+    /// unbounded side, e.g. `limit=(None, 1.0)`.
+    ///
+    /// The first call for `name` registers the policy write-once; a later
+    /// call must pass an equal one. On a replay the recorded value is
+    /// returned unchanged. Growth itself activates with the study loop's
+    /// active slice; until then every draw stays inside the seed.
+    #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the keyword-argument union needs this allowance"
+    )]
+    fn suggest_open_float(
+        &self,
+        name: &str,
+        low: Option<f64>,
+        high: Option<f64>,
+        log: bool,
+        around: Option<f64>,
+        times: Option<f64>,
+        plus: Option<f64>,
+        sides: Option<&str>,
+        limit: Option<(Option<f64>, Option<f64>)>,
+    ) -> PyResult<f64> {
+        let open = match (low, high, around) {
+            (Some(low), Some(high), None) => {
+                let dist = Distribution::new_float(low, high, log, None).map_err(err_to_py)?;
+                reject_spread(name, times, plus)?;
+                Open::new(dist)
+            }
+            (None, None, Some(center)) => {
+                if log {
+                    return Err(AtuneError::new_err(format!(
+                        "parameter `{name}`: `around` picks its own scale (`times` is \
+                         logarithmic, `plus` linear); drop `log=True`"
+                    )));
+                }
+                Open::around(center, spread_of(name, times, plus)?)
+            }
+            _ => return Err(seed_union_error(name)),
+        };
+        let open = shape_open(name, open, sides, limit)?;
+        self.with_ctx(|ctx| ctx.suggest_open_f64(name, open.clone()).map_err(err_to_py))
+    }
+
+    /// Suggests an integer whose range **may exceed the seed you pass** —
+    /// [`suggest_open_float`](Trial::suggest_open_float)'s integer twin,
+    /// with the same seed union, write-once registration and replay rules.
+    #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the keyword-argument union needs this allowance"
+    )]
+    fn suggest_open_int(
+        &self,
+        name: &str,
+        low: Option<i64>,
+        high: Option<i64>,
+        log: bool,
+        around: Option<i64>,
+        times: Option<f64>,
+        plus: Option<f64>,
+        sides: Option<&str>,
+        limit: Option<(Option<f64>, Option<f64>)>,
+    ) -> PyResult<i64> {
+        let open = match (low, high, around) {
+            (Some(low), Some(high), None) => {
+                let dist = Distribution::new_int(low, high, log, 1).map_err(err_to_py)?;
+                reject_spread(name, times, plus)?;
+                Open::new(dist)
+            }
+            (None, None, Some(center)) => {
+                if log {
+                    return Err(AtuneError::new_err(format!(
+                        "parameter `{name}`: `around` picks its own scale (`times` is \
+                         logarithmic, `plus` linear); drop `log=True`"
+                    )));
+                }
+                Open::around_int(center, spread_of(name, times, plus)?)
+            }
+            _ => return Err(seed_union_error(name)),
+        };
+        let open = shape_open(name, open, sides, limit)?;
+        self.with_ctx(|ctx| ctx.suggest_open_int(name, open.clone()).map_err(err_to_py))
     }
 
     /// Suggests one of `choices`, returning the **original** chosen object.
@@ -358,4 +453,66 @@ impl Trial {
         };
         self.with_ctx(|ctx| Ok(ctx.seed(stream)))
     }
+}
+
+/// Exactly one of `times` / `plus`, as a [`Spread`].
+fn spread_of(name: &str, times: Option<f64>, plus: Option<f64>) -> PyResult<Spread> {
+    match (times, plus) {
+        (Some(times), None) => Ok(Spread::Times(times)),
+        (None, Some(plus)) => Ok(Spread::Plus(plus)),
+        (Some(_), Some(_)) => Err(AtuneError::new_err(format!(
+            "parameter `{name}`: pass exactly one of `times=` or `plus=`, not both"
+        ))),
+        (None, None) => Err(AtuneError::new_err(format!(
+            "parameter `{name}`: `around=` needs its spread — add `times=` (multiplicative) \
+             or `plus=` (additive)"
+        ))),
+    }
+}
+
+/// `times`/`plus` are `around`'s spread and mean nothing beside a range seed.
+fn reject_spread(name: &str, times: Option<f64>, plus: Option<f64>) -> PyResult<()> {
+    if times.is_some() || plus.is_some() {
+        return Err(AtuneError::new_err(format!(
+            "parameter `{name}`: `times`/`plus` belong to `around=`; a `(low, high)` seed \
+             already states its own spread"
+        )));
+    }
+    Ok(())
+}
+
+/// The one error for a malformed seed union.
+fn seed_union_error(name: &str) -> PyErr {
+    AtuneError::new_err(format!(
+        "parameter `{name}`: pass exactly one seed — `(low, high)`, or `around=` with \
+         `times=`/`plus=`"
+    ))
+}
+
+/// Applies `sides` and `limit` onto a built [`Open`].
+fn shape_open(
+    name: &str,
+    mut open: Open,
+    sides: Option<&str>,
+    limit: Option<(Option<f64>, Option<f64>)>,
+) -> PyResult<Open> {
+    open = match sides {
+        None => open,
+        Some("up") => open.up(),
+        Some("down") => open.down(),
+        Some(other) => {
+            return Err(AtuneError::new_err(format!(
+                "parameter `{name}`: `sides` is \"up\" or \"down\" (omit it for both), got \"{other}\""
+            )));
+        }
+    };
+    if let Some((low, high)) = limit {
+        if let Some(low) = low {
+            open = open.limit(low..);
+        }
+        if let Some(high) = high {
+            open = open.limit(..=high);
+        }
+    }
+    Ok(open)
 }

@@ -10,8 +10,10 @@ publish = false
 description = "Python bindings for the atune hyperparameter-optimization framework"
 
 [lib]
-# The compiled module must be `atune.so` so Python does `import atune`; `rlib`
-# so the crate's own embedded-Python tests (and any doctests) can link it.
+# Maturin's mixed-package layout places the extension at
+# `atune/atune` with the platform's native-extension suffix;
+# `python/atune/__init__.py` is the shim that users import as `atune`. Keep an
+# `rlib` so the crate's embedded-Python tests (and any doctests) can link it.
 name = "atune"
 crate-type = ["cdylib", "rlib"]
 # `doc = false`: the lib name `atune` collides with the facade crate `atune`
@@ -23,16 +25,17 @@ doc = false
 [dependencies]
 # The facade is *also* named `atune`, which would clash with this crate's `[lib]
 # name = "atune"`. Rename it so Rust code refers to it as `atune_facade::…`.
-# `system` and `sqlite` enable file-backed storage;
-# `cmaes` enables the `CmaEs` sampler; `importance` powers `Study.param_importance`.
-# powers `Study.param_importance` (in-house PED-ANOVA).
+# `system`+`sqlite` give `open_storage` its `.atj`/`.db` arms; `cmaes` supplies
+# the exported `CmaEs` sampler; `importance` powers `Study.param_importance`
+# (in-house PED-ANOVA).
 atune_facade = { package = "atune", path = "../atune", version = "0.1.0", features = [
     "system",
     "cmaes",
     "sqlite",
     "importance",
 ] }
-# abi3-py310: one wheel for CPython ≥ 3.10. `extension-module` is
+# abi3-py310: one wheel for GIL-enabled CPython ≥ 3.10; free-threaded
+# builds such as `cp314t` are not shipped. `extension-module` is
 # **deliberately not** enabled here — it suppresses linking `libpython`, which
 # the embedded-Python test harness (the crate's normal gate) needs. The wheel
 # build turns it on through `pyproject.toml`. `auto-initialize` is **never**
@@ -42,6 +45,7 @@ atune_facade = { package = "atune", path = "../atune", version = "0.1.0", featur
 # `pyo3::Python::initialize` instead.
 pyo3 = { version = "0.29", features = ["abi3-py310"] }
 # Paired with pyo3 0.29; retained for stable dependency resolution.
+# columns, and the wheel declares numpy as a runtime dependency.
 numpy = "0.29"
 serde_json = { workspace = true }
 # The evidence channel for finalization failures. A Python `Trial` can be released on any
@@ -63,10 +67,6 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 # This crate uses `deny` rather than `forbid` for its narrowly scoped Python bridge.
-# the workspace lints (`[lints] workspace = true` would re-impose `forbid` and
-# cannot be relaxed); instead we mirror them verbatim with the single change
-# `unsafe_code = "forbid" → "deny"`, so every other standard still bites under
-# the gate's `-D warnings`.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -76,7 +76,10 @@ unused_qualifications = "warn"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+manual_midpoint = "allow"
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"

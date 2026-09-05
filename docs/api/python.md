@@ -15,6 +15,19 @@ The same objects are documented one layer down in the [Rust API](rust.md) —
 `atune.Study` is a handle on `atune::Study`, and the two cannot disagree,
 because there is only one implementation.
 
+The wheel uses a mixed package: the import shim and native extension sit beside
+the generated typing files `atune/__init__.pyi`, `atune/samplers.pyi`,
+`atune/schedulers.pyi`, and the `atune/py.typed` marker.
+
+`Study.trials_dataframe()` returns a column mapping: numeric columns are NumPy
+arrays, while state and categorical columns are Python lists.
+
+!!! note "Remote storage is not a Python capability"
+    The Python wheel does not enable the facade's `remote` feature. Its
+    `storage=` argument accepts `:memory:`, journal paths such as `study.atj`,
+    and SQLite paths such as `study.db`; `atune://host:port` is not accepted by
+    `create_study` or `load_study`. Use `RemoteStorage` from Rust or the CLI.
+
 !!! note "`seed=` on a sampler raises"
     `atune.samplers.Random(seed=…)` and `atune.samplers.Tpe(seed=…)` keep
     Optuna's keyword in their signatures, and passing it raises `AtuneError`
@@ -73,13 +86,12 @@ because there is only one implementation.
 
 ## `atune.samplers`
 
-!!! warning "Rendered from the module, and the module is not a file"
-    `mkdocstrings` resolves `atune.samplers` by finding a file for it. The
-    submodule is created in Rust by `#[pymodule]`, so there is no
-    `atune/samplers.pyi` and no `atune/samplers.py` for it to find, and
-    `griffe`'s dynamic fallback does not reach a submodule of a compiled
-    package either — both measured. Until the wheel carries a sibling stub, the
-    factories are documented by their signatures below and by `help()`.
+!!! note "Compiled submodule, generated sibling stub"
+    `atune.samplers` is registered by Rust's `#[pymodule]`. The wheel also
+    carries the generated `atune/samplers.pyi`, so mypy and pyright discover
+    the factory signatures even though there is no `atune/samplers.py` source
+    file. The factories are listed below because the API page imports the
+    compiled module for its runtime reference.
 
     `Sampler`, `Random`, `Grid`, `Tpe`, `Qmc`, `Dehb`, `Nsga2`, `CmaEs` —
     each returns an opaque handle for `create_study(sampler=...)`. Their
@@ -90,8 +102,12 @@ because there is only one implementation.
 
 ## `atune.schedulers`
 
-!!! warning "Rendered from the module, and the module is not a file"
-    The same as `atune.samplers` above.
+!!! note "Compiled submodule, generated sibling stub"
+    `atune.schedulers` is registered by Rust's `#[pymodule]`. The wheel also
+    carries the generated `atune/schedulers.pyi`, so mypy and pyright discover
+    the factory signatures even though there is no `atune/schedulers.py` source
+    file. The factories are listed below because the API page imports the
+    compiled module for its runtime reference.
 
     `Scheduler`, `Median`, `Percentile`, `Asha`, `Hyperband`, `Patient`,
     `Wilcoxon`, `Pbt` — each returns an opaque handle for

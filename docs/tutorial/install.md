@@ -17,12 +17,13 @@ to a `Cargo.toml`, a Python package you import, and a command-line binary called
 | To use | You need |
 |---|---|
 | The Rust library | Rust **1.92** or newer. That is the workspace's `rust-version`, and the crates are edition 2024; an older toolchain refuses the build outright rather than failing halfway through it. |
-| The Python package | CPython **3.10** or newer, and `numpy` 1.21 or newer, which the package depends on for `trials_dataframe()`. Until there is a wheel to download you also need a Rust toolchain and [maturin](https://www.maturin.rs/). |
+| The Python package | GIL-enabled (non-free-threaded) CPython **3.10** or newer, and `numpy` 1.21 or newer, which the package depends on for `trials_dataframe()`. Until there is a wheel to download you also need a Rust toolchain and [maturin](https://www.maturin.rs/). |
 | The `atune` binary | Rust 1.92 or newer, **and a C compiler**. The CLI bundles SQLite and compiles the amalgamation from source, so it needs no system `libsqlite3` and every machine ends up with the same SQLite — at the price of a C toolchain at build time. |
 
-A release will shorten the first two rows. The published wheels are
-`abi3-py310`, so one wheel per platform covers every CPython from 3.10 upward
-and no Rust toolchain is involved in installing one.
+A release will shorten the first two rows. The published wheels target
+GIL-enabled CPython and use `abi3-py310`, so one wheel per platform covers every
+GIL-enabled CPython from 3.10 upward and no Rust toolchain is involved in
+installing one. Free-threaded builds, including `cp314t`, are not shipped.
 
 ## Get the source
 
@@ -32,8 +33,7 @@ from:
 `git clone https://github.com/AndrejOrsula/atune && cd atune`
 
 The repository is a cargo workspace. `cargo build --workspace` compiles all of
-it, which is the slowest thing on this page and also the quickest way to find
-out that your toolchain is new enough.
+it and verifies that your toolchain meets the workspace requirements.
 
 ## The Rust library
 
@@ -48,7 +48,8 @@ deliberately small and compiles to `wasm32`; the facade is where the heavier
 algorithms live, each behind a cargo feature. The default feature set is
 `system` — the operating-system surface, which means a system clock and
 thread-parallel `optimize`. Everything else is opt-in: `sqlite`, `remote`,
-`cmaes`, `gp`, `pb2`, `carbs`, `importance`, `optuna-compat`, `optuna-rdb`.
+`cmaes`, `gp`, `pb2`, `carbs`, `importance`, `diagnose`, `optuna-compat`,
+`optuna-rdb`.
 
 Turning one on is the usual `features = ["cmaes", "sqlite"]`. Which feature
 carries which sampler, scheduler or storage backend — and what each one adds to
@@ -63,8 +64,7 @@ From the clone, build the extension module into your active environment with
 maturin — `pip install maturin`, then
 `maturin develop --release -m crates/atune_py/Cargo.toml`.
 
-`--release` matters more than it usually does: a debug build of the core is slow
-enough to change how the next page feels. `-m` points maturin at the binding
+Use `--release` for a normal package build. `-m` points maturin at the binding
 crate, which is not at the repository root.
 
 Two things about the Python surface are worth knowing before you write against
@@ -77,11 +77,15 @@ it, because both are deliberate and neither is guessable:
   mistake can be answered rather than silently ignored, which is exactly why a
   Python `Tpe()` and a Rust `Tpe::new()` produce the same run. See
   [Determinism](../concepts/determinism.md).
-- **The package is a compiled module with a type stub**, not Python source.
-  `atune.samplers` and `atune.schedulers` are real importable submodules, and
-  `mypy` and `pyright` see the top-level package through the shipped
-  `atune/__init__.pyi`. The two submodules carry no stub of their own yet, so a
-  type checker treats their contents as untyped.
+- **The package uses Maturin's mixed Rust/Python layout**, not a single module.
+  `atune/__init__.py` is the import shim beside the native `atune/atune`
+  extension (with the platform's extension suffix); the wheel ships generated
+  `atune/__init__.pyi`, `atune/samplers.pyi`, `atune/schedulers.pyi`, and
+  `atune/py.typed`. `atune.samplers` and `atune.schedulers` are real importable
+  submodules, and mypy and pyright discover all three typed surfaces.
+- **Remote storage is not part of the Python wheel.** Python storage accepts
+  `:memory:`, journal paths and SQLite paths. Use Rust or the CLI for an
+  `atune://host:port` endpoint.
 
 ## The command-line tool
 
@@ -106,9 +110,8 @@ Three checks, one per form, all run from the clone.
 | Python | `python examples/python/rastrigin.py` | the same trial number, `151`, and the same value |
 | CLI | `atune --version` | `atune 0.1.0` |
 
-The Rust example is the one to reach for first: it needs nothing beyond `cargo`,
-and it evaluates 256 configurations of the Rastrigin function on four threads in
-well under a second.
+The Rust example is the one to reach for first: it needs nothing beyond `cargo`
+and exercises the deterministic Rastrigin path used by the parity checks.
 
 The Rust and Python lines are not "roughly the same run" — they print the same
 numbers to the last bit, and that is asserted by a test rather than hoped for.

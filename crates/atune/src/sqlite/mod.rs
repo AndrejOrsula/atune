@@ -193,14 +193,18 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use atune_core::pareto::CONSTRAINT_BLOB_KIND;
 use atune_core::space::{Distribution, ParamValue};
+use atune_core::storage::lifecycle::{
+    LifecycleEffectTarget, LifecycleFacts, LifecyclePlan, LifecycleRequest, LifecycleTrialFacts,
+    plan_lifecycle,
+};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation,
     OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
     OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, REPLACEMENT_BLOB_KIND,
-    REPLACEMENT_BLOB_VERSION, RenewRequest, ReplacementOutcome, ReservationOutcome,
-    ReserveAndCreateRequest, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary, SyncPage, TerminalOutcome, TerminalRequest,
+    RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    SnapshotConsistency, SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog,
+    StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage, TerminalOutcome, TerminalRequest,
     TrialLifecycleStorage, TrialOwnerToken, TrialReservation, replacement_scope,
 };
 use atune_core::study::StudyConfig;
@@ -210,7 +214,7 @@ use encode::{
     sql, state_from_text, state_text, to_i64, to_json, to_u64,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -229,6 +233,31 @@ pub const MAX_BUSY_TIMEOUT_MILLIS: u64 = i32::MAX as u64;
 /// The retry backs off from 1 ms to this; the cap keeps a handle that lost the
 /// race from sitting idle long after the winner finished.
 const WAL_RETRY_CAP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Keep a state batch below `SQLite`'s conservative 999-variable limit.
+///
+/// A state key occupies three bound variables (`scope`, `owner`, and `name`).
+/// `SQLite` builds with a larger limit are common, but 300 keys remains valid
+/// for every supported build and keeps a request bounded without needing a
+/// temporary table.
+const SNAPSHOT_STATE_SCOPES_PER_QUERY: usize = 300;
+
+/// The structural events exposed by the `SQLite` snapshot test seam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum SnapshotStatement {
+    StateBatch {
+        scope_count: usize,
+        bind_count: usize,
+    },
+    OutboxPayload,
+}
+
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct SnapshotQueryProbe {
+    statements: Vec<SnapshotStatement>,
+}
 
 /// Knobs for [`SqliteStorage`].
 #[derive(Debug, Clone)]
@@ -990,6 +1019,142 @@ fn lifecycle_entry(tx: &Transaction<'_>, trial: TrialId, what: &str) -> Result<L
     Err(unsupported(what))
 }
 
+/// Loads only the state headers named by one lifecycle request.
+fn lifecycle_states<I>(tx: &Transaction<'_>, scopes: I) -> Result<BTreeMap<Scope, StateBlob>>
+where
+    I: IntoIterator<Item = Scope>,
+{
+    let mut states = BTreeMap::new();
+    for scope in scopes {
+        let (kind, owner, name) = scope_key(&scope);
+        let found: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT kind, version FROM state
+                 WHERE scope = ?1 AND owner = ?2 AND name = ?3",
+                rusqlite::params![kind, owner, name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| sql("reading lifecycle state schema", &err))?;
+        if let Some((kind, raw_version)) = found {
+            let version = u32::try_from(raw_version).map_err(|_| {
+                Error::Storage(format!(
+                    "sqlite: lifecycle state version {raw_version} is not a u32"
+                ))
+            })?;
+            states.insert(
+                scope,
+                StateBlob::new(kind, version, serde_json::Value::Null),
+            );
+        }
+    }
+    Ok(states)
+}
+
+/// Loads the study-wide distributions required by parameter validation.
+fn lifecycle_seen(tx: &Transaction<'_>, study: StudyId) -> Result<BTreeMap<String, Distribution>> {
+    let mut statement = tx
+        .prepare("SELECT name, dist FROM study_param WHERE study = ?1 ORDER BY name ASC")
+        .map_err(|err| sql("preparing lifecycle distributions", &err))?;
+    let rows = statement
+        .query_map([to_i64(study.get())], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| sql("reading lifecycle distributions", &err))?;
+    rows.map(|row| {
+        let (name, raw) = row.map_err(|err| sql("reading a lifecycle distribution", &err))?;
+        Ok((
+            name.clone(),
+            from_json(&format!("the recorded distribution of `{name}`"), &raw)?,
+        ))
+    })
+    .collect()
+}
+
+/// Returns the next storage-global trial id used by lifecycle planning.
+fn next_trial_id(tx: &Transaction<'_>) -> Result<u64> {
+    let raw: i64 = tx
+        .query_row("SELECT coalesce(max(id) + 1, 0) FROM trial", [], |row| {
+            row.get(0)
+        })
+        .map_err(|err| sql("reading the next lifecycle trial id", &err))?;
+    Ok(to_u64(raw))
+}
+
+/// Reads the bounded facts shared by all `SQLite` lifecycle decisions.
+fn lifecycle_facts<'a>(
+    tx: &Transaction<'_>,
+    trial: TrialId,
+    seen: &'a BTreeMap<String, Distribution>,
+    states: &'a BTreeMap<Scope, StateBlob>,
+    outbox: Option<&'a OutboxRecord>,
+    effect_targets: &'a [LifecycleEffectTarget],
+) -> Result<LifecycleFacts<'a>> {
+    let current = trial_state_row(tx, trial)?;
+    let lifecycle = lifecycle_row(tx, trial)?;
+    let managed = lifecycle.is_some();
+    let row = study_row(tx, current.study)?;
+    let created: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM trial WHERE study = ?1",
+            [to_i64(current.study.get())],
+            |row| row.get(0),
+        )
+        .map_err(|err| sql("counting lifecycle trials", &err))?;
+    Ok(LifecycleFacts::new(
+        LifecycleTrialFacts::new(
+            trial,
+            current.study,
+            current.state,
+            lifecycle.as_ref().and_then(|row| row.owner),
+            lifecycle.as_ref().map_or(0, |row| row.epoch),
+            current.heartbeat_millis,
+            lifecycle.as_ref().map_or(0, |row| row.heartbeat_seq),
+            managed,
+        ),
+        row.objectives,
+        study_constraint_arity(tx, current.study)?,
+        u64::try_from(created)
+            .map_err(|_| Error::Storage("sqlite: trial count does not fit in u64".into()))?,
+        row.next_number,
+        row.seq,
+        TrialId::new(next_trial_id(tx)?),
+        seen,
+        states,
+        outbox,
+        effect_targets,
+    ))
+}
+
+/// Loads resume-target facts without loading unrelated trial state.
+fn lifecycle_effect_targets(
+    tx: &Transaction<'_>,
+    effects: &[OutboxEffectIntent],
+) -> Result<Vec<LifecycleEffectTarget>> {
+    let mut targets = Vec::new();
+    for effect in effects {
+        let OutboxEffect::Resume { trial } = effect.effect else {
+            continue;
+        };
+        let row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT study, state FROM trial WHERE id = ?1",
+                [to_i64(trial.get())],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| sql("reading a resume effect target", &err))?;
+        if let Some((study, state)) = row {
+            targets.push(LifecycleEffectTarget::new(
+                trial,
+                StudyId::new(to_u64(study)),
+                state_from_text(&state)?,
+            ));
+        }
+    }
+    Ok(targets)
+}
+
 fn token_matches(tx: &Transaction<'_>, token: TrialOwnerToken) -> Result<bool> {
     let trial = trial_state_row(tx, token.trial_id())?;
     let lifecycle = lifecycle_entry(tx, token.trial_id(), "owner token")?;
@@ -1014,25 +1179,6 @@ fn named_trial_scope_id(name: &str) -> Option<TrialId> {
         let trial = TrialId::new(raw);
         (name == format!("{prefix}{}", trial.get())).then_some(trial)
     })
-}
-
-fn scope_belongs_to_trial(scope: &Scope, study: StudyId, trial: TrialId) -> bool {
-    match scope {
-        Scope::Trial(candidate) => *candidate == trial,
-        Scope::Named(candidate_study, name) => {
-            *candidate_study == study && named_trial_scope_id(name) == Some(trial)
-        }
-        Scope::Study(_) | Scope::Sampler(_) | Scope::Scheduler(_) => false,
-    }
-}
-
-fn is_constraint_scope(scope: &Scope, study: StudyId, trial: TrialId) -> bool {
-    matches!(
-        scope,
-        Scope::Named(candidate_study, name)
-            if *candidate_study == study
-                && name == &format!("{CONSTRAINT_BLOB_KIND}.{}", trial.get())
-    )
 }
 
 fn study_constraint_arity(tx: &Transaction<'_>, study: StudyId) -> Result<Option<u32>> {
@@ -1075,17 +1221,10 @@ fn accept_study_constraint_arity(tx: &Transaction<'_>, study: StudyId, arity: u3
 fn put_constraints(
     tx: &Transaction<'_>,
     study: StudyId,
-    trial: TrialId,
     scope: &Scope,
     blob: &StateBlob,
     arity: u32,
 ) -> Result<()> {
-    if !is_constraint_scope(scope, study, trial) {
-        return Err(Error::Conflict(format!(
-            "constraint state scope does not belong to {trial}"
-        )));
-    }
-    ensure_lifecycle_state_schema(tx, scope, blob)?;
     let data = to_json("a lifecycle constraint blob", &blob.data)?;
     accept_study_constraint_arity(tx, study, arity)?;
     put_state_row(tx, scope, blob, &data)
@@ -1126,34 +1265,6 @@ fn put_state_row(tx: &Transaction<'_>, scope: &Scope, blob: &StateBlob, data: &s
     )
     .map_err(|err| sql("writing a state blob", &err))?;
     Ok(())
-}
-
-/// Ensures a lifecycle-owned state slot is never replaced across a schema
-/// boundary. The query and subsequent write run in the caller's transaction.
-fn ensure_lifecycle_state_schema(
-    tx: &Transaction<'_>,
-    scope: &Scope,
-    replacement: &StateBlob,
-) -> Result<()> {
-    let (kind, owner, name) = scope_key(scope);
-    let existing: Option<(String, i64)> = tx
-        .query_row(
-            "SELECT kind, version FROM state
-             WHERE scope = ?1 AND owner = ?2 AND name = ?3",
-            rusqlite::params![kind, owner, name],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|err| sql("reading a lifecycle state schema", &err))?;
-    let Some((kind, raw_version)) = existing else {
-        return Ok(());
-    };
-    let version = u32::try_from(raw_version).map_err(|_| {
-        Error::Storage(format!(
-            "sqlite: lifecycle state version {raw_version} does not fit in u32"
-        ))
-    })?;
-    StateBlob::new(kind, version, serde_json::Value::Null).ensure_schema_compatible(replacement)
 }
 
 fn outbox_phase_text(phase: OutboxPhase) -> &'static str {
@@ -1199,13 +1310,157 @@ fn outbox_record(tx: &Transaction<'_>, key: OutboxKey) -> Result<Option<OutboxRe
     let Some((phase, terminal, intent, completed_effects)) = row else {
         return Ok(None);
     };
-    Ok(Some(OutboxRecord {
+    Ok(Some(decode_outbox_record(
         key,
-        phase: outbox_phase_from_text(&phase)?,
-        terminal: from_json("a finalization terminal outcome", &terminal)?,
-        intent: from_json("a finalization intent", &intent)?,
-        completed_effects: from_json("completed finalization effects", &completed_effects)?,
-    }))
+        &phase,
+        &terminal,
+        &intent,
+        &completed_effects,
+    )?))
+}
+
+fn decode_outbox_record(
+    key: OutboxKey,
+    phase: &str,
+    terminal: &str,
+    intent: &str,
+    completed_effects: &str,
+) -> Result<OutboxRecord> {
+    Ok(OutboxRecord {
+        key,
+        phase: outbox_phase_from_text(phase)?,
+        terminal: from_json("a finalization terminal outcome", terminal)?,
+        intent: from_json("a finalization intent", intent)?,
+        completed_effects: from_json("completed finalization effects", completed_effects)?,
+    })
+}
+
+/// Reads all requested state rows with one bounded set query per chunk.
+fn snapshot_states(
+    tx: &Transaction<'_>,
+    scopes: impl IntoIterator<Item = Scope>,
+    mut observe: impl FnMut(SnapshotStatement),
+) -> Result<BTreeMap<Scope, StateBlob>> {
+    let requested = scopes
+        .into_iter()
+        .map(|scope| {
+            let (kind, owner, name) = scope_key(&scope);
+            let name = name.to_owned();
+            (scope, kind, owner, name)
+        })
+        .collect::<Vec<_>>();
+    let requested_by_key = requested
+        .iter()
+        .map(|(scope, kind, owner, name)| {
+            (((*kind).to_owned(), *owner, name.clone()), scope.clone())
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let mut states = BTreeMap::new();
+    for chunk in requested.chunks(SNAPSHOT_STATE_SCOPES_PER_QUERY) {
+        let placeholders = (0..chunk.len())
+            .map(|_| "(?, ?, ?)")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT scope, owner, name, kind, version, data FROM state
+             WHERE (scope, owner, name) IN ({placeholders})
+             ORDER BY scope ASC, owner ASC, name ASC"
+        );
+        let bindings = chunk
+            .iter()
+            .flat_map(|(_, kind, owner, name)| {
+                [
+                    rusqlite::types::Value::Text((*kind).to_owned()),
+                    rusqlite::types::Value::Integer(*owner),
+                    rusqlite::types::Value::Text(name.clone()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut statement = tx
+            .prepare(&query)
+            .map_err(|err| sql("preparing snapshot state batch", &err))?;
+        observe(SnapshotStatement::StateBatch {
+            scope_count: chunk.len(),
+            bind_count: bindings.len(),
+        });
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(bindings), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|err| sql("reading snapshot state batch", &err))?;
+
+        for row in rows {
+            let (scope_kind, owner, name, kind, raw_version, data) =
+                row.map_err(|err| sql("reading a snapshot state row", &err))?;
+            let scope = requested_by_key
+                .get(&(scope_kind.clone(), owner, name.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Storage(format!(
+                        "sqlite: snapshot state row {scope_kind}:{owner}:{name} was not requested"
+                    ))
+                })?;
+            let version = u32::try_from(raw_version).map_err(|_| {
+                Error::Storage(format!(
+                    "sqlite: snapshot state version {raw_version} is not a u32"
+                ))
+            })?;
+            states.insert(
+                scope,
+                StateBlob::new(kind, version, from_json("snapshot state", &data)?),
+            );
+        }
+    }
+    Ok(states)
+}
+
+/// Reads every outbox payload for one study in one deterministic joined query.
+fn snapshot_outboxes(
+    tx: &Transaction<'_>,
+    study: StudyId,
+    mut observe: impl FnMut(SnapshotStatement),
+) -> Result<Vec<OutboxRecord>> {
+    let mut statement = tx
+        .prepare(
+            "SELECT o.trial, o.worker, o.epoch, o.phase, o.terminal,
+                    o.intent, o.completed_effects
+             FROM outbox AS o
+             JOIN trial AS t ON t.id = o.trial
+             WHERE t.study = ?1
+             ORDER BY o.trial ASC, o.worker ASC, o.epoch ASC",
+        )
+        .map_err(|err| sql("preparing snapshot outbox payload", &err))?;
+    observe(SnapshotStatement::OutboxPayload);
+    let rows = statement
+        .query_map([to_i64(study.get())], |row| {
+            Ok((
+                OutboxKey::new(
+                    TrialId::new(to_u64(row.get::<_, i64>(0)?)),
+                    WorkerId::new(to_u64(row.get::<_, i64>(1)?)),
+                    to_u64(row.get::<_, i64>(2)?),
+                ),
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(|err| sql("reading snapshot outbox payload", &err))?;
+
+    rows.map(|row| {
+        let (key, phase, terminal, intent, completed_effects) =
+            row.map_err(|err| sql("reading a snapshot outbox row", &err))?;
+        decode_outbox_record(key, &phase, &terminal, &intent, &completed_effects)
+    })
+    .collect()
 }
 
 fn outbox_payload(record: &OutboxRecord) -> Result<(String, String, String)> {
@@ -1287,61 +1542,6 @@ fn missing_outbox(tx: &Transaction<'_>, key: OutboxKey) -> Result<Error> {
     } else {
         no_trial(key.trial_id())
     })
-}
-
-fn validate_effect_intent(
-    tx: &Transaction<'_>,
-    source: TrialId,
-    effect: &OutboxEffectIntent,
-) -> Result<()> {
-    let source_trial = trial_state_row(tx, source)?;
-    match &effect.effect {
-        OutboxEffect::Resume { trial } => {
-            let target = trial_state_row(tx, *trial)?;
-            if target.study != source_trial.study {
-                return Err(Error::Conflict(format!(
-                    "resume effect {} crosses studies",
-                    effect.id
-                )));
-            }
-            if !matches!(target.state, TrialState::Paused | TrialState::Running) {
-                return Err(Error::Conflict(format!(
-                    "resume effect {} targets {:?}, not a paused trial",
-                    effect.id, target.state
-                )));
-            }
-        }
-        OutboxEffect::CreateReplacement(replacement) => {
-            if replacement
-                .retry_of
-                .is_some_and(|retry_of| retry_of != source)
-            {
-                return Err(Error::Conflict(format!(
-                    "replacement effect {} does not retry its terminal source",
-                    effect.id
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_finalization_intent(
-    tx: &Transaction<'_>,
-    source: TrialId,
-    intent: &FinalizationIntent,
-) -> Result<()> {
-    let mut ids = BTreeSet::new();
-    for effect in &intent.effects {
-        if !ids.insert(effect.id) {
-            return Err(Error::Conflict(format!(
-                "outbox effect id {} is duplicated",
-                effect.id
-            )));
-        }
-        validate_effect_intent(tx, source, effect)?;
-    }
-    Ok(())
 }
 
 fn find_effect(record: &OutboxRecord, key: OutboxEffectKey) -> Result<&OutboxEffectIntent> {
@@ -1579,6 +1779,69 @@ fn insert_study(tx: &Transaction<'_>, cfg: &StudyConfig) -> Result<StudyId> {
     )
     .map_err(|err| sql("creating a study", &err))?;
     Ok(StudyId::new(to_u64(tx.last_insert_rowid())))
+}
+
+/// Reads the complete `SQLite`-backed storage snapshot inside one transaction.
+fn read_snapshot_tx<F>(
+    tx: &Transaction<'_>,
+    request: &SnapshotRequest,
+    mut observe: F,
+) -> Result<StorageSnapshot>
+where
+    F: FnMut(SnapshotStatement),
+{
+    let head: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM study WHERE id = ?1",
+            [to_i64(request.study().get())],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| sql("reading a study head for a snapshot", &err))?;
+    let head = to_u64(head.ok_or_else(|| no_study(request.study()))?);
+    let deltas = read::load_deltas(tx, request.study(), request.cursor())?;
+    let cursor = Cursor::new(head.max(request.cursor().get()));
+
+    let mut scopes = request.concrete_scopes(&deltas);
+    let named_prefixes = request.named_prefixes().collect::<Vec<_>>();
+    if !named_prefixes.is_empty() {
+        let names = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT name FROM state
+                     WHERE scope = 'named' AND owner = ?1
+                     ORDER BY name ASC",
+                )
+                .map_err(|err| sql("preparing named snapshot state enumeration", &err))?;
+            statement
+                .query_map([to_i64(request.study().get())], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| sql("enumerating named snapshot state", &err))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| sql("reading named snapshot state", &err))?
+        };
+        for name in names {
+            if named_prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                scopes.insert(Scope::Named(request.study(), name));
+            }
+        }
+    }
+
+    let states = snapshot_states(tx, scopes, &mut observe)?;
+    let outboxes = if request.includes_outbox() {
+        snapshot_outboxes(tx, request.study(), &mut observe)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(StorageSnapshot::new(
+        deltas,
+        cursor,
+        states,
+        outboxes,
+        SnapshotConsistency::Atomic,
+    ))
 }
 
 impl Storage for SqliteStorage {
@@ -1930,6 +2193,14 @@ impl Storage for SqliteStorage {
         })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the snapshot query assembles one backend-local read model"
+    )]
+    fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
+        self.read(|tx| read_snapshot_tx(tx, request, |_| {}))
+    }
+
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.read(|tx| {
             let head: Option<i64> = tx
@@ -1979,6 +2250,20 @@ impl Storage for SqliteStorage {
 
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.read(|tx| read::load_trial(tx, trial))
+    }
+}
+
+#[cfg(test)]
+impl SqliteStorage {
+    fn read_snapshot_with_probe(
+        &self,
+        request: &SnapshotRequest,
+    ) -> Result<(StorageSnapshot, SnapshotQueryProbe)> {
+        let mut probe = SnapshotQueryProbe::default();
+        let snapshot = self.read(|tx| {
+            read_snapshot_tx(tx, request, |statement| probe.statements.push(statement))
+        })?;
+        Ok((snapshot, probe))
     }
 }
 
@@ -2129,31 +2414,29 @@ impl TrialLifecycleStorage for SqliteStorage {
         };
         self.write(|tx| {
             let current = trial_state_row(tx, trial)?;
-            let lifecycle = lifecycle_entry(tx, trial, "claim")?;
             let expected = match request.target {
                 ClaimTarget::Reservation(_) => TrialState::Waiting,
                 ClaimTarget::Paused(_) => TrialState::Paused,
             };
-            if current.state != expected || lifecycle.owner.is_some() {
-                return Err(Error::LeaseLost);
-            }
-
-            validate_param_batch(tx, current.study, &request.params)?;
-            if let Some((scope, _)) = &request.state
-                && !scope_belongs_to_trial(scope, current.study, trial)
-            {
-                return Err(Error::Conflict(format!(
-                    "claim state scope does not belong to {trial}"
-                )));
-            }
-            let next_epoch = lifecycle
-                .epoch
-                .checked_add(1)
-                .ok_or_else(|| overflow("lease epoch"))?;
-            let next_heartbeat_seq = lifecycle
-                .heartbeat_seq
-                .checked_add(1)
-                .ok_or_else(|| overflow("heartbeat sequence"))?;
+            let states = if let Some((scope, _)) = request.state.as_ref() {
+                lifecycle_states(tx, [scope.clone()])?
+            } else {
+                BTreeMap::new()
+            };
+            let seen = lifecycle_seen(tx, current.study)?;
+            let (next_epoch, next_heartbeat_seq) = {
+                let facts = lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
+                let plan = plan_lifecycle(&facts, LifecycleRequest::Claim(&request))?;
+                let LifecyclePlan::Claim {
+                    epoch,
+                    heartbeat_seq,
+                    ..
+                } = plan
+                else {
+                    return Err(Error::Storage("claim planner returned wrong plan".into()));
+                };
+                (epoch, heartbeat_seq)
+            };
             let state_data = request
                 .state
                 .as_ref()
@@ -2162,7 +2445,6 @@ impl TrialLifecycleStorage for SqliteStorage {
 
             put_param_batch(tx, current.study, trial, &request.params)?;
             if let Some((scope, blob)) = &request.state {
-                ensure_lifecycle_state_schema(tx, scope, blob)?;
                 put_state_row(
                     tx,
                     scope,
@@ -2284,6 +2566,10 @@ impl TrialLifecycleStorage for SqliteStorage {
         })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one transaction owns stale-failure planning and application"
+    )]
     fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
         // `now_millis` and `grace_millis` are caller proof metadata. The
         // canonical sweeper proves that this complete observation stayed
@@ -2294,39 +2580,54 @@ impl TrialLifecycleStorage for SqliteStorage {
             observation,
             reason,
             intent,
+            now_millis,
+            grace_millis,
             ..
         } = request;
         let trial = observation.trial_id();
         let finished_at = self.options.clock.now_millis();
         self.write(|tx| {
             let current = trial_state_row(tx, trial)?;
-            let lifecycle = lifecycle_entry(tx, trial, "fail_stale")?;
-            let matches = current.state == observation.state()
-                && lifecycle.owner == observation.owner()
-                && lifecycle.epoch == observation.epoch()
-                && current.heartbeat_millis == observation.heartbeat_millis()
-                && lifecycle.heartbeat_seq == observation.heartbeat_seq();
-            if !matches {
-                return Ok(false);
+            let targets = lifecycle_effect_targets(tx, &intent.effects)?;
+            let mut scopes = Vec::new();
+            if intent.sampler_state.is_some() {
+                scopes.push(Scope::Sampler(current.study));
             }
-            let Some(heartbeat) = current.heartbeat_millis else {
-                return Ok(false);
+            if intent.scheduler_state.is_some() {
+                scopes.push(Scope::Scheduler(current.study));
+            }
+            let states = lifecycle_states(tx, scopes)?;
+            let seen = lifecycle_seen(tx, current.study)?;
+            let existing_key = observation
+                .owner()
+                .map(|owner| OutboxKey::new(trial, owner, observation.epoch()));
+            let existing_outbox = existing_key
+                .map(|key| outbox_record(tx, key))
+                .transpose()?
+                .flatten();
+            let stale_request =
+                FailStaleRequest::new(observation, now_millis, grace_millis, reason.clone())
+                    .with_intent(intent.clone());
+            let plan = {
+                let facts = lifecycle_facts(
+                    tx,
+                    trial,
+                    &seen,
+                    &states,
+                    existing_outbox.as_ref(),
+                    &targets,
+                )?;
+                plan_lifecycle(&facts, LifecycleRequest::FailStale(&stale_request))?
             };
-            if current.state != TrialState::Running || lifecycle.owner.is_none() {
-                return Ok(false);
-            }
-            let owner = lifecycle.owner.ok_or_else(|| {
-                Error::Storage("sqlite: running lifecycle trial has no owner".into())
-            })?;
-            let key = OutboxKey::new(trial, owner, observation.epoch());
-            if outbox_record(tx, key)?.is_some() {
-                return Err(Error::Conflict(format!(
-                    "stale-failure outbox {trial}:{}:{} already exists",
-                    key.worker(),
-                    key.epoch()
-                )));
-            }
-            validate_finalization_intent(tx, trial, &intent)?;
+            let key = match plan {
+                LifecyclePlan::StaleRaceLost => return Ok(false),
+                LifecyclePlan::StaleWon { key } => key,
+                _ => return Err(Error::Storage("stale planner returned wrong plan".into())),
+            };
+            let heartbeat = observation
+                .heartbeat_millis()
+                .ok_or_else(|| Error::Storage("sqlite: stale failure has no heartbeat".into()))?;
+            let owner = key.worker();
             let changed = tx
                 .execute(
                     "UPDATE trial SET state = 'failed', error = ?1,
@@ -2392,42 +2693,66 @@ impl TrialLifecycleStorage for SqliteStorage {
     )]
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
         self.write(|tx| {
-            if !token_matches(tx, request.token)? {
-                return Err(Error::LeaseLost);
-            }
             let trial = request.token.trial_id();
             let current = trial_state_row(tx, trial)?;
-            let _ = lifecycle_entry(tx, trial, "fenced mutation")?;
+            let scopes = match &request.mutation {
+                FencedMutation::PutState { scope, .. }
+                | FencedMutation::PutConstraints { scope, .. } => vec![scope.clone()],
+                FencedMutation::PauseWithState {
+                    sampler_state,
+                    scheduler_state,
+                } => {
+                    let mut scopes = Vec::new();
+                    if sampler_state.is_some() {
+                        scopes.push(Scope::Sampler(current.study));
+                    }
+                    if scheduler_state.is_some() {
+                        scopes.push(Scope::Scheduler(current.study));
+                    }
+                    scopes
+                }
+                FencedMutation::WriteParams(_)
+                | FencedMutation::Report { .. }
+                | FencedMutation::SetUserAttr { .. }
+                | FencedMutation::Pause => Vec::new(),
+            };
+            let states = lifecycle_states(tx, scopes)?;
+            let seen = lifecycle_seen(tx, current.study)?;
+            let (planned_pause, planned_constraint_arity) = {
+                let facts = lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
+                let plan = plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
+                let LifecyclePlan::Fenced {
+                    pause,
+                    constraint_arity,
+                } = plan
+                else {
+                    return Err(Error::Storage("fenced planner returned wrong plan".into()));
+                };
+                (pause, constraint_arity)
+            };
 
-            match request.mutation {
+            let applied_pause = match request.mutation {
                 FencedMutation::WriteParams(batch) => {
-                    validate_param_batch(tx, current.study, &batch)?;
                     put_param_batch(tx, current.study, trial, &batch)?;
+                    false
                 }
                 FencedMutation::Report { step, values } => {
                     put_report(tx, trial, step, &values)?;
+                    false
                 }
                 FencedMutation::SetUserAttr { key, value } => {
-                    validate_user_attr_key(&key)?;
                     put_trial_user_attr(tx, trial, &key, value)?;
+                    false
                 }
                 FencedMutation::PutState { scope, blob } => {
-                    if !scope_belongs_to_trial(&scope, current.study, trial) {
-                        return Err(Error::Conflict(format!(
-                            "fenced state scope does not belong to {trial}"
-                        )));
-                    }
-                    if is_constraint_scope(&scope, current.study, trial) {
-                        return Err(Error::Conflict(
-                            "constraint state requires an exact-arity mutation".into(),
-                        ));
-                    }
-                    ensure_lifecycle_state_schema(tx, &scope, &blob)?;
                     let data = to_json("a lifecycle state blob", &blob.data)?;
                     put_state_row(tx, &scope, &blob, &data)?;
+                    false
                 }
                 FencedMutation::PutConstraints { scope, blob, arity } => {
-                    put_constraints(tx, current.study, trial, &scope, &blob, arity)?;
+                    debug_assert_eq!(planned_constraint_arity, Some(arity));
+                    put_constraints(tx, current.study, &scope, &blob, arity)?;
+                    false
                 }
                 FencedMutation::Pause => {
                     let changed = tx
@@ -2462,6 +2787,7 @@ impl TrialLifecycleStorage for SqliteStorage {
                     if metadata_changed == 0 {
                         return Err(Error::LeaseLost);
                     }
+                    true
                 }
                 FencedMutation::PauseWithState {
                     sampler_state,
@@ -2507,8 +2833,10 @@ impl TrialLifecycleStorage for SqliteStorage {
                     if metadata_changed == 0 {
                         return Err(Error::LeaseLost);
                     }
+                    true
                 }
-            }
+            };
+            debug_assert_eq!(planned_pause, applied_pause);
 
             let lock = TrialLock {
                 study: current.study,
@@ -2533,29 +2861,36 @@ impl TrialLifecycleStorage for SqliteStorage {
         intent: FinalizationIntent,
     ) -> Result<OutboxKey> {
         self.write(|tx| {
-            if !token_matches(tx, request.token)? {
-                return Err(Error::LeaseLost);
-            }
             let trial = request.token.trial_id();
             let current = trial_state_row(tx, trial)?;
-            let row = study_row(tx, current.study)?;
-            if let TerminalOutcome::Complete(values) = &request.outcome
-                && values.len() != row.objectives
-            {
-                return Err(Error::Conflict(format!(
-                    "terminal complete: study declares {} objective(s), got {}",
-                    row.objectives,
-                    values.len()
-                )));
-            }
-            validate_finalization_intent(tx, trial, &intent)?;
             let key = OutboxKey::from_token(request.token);
-            if outbox_record(tx, key)?.is_some() {
-                return Err(Error::Conflict(format!(
-                    "outbox {trial}:{}:{} already exists",
-                    key.worker(),
-                    key.epoch()
-                )));
+            let existing_outbox = outbox_record(tx, key)?;
+            let targets = lifecycle_effect_targets(tx, &intent.effects)?;
+            let mut scopes = Vec::new();
+            if intent.sampler_state.is_some() {
+                scopes.push(Scope::Sampler(current.study));
+            }
+            if intent.scheduler_state.is_some() {
+                scopes.push(Scope::Scheduler(current.study));
+            }
+            let states = lifecycle_states(tx, scopes)?;
+            let seen = lifecycle_seen(tx, current.study)?;
+            {
+                let facts = lifecycle_facts(
+                    tx,
+                    trial,
+                    &seen,
+                    &states,
+                    existing_outbox.as_ref(),
+                    &targets,
+                )?;
+                let _ = plan_lifecycle(
+                    &facts,
+                    LifecycleRequest::Terminal {
+                        request: &request,
+                        intent: &intent,
+                    },
+                )?;
             }
             if let TerminalOutcome::Complete(values) = &request.outcome {
                 put_values(tx, trial, values)?;
@@ -2660,58 +2995,39 @@ impl TrialLifecycleStorage for SqliteStorage {
     )]
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
         self.write(|tx| {
-            let Some(mut record) = outbox_record(tx, request.key)? else {
+            let Some(record) = outbox_record(tx, request.key)? else {
                 return Err(missing_outbox(tx, request.key)?);
             };
-
-            if record.phase.is_done() || record.phase > request.phase {
+            let trial = trial_state_row(tx, request.key.trial_id())?;
+            let mut scopes = Vec::new();
+            if request.sampler_state.is_some() {
+                scopes.push(Scope::Sampler(trial.study));
+            }
+            if request.scheduler_state.is_some() {
+                scopes.push(Scope::Scheduler(trial.study));
+            }
+            let states = lifecycle_states(tx, scopes)?;
+            let targets = lifecycle_effect_targets(tx, &request.effects)?;
+            let seen = lifecycle_seen(tx, trial.study)?;
+            let (phase, changed) = {
+                let facts = lifecycle_facts(
+                    tx,
+                    request.key.trial_id(),
+                    &seen,
+                    &states,
+                    Some(&record),
+                    &targets,
+                )?;
+                let plan = plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&request))?;
+                let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
+                    return Err(Error::Storage("outbox planner returned wrong plan".into()));
+                };
+                (phase, changed)
+            };
+            if !changed {
                 return Ok(record.phase);
             }
-            if record.phase < request.phase {
-                return Err(Error::Conflict(format!(
-                    "outbox {}:{}:{} cannot skip {:?} from {:?}",
-                    request.key.trial_id(),
-                    request.key.worker(),
-                    request.key.epoch(),
-                    request.phase,
-                    record.phase
-                )));
-            }
-
-            let mut existing_ids = record
-                .intent
-                .effects
-                .iter()
-                .map(OutboxEffectIntent::id)
-                .collect::<BTreeSet<_>>();
-            let mut new_effects = Vec::new();
-            for effect in &request.effects {
-                if existing_ids.contains(&effect.id) {
-                    let existing = record
-                        .intent
-                        .effects
-                        .iter()
-                        .find(|candidate| candidate.id == effect.id)
-                        .ok_or_else(|| {
-                            Error::Conflict(format!(
-                                "outbox effect {} is not recoverable",
-                                effect.id
-                            ))
-                        })?;
-                    if existing != effect {
-                        return Err(Error::Conflict(format!(
-                            "outbox effect {} differs on replay",
-                            effect.id
-                        )));
-                    }
-                } else {
-                    validate_effect_intent(tx, request.key.trial_id(), effect)?;
-                    existing_ids.insert(effect.id);
-                    new_effects.push(effect.clone());
-                }
-            }
-
-            let trial = trial_state_row(tx, request.key.trial_id())?;
+            let mut record = record;
             if let Some(state) = &request.sampler_state {
                 let data = to_json("a finalization sampler state", &state.data)?;
                 put_state_row(tx, &Scope::Sampler(trial.study), state, &data)?;
@@ -2722,23 +3038,17 @@ impl TrialLifecycleStorage for SqliteStorage {
                 put_state_row(tx, &Scope::Scheduler(trial.study), state, &data)?;
                 record.intent.scheduler_state = Some(state.clone());
             }
-            record.intent.effects.extend(new_effects);
-
-            let next = record
-                .phase
-                .next()
-                .ok_or_else(|| Error::Conflict("a done outbox cannot be advanced".into()))?;
-            if record.phase == OutboxPhase::Effects
-                && !record
+            for effect in &request.effects {
+                if !record
                     .intent
                     .effects
                     .iter()
-                    .all(|effect| record.completed_effects.contains(&effect.key(record.key)))
-            {
-                update_outbox(tx, &record)?;
-                return Ok(record.phase);
+                    .any(|candidate| candidate.id == effect.id)
+                {
+                    record.intent.effects.push(effect.clone());
+                }
             }
-            record.phase = next;
+            record.phase = phase;
             update_outbox(tx, &record)?;
             Ok(record.phase)
         })
@@ -2812,6 +3122,10 @@ impl TrialLifecycleStorage for SqliteStorage {
         })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one transaction owns replacement planning and application"
+    )]
     fn create_replacement(&self, effect_key: OutboxEffectKey) -> Result<ReplacementOutcome> {
         let now = self.options.clock.now_millis();
         self.write(|tx| {
@@ -2838,16 +3152,46 @@ impl TrialLifecycleStorage for SqliteStorage {
                     TrialReservation::from_parts(TrialId::new(to_u64(trial))),
                 ));
             }
+            let source = trial_state_row(tx, effect_key.outbox().trial_id())?;
+            let next_scope = replacement_scope(source.study, TrialId::new(next_trial_id(tx)?));
+            let states = lifecycle_states(tx, [next_scope])?;
+            let targets = lifecycle_effect_targets(tx, &record.intent.effects)?;
+            let seen = lifecycle_seen(tx, source.study)?;
+            let plan = {
+                let facts = lifecycle_facts(
+                    tx,
+                    effect_key.outbox().trial_id(),
+                    &seen,
+                    &states,
+                    Some(&record),
+                    &targets,
+                )?;
+                plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
+            };
+            let (planned_trial, planned_number, planned_metadata) = match plan {
+                LifecyclePlan::ReplacementExhausted => return Ok(ReplacementOutcome::Exhausted),
+                LifecyclePlan::CreateReplacement {
+                    trial,
+                    number,
+                    metadata,
+                } => (trial, number, metadata),
+                _ => {
+                    return Err(Error::Storage(
+                        "replacement planner returned wrong plan".into(),
+                    ));
+                }
+            };
             let OutboxEffect::CreateReplacement(replacement) = effect.effect else {
-                return Err(Error::Conflict(
-                    "outbox effect is not replacement creation".into(),
+                return Err(Error::Storage(
+                    "replacement planner accepted a non-replacement effect".into(),
                 ));
             };
-            let source = trial_state_row(tx, effect_key.outbox().trial_id())?;
-            let metadata = serde_json::json!({
-                "attempt": replacement.attempt,
-                "retry_of": replacement.retry_of,
-            });
+            let replacement_state = planned_metadata;
+            if study_row(tx, source.study)?.next_number != planned_number {
+                return Err(Error::Storage(
+                    "sqlite: replacement number disagrees with lifecycle plan".into(),
+                ));
+            }
             let outcome = reserve_lifecycle_trial_tx(
                 tx,
                 source.study,
@@ -2859,10 +3203,12 @@ impl TrialLifecycleStorage for SqliteStorage {
             let ReservationOutcome::Created(reservation) = outcome else {
                 return Ok(ReplacementOutcome::Exhausted);
             };
-            let replacement_state =
-                StateBlob::new(REPLACEMENT_BLOB_KIND, REPLACEMENT_BLOB_VERSION, metadata);
+            if reservation.trial_id() != planned_trial {
+                return Err(Error::Storage(
+                    "sqlite: replacement identity disagrees with lifecycle plan".into(),
+                ));
+            }
             let replacement_scope = replacement_scope(source.study, reservation.trial_id());
-            ensure_lifecycle_state_schema(tx, &replacement_scope, &replacement_state)?;
             let data = to_json("replacement metadata", &replacement_state.data)?;
             put_state_row(tx, &replacement_scope, &replacement_state, &data)?;
             tx.execute(
@@ -2889,27 +3235,11 @@ impl TrialLifecycleStorage for SqliteStorage {
     fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
         self.write(|tx| {
             let current = trial_state_row(tx, request.trial)?;
-            if !current.state.is_finished() {
-                return Err(Error::Conflict(format!(
-                    "finalized state requires a terminal trial, got {:?}",
-                    current.state
-                )));
-            }
-            if lifecycle_row(tx, request.trial)?.is_none() {
-                return Err(unsupported("put_finalized_state"));
-            }
-            if !scope_belongs_to_trial(&request.scope, current.study, request.trial) {
-                return Err(Error::Conflict(format!(
-                    "finalized state scope does not belong to {}",
-                    request.trial
-                )));
-            }
-            if is_constraint_scope(&request.scope, current.study, request.trial) {
-                return Err(Error::Conflict(
-                    "constraint state requires an exact-arity mutation".into(),
-                ));
-            }
-            ensure_lifecycle_state_schema(tx, &request.scope, &request.blob)?;
+            let states = lifecycle_states(tx, [request.scope.clone()])?;
+            let seen = lifecycle_seen(tx, current.study)?;
+            let facts = lifecycle_facts(tx, request.trial, &seen, &states, None, &[])?;
+            let plan = plan_lifecycle(&facts, LifecycleRequest::FinalizedState(&request))?;
+            debug_assert!(matches!(plan, LifecyclePlan::FinalizedState));
             let data = to_json("a finalized state blob", &request.blob.data)?;
             put_state_row(tx, &request.scope, &request.blob, &data)
         })

@@ -1,5 +1,6 @@
-//! `pystub` — `crates/atune_py/atune.pyi`, composed from the live module and an
-//! explicit annotation table.
+//! `pystub` — the three Python package stubs under
+//! `crates/atune_py/python/atune`, composed from the live module and an explicit
+//! annotation table.
 //!
 //! # Why a generator and not a hand-written stub
 //!
@@ -29,17 +30,14 @@
 //! *also* an error, so a removed binding cannot leave a stale annotation behind
 //! to be silently reused by the next binding of the same name.
 //!
-//! # What this file can and cannot cover
+//! # Three owned files
 //!
-//! `atune.pyi` is shipped by maturin as `atune/__init__.pyi` — the stub of the
-//! `atune` **package** (measured: maturin's pure-Rust layout writes
-//! `atune/__init__.py`, `atune/__init__.pyi`, `atune/py.typed` and
-//! `atune/atune.abi3.so`). A package stub describes a submodule with a *sibling
-//! file*, `atune/samplers.pyi`, and maturin auto-includes exactly one stub, so
-//! there is no way to ship one without a packaging change this slice does not
-//! own. The submodules' annotations are therefore held in the table and
-//! validated on every run, but rendered here only as their names — see the
-//! banner the generator writes into the file.
+//! Maturin's mixed-package layout copies the Python source tree into the wheel,
+//! so each live module has its own generated sibling stub:
+//! `__init__.pyi`, `samplers.pyi`, and `schedulers.pyi`. The same live-module
+//! introspection and table coverage pass feeds all three files. Keeping the
+//! files as separate `GeneratedDoc` entries makes every path visible to the
+//! `generate-all` registry and lets drift fail closed per file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -56,7 +54,7 @@ const GENERATOR: &str = "pystub";
 /// The annotation table, relative to the repository root.
 const TABLE: &str = "crates/atune_dev/pystub_types.toml";
 
-/// The three modules the stub covers, parent first.
+/// The three modules the stubs cover, parent first.
 const MODULES: [&str; 3] = ["atune", "atune.samplers", "atune.schedulers"];
 
 /// Attributes every `#[pyclass]` carries that the stub does not restate.
@@ -98,17 +96,76 @@ const SKIPPED_DUNDERS: [&str; 13] = [
     "__ge__",
 ];
 
-/// The Python type stub.
-#[derive(Debug)]
-pub struct PythonStub;
+/// Which package module a generated stub describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StubModule {
+    /// The package's `__init__.pyi`.
+    Init,
+    /// The `atune.samplers` sibling stub.
+    Samplers,
+    /// The `atune.schedulers` sibling stub.
+    Schedulers,
+}
+
+impl StubModule {
+    /// The live module's dotted import path.
+    const fn dotted(self) -> &'static str {
+        match self {
+            Self::Init => "atune",
+            Self::Samplers => "atune.samplers",
+            Self::Schedulers => "atune.schedulers",
+        }
+    }
+
+    /// The generated file path relative to the repository root.
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Init => "crates/atune_py/python/atune/__init__.pyi",
+            Self::Samplers => "crates/atune_py/python/atune/samplers.pyi",
+            Self::Schedulers => "crates/atune_py/python/atune/schedulers.pyi",
+        }
+    }
+
+    /// A unique diagnostic label for this generated file.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Init => "pystub-init",
+            Self::Samplers => "pystub-samplers",
+            Self::Schedulers => "pystub-schedulers",
+        }
+    }
+}
+
+/// One generated Python package stub.
+#[derive(Debug, Clone, Copy)]
+pub struct PythonStub {
+    module: StubModule,
+}
+
+impl PythonStub {
+    /// The package's generated `__init__.pyi`.
+    pub const INIT: Self = Self {
+        module: StubModule::Init,
+    };
+
+    /// The generated `atune.samplers` sibling stub.
+    pub const SAMPLERS: Self = Self {
+        module: StubModule::Samplers,
+    };
+
+    /// The generated `atune.schedulers` sibling stub.
+    pub const SCHEDULERS: Self = Self {
+        module: StubModule::Schedulers,
+    };
+}
 
 impl GeneratedDoc for PythonStub {
     fn path(&self) -> &'static str {
-        "crates/atune_py/atune.pyi"
+        self.module.path()
     }
 
     fn label(&self) -> &'static str {
-        "pystub"
+        self.module.label()
     }
 
     fn framing(&self) -> Framing {
@@ -122,7 +179,7 @@ impl GeneratedDoc for PythonStub {
         let table = TypeTable::load()?;
         let surfaces = introspect()?;
         table.check_coverage(&surfaces)?;
-        render(&table, &surfaces)
+        render_module(&table, &surfaces, self.module.dotted())
     }
 }
 
@@ -133,12 +190,14 @@ impl GeneratedDoc for PythonStub {
 /// The annotations pyo3 cannot supply, read from [`TABLE`].
 #[derive(Debug, Default)]
 struct TypeTable {
-    /// Verbatim lines emitted at the top of the stub, in order.
+    /// Candidate import lines emitted at the top of each stub, in order. Names
+    /// unused by that module are removed before rendering so strict checkers do
+    /// not report imports needed only by a sibling stub.
     imports: Vec<String>,
-    /// Verbatim lines emitted after the imports (type variables, aliases).
+    /// Candidate lines emitted after the imports (type variables, aliases).
     prelude: Vec<String>,
-    /// Module members that are themselves modules, and the annotation to give
-    /// them.
+    /// Module members that are themselves modules, and the generated output path
+    /// that owns each sibling's annotations.
     submodules: BTreeMap<String, String>,
     /// Module-level constants (`atune.__version__`), keyed by dotted path.
     constants: BTreeMap<String, String>,
@@ -153,6 +212,15 @@ struct SymbolTypes {
     returns: String,
     /// One annotation per parameter, keyed by name.
     params: BTreeMap<String, String>,
+}
+
+/// Live names collected before checking the annotation table's coverage.
+#[derive(Debug, Default)]
+struct LiveCoverage {
+    required: BTreeSet<String>,
+    constants: BTreeSet<String>,
+    aliases: BTreeMap<String, String>,
+    types: BTreeSet<String>,
 }
 
 impl TypeTable {
@@ -249,10 +317,16 @@ impl TypeTable {
 
     /// Fails on a symbol with no entry, and on an entry with no symbol.
     fn check_coverage(&self, surfaces: &[ModuleSurface]) -> Result<()> {
-        let mut required: BTreeSet<String> = BTreeSet::new();
-        let mut constants: BTreeSet<String> = BTreeSet::new();
-        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-        let mut types: BTreeSet<String> = BTreeSet::new();
+        let live = self.collect_live_coverage(surfaces)?;
+        Self::check_alias_coverage(&live.aliases, &live.types)?;
+        self.check_symbol_coverage(&live.required)?;
+        self.check_constant_coverage(&live.constants)?;
+        self.check_submodule_coverage(surfaces)
+    }
+
+    /// Collects live names while preserving module and member traversal order.
+    fn collect_live_coverage(&self, surfaces: &[ModuleSurface]) -> Result<LiveCoverage> {
+        let mut live = LiveCoverage::default();
         for surface in surfaces {
             for member in &surface.members {
                 match &member.kind {
@@ -269,7 +343,7 @@ impl TypeTable {
                         if !self.constants.contains_key(&dotted) {
                             return Err(missing(&dotted, "constants"));
                         }
-                        constants.insert(dotted);
+                        live.constants.insert(dotted);
                     }
                     // An enum's members carry their own values, read off the live
                     // class, so there is nothing for the table to say about them:
@@ -277,25 +351,28 @@ impl TypeTable {
                     // own `_member_type_`. Nothing is required, and nothing is
                     // silently degraded to `Any` either.
                     MemberKind::Enum { .. } => {
-                        types.insert(format!("{}.{}", surface.dotted, member.name));
+                        live.types
+                            .insert(format!("{}.{}", surface.dotted, member.name));
                     }
                     // An alias has no callable/property annotations of its own,
                     // but it is still part of the live surface. Keep it in this
                     // coverage pass and verify its canonical target below rather
                     // than allowing alias exports to disappear unnoticed.
                     MemberKind::Alias { target } => {
-                        aliases.insert(
+                        live.aliases.insert(
                             format!("{}.{}", surface.dotted, member.name),
                             target.clone(),
                         );
                     }
                     MemberKind::Callable { .. } | MemberKind::Property => {
-                        required.insert(format!("{}.{}", surface.dotted, member.name));
+                        live.required
+                            .insert(format!("{}.{}", surface.dotted, member.name));
                     }
                     MemberKind::Class { members, .. } => {
-                        types.insert(format!("{}.{}", surface.dotted, member.name));
+                        live.types
+                            .insert(format!("{}.{}", surface.dotted, member.name));
                         for nested in members {
-                            required.insert(format!(
+                            live.required.insert(format!(
                                 "{}.{}.{}",
                                 surface.dotted, member.name, nested.name
                             ));
@@ -304,14 +381,27 @@ impl TypeTable {
                 }
             }
         }
+        Ok(live)
+    }
+
+    /// Verifies that aliases point to canonical live classes.
+    fn check_alias_coverage(
+        aliases: &BTreeMap<String, String>,
+        types: &BTreeSet<String>,
+    ) -> Result<()> {
         for (alias, target) in aliases {
-            if !types.contains(&target) {
+            if !types.contains(target) {
                 return Err(unclassifiable(format!(
                     "`{alias}` aliases `{target}`, but the target is not a canonical live class"
                 )));
             }
         }
-        for dotted in &required {
+        Ok(())
+    }
+
+    /// Verifies required symbols and rejects stale symbol annotations.
+    fn check_symbol_coverage(&self, required: &BTreeSet<String>) -> Result<()> {
+        for dotted in required {
             let Some(entry) = self.symbols.get(dotted) else {
                 return Err(missing(dotted, "symbols"));
             };
@@ -325,6 +415,11 @@ impl TypeTable {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Rejects stale module-level constant annotations.
+    fn check_constant_coverage(&self, constants: &BTreeSet<String>) -> Result<()> {
         for dotted in self.constants.keys() {
             if !constants.contains(dotted) {
                 return Err(unclassifiable(format!(
@@ -333,7 +428,12 @@ impl TypeTable {
                 )));
             }
         }
-        for name in self.submodules.keys() {
+        Ok(())
+    }
+
+    /// Verifies sibling module entries and their generated output mappings.
+    fn check_submodule_coverage(&self, surfaces: &[ModuleSurface]) -> Result<()> {
+        for (name, path) in &self.submodules {
             let known = surfaces.iter().any(|surface| {
                 surface.members.iter().any(|member| {
                     matches!(member.kind, MemberKind::Submodule) && &member.name == name
@@ -343,6 +443,21 @@ impl TypeTable {
                 return Err(unclassifiable(format!(
                     "`{name}` is in {TABLE}'s `[submodules]` but no module exports it; delete the \
                      entry"
+                )));
+            }
+            let expected = match name.as_str() {
+                "samplers" => StubModule::Samplers.path(),
+                "schedulers" => StubModule::Schedulers.path(),
+                _ => {
+                    return Err(unclassifiable(format!(
+                        "`{name}` is in {TABLE}'s `[submodules]` but has no known generated output; add an explicit output mapping"
+                    )));
+                }
+            };
+            if path != expected {
+                return Err(unclassifiable(format!(
+                    "`{name}` in {TABLE}'s `[submodules]` points to `{path}`, but its generated \
+                     output is `{expected}`"
                 )));
             }
         }
@@ -978,45 +1093,162 @@ fn docstring(value: &Bound<'_, PyAny>) -> Result<Option<String>> {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// Renders the whole stub.
+/// Collects the annotation text owned by one live module.
+fn annotation_source(table: &TypeTable, surface: &ModuleSurface) -> String {
+    let prefix = format!("{}.", surface.dotted);
+    let mut source = String::new();
+    for (dotted, types) in &table.symbols {
+        if dotted.starts_with(&prefix) {
+            source.push(' ');
+            source.push_str(&types.returns);
+            for annotation in types.params.values() {
+                source.push(' ');
+                source.push_str(annotation);
+            }
+        }
+    }
+    for member in &surface.members {
+        match &member.kind {
+            MemberKind::Enum { .. } => source.push_str(" Enum"),
+            MemberKind::Constant => {
+                let dotted = format!("{}.{}", surface.dotted, member.name);
+                if let Some(annotation) = table.constants.get(&dotted) {
+                    source.push(' ');
+                    source.push_str(annotation);
+                }
+            }
+            _ => {}
+        }
+    }
+    source
+}
+
+/// Whether identifier appears as a whole identifier in text.
+fn identifier_used(text: &str, identifier: &str) -> bool {
+    text.match_indices(identifier).any(|(start, _)| {
+        let before = start
+            .checked_sub(1)
+            .and_then(|index| text.as_bytes().get(index))
+            .copied();
+        let end = start + identifier.len();
+        let after = text.as_bytes().get(end).copied();
+        !before.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !after.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+/// Filters one candidate from-import line to names used by a module.
+fn filtered_import(line: &str, source: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let Some((module, names)) = line.split_once(" import ") else {
+        let module = line.strip_prefix("import ")?;
+        return identifier_used(source, module).then(|| line.to_owned());
+    };
+    let names: Vec<&str> = names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && identifier_used(source, name))
+        .collect();
+    (!names.is_empty()).then(|| format!("{module} import {}", names.join(", ")))
+}
+
+/// Renders only the candidate imports used by one module.
+fn module_imports(table: &TypeTable, surface: &ModuleSurface, prelude: &[String]) -> Vec<String> {
+    let mut source = annotation_source(table, surface);
+    for line in prelude {
+        source.push(' ');
+        source.push_str(line);
+    }
+
+    let mut imports = Vec::new();
+    let mut blank_pending = false;
+    for line in &table.imports {
+        if line.trim().is_empty() {
+            blank_pending = !imports.is_empty();
+            continue;
+        }
+        let Some(line) = filtered_import(line, &source) else {
+            continue;
+        };
+        if blank_pending {
+            imports.push(String::new());
+        }
+        imports.push(line);
+        blank_pending = false;
+    }
+    imports
+}
+
+/// Selects type aliases and variables referenced by one module's annotations.
+fn module_prelude(table: &TypeTable, surface: &ModuleSurface) -> Vec<String> {
+    let mut source = annotation_source(table, surface);
+    let mut prelude = Vec::new();
+    for line in &table.prelude {
+        let Some((name, _)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.split_once(':').map_or(name, |(name, _)| name).trim();
+        if identifier_used(&source, name) {
+            prelude.push(line.clone());
+            source.push(' ');
+            source.push_str(line);
+        }
+    }
+    prelude
+}
+
+/// Renders the package's root stub.
+#[cfg(test)]
 fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
-    let top = surfaces
-        .first()
-        .ok_or_else(|| unclassifiable("no module surfaces were read".to_owned()))?;
+    render_module(table, surfaces, "atune")
+}
+
+/// Renders one of the three generated package stubs.
+fn render_module(table: &TypeTable, surfaces: &[ModuleSurface], dotted: &str) -> Result<String> {
+    let surface = surfaces
+        .iter()
+        .find(|surface| surface.dotted == dotted)
+        .ok_or_else(|| unclassifiable(format!("no live module surface for `{dotted}`")))?;
+    let is_package = dotted == "atune";
 
     let mut out = String::new();
-    out.push_str(&banner(surfaces));
+    out.push_str(&banner(surface));
     // The module docstring must be the file's first *statement* or it is only a
     // stray string expression and `atune.__doc__` is not what it says. Comments
     // do not count as statements, so it goes between the banner and the
     // imports.
-    if let Some(doc) = &top.doc {
+    if let Some(doc) = &surface.doc {
         out.push_str(&docstring_block(doc, 0));
         out.push('\n');
     }
-    for line in &table.imports {
+    let prelude = module_prelude(table, surface);
+    let imports = module_imports(table, surface, &prelude);
+    for line in &imports {
         out.push_str(line);
         out.push('\n');
     }
-    if !table.imports.is_empty() {
+    if !imports.is_empty() {
         out.push('\n');
     }
-    for line in &table.prelude {
+    for line in &prelude {
         out.push_str(line);
         out.push('\n');
     }
-    if !table.prelude.is_empty() {
+    if !prelude.is_empty() {
         out.push('\n');
     }
 
-    // Classes first, then module-level functions, then the submodule
-    // attributes: a stub is read as a lookup table, and alphabetical order
-    // within each group keeps a one-symbol change to a one-line diff.
+    // Import sibling stubs before any annotation refers to them. A `.pyi` is
+    // not executed, but keeping names available in source order also makes the
+    // output valid to tools that inspect annotations as expressions.
     let mut classes: Vec<&Member> = Vec::new();
     let mut functions: Vec<&Member> = Vec::new();
     let mut submodules: Vec<&Member> = Vec::new();
     let mut constants: Vec<&Member> = Vec::new();
-    for member in &top.members {
+    for member in &surface.members {
         match member.kind {
             MemberKind::Class { .. } | MemberKind::Enum { .. } | MemberKind::Alias { .. } => {
                 classes.push(member);
@@ -1027,21 +1259,33 @@ fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
             MemberKind::Property => {
                 return Err(unclassifiable(format!(
                     "`{}.{}` is a module-level property, which this generator has no rule for",
-                    top.dotted, member.name
+                    surface.dotted, member.name
                 )));
             }
         }
     }
+    // Keep alphabetical order within each group so a one-symbol change remains
+    // a one-line diff.
     classes.sort_by(|left, right| left.name.cmp(&right.name));
     functions.sort_by(|left, right| left.name.cmp(&right.name));
     submodules.sort_by(|left, right| left.name.cmp(&right.name));
     constants.sort_by(|left, right| left.name.cmp(&right.name));
 
+    if is_package && !submodules.is_empty() {
+        for member in &submodules {
+            // A package stub imports sibling stubs so annotations such as
+            // `samplers.Sampler` resolve to the shipped typed module rather
+            // than degrading the runtime module to `ModuleType`.
+            let _ = writeln!(out, "from . import {0} as {0}", member.name);
+        }
+        out.push('\n');
+    }
+
     // Constants first: `__version__` is a name a reader looks up at the top of a
     // stub, and it is one line.
-    if !constants.is_empty() {
+    if is_package && !constants.is_empty() {
         for member in constants {
-            let dotted = format!("{}.{}", top.dotted, member.name);
+            let dotted = format!("{}.{}", surface.dotted, member.name);
             let annotation = table
                 .constants
                 .get(&dotted)
@@ -1051,62 +1295,31 @@ fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
         out.push('\n');
     }
     for member in classes {
-        out.push_str(&class_block(table, top.dotted, member)?);
+        out.push_str(&class_block(table, surface.dotted, member)?);
         out.push('\n');
     }
     for member in functions {
-        let dotted = format!("{}.{}", top.dotted, member.name);
+        let dotted = format!("{}.{}", surface.dotted, member.name);
         out.push_str(&callable_block(table, &dotted, member, 0)?);
-        out.push('\n');
-    }
-    if !submodules.is_empty() {
-        for member in submodules {
-            let annotation = table
-                .submodules
-                .get(&member.name)
-                .ok_or_else(|| missing(&format!("{}.{}", top.dotted, member.name), "submodules"))?;
-            let _ = writeln!(out, "{}: {annotation}", member.name);
-        }
         out.push('\n');
     }
     Ok(out)
 }
 
 /// The banner every generated stub opens with.
-///
-/// It is this mode's pragma: the sentence that stops someone hand-editing the
-/// file, plus the list of submodule symbols whose annotations the table holds
-/// and this file cannot yet carry — so `--mode check` covers them by name even
-/// though they are not rendered.
-fn banner(surfaces: &[ModuleSurface]) -> String {
-    let mut out = String::new();
-    out.push_str(
+fn banner(surface: &ModuleSurface) -> String {
+    format!(
         "# @generated by `cargo dev generate-all --mode write` — do not edit by hand.\n\
          #\n\
-         # The names, defaults and docstrings come from the live `atune` module; the\n\
-         # type annotations come from `crates/atune_dev/pystub_types.toml`, which is\n\
-         # the one file to edit when a binding is added. Run\n\
-         # `cargo dev generate-all --mode check` to verify this stub against\n\
-         # the live module and annotation table.\n\
+         # This stub describes `{}`. Names, defaults and docstrings come from the\n\
+         # live module; type annotations come from\n\
+         # `crates/atune_dev/pystub_types.toml`. `cargo dev generate-all --mode check`\n\
+         # fails on any drift between those sources and this file.\n\
          #\n\
-         # maturin ships this file as `atune/__init__.pyi` beside a generated\n\
-         # `atune/py.typed`, so `pip install atune` delivers it.\n\
-         #\n\
-         # A package stub describes a submodule with a sibling file\n\
-         # (`atune/samplers.pyi`), and maturin auto-includes exactly one stub. The\n\
-         # symbols below are therefore annotated in `pystub_types.toml` and checked on\n\
-         # every run, but not rendered here:\n",
-    );
-    for surface in surfaces.iter().skip(1) {
-        let names: Vec<&str> = surface
-            .members
-            .iter()
-            .map(|member| member.name.as_str())
-            .collect();
-        let _ = writeln!(out, "#   {}: {}", surface.dotted, names.join(", "));
-    }
-    out.push('\n');
-    out
+         # Maturin's mixed-package layout ships this file beside the runtime module\n\
+         # and `py.typed`.\n\n",
+        surface.dotted
+    )
 }
 
 /// Renders one class.
@@ -1313,8 +1526,8 @@ fn docstring_block(doc: &str, indent: usize) -> String {
 )]
 mod tests {
     use super::{
-        TypeTable, code_span_labels, docstring_block, introspect, literal, parse_signature, render,
-        split_top_level,
+        TypeTable, code_span_labels, docstring_block, filtered_import, introspect, literal,
+        parse_signature, render, render_module, split_top_level,
     };
 
     #[test]
@@ -1335,6 +1548,126 @@ mod tests {
         ));
         assert!(stub.contains("\nTrialPruned = Pruned\n"), "{stub}");
         assert!(!stub.contains("\nclass TrialPruned"), "{stub}");
+    }
+
+    #[test]
+    fn a_sampler_stub_contains_all_factory_signatures() {
+        let surfaces = introspect().unwrap();
+        let table = TypeTable::load().unwrap();
+        table.check_coverage(&surfaces).unwrap();
+        let stub = render_module(&table, &surfaces, "atune.samplers").unwrap();
+
+        for factory in ["CmaEs", "Dehb", "Grid", "Nsga2", "Qmc", "Random", "Tpe"] {
+            assert!(
+                stub.contains(&format!("def {factory}(")),
+                "{factory}: {stub}"
+            );
+        }
+        assert!(stub.contains("class Sampler"), "{stub}");
+        assert!(
+            stub.contains("from collections.abc import Sequence"),
+            "{stub}"
+        );
+        assert!(stub.contains("from typing import Any"), "{stub}");
+        assert!(!stub.contains("Callable"), "{stub}");
+        assert!(!stub.contains("datetime"), "{stub}");
+    }
+
+    #[test]
+    fn a_scheduler_stub_contains_all_factory_signatures() {
+        let surfaces = introspect().unwrap();
+        let table = TypeTable::load().unwrap();
+        table.check_coverage(&surfaces).unwrap();
+        let stub = render_module(&table, &surfaces, "atune.schedulers").unwrap();
+
+        for factory in [
+            "Asha",
+            "Hyperband",
+            "Median",
+            "Patient",
+            "Pbt",
+            "Percentile",
+            "Wilcoxon",
+        ] {
+            assert!(
+                stub.contains(&format!("def {factory}(")),
+                "{factory}: {stub}"
+            );
+        }
+        assert!(stub.contains("class Scheduler"), "{stub}");
+        assert!(
+            stub.contains("from collections.abc import Sequence"),
+            "{stub}"
+        );
+        assert!(!stub.contains("Callable"), "{stub}");
+        assert!(!stub.contains("numpy"), "{stub}");
+    }
+
+    #[test]
+    fn a_package_stub_imports_typed_sibling_modules() {
+        let surfaces = introspect().unwrap();
+        let table = TypeTable::load().unwrap();
+        table.check_coverage(&surfaces).unwrap();
+        let stub = render(&table, &surfaces).unwrap();
+
+        assert!(
+            stub.contains("from . import samplers as samplers"),
+            "{stub}"
+        );
+        assert!(
+            stub.contains("from . import schedulers as schedulers"),
+            "{stub}"
+        );
+        assert!(stub.contains("sampler: samplers.Sampler | None"), "{stub}");
+        assert!(
+            stub.contains("scheduler: schedulers.Scheduler | None"),
+            "{stub}"
+        );
+        assert!(stub.contains("JSONValue: TypeAlias"), "{stub}");
+        assert!(
+            stub.contains("from typing import Any, TypeAlias, TypeVar"),
+            "{stub}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_submodule_output_is_rejected() {
+        let mut table = TypeTable::default();
+        table.submodules.insert(
+            "future".to_owned(),
+            "crates/atune_py/python/atune/future.pyi".to_owned(),
+        );
+        let surfaces = vec![super::ModuleSurface {
+            dotted: "atune",
+            doc: None,
+            members: vec![super::Member {
+                name: "future".to_owned(),
+                doc: None,
+                live_type_identity: None,
+                kind: super::MemberKind::Submodule,
+            }],
+        }];
+
+        let error = table.check_coverage(&surfaces).unwrap_err();
+        assert!(
+            format!("{error}").contains("no known generated output"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sibling_imports_drop_names_used_only_by_the_package_stub() {
+        assert_eq!(
+            filtered_import(
+                "from collections.abc import Callable, Sequence",
+                "Sequence[Any]"
+            ),
+            Some("from collections.abc import Sequence".to_owned())
+        );
+        assert_eq!(
+            filtered_import("from typing import TypeAlias, TypeVar", "Sampler"),
+            None
+        );
     }
 
     #[test]

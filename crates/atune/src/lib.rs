@@ -119,10 +119,11 @@
 //!   module, re-exported as [`storage::RemoteStorage`](storage). A thin
 //!   newline-delimited-JSON wire protocol over `std::net` TCP: `atune serve`
 //!   wraps any storage and [`RemoteStorage`](storage) is a fourth backend that
-//!   passes the same conformance suite. Host-only by nature and **off by
-//!   default**, so the wasm / `--no-default-features` builds never see
-//!   `std::net`. Needs no new dependency (only `serde_json`, already in the
-//!   graph).
+//!   passes the same conformance suite. It is host-functional and **off by
+//!   default**, so an ordinary wasm / `--no-default-features` build excludes it.
+//!   An explicit `wasm32-unknown-unknown` plus `remote` build is compile-only:
+//!   that target supplies `std::net` stubs whose TCP calls fail, not a browser
+//!   transport. Needs no new dependency (only `serde_json`, already in the graph).
 //!
 //! - **`importance`** — in-house **PED-ANOVA** hyperparameter importance,
 //!   in the [`importance`] module: a closed-form, fully deterministic
@@ -163,7 +164,7 @@
 //! [`param_importances`]; the in-loop real-time
 //! [`OnlineTuner`]; the [`open_storage`] spec front door
 //! (`:memory:`/`*.atj`/`*.db`/`atune://`); the `run`/`ask`/`tell`/`best`/`trials`/
-//! `export`/`import`/`serve`/`importance`/`top`/`report` CLI; and a Python
+//! `export`/`import`/`serve`/`importance`/`doctor`/`top`/`report` CLI; and a Python
 //! package (`atune_py`). The public API may still evolve.
 
 pub use atune_core;
@@ -183,7 +184,8 @@ pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
 pub use atune_core::storage::{MemStorage, Storage};
 pub use atune_core::study::{
-    Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyView, TracingObserver,
+    Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyReader, StudySnapshot,
+    StudyView, TracingObserver,
 };
 pub use atune_core::trial::{FrozenTrial, TrialState};
 pub use atune_core::{Error, RESERVED_USER_ATTR_PREFIX, Result, UserAttrs, validate_user_attr_key};
@@ -259,7 +261,7 @@ mod open_storage;
 /// assert_eq!(storage.study_config(id)?.name(), "demo");
 /// # Ok::<(), atune::Error>(())
 /// ```
-pub use open_storage::open_storage;
+pub use open_storage::{open_storage, open_storage_read_only};
 
 // Transfer / warm-start: seed a fresh study from a prior study's
 // completed trials. A pure facade helper over the raw `Storage` seam — plain
@@ -306,8 +308,8 @@ pub mod prelude {
     pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
     pub use atune_core::storage::{MemStorage, Storage};
     pub use atune_core::study::{
-        Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyView,
-        TracingObserver,
+        Budget, Direction, Study, StudyConfig, StudyEvent, StudyObserver, StudyReader,
+        StudySnapshot, StudyView, TracingObserver,
     };
     pub use atune_core::trial::{FrozenTrial, TrialState};
     /// The `#[derive(Space)]` macro, so `#[derive(Space)]` resolves from the
@@ -445,8 +447,9 @@ pub mod space {
     /// the CLI and the TOML overlay.
     pub use atune_core::space::dsl;
     pub use atune_core::space::{
-        Assignment, CatChoiceValue, CatChoices, Distribution, ParamSpec, ParamValue, Scale, Space,
-        SpaceSchema, ValueKind,
+        Assignment, CatChoiceValue, CatChoices, Distribution, GrowthDecision, GrowthReason,
+        GrowthReplay, LimitBound, Open, ParamSpec, ParamValue, Scale, Side, Sides, Space,
+        SpacePolicy, SpaceSchema, Spread, ValueKind, widen, widen_with,
     };
 }
 
@@ -502,9 +505,10 @@ pub mod storage {
         OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
         OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
         ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest,
-        ReserveOutcome, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
-        StudyLoadOutcome, StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
-        TrialOwnerToken, TrialReservation, fail_over_stale,
+        ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
+        StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
+        TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+        fail_over_stale,
     };
     /// The flagship single-file, resume-by-replay backend (needs `system`).
     #[cfg(feature = "system")]
@@ -548,8 +552,8 @@ pub mod study {
     pub use atune_core::study::{
         Budget, Cursor, Direction, FinalReport, LineageEntry, ReevalEntry, ResourceUnit,
         RetryPolicy, RetryRecord, Study, StudyBuilder, StudyCatalog, StudyConfig,
-        StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator, StudyObserver,
-        StudySummary, StudyView, TracingObserver, fork_lineage,
+        StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator, StudyObserver, StudyReader,
+        StudySnapshot, StudySummary, StudyView, TracingObserver, fork_lineage,
     };
 }
 
@@ -558,6 +562,14 @@ pub mod trial {
     pub use atune_core::trial::{
         FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
     };
+}
+
+/// The structured-observability contract: the
+/// [`OperationId`](telemetry::OperationId) every [`StudyEvent`] carries, and
+/// the closed [`Metric`](telemetry::Metric)/[`Outcome`](telemetry::Outcome)
+/// sets with their cardinality and privacy rules.
+pub mod telemetry {
+    pub use atune_core::telemetry::{METRICS_TARGET, Metric, OperationId, Outcome, record};
 }
 
 // The in-house CMA-ES sampler (the `cmaes` feature). Its documentation lives on
@@ -626,3 +638,15 @@ pub mod importance;
 // (the `importance` module is their home; this is the convenience path).
 #[cfg(feature = "importance")]
 pub use importance::{normalized, param_importances};
+
+// `atune doctor`'s advisory engine (the `diagnose` feature). Same reason as
+// `importance` above for the plain `//` here: the module carries its own `//!`
+// documentation with intra-doc links that an outer `///` would concatenate and
+// misresolve in this scope.
+#[cfg(feature = "diagnose")]
+pub mod diagnose;
+
+// The four public types, lifted to the crate root alongside `importance`'s own
+// convenience path so `atune::Diagnosis` resolves without a glob.
+#[cfg(feature = "diagnose")]
+pub use diagnose::{Diagnosis, Finding, Fix, Rule};

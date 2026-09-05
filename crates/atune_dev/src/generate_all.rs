@@ -11,24 +11,27 @@ use crate::generators;
 
 /// Every generated page, in the order they are processed.
 ///
-/// The generator handles the first three, it added `pystub`, and it added the five
-/// after it. **All nine need nothing but the workspace.** the *Needs* column says
+/// The generator handles the first three, it added the three Python stubs.
+///The generator also adds the five after them. **All eleven need nothing but the workspace.** the
+/// *Needs* column says
 /// `api-links` needs a built wheel and therefore waits for `docs.yml`; measured at
 /// it does not — the Python half of its map is the live module's own
 /// symbol set, which `append_to_inittab!` delivers in-process exactly as it does
-/// for `pystub`. So `--mode check` covers nine of nine in the fast
+/// for `pystub`. So `--mode check` covers all eleven in the fast
 /// per-push gate.
 ///
-/// `api-links` is processed last on purpose: it reads the same live module
-/// `pystub` does, and running after it means a `--mode write` that has just
-/// rewritten `atune.pyi` cannot leave the two describing different modules.
+/// `api-links` is processed last on purpose: it reads the same live module the
+/// Python stubs do, and running after them means a `--mode write` cannot leave
+/// the generated registries describing different modules.
 #[must_use]
 pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
     vec![
         Box::new(generators::cli::CliReference),
         Box::new(generators::features::FeatureMatrix),
         Box::new(generators::errors::ErrorCatalog),
-        Box::new(generators::pystub::PythonStub),
+        Box::new(generators::pystub::PythonStub::INIT),
+        Box::new(generators::pystub::PythonStub::SAMPLERS),
+        Box::new(generators::pystub::PythonStub::SCHEDULERS),
         Box::new(generators::catalog::Catalog),
         Box::new(generators::space_dsl::SpaceDsl),
         Box::new(generators::journal::JournalFormat),
@@ -74,4 +77,42 @@ pub fn run(mode: Mode) -> Result<(), Vec<Error>> {
         Mode::DryRun => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "registry assertions use fixed in-memory values"
+)]
+mod tests {
+    use super::generators;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn generated_paths_are_unique_and_ordered() {
+        let paths: Vec<&str> = generators()
+            .iter()
+            .map(|generator| generator.path())
+            .collect();
+        let unique: BTreeSet<&str> = paths.iter().copied().collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                "docs/reference/cli.md",
+                "docs/reference/features.md",
+                "docs/reference/errors.md",
+                "crates/atune_py/python/atune/__init__.pyi",
+                "crates/atune_py/python/atune/samplers.pyi",
+                "crates/atune_py/python/atune/schedulers.pyi",
+                "docs/reference/catalog.md",
+                "docs/reference/space-dsl.md",
+                "docs/reference/journal-format.md",
+                "docs/reference/environment.md",
+                "docs/api_links.yml",
+            ]
+        );
+        assert_eq!(paths.len(), unique.len());
+    }
 }

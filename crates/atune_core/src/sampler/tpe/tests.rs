@@ -80,6 +80,39 @@ fn split_point_grows_sub_linearly_and_keeps_both_sets_nonempty() {
     }
 }
 
+/// Every `gamma` a caller can hand [`Tpe::with_gamma`] keeps both sets
+/// non-empty — the invariant the whole acquisition rests on.
+///
+/// `with_gamma` takes a bare `f64` and its documentation promises the value is
+/// "clamped into `(0, 1]`". `f64::clamp` propagates `NaN`, and `NaN as usize`
+/// is `0`, so a `NaN` used to produce an **empty good set**: `l(x)` would be
+/// its prior alone while `g(x)` held every observation, and maximizing
+/// `log l − log g` would search away from everything learned so far — a
+/// sampler that still runs, still returns values in support, and quietly
+/// optimizes backwards.
+#[test]
+fn no_gamma_a_caller_can_pass_collapses_the_split() {
+    for gamma in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.0,
+        -1.0,
+        1.0,
+        1e300,
+        f64::MIN_POSITIVE,
+    ] {
+        for n in [2_usize, 3, 10, 100, 499] {
+            let g = split_point(n, gamma);
+            assert!(
+                g >= 1 && g < n,
+                "gamma={gamma} n={n} produced g={g}: one of the two sets is empty"
+            );
+        }
+    }
+}
+
 /// The direction normalization: minimize keeps the value, maximize flips it, so
 /// "smaller loss is better" holds for both.
 #[test]
@@ -522,8 +555,7 @@ fn a_journal_reopen_reconstructs_tpe_deterministically() {
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                    .map_or(0, |d| d.as_nanos())
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }

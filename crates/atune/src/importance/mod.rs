@@ -19,9 +19,15 @@
 //! ```
 //!
 //! - The **top-target set** is the best `target_quantile` (`0.1`) fraction of
-//!   trials by objective value (with a floor of two, keeping every tie at the
-//!   cutoff). The **region** is every completed trial (`region_quantile = 1.0`),
-//!   so `quantile = n_top / n_all`.
+//!   trials by the canonical quality order: declared constraints first,
+//!   feasible constraints next, and least total violation next. Objective
+//!   value orders unconstrained or feasible ties; equal infeasible violations
+//!   remain tied and use trial number as the member boundary. A floor of two
+//!   keeps every objective tie at the cutoff; an equal-infeasible-violation
+//!   tie uses that same trial-number boundary instead of expanding past it.
+//!   When the input view has no attached constraints this degenerates to
+//!   objective order. The **region** is every completed trial
+//!   (`region_quantile = 1.0`), so `quantile = n_top / n_all`.
 //! - Each parameter's values are folded onto an integer grid — numerics through
 //!   the linear/log grid, categoricals by choice index — and a one-dimensional
 //!   density is fitted to the top set and to the region (in the private
@@ -68,8 +74,9 @@
 //! ```
 
 use atune_core::error::{Error, Result};
+use atune_core::pareto::{Point, constrained_dominates, is_feasible, total_violation};
 use atune_core::space::{Distribution, ParamValue};
-use atune_core::study::{Direction, StudyView};
+use atune_core::study::{Direction, Study, StudySnapshot, StudyView};
 use atune_core::trial::FrozenTrial;
 use std::collections::BTreeMap;
 
@@ -101,8 +108,12 @@ const PDF_FLOOR: f64 = 1e-12;
 /// `PedAnovaImportanceEvaluator().evaluate(study)`.
 ///
 /// `objective` selects the objective for a multi-objective study (`0` for the
-/// usual single-objective case). The direction of *that* objective decides
-/// which trials are "good".
+/// usual single-objective case). The direction of *that* objective decides the
+/// objective part of which trials are "good"; an attached constraint vector is
+/// preferred before that objective.
+/// Completed trials whose objective vector is missing, non-finite for the
+/// selected objective, or not exactly as wide as the study's directions are
+/// excluded from the population.
 ///
 /// The values are un-normalized, as Optuna's `evaluate()` returns them; pass
 /// the result through [`normalized`] for the sum-to-one form
@@ -114,6 +125,34 @@ const PDF_FLOOR: f64 = 1e-12;
 /// study.
 pub fn param_importances(view: &StudyView, objective: usize) -> Result<Vec<(String, f64)>> {
     evaluate(view, objective, true)
+}
+
+/// Computes importances from a canonical, hydrated study observation.
+///
+/// The raw [`param_importances`] function remains available for callers that
+/// already own a [`StudyView`]. A snapshot is the study-owned entry point: its
+/// view has persisted constraints and replicate state attached before the
+/// target population is selected.
+///
+/// # Errors
+///
+/// [`Error::OutOfRange`] if `objective` is not a valid objective index.
+pub fn param_importances_snapshot(
+    snapshot: &StudySnapshot,
+    objective: usize,
+) -> Result<Vec<(String, f64)>> {
+    param_importances(snapshot.view(), objective)
+}
+
+/// Computes importances by taking one canonical snapshot from `study`.
+///
+/// # Errors
+///
+/// Returns a storage error when the snapshot cannot be read, or an
+/// [`Error::OutOfRange`] when `objective` is not present.
+pub fn param_importances_study(study: &Study, objective: usize) -> Result<Vec<(String, f64)>> {
+    let snapshot = study.snapshot()?;
+    param_importances_snapshot(&snapshot, objective)
 }
 
 /// Normalize raw importances so they sum to one, as
@@ -161,11 +200,13 @@ fn evaluate(
         ),
     })?;
 
-    // Completed trials carrying a finite value for this objective, in
-    // trial-number order (the determinism key).
+    // Completed trials carrying a finite value for this objective and exactly
+    // the study's objective arity, in trial-number order (the determinism key).
     let trials: Vec<(&FrozenTrial, f64)> = view
         .completed()
-        .filter_map(|trial| objective_value(trial, objective).map(|value| (trial, value)))
+        .filter_map(|trial| {
+            objective_value(trial, objective, directions.len()).map(|value| (trial, value))
+        })
         .collect();
 
     // The intersection search space: parameters common to every such trial with
@@ -220,10 +261,16 @@ fn evaluate(
     Ok(sort_descending(importances))
 }
 
-/// The finite objective value at index `objective`, if this trial has one.
-fn objective_value(trial: &FrozenTrial, objective: usize) -> Option<f64> {
+/// The finite objective value at index `objective`, if this trial has one and
+/// its vector has exactly the study's objective arity.
+fn objective_value(
+    trial: &FrozenTrial,
+    objective: usize,
+    expected_objectives: usize,
+) -> Option<f64> {
     trial
         .objective_value()
+        .filter(|values| values.len() == expected_objectives)
         .and_then(|values| values.get(objective))
         .copied()
         .filter(|value| value.is_finite())
@@ -249,30 +296,111 @@ fn intersection(trials: &[(&FrozenTrial, f64)]) -> BTreeMap<String, Distribution
 
 /// The indices (into `trials`) of the top-target set.
 ///
-/// `loss = sign * value` with `sign = +1` for a minimized objective; the cutoff
-/// is `max(sorted_loss[MIN_N_TOP_TRIALS - 1], sorted_loss[ceil(gamma' * n) -
-/// 1])` and every trial with `loss <= cutoff` is kept — so all ties at the
-/// cutoff survive and at least two trials always do.
+/// The canonical constraint quality (declared, feasible, then least total
+/// violation) is compared before the objective. Objective direction ranks
+/// unconstrained or feasible ties; equal infeasible violation is a semantic
+/// tie and is resolved only by trial number. The cutoff is the greater of the
+/// two-trial floor and the target-quantile position. Objective ties at that
+/// quality survive; an equal-infeasible-violation tie uses the trial-number
+/// boundary instead.
 fn top_quantile(trials: &[(&FrozenTrial, f64)], direction: Direction) -> Vec<usize> {
-    let sign = if direction == Direction::Minimize {
-        1.0
-    } else {
-        -1.0
-    };
-    let losses: Vec<f64> = trials.iter().map(|(_, value)| sign * value).collect();
-    let n = losses.len();
-
-    let mut sorted = losses.clone();
-    sorted.sort_by(f64::total_cmp);
+    let n = trials.len();
+    let mut sorted: Vec<usize> = (0..n).collect();
+    sorted.sort_by(|&left, &right| {
+        canonical_quality(&trials[left], &trials[right], direction)
+            .then_with(|| trials[left].0.number.cmp(&trials[right].0.number))
+    });
 
     // `ceil(gamma' * n) - 1`, floored at 0 and clamped into the array.
     let cutoff_index = f64_ceil_to_usize(TARGET_QUANTILE * usize_to_f64(n))
         .saturating_sub(1)
         .min(n - 1);
-    let floor = sorted[MIN_N_TOP_TRIALS - 1];
-    let cutoff = floor.max(sorted[cutoff_index]);
+    let floor_index = sorted[MIN_N_TOP_TRIALS - 1];
+    let target_index = sorted[cutoff_index];
+    let cutoff_index =
+        if canonical_quality(&trials[floor_index], &trials[target_index], direction).is_lt() {
+            target_index
+        } else {
+            floor_index
+        };
 
-    (0..n).filter(|&index| losses[index] <= cutoff).collect()
+    let cutoff_trial = trials[cutoff_index].0;
+    (0..n)
+        .filter(|&index| {
+            let trial = trials[index].0;
+            if equal_infeasible_violation(trial, cutoff_trial) {
+                // Equal violation is a quality tie, but the canonical member
+                // boundary is deterministic trial-number order.
+                trial.number <= cutoff_trial.number
+            } else {
+                canonical_quality(&trials[index], &trials[cutoff_index], direction).is_le()
+            }
+        })
+        .collect()
+}
+
+/// Canonical quality ordering for one-objective analysis.
+///
+/// `Ordering::Less` means that `left` belongs before `right` in the top set.
+/// A missing constraint declaration is below every declaration; declared
+/// feasible points are above declared infeasible points; two infeasible points
+/// are ordered by total violation. Equal infeasible quality deliberately
+/// remains equal so the deterministic trial-number fallback in
+/// [`top_quantile`] is the only tie-break.
+fn canonical_quality(
+    left: &(&FrozenTrial, f64),
+    right: &(&FrozenTrial, f64),
+    direction: Direction,
+) -> std::cmp::Ordering {
+    let directions = [direction];
+    let left_values = [left.1];
+    let right_values = [right.1];
+    let left_point = Point::new(&left_values, left.0.declared_constraints().unwrap_or(&[]));
+    let right_point = Point::new(&right_values, right.0.declared_constraints().unwrap_or(&[]));
+    if constrained_dominates(left_point, right_point, &directions) {
+        std::cmp::Ordering::Less
+    } else if constrained_dominates(right_point, left_point, &directions) {
+        std::cmp::Ordering::Greater
+    } else if equal_infeasible_violation(left.0, right.0) {
+        // Deb's rule stops at total violation for two infeasible points. Equal
+        // violation is a semantic tie: the objective must not select one
+        // before the deterministic trial-number fallback in `top_quantile`.
+        std::cmp::Ordering::Equal
+    } else {
+        objective_order(left.1, right.1, direction)
+    }
+}
+
+/// Whether two trials are both infeasible and have exactly equal total
+/// violation. This is the one quality tie whose cutoff membership is resolved
+/// by trial number rather than by including every tied row.
+fn equal_infeasible_violation(left: &FrozenTrial, right: &FrozenTrial) -> bool {
+    let (Some(left_constraints), Some(right_constraints)) =
+        (left.declared_constraints(), right.declared_constraints())
+    else {
+        return false;
+    };
+    !is_feasible(left_constraints)
+        && !is_feasible(right_constraints)
+        && total_violation(left_constraints)
+            .total_cmp(&total_violation(right_constraints))
+            .is_eq()
+}
+
+/// Orders finite objective values in the study's direction. A `NaN` is worse
+/// than every ordinary value in either direction and two `NaN`s remain tied;
+/// this keeps the fallback deterministic even when the private helper is used
+/// directly by a test with hostile input.
+fn objective_order(left: f64, right: f64, direction: Direction) -> std::cmp::Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => match direction {
+            Direction::Minimize => left.total_cmp(&right),
+            Direction::Maximize => right.total_cmp(&left),
+        },
+    }
 }
 
 /// The Pearson divergence between the top-set and region densities of one

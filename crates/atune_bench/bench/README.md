@@ -1,8 +1,11 @@
 # The kurobako benchmark suite
 
-Everything in this directory is **off the shipped path**: no crate compiles it,
-CI does not run it, and nothing here is a dependency of atune. It exists to
-produce one artifact — the benchmark page — by driving atune's samplers through
+Everything in this directory is **off the shipped crate path**: no crate
+compiles it, and nothing here is a dependency of atune. Scheduled and manually
+dispatched benchmark workflow jobs run it when the external harness is
+available; their files remain candidate artifacts until a reviewed change
+replaces the committed set. It exists to produce one artifact — the benchmark
+page — by driving atune's samplers through
 [kurobako](https://github.com/optuna/kurobako), *Optuna's own* benchmark
 harness, against an Optuna reference arm on the same problems, budget and seeds.
 
@@ -12,6 +15,7 @@ harness, against an Optuna reference arm on the same problems, budget and seeds.
 | `optuna_solver.py` | The Optuna reference arm — a kurobako solver adapter for a *current* Optuna (see below) |
 | `summarize.py` | Distils a run into `summary.json`, `RESULTS.md` and the self-contained `benchmark.html` |
 | `summary.json`, `RESULTS.md`, `benchmark.html` | The committed artifacts of the last run |
+| `oracle.json` | The in-repo oracle's committed numbers (`ATUNE_BENCH_JSON=… cargo run --locked --release -p atune_bench --bin atune-bench -- 120 8`) — the file the guide's oracle tables cite; deterministic for fixed source, lockfile and toolchain |
 
 The raw `result.json` is **not** committed: it is tens of megabytes and fully
 regenerable. `summary.json` is the distilled record (mean curves + per-repeat
@@ -19,9 +23,20 @@ finals), and it alone is enough to redraw the page.
 
 ## Running it
 
+The recorded measurement used a clean checkout at
+`an earlier source revision`; verify that `git status --porcelain`
+is empty and `git rev-parse HEAD` prints the recorded revision when inspecting its source.
+The checked-in universal hash lock was added afterward: it makes candidate
+refreshes exact with `--require-hashes`, but does not recover the historical run's
+missing package and toolchain record. An unpinned install is not equivalent
+evidence. Run the recipe from a clean checkout of the revision containing this
+lock; the historical checkout is provenance evidence and predates it.
+
 ```console
-$ cargo install kurobako --version 0.2.10 --locked   # the version that produced the results
-$ python3 -m venv .venv && .venv/bin/pip install optuna kurobako cmaes scipy
+$ cargo install kurobako --version 0.2.10 --locked   # documented candidate recipe pin
+$ python3 -m venv .venv
+$ .venv/bin/pip install --require-hashes --only-binary=:all: \
+    -r .github/release/python-benchmark-requirements.txt
 $ BUDGET=100 REPEATS=20 PYTHON=$PWD/.venv/bin/python \
     ARTIFACTS=crates/atune_bench/bench \
     crates/atune_bench/bench/run_suite.sh ~/kurobako-out
@@ -32,20 +47,60 @@ The script distils its own run — `summary.json`, `RESULTS.md` and
 the two halves by hand is how a page ends up captioned with default version
 strings instead of the ones that ran, so they are one command.
 
+The cross-problem aggregate and Ackley(dim=6) tables quoted by
+`docs/explanation/benchmarks.md` are marked blocks rendered from the committed
+`summary.json`, not hand-maintained copies:
+
+```console
+$ python3 crates/atune_bench/bench/summarize.py \
+    --summary crates/atune_bench/bench/summary.json --check
+$ python3 crates/atune_bench/bench/summarize.py \
+    --summary crates/atune_bench/bench/summary.json --write
+```
+
+`--check` is read-only and checks `summary.json`, `RESULTS.md`,
+`benchmark.html`, and every marked generated block on the explanation page.
+`--write` regenerates those outputs from the summary, preserving the
+surrounding narrative. The block records the summary's SHA-256 and run stamp so
+its source remains explicit.
+
 `PYTHON` is optional: without it the suite runs atune's arms plus kurobako's own
-random baseline and simply omits the Optuna comparison. `kurobako` is **pinned**
-because its scheduling, seeding and problem definitions are part of the
-measurement; the script warns if the installed version differs.
+random baseline and simply omits the Optuna comparison. The reproduction recipe
+pins `optuna`, Python `kurobako`, `cmaes`, `scipy`, and `numpy`; the native
+`kurobako` harness is **pinned** separately because its scheduling, seeding and
+problem definitions are part of the measurement. Set `KUROBAKO_PIN` to have
+the script warn if the installed harness version differs; otherwise it records
+the installed version without asserting a historical one.
+
+**When the committed artifacts were measured.** The artifacts stamp it
+themselves since the 2026-08-26 re-run: `run_suite.sh` passes the date and the
+measured commit (with a `+dirty` marker for an uncommitted worktree) to
+`summarize.py`, which writes them into `summary.json`'s provenance and the
+`run:` line of `RESULTS.md` — and a later `--summary` replay keeps the
+original run's stamp rather than the replay's. If the samplers change after
+the stamped commit, the numbers describe the stamped tree until the suite is
+re-run.
+
+New summaries also carry an `environment` provenance record: a full git SHA and
+dirty flag, UTC capture time, host OS/earlier design notes, CPU model/count, the
+Rust toolchain, the optional benchmark Python interpreter, and exact Python
+package versions for Optuna, SciPy, cmaes, NumPy, and kurobako. A fact that could
+not be collected is stored as `null`; renderers label it `unavailable`. Replaying
+an existing summary never replaces its captured environment with the machine
+doing the replay. The committed 2026-08-26 summary predates this record, so its
+generated harness header is explicitly `(unavailable)`; the `0.2.10` pin above
+is the historical reproduction recipe, not a value recovered from that summary.
 
 ## What the suite measures — and what it does not
 
 It measures **samplers** on synthetic single-objective problems: sigopt's
 evalset functions, which ship inside kurobako, so the run needs no downloaded
 dataset and reproduces anywhere. The spread is deliberate — convex/separable
-(Sphere), multimodal (Ackley, Rastrigin, Weierstrass), an ill-conditioned valley
-(RosenbrockLog), the two classic BO benchmarks (Branin02, Hartmann6) — at 2 to
-11 dimensions, plus an all-integer problem and a log-uniform one so the
-protocol's discrete and log domains are exercised at suite scale.
+(Sphere), multimodal (Ackley, Rastrigin, Weierstrass, SixHumpCamel,
+StyblinskiTang), an ill-conditioned valley (RosenbrockLog), the two classic BO
+benchmarks (Branin02, Hartmann6) — at 2 to 11 dimensions, plus an all-integer
+problem and a log-uniform one so the protocol's discrete and log domains are
+exercised at suite scale.
 
 It does **not** measure the multi-fidelity path: no pruning, no scheduler, no
 RL workload. atune's schedulers (ASHA, median, DEHB, PBT, PB2, FreezeThaw) are

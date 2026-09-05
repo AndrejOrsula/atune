@@ -231,8 +231,7 @@ fn optuna_importable() -> bool {
     Command::new("python3")
         .args(["-c", "import optuna"])
         .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .is_ok_and(|status| status.success())
 }
 
 /// Loads `path` with Optuna and dumps its trials as JSON (via `python3`).

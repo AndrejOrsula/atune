@@ -10,16 +10,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 impl Study {
     /// The per-seed replicate fan of a multi-seed trial, if it has one.
     ///
-    /// `Ok(None)` for a single-seed trial (no fan was stored). The fan carries
-    /// both the tune replicates the sampler's objective aggregates over and — if
-    /// the final [`reevaluate`](Study::reevaluate) stage has run — the disjoint
-    /// test replicates.
+    /// `Ok(None)` for a single-seed trial before optional re-evaluation (no fan
+    /// was stored). The fan carries both the tune replicates the sampler's
+    /// objective aggregates over and — if the final
+    /// [`reevaluate`](Study::reevaluate) stage has run — the disjoint test
+    /// replicates. A fan-free study may therefore have a test-only fan after
+    /// re-evaluation.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the blob cannot be decoded or the backend faults.
+    /// [`Error::Conflict`] if a same-version fan violates the producer's row
+    /// shape; [`Error::Storage`] if the blob cannot be decoded or the backend
+    /// faults.
     pub fn trial_fan(&self, trial: TrialId) -> Result<Option<ReplicateFan>> {
-        FAN_STATE.read(self.storage.as_ref(), self.id, trial)
+        FAN_STATE
+            .read(self.storage.as_ref(), self.id, trial)?
+            .map(|fan: ReplicateFan| {
+                fan.validate_for_study(self.config.directions().len())?;
+                Ok(fan)
+            })
+            .transpose()
     }
 
     /// A trial's snapshot with its per-seed fan attached.
@@ -583,9 +593,16 @@ impl Study {
     /// finished trial (it is not a trial mutation), which is what lets the
     /// re-evaluation stage attach test replicates after the trial is
     /// `Complete`.
-    pub(super) fn store_finalized_fan(&self, trial: TrialId, fan: &ReplicateFan) -> Result<()> {
+    pub(super) fn store_finalized_fan(
+        &self,
+        trial: TrialId,
+        fan: &ReplicateFan,
+        operation: OperationId,
+    ) -> Result<()> {
         let (scope, blob) = FAN_STATE.prepare_write(self.storage.as_ref(), self.id, trial, fan)?;
-        self.lifecycle()?
-            .put_finalized_state(FinalizedStateRequest::new(trial, scope, blob))
+        self.lifecycle()?.put_finalized_state_with_operation(
+            FinalizedStateRequest::new(trial, scope, blob),
+            operation,
+        )
     }
 }

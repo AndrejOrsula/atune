@@ -1,0 +1,6 @@
+# Direct pins for the optional kurobako benchmark's Python reference arm.
+optuna==4.9.0
+kurobako==0.2.1
+cmaes==0.13.0
+scipy==1.15.3
+numpy==2.2.6

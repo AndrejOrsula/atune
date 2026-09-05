@@ -142,14 +142,91 @@ three *distinguishable* ways, and which error you get says where to look:
   [`Error::OutOfRange`](../reference/errors.md#erroroutofrange), naming the
   parameter. The space is fine; something handed it a value it cannot hold.
 - **A parameter contradicts what the study already recorded** under that name:
-  [`Error::Incompatible`](../reference/errors.md#errorincompatible). This is the
-  one that catches an edited space run against an old study, and the reference
-  says exactly which edits survive and which do not.
+  [`Error::Incompatible`](../reference/errors.md#errorincompatible). Fewer edits
+  trigger it than you might expect: a numeric parameter's bounds **and its
+  step may drift freely** between trials, because a define-by-run objective is
+  allowed to widen or narrow a range as it goes, and a value recorded under an
+  earlier range stays valid even once it falls outside the current one. What
+  is actually frozen is the parameter's *kind* (float, integer, categorical,
+  boolean), its log flag, and — for a categorical — its exact choice list;
+  change any of those under the same name and this is the error you get. The
+  reference says exactly which edits survive and which do not.
 
 A fourth case never becomes an error at all: a malformed `#[space(...)]`
 *attribute* is [a compile error](../reference/space-dsl.md#what-is-a-compile-error)
 with a span, so the derive route rules out at build time what the other two can
 only reject at run time.
+
+## Reading a boundary finding
+
+A space can also be wrong in a fifth way that is never an error: every bound
+is satisfiable and every trial is valid, but the range you picked was too
+tight, and the sampler has been quietly telling you so one trial at a time.
+[`atune doctor`](../reference/cli.md#atune-doctor) reads a study's completed
+trials and reports this as a **boundary finding**, its most common one: the
+good trials keep landing at one edge of a declared range, which usually means
+the edge was guessed too tight rather than that the true optimum sits exactly
+on it.
+
+The finding names the crowded side — rendered `lower` or `upper` — and a
+*pressure*: the fraction of the top trials sitting in the outer band on that
+side, measured on the parameter's own scale (logarithmic for a `log`
+parameter, linear otherwise). A pressure at or above one half is what gets
+reported, and only when the best trial found so far itself sits in the band —
+crowding without the leader is noise, not evidence; `1.0` means every one of
+the top trials is in the band. For a plain range the fix is yours to make — `atune doctor` names the
+parameter and the direction, and widening the range is an edit you make and
+re-run, exactly like any other change to a search space, which numeric bound
+drift already supports (see [above](#when-a-space-is-wrong)). A range you
+*declared* [open](#open-search-spaces) closes that loop itself. [Read a
+doctor report](../howto/read-a-doctor-report.md) walks through a full example
+and the other findings alongside it.
+
+## Open search spaces
+
+The boundary finding above has a standing answer: declare, up front, that a
+bound is a guess. An **open** range starts at its seed exactly as a plain
+range would, and may *grow* while the study runs — whenever the best trials
+crowd one of its edges, that bound steps outward (doubling the span on a
+linear scale, the ratio on a logarithmic one), until a brake says stop: an
+explicit `limit`, an expansion cap, a run of failures in the newly added
+region (which rolls the growth back), the zero line for a range that must
+keep its sign, or the edge of what the type can represent.
+
+The declaration rides any of the existing spellings — `uniform(0, 10,
+open=up, limit=..=200)` in the DSL, the same keywords in a `#[space(...)]`
+attribute, the `Open` builder in Rust, `suggest_open_float` in Python — and
+`around(c, times=n)` declares "centered on `c`, no idea how far" without
+picking hard bounds at all. The [DSL
+reference](../reference/space-dsl.md#growing-declarations) has the full grammar.
+
+Three properties are worth carrying in your head, because they are what make
+an open space safe to hand to an overnight run:
+
+- **The seed is stated once.** A policy is fixed when it is first declared;
+  a resume or a second worker passing a different seed, side or limit is
+  refused, exactly as any other contradiction with the stored study.
+- **Every trial keeps the range it was actually drawn from.** Growth never
+  rewrites history: a trial's record names its own bounds, so an analysis
+  months later can tell which trials saw the wider world.
+- **Every decision is observable.** A bound move or a brake is a study
+  event; `atune run` prints one line per decision as it happens, and
+  `atune doctor` explains after the fact why a side stopped.
+
+Two sampler families cannot follow a moving bound — one enumerates a
+snapshot (`Grid`), the others keep their model in coordinates relative to a
+fixed box (`Cmaes`, `Dehb`, `Nsga2`) — so a study that declares an open
+space refuses them at `create` and the automatic choice simply never picks
+them. A **multi-objective** study is refused with any open policy for the
+same reason one step removed: `Nsga2` is the only front-ranking built-in,
+and it is one of the fixed-box samplers. `Random`, `Qmc`, `Tpe`, `GpEi` and
+`Carbs` all recompute from history and work unchanged. One honest caveat: a bound only grows when the *best*
+trials crowd it, and a pure `Random` sampler rarely concentrates its best
+trials anywhere — under `Random` an open declaration is mostly dormant, and
+a learning sampler such as `Tpe` is what makes it earn its keep. Under
+several workers an open study is replayable rather than pre-determined; the
+[determinism contract](determinism.md#where-determinism-stops) states
+exactly what that means.
 
 ## Where to go next
 
@@ -159,5 +236,7 @@ only reject at run time.
 | See who draws from the space | [Samplers and schedulers](samplers-and-schedulers.md) |
 | Give a space to a program from the shell | [Tune any program](../howto/tune-any-program.md) |
 | Read the string form's grammar | [Search-space DSL](../reference/space-dsl.md#the-string-dsl) |
+| See an open range find a moved optimum | the paired `open_range` example (`examples/rust`, `examples/python`) |
 | Read the derive's attribute grammar | [`#[derive(Space)]` attributes](../reference/space-dsl.md#the-attribute-grammar) |
 | Look up an error you hit | [Error reference](../reference/errors.md) |
+| Find out which of your ranges are too tight | [Read a doctor report](../howto/read-a-doctor-report.md) |

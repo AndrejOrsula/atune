@@ -13,53 +13,10 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 
 use crate::data::StudyData;
-use crate::geometry::{P, bands, history, importance, lineage, parallel, pareto, slice};
+use crate::geometry::{P, bands, growth, history, importance, lineage, parallel, pareto, slice};
+use crate::selection::{Selection, ViewKind};
+use atune_core::storage::{OutboxRecord, SnapshotConsistency};
 use std::collections::BTreeSet;
-
-/// Which chart is on screen, in the ` priority order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ViewKind {
-    /// Optimization history + running trials.
-    History,
-    /// Per-seed band curves (the unique multi-seed view).
-    Bands,
-    /// Parallel coordinates.
-    Parallel,
-    /// Parameter importance (PED-ANOVA).
-    Importance,
-    /// Pareto front.
-    Pareto,
-    /// PBT lineage tree (the unique fork-genealogy view).
-    Lineage,
-    /// Slice plots.
-    Slice,
-}
-
-impl ViewKind {
-    /// Every view, in the order they appear in the sidebar.
-    const ALL: [Self; 7] = [
-        Self::History,
-        Self::Bands,
-        Self::Parallel,
-        Self::Importance,
-        Self::Pareto,
-        Self::Lineage,
-        Self::Slice,
-    ];
-
-    /// The sidebar label.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::History => "Optimization history",
-            Self::Bands => "Per-seed bands",
-            Self::Parallel => "Parallel coordinates",
-            Self::Importance => "Parameter importance",
-            Self::Pareto => "Pareto front",
-            Self::Lineage => "PBT lineage",
-            Self::Slice => "Slice plot",
-        }
-    }
-}
 
 /// Resolved theme colours, pulled from the viewer's egui visuals each frame so
 /// the charts follow light/dark mode.
@@ -94,18 +51,26 @@ pub(crate) struct GuiApp {
     band_trial: u64,
     /// The parameter the slice view plots (falls back to the first parameter).
     slice_param: String,
+    growth_param: String,
 }
 
 impl GuiApp {
     /// Builds the viewer over the given studies (at least one — the demo bundles
-    /// two).
+    /// three).
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn new(studies: Vec<StudyData>) -> Self {
+        Self::new_with_selection(studies, Selection::default())
+    }
+
+    /// Builds the viewer with a validated visual selection.
+    pub(crate) fn new_with_selection(studies: Vec<StudyData>, selection: Selection) -> Self {
         Self {
             studies,
-            study: 0,
-            view: ViewKind::History,
-            band_trial: 0,
-            slice_param: String::new(),
+            study: selection.study,
+            view: selection.view,
+            band_trial: selection.band_trial,
+            slice_param: selection.parameter.clone(),
+            growth_param: selection.parameter,
         }
     }
 
@@ -215,6 +180,24 @@ impl GuiApp {
                         }
                     });
             }
+            ViewKind::Growth => {
+                let params = param_names(self.active());
+                if params.is_empty() {
+                    ui.label("no parameters");
+                    return;
+                }
+                if !params.contains(&self.growth_param) {
+                    self.growth_param.clone_from(&params[0]);
+                }
+                ui.label("parameter");
+                egui::ComboBox::from_id_salt("growth_param")
+                    .selected_text(self.growth_param.clone())
+                    .show_ui(ui, |ui| {
+                        for name in params {
+                            ui.selectable_value(&mut self.growth_param, name.clone(), name);
+                        }
+                    });
+            }
             _ => {}
         }
     }
@@ -232,12 +215,11 @@ impl GuiApp {
         {
             ui.label(format!("best: {best:.4}"));
         }
+        for line in summary_status_lines(data) {
+            ui.label(egui::RichText::new(line).small().weak());
+        }
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("read-only · bundled demo data")
-                .small()
-                .weak(),
-        );
+        ui.label(egui::RichText::new(source_caption(data)).small().weak());
     }
 
     /// Dispatches to the active view's drawing routine.
@@ -252,6 +234,8 @@ impl GuiApp {
             ViewKind::Pareto => draw_pareto(painter, plot, palette, data),
             ViewKind::Lineage => draw_lineage(painter, plot, palette, data),
             ViewKind::Slice => self.draw_slice(painter, plot, palette, data),
+            ViewKind::Growth => self.draw_growth(painter, plot, palette, data),
+            ViewKind::Findings => draw_findings(painter, plot, palette, data),
         }
     }
 
@@ -318,6 +302,50 @@ impl GuiApp {
         }
         axis_labels(painter, plot, palette, geo.x_range, geo.y_range);
     }
+
+    /// View 8 — bounds over time: the range each
+    /// trial was drawn from, as two step lines over the trial number. A study
+    /// that never grew draws two flat lines; a grown one shows each move at
+    /// the trial where it landed. The band between the lines is filled
+    /// per-segment so the strip reads as the search box itself.
+    fn draw_growth(
+        &self,
+        painter: &egui::Painter,
+        plot: Rect,
+        palette: &Palette,
+        data: &StudyData,
+    ) {
+        let series = growth::bounds_series(&data.view, &self.growth_param);
+        if series.is_empty() {
+            note(
+                painter,
+                plot,
+                palette,
+                "no finished trial recorded a numeric range for this parameter",
+            );
+            return;
+        }
+        let geo = growth::bounds_geometry(&series);
+        for pair in geo.lows.windows(2).zip(geo.highs.windows(2)) {
+            let ([l0, l1], [h0, h1]) = pair else { continue };
+            let quad = vec![
+                map(plot, *l0),
+                map(plot, *l1),
+                map(plot, *h1),
+                map(plot, *h0),
+            ];
+            painter.add(Shape::convex_polygon(quad, palette.band, Stroke::NONE));
+        }
+        let line = |points: &[P], color| {
+            painter.add(Shape::line(
+                points.iter().map(|p| map(plot, *p)).collect(),
+                Stroke::new(2.0, color),
+            ));
+        };
+        line(&geo.lows, palette.accent);
+        line(&geo.highs, palette.marker);
+        axis_labels(painter, plot, palette, geo.x_range, geo.y_range);
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -327,6 +355,40 @@ impl eframe::App for GuiApp {
 }
 
 // ------------------------------------------------------- per-view drawing ---
+
+/// View 9 — the doctor's advisory findings, precomputed into
+/// [`StudyData::findings`], drawn as text lines: finding stanzas in the
+/// foreground colour, the `fix:`/`try:` continuation lines and the closing
+/// caption weak. Text only on purpose — this is `atune doctor` in a window,
+/// not a chart.
+fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+    let line_height = 18.0;
+    let font = FontId::monospace(13.0);
+    let text_painter = painter.with_clip_rect(plot);
+    let text_width = (plot.width() - 16.0).max(1.0);
+    let mut y = plot.top() + 6.0;
+    for line in &data.findings {
+        let color = if line.starts_with("  ") || line.starts_with("Advice") {
+            palette.weak
+        } else {
+            palette.fg
+        };
+        let galley = text_painter.layout(line.clone(), font.clone(), color, text_width);
+        let height = galley.size().y.max(line_height);
+        if y + height > plot.bottom() - 4.0 {
+            text_painter.text(
+                pos2(plot.left() + 8.0, y),
+                Align2::LEFT_TOP,
+                "…",
+                font.clone(),
+                palette.weak,
+            );
+            break;
+        }
+        text_painter.galley(pos2(plot.left() + 8.0, y), galley, color);
+        y += height + 2.0;
+    }
+}
 
 fn draw_history(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
     if data.view.directions().len() != 1 {
@@ -575,8 +637,11 @@ fn note(painter: &egui::Painter, plot: Rect, palette: &Palette, text: &str) {
 }
 
 /// The x fraction of parallel-coordinates / lineage axis `i` of `n`.
+///
+/// Keep a small inset at both edges so the categorical axis labels (especially
+/// the trailing `objective` axis) remain fully visible at the plot boundary.
 fn axis_x(i: usize, n: usize) -> f64 {
-    crate::geometry::index_fraction(i, n)
+    0.03 + 0.94 * crate::geometry::index_fraction(i, n)
 }
 
 /// The vertical centre of importance-bar row `i` of `rows`.
@@ -659,10 +724,52 @@ fn param_names(data: &StudyData) -> Vec<String> {
         .collect()
 }
 
+/// The status line distinguishes bundled fixtures from an explicitly loaded
+/// storage spec; a loaded study must never present itself as demo data.
+fn source_caption(data: &StudyData) -> String {
+    format!("read-only · {}", data.source)
+}
+
+/// Status lines that make observer guarantees and incomplete terminal work
+/// visible in every loaded study, including the findings view.
+fn summary_status_lines(data: &StudyData) -> Vec<String> {
+    let consistency = match data.consistency {
+        SnapshotConsistency::Atomic => "snapshot: atomic".to_owned(),
+        SnapshotConsistency::BestEffort => {
+            "snapshot: BEST EFFORT (non-atomic observation)".to_owned()
+        }
+    };
+    let mut lines = vec![consistency];
+    if !data.pending_finalizations.is_empty() {
+        lines.push(format!(
+            "pending finalizations: {}",
+            data.pending_finalizations.len()
+        ));
+        lines.extend(data.pending_finalizations.iter().map(pending_line));
+    }
+    lines
+}
+
+fn pending_line(record: &OutboxRecord) -> String {
+    format!(
+        "trial {} · finalization {:?} · effects {}/{}",
+        record.key.trial_id().get(),
+        record.phase,
+        record.completed_effects.len(),
+        record.intent.effects.len()
+    )
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::{GuiApp, ViewKind};
+    use super::{GuiApp, ViewKind, source_caption, summary_status_lines};
     use crate::demo;
+    use atune_core::id::{TrialId, WorkerId};
+    use atune_core::storage::{
+        FinalizationIntent, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase,
+        OutboxRecord, SnapshotConsistency, TerminalOutcome,
+    };
     use egui::{Context, RawInput, Rect, pos2, vec2};
 
     /// A headless frame with a real screen rect (no window, no GPU): every view,
@@ -694,9 +801,174 @@ mod tests {
         let mut app = GuiApp::new(demo::demo_studies());
         app.study = 999; // out of range on purpose
         assert_eq!(
-            app.active().view.directions().len(),
-            2,
+            app.active().view.completed().count(),
+            demo::demo_studies()
+                .last()
+                .unwrap()
+                .view
+                .completed()
+                .count(),
             "clamps to the last study"
         );
+    }
+
+    #[test]
+    fn the_demo_status_names_its_source() {
+        let data = demo::demo_studies().remove(0);
+        assert_eq!(source_caption(&data), "read-only · bundled demo data");
+    }
+
+    #[test]
+    fn the_loaded_status_names_its_storage_spec() {
+        let mut data = demo::demo_studies().remove(0);
+        data.source = "storage `experiment.atj`".to_owned();
+        assert_eq!(
+            source_caption(&data),
+            "read-only · storage `experiment.atj`"
+        );
+    }
+
+    #[test]
+    fn best_effort_observations_are_explicitly_labeled() {
+        let mut data = demo::demo_studies().remove(0);
+        data.consistency = SnapshotConsistency::BestEffort;
+        assert_eq!(
+            summary_status_lines(&data),
+            vec!["snapshot: BEST EFFORT (non-atomic observation)"],
+        );
+        let ctx = Context::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut app = GuiApp::new(vec![data]);
+        let output = ctx.run_ui(input, |ui| app.render(ui));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| painted_text(&clipped.shape, "BEST EFFORT")),
+            "best-effort consistency is painted in the summary"
+        );
+    }
+
+    #[test]
+    fn pending_finalization_status_includes_phase_and_effect_progress() {
+        let mut data = demo::demo_studies().remove(0);
+        let key = OutboxKey::new(TrialId::new(7), WorkerId::new(2), 3);
+        data.pending_finalizations.push(OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Scheduler,
+            intent: FinalizationIntent::new()
+                .with_effect(OutboxEffectIntent::resume(0, TrialId::new(8))),
+            completed_effects: vec![OutboxEffectKey::new(key, 0)],
+        });
+        let lines = summary_status_lines(&data);
+        assert_eq!(lines[1], "pending finalizations: 1");
+        assert_eq!(lines[2], "trial 7 · finalization Scheduler · effects 1/1");
+
+        let ctx = Context::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut app = GuiApp::new(vec![data]);
+        let output = ctx.run_ui(input, |ui| app.render(ui));
+        assert!(!output.shapes.is_empty(), "pending status still renders");
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| painted_text(&clipped.shape, "finalization Scheduler")),
+            "pending phase is painted in the summary"
+        );
+    }
+
+    #[cfg(all(feature = "system", not(target_arch = "wasm32")))]
+    #[test]
+    fn canonical_loaded_studies_render_constrained_views_headlessly() {
+        use crate::data::{StudyData, test_support::copy_fixture};
+        use crate::geometry::{history, importance, pareto};
+        use atune_core::id::TrialNumber;
+
+        let single_fixture = copy_fixture("single.atj");
+        let multi_fixture = copy_fixture("multi.atj");
+        let single = StudyData::load(single_fixture.spec()).expect("load canonical single");
+        let multi = StudyData::load(multi_fixture.spec()).expect("load canonical multi");
+        let findings_text = single
+            .findings
+            .first()
+            .expect("canonical findings display line")
+            .clone();
+
+        let history_points = history::history(&single.view);
+        assert_eq!(
+            history_points.len(),
+            44,
+            "malformed objective is not plotted"
+        );
+        assert_eq!(history_points.last().map(|point| point.best), Some(0.5));
+        assert_eq!(
+            single.view.best().map(|trial| trial.number),
+            Some(TrialNumber::new(1))
+        );
+        let bars = importance::importance_bars(&single.importances);
+        assert!(!bars.is_empty(), "canonical single has importance bars");
+        assert!(
+            bars.iter().any(|bar| bar.name == "x"),
+            "importance includes the canonical x parameter"
+        );
+
+        let multi_geometry = pareto::pareto_geometry(&multi.view);
+        assert_eq!(
+            multi_geometry.all.len(),
+            7,
+            "malformed objective is omitted safely"
+        );
+        assert_eq!(multi_geometry.front.len(), 2);
+
+        let ctx = Context::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut app = GuiApp::new(vec![single, multi]);
+        for study in 0..2 {
+            for view in ViewKind::ALL {
+                app.study = study;
+                app.view = view;
+                let output = ctx.run_ui(input.clone(), |ui| app.render(ui));
+                assert!(
+                    !output.shapes.is_empty(),
+                    "canonical study {study} view {view:?} must render safely"
+                );
+            }
+        }
+        for (study, view, expected_text) in [
+            (0, ViewKind::History, "best: 0.5000"),
+            (0, ViewKind::Importance, "x"),
+            (0, ViewKind::Findings, findings_text.as_str()),
+            (1, ViewKind::Pareto, "canonical-multi"),
+        ] {
+            app.study = study;
+            app.view = view;
+            let output = ctx.run_ui(input.clone(), |ui| app.render(ui));
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|clipped| painted_text(&clipped.shape, expected_text)),
+                "canonical study {study} view {view:?} must paint `{expected_text}`"
+            );
+        }
+    }
+
+    fn painted_text(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(needle),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| painted_text(shape, needle)),
+            _ => false,
+        }
     }
 }

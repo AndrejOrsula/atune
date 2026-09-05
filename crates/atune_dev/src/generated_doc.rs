@@ -42,10 +42,11 @@ pub fn repo_root() -> &'static Path {
 ///
 /// The pragma form assumes the
 /// output is Markdown, because the pragmas *are* HTML comments. `pystub`
-/// broke that assumption: its output is `crates/atune_py/atune.pyi`, and a
-/// Python stub has no HTML comment to hide a pragma in. This enum is the whole
-/// accommodation — one method on the trait with a default, so the seven
-/// Markdown generators are untouched.
+/// broke that assumption: its three outputs under
+/// `crates/atune_py/python/atune/` are Python stubs, and a Python stub has no
+/// HTML comment to hide a pragma in. This enum is the whole accommodation —
+/// one method on the trait with a default, so the seven Markdown generators are
+/// untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
     /// The default. The output is spliced between
@@ -176,6 +177,15 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
             Ok(Outcome::Updated)
         }
         Mode::Check => Err(drift(doc, &expected, &existing)),
+        // Dry-run prints and returns before any of this, so the mode cannot
+        // still be `DryRun` here. Recorded rather than folded into another arm:
+        // writing a file or reporting drift are both wrong for a mode whose
+        // whole contract is that it touches nothing, so the branch has no
+        // correct behaviour to fall back to.
+        #[expect(
+            clippy::unreachable,
+            reason = "the dry-run mode returns above, before anything can be written"
+        )]
         Mode::DryRun => unreachable!("dry-run returned above"),
     }
 }
@@ -192,10 +202,10 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
 /// can. It also means the rule holds for `--mode dry-run`, so the printed output is
 /// the bytes that would be written.
 ///
-/// A [`Framing::WholeFile`] output outside `docs/` is exempt, and there is exactly
-/// one: `crates/atune_py/atune.pyi` ships in the wheel and is read by tooling with
-/// no notion of a page, so its citations stay absolute. `docs/api_links.yml` is
-/// under `docs/` but is not a page and spells no site URL — it carries the
+/// A [`Framing::WholeFile`] output outside `docs/` is exempt, and the three
+/// Python stubs under `crates/atune_py/python/atune/` are read by tooling with
+/// no notion of a page, so their citations stay absolute. `docs/api_links.yml`
+/// is under `docs/` but is not a page and spells no site URL — it carries the
 /// *templates* the resolver applies.
 fn site_links_page_relative(doc: &dyn GeneratedDoc) -> Result<String> {
     let content = doc.render()?;

@@ -14,11 +14,12 @@ use crate::error::{Error, Result};
 use crate::pareto::constraint::{CONSTRAINT_STATE, TrialConstraints};
 use crate::scheduler::Decision;
 use crate::seed::{Stream, seed_for};
-use crate::space::{Assignment, Distribution, ParamValue, Scale};
+use crate::space::{Assignment, Distribution, Open, ParamValue, Scale};
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{FencedMutation, Scope, StateBlob};
 use crate::study::Budget;
 use crate::study::runtime::{FanContext, ForkRequest, TrialRuntime, sole_value};
+use crate::study::space_policy;
 use crate::trial::TrialMeta;
 use core::ops::RangeInclusive;
 use serde::de::DeserializeOwned;
@@ -96,6 +97,16 @@ impl From<&[f64]> for Outcome {
 
 /// The user's code under evaluation.
 ///
+/// # Security
+///
+/// An objective is arbitrary operator code executed in the host process with
+/// the same OS privileges, environment, filesystem, and network access as its
+/// caller. `atune_core` does not sandbox objective code. For untrusted
+/// workloads, run the whole tuner in an external OS/container/VM/job sandbox
+/// with a dedicated unprivileged identity and explicit resource and network
+/// limits; an in-process objective cannot be isolated from inside this
+/// process.
+///
 /// `Send + Sync` because `optimize` may run trials on several threads; the
 /// blanket implementation below covers closures, which is how most objectives
 /// are written.
@@ -127,6 +138,18 @@ where
     fn evaluate(&self, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
         self(ctx)
     }
+}
+
+/// Who supplied the range a suggest resolves under — the refusal's
+/// discriminant. Three spellings, one rule each: a
+/// caller-owned range is refused on a policy-open parameter; a study-owned
+/// range *is* the policy's live answer and cannot contradict it.
+#[derive(Clone, Copy)]
+enum RangeOwner {
+    /// `suggest`/`suggest_f64`/… — the range came from the call site.
+    Caller,
+    /// `suggest_declared`/`suggest_open_*` — the range came from the study.
+    Study,
 }
 
 /// The handle an objective uses to talk to the study.
@@ -580,7 +603,11 @@ impl<'a> TrialCtx<'a> {
     /// [`Study::trial_constraints`](crate::study::Study::trial_constraints), and
     /// reach the sampler through
     /// [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints).
-    /// Calling it twice **within one evaluation** replaces the previous values.
+    /// Calling it twice with non-empty values **within one evaluation** replaces
+    /// the previous values. An empty slice is a no-op: it declares no
+    /// constraints and does not create or mutate the canonical constraint
+    /// state, so a later non-empty call in the same evaluation can still
+    /// declare the vector.
     ///
     /// # A multi-seed fan records one vector per replicate
     ///
@@ -647,6 +674,9 @@ impl<'a> TrialCtx<'a> {
                      could not be evaluated and an infinity cannot survive the state blob"
                 ),
             });
+        }
+        if values.is_empty() {
+            return Ok(());
         }
         // A replay of a finished trial must not touch it — the same rule
         // `suggest` follows for parameters, applied to the side-table this
@@ -786,6 +816,257 @@ impl<'a> TrialCtx<'a> {
             .ok_or_else(|| wrong_kind(name, "boolean", value))
     }
 
+    /// Suggests `name` using the distribution declared for it by this trial's
+    /// space, rather than one the caller restates.
+    ///
+    /// This is what objective-side code that already holds a fully declared
+    /// [`SpaceSchema`](crate::space::SpaceSchema) actually wants: walking the
+    /// schema and calling [`suggest`](TrialCtx::suggest) with each spec's own
+    /// distribution only hands back a range the study already knows, and ties
+    /// the caller to keeping the whole schema around just to do that. Here the
+    /// caller supplies a name and nothing else; the range comes from the
+    /// trial's ask-time space — the same one [`suggest`](TrialCtx::suggest)'s
+    /// relative step already draws from. Afterwards,
+    /// [`distribution`](TrialCtx::distribution) reads back what `name` was
+    /// resolved under, which is what a caller that renders the value (say, a
+    /// categorical index back to its label) needs and this method does not
+    /// itself return — except in the resumed/held-out case below, where there
+    /// is nothing real to read back.
+    ///
+    /// Step 1 (replay) needs no distribution and always runs first: a name
+    /// already resolved this trial keeps its value, in every trial state.
+    /// Past that, this method never invents a [`Distribution`] to make a
+    /// later step succeed. A distribution it did not get from a real source
+    /// — the ask-time space, or (transitively) a prior
+    /// [`suggest`](TrialCtx::suggest) call this trial — is never persisted,
+    /// never recorded, and never handed to [`suggest`](TrialCtx::suggest) as
+    /// a stand-in; when none is available, resolution stops with
+    /// [`Error::UnknownParam`] instead. A fabricated distribution would not
+    /// just be a wrong internal detail: it is what
+    /// [`distribution`](TrialCtx::distribution) reads back afterward, what
+    /// gets written to the durable trial record on a live ask, and what a
+    /// categorical value's label would (wrongly) be resolved against.
+    ///
+    /// # Resumed and held-out trials
+    ///
+    /// The ask-time space this method otherwise falls back to is only
+    /// populated for a fresh, live ask. A resumed trial and a held-out
+    /// re-evaluation both replay a recorded configuration by **value**
+    /// instead — the trial's own record outranks any sampler — and neither
+    /// carries the ask-time space that produced it, nor allows anything to
+    /// be written back onto the trial. So there, `name` resolves straight
+    /// from that record with no distribution consulted at all:
+    /// [`Error::UnknownParam`] if `name` is not in it, the recorded value
+    /// otherwise. A following [`distribution`](TrialCtx::distribution) read
+    /// for `name` answers from the trial's own per-trial audit trail — the
+    /// distribution each recorded value was actually drawn under, which the
+    /// replay context is seeded with — so a caller that must render the
+    /// value (a categorical index back to its label, say) has the one
+    /// honest source. Nothing is invented: a name the record never drew
+    /// still reads back `None`.
+    ///
+    /// # A live ask and an undeclared name
+    ///
+    /// A live ask's `name` being fixed (enqueued, forked, or retried) does
+    /// not by itself resolve `name`: unlike a resumed or held-out trial, a
+    /// live ask's space is missing `name` only because the study — or its
+    /// currently inferred relative space — genuinely carries no such range,
+    /// not because one is deliberately being withheld. So a fixed name the
+    /// ask-time space does not declare is [`Error::UnknownParam`] here, the
+    /// same as an unfixed one. When the space *does* declare `name`,
+    /// [`suggest`](TrialCtx::suggest) is called with that real distribution
+    /// and resolves and persists exactly as it always has — fixed still
+    /// outranks the sampler there, through
+    /// [`suggest`](TrialCtx::suggest)'s own priority chain, with no special
+    /// case needed in this method for that path.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownParam`] if `name` is not already resolved this trial
+    /// and either: this is a resumed or held-out trial and `name` is not in
+    /// its fixed record, or this is a live ask and its ask-time space does
+    /// not declare `name`. Otherwise whatever [`suggest`](TrialCtx::suggest)
+    /// returns for the distribution it resolves under.
+    pub fn suggest_declared(&mut self, name: &str) -> Result<ParamValue> {
+        if self.run.pruned {
+            return Err(Error::TrialPruned);
+        }
+        // 1. Replay needs no distribution, in any trial state: a name
+        //    already resolved this trial keeps its value, full stop.
+        if let Some(&value) = self.run.resolved.get(name) {
+            return Ok(value);
+        }
+        // A resumed trial and a held-out replay both clear the ask-time
+        // space by design and answer every parameter from the trial's own
+        // record instead (see "Resumed and held-out trials" above). There,
+        // `fixed` is the only source that will ever exist for `name`, and it
+        // is consulted directly rather than through `suggest`: routing it
+        // through `suggest` would require handing that call a
+        // `Distribution`, and none exists to hand it truthfully. Nothing is
+        // recorded, so a later `distribution(name)` read correctly comes
+        // back empty rather than reporting an invented range.
+        if self.run.params_are_settled() {
+            return self
+                .run
+                .fixed
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::UnknownParam(name.to_owned()));
+        }
+        // A live ask: the only legitimate source for a distribution this
+        // method was not handed directly is the space this trial was asked
+        // under (see "A live ask and an undeclared name" above) — being
+        // fixed does not exempt `name` from that. `suggest`'s own priority
+        // chain already resolves a fixed name over the sampler once given a
+        // real distribution, so no special case is needed here for that
+        // path.
+        let dist = self
+            .run
+            .space
+            .distribution(name)
+            .cloned()
+            .ok_or_else(|| Error::UnknownParam(name.to_owned()))?;
+        self.suggest_inner(name, &dist, RangeOwner::Study)
+    }
+
+    /// The on-demand, per-trial-memoised read of `name`'s policy slot.
+    ///
+    /// `Ok(None)` is cached too, so one storage read per name per trial is
+    /// the ceiling — and a policy registered by another worker mid-trial is
+    /// seen by the *next* trial's reads, the replayable standing every
+    /// history-derived quantity already has.
+    fn open_policy(&mut self, name: &str) -> Result<Option<Open>> {
+        if let Some(cached) = self.run.policy_memo.get(name) {
+            return Ok(cached.clone());
+        }
+        let read = space_policy::read(self.run.storage, self.run.study, name)?;
+        self.run.policy_memo.insert(name.to_owned(), read.clone());
+        Ok(read)
+    }
+
+    /// Suggests a float whose range **may exceed the seed you pass** — the
+    /// define-by-run declaration of an open parameter: the first call
+    /// for `name` registers `open` in the study's per-parameter policy slot,
+    /// write-once, and every later call must pass an equal policy or
+    /// is refused.
+    ///
+    /// The value is drawn from the **live** range: the ask-time space where
+    /// it carries `name` (which, once growth is active, is the widened
+    /// range), and the seed itself on first use. The method's own name is
+    /// what keeps the signature honest — the returned value may exceed the
+    /// seed, and nothing lies.
+    ///
+    /// On a resumed trial or a held-out replay the recorded value is
+    /// returned and **nothing is registered** — an immutable record takes no
+    /// policy write.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`]/[`Error::Unsupported`] if `open` fails its own
+    /// declaration-time validation, or its seed is not a
+    /// float distribution;
+    /// [`Error::Incompatible`] if `name` was already declared with a
+    /// different policy, naming both;
+    /// [`Error::UnknownParam`] on a settled replay whose record never drew
+    /// `name`; otherwise as [`suggest`](TrialCtx::suggest).
+    pub fn suggest_open_f64(&mut self, name: &str, open: Open) -> Result<f64> {
+        // Only the wrong *ordered* kind earns the cross-reference; an
+        // unordered seed (categorical, boolean) falls through to
+        // `Open::validate`'s own refusal, which names the real problem.
+        if matches!(open.seed(), Distribution::Int { .. }) {
+            return Err(Error::InvalidSpace(format!(
+                "suggest_open_f64(\"{name}\") needs a float seed, got {seed}: use \
+                 suggest_open_int for an integer range",
+                seed = open.seed(),
+            )));
+        }
+        let value = self.suggest_open(name, open)?;
+        value
+            .as_f64()
+            .ok_or_else(|| wrong_kind(name, "float", value))
+    }
+
+    /// Suggests an integer whose range **may exceed the seed you pass** —
+    /// [`suggest_open_f64`](TrialCtx::suggest_open_f64)'s integer twin, with
+    /// the same registration, write-once and replay rules.
+    ///
+    /// # Errors
+    ///
+    /// As [`suggest_open_f64`](TrialCtx::suggest_open_f64), with the kinds
+    /// swapped.
+    pub fn suggest_open_int(&mut self, name: &str, open: Open) -> Result<i64> {
+        // Only the wrong *ordered* kind earns the cross-reference; an
+        // unordered seed falls through to `Open::validate`'s own refusal.
+        if matches!(open.seed(), Distribution::Float { .. }) {
+            return Err(Error::InvalidSpace(format!(
+                "suggest_open_int(\"{name}\") needs an integer seed, got {seed}: use \
+                 suggest_open_f64 for a float range",
+                seed = open.seed(),
+            )));
+        }
+        let value = self.suggest_open(name, open)?;
+        value.as_i64().ok_or_else(|| wrong_kind(name, "int", value))
+    }
+
+    /// the resolution for an open parameter, shared by both typed
+    /// spellings.
+    fn suggest_open(&mut self, name: &str, open: Open) -> Result<ParamValue> {
+        if self.run.pruned {
+            return Err(Error::TrialPruned);
+        }
+        // Replay first, exactly as every suggest does: a name resolved this
+        // trial keeps its value, and a settled record answers from itself
+        // with no registration attempted against the immutable trial
+        if let Some(&value) = self.run.resolved.get(name) {
+            return Ok(value);
+        }
+        if self.run.params_are_settled() {
+            return self
+                .run
+                .fixed
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::UnknownParam(name.to_owned()));
+        }
+
+        open.validate()?;
+        if let Some(stored) = self.open_policy(name)? {
+            // Registered already: the passed policy must equal the stored
+            // one — a seed is fixed when it is first declared, and so
+            // are the sides, limits and knobs it was declared with.
+            if stored != open {
+                return Err(Error::Incompatible {
+                    param: name.to_owned(),
+                    reason: format!(
+                        "the stored space policy seeds {stored_seed} and this call passes \
+                         {seed}; a policy is fixed when it is first declared — pass the \
+                         original, or start a new study",
+                        stored_seed = stored.seed(),
+                        seed = open.seed(),
+                    ),
+                });
+            }
+        } else {
+            // First use: this call IS the declaration. Write-once per
+            // the independent slots — two workers racing the same name
+            // with the same seed write the same bytes.
+            space_policy::write(self.run.storage, self.run.study, name, &open)?;
+        }
+
+        // The live range: the ask-time space where it carries the name
+        // (under active growth that is the widened range), else the seed —
+        // the two branches, and the trial-0 bootstrap. Computed
+        // before the memo consumes the policy.
+        let dist = self
+            .run
+            .space
+            .distribution(name)
+            .cloned()
+            .unwrap_or_else(|| open.seed().clone());
+        self.run.policy_memo.insert(name.to_owned(), Some(open));
+        self.suggest_inner(name, &dist, RangeOwner::Study)
+    }
+
     /// Suggests a value from an explicit distribution.
     ///
     /// The primitive the typed helpers above are written in terms of; also the
@@ -810,6 +1091,21 @@ impl<'a> TrialCtx<'a> {
     /// [`Error::TrialPruned`] if the trial has already been pruned;
     /// [`Error::Storage`] on a backend fault.
     pub fn suggest(&mut self, name: &str, dist: &Distribution) -> Result<ParamValue> {
+        self.suggest_inner(name, dist, RangeOwner::Caller)
+    }
+
+    /// [`suggest`](TrialCtx::suggest, with the refusal keyed on who
+    /// owns the range. The refusal fires only for [`RangeOwner::Caller`]: a
+    /// caller-supplied range on a policy-open parameter is the contradiction
+    /// the error names, while [`suggest_declared`](TrialCtx::suggest_declared)
+    /// and [`suggest_open_f64`](TrialCtx::suggest_open_f64)/`_int` resolve the
+    /// range from the study itself and are exactly the sanctioned spellings.
+    fn suggest_inner(
+        &mut self,
+        name: &str,
+        dist: &Distribution,
+        owner: RangeOwner,
+    ) -> Result<ParamValue> {
         dist.validate()?;
         if self.run.pruned {
             return Err(Error::TrialPruned);
@@ -827,6 +1123,25 @@ impl<'a> TrialCtx<'a> {
             if let Some(value) = self.run.resolved.get(name) {
                 return Ok(*value);
             }
+        }
+
+        // a closed suggest on an open parameter is refused, and the
+        // error names the fix. Live asks only — a settled replay answers from
+        // the trial's own record and never consults the registry —
+        // and only for a caller-owned range: `suggest_declared` and
+        // `suggest_open_*` take the study's own range and cannot contradict
+        // it. On a fresh study the slot is empty and a closed suggest simply
+        // declares the parameter closed, so this cannot misfire.
+        if matches!(owner, RangeOwner::Caller)
+            && !self.run.params_are_settled()
+            && self.open_policy(name)?.is_some()
+        {
+            return Err(Error::Incompatible {
+                param: name.to_owned(),
+                reason: format!(
+                    "parameter `{name}` is declared open by this study's space policy, so its                      range lives in the policy and not at the call site. Replace the closed                      `suggest` with `suggest_open_*` and pass the same seed the policy was                      declared with"
+                ),
+            });
         }
 
         let (value, already_persisted) = self.resolve(name, dist)?;
@@ -1052,11 +1367,13 @@ fn wrong_kind(name: &str, expected: &str, value: ParamValue) -> Error {
 mod tests {
     use super::{Objective, Outcome, TrialCtx};
     use crate::clock::ManualClock;
-    use crate::error::Result;
+    use crate::error::{Error, Result};
     use crate::sampler::Random;
     use crate::seed::{Stream, seed_for};
-    use crate::space::{Distribution, ParamSpec, SpaceSchema};
+    use crate::seed_protocol::SeedProtocol;
+    use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
     use crate::study::{Budget, Study, StudyConfig};
+    use crate::trial::TrialTemplate;
     use std::sync::Arc;
 
     /// A study whose contexts are real: every method below is exercised
@@ -1180,6 +1497,128 @@ mod tests {
             "the declared-support draw must not be replayed through another support"
         );
         assert!(wide.contains(&drifted));
+    }
+
+    /// `suggest_declared` must resolve exactly like the old spelling — a
+    /// closed `suggest` naming the space's own distribution — for a name the
+    /// trial's ask-time space already declares. This is the equivalence the
+    /// method's whole simplification claim rests on.
+    #[test]
+    fn suggest_declared_matches_the_old_spelling_for_a_declared_name() {
+        let dist = Distribution::float(0.0, 1.0).unwrap();
+        let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(
+                StudyConfig::new("suggest-declared")
+                    .with_seed(42)
+                    .with_space(space),
+            )
+            .unwrap();
+
+        let mut ctx = study.ask().unwrap().unwrap();
+        let seed = ctx.meta().sampler_seed;
+        let value = ctx.suggest_declared("x").unwrap();
+        assert_eq!(
+            value,
+            Random::new().draw(seed, "x", &dist).unwrap(),
+            "suggest_declared must resolve exactly like a closed suggest naming the same \
+             distribution"
+        );
+        assert_eq!(ctx.distribution("x"), Some(&dist));
+    }
+
+    /// A name the ask-time space does not declare is a typed error, never a
+    /// panic: unlike the typed `suggest_*` helpers, `suggest_declared` has no
+    /// caller-supplied range to fall back on.
+    #[test]
+    fn suggest_declared_refuses_a_name_the_space_does_not_know() {
+        let study = study(Budget::unbounded());
+        let mut ctx = ctx_at(&study, 0);
+        assert!(matches!(
+            ctx.suggest_declared("ghost"),
+            Err(Error::UnknownParam(name)) if name == "ghost"
+        ));
+    }
+
+    /// A held-out replay resolves a **categorical** fixed parameter
+    /// from the trial's own record with no distribution consulted, recorded,
+    /// or invented — the exact case a fabricated stand-in got silently wrong
+    /// (it rendered the index, e.g. `"1"`, instead of refusing to answer a
+    /// question it cannot truthfully answer). This drives `suggest_declared`
+    /// through the real `Study::reevaluate` replay path — the same
+    /// `TrialRuntime` construction `held_out_subprocess_replay_...` and
+    /// `tuned_config_beats_the_default_on_test_seeds` exercise — rather than
+    /// a hand-built context, so it is the production code path, not a stand-in
+    /// for it. A resumed trial shares the identical `params_are_settled`
+    /// branch (see `suggest_declared`'s "Resumed and held-out trials"), so
+    /// this test covers both trial states by construction, not by analogy.
+    #[test]
+    fn suggest_declared_resolves_a_held_out_categorical_replay_with_nothing_invented() {
+        let space = SpaceSchema::new([ParamSpec::new(
+            "opt",
+            Distribution::cat_labels(["adam", "sgd"]).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .seed_protocol(SeedProtocol::new().with_tune_seeds(1).with_test_seeds(1))
+            .create(
+                StudyConfig::new("suggest-declared-replay")
+                    .with_seed(7)
+                    .with_space(space),
+            )
+            .unwrap();
+
+        let mut ctx = study.ask().unwrap().unwrap();
+        let picked = ctx.suggest_declared("opt").unwrap();
+        assert!(matches!(picked, ParamValue::Cat(_)), "a categorical value");
+        study.tell(ctx, 0.0.into()).unwrap();
+
+        let report = study
+            .reevaluate(
+                move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+                    let replayed = ctx.suggest_declared("opt")?;
+                    // The replay answers `distribution` from the trial's own
+                    // recorded audit trail — not from an ask-time space (none
+                    // exists here) and never from thin air. That is what lets
+                    // a replaying objective resolve a categorical index back
+                    // to its label, which a bare `Cat(u32)` cannot do alone.
+                    let recorded = ctx.distribution("opt").is_some_and(|dist| {
+                        *dist == Distribution::cat_labels(["adam", "sgd"]).unwrap()
+                    });
+                    Ok(f64::from(u8::from(replayed == picked && recorded)).into())
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            report.entries.first().map(|entry| entry.test_value),
+            Some(1.0),
+            "the replay must answer with the trial's own recorded categorical value and its \
+             own recorded distribution"
+        );
+    }
+
+    /// A live ask must not treat "fixed" as license to
+    /// skip needing a declared distribution. `suggest_declared`'s contract is
+    /// resolving from the study's declared space; a live ask's space missing
+    /// `name` is not the deliberate absence a replay's is, so this must refuse
+    /// exactly as an unfixed, undeclared name would — never persist a
+    /// fabricated single-point range as if it were real.
+    #[test]
+    fn suggest_declared_refuses_a_live_enqueued_name_the_space_does_not_declare() {
+        let study = study(Budget::unbounded());
+        let mut fixed = Assignment::new();
+        fixed.insert("k", ParamValue::I64(7));
+        study.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+
+        let mut ctx = ctx_at(&study, 0);
+        assert!(matches!(
+            ctx.suggest_declared("k"),
+            Err(Error::UnknownParam(name)) if name == "k"
+        ));
     }
 
     /// A context is `Debug` without demanding `Debug` of the four seams.

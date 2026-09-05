@@ -10,9 +10,9 @@ Everything here is runnable locally. There is no gate that only exists in CI.
 ## Core project rules
 
 1. **No new unreviewed `unsafe`.** Workspace crates forbid it except
-   `atune_py`, which sets `unsafe_code = "deny"` and documents its two binding
-   invariants at the operation sites. Any widening needs a soundness argument
-   and focused tests.
+   `atune_py`, which sets `unsafe_code = "deny"` and documents its four
+   hand-written binding operations at the operation sites. Any widening needs a
+   soundness argument and focused tests.
 1. **No panics on library paths.** `Result` and `thiserror`; `unwrap`/`expect`
    only in tests or provably-infallible spots that carry a comment saying why.
 1. **`atune_core` stays browser-clean.** No clock, no filesystem, no threads in
@@ -24,6 +24,32 @@ Everything here is runnable locally. There is no gate that only exists in CI.
 1. **No gate is weakened to make a change pass.** Not with an `#[allow]`, not
    with an `#[ignore]`, not with a wildcard that hides a difference. A gate that
    cannot go red is a gate nobody reads.
+
+## Dependency changes
+
+Every direct dependency needs either a compiled source use or a written reason
+in its manifest covering a build script, procedural macro, generated surface,
+target-specific path, example, test, or optional feature. Before adding or
+removing an edge, inspect the package in its native, WASM, no-default, and
+relevant solo-feature configurations; workspace feature unification is not
+proof that the edge is necessary or unnecessary.
+
+Pinned `cargo-machete 0.9.2` is the supported inventory and a protected Rust
+gate. A reported edge is a review prompt, not automatic deletion: verify the
+cases above, make the smallest manifest change, update `Cargo.lock`, then rerun
+the affected isolated checks and `cargo machete`. Put a narrowly explained
+`package.metadata.cargo-machete.ignored` entry beside a proven false positive;
+never silence a whole class. Do not make `cargo udeps` a required gate until the
+project has an explicit false-positive policy for build scripts, proc macros,
+examples, tests, target dependencies, and optional features. Transitive version
+duplicates are upstream graph facts unless a first-party edge can remove them
+without changing behavior.
+
+CI actions use reviewed full commit SHAs; tool and interpreter inputs use exact
+versions. Automated update proposals still require review of the upstream diff
+and the affected workflow before the pin moves. Python documentation inputs are
+declared in `docs/requirements.in`; the universal, hash-checked
+`docs/requirements.txt` and its freshness check own the resolved graph.
 
 ## The gates
 
@@ -46,7 +72,7 @@ order that fails fastest.
 | 12 | Every CLI documentation block runs | `cargo test -p atune_cli --test cli_docs` |
 | 13 | Rust and Python agree, bit for bit | `cargo dev check-parity` |
 | 14 | The site builds with no warning | `uv run --with-requirements docs/requirements.txt mkdocs build --strict` |
-| 15 | The `docs.rs` build succeeds | `CARGO_TARGET_DIR=target/docsrs RUSTDOCFLAGS='--cfg docsrs' cargo +nightly doc -p atune_core -p atune_derive -p atune -p atune_cli --all-features --no-deps` |
+| 15 | The `docs.rs` build succeeds | `CARGO_TARGET_DIR=target/docsrs RUSTDOCFLAGS='--cfg docsrs' cargo +nightly doc -p <crate> --all-features --no-deps`, once per published crate (`atune_core`, `atune_derive`, `atune`, `atune_cli`) — **one invocation each, not one over four**: docs.rs builds crates alone, and a unified build is strictly weaker than the thing this gate predicts |
 
 Four traps in that list, each of which has cost this project a bug:
 
@@ -57,8 +83,30 @@ Four traps in that list, each of which has cost this project a bug:
 - **A doctest inside a feature-gated module is invisible without the feature**,
   which is why gate 6 exists as its own line.
 - **All-on and all-off do not cover the single-feature combinations.** A bug can
-  live in exactly one feature set; CI runs the combinations individually, and so
-  should you if you touched feature-gated code.
+  live in exactly one feature set; CI runs the combinations individually — ten
+  solo-feature test runs today — and so should you if you touched feature-gated
+  code.
+
+The fast tier is slightly wider than the table: CI's per-push jobs also run
+`cargo dev check-api-links` (after a fresh `cargo doc`), `cargo dev
+check-lints`, `cargo dev check-guide-links`, `cargo deny check advisories bans
+licenses sources` (pinned `cargo-deny`), the facade's no-default leg, and the
+GUI's `wasm32` check. Every one is an ordinary local command; they sit outside
+the table only because the fifteen above are the ones every change owes, while
+these fire on the subsystems they guard.
+
+One more layer exists beside the gates: **pre-commit hooks**
+(`.pre-commit-config.yaml` is the authority; `pre-commit install` turns them
+on). They are optional automation, not additional obligations — most mirror
+gates 1–4 and 8 — but a few checks live *only* there: the Miri target,
+`codespell`, and `mdformat` over the non-`docs/` markdown. The Miri hook runs
+the 20-test `atune_core` `snapshot` integration target with
+`--no-default-features` and strict provenance on pinned
+`nightly-2026-07-26`; install it with
+`rustup component add --toolchain nightly-2026-07-26 miri`. It does not claim
+workspace, OS-backed Journal, `faer`, or PyO3 coverage; the ordinary backend
+suite, targeted sanitizer, and free-threaded-runtime evidence own those
+surfaces. Nothing in this table silently depends on the optional hooks.
 
 Gate 14 has a precondition: the Python API reference is produced by *importing*
 the module, so the build needs an activated virtual environment with the wheel in
@@ -73,81 +121,55 @@ untrustworthy or unrunnable.
 
 | Tier | What is in it | Who runs it, and when | What a failure means |
 |---|---|---|---|
-| **fast** | the fifteen gates above | every change, locally and in the `release_gate` and `wasm` CI jobs | a regression; fix before proposing |
+| **fast** | the fifteen gates above, plus the CI extras listed after the traps | every change, locally and in the `release_gate` and `wasm` CI jobs | a regression; fix before proposing |
 | **slow** | the `#[ignore]`d GP sweep and the heavy benchmark oracles — kept out of the fast loop by their *cost*, not by their prerequisites | the `slow` CI job, on every push to `main` and on demand; locally with `cargo test -p atune_bench --release -- --ignored` | a real regression: nothing here depends on a machine outside the runner |
 | **live** | the environment-gated suites — the journal's real shared filesystem case (`ATUNE_NFS_DIR`) and the four real-Oniro cases (`ONIRO_CLI`) | the `live` CI job, dispatched manually onto a runner that actually has both; never on a schedule | either a real regression *or* a changed external contract — read the retained logs before deciding which |
 
 The live tier is manual on purpose. A hosted runner has neither a shared
 filesystem nor an Oniro binary, so a scheduled run would fail for the wrong
 reason every time and teach everyone to ignore it. The job refuses to start
-without both prerequisites rather than reporting a pass it did not earn, and it
-retains its logs for ninety days — an environment-gated claim is only worth the
-evidence that survives the machine that produced it.
+without both prerequisites rather than reporting a pass it did not earn. The
+self-hosted runner supplies `ATUNE_NFS_DIR`, `ONIRO_CLI`, `ONIRO_REPO`, and
+`GYMNASIUM_RS_REPO`; the dispatch supplies the full expected Oniro and
+gymnasium_rs commits. The preflight requires a Linux `nfs` or `nfs4` mount and
+clean sibling trees at those commits, then retains the environment manifest,
+explicit exit codes, logs, and Oniro run roots for ninety days. An
+environment-gated claim is only worth the evidence that survives the machine
+that produced it.
 
-Gate 15 deliberately does not pass `-D warnings`: `docs.rs` reports warnings and
-publishes anyway, so the question is whether the build succeeds. It needs a
-nightly toolchain at or above the workspace's Rust version.
+
+## Evidence outside local gates
+
+Local green output does not prove these surfaces:
+
+| Surface | Prerequisite | Required evidence |
+|---|---|---|
+| Real NFS | Linux; readable `/proc/self/mountinfo`; an absolute, canonicalizable, writable `ATUNE_NFS_DIR` whose filesystem type is exactly `nfs` or `nfs4` | Mount identity, commit, six-worker × 25-trial ignored-test log, explicit exit code |
+| Real Oniro | Unix; executable `ONIRO_CLI`; clean Oniro and gymnasium_rs trees at explicitly expected commits | Binary SHA-256, sibling commits/status, schema-1 four-test log, explicit exit code, retained roots |
+| Hosted platform matrix | Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64 native runners | Full gate logs, five native wheel installs, and production `manylinux_2_17` proof |
+| Hosted CI/Pages | Maintainer-enabled protected runs; registered workflows; `gh-pages` deployment configured for the repository's final name and site URL | Run IDs, immutable artifacts, deployment commit, and public URL checks |
+| Fresh advisories | An online isolated advisory index | Exact cargo-deny version, index revision, lockfile, and full standard-fetch report; protected rerun remains a release gate |
+| Crate/wheel/sdist artifacts | Locally buildable artifacts | Isolated consumer installs/imports and a deterministic manifest |
+| Publication/signing/rollback | Explicit maintainer authorization | Registry receipts, signatures or provenance, and a staging rollback rehearsal |
+
+Gate 15 needs a nightly toolchain at or above the workspace's Rust version,
+and runs **without** `-D warnings` deliberately (decided 2026-08-26): docs.rs
+reports warnings and publishes anyway, so the gate asserts what docs.rs will
+actually do — the build succeeds — and adding the flag would couple it to
+nightly's evolving lint set. Lint enforcement lives in gate 8, whose stable
+rustdoc runs `-D warnings` on both feature sets.
 
 ## The parity gate
 
-Gate 13 is the one that is unusual enough to need its own instructions.
-
-**What it asserts.** Each pair listed in `examples/parity.toml` has a Rust arm
-and a Python arm. Both print a canonical `atune-parity/1` block at the end of the
-run — study, seed, trial count, sampler, and the winning trial's number, value
-and parameters. The gate runs both and requires the blocks to match: the header
-byte-equal, the same keys in ascending order, string fields byte-equal, and float
-fields **equal as raw `f64` bits** after parsing. That is atune's determinism
-contract, asserted across the binding boundary.
-
-**How to run it.**
-
-- `cargo dev check-parity` runs both arms of every pair. It needs the wheel
-  built, so run `maturin develop --release -m crates/atune_py/Cargo.toml` first.
-- `cargo dev check-parity --rust-golden` runs only the Rust arms and compares
-  each against a committed golden file. No Python needed, which is why this half
-  runs in the fast per-push gate.
-- `cargo dev run-examples` runs every example, paired or not.
-
-**When it reddens.** The failure names the pair, the first differing key, and
-both values with their bit patterns. Work through these in order:
-
-1. **You changed one arm of a pair.** Change the other. The two programs are
-   idiomatic in their own language but arithmetically identical: same operation
-   order, and no fused multiply-add on either side, because `f64::mul_add` has no
-   pre-3.13 Python counterpart and the fused and unfused spellings agree only for
-   particular inputs.
-1. **You changed a sampler, scheduler or seed derivation on purpose.** Then every
-   pair's numbers move together, and the Rust goldens are stale by design.
-   Re-bless them with `ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden`
-   and **read the diff** — that file is the record of the change in behaviour.
-   Never bless without reading it.
-1. **Only `best.value` differs, in the last bits, and you changed neither arm.**
-   Check that both arms ran on the same machine. `f64::cos` and `math.cos` both
-   defer to the platform's C library, which is not required to be correctly
-   rounded, so a cross-machine comparison is a statement about libm rather than
-   about atune. The goldens name the platform they were blessed on.
-1. **The trial count differs.** Something is history-dependent and running in
-   parallel. A parity example that uses a history-dependent sampler or scheduler
-   must run with a parallelism of one: the interleaving decides the history, and
-   the history decides the answer.
-1. **Neither arm changed and neither of the above applies.** That is a real
-   determinism bug, and it is the outcome the gate exists for. Do not paper over
-   it.
-
-**What you may not do.** Do not add a tolerance to make a comparison pass. Do not
-delete a pair to make the gate quiet: every example under `examples/` must appear
-in `examples/parity.toml`, either as a `[[pair]]` or as an `[[unpaired]]` entry
-**with a reason**, and a file in neither is a parse error. If an objective
-genuinely cannot be spelled identically in both languages, the pair downgrades to
-`compare = "params-only"` — parameters and trial number still bit-equal, the value
-to a declared tolerance — and that mode requires a reason too, which is rendered
-on the example's own page.
+Gate 13 is unusual enough to need its own page:
+[the parity gate](parity-gate.md) — what bit-for-bit equality asserts, how to
+run both halves, the five causes of a red in the order to check them, and what
+you may not do to make it quiet.
 
 ## Generated pages are not edited
 
-Seven pages under `reference/` and the Python type stub are written by
-`cargo dev generate-all`, from the code's own registries: the `clap` command
+Seven pages under `reference/`, the three Python type stubs, and `docs/api_links.yml`
+are written by `cargo dev generate-all`, from the code's own registries: the `clap` command
 tree, the `[features]` tables, the error enum, the sampler and scheduler
 catalogues. They carry begin/end pragmas, and gate 9 fails when a checked-in file
 has drifted.

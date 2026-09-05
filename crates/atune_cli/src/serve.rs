@@ -4,8 +4,8 @@
 //! tool shares), binds a listener (loopback by default), prints the bound
 //! address and the connection limit, warns loudly if the bind is non-loopback,
 //! and hands off to the `RemoteStorage` accept loop — which never returns. The
-//! security posture is deliberate: no auth, no TLS; identity is the
-//! network's (tailscale / VPN / trusted LAN).
+//! security posture is deliberate: no auth, no TLS; identity and access
+//! control belong to an outer VPN/firewall/ACL or layer-4 mTLS proxy.
 use std::net::TcpListener;
 
 use crate::cli::ServeArgs;
@@ -44,10 +44,10 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
             args.storage
         );
         eprintln!(
-            "atune serve: WARNING — {local} is not a loopback address. This store is \
-             UNAUTHENTICATED and UNENCRYPTED: anyone who can reach it can read and modify every \
-             study. Only expose it on a network that supplies the transport identity atune does \
-             not — tailscale, a VPN, or a private LAN. See https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/"
+            "atune serve: WARNING — non-loopback bind {local}. This store has no authentication \
+             or TLS: anyone who can reach it can read and modify every study. Restrict access \
+             with a VPN or mTLS proxy and a host firewall/ACL; never expose it directly to the \
+             internet. See https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/"
         );
     }
 

@@ -9,11 +9,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
 
 use atune::remote::RemoteStorage;
+use atune::remote::{ServeConfig, serve_with};
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::StudyConfig;
 use atune_core::telemetry::{METRICS_TARGET, Metric};
 use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// One captured metric event, as an exporter would see it: two label strings,
 /// a value, and the operation it belongs to.
@@ -62,7 +65,7 @@ impl Capture {
 
 impl tracing::Subscriber for Capture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == METRICS_TARGET
+        metadata.target() == METRICS_TARGET || metadata.target() == "atune::remote"
     }
 
     fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -87,11 +90,61 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
+/// Raises the process-global `tracing` state once, so a *scoped* subscriber can
+/// be heard at all.
+///
+/// `tracing`'s macros consult the global max-level filter and the cached
+/// per-callsite `Interest` before they consult any subscriber, and both are
+/// derived from the **global** default — which, with only `with_default` in
+/// play, is `NoSubscriber`. A permissive global default installed once puts
+/// those two gates in a state where the scoped subscribers below are actually
+/// asked.
+///
+/// Without it the first scoped capture in a fresh process sees nothing:
+/// `a_remote_call_emits_a_joinable_queue_time_and_latency` failed **10 runs out
+/// of 10** under `--test-threads=1`, where it is the one that runs first, and
+/// about 1 in 10 with the default thread count, where its sibling sometimes
+/// warms the gates first. The claim was never wrong — the events are emitted —
+/// but nothing could hear them.
+///
+/// The same fix, for the same mechanism, as `atune_core`'s
+/// `study::handle::telemetry_tests::open_the_global_gates`, which measured 0
+/// failures in 80 after it. This file is the copy that missed it; the two
+/// cannot share one helper, because they are different binaries.
+///
+/// A permissive default changes nothing either test asserts: it answers `true`
+/// and discards, so the "no subscriber installed" half below still runs with no
+/// *capturing* subscriber, and now genuinely emits rather than being filtered
+/// out before it can — which is the stronger version of that equivalence claim.
+fn open_the_global_gates() {
+    struct Permissive;
+    impl tracing::Subscriber for Permissive {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Err means the other test won the race and set one first, which is
+        // just as good: what matters is that *a* global default exists.
+        let _ = tracing::subscriber::set_global_default(Permissive);
+    });
+}
+
 /// Every remote call emits its queue time and its latency, and the two carry
 /// the same operation id so an operator can tell "waiting for the handle" from
 /// "waiting for the server" *for one call* rather than in aggregate.
 #[test]
 fn a_remote_call_emits_a_joinable_queue_time_and_latency() {
+    open_the_global_gates();
     let capture = Capture::default();
     let seen = capture.clone();
 
@@ -156,11 +209,259 @@ fn a_remote_call_emits_a_joinable_queue_time_and_latency() {
     }
 }
 
+/// Lifecycle calls use the lazy control connection, but keep the same closed
+/// metric contract and one correlation value for queue plus end-to-end time.
+#[test]
+fn a_lifecycle_control_call_emits_joinable_remote_metrics() {
+    open_the_global_gates();
+    let capture = Capture::default();
+    let seen = capture.clone();
+
+    tracing::subscriber::with_default(capture, || {
+        let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+        let study = remote
+            .create_study(StudyConfig::new("lifecycle-telemetry"))
+            .unwrap();
+        let before = seen.events().len();
+        remote
+            .trial_lifecycle()
+            .unwrap()
+            .reserve_and_create_if_budget(atune_core::storage::ReserveAndCreateRequest::new(
+                study,
+                Some(1),
+            ))
+            .unwrap();
+        let events = seen.events();
+        let lifecycle_events = &events[before..];
+        let queue: Vec<&Event> = lifecycle_events
+            .iter()
+            .filter(|event| event.get("metric") == Metric::RemoteQueueTime.name())
+            .collect();
+        let latency: Vec<&Event> = lifecycle_events
+            .iter()
+            .filter(|event| event.get("metric") == Metric::RemoteRequestLatency.name())
+            .collect();
+        assert_eq!(queue.len(), 1, "one lifecycle call has one queue metric");
+        assert_eq!(
+            latency.len(),
+            1,
+            "one lifecycle call has one latency metric"
+        );
+        assert_eq!(queue[0].get("operation"), latency[0].get("operation"));
+        assert_ne!(queue[0].get("operation"), "0");
+        assert_eq!(queue[0].get("outcome"), "ok");
+        assert_eq!(latency[0].get("outcome"), "ok");
+        for event in queue.iter().chain(&latency) {
+            let mut names: Vec<&str> = event.fields.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                vec!["metric", "operation", "outcome", "value"],
+                "lifecycle metrics must not carry payload or identifier labels"
+            );
+        }
+    });
+}
+
+/// A remote observer hydrates through the same canonical snapshot seam as an
+/// in-process reader. The structural metrics therefore retain their exact
+/// closed names and counts across the transport rather than being replaced by
+/// a remote-specific approximation.
+#[test]
+fn a_remote_snapshot_keeps_structural_metric_parity() {
+    open_the_global_gates();
+    let capture = Capture::default();
+    let seen = capture.clone();
+
+    tracing::subscriber::with_default(capture, || {
+        let backend = Arc::new(MemStorage::new());
+        let study = backend
+            .create_study(StudyConfig::new("remote-snapshot-telemetry"))
+            .unwrap();
+        backend.create_trial(study, None).unwrap();
+        backend.create_trial(study, None).unwrap();
+        let remote = Arc::new(RemoteStorage::serve_embedded(backend).unwrap());
+        atune_core::study::StudyReader::new(remote, study).unwrap();
+    });
+
+    let events = seen.events();
+    let structural: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|event| {
+            let metric = event.get("metric");
+            matches!(
+                metric,
+                "snapshot_trials" | "snapshot_state_entries" | "snapshot_pending_outbox"
+            )
+            .then_some((metric, event.get("value")))
+        })
+        .collect();
+    assert_eq!(
+        structural,
+        vec![
+            (Metric::SnapshotTrials.name(), "2"),
+            (Metric::SnapshotStateEntries.name(), "0"),
+            (Metric::SnapshotPendingOutbox.name(), "0"),
+        ]
+    );
+}
+
+/// A snapshot larger than one wire page still emits one exact structural
+/// count for every hydrated component. State and a pending outbox are placed
+/// after the trial-page boundary so the server must carry them through the
+/// continuation page rather than dropping or double-counting them.
+#[test]
+fn a_remote_multi_page_snapshot_counts_trials_state_and_pending_outbox_exactly() {
+    open_the_global_gates();
+    let capture = Capture::default();
+    let seen = capture.clone();
+
+    tracing::subscriber::with_default(capture, || {
+        use atune_core::id::WorkerId;
+        use atune_core::pareto::constraint::{
+            CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, constraint_scope,
+        };
+        use atune_core::storage::{
+            ClaimRequest, ClaimTarget, FinalizationIntent, ReservationOutcome,
+            ReserveAndCreateRequest, StateBlob, TerminalOutcome, TerminalRequest,
+        };
+        use atune_core::study::StudyReader;
+
+        let backend = Arc::new(MemStorage::new());
+        let study = backend
+            .create_study(StudyConfig::new("remote-multi-page-telemetry"))
+            .unwrap();
+        let first = backend.create_trial(study, None).unwrap();
+        for _ in 0..512 {
+            backend.create_trial(study, None).unwrap();
+        }
+        backend
+            .put_state(
+                constraint_scope(study, first.id),
+                StateBlob::new(
+                    CONSTRAINT_BLOB_KIND,
+                    CONSTRAINT_BLOB_VERSION,
+                    serde_json::json!({"values": []}),
+                ),
+            )
+            .unwrap();
+
+        let lifecycle = backend.trial_lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1_000)))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("the lifecycle budget admits one trial"),
+        };
+        let token = lifecycle
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(71),
+                10,
+            ))
+            .unwrap();
+        lifecycle
+            .terminal_with_intent(
+                TerminalRequest::new(token, TerminalOutcome::Failed("pending".to_owned())),
+                FinalizationIntent::new(),
+            )
+            .unwrap();
+
+        let remote = Arc::new(RemoteStorage::serve_embedded(backend).unwrap());
+        let reader = StudyReader::new(remote, study).unwrap();
+        assert_eq!(reader.snapshot().view().len(), 514);
+        assert_eq!(reader.snapshot().pending_finalizations().len(), 1);
+    });
+
+    let events = seen.events();
+    let structural: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|event| {
+            let metric = event.get("metric");
+            matches!(
+                metric,
+                "snapshot_trials" | "snapshot_state_entries" | "snapshot_pending_outbox"
+            )
+            .then_some((metric, event.get("value")))
+        })
+        .collect();
+    assert_eq!(
+        structural,
+        vec![
+            (Metric::SnapshotTrials.name(), "514"),
+            (Metric::SnapshotStateEntries.name(), "1"),
+            (Metric::SnapshotPendingOutbox.name(), "1"),
+        ],
+        "multi-page remote hydration must preserve exact structural counts"
+    );
+}
+
+/// An expired pinned page produces one explicit, bounded restart event. The
+/// event carries only its closed reason and a join value; study/trial payloads
+/// never enter the telemetry record.
+#[test]
+fn an_expired_page_emits_a_distinct_restart_event() {
+    open_the_global_gates();
+    let capture = Capture::default();
+    let seen = capture.clone();
+
+    tracing::subscriber::with_default(capture, || {
+        let backend = Arc::new(MemStorage::new());
+        let study = backend
+            .create_study(StudyConfig::new("page-restart-telemetry"))
+            .unwrap();
+        backend.create_trial(study, None).unwrap();
+        backend.create_trial(study, None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServeConfig::new().with_page_session_ttl(Duration::ZERO);
+        let _server = std::thread::spawn(move || serve_with(backend, listener, config));
+        let remote = RemoteStorage::connect(addr).unwrap();
+        let result = remote.sync_limited(study, atune_core::storage::Cursor::BEGIN, 1);
+        assert!(
+            matches!(result, Err(atune_core::error::Error::Storage(message)) if message.contains("page session"))
+        );
+    });
+
+    let events = seen.events();
+    let restarts: Vec<&Event> = events
+        .iter()
+        .filter(|event| event.get("event") == "page_session_restart")
+        .collect();
+    assert_eq!(
+        restarts.len(),
+        1,
+        "one bounded restart attempt is observable"
+    );
+    assert_eq!(restarts[0].get("reason"), "server_session_unavailable");
+    assert_ne!(restarts[0].get("operation"), "0");
+    let mut names: Vec<&str> = restarts[0].fields.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["event", "message", "operation", "reason"],
+        "page restart telemetry has one closed, privacy-safe field set"
+    );
+    let restart_metrics: Vec<&Event> = events
+        .iter()
+        .filter(|event| event.get("metric") == Metric::RemotePageRestart.name())
+        .collect();
+    assert_eq!(restart_metrics.len(), 1);
+    assert_eq!(restart_metrics[0].get("outcome"), "ok");
+    assert_eq!(restart_metrics[0].get("value"), "1");
+    assert_eq!(
+        restart_metrics[0].get("operation"),
+        restarts[0].get("operation")
+    );
+}
+
 /// Telemetry-off equivalence: with no subscriber installed, the same calls
 /// return the same answers. A metric that could change a result would not be a
 /// measurement.
 #[test]
 fn the_same_calls_behave_identically_with_no_subscriber_installed() {
+    open_the_global_gates();
     let observed = {
         let capture = Capture::default();
         let seen = capture.clone();

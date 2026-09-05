@@ -20,15 +20,17 @@
 //! - **version handshake**: a client announcing the wrong wire version is
 //!   cleanly refused;
 //! - **hostile frame**: a malformed request line gets a clean error response and
-//!   the server keeps serving.
+//!   the server keeps serving;
+//! - **bind security**: a wildcard bind warns before a handshake is accepted,
+//!   while a loopback bind emits no such warning.
 
 use atune::id::StudyId;
 use atune::storage::{Cursor, Storage};
 use atune::study::StudyConfig;
 use atune::trial::TrialState;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Barrier};
 use tempfile::TempDir;
 
@@ -76,6 +78,111 @@ fn read_bound_addr(stdout: ChildStdout) -> String {
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap_or_else(|| panic!("no address in the serve banner: {line:?}"))
         .to_owned()
+}
+
+/// A serve child whose stderr remains available for checking the security
+/// banner. The process is stopped explicitly by tests after the handshake;
+/// `Drop` still cleans it up if an assertion fails first.
+struct WarningServer {
+    child: Child,
+    addr: String,
+    stderr: BufReader<ChildStderr>,
+}
+
+impl Drop for WarningServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl WarningServer {
+    /// Stops the server and returns all stderr emitted before shutdown.
+    fn stop_and_collect_stderr(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut stderr = String::new();
+        self.stderr
+            .read_to_string(&mut stderr)
+            .expect("read serve stderr after child exit");
+        stderr
+    }
+
+    /// Returns the loopback endpoint for a wildcard listener's ephemeral port.
+    fn loopback_addr(&self) -> SocketAddr {
+        let bound: SocketAddr = self.addr.parse().expect("parse serve address");
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound.port())
+    }
+}
+
+/// Spawns `atune serve` with an explicit bind address and captures stderr.
+/// `0.0.0.0:0` exercises a non-loopback bind without requiring another
+/// interface; clients still connect through `127.0.0.1`.
+fn spawn_warning_server(bind: &str) -> WarningServer {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_atune"))
+        .args(["serve", "--storage", ":memory:", "--bind", bind])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the `atune serve` child");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let addr = read_bound_addr(stdout);
+    WarningServer {
+        child,
+        addr,
+        stderr: BufReader::new(stderr),
+    }
+}
+
+/// Completes the library handshake, proving the child reached its serving loop.
+fn assert_serving(server: &WarningServer) {
+    let spec = format!("atune://{}", server.loopback_addr());
+    atune::open_storage(&spec).expect("serve child must accept the supported handshake");
+}
+
+/// A non-loopback bind emits its security warning before the serving loop
+/// accepts a client. Wildcard binding is local-only test setup; no external
+/// interface is needed.
+#[test]
+fn non_loopback_bind_warns_before_serving() {
+    let mut server = spawn_warning_server("0.0.0.0:0");
+    let mut warning = String::new();
+    server
+        .stderr
+        .read_line(&mut warning)
+        .expect("read non-loopback warning");
+    assert!(
+        warning.starts_with("atune serve: WARNING — non-loopback bind"),
+        "non-loopback serving must warn before accepting clients: {warning}"
+    );
+    for phrase in [
+        "no authentication or TLS",
+        "VPN or mTLS proxy",
+        "host firewall/ACL",
+        "never expose it directly to the internet",
+    ] {
+        assert!(
+            warning.contains(phrase),
+            "non-loopback warning must include `{phrase}`: {warning}"
+        );
+    }
+
+    assert_serving(&server);
+}
+
+/// A loopback bind reaches the serving loop without emitting the non-loopback
+/// warning. Stopping the child first makes the complete stderr assertion
+/// deterministic without a timeout or sleep.
+#[test]
+fn loopback_bind_does_not_warn() {
+    let server = spawn_warning_server("127.0.0.1:0");
+    assert_serving(&server);
+    let stderr = server.stop_and_collect_stderr();
+    assert!(
+        !stderr.contains("atune serve: WARNING — non-loopback bind"),
+        "loopback serving must not emit the non-loopback warning: {stderr}"
+    );
 }
 
 /// Drives one worker: create `count` trials and run each to completion.
@@ -223,7 +330,7 @@ fn a_malformed_request_is_a_clean_error_and_the_server_survives() {
     let mut reader = BufReader::new(stream);
 
     // A correct handshake first.
-    writer.write_all(b"{\"atune_wire\":3}\n").unwrap();
+    writer.write_all(b"{\"atune_wire\":5}\n").unwrap();
     writer.flush().unwrap();
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -236,8 +343,13 @@ fn a_malformed_request_is_a_clean_error_and_the_server_survives() {
     reader.read_line(&mut line).unwrap();
     let response: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert!(
-        response.get("Err").is_some(),
+        response["result"].get("Err").is_some(),
         "a malformed request must yield a clean Err response: {line}"
+    );
+    assert_eq!(
+        response["seq"],
+        serde_json::Value::from(0),
+        "a frame with no readable sequence number is answered as unknown: {line}"
     );
 
     // The server is unharmed: a fresh library client does real work.

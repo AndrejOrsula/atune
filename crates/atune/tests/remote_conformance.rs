@@ -26,8 +26,8 @@ use atune::storage::RemoteStorage;
 use atune_core::storage::{MemStorage, Storage};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 mod conformance {
@@ -135,6 +135,245 @@ fn non_finite_values_round_trip_over_the_wire() {
     assert!(deltas[0].trial.values.as_ref().unwrap()[0].is_nan());
 }
 
+/// The v5 snapshot request carries every selector and returns the backend's
+/// consistency marker and side state without falling back to separate CRUD
+/// reads. This also exercises the paged snapshot session by crossing the
+/// default 512-trial page boundary.
+#[test]
+fn canonical_snapshot_round_trips_deltas_state_and_consistency() {
+    use atune_core::storage::{Scope, SnapshotConsistency, SnapshotRequest, StateBlob};
+    use atune_core::study::StudyConfig;
+
+    let remote = RemoteStorage::serve_embedded(Arc::new(MemStorage::new())).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("remote-snapshot"))
+        .unwrap();
+    for _ in 0..520 {
+        remote.create_trial(study, None).unwrap();
+    }
+    let scope = Scope::Named(study, "snapshot.extra".to_owned());
+    let blob = StateBlob::new("snapshot", 1, serde_json::json!({"ok": true}));
+    remote.put_state(scope.clone(), blob.clone()).unwrap();
+
+    let request = SnapshotRequest::new(study)
+        .with_scope(scope.clone())
+        .with_named_prefix("snapshot.");
+    let snapshot = remote.read_snapshot(&request).unwrap();
+
+    assert_eq!(snapshot.consistency(), SnapshotConsistency::Atomic);
+    assert_eq!(snapshot.deltas().len(), 520);
+    assert_eq!(snapshot.state(&scope), Some(&blob));
+    assert!(snapshot.outboxes().is_empty());
+}
+
+/// Explicit state selectors are a raw storage contract: a caller may ask for
+/// a foreign scope, and the typed one-study reader filters it later. The
+/// observer's remote representation must preserve every scope family and blob
+/// verbatim rather than silently applying the observer's study boundary on the
+/// server.
+#[test]
+fn canonical_snapshot_observer_preserves_explicit_foreign_scopes_verbatim() {
+    use atune_core::storage::{Scope, SnapshotRequest, StateBlob};
+    use atune_core::study::StudyConfig;
+
+    let backend = Arc::new(MemStorage::new());
+    let study = backend
+        .create_study(StudyConfig::new("snapshot-owner"))
+        .unwrap();
+    let foreign = backend
+        .create_study(StudyConfig::new("snapshot-foreign"))
+        .unwrap();
+    let foreign_trial = backend.create_trial(foreign, None).unwrap().id;
+    let foreign_study = Scope::Study(foreign);
+    let foreign_sampler = Scope::Sampler(foreign);
+    let foreign_scheduler = Scope::Scheduler(foreign);
+    let foreign_trial_scope = Scope::Trial(foreign_trial);
+    let foreign_named = Scope::Named(foreign, "foreign.slot".to_owned());
+    let study_blob = StateBlob::new("study", 1, serde_json::json!({"owner": false}));
+    let sampler_blob = StateBlob::new("sampler", 1, serde_json::json!({"owner": false}));
+    let scheduler_blob = StateBlob::new("scheduler", 1, serde_json::json!({"owner": false}));
+    let trial_blob = StateBlob::new("trial", 1, serde_json::json!({"owner": false}));
+    let named_blob = StateBlob::new("named", 2, serde_json::json!({"owner": false}));
+    backend
+        .put_state(foreign_study.clone(), study_blob)
+        .unwrap();
+    backend
+        .put_state(foreign_sampler.clone(), sampler_blob)
+        .unwrap();
+    backend
+        .put_state(foreign_scheduler.clone(), scheduler_blob)
+        .unwrap();
+    backend
+        .put_state(foreign_trial_scope.clone(), trial_blob)
+        .unwrap();
+    backend
+        .put_state(foreign_named.clone(), named_blob)
+        .unwrap();
+
+    let request = SnapshotRequest::new(study)
+        .with_scope(foreign_study)
+        .with_scope(foreign_sampler)
+        .with_scope(foreign_scheduler)
+        .with_scope(foreign_trial_scope)
+        .with_scope(foreign_named);
+    let expected = backend.read_snapshot(&request).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_backend = backend.clone();
+    thread::spawn(move || atune::remote::serve(server_backend, listener));
+    let observer = RemoteStorage::connect_observer(addr).unwrap();
+    let actual = observer.read_snapshot(&request).unwrap();
+
+    assert_eq!(actual.deltas(), expected.deltas());
+    assert_eq!(actual.cursor(), expected.cursor());
+    assert_eq!(actual.states(), expected.states());
+    assert_eq!(actual.outboxes(), expected.outboxes());
+    assert_eq!(actual.consistency(), expected.consistency());
+}
+
+/// Observer is a negotiated server role, not a client-side promise. Reads
+/// work, while both raw CRUD and the lifecycle mutation envelope are rejected
+/// by the server even when the caller reaches the trait objects directly.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one observer scenario covers every raw and lifecycle mutation family"
+)]
+fn observer_role_reads_but_rejects_every_write() {
+    use atune_core::error::Error;
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
+        FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest,
+        OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, RenewRequest,
+        ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, TerminalOutcome,
+        TerminalRequest,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::trial::TrialState;
+
+    fn assert_observer_reject<T>(result: atune_core::error::Result<T>) {
+        assert!(matches!(
+            result,
+            Err(Error::Unsupported(message)) if message.contains("observer")
+        ));
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || atune::remote::serve(Arc::new(MemStorage::new()), listener));
+
+    let writer = RemoteStorage::connect(addr).unwrap();
+    let study = writer.create_study(StudyConfig::new("observer")).unwrap();
+    let observer = RemoteStorage::connect_observer(addr).unwrap();
+    let observer_two = RemoteStorage::connect_observer(addr).unwrap();
+    assert_eq!(observer.study_config(study).unwrap().name(), "observer");
+    assert_eq!(observer_two.study_config(study).unwrap().name(), "observer");
+
+    // Both observers read the revision written after their handshakes. This
+    // proves the role is compatible with independent refreshers, not a frozen
+    // one-time view.
+    let trial = writer.create_trial(study, None).unwrap();
+    writer
+        .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+        .unwrap();
+    writer.report(trial.id, 4, &[1.0]).unwrap();
+    for read_only in [&observer, &observer_two] {
+        assert_eq!(
+            read_only.get_trial(trial.id).unwrap().intermediates.len(),
+            1
+        );
+    }
+
+    // Raw CRUD mutation families all fail at the server role gate.
+    assert_observer_reject(observer.create_study(StudyConfig::new("blocked")));
+    assert_observer_reject(observer.create_trial(study, None));
+    assert_observer_reject(observer.try_transition(
+        trial.id,
+        TrialState::Waiting,
+        TrialState::Running,
+    ));
+    assert_observer_reject(observer.write_params(trial.id, &[]));
+    assert_observer_reject(observer.report(trial.id, 5, &[]));
+    assert_observer_reject(observer.set_values(trial.id, &[]));
+    assert_observer_reject(observer.set_error(trial.id, "blocked"));
+    assert_observer_reject(observer.heartbeat(trial.id, 8));
+    assert_observer_reject(observer.set_trial_user_attr(
+        trial.id,
+        "blocked",
+        serde_json::json!(true),
+    ));
+    assert_observer_reject(observer.set_study_user_attr(study, "blocked", serde_json::json!(true)));
+    assert_observer_reject(observer.put_state(
+        Scope::Study(study),
+        StateBlob::new("observer", 1, serde_json::json!({})),
+    ));
+    assert_observer_reject(
+        observer
+            .study_catalog()
+            .unwrap()
+            .create_if_empty(StudyConfig::new("blocked")),
+    );
+
+    // Exercise representative lifecycle mutations with real request shapes;
+    // none may reach the backend when the negotiated role is Observer.
+    let writer_lifecycle = writer.trial_lifecycle().unwrap();
+    let reservation = match writer_lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(8)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("writer reservation must fit"),
+    };
+    let owner = writer_lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(7),
+            10,
+        ))
+        .unwrap();
+    let observation = writer_lifecycle.observe(reservation.trial_id()).unwrap();
+    let lifecycle = observer.trial_lifecycle().unwrap();
+    assert_observer_reject(
+        lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1))),
+    );
+    assert_observer_reject(lifecycle.abandon(AbandonRequest::new(reservation, "blocked")));
+    assert_observer_reject(lifecycle.claim(ClaimRequest::new(
+        ClaimTarget::Reservation(reservation),
+        WorkerId::new(8),
+        11,
+    )));
+    assert_observer_reject(lifecycle.renew(RenewRequest::new(owner, 12)));
+    assert_observer_reject(lifecycle.fail_stale(FailStaleRequest::new(
+        observation,
+        20,
+        1,
+        "blocked",
+    )));
+    assert_observer_reject(
+        lifecycle.fenced_mutate(FencedMutationRequest::new(owner, FencedMutation::Pause)),
+    );
+    assert_observer_reject(
+        lifecycle.terminal(TerminalRequest::new(owner, TerminalOutcome::Pruned)),
+    );
+    assert_observer_reject(lifecycle.terminal_with_intent(
+        TerminalRequest::new(owner, TerminalOutcome::Pruned),
+        FinalizationIntent::new(),
+    ));
+    let outbox = OutboxKey::from_token(owner);
+    let effect = OutboxEffectKey::new(outbox, 1);
+    assert_observer_reject(
+        lifecycle.advance_outbox(OutboxAdvanceRequest::new(outbox, OutboxPhase::Initial)),
+    );
+    assert_observer_reject(lifecycle.complete_outbox_effect(OutboxEffectCompletion::new(effect)));
+    assert_observer_reject(lifecycle.create_replacement(effect));
+    assert_observer_reject(lifecycle.put_finalized_state(FinalizedStateRequest::new(
+        owner.trial_id(),
+        Scope::Trial(owner.trial_id()),
+        StateBlob::new("observer", 1, serde_json::json!({})),
+    )));
+}
+
 /// FIX B: a non-finite `MeanMinusStd` risk-aversion λ is rejected *identically*
 /// by the in-process `MemStorage` and the `RemoteStorage` proxy — an
 /// `InvalidSpace` error, not a wire-level "malformed request" — so the proxy
@@ -167,8 +406,9 @@ fn a_non_finite_lambda_is_rejected_on_both_backends() {
 fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
     use atune_core::id::WorkerId;
     use atune_core::storage::{
-        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, ReservationOutcome,
-        ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, FinalizationIntent,
+        ReservationOutcome, ReserveAndCreateRequest, SnapshotRequest, TerminalOutcome,
+        TerminalRequest,
     };
     use atune_core::study::StudyConfig;
     use atune_core::trial::TrialState;
@@ -201,11 +441,11 @@ fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
             },
         ))
         .unwrap();
-    lifecycle
-        .terminal(TerminalRequest::new(
-            token,
-            TerminalOutcome::Complete(vec![f64::NAN]),
-        ))
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![f64::NAN])),
+            FinalizationIntent::default(),
+        )
         .unwrap();
 
     let trial = storage.get_trial(reservation.trial_id()).unwrap();
@@ -215,6 +455,19 @@ fn lifecycle_non_finite_report_and_terminal_values_round_trip() {
     assert!(values[0].is_nan());
     assert_eq!(values[1], f64::INFINITY);
     assert_eq!(values[2], f64::NEG_INFINITY);
+
+    let snapshot = storage
+        .read_snapshot(&SnapshotRequest::new(study).with_outbox())
+        .unwrap();
+    assert_eq!(snapshot.outboxes().len(), 1);
+    assert_eq!(snapshot.outboxes()[0].key, key);
+    let TerminalOutcome::Complete(values) = &snapshot.outboxes()[0].terminal else {
+        panic!("the snapshot must retain the terminal outcome");
+    };
+    assert!(
+        values[0].is_nan(),
+        "outbox NaN must survive snapshot paging"
+    );
 }
 
 /// Constraint writes retain the dedicated mutation on the wire: the server
@@ -540,6 +793,11 @@ enum DropTarget {
     Reserve,
     FirstClaim,
     PausedClaim,
+    AdvanceOutbox,
+    CompleteOutboxEffect,
+    CreateReplacement,
+    PutFinalizedState,
+    RawCreateTrial,
 }
 
 /// A loopback-only proxy that forwards complete protocol frames, reads the
@@ -549,6 +807,7 @@ enum DropTarget {
 struct DropProxy {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    correlations: Arc<Mutex<Vec<u64>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -558,9 +817,10 @@ impl DropProxy {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let drop_state = Arc::new(Mutex::new((false, 0usize)));
+        let correlations = Arc::new(Mutex::new(Vec::new()));
+        let correlations_for_accept = Arc::clone(&correlations);
         let handle = thread::spawn(move || {
-            let mut dropped = false;
-            let mut claim_count = 0usize;
             while !stop_flag.load(Ordering::SeqCst) {
                 let Ok((client, _)) = listener.accept() else {
                     continue;
@@ -571,18 +831,30 @@ impl DropProxy {
                 let Ok(backend) = TcpStream::connect(backend_addr) else {
                     continue;
                 };
-                let _ = proxy_connection(client, backend, target, &mut dropped, &mut claim_count);
+                let state = Arc::clone(&drop_state);
+                let correlations = Arc::clone(&correlations_for_accept);
+                thread::spawn(move || {
+                    let _ = proxy_connection(client, backend, target, &state, &correlations);
+                });
             }
         });
         Self {
             addr,
             stop,
+            correlations,
             handle: Some(handle),
         }
     }
 
     fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    fn correlations(&self) -> Vec<u64> {
+        self.correlations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -600,8 +872,8 @@ fn proxy_connection(
     client: TcpStream,
     backend: TcpStream,
     target: DropTarget,
-    dropped: &mut bool,
-    claim_count: &mut usize,
+    state: &Arc<Mutex<(bool, usize)>>,
+    correlations: &Arc<Mutex<Vec<u64>>>,
 ) -> std::io::Result<()> {
     let mut client_reader = BufReader::new(client.try_clone()?);
     let mut client_writer = client;
@@ -612,6 +884,12 @@ fn proxy_connection(
         if client_reader.read_until(b'\n', &mut request)? == 0 {
             return Ok(());
         }
+        if let Some(correlation) = target_lifecycle_correlation(&request, target) {
+            correlations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(correlation);
+        }
         backend_writer.write_all(&request)?;
         backend_writer.flush()?;
 
@@ -619,8 +897,16 @@ fn proxy_connection(
         if backend_reader.read_until(b'\n', &mut response)? == 0 {
             return Ok(());
         }
-        if !*dropped && should_drop(&request, target, claim_count) {
-            *dropped = true;
+        let drop_response = {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.0 && should_drop(&request, target, &mut state.1) {
+                state.0 = true;
+                true
+            } else {
+                false
+            }
+        };
+        if drop_response {
             return Ok(());
         }
         client_writer.write_all(&response)?;
@@ -628,12 +914,49 @@ fn proxy_connection(
     }
 }
 
+/// Extracts the caller operation from the selected lifecycle request. The
+/// proxy records both the initial frame and reconnect replay, proving that the
+/// caller correlation survives transport loss without relying on a server log
+/// subscriber in this test binary.
+fn target_lifecycle_correlation(frame: &[u8], target: DropTarget) -> Option<u64> {
+    let value = serde_json::from_slice::<serde_json::Value>(frame).ok()?;
+    let lifecycle = value
+        .get("request")?
+        .get("Lifecycle")
+        .and_then(|value| value.get("envelope"))
+        .and_then(|value| value.get("LifecycleV1"))?;
+    let request = lifecycle.get("request")?;
+    let selected = match target {
+        DropTarget::AdvanceOutbox => request.get("AdvanceOutbox").is_some(),
+        DropTarget::CompleteOutboxEffect => request.get("CompleteOutboxEffect").is_some(),
+        DropTarget::CreateReplacement => request.get("CreateReplacement").is_some(),
+        DropTarget::PutFinalizedState => request.get("PutFinalizedState").is_some(),
+        DropTarget::Reserve
+        | DropTarget::FirstClaim
+        | DropTarget::PausedClaim
+        | DropTarget::RawCreateTrial => false,
+    };
+    selected.then(|| {
+        lifecycle
+            .get("correlation")
+            .and_then(serde_json::Value::as_u64)
+    })?
+}
+
 fn should_drop(frame: &[u8], target: DropTarget, claim_count: &mut usize) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(frame) else {
         return false;
     };
+    if matches!(target, DropTarget::RawCreateTrial) {
+        return value
+            .get("request")
+            .and_then(|request| request.get("CreateTrial"))
+            .is_some();
+    }
     let Some(request) = value
-        .get("Lifecycle")
+        .get("request")
+        .and_then(|value| value.get("Lifecycle"))
+        .and_then(|value| value.get("envelope"))
         .and_then(|value| value.get("LifecycleV1"))
         .and_then(|value| value.get("request"))
     else {
@@ -657,7 +980,49 @@ fn should_drop(frame: &[u8], target: DropTarget, claim_count: &mut usize) -> boo
                 false
             }
         }
+        DropTarget::AdvanceOutbox => request.get("AdvanceOutbox").is_some(),
+        DropTarget::CompleteOutboxEffect => request.get("CompleteOutboxEffect").is_some(),
+        DropTarget::CreateReplacement => request.get("CreateReplacement").is_some(),
+        DropTarget::PutFinalizedState => request.get("PutFinalizedState").is_some(),
+        DropTarget::RawCreateTrial => false,
     }
+}
+
+/// Raw CRUD deliberately has no replay key. If its response is lost after the
+/// backend commits, the client reports the ambiguity and never retries the
+/// mutation behind the caller's back.
+#[test]
+fn raw_crud_response_loss_is_ambiguous_without_a_duplicate() {
+    use atune_core::error::Error;
+    use atune_core::study::StudyConfig;
+
+    let (backend, proxy) = response_drop_fixture(DropTarget::RawCreateTrial);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("raw-ambiguity"))
+        .unwrap();
+    let first = remote.create_trial(study, None);
+    assert!(matches!(first, Err(Error::Storage(message)) if message.contains("remote")));
+
+    // The first request committed, but the poisoned data connection cannot be
+    // used to guess whether a second request is needed. The backend has one
+    // trial, never two.
+    let (deltas, _) = backend
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(deltas.len(), 1);
+    let second = remote.create_trial(study, None);
+    assert!(matches!(second, Err(Error::Storage(message)) if message.contains("broken")));
+    let (deltas, _) = backend
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(
+        deltas.len(),
+        1,
+        "raw CRUD ambiguity must not auto-reexecute"
+    );
+    drop(remote);
+    drop(proxy);
 }
 
 fn response_drop_fixture(target: DropTarget) -> (Arc<MemStorage>, DropProxy) {
@@ -667,6 +1032,244 @@ fn response_drop_fixture(target: DropTarget) -> (Arc<MemStorage>, DropProxy) {
     let server_backend: Arc<dyn Storage> = backend.clone();
     thread::spawn(move || atune::remote::serve(server_backend, listener));
     (backend, DropProxy::spawn(backend_addr, target))
+}
+
+fn terminal_source(
+    remote: &RemoteStorage,
+    name: &str,
+    worker: u64,
+    intent: atune_core::storage::FinalizationIntent,
+) -> (atune_core::id::StudyId, atune_core::storage::OutboxKey) {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome,
+        TerminalRequest,
+    };
+    use atune_core::study::StudyConfig;
+
+    let study = remote.create_study(StudyConfig::new(name)).unwrap();
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(8)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(worker),
+            10,
+        ))
+        .unwrap();
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed("context replay".to_owned())),
+            intent,
+        )
+        .unwrap();
+    (study, key)
+}
+
+/// The response-loss proxy exercises the production reconnect path. Each
+/// additive context operation retains its caller correlation while the replay
+/// ledger returns the first committed answer, so the wrapped backend sees no
+/// duplicate mutation.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one deterministic response-loss scenario covers all four outbox paths"
+)]
+fn outbox_context_response_loss_replays_without_duplicate_mutation() {
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, FinalizationIntent,
+        FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectIntent,
+        OutboxEffectKey, OutboxPhase, ReservationOutcome, ReserveAndCreateRequest, Scope,
+        StateBlob,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::telemetry::OperationId;
+    use atune_core::trial::TrialTemplate;
+
+    // AdvanceOutbox: the replayed answer is the already-committed Sampler
+    // phase, and only one outbox record exists.
+    let (backend, proxy) = response_drop_fixture(DropTarget::AdvanceOutbox);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let (_study, key) =
+        terminal_source(&remote, "drop-after-advance", 31, FinalizationIntent::new());
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    assert_eq!(
+        lifecycle
+            .advance_outbox_with_operation(
+                OutboxAdvanceRequest::new(key, OutboxPhase::Initial),
+                OperationId::new(81_001),
+            )
+            .unwrap(),
+        OutboxPhase::Sampler
+    );
+    assert_eq!(
+        backend
+            .trial_lifecycle()
+            .unwrap()
+            .get_outbox(key)
+            .unwrap()
+            .unwrap()
+            .phase,
+        OutboxPhase::Sampler
+    );
+    assert_eq!(
+        proxy.correlations(),
+        vec![81_001, 81_001],
+        "advance correlation must survive the reconnect replay"
+    );
+    drop(remote);
+    drop(proxy);
+
+    // CompleteOutboxEffect: first make a paused target for the durable resume
+    // intent, then lose the completion response after the backend commits it.
+    let (backend, proxy) = response_drop_fixture(DropTarget::CompleteOutboxEffect);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let study = remote
+        .create_study(StudyConfig::new("drop-after-complete"))
+        .unwrap();
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    let target = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(8)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("fresh budget must have capacity"),
+    };
+    let target_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(target),
+            WorkerId::new(32),
+            10,
+        ))
+        .unwrap();
+    lifecycle
+        .fenced_mutate(FencedMutationRequest::new(
+            target_token,
+            FencedMutation::Pause,
+        ))
+        .unwrap();
+    let source = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(8)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("the source trial fits the budget"),
+    };
+    let source_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(source),
+            WorkerId::new(33),
+            10,
+        ))
+        .unwrap();
+    let key = lifecycle
+        .terminal_with_intent(
+            atune_core::storage::TerminalRequest::new(
+                source_token,
+                atune_core::storage::TerminalOutcome::Failed("complete".to_owned()),
+            ),
+            FinalizationIntent::new().with_effect(OutboxEffectIntent::resume(0, target.trial_id())),
+        )
+        .unwrap();
+    let effect = OutboxEffectKey::new(key, 0);
+    lifecycle
+        .complete_outbox_effect_with_operation(
+            OutboxEffectCompletion::new(effect),
+            OperationId::new(81_002),
+        )
+        .unwrap();
+    assert!(
+        backend
+            .trial_lifecycle()
+            .unwrap()
+            .get_outbox(key)
+            .unwrap()
+            .unwrap()
+            .completed_effects
+            .contains(&effect)
+    );
+    assert_eq!(
+        proxy.correlations(),
+        vec![81_002, 81_002],
+        "completion correlation must survive the reconnect replay"
+    );
+    drop(remote);
+    drop(proxy);
+
+    // CreateReplacement: an idempotent Created answer is cached before the
+    // response is dropped; replay must not consume another trial number.
+    let (backend, proxy) = response_drop_fixture(DropTarget::CreateReplacement);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let (study, key) = terminal_source(
+        &remote,
+        "drop-after-replacement",
+        34,
+        FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(
+            0,
+            atune_core::storage::ReplacementSpec::new(TrialTemplate::default(), 0, None)
+                .with_max_trials(Some(8)),
+        )),
+    );
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    assert!(matches!(
+        lifecycle
+            .create_replacement_with_operation(
+                OutboxEffectKey::new(key, 0),
+                OperationId::new(81_003),
+            )
+            .unwrap(),
+        atune_core::storage::ReplacementOutcome::Created(_)
+    ));
+    let (deltas, _) = backend
+        .sync(study, atune_core::storage::Cursor::BEGIN)
+        .unwrap();
+    assert_eq!(
+        deltas.len(),
+        2,
+        "the replay must not create a second replacement"
+    );
+    assert_eq!(
+        proxy.correlations(),
+        vec![81_003, 81_003],
+        "replacement correlation must survive the reconnect replay"
+    );
+    drop(remote);
+    drop(proxy);
+
+    // PutFinalizedState: the state write is committed once and its response is
+    // recovered on a fresh lifecycle connection.
+    let (backend, proxy) = response_drop_fixture(DropTarget::PutFinalizedState);
+    let remote = RemoteStorage::connect(proxy.addr()).unwrap();
+    let (_, key) = terminal_source(
+        &remote,
+        "drop-after-finalized-state",
+        35,
+        FinalizationIntent::new(),
+    );
+    let lifecycle = remote.trial_lifecycle().unwrap();
+    let scope = Scope::Trial(key.trial_id());
+    let blob = StateBlob::new("test.finalized", 1, serde_json::json!({"answer": 7}));
+    lifecycle
+        .put_finalized_state_with_operation(
+            FinalizedStateRequest::new(key.trial_id(), scope.clone(), blob.clone()),
+            OperationId::new(81_004),
+        )
+        .unwrap();
+    assert_eq!(backend.get_state(scope).unwrap(), Some(blob));
+    assert_eq!(
+        proxy.correlations(),
+        vec![81_004, 81_004],
+        "finalized-state correlation must survive the reconnect replay"
+    );
+    drop(remote);
+    drop(proxy);
 }
 
 #[test]
@@ -818,11 +1421,101 @@ fn handshake_only_server(response: &'static [u8]) -> (SocketAddr, JoinHandle<()>
     (addr, handle)
 }
 
+/// A hostile observer peer whose snapshot contains an outbox completion under
+/// the wrong parent key. The client must reject the corrupt record before
+/// exposing a `StorageSnapshot`; it must not treat observer reads as trusted
+/// merely because the handshake negotiated the read-only role.
+fn corrupt_outbox_server() -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        let mut writer = stream;
+        writer
+            .write_all(
+                br#"{"atune_wire":5,"accepted":true,"server_incarnation":1,"role":"Observer","page_tokens":true}
+"#,
+            )
+            .unwrap();
+        writer.flush().unwrap();
+
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let seq = serde_json::from_str::<serde_json::Value>(&request)
+            .unwrap()
+            .get("seq")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let request_id = serde_json::from_str::<serde_json::Value>(&request)
+            .unwrap()
+            .get("request_id")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let response = serde_json::json!({
+            "seq": seq,
+            "request_id": request_id,
+            "result": {
+                "Ok": {
+                    "Snapshot": {
+                        "deltas": [],
+                        "cursor": 0,
+                        "states": [],
+                        "outboxes": [{
+                            "key": {"trial": 1, "worker": 2, "epoch": 1},
+                            "terminal": {"Failed": {"reason": "corrupt"}},
+                            "phase": "initial",
+                            "intent": {
+                                "sampler_state": null,
+                                "scheduler_state": null,
+                                "effects": []
+                            },
+                            "completed_effects": [{
+                                "outbox": {"trial": 99, "worker": 2, "epoch": 1},
+                                "effect": 7
+                            }]
+                        }],
+                        "consistency": "Atomic",
+                        "more": false
+                    }
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&response).unwrap();
+        writer.write_all(&bytes).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+    });
+    (addr, handle)
+}
+
+#[test]
+fn observer_rejects_a_corrupt_outbox_record_before_exposing_snapshot() {
+    use atune_core::error::Error;
+    use atune_core::id::StudyId;
+    use atune_core::storage::SnapshotRequest;
+
+    let (addr, handle) = corrupt_outbox_server();
+    let observer = RemoteStorage::connect_observer(addr).unwrap();
+    let error = observer
+        .read_snapshot(&SnapshotRequest::new(StudyId::new(1)).with_outbox())
+        .expect_err("a corrupt outbox completion must fail closed");
+    assert!(matches!(
+        error,
+        Error::Conflict(message) if message.contains("wrong parent")
+    ));
+    handle.join().unwrap();
+}
+
 /// A pre-lifecycle peer omits the optional field; CRUD remains connectable but
 /// the ownership capability is absent.
 #[test]
 fn old_peer_without_lifecycle_capability_fails_safe() {
-    let (addr, handle) = handshake_only_server(b"{\"atune_wire\":3,\"accepted\":true}\n");
+    let (addr, handle) = handshake_only_server(
+        b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true}\n",
+    );
     let client = RemoteStorage::connect(addr).unwrap();
     assert!(client.trial_lifecycle().is_none());
     handle.join().unwrap();
@@ -910,7 +1603,7 @@ fn newer_lifecycle_version_is_typed_incompatible() {
     use atune_core::error::Error;
 
     let (addr, handle) = handshake_only_server(
-        b"{\"atune_wire\":3,\"accepted\":true,\"lifecycle\":{\"version\":99}}\n",
+        b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true,\"lifecycle\":{\"version\":99}}\n",
     );
     let error = RemoteStorage::connect(addr).expect_err("newer lifecycle must fail closed");
     assert!(matches!(
@@ -938,7 +1631,7 @@ fn reconnect_negotiates_lifecycle_again() {
             reader.read_line(&mut line).unwrap();
             let mut writer = stream;
             writer
-                .write_all(b"{\"atune_wire\":3,\"accepted\":true,\"lifecycle\":{\"version\":4}}\n")
+                .write_all(b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true,\"lifecycle\":{\"version\":4}}\n")
                 .unwrap();
             writer.flush().unwrap();
         }
@@ -950,6 +1643,57 @@ fn reconnect_negotiates_lifecycle_again() {
     let second = RemoteStorage::connect(addr).unwrap();
     assert!(second.trial_lifecycle().is_some());
     drop(second);
+    handle.join().unwrap();
+}
+
+/// v5 validates the independent request identity as well as the transport
+/// sequence. A response with a plausible sequence but a different request id
+/// poisons the connection before its payload can be returned.
+#[test]
+fn a_wrong_v5_request_id_poisons_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut writer = stream;
+        writer
+            .write_all(
+                b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true}\n",
+            )
+            .unwrap();
+        writer.flush().unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let frame = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+        let seq = frame["seq"].as_u64().unwrap();
+        let request_id = frame["request_id"].as_u64().unwrap();
+        let response = serde_json::json!({
+            "seq": seq,
+            "request_id": request_id + 1,
+            "result": {"Err": {"Storage": "wrong request identity"}}
+        });
+        writer
+            .write_all(serde_json::to_string(&response).unwrap().as_bytes())
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+    });
+
+    let client = RemoteStorage::connect(addr).expect("the handshake is valid");
+    let first = client.study_config(atune::id::StudyId::new(1));
+    assert!(
+        matches!(&first, Err(atune_core::Error::Storage(message)) if message.contains("identity mismatch")),
+        "a wrong request id must be named before the payload is trusted: {first:?}"
+    );
+    let second = client.study_config(atune::id::StudyId::new(1));
+    assert!(
+        matches!(&second, Err(atune_core::Error::Storage(message)) if message.contains("broken")),
+        "the identity mismatch must poison the stream: {second:?}"
+    );
     handle.join().unwrap();
 }
 
@@ -981,7 +1725,9 @@ fn a_framing_error_poisons_the_connection_and_never_returns_misaligned_data() {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         writer
-            .write_all(b"{\"atune_wire\":3,\"accepted\":true}\n")
+            .write_all(
+                b"{\"atune_wire\":5,\"accepted\":true,\"server_incarnation\":1,\"page_tokens\":true}\n",
+            )
             .unwrap();
         writer.flush().unwrap();
 
@@ -989,7 +1735,9 @@ fn a_framing_error_poisons_the_connection_and_never_returns_misaligned_data() {
         // drop the socket so the client hits EOF mid-frame — a framing error.
         line.clear();
         reader.read_line(&mut line).unwrap();
-        writer.write_all(b"{\"Ok\":{\"StudyConfig\":").unwrap();
+        writer
+            .write_all(b"{\"seq\":1,\"request_id\":4294967296,\"result\":{\"Ok\":{\"StudyConfig\":")
+            .unwrap();
         writer.flush().unwrap();
     });
 

@@ -4,6 +4,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::unreachable,
     reason = "a failing assertion is the point of a test"
 )]
 //! Storage invariants under **arbitrary** legal call sequences.
@@ -388,8 +389,7 @@ impl<'a> Harness<'a> {
         let study = self
             .storage
             .get_trial(trial)
-            .map(|frozen| frozen.study)
-            .unwrap_or(StudyId::new(0));
+            .map_or(StudyId::new(0), |frozen| frozen.study);
         self.studies
             .iter()
             .find(|(id, _)| *id == study)

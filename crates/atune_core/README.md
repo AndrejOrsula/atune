@@ -17,7 +17,10 @@ backend, a sampler, a scheduler — and want the smallest possible dependency.
 
 - **The model** — errors, ids, the seed-derivation scheme, injected clocks, the
   value/distribution/transform layer, search-space schemas (the string DSL and
-  the `Space` trait `#[derive(Space)]` implements), the trial life cycle, and the
+  the `Space` trait `#[derive(Space)]` implements — including the **open**
+  half: `space::growth`'s `Open`/`Sides`/`SpacePolicy` declarations, the
+  pressure measurement, and the deterministic growth replay that widens a
+  declared-open bound while a study runs), the trial life cycle, and the
   ask/tell study loop with budgets, retries and thread-parallel `optimize`.
 - **Samplers** — `Random` and `Grid` (stateless), `Qmc` (Sobol), `Tpe`, `Dehb`
   and `Nsga2`.
@@ -31,7 +34,8 @@ backend, a sampler, a scheduler — and want the smallest possible dependency.
 - **Beyond one trial at a time** — multi-objective studies (`pareto`:
   dominance, non-dominated sorting, crowding distance, typed constraints,
   exact 2-D/3-D hypervolume), the multi-seed `SeedProtocol`, trial checkpoints,
-  the subprocess executor, and an in-loop `online` tuner.
+  the subprocess executor, an in-loop `online` tuner, portable study/trial
+  attributes (`attrs`), and the `telemetry` event/metric contract.
 
 The full per-type list, with each type's own one-line summary, is the
 [catalog](https://andrejorsula.github.io/atune/latest/reference/catalog/),

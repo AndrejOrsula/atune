@@ -1,10 +1,12 @@
 //! The JSONL file itself: opening, replaying and generation-bound publishing.
 
+use super::durable_dir;
 use super::lock::FileLock;
 use super::record::{FORMAT_VERSION, Header, Line, OpRecord, decode, encode};
 use super::state::JournalState;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
+use crate::telemetry::{Metric, OperationId, Outcome, record};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -15,32 +17,34 @@ fn as_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// When the log is made durable.
+/// When the log asks the filesystem to make a publication durable.
 ///
-/// Both settings stage a complete JSONL image while holding the append lock and
-/// publish it with one atomic `rename`, so no reader — in this process or
+/// Both settings stage a complete JSONL image, call `sync_data` on that image,
+/// and publish it with one atomic `rename`, so no reader — in this process or
 /// another — can ever observe a half-written record or a stale-generation
-/// append. What they differ on is how much of a *machine* failure the image
-/// survives.
+/// append. `Record` additionally syncs the containing directory after the
+/// rename where the platform exposes that operation. Neither setting can
+/// promise power-loss behavior for an arbitrary filesystem or NFS mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
-    /// `fsync` the staged image after every record (and before every snapshot
-    /// rename).
+    /// Sync the staged image after every record and request a containing-
+    /// directory sync after every publication.
     ///
-    /// The default, and the one that makes "the study is what the file says"
-    /// literally true: a record that a call returned from is on the disk. Costs
-    /// one round trip per mutation — roughly a handful per trial, which is
-    /// nothing next to an objective evaluation, and is why this is the default
-    /// rather than the fast option.
+    /// The default. Each mutation still stages the complete current image, so
+    /// its I/O grows with the image size; see the journal durability
+    /// documentation and size metrics. The directory sync is a best-effort
+    /// publication-durability request: arbitrary filesystems and NFS mounts
+    /// may not provide a power-loss guarantee.
     #[default]
     Record,
-    /// Use the operating-system durability policy for snapshots.
+    /// Leave publication metadata durability to the operating system.
     ///
     /// The generation-bound copy-on-write protocol still syncs every staged
     /// image before its atomic rename: without that, a machine crash could
-    /// expose a torn prefix rather than lose only a tail. The setting remains
-    /// meaningful for explicit snapshot syncing and is retained for format/API
-    /// compatibility.
+    /// expose a torn prefix rather than lose only a tail. It does not request
+    /// a containing-directory sync after the journal rename, so the name's
+    /// power-loss durability remains filesystem policy. Snapshots retain their
+    /// own atomic, synced cache publication.
     Os,
 }
 
@@ -84,6 +88,7 @@ impl Log {
         worker: WorkerId,
         now_millis: u64,
         lock: &FileLock,
+        durability: Durability,
     ) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
@@ -110,9 +115,9 @@ impl Log {
             // between `create` and the first `write`. Publish the header
             // through the same generation-bound ticket as ordinary records.
             let line = encode(&Line::Header(Header::current(now_millis, worker)))?;
-            log.stage_bytes(&line, lock, Durability::Record)?;
+            log.stage_bytes(&line, lock, durability)?;
             lock.assert_current()?;
-            log.publish_staged(lock)?;
+            log.publish_staged(lock, durability)?;
         }
         log.read_header()?;
         Ok(log)
@@ -393,10 +398,11 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the record cannot be serialized or written. The
-    /// state is *not* advanced on failure — the caller applies the op only
-    /// after this returns `Ok`, so a failed write leaves memory and file
-    /// agreeing with each other.
+    /// [`Error::Storage`] if the record cannot be serialized or written. A
+    /// failure before `rename` leaves memory and file agreeing. A refresh that
+    /// fails after `rename` is retried once as reconciliation; if both refresh
+    /// attempts fail, the returned error says publication committed and the
+    /// caller must reopen before retrying.
     pub(super) fn append(
         &mut self,
         record: &OpRecord,
@@ -409,7 +415,7 @@ impl Log {
         // wins after this check, the breaker unlinks that ticket and the
         // rename below fails; it cannot fall through to a successor ticket.
         lock.assert_current()?;
-        self.publish_staged(lock)?;
+        self.publish_staged(lock, durability)?;
         self.applied += as_u64(bytes.len());
         self.ops = record.seq;
         self.partial = 0;
@@ -435,7 +441,40 @@ impl Log {
     /// stale generation's ticket.
     #[cfg(test)]
     pub(super) fn publish_append(&mut self, lock: &FileLock) -> Result<()> {
-        self.publish_staged(lock)
+        self.publish_staged(lock, Durability::Record)
+    }
+
+    /// Publishes a staged append while injecting the canonical-size lookup.
+    ///
+    /// The test seam proves that a post-rename length failure is emitted as a
+    /// failed metric while the already committed publication remains
+    /// successful.
+    #[cfg(test)]
+    pub(super) fn publish_append_with_size<F>(&mut self, lock: &FileLock, size: F) -> Result<()>
+    where
+        F: FnOnce(&Self) -> Result<u64>,
+    {
+        self.publish_staged_with_size(lock, size)
+    }
+
+    /// Publishes a staged append while injecting the refresh and
+    /// reconciliation callbacks. The seam makes the committed-publication
+    /// contract deterministic without pretending that a real filesystem can
+    /// be forced to fail a pathname reopen.
+    #[cfg(test)]
+    pub(super) fn publish_append_with_refresh_and_size<Refresh, Reconcile, Size>(
+        &mut self,
+        lock: &FileLock,
+        refresh: Refresh,
+        reconcile: Reconcile,
+        size: Size,
+    ) -> Result<()>
+    where
+        Refresh: FnOnce(&mut Self) -> Result<()>,
+        Reconcile: FnOnce(&mut Self) -> Result<()>,
+        Size: FnOnce(&Self) -> Result<u64>,
+    {
+        self.publish_staged_with_observers(lock, Durability::Record, refresh, reconcile, size)
     }
 
     /// Copies the complete applied prefix and appends one staged suffix.
@@ -468,18 +507,70 @@ impl Log {
             .write_all(suffix)
             .map_err(|err| self.io("staging a record", &err))?;
         // The published object is a complete replacement image, not one
-        // append-only tail. It must be durable before rename under either
-        // public durability setting; otherwise a machine crash could expose
-        // a torn prefix rather than merely lose the final record.
+        // append-only tail. It must be synced before rename under either
+        // public durability setting; otherwise a machine crash could expose a
+        // torn prefix rather than merely lose the final record. `Record` also
+        // syncs the containing directory after the rename.
         let _ = durability;
         ticket
             .sync_data()
             .map_err(|err| self.io("syncing a staged record", &err))?;
+        record(
+            Metric::JournalBytesStaged,
+            Outcome::Ok,
+            copied.saturating_add(as_u64(suffix.len())),
+            OperationId::NONE,
+        );
         Ok(())
     }
 
     /// Atomically replaces the canonical journal with the staged image.
-    fn publish_staged(&mut self, lock: &FileLock) -> Result<()> {
+    fn publish_staged(&mut self, lock: &FileLock, durability: Durability) -> Result<()> {
+        self.publish_staged_with_observers(
+            lock,
+            durability,
+            Self::refresh,
+            Self::reconcile,
+            Self::len,
+        )
+    }
+
+    /// Atomically replaces the canonical journal and measures its new size.
+    /// A post-rename size-observer failure is recorded but does not turn the
+    /// committed publication into a caller-visible write failure.
+    #[cfg(test)]
+    fn publish_staged_with_size<F>(&mut self, lock: &FileLock, size: F) -> Result<()>
+    where
+        F: FnOnce(&Self) -> Result<u64>,
+    {
+        self.publish_staged_with_observers(
+            lock,
+            Durability::Record,
+            Self::refresh,
+            Self::reconcile,
+            size,
+        )
+    }
+
+    /// Atomically replaces the canonical journal and observes the resulting
+    /// image. A successful rename is a committed publication. If the first
+    /// local refresh fails, one reconciliation attempt is made; if that also
+    /// fails, the error explicitly says the commit happened and the caller
+    /// must reopen/reconcile before retrying. This avoids treating a committed
+    /// record as an ordinary retryable write failure.
+    fn publish_staged_with_observers<Refresh, Reconcile, Size>(
+        &mut self,
+        lock: &FileLock,
+        durability: Durability,
+        refresh: Refresh,
+        reconcile: Reconcile,
+        size: Size,
+    ) -> Result<()>
+    where
+        Refresh: FnOnce(&mut Self) -> Result<()>,
+        Reconcile: FnOnce(&mut Self) -> Result<()>,
+        Size: FnOnce(&Self) -> Result<u64>,
+    {
         std::fs::rename(lock.append_ticket_path(), &self.path).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
                 Error::LeaseLost
@@ -487,6 +578,57 @@ impl Log {
                 self.io("publishing the staged journal", &err)
             }
         })?;
+        if durability == Durability::Record {
+            // The rename has already committed. A directory-sync failure can
+            // only leave the name less durable after a power loss; it cannot
+            // make the publication un-happen, so the post-commit error is
+            // deliberately ignored (see durable_dir).
+            let _ = durable_dir::sync_containing_dir(&self.path);
+        }
+        if let Err(refresh_error) = refresh(self)
+            && let Err(reconcile_error) = reconcile(self)
+        {
+            record(
+                Metric::JournalCanonicalSize,
+                Outcome::Failed,
+                0,
+                OperationId::NONE,
+            );
+            return Err(Error::Storage(format!(
+                "journal {}: publication committed but local view is unknown; refresh failed: {refresh_error}; reconciliation failed: {reconcile_error}; reopen before retrying",
+                self.path.display()
+            )));
+        }
+        let size = match size(self) {
+            Ok(size) => Some(size),
+            Err(_error) => {
+                record(
+                    Metric::JournalCanonicalSize,
+                    Outcome::Failed,
+                    0,
+                    OperationId::NONE,
+                );
+                // The rename already committed the complete image. Keep the
+                // mutation successful so a caller does not retry it and
+                // mistake an observer-size failure for a failed publication.
+                None
+            }
+        };
+        if let Some(size) = size {
+            record(
+                Metric::JournalCanonicalSize,
+                Outcome::Ok,
+                size,
+                OperationId::NONE,
+            );
+        }
+        Ok(())
+    }
+
+    /// Reopens the canonical path after a post-publication observer failure.
+    /// Callers use this as the explicit reconciliation step before retrying a
+    /// mutation whose rename already committed.
+    pub(super) fn reconcile(&mut self) -> Result<()> {
         self.refresh()
     }
 

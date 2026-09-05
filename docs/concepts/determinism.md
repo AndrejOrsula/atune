@@ -14,6 +14,17 @@ finish in. Not of how many workers ran. A sixteen-thread study with a fixed seed
 and a fixed trial budget evaluates *exactly the same set of configurations* as a
 single-threaded one.
 
+**One declaration opts out of that sentence: an open search space.** A
+parameter declared `open` derives its live range from the study's own history,
+so the space stops being an input you supplied and becomes a replayed
+quantity — and under parallelism sixteen threads can widen at a different
+trial than one thread does, then go on to evaluate a genuinely different set.
+A single worker with a fixed seed remains fully reproducible; several workers
+are **replayable** (the table below), and the policy's `limit` and expansion
+cap are what bound how far two runs can diverge. This qualifies the *space*,
+not any sampler — `Random` plus `open` is replayable even though `Random`
+itself is stateless.
+
 Two things the contract deliberately does not say. It does not say the trials
 **finish** in the same order — they do not, and that is fine. And it does not
 say the best value at any given instant is the same — only that the same
@@ -86,12 +97,17 @@ languages computed the same number. For the Rastrigin pair that number is
 `best.value: 1.8650553405295156` — identical on both sides, and both arms print
 with a shortest-round-trip format so the text recovers the exact bits on parse.
 
-**Six pairs are gated today**: `rastrigin`, `pruning`, `multiseed`, `pbt`,
-`multiobjective` and `resume` — the last of which compares a study *reopened from
-a file* in both languages, so the reopen path is upstream of every compared field.
-One example is unpaired, and the manifest records *why*: `custom_sampler` is Rust
-by nature — a Python object cannot implement the sampler trait, so there is
-nothing to compare against and never will be.
+**Seven pairs are gated today**: `rastrigin`, `pruning`, `multiseed`, `pbt`,
+`multiobjective`, `open_range` and `resume`. `open_range` compares a study whose
+upper bound *grows while it runs* — the growth trajectory is inside the compared
+block, so the two languages must widen at the same trials to the same bounds —
+and `resume` compares a study *reopened from a file* in both languages, so the
+reopen path is upstream of every compared field.
+Two examples are unpaired, and the manifest records *why* for each:
+`custom_sampler` is Rust by nature — a Python object cannot implement the
+sampler trait, so there is nothing to compare against and never will be — and
+`migrate.py` is an Optuna-import walkthrough whose input is a Python-made
+journal, so it has no Rust twin either.
 
 ### Two preconditions, both found by running the gate
 
@@ -124,7 +140,8 @@ is worth keeping, and every affected component states its own standing:
 | Retried trials | Two runs agree on the multiset of configurations retried, not necessarily on which number carries which. |
 | A wall-clock budget | How many trials fit in a deadline depends on the machine. |
 | An objective using ambient entropy | Nothing can save it. Take randomness from the seed the trial hands you. |
-| Float bits across platforms | Bit-exactness holds *within* a platform, not across. The remedy is per-platform goldens, never a tolerance. |
+| An open search space (`open`, `around`) | Single worker with a fixed seed: fully reproducible. Several workers: replayable — an ask-time view is a sparse prefix, so a bound can move at a different trial. The recorded per-trial range may be *narrower* than a later dense replay computes (recorded ⊆ replayed); the record is authoritative, the replay canonical — two correct answers to different questions. |
+| Float bits across platforms | Bit-exactness holds *within* a platform, not across. The remedy is per-platform goldens, never a tolerance — and the band test behind an expansion decision crosses `ln` for a continuous float, so the same-machine precondition extends to growth decisions (integer and stepped decisions, and every default-`factor` bound, are exact). |
 
 This is why every example on this site that uses a pruner, a population or a
 model-based sampler runs one worker. It is also why a parity example that could

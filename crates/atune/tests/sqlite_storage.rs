@@ -105,7 +105,7 @@ fn conformance_root() -> &'static Path {
 /// a tidy-up must never be able to fail a test.
 fn sweep_stale_temp_dirs() {
     /// Older than this and no run can still be using it.
-    const STALE: std::time::Duration = std::time::Duration::from_secs(600);
+    const STALE: std::time::Duration = std::time::Duration::from_mins(10);
 
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;

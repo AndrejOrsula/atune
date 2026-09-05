@@ -75,6 +75,17 @@ sqlite = ["system", "dep:rusqlite", "dep:serde", "dep:serde_json"]
 # with no further edges and is pulled in only by this feature, so a default or
 # `--no-default-features` build never compiles it.
 importance = ["dep:libm"]
+# The `atune doctor` advisory engine for open search spaces: reads a study and
+# reports findings a user can act on (a crowded bound, a parameter that never
+# mattered, a mismatched sampler, ...) — no behaviour change anywhere, no
+# sampling, no mutation. `diagnose = ["importance"]` means importance is a
+# *dependency*: PED-ANOVA powers the `Inert` finding, and this feature calls
+# the existing estimator rather than writing a second one. It is its own
+# feature, not folded into `importance`, because `--format json` with a
+# non-zero exit code is meant to gate CI (a nightly sweep failing when a bound
+# is pressed), independent of whichever heavier samplers happen to be compiled
+# in.
+diagnose = ["importance", "dep:serde"]
 # Reserved: a Tokio adapter wrapping ask/tell for async objectives. The name
 # exists so downstream wiring can already refer to it; nothing is implemented
 # behind it and enabling it changes nothing.
@@ -91,9 +102,12 @@ async = []
 optuna-compat = ["dep:serde_json"]
 # The network storage backend: `RemoteStorage` (a `Storage` client) and the
 # `atune serve` loop, speaking a thin newline-delimited-JSON wire protocol over
-# `std::net` TCP. It is host-only by nature (TCP is OS code) and **off by
-# default**, so a wasm or `--no-default-features` build never compiles `std::net`.
-# It needs **no new dependency**: `std::net` is in `std`, and the frames are
+# `std::net` TCP. It is host-functional by nature (TCP is OS code) and **off by
+# default**, so the ordinary wasm / `--no-default-features` build excludes it.
+# The feature is nevertheless compile-checked on `wasm32-unknown-unknown`:
+# Rust supplies `std` stubs there, but TCP calls return errors, so this is not a
+# browser transport and must not be used at runtime on that target. It needs
+# **no new dependency**: `std::net` is in `std`, and the frames are
 # rendered and parsed with `serde_json` (already in the graph; `float_roundtrip`
 # makes that parse bit-exact, and the module mirrors the journal's non-finite-float
 # string encoding).

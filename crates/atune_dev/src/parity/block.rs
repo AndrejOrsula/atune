@@ -11,8 +11,8 @@
 //! sampler: Random
 //! best.number: 151
 //! best.value: 1.8650553405295156
-//! best.param.x: 1.0340826850426423
-//! best.param.y: -0.053727985074534676
+//! best.param.x: 1.0340826850426426
+//! best.param.y: -0.05372798507453446
 //! ```
 //!
 //! **Why the comparison is over parsed bits and not over text.** Rust's `{}`/`{:e}`

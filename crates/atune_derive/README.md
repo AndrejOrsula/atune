@@ -21,8 +21,14 @@ struct Ppo {
 }
 ```
 
+A field's range may also be declared **open** — `#[space(range = 0.0..=10.0, open = up, limit = ..=200.0)]`, or `#[space(around = 0.01, times = 100.0)]` for
+a centre with no hard bounds — and the bound then grows while the study runs;
+the same `open`/`limit`/`around`/`times`/`plus` keywords as the string DSL.
+
 The generated `impl Space` provides `schema()` (name → `Distribution`, in
-declaration order), `decode(&Assignment)` and `encode(&self)`.
+declaration order), `decode(&Assignment)`, `encode(&self)` and `policy()` —
+the growth policy the struct declares, empty unless a field opts in with
+`open` or `around`.
 
 The full `#[space(...)]` grammar, the field-type mapping and the list of things
 that are a *compile* error rather than a runtime one are on the

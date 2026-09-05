@@ -15,16 +15,24 @@
 //! [`record`] is the metric hook: a closed [`Metric`] × [`Outcome`] pair, a
 //! `u64` value and the operation it belongs to, emitted as one structured
 //! `tracing` event on the [`METRICS_TARGET`] target.
+//! Hydrated study snapshots additionally report their trial, side-state, and
+//! pending-finalization counts through three closed-cardinality metrics; those
+//! observations use [`OperationId::NONE`] because they are not lifecycle work.
 //!
 //! # No global state, no subscriber
 //!
-//! The only process-global thing in this module is the id counter. Nothing
-//! here installs a `tracing` subscriber, allocates a buffer, or spawns a
-//! thread — an *application* installs a subscriber and owns the exporter.
-//! Without one, [`record`] is a disabled-callsite check and a return.
+//! The only process-global things in this module are the id counter and the
+//! active-lease gauge. Nothing here installs a `tracing` subscriber, allocates
+//! a buffer, or spawns a thread — an *application* installs a subscriber and
+//! owns the exporter. Without one, [`record`] is a disabled-callsite check and
+//! a return.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+#[cfg(feature = "system")]
+use std::time::Duration;
 
 /// The `tracing` target every [`record`] event is emitted on.
 ///
@@ -39,6 +47,116 @@ pub const METRICS_TARGET: &str = "atune_core::metrics";
 /// neither exists. Uniqueness across processes is the consumer's job — see the
 /// invariants on [`OperationId`].
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+
+/// The process-local number of live trial contexts with a lease.
+#[derive(Debug)]
+pub(crate) struct ActiveTrialLeaseGauge {
+    count: AtomicU64,
+    transition: Mutex<()>,
+}
+
+impl ActiveTrialLeaseGauge {
+    /// Creates an isolated zeroed gauge.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            transition: Mutex::new(()),
+        }
+    }
+
+    /// Registers one lease owner and emits its new gauge value as one
+    /// serialized transition.
+    #[must_use]
+    pub(crate) fn register(&self, registered: &AtomicBool) -> u64 {
+        let (active, panic) = {
+            let _transition = self
+                .transition
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = self
+                .count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    count.checked_add(1)
+                })
+                .unwrap_or(u64::MAX);
+            let active = previous.saturating_add(1);
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                record(
+                    Metric::ActiveTrialLeases,
+                    Outcome::Ok,
+                    active,
+                    OperationId::NONE,
+                );
+            }))
+            .err();
+            // The owner already exists while this method runs. Marking it
+            // registered before releasing the transition lock lets its Drop
+            // undo the count even when the subscriber panics.
+            registered.store(true, Ordering::SeqCst);
+            (active, panic)
+        };
+        if let Some(panic) = panic {
+            std::panic::resume_unwind(panic);
+        }
+        active
+    }
+
+    /// Releases one lease owner and emits its new gauge value as one
+    /// serialized transition. A subscriber panic is swallowed because this is
+    /// normally called from a destructor or panic cleanup.
+    #[must_use]
+    pub(crate) fn finish(&self, registered: &AtomicBool) -> u64 {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !registered.swap(false, Ordering::SeqCst) {
+            return self.count.load(Ordering::SeqCst);
+        }
+        let previous = self
+            .count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                Some(count.saturating_sub(1))
+            })
+            .unwrap_or(u64::MAX);
+        let active = previous.saturating_sub(1);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            record(
+                Metric::ActiveTrialLeases,
+                Outcome::Ok,
+                active,
+                OperationId::NONE,
+            );
+        }));
+        active
+    }
+
+    /// Returns the number of currently registered lease owners.
+    #[cfg(all(test, feature = "system"))]
+    #[must_use]
+    pub(crate) fn current(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+static ACTIVE_TRIAL_LEASES: ActiveTrialLeaseGauge = ActiveTrialLeaseGauge::new();
+
+/// Returns the process-global active-lease gauge used by production guards.
+#[must_use]
+pub(crate) fn active_trial_lease_gauge() -> &'static ActiveTrialLeaseGauge {
+    &ACTIVE_TRIAL_LEASES
+}
+
+/// Converts a monotonic duration to whole microseconds without narrowing
+/// overflow. Durations are measured with [`std::time::Instant`] at their call
+/// sites; the saturating conversion keeps telemetry from changing operation
+/// behavior on an unexpectedly large duration.
+#[cfg(feature = "system")]
+#[must_use]
+pub(crate) fn duration_micros(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
 
 /// Correlates every event emitted by one logical operation.
 ///
@@ -161,6 +279,10 @@ pub enum Metric {
     ClaimLatency,
     /// One lease heartbeat renewal attempt.
     LeaseRenewal,
+    /// Whole microseconds spent in one lifecycle lease renewal attempt.
+    LeaseRenewalLatency,
+    /// Process-local number of live trial contexts holding a lease.
+    ActiveTrialLeases,
     /// One fail-over adjudication of a stale lease.
     FailoverOutcome,
     /// How far a durable outbox record is behind its terminal commit.
@@ -171,8 +293,25 @@ pub enum Metric {
     RemoteQueueTime,
     /// How long a remote request took end to end.
     RemoteRequestLatency,
+    /// One remote immutable page-session restart after expiry or eviction.
+    RemotePageRestart,
+    /// One completed remote lifecycle replay entry evicted by a bound.
+    RemoteReplayEviction,
     /// One subprocess trial's execution result.
     SubprocessOutcome,
+    /// Number of trials materialized by one hydrated study snapshot.
+    SnapshotTrials,
+    /// Number of side-state entries materialized by one hydrated study snapshot.
+    SnapshotStateEntries,
+    /// Number of pending finalizations materialized by one hydrated study snapshot.
+    SnapshotPendingOutbox,
+    /// Bytes in one successfully staged complete journal image.
+    JournalBytesStaged,
+    /// Bytes in the canonical journal after one successful publication.
+    JournalCanonicalSize,
+    /// Whole microseconds from start through the terminal result of one
+    /// journal append-lock acquisition call, including retries.
+    JournalLockWait,
 }
 
 impl Metric {
@@ -186,12 +325,22 @@ impl Metric {
         match self {
             Self::ClaimLatency => "claim_latency",
             Self::LeaseRenewal => "lease_renewal",
+            Self::LeaseRenewalLatency => "lease_renewal_latency",
+            Self::ActiveTrialLeases => "active_trial_leases",
             Self::FailoverOutcome => "failover_outcome",
             Self::OutboxLag => "outbox_lag",
             Self::RemoteConnections => "remote_connections",
             Self::RemoteQueueTime => "remote_queue_time",
             Self::RemoteRequestLatency => "remote_request_latency",
+            Self::RemotePageRestart => "remote_page_restart",
+            Self::RemoteReplayEviction => "remote_replay_eviction",
             Self::SubprocessOutcome => "subprocess_outcome",
+            Self::SnapshotTrials => "snapshot_trials",
+            Self::SnapshotStateEntries => "snapshot_state_entries",
+            Self::SnapshotPendingOutbox => "snapshot_pending_outbox",
+            Self::JournalBytesStaged => "journal_bytes_staged",
+            Self::JournalCanonicalSize => "journal_canonical_size",
+            Self::JournalLockWait => "journal_lock_wait",
         }
     }
 }
@@ -214,7 +363,8 @@ impl core::fmt::Display for Metric {
 pub enum Outcome {
     /// The operation succeeded.
     Ok,
-    /// The operation retried or waited because another worker held the target.
+    /// The operation eventually succeeded after retrying or waiting because
+    /// another worker held the target.
     Contended,
     /// The operation lost a race and gave the work up cleanly.
     Lost,
@@ -299,8 +449,11 @@ mod tests {
     //! what an exporter binds to, so they are pinned here and a change to one
     //! is a visible, deliberate edit rather than a silent break.
 
+    #[cfg(feature = "system")]
+    use super::duration_micros;
     use super::{METRICS_TARGET, Metric, OperationId, Outcome, record};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
 
     /// Collects the field names of every event on [`METRICS_TARGET`].
     #[derive(Debug, Default)]
@@ -359,6 +512,64 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    /// Captures gauge values and proves the transition mutex is held while
+    /// the event is emitted. A successful `try_lock` would mean an observer
+    /// could see a transition without the ownership update that produced it.
+    #[derive(Debug)]
+    struct GaugeCapture {
+        gauge: &'static super::ActiveTrialLeaseGauge,
+        values: Arc<Mutex<Vec<u64>>>,
+        unlocked_during_event: Arc<AtomicBool>,
+    }
+
+    impl tracing::Subscriber for GaugeCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == METRICS_TARGET
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if self.gauge.transition.try_lock().is_ok() {
+                self.unlocked_during_event.store(true, Ordering::SeqCst);
+            }
+            let mut value = None;
+            event.record(&mut GaugeValue { value: &mut value });
+            if let Some(value) = value {
+                self.values
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(value);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct GaugeValue<'a> {
+        value: &'a mut Option<u64>,
+    }
+
+    impl tracing::field::Visit for GaugeValue<'_> {
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn core::fmt::Debug) {}
+
+        fn record_str(&mut self, _field: &tracing::field::Field, _value: &str) {}
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "value" {
+                *self.value = Some(value);
+            }
+        }
+    }
+
     #[test]
     fn a_metric_event_carries_exactly_the_four_contracted_fields() {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -400,7 +611,29 @@ mod tests {
             Metric::RemoteRequestLatency.name(),
             "remote_request_latency"
         );
+        assert_eq!(Metric::RemotePageRestart.name(), "remote_page_restart");
+        assert_eq!(
+            Metric::RemoteReplayEviction.name(),
+            "remote_replay_eviction"
+        );
         assert_eq!(Metric::SubprocessOutcome.name(), "subprocess_outcome");
+        assert_eq!(Metric::SnapshotTrials.name(), "snapshot_trials");
+        assert_eq!(
+            Metric::SnapshotStateEntries.name(),
+            "snapshot_state_entries"
+        );
+        assert_eq!(
+            Metric::SnapshotPendingOutbox.name(),
+            "snapshot_pending_outbox"
+        );
+        assert_eq!(Metric::JournalBytesStaged.name(), "journal_bytes_staged");
+        assert_eq!(
+            Metric::JournalCanonicalSize.name(),
+            "journal_canonical_size"
+        );
+        assert_eq!(Metric::JournalLockWait.name(), "journal_lock_wait");
+        assert_eq!(Metric::LeaseRenewalLatency.name(), "lease_renewal_latency");
+        assert_eq!(Metric::ActiveTrialLeases.name(), "active_trial_leases");
     }
 
     #[test]
@@ -452,5 +685,60 @@ mod tests {
         assert_eq!(json, "42");
         let back: OperationId = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, OperationId::new(42));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn monotonic_duration_conversion_saturates_to_metric_width() {
+        assert_eq!(
+            duration_micros(std::time::Duration::from_secs(u64::MAX)),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn active_gauge_concurrent_transitions_emit_in_serialized_order() {
+        let gauge: &'static super::ActiveTrialLeaseGauge =
+            Box::leak(Box::new(super::ActiveTrialLeaseGauge::new()));
+        let values = Arc::new(Mutex::new(Vec::new()));
+        let unlocked_during_event = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let barrier = Arc::clone(&barrier);
+                let values = Arc::clone(&values);
+                let unlocked_during_event = Arc::clone(&unlocked_during_event);
+                scope.spawn(move || {
+                    let registered = AtomicBool::new(false);
+                    tracing::subscriber::with_default(
+                        GaugeCapture {
+                            gauge,
+                            values,
+                            unlocked_during_event,
+                        },
+                        || {
+                            let _ = gauge.register(&registered);
+                            barrier.wait();
+                            let _ = gauge.finish(&registered);
+                        },
+                    );
+                });
+            }
+        });
+
+        assert_eq!(
+            values
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [1, 2, 1, 0],
+            "both registrations precede both releases and each event sees the serialized count"
+        );
+        assert!(
+            !unlocked_during_event.load(Ordering::SeqCst),
+            "every gauge event runs under the ownership transition lock"
+        );
+        assert_eq!(gauge.count.load(Ordering::SeqCst), 0);
     }
 }

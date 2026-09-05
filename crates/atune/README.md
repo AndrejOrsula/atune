@@ -60,7 +60,13 @@ The same study as a runnable file, with its output printed, is
   2-D/3-D hypervolume) and `Study::pareto_front`, the answer `best_trial`
   correctly refuses to give when a study has more than one direction.
 - **Search spaces three ways into one engine** — `#[derive(Space)]` on a config
-  struct, the string DSL, and define-by-run `suggest_*` on `TrialCtx`.
+  struct, the string DSL, and define-by-run `suggest_*` on `TrialCtx`. A range
+  any of them declares `open` **grows while the study runs** when the best
+  trials crowd its edge — bounded, vetoed on failure, journaled per decision,
+  with every trial recording the range it actually saw — and
+  `atune::diagnose` (the `diagnose` feature) is the advisory half: the same
+  evidence as findings with a paste-ready fix, for bounds you would rather
+  move yourself.
 - **For reinforcement learning** — the multi-seed `SeedProtocol` (paired common
   random numbers, a choice of aggregate, a disjoint test-seed re-evaluation
   stage), PBT/PB2 fork lineages, and an in-loop `online` tuner.
@@ -86,14 +92,14 @@ something the facade does not export.
 |---|---|
 | `atune::prelude` | what writing an objective needs, and nothing else |
 | crate root | the same names, for callers who dislike glob imports |
-| `atune::{checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
-| `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat}` | the feature-gated algorithms and backends, one module each, present only with the feature named after it |
+| `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
+| `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | the feature-gated algorithms and backends, one module each, present only with the feature named after it |
 | `atune::{transfer, auto_sampler}` | warm-starting a study from a previous one, and the rule-based sampler picker |
 | `atune::atune_core` | the escape hatch — everything, uncurated |
 
 ## Features
 
-`default = ["system"]`, and there are twelve in all. Every one of them — what it
+`default = ["system"]`, and there are thirteen in all. Every one of them — what it
 turns on, what it pulls into your dependency graph, and whether it is on by
 default — is on the
 [feature reference](https://andrejorsula.github.io/atune/latest/reference/features/),

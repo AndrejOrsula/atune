@@ -27,6 +27,7 @@
 mod assignment;
 mod derive_support;
 mod distribution;
+mod growth;
 mod schema;
 mod value;
 
@@ -35,6 +36,10 @@ pub mod dsl;
 pub use assignment::Assignment;
 pub use derive_support::Space;
 pub use distribution::{Distribution, MAX_GRID_POINTS, Scale};
+pub use growth::{
+    Band, GrowthDecision, GrowthReason, GrowthReplay, LimitBound, Open, Side, Sides, SpacePolicy,
+    Spread, band, pressure, top_set, widen, widen_with,
+};
 pub use schema::{ParamSpec, SpaceSchema};
 #[cfg(feature = "system")]
 pub(crate) use value::CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER;

@@ -34,8 +34,8 @@ use atune_core::storage::{
     OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
     OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
     ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
-    StateBlob, StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage, TerminalOutcome,
-    TerminalRequest, TrialOwnerToken, TrialReservation,
+    SnapshotConsistency, SnapshotRequest, StateBlob, StudyCreateOutcome, StudyLoadOutcome,
+    StudySummary, SyncPage, TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
 };
 use atune_core::study::StudyConfig;
 use atune_core::telemetry::OperationId;
@@ -43,15 +43,15 @@ use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialT
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The wire protocol version this build speaks.
 ///
 /// Bumping it is a breaking change to the protocol; a peer announcing a
 /// different version is refused at the handshake (`ServerHello::accepted`).
-pub(crate) const WIRE_VERSION: u32 = 3;
+pub(crate) const WIRE_VERSION: u32 = 5;
 
 /// Version of the optional atomic trial-lifecycle capability carried inside
 /// the stable transport protocol. Version 2 adds the worker to outbox keys;
@@ -73,11 +73,13 @@ pub(crate) const LIFECYCLE_OPERATION_VERSION: u32 = 1;
 /// the hard backstop, not the working budget.
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// The working budget for one paged response body, in bytes.
+/// The encoded-payload accounting budget for one paged response body, in
+/// bytes. The response envelope, framing, and container overhead are covered
+/// by separate slack and are not included in this field.
 ///
-/// Small enough that a server holds a bounded buffer per in-flight response
-/// even at the connection cap, large enough that an ordinary study syncs in
-/// one round trip.
+/// Small enough to keep encoded response buffers predictable per in-flight
+/// response even at the connection cap, large enough that an ordinary study
+/// syncs in one round trip. This is not a total allocation bound.
 pub(crate) const DEFAULT_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 
 /// The largest number of trials one `sync` page carries.
@@ -94,6 +96,12 @@ const MIN_PAGE_BYTES: usize = 64 * 1024;
 /// (the `WireResult`/`Payload` tags, the cursor, the chunk bookkeeping).
 const FRAME_RESERVE: usize = 1024 * 1024;
 
+/// Stable prefix for an item that cannot fit even as the first item of a page.
+/// Server-side mapping promotes this storage text to [`WireError::PageTooLarge`]
+/// before response framing, so the client never has to learn through an
+/// over-cap replacement frame.
+pub(crate) const PAGE_ITEM_TOO_LARGE_PREFIX: &str = "remote page item exceeds page budget";
+
 /// The default address `atune serve` binds when `--bind` is omitted: loopback
 /// only, so the store is not exposed off the machine unless asked ([add
 /// workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)).
@@ -102,7 +110,7 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
 /// The read/write timeout applied to every remote socket, on both the client
 /// side and each accepted server connection.
 ///
-/// The transport this protocol targets — tailscale, a VPN, a trusted LAN — can
+/// The transport this protocol targets — loopback or a private VPN — can
 /// partition *silently* (no FIN, no RST), which would otherwise block a reader
 /// forever while it holds the shared connection `Mutex`, wedging every thread on
 /// the handle. A finite timeout turns that into a failed call: the read returns
@@ -110,7 +118,76 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
 /// releases the lock, and a stalled server handler thread returns and frees
 /// itself. It is deliberately generous — a legitimate large `sync` on a LAN
 /// completes in well under this — while still detecting a partition in minutes.
-pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// The maximum time allowed to establish one TCP connection.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The absolute budget for exchanging one version handshake.
+///
+/// Unlike [`IO_TIMEOUT`], this deadline is not refreshed for each byte. A
+/// peer that trickles a never-ending hello therefore cannot keep a handler or
+/// client dial alive indefinitely.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The role requested by a client during the v5 handshake.
+///
+/// An observer is deliberately a transport role rather than a client-side
+/// convention. The server checks it before dispatching every mutating request,
+/// including lifecycle requests, so a stale or buggy reader cannot turn a
+/// read-only handle into a writer by bypassing the facade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub(crate) enum ClientRole {
+    /// The client may issue read and write requests.
+    #[default]
+    Writer,
+    /// The client may issue reads only.
+    Observer,
+}
+
+impl ClientRole {
+    /// Whether this role permits a request that changes durable state.
+    pub(crate) const fn allows_mutation(self) -> bool {
+        matches!(self, Self::Writer)
+    }
+}
+
+/// Distinguishes an initial lifecycle execution from a reconnect replay.
+///
+/// The distinction is part of v5's safety contract. A replay whose completed
+/// result has fallen out of the bounded server ledger must be refused rather
+/// than guessed to be a new execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub(crate) enum LifecycleAttempt {
+    /// The caller is asking the server to execute this operation if needed.
+    #[default]
+    Initial,
+    /// The caller is retrying after losing a response.
+    Replay,
+}
+
+/// A server-pinned read session token.
+///
+/// The incarnation prevents a token from one server process being accepted by
+/// a later process that happens to reuse a session counter. The sequence is
+/// opaque to clients and only meaningful to the serving process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct PageToken {
+    /// The server incarnation that minted this token.
+    pub(crate) server_incarnation: u64,
+    /// The process-local session number.
+    pub(crate) sequence: u64,
+}
+
+impl PageToken {
+    /// Builds a token for one server incarnation.
+    pub(crate) const fn new(server_incarnation: u64, sequence: u64) -> Self {
+        Self {
+            server_incarnation,
+            sequence,
+        }
+    }
+}
 
 /// Applies [`IO_TIMEOUT`] to both directions of `stream`.
 ///
@@ -119,6 +196,24 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) fn set_io_timeouts(stream: &TcpStream) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+}
+
+/// Applies the remaining portion of an absolute deadline to both directions
+/// of `stream`. Socket timeouts are per system call, so callers must invoke
+/// this immediately before each handshake read/write; ordinary frames use the
+/// longer idle timeout from [`set_io_timeouts`].
+pub(crate) fn set_io_deadline(stream: &TcpStream, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    // `Duration::ZERO` is rejected by some platforms as an invalid socket
+    // timeout. One nanosecond makes an expired deadline fail on the next
+    // syscall without turning it into an unbounded blocking call.
+    let timeout = if remaining.is_zero() {
+        Duration::from_nanos(1)
+    } else {
+        remaining
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 }
 
 // =========================================================================
@@ -134,7 +229,7 @@ pub(crate) struct LifecycleCapability {
 }
 
 impl LifecycleCapability {
-    pub(crate) const V2: Self = Self {
+    pub(crate) const CURRENT: Self = Self {
         version: LIFECYCLE_VERSION,
     };
 }
@@ -148,6 +243,9 @@ pub(crate) struct ClientHello {
     /// Optional for compatibility with peers that predate lifecycle support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lifecycle: Option<LifecycleCapability>,
+    /// The requested transport role. Missing on a pre-v5 hello means writer.
+    #[serde(default)]
+    pub(crate) role: ClientRole,
 }
 
 /// The server's reply to a [`ClientHello`].
@@ -167,6 +265,16 @@ pub(crate) struct ServerHello {
     /// closed because `accepted` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<WireError>,
+    /// The serving process incarnation. Tokens and replay retries never cross
+    /// this boundary.
+    #[serde(default)]
+    pub(crate) server_incarnation: u64,
+    /// The role accepted for this connection.
+    #[serde(default)]
+    pub(crate) role: ClientRole,
+    /// Whether this server supports pinned read page sessions.
+    #[serde(default)]
+    pub(crate) page_tokens: bool,
 }
 
 // =========================================================================
@@ -379,7 +487,7 @@ pub(crate) fn batch_from_repr(
 /// `replicates` is a `Vec<ReplicateResult>` verbatim — that type already carries
 /// its own non-finite-safe serde — and it (like `constraints`) is empty on a
 /// snapshot read straight from storage anyway.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FrozenTrialRepr {
     id: TrialId,
     number: TrialNumber,
@@ -402,6 +510,170 @@ pub(crate) struct FrozenTrialRepr {
     constraints: Vec<WireF64>,
     #[serde(default, skip_serializing_if = "UserAttrs::is_empty")]
     user_attrs: UserAttrs,
+}
+
+impl FrozenTrialRepr {
+    /// Compares all immutable trial metadata while ignoring the report window
+    /// carried by a page. This is the client-side guard against combining
+    /// chunks from two revisions when a peer violates the session contract.
+    pub(crate) fn same_head(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.number == other.number
+            && self.study == other.study
+            && self.state == other.state
+            && assignment_bits_eq(&self.params, &other.params)
+            && distributions_bits_eq(&self.distributions, &other.distributions)
+            && option_wire_f64s_eq(self.values.as_deref(), other.values.as_deref())
+            && self.created_at_millis == other.created_at_millis
+            && self.finished_at_millis == other.finished_at_millis
+            && self.heartbeat_millis == other.heartbeat_millis
+            && self.retries == other.retries
+            && self.error == other.error
+            && self.worker == other.worker
+            && self.parent == other.parent
+            && replicate_results_bits_eq(&self.replicates, &other.replicates)
+            && wire_f64s_eq(&self.constraints, &other.constraints)
+            && self.user_attrs == other.user_attrs
+    }
+}
+
+/// `WireF64` deliberately keeps ordinary `f64` equality for the public wire
+/// DTO: callers may still inspect it as a float and NaN retains Rust's usual
+/// semantics. Continuation validation is different. It needs an identity
+/// relation, so equal NaNs and the two signed zero spellings must remain
+/// distinguishable by their exact IEEE bits.
+fn wire_f64_bits_eq(left: WireF64, right: WireF64) -> bool {
+    left.0.to_bits() == right.0.to_bits()
+}
+
+fn wire_f64s_eq(left: &[WireF64], right: &[WireF64]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .copied()
+            .zip(right.iter().copied())
+            .all(|(left, right)| wire_f64_bits_eq(left, right))
+}
+
+fn option_wire_f64s_eq(left: Option<&[WireF64]>, right: Option<&[WireF64]>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => wire_f64s_eq(left, right),
+        _ => false,
+    }
+}
+
+fn param_value_bits_eq(left: ParamValueRepr, right: ParamValueRepr) -> bool {
+    match (left, right) {
+        (ParamValueRepr::F64(left), ParamValueRepr::F64(right)) => wire_f64_bits_eq(left, right),
+        (ParamValueRepr::I64(left), ParamValueRepr::I64(right)) => left == right,
+        (ParamValueRepr::Cat(left), ParamValueRepr::Cat(right)) => left == right,
+        (ParamValueRepr::Bool(left), ParamValueRepr::Bool(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn assignment_bits_eq(left: &AssignmentRepr, right: &AssignmentRepr) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, value)| {
+            right
+                .get(name)
+                .copied()
+                .is_some_and(|other| param_value_bits_eq(*value, other))
+        })
+}
+
+fn distributions_bits_eq(
+    left: &BTreeMap<String, Distribution>,
+    right: &BTreeMap<String, Distribution>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, distribution)| {
+            right
+                .get(name)
+                .is_some_and(|other| distribution_bits_eq(distribution, other))
+        })
+}
+
+fn distribution_bits_eq(left: &Distribution, right: &Distribution) -> bool {
+    match (left, right) {
+        (
+            Distribution::Float {
+                low: left_lower,
+                high: left_high,
+                log: left_log_scale,
+                step: left_step,
+            },
+            Distribution::Float {
+                low: right_lower,
+                high: right_high,
+                log: right_log_scale,
+                step: right_step,
+            },
+        ) => {
+            left_lower.to_bits() == right_lower.to_bits()
+                && left_high.to_bits() == right_high.to_bits()
+                && left_log_scale == right_log_scale
+                && match (left_step, right_step) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => left.to_bits() == right.to_bits(),
+                    _ => false,
+                }
+        }
+        (
+            Distribution::Int {
+                low: left_lower,
+                high: left_high,
+                log: left_log_scale,
+                step: left_step,
+            },
+            Distribution::Int {
+                low: right_lower,
+                high: right_high,
+                log: right_log_scale,
+                step: right_step,
+            },
+        ) => {
+            left_lower == right_lower
+                && left_high == right_high
+                && left_log_scale == right_log_scale
+                && left_step == right_step
+        }
+        (Distribution::Cat { choices: left }, Distribution::Cat { choices: right }) => {
+            left == right
+        }
+        (Distribution::Bool, Distribution::Bool) => true,
+        _ => false,
+    }
+}
+
+fn replicate_results_bits_eq(left: &[ReplicateResult], right: &[ReplicateResult]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.replicate == right.replicate
+                && left.seed == right.seed
+                && wire_values_bits_eq(&left.values, &right.values)
+                && wire_steps_bits_eq(&left.intermediates, &right.intermediates)
+                && wire_values_bits_eq(&left.constraints, &right.constraints)
+        })
+}
+
+fn wire_values_bits_eq(left: &[f64], right: &[f64]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
+fn wire_steps_bits_eq(left: &[(u64, Vec<f64>)], right: &[(u64, Vec<f64>)]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|((left_step, left_values), (right_step, right_values))| {
+                left_step == right_step && wire_values_bits_eq(left_values, right_values)
+            })
 }
 
 impl From<FrozenTrial> for FrozenTrialRepr {
@@ -469,6 +741,100 @@ pub(crate) struct TrialDeltaRepr {
     trial: FrozenTrialRepr,
 }
 
+/// The source-compatible storage snapshot request in v5 wire form.
+///
+/// `SnapshotRequest` intentionally keeps its selectors private so callers use
+/// its builder/getter API. The transport owns this versioned representation,
+/// including deterministic vectors for the ordered selector sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SnapshotRequestRepr {
+    pub(crate) study: StudyId,
+    pub(crate) cursor: Cursor,
+    #[serde(default)]
+    pub(crate) scopes: Vec<Scope>,
+    #[serde(default)]
+    pub(crate) trial_state_kinds: Vec<String>,
+    #[serde(default)]
+    pub(crate) named_prefixes: Vec<String>,
+    #[serde(default)]
+    pub(crate) include_trial_scopes: bool,
+    #[serde(default)]
+    pub(crate) include_outbox: bool,
+}
+
+impl From<&SnapshotRequest> for SnapshotRequestRepr {
+    fn from(request: &SnapshotRequest) -> Self {
+        Self {
+            study: request.study(),
+            cursor: request.cursor(),
+            scopes: request.scopes().cloned().collect(),
+            trial_state_kinds: request.trial_state_kinds().map(str::to_owned).collect(),
+            named_prefixes: request.named_prefixes().map(str::to_owned).collect(),
+            include_trial_scopes: request.includes_trial_scopes(),
+            include_outbox: request.includes_outbox(),
+        }
+    }
+}
+
+impl From<SnapshotRequestRepr> for SnapshotRequest {
+    fn from(repr: SnapshotRequestRepr) -> Self {
+        let mut request = SnapshotRequest::new(repr.study).after(repr.cursor);
+        request = request.with_scopes(repr.scopes);
+        for kind in repr.trial_state_kinds {
+            request = request.with_trial_state_kind(kind);
+        }
+        for prefix in repr.named_prefixes {
+            request = request.with_named_prefix(prefix);
+        }
+        if repr.include_trial_scopes {
+            request = request.with_trial_scopes();
+        }
+        if repr.include_outbox {
+            request = request.with_outbox();
+        }
+        request
+    }
+}
+
+/// The consistency marker carried on every page of one snapshot walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SnapshotConsistencyRepr {
+    Atomic,
+    BestEffort,
+}
+
+impl From<SnapshotConsistency> for SnapshotConsistencyRepr {
+    fn from(consistency: SnapshotConsistency) -> Self {
+        match consistency {
+            SnapshotConsistency::Atomic => Self::Atomic,
+            SnapshotConsistency::BestEffort => Self::BestEffort,
+        }
+    }
+}
+
+impl From<SnapshotConsistencyRepr> for SnapshotConsistency {
+    fn from(consistency: SnapshotConsistencyRepr) -> Self {
+        match consistency {
+            SnapshotConsistencyRepr::Atomic => Self::Atomic,
+            SnapshotConsistencyRepr::BestEffort => Self::BestEffort,
+        }
+    }
+}
+
+/// Keeps `StorageSnapshot`'s in-memory representation out of the public wire
+/// grammar while retaining every requested component in deterministic order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SnapshotPageRepr {
+    pub(crate) deltas: Vec<TrialDeltaChunkRepr>,
+    pub(crate) cursor: Cursor,
+    pub(crate) states: Vec<(Scope, StateBlob)>,
+    pub(crate) outboxes: Vec<LifecycleOutboxRecordRepr>,
+    pub(crate) consistency: SnapshotConsistencyRepr,
+    pub(crate) more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session: Option<PageToken>,
+}
+
 impl From<TrialDelta> for TrialDeltaRepr {
     fn from(delta: TrialDelta) -> Self {
         Self {
@@ -498,7 +864,7 @@ impl From<TrialDeltaRepr> for TrialDelta {
 /// no way to ask for. These are that window, sent with the request, so the
 /// server can size its answer instead of discovering afterwards that it does
 /// not fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[allow(
     clippy::struct_field_names,
     reason = "every field is a maximum and says so; dropping the prefix would leave `trials` and \
@@ -509,7 +875,7 @@ pub(crate) struct PageLimit {
     pub(crate) max_trials: u32,
     /// Intermediate reports per trial chunk.
     pub(crate) max_intermediates: u32,
-    /// Soft byte budget for the response body.
+    /// Encoded-payload accounting budget for the response body.
     pub(crate) max_bytes: u32,
 }
 
@@ -593,6 +959,9 @@ pub(crate) struct TrialChunkRepr {
     pub(crate) from: u64,
     /// How many intermediates the sender holds in total.
     pub(crate) total: u64,
+    /// The server-pinned session used for follow-up chunks, if incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session: Option<PageToken>,
 }
 
 impl TrialChunkRepr {
@@ -636,9 +1005,10 @@ pub(crate) struct TrialDeltaChunkRepr {
 
 /// Splits `trial` into the chunk starting at `from` that fits `budget`.
 ///
-/// The first intermediate in the window is always taken even when it alone
-/// overruns: a chunk that carries nothing cannot advance, and a reader that
-/// cannot advance is the deadlock version of the bug being fixed.
+/// Every first item must fit the encoded page budget. A page that carries no
+/// item cannot advance, but emitting an over-budget item would violate the
+/// bound and force the transport to replace the response after sizing. The
+/// caller can retry with a larger page budget or handle the typed refusal.
 ///
 /// # Errors
 ///
@@ -656,6 +1026,9 @@ pub(crate) fn chunk_trial(
     // `repr` is now the head — everything whose size the study's *shape*
     // bounds, rather than its history.
     let mut used = encoded_len(&repr)?;
+    if used > budget {
+        return Err(page_item_too_large("trial head", used, budget));
+    }
     let mut window = Vec::new();
     for entry in all
         .into_iter()
@@ -664,7 +1037,14 @@ pub(crate) fn chunk_trial(
     {
         // One separator per entry, so the accounting never undershoots.
         let entry_bytes = encoded_len(&entry)?.saturating_add(1);
-        if !window.is_empty() && used.saturating_add(entry_bytes) > budget {
+        if used.saturating_add(entry_bytes) > budget {
+            if window.is_empty() {
+                return Err(page_item_too_large(
+                    "trial intermediate",
+                    entry_bytes,
+                    budget.saturating_sub(used),
+                ));
+            }
             break;
         }
         used = used.saturating_add(entry_bytes);
@@ -677,6 +1057,7 @@ pub(crate) fn chunk_trial(
             trial: repr,
             from,
             total,
+            session: None,
         },
         used,
     ))
@@ -691,6 +1072,7 @@ pub(crate) fn chunk_trial(
 /// # Errors
 ///
 /// An [`io::Error`] if measuring a payload fails.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn chunk_sync_page(page: SyncPage, limit: PageLimit) -> io::Result<Payload> {
     let budget = limit.budget();
     let mut deltas = Vec::new();
@@ -709,8 +1091,18 @@ pub(crate) fn chunk_sync_page(page: SyncPage, limit: PageLimit) -> io::Result<Pa
             break;
         }
         let seq = delta.seq;
-        let remaining = budget.saturating_sub(used).max(MIN_PAGE_BYTES);
-        let (chunk, bytes) = chunk_trial(delta.trial, 0, limit, remaining)?;
+        let (chunk, bytes) = match chunk_trial(delta.trial, 0, limit, budget) {
+            Ok(result) => result,
+            Err(error) if !deltas.is_empty() && is_page_item_too_large(&error) => {
+                dropped = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        if !deltas.is_empty() && used.saturating_add(bytes) > budget {
+            dropped = true;
+            break;
+        }
         used = used.saturating_add(bytes);
         spent = !chunk.is_complete();
         last = Cursor::new(seq);
@@ -722,6 +1114,7 @@ pub(crate) fn chunk_sync_page(page: SyncPage, limit: PageLimit) -> io::Result<Pa
         // A dropped delta must stay uncovered; otherwise it is lost silently.
         cursor: if dropped { last } else { page.cursor },
         more: page.more || dropped,
+        session: None,
     })
 }
 
@@ -1151,6 +1544,11 @@ impl From<LifecycleOutboxEffectIntentRepr> for OutboxEffectIntent {
 }
 
 /// The initial callback state and effect set committed with a terminal result.
+///
+/// Conversion intentionally preserves effect order and duplicate ids. The
+/// lifecycle planner owns duplicate validation, and must see the original
+/// payload so it can return its typed `Conflict` (including for terminal and
+/// stale-failure requests).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LifecycleFinalizationIntentRepr {
     #[serde(default)]
@@ -1175,7 +1573,6 @@ impl TryFrom<LifecycleFinalizationIntentRepr> for FinalizationIntent {
     type Error = Error;
 
     fn try_from(intent: LifecycleFinalizationIntentRepr) -> Result<Self> {
-        let mut ids = BTreeSet::new();
         let mut converted = FinalizationIntent::new();
         if let Some(state) = intent.sampler_state {
             converted = converted.with_sampler_state(state.into());
@@ -1184,13 +1581,9 @@ impl TryFrom<LifecycleFinalizationIntentRepr> for FinalizationIntent {
             converted = converted.with_scheduler_state(state.into());
         }
         for effect in intent.effects {
-            if !ids.insert(effect.id) {
-                return Err(Error::Conflict(format!(
-                    "duplicate remote outbox effect id {}",
-                    effect.id
-                )));
-            }
-            converted = converted.with_effect(effect.into());
+            let id = effect.id;
+            let action: OutboxEffect = effect.effect.into();
+            converted = converted.with_effect(OutboxEffectIntent::new(id, action));
         }
         Ok(converted)
     }
@@ -1326,6 +1719,11 @@ impl TryFrom<LifecycleOutboxRecordRepr> for OutboxRecord {
 
 /// A phase advance with optional seam-state replacement and newly discovered
 /// effects.
+///
+/// Conversion intentionally performs no effect-id validation. The backend
+/// planner first checks whether the requested phase already passed; in that
+/// case even malformed or conflicting payload is an idempotent no-op. If the
+/// phase is current, the planner validates the preserved payload itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LifecycleOutboxAdvanceRepr {
     key: LifecycleOutboxKeyRepr,
@@ -1361,14 +1759,7 @@ impl TryFrom<LifecycleOutboxAdvanceRepr> for OutboxAdvanceRequest {
         if let Some(state) = request.scheduler_state {
             converted = converted.with_scheduler_state(state.into());
         }
-        let mut ids = BTreeSet::new();
         for effect in request.effects {
-            if !ids.insert(effect.id) {
-                return Err(Error::Conflict(format!(
-                    "duplicate remote outbox effect id {}",
-                    effect.id
-                )));
-            }
             converted = converted.with_effect(effect.into());
         }
         Ok(converted)
@@ -1769,6 +2160,24 @@ impl LifecycleOperationId {
     pub(crate) const fn is_v1(self) -> bool {
         self.version == LIFECYCLE_OPERATION_VERSION
     }
+
+    /// Reduces the private three-part replay identity to the telemetry
+    /// contract's single `u64` operation field without discarding the client
+    /// namespace. The reduction is for joining bounded diagnostics, not an
+    /// authentication value; unlike using `sequence` alone, two clients that
+    /// issue the same sequence do not intentionally share one correlation.
+    pub(crate) const fn telemetry_operation(self) -> OperationId {
+        let mut mixed = 0x9e37_79b9_7f4a_7c15_u64 ^ self.version as u64;
+        mixed = mixed
+            .wrapping_add(self.client)
+            .rotate_left(27)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ self.sequence.rotate_left(31)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^= mixed >> 31;
+        mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed ^= mixed >> 27;
+        OperationId::new(if mixed == 0 { 1 } else { mixed })
+    }
 }
 
 /// The request body paired with its private V1 operation identity.
@@ -1776,6 +2185,9 @@ impl LifecycleOperationId {
 pub(crate) struct LifecycleV1RequestEnvelope {
     /// The idempotency key for this logical operation.
     pub(crate) operation_id: LifecycleOperationId,
+    /// Whether this frame starts execution or retries after a lost response.
+    #[serde(default)]
+    pub(crate) attempt: LifecycleAttempt,
     /// The caller's lifecycle correlation id.
     ///
     /// Deliberately *not* the same thing as `operation_id`, which exists to
@@ -1785,6 +2197,11 @@ pub(crate) struct LifecycleV1RequestEnvelope {
     /// id the worker's own events carry — which is what makes a log on one
     /// machine joinable to a log on the other. Defaulted so a frame written
     /// before it existed decodes as [`OperationId::NONE`] rather than failing.
+    /// The core outbox/finalized-state request bodies remain source-compatible
+    /// and carry no durable operation field. Their additive lifecycle context
+    /// methods supply this envelope value when a live caller has one; legacy
+    /// and recovery calls leave it as `NONE`, while `operation_id` remains the
+    /// replay identity.
     #[serde(default)]
     pub(crate) correlation: OperationId,
     /// The version-one lifecycle request DTO.
@@ -2149,7 +2566,7 @@ impl From<CatalogLoadOutcomeRepr> for StudyLoadOutcome {
 ///
 /// Exactly one variant per method of the frozen 13-method trait, carrying
 /// repr-typed arguments where a raw one would drop non-finite floats.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(
     clippy::large_enum_variant,
     reason = "a transient wire message built once per request and immediately serialized; boxing \
@@ -2221,6 +2638,10 @@ pub(crate) enum Request {
         study: StudyId,
         cursor: Cursor,
         limit: PageLimit,
+        /// A token returned by an earlier v5 page, or `None` to materialize a
+        /// new immutable feed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<PageToken>,
     },
     /// [`get_trial`](atune_core::storage::Storage::get_trial), resuming at
     /// `from` intermediates in so a trial of any size is retrievable.
@@ -2228,6 +2649,18 @@ pub(crate) enum Request {
         trial: TrialId,
         from: u64,
         limit: PageLimit,
+        /// A token returned by an earlier v5 trial chunk.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<PageToken>,
+    },
+    /// [`Storage::read_snapshot`](atune_core::storage::Storage::read_snapshot)
+    /// with a server-pinned page session.
+    Snapshot {
+        request: SnapshotRequestRepr,
+        limit: PageLimit,
+        /// A token returned by an earlier v5 snapshot page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<PageToken>,
     },
     /// The versioned atomic trial-lifecycle envelope.
     Lifecycle { envelope: LifecycleRequestEnvelope },
@@ -2256,6 +2689,7 @@ impl Request {
             Self::GetState { .. } => "get_state",
             Self::Sync { .. } => "sync",
             Self::GetTrial { .. } => "get_trial",
+            Self::Snapshot { .. } => "read_snapshot",
             Self::Lifecycle { envelope } => match envelope {
                 LifecycleRequestEnvelope::LifecycleV1(envelope) => envelope.request.method(),
             },
@@ -2264,12 +2698,36 @@ impl Request {
 
     /// Returns the private lifecycle operation identity and whether the
     /// request needs replay protection.
-    pub(crate) fn lifecycle_operation(&self) -> Option<(LifecycleOperationId, bool)> {
+    pub(crate) fn lifecycle_operation(
+        &self,
+    ) -> Option<(LifecycleOperationId, bool, LifecycleAttempt)> {
         match self {
             Self::Lifecycle {
                 envelope: LifecycleRequestEnvelope::LifecycleV1(envelope),
-            } => Some((envelope.operation_id, envelope.request.is_mutation())),
+            } => Some((
+                envelope.operation_id,
+                envelope.request.is_mutation(),
+                envelope.attempt,
+            )),
             _ => None,
+        }
+    }
+
+    /// Whether this request changes durable state.
+    pub(crate) const fn is_mutation(&self) -> bool {
+        match self {
+            Self::StudyConfig { .. }
+            | Self::StudyUserAttrs { .. }
+            | Self::CatalogList
+            | Self::CatalogFindByName { .. }
+            | Self::GetState { .. }
+            | Self::Sync { .. }
+            | Self::GetTrial { .. }
+            | Self::Snapshot { .. } => false,
+            Self::Lifecycle { envelope } => match envelope {
+                LifecycleRequestEnvelope::LifecycleV1(envelope) => envelope.request.is_mutation(),
+            },
+            _ => true,
         }
     }
 }
@@ -2307,9 +2765,14 @@ pub(crate) enum Payload {
         deltas: Vec<TrialDeltaChunkRepr>,
         cursor: Cursor,
         more: bool,
+        /// A token for the remaining immutable sync feed, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<PageToken>,
     },
     /// A trial snapshot, whole or windowed.
     Trial(TrialChunkRepr),
+    /// One page of a canonical storage snapshot.
+    Snapshot(SnapshotPageRepr),
     /// A versioned atomic trial-lifecycle result.
     Lifecycle(LifecycleResponseEnvelope),
 }
@@ -2326,6 +2789,93 @@ pub(crate) enum WireResult {
     Ok(Payload),
     /// The call failed with a typed error.
     Err(WireError),
+}
+
+/// The sequence number a peer uses when it has none to echo.
+///
+/// A server that could not parse the request envelope at all still owes the
+/// client a frame, and it has no number to put on it. `0` is that "unknown":
+/// the client's counter starts at `1`, so an unknown can never collide with a
+/// live request and the client always treats it as a mismatch.
+pub(crate) const SEQ_UNKNOWN: u64 = 0;
+
+/// The request identity a peer uses when it could not recover a v5 envelope.
+///
+/// This is intentionally separate from [`SEQ_UNKNOWN`]. `seq` detects a
+/// surplus or offset frame on one connection; `request_id` identifies the
+/// logical request envelope and remains a second, independently validated
+/// binding on every response.
+pub(crate) const REQUEST_ID_UNKNOWN: u64 = 0;
+
+/// The first request id allocated by a connection. Starting in a distinct
+/// range makes accidental use of the transport sequence visible in captures
+/// while keeping both values compact and JSON-native.
+pub(crate) const REQUEST_ID_FIRST: u64 = 1 << 32;
+
+/// A request plus the number that binds it to exactly one response.
+///
+/// Before wire 4 a response was identified purely by its **position** in the
+/// byte stream. That is sound only while the stream is exactly one response per
+/// request: a peer that emits one surplus frame — a duplicate, or garbage that
+/// happens to parse — shifts every later answer by one, and the client returns
+/// call *n*'s `Ok` for call *n + 1* with nothing anywhere able to notice. The
+/// framing rules (the frame cap, poison-on-torn-stream) prevent a stream that
+/// is *broken*; they cannot detect one that is merely *offset*, because every
+/// frame on it is individually well-formed.
+///
+/// `seq` closes that: it is a per-connection counter the client increments once
+/// per call and the server copies verbatim onto the answer, so an offset stream
+/// is a number mismatch on the very next call rather than silent wrong data.
+/// Wire v5 also carries `request_id`, a distinct client-generated identity that
+/// the server echoes and the client validates. It is deliberately not the
+/// lifecycle replay/idempotency key: the request id binds one transport
+/// envelope, while the replay key survives reconnects. The client still holds
+/// the connection mutex across the whole exchange and never has two calls in
+/// flight on one socket.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RequestEnvelope {
+    pub(crate) seq: u64,
+    pub(crate) request_id: u64,
+    pub(crate) request: Request,
+}
+
+/// [`RequestEnvelope`] as the sender builds it, borrowing the request it wraps
+/// so encoding a call costs no clone of its arguments.
+#[derive(Debug, Serialize)]
+pub(crate) struct RequestEnvelopeRef<'a> {
+    pub(crate) seq: u64,
+    pub(crate) request_id: u64,
+    pub(crate) request: &'a Request,
+}
+
+/// A response and the two request identities it answers.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ResponseEnvelope {
+    pub(crate) seq: u64,
+    pub(crate) request_id: u64,
+    pub(crate) result: WireResult,
+}
+
+/// [`ResponseEnvelope`] as the server builds it, borrowing the result.
+#[derive(Debug, Serialize)]
+pub(crate) struct ResponseEnvelopeRef<'a> {
+    pub(crate) seq: u64,
+    pub(crate) request_id: u64,
+    pub(crate) result: &'a WireResult,
+}
+
+/// The identities of a frame whose body did not parse.
+///
+/// A request whose *envelope* is intact but whose `request` is not — the schema
+/// skew the categorical grammar can produce — is a clean per-call error that
+/// must leave the connection usable, and a usable connection needs the answer to
+/// carry the right number. This recovers it from the same bytes without
+/// re-parsing the part that failed.
+#[derive(Debug, Deserialize)]
+pub(crate) struct FrameSeq {
+    pub(crate) seq: u64,
+    #[serde(default)]
+    pub(crate) request_id: u64,
 }
 
 /// A [`Storage`](atune_core::storage::Storage) [`Error`] flattened for the wire.
@@ -2354,6 +2904,15 @@ pub(crate) enum WireError {
     Unsupported(String),
     /// [`Error::LeaseLost`].
     LeaseLost,
+    /// A pinned page session is no longer available. The caller must restart
+    /// the complete read from its original cursor/trial.
+    PageRestart(String),
+    /// The immutable snapshot cannot fit the configured server bound.
+    PageTooLarge(String),
+    /// A lifecycle replay could not be proven safe to execute.
+    ReplayUnavailable(String),
+    /// The handshake negotiated the observer role and this request mutates.
+    ObserverReadOnly,
 }
 
 impl WireError {
@@ -2373,6 +2932,18 @@ impl WireError {
             },
             Error::Unsupported(message) => Self::Unsupported(message.clone()),
             Error::LeaseLost => Self::LeaseLost,
+            Error::Storage(message) if message.starts_with("remote page session expired") => {
+                Self::PageRestart(message.clone())
+            }
+            Error::Storage(message) if message.starts_with("remote page session belongs") => {
+                Self::PageRestart(message.clone())
+            }
+            Error::Storage(message) if message.starts_with("remote page session exceeds") => {
+                Self::PageTooLarge(message.clone())
+            }
+            Error::Storage(message) if message.starts_with(PAGE_ITEM_TOO_LARGE_PREFIX) => {
+                Self::PageTooLarge(message.clone())
+            }
             Error::Storage(message) => Self::Storage(message.clone()),
             // No Storage method returns any other variant; preserve the message
             // rather than inventing a variant, so debugging text is not lost.
@@ -2390,6 +2961,18 @@ impl WireError {
             Self::OutOfRange { param, detail } => Error::OutOfRange { param, detail },
             Self::Unsupported(message) => Error::Unsupported(message),
             Self::LeaseLost => Error::LeaseLost,
+            Self::PageRestart(reason) => {
+                Error::Storage(format!("remote: page session restart required: {reason}"))
+            }
+            Self::PageTooLarge(reason) => {
+                Error::Storage(format!("remote: page item is too large: {reason}"))
+            }
+            Self::ReplayUnavailable(reason) => {
+                Error::Unsupported(format!("remote: lifecycle replay unavailable: {reason}"))
+            }
+            Self::ObserverReadOnly => {
+                Error::Unsupported("remote observer role is read-only".to_owned())
+            }
             Self::Storage(message) => Error::Storage(message),
         }
     }
@@ -2441,10 +3024,16 @@ pub(crate) fn write_bytes<W: Write>(mut writer: W, bytes: &[u8]) -> io::Result<(
 ///
 /// An [`io::Error`] if serialization fails.
 pub(crate) fn encode_frame<T: Serialize>(value: &T, cap: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    if bytes.len() > cap {
+    // Count first, so an oversized response is rejected before `Vec` reserves
+    // space proportional to an untrusted/backend-sized payload. The second
+    // serialization is bounded by the same cap for ordinary deterministic
+    // serde values used by this protocol.
+    let size = encoded_len(value)?;
+    if size > cap {
         return Ok(None);
     }
+    let mut bytes = Vec::with_capacity(size.saturating_add(1));
+    serde_json::to_writer(&mut bytes, value).map_err(io::Error::other)?;
     bytes.push(b'\n');
     Ok(Some(bytes))
 }
@@ -2461,16 +3050,42 @@ pub(crate) fn encode_frame<T: Serialize>(value: &T, cap: usize) -> io::Result<Op
 /// # Errors
 ///
 /// An [`io::Error`] if serialization or the underlying write fails.
-pub(crate) fn write_response<W: Write>(writer: W, response: &WireResult) -> io::Result<()> {
-    write_response_capped(writer, response, MAX_FRAME_BYTES)
+pub(crate) fn write_response<W: Write>(
+    writer: W,
+    seq: u64,
+    request_id: u64,
+    response: &WireResult,
+) -> io::Result<()> {
+    write_response_capped(writer, seq, request_id, response, MAX_FRAME_BYTES)
 }
 
 /// [`write_response`] with an explicit cap, so the substitution path is testable
 /// without materializing a 64-MiB payload.
-fn write_response_capped<W: Write>(writer: W, response: &WireResult, cap: usize) -> io::Result<()> {
-    match encode_frame(response, cap)? {
+fn write_response_capped<W: Write>(
+    writer: W,
+    seq: u64,
+    request_id: u64,
+    response: &WireResult,
+    cap: usize,
+) -> io::Result<()> {
+    let envelope = ResponseEnvelopeRef {
+        seq,
+        request_id,
+        result: response,
+    };
+    match encode_frame(&envelope, cap)? {
         Some(bytes) => write_bytes(writer, &bytes),
-        None => write_frame(writer, &over_cap_response(cap)),
+        // The substitute answers the same call, so it carries the same number:
+        // the client must be able to read it as this call's failure and keep
+        // going, not mistake it for a stray frame and poison the connection.
+        None => write_frame(
+            writer,
+            &ResponseEnvelopeRef {
+                seq,
+                request_id,
+                result: &over_cap_response(cap),
+            },
+        ),
     }
 }
 
@@ -2529,11 +3144,121 @@ pub(crate) fn read_frame<R: BufRead>(reader: &mut R, cap: usize) -> io::Result<O
     }
 }
 
+/// Reads one frame while enforcing an absolute socket deadline.
+///
+/// [`TcpStream`] timeouts are per system call. Calling [`read_frame`] once
+/// with the remaining handshake duration would therefore let a peer that
+/// supplies one byte per read keep resetting the effective budget. This
+/// variant refreshes the socket timeout before each buffered read and checks
+/// the deadline between chunks, so the total exchange remains bounded even
+/// for an active trickle. It is intentionally specialized to the handshake's
+/// `BufReader<TcpStream>`; ordinary request frames use the longer idle timeout.
+pub(crate) fn read_frame_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    cap: usize,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(frame_deadline_exceeded());
+        }
+        set_io_deadline(reader.get_ref(), deadline);
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if Instant::now() >= deadline {
+            return Err(frame_deadline_exceeded());
+        }
+        if chunk.is_empty() {
+            if frame.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed mid-frame",
+            ));
+        }
+        if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
+            if frame.len().saturating_add(pos) > cap {
+                return Err(frame_too_large(cap));
+            }
+            frame.extend_from_slice(&chunk[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(frame));
+        }
+        if frame.len().saturating_add(chunk.len()) > cap {
+            return Err(frame_too_large(cap));
+        }
+        let consumed = chunk.len();
+        frame.extend_from_slice(chunk);
+        reader.consume(consumed);
+    }
+}
+
+/// Writes one small handshake frame under an absolute deadline.
+///
+/// The ordinary [`write_frame`] helper is sufficient for normal responses,
+/// whose socket carries the idle timeout. The handshake needs the same
+/// absolute, trickle-resistant bound as [`read_frame_with_deadline`].
+pub(crate) fn write_frame_with_deadline<T: Serialize>(
+    stream: &TcpStream,
+    value: &T,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let mut written = 0;
+    while written < bytes.len() {
+        if Instant::now() >= deadline {
+            return Err(frame_deadline_exceeded());
+        }
+        set_io_deadline(stream, deadline);
+        let mut writer = stream;
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "connection closed while writing frame",
+                ));
+            }
+            Ok(count) => written += count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(frame_deadline_exceeded());
+    }
+    set_io_deadline(stream, deadline);
+    let mut writer = stream;
+    writer.flush()
+}
+
+fn frame_deadline_exceeded() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "frame deadline exceeded")
+}
+
 fn frame_too_large(cap: usize) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("frame exceeds the {cap}-byte cap"),
     )
+}
+
+fn page_item_too_large(kind: &str, item_bytes: usize, budget: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{PAGE_ITEM_TOO_LARGE_PREFIX}: {kind} is {item_bytes} encoded bytes, page budget is {budget}"
+        ),
+    )
+}
+
+pub(crate) fn is_page_item_too_large(error: &io::Error) -> bool {
+    error.to_string().starts_with(PAGE_ITEM_TOO_LARGE_PREFIX)
 }
 
 #[cfg(test)]
@@ -2546,14 +3271,17 @@ fn frame_too_large(cap: usize) -> io::Error {
 )]
 mod tests {
     use super::{
-        DEFAULT_PAGE_BYTES, FRAME_RESERVE, FrozenTrialRepr, LIFECYCLE_VERSION,
-        LifecycleChoicesRepr, MAX_FRAME_BYTES, MIN_PAGE_BYTES, PageLimit, Payload, WIRE_VERSION,
-        WireError, WireF64, WireResult, chunk_sync_page, chunk_trial, encode_frame, encoded_len,
-        read_frame, write_frame, write_response_capped,
+        ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FRAME_RESERVE, FrozenTrialRepr,
+        LIFECYCLE_VERSION, LifecycleChoicesRepr, MAX_FRAME_BYTES, MIN_PAGE_BYTES, PageLimit,
+        Payload, Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelope,
+        ResponseEnvelopeRef, ServerHello, WIRE_VERSION, WireError, WireF64, WireResult,
+        chunk_sync_page, chunk_trial, encode_frame, encoded_len, read_frame, write_frame,
+        write_response_capped,
     };
     use atune_core::error::Error;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
-    use atune_core::space::CatChoices;
+    use atune_core::seed_protocol::ReplicateResult;
+    use atune_core::space::{CatChoices, Distribution, ParamValue};
     use atune_core::storage::SyncPage;
     use atune_core::trial::{FrozenTrial, TrialDelta};
     use std::io::Cursor;
@@ -2614,14 +3342,95 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_always_carries_one_report_even_when_it_alone_overruns() {
-        // A page that carries nothing can never finish a trial: a reader that
-        // cannot advance is the deadlock version of the bug being fixed.
-        let (chunk, _) = chunk_trial(dense_trial(1, 8), 0, PageLimit::default(), 1)
-            .expect("chunking must succeed");
-        assert_eq!(chunk.len(), 1);
-        assert!(!chunk.is_complete());
-        assert_eq!(chunk.next_from(), 1);
+    fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
+        let mut trial = dense_trial(1, 97);
+        trial.values = Some(vec![f64::NAN, -0.0, f64::INFINITY]);
+        trial.constraints = vec![f64::NAN, -0.0, f64::NEG_INFINITY];
+        trial.params.insert("float", ParamValue::F64(f64::NAN));
+        trial.distributions.insert(
+            "float".to_owned(),
+            Distribution::float(-0.0, 1.0).expect("finite distribution bounds"),
+        );
+        trial.replicates = vec![ReplicateResult {
+            replicate: 0,
+            seed: 7,
+            values: vec![f64::NAN, -0.0],
+            intermediates: vec![(1, vec![f64::INFINITY, -0.0])],
+            constraints: vec![f64::NEG_INFINITY, f64::NAN],
+        }];
+
+        let limit = PageLimit {
+            max_intermediates: 7,
+            ..PageLimit::default()
+        };
+        let mut from = 0;
+        let mut head: Option<FrozenTrialRepr> = None;
+        let mut pages = 0;
+        loop {
+            let (chunk, _) = chunk_trial(trial.clone(), from, limit, MIN_PAGE_BYTES)
+                .expect("the nonfinite trial must split into bounded pages");
+            let (page_head, _) = chunk.clone().split();
+            if let Some(expected) = &head {
+                assert!(
+                    expected.same_head(&page_head),
+                    "all continuation pages must carry the same exact float-bit head"
+                );
+            } else {
+                head = Some(page_head);
+            }
+            pages += 1;
+            if chunk.is_complete() {
+                break;
+            }
+            from = chunk.next_from();
+        }
+        assert!(
+            pages > 1,
+            "the regression must exercise a real multi-page walk"
+        );
+
+        let mut signed_zero = head.clone().expect("first page head");
+        signed_zero.values.as_mut().expect("values")[1] = WireF64(0.0);
+        assert!(
+            !head
+                .as_ref()
+                .expect("first page head")
+                .same_head(&signed_zero),
+            "continuation identity must distinguish -0.0 from +0.0"
+        );
+        let mut nan = head.expect("first page head");
+        nan.params.insert(
+            "float".to_owned(),
+            super::ParamValueRepr::F64(WireF64(f64::NAN)),
+        );
+        let same_nan = nan.clone();
+        assert!(
+            nan.same_head(&same_nan),
+            "the exact same NaN bits must compare equal to itself"
+        );
+    }
+
+    #[test]
+    fn a_single_report_over_the_page_budget_is_rejected_before_emission() {
+        let mut trial = dense_trial(1, 0);
+        trial.intermediates = vec![(0, vec![0.5; 20_000])];
+        let error = chunk_trial(trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
+            .expect_err("a report larger than one page must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("page budget"), "{error}");
+    }
+
+    #[test]
+    fn a_trial_head_over_the_page_budget_is_rejected_before_emission() {
+        let mut trial = dense_trial(1, 0);
+        trial.user_attrs.insert(
+            "large".to_owned(),
+            serde_json::Value::String("x".repeat(MIN_PAGE_BYTES)),
+        );
+        let error = chunk_trial(trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
+            .expect_err("a trial head larger than one page must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("page budget"), "{error}");
     }
 
     #[test]
@@ -2649,6 +3458,7 @@ mod tests {
             deltas,
             cursor,
             more,
+            ..
         } = payload
         else {
             panic!("expected a sync payload");
@@ -2677,16 +3487,15 @@ mod tests {
         assert_eq!(cursor.get(), 9, "nothing was dropped, so the head stands");
     }
 
-    /// The response the server allocates is bounded by the budget it was asked
-    /// for, not by the study behind it.
+    /// The encoded response stays within the requested budget plus the stated
+    /// framing reserve, independent of the study behind it.
     ///
-    /// What this proves, exactly: the only response-sized allocation the server
-    /// makes is the encoded frame (`encode_frame` serializes once into one
-    /// `Vec`; every size decision before it goes through [`encoded_len`], which
-    /// writes into a counter and allocates nothing). So bounding the encoded
-    /// length bounds the allocation. It does **not** claim anything about what
-    /// the *backend* holds — a dense study is the backend's memory either way,
-    /// and paging the wire was never going to change that.
+    /// What this proves, exactly: the wire accounting path bounds the encoded
+    /// frame (`encode_frame` serializes once into one `Vec`; every size decision
+    /// before it goes through [`encoded_len`], which writes into a counter and
+    /// allocates nothing). It does **not** claim a strict process-memory bound:
+    /// backend materialization, serde/container allocations, allocator
+    /// overhead, and framing reserve remain outside this accounting.
     ///
     /// The stated overhead is [`FRAME_RESERVE`] (1 MiB): the payload's own
     /// envelope — the `WireResult`/`Payload` tags, the cursor, the `more` flag,
@@ -2695,7 +3504,7 @@ mod tests {
     /// below is against `budget + FRAME_RESERVE`, and the printed slack shows
     /// how much of that reserve any of these cases actually needs.
     #[test]
-    fn a_paged_response_never_allocates_more_than_its_budget_plus_the_stated_overhead() {
+    fn a_paged_response_stays_within_encoded_budget_plus_stated_overhead() {
         // Far more history than any budget here can carry: 64 trials of 20k
         // reports encode to tens of megabytes unpaged.
         let whole: Vec<TrialDelta> = (1..=64)
@@ -2748,7 +3557,7 @@ mod tests {
 
     /// One trial's chunk obeys the same ceiling, at every resume point.
     #[test]
-    fn a_trial_chunk_never_allocates_more_than_its_budget_plus_the_stated_overhead() {
+    fn a_trial_chunk_stays_within_encoded_budget_plus_stated_overhead() {
         let trial = dense_trial(1, 50_000);
         let limit = PageLimit::default();
         let budget = MIN_PAGE_BYTES;
@@ -2843,14 +3652,19 @@ mod tests {
         let mut buf = Vec::new();
         // A tiny cap forces the substitution for an ordinary small response.
         let response = WireResult::Ok(Payload::StudyId(StudyId::new(123_456_789)));
-        write_response_capped(&mut buf, &response, 8).unwrap();
+        write_response_capped(&mut buf, 7, 0x1_0000_0007, &response, 8).unwrap();
         // A normal follow-up frame written right after must remain readable.
         write_frame(&mut buf, &"next").unwrap();
 
         let mut reader = Cursor::new(buf);
         let first = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
-        let decoded: WireResult = serde_json::from_slice(&first).unwrap();
-        match decoded {
+        let envelope: ResponseEnvelope = serde_json::from_slice(&first).unwrap();
+        assert_eq!(
+            envelope.seq, 7,
+            "the substitute answers the same call, so it keeps that call's number"
+        );
+        assert_eq!(envelope.request_id, 0x1_0000_0007);
+        match envelope.result {
             WireResult::Err(WireError::Storage(message)) => {
                 assert!(message.contains("frame limit"), "{message}");
             }
@@ -2860,6 +3674,35 @@ mod tests {
         let second = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
         let value: String = serde_json::from_slice(&second).unwrap();
         assert_eq!(value, "next", "the stream must stay aligned after a cap");
+    }
+
+    #[test]
+    fn v5_transport_request_id_round_trips_independently_of_sequence() {
+        let request = Request::CatalogList;
+        let request_envelope = RequestEnvelopeRef {
+            seq: 7,
+            request_id: 0x1_0000_0007,
+            request: &request,
+        };
+        let encoded = serde_json::to_vec(&request_envelope).expect("request envelope serializes");
+        let decoded: RequestEnvelope =
+            serde_json::from_slice(&encoded).expect("request envelope deserializes");
+        assert_eq!(decoded.seq, 7);
+        assert_eq!(decoded.request_id, 0x1_0000_0007);
+
+        let result = WireResult::Ok(Payload::Unit);
+        let response_envelope = ResponseEnvelopeRef {
+            seq: decoded.seq,
+            request_id: decoded.request_id,
+            result: &result,
+        };
+        let response =
+            serde_json::to_vec(&response_envelope).expect("response envelope serializes");
+        let decoded: ResponseEnvelope =
+            serde_json::from_slice(&response).expect("response envelope deserializes");
+        assert_eq!(decoded.seq, 7);
+        assert_eq!(decoded.request_id, 0x1_0000_0007);
+        assert_ne!(decoded.seq, decoded.request_id);
     }
 
     /// FIX C: with a socket read timeout set, a silent peer surfaces as a
@@ -2976,6 +3819,28 @@ mod tests {
     }
 
     #[test]
+    fn v5_page_and_replay_errors_remain_typed_after_round_trip() {
+        let cases = [
+            WireError::PageRestart("expired".to_owned()),
+            WireError::PageTooLarge("bounded".to_owned()),
+            WireError::ReplayUnavailable("evicted".to_owned()),
+            WireError::ObserverReadOnly,
+        ];
+        for wire in cases {
+            let json = serde_json::to_string(&wire).unwrap();
+            let rebuilt: WireError = serde_json::from_str(&json).unwrap();
+            let error = rebuilt.into_error();
+            match error {
+                Error::Storage(message)
+                    if message.contains("remote: page session restart required")
+                        || message.contains("remote: page item is too large") => {}
+                Error::Unsupported(message) if message.contains("remote") => {}
+                other => panic!("v5 wire error lost its typed remote meaning: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn newer_lifecycle_categorical_schema_is_incompatible() {
         let error = CatChoices::try_from(LifecycleChoicesRepr {
             version: 99,
@@ -2990,8 +3855,27 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_telemetry_identity_keeps_client_namespace() {
+        let first = super::LifecycleOperationId::v1(11, 7)
+            .telemetry_operation()
+            .get();
+        let other_client = super::LifecycleOperationId::v1(12, 7)
+            .telemetry_operation()
+            .get();
+        let other_sequence = super::LifecycleOperationId::v1(11, 8)
+            .telemetry_operation()
+            .get();
+        assert_ne!(first, 0);
+        assert_ne!(first, other_client, "sequence alone is not a correlation");
+        assert_ne!(
+            first, other_sequence,
+            "each operation remains distinguishable"
+        );
+    }
+
+    #[test]
     fn user_attrs_are_explicitly_versioned_and_old_trial_frames_default_empty() {
-        assert_eq!(WIRE_VERSION, 3);
+        assert_eq!(WIRE_VERSION, 5);
         assert_eq!(LIFECYCLE_VERSION, 4);
 
         let mut trial = FrozenTrial::new(TrialId::new(9), TrialNumber::new(2), StudyId::new(1), 7);
@@ -3014,5 +3898,37 @@ mod tests {
             .unwrap()
             .into();
         assert!(decoded.user_attrs.is_empty());
+    }
+
+    /// v4 payload vectors remain decodable for diagnostics and golden-file
+    /// coverage. The v5 handshake still refuses a peer that does not negotiate
+    /// the pinned-session capability, but missing additive fields never turn a
+    /// valid old frame into a panic or an untyped decode failure.
+    #[test]
+    fn v4_read_frames_default_the_v5_metadata() {
+        let payload: Payload =
+            serde_json::from_str(r#"{"Sync":{"deltas":[],"cursor":0,"more":false}}"#)
+                .expect("the v4 sync vector remains readable");
+        let Payload::Sync { session, .. } = payload else {
+            panic!("expected a sync payload");
+        };
+        assert!(session.is_none());
+
+        let request: Request = serde_json::from_str(
+            r#"{"GetTrial":{"trial":1,"from":0,"limit":{"max_trials":1,"max_intermediates":1,"max_bytes":65536}}}"#,
+        )
+        .expect("the v4 trial vector remains readable");
+        let Request::GetTrial { session, .. } = request else {
+            panic!("expected a trial request");
+        };
+        assert!(session.is_none());
+
+        let hello: ClientHello =
+            serde_json::from_str(r#"{"atune_wire":4}"#).expect("the v4 hello remains readable");
+        assert_eq!(hello.role, ClientRole::Writer);
+        let server: ServerHello = serde_json::from_str(r#"{"atune_wire":4,"accepted":false}"#)
+            .expect("the v4 server hello remains readable");
+        assert_eq!(server.server_incarnation, 0);
+        assert!(!server.page_tokens);
     }
 }

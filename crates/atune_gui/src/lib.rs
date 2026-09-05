@@ -1,13 +1,14 @@
 //! `atune_gui` — an egui/eframe study-visualization GUI for atune.
 //!
 //! A **read-only rendering layer** over atune's existing
-//! [`Study`](atune_core::study::Study) / [`StudyView`](atune_core::study::StudyView)
+//! [`StudyReader`](atune_core::study::StudyReader) /
+//! [`StudyView`](atune_core::study::StudyView)
 //! APIs — one crate, two entry points:
 //!
 //! - **Native** ([`run_native`]): a desktop window
 //!   ([`eframe::run_native`] on the glow/OpenGL backend) that opens the bundled
 //!   demo, or a study loaded from a storage spec through the facade's
-//!   [`open_storage`](atune::open_storage).
+//!   [`open_storage_read_only`](atune::open_storage_read_only).
 //! - **Wasm** (`start`, compiled only for `wasm32-unknown-unknown`): the same
 //!   app mounted in the browser on glow → WebGL2, reading the embedded
 //!   deterministic demo. It depends on `atune_core` plus the facade's
@@ -23,19 +24,89 @@
 //! The views, in the ` priority order: optimization history +
 //! running trials; per-seed band curves (the unique multi-seed view); parallel
 //! coordinates; PED-ANOVA parameter importance; the Pareto front; the PBT
-//! lineage tree (the unique fork-genealogy view); and slice plots. Each maps to
-//! an existing read API — see the `geometry` submodules.
+//! lineage tree (the unique fork-genealogy view); slice plots;
+//! open-search-space bounds over time; and sampler-independent findings. Each
+//! maps to an existing read API — see the `geometry` submodules.
 
 mod app;
 mod data;
 mod demo;
+mod findings;
 mod geometry;
+mod selection;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn visual_capture_requested() -> bool {
+    std::env::var_os("EFRAME_SCREENSHOT_TO").is_some()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_frame_is_painted(completed_frames: u64) -> bool {
+    completed_frames > 0
+}
+
+fn readiness_trial(selection: &selection::Selection) -> String {
+    match selection.view {
+        selection::ViewKind::Bands => selection.band_trial.to_string(),
+        _ => "-".to_owned(),
+    }
+}
+
+fn readiness_param(selection: &selection::Selection) -> String {
+    match selection.view {
+        selection::ViewKind::Slice | selection::ViewKind::Growth => selection.parameter.clone(),
+        _ => "-".to_owned(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeReadinessApp {
+    inner: Box<dyn eframe::App>,
+    view: String,
+    study: usize,
+    trial: String,
+    param: String,
+    announced: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl eframe::App for NativeReadinessApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.inner.ui(ui, frame);
+        // egui increments this counter only after run_ui returns. Therefore
+        // observing one completed frame proves that the app reached a paint
+        // boundary; the harness still validates the resulting PNG contents.
+        if !self.announced && native_frame_is_painted(ui.ctx().cumulative_frame_nr()) {
+            eprintln!(
+                "ATUNE_GUI_READY view={} study={} trial={} param={} frame=1",
+                self.view, self.study, self.trial, self.param
+            );
+            self.announced = true;
+        }
+    }
+}
+
+/// Applies only the settings needed by deterministic visual evidence runs.
+/// Ordinary launches retain eframe's existing theme, scale, and animation
+/// defaults.
+fn configure_context(ctx: &egui::Context, visual_capture: bool) {
+    if !visual_capture {
+        return;
+    }
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_pixels_per_point(1.0);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.animation_time = 0.0;
+        style.scroll_animation = egui::style::ScrollAnimation::none();
+    });
+}
 
 /// Runs the native desktop viewer until the window is closed.
 ///
 /// `spec` optionally names a study to load (an
-/// [`open_storage`](atune::open_storage) spec — a journal/SQLite path or an
-/// `atune://` server). `None` opens the bundled deterministic demo. An
+/// [`open_storage_read_only`](atune::open_storage_read_only) spec — a local
+/// journal/`SQLite` path or supported remote observer URL. `None` opens the
+/// bundled deterministic demo. An
 /// explicitly supplied spec is authoritative: loading or analysis failure is
 /// returned instead of being replaced with demo data.
 ///
@@ -46,12 +117,63 @@ mod geometry;
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let studies = studies_for_spec(spec)?;
+    let selection = selection::Selection::from_native_env(&studies)
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?
+        .unwrap_or_default();
+    let visual_capture = visual_capture_requested();
+
+    let mut native_options = eframe::NativeOptions::default();
+    if visual_capture {
+        native_options.viewport = egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1280.0, 800.0])
+            .with_max_inner_size([1280.0, 800.0])
+            .with_resizable(false)
+            .with_app_id("atune-study-viewer-visual");
+        native_options.persist_window = false;
+        native_options.glow_options.vsync = false;
+        native_options.dithering = false;
+    }
 
     Ok(eframe::run_native(
         "atune study viewer",
-        eframe::NativeOptions::default(),
-        Box::new(|_cc| Ok(Box::new(app::GuiApp::new(studies)) as Box<dyn eframe::App>)),
+        native_options,
+        Box::new(move |cc| {
+            configure_context(&cc.egui_ctx, visual_capture);
+            let selected_view = selection.view.slug().to_owned();
+            let selected_study = selection.study;
+            let selected_trial = readiness_trial(&selection);
+            let selected_param = readiness_param(&selection);
+            let app = if selection == selection::Selection::default() {
+                app::GuiApp::new(studies)
+            } else {
+                app::GuiApp::new_with_selection(studies, selection)
+            };
+            if visual_capture {
+                Ok(Box::new(NativeReadinessApp {
+                    inner: Box::new(app),
+                    view: selected_view,
+                    study: selected_study,
+                    trial: selected_trial,
+                    param: selected_param,
+                    announced: false,
+                }) as Box<dyn eframe::App>)
+            } else {
+                Ok(Box::new(app) as Box<dyn eframe::App>)
+            }
+        }),
     )?)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_readiness_tests {
+    use super::native_frame_is_painted;
+
+    #[test]
+    fn readiness_requires_a_completed_frame() {
+        assert!(!native_frame_is_painted(0));
+        assert!(native_frame_is_painted(1));
+    }
 }
 
 /// Resolves the native startup data without opening a window.
@@ -73,6 +195,24 @@ mod tests {
     }
 
     #[test]
+    fn missing_journal_is_not_created_by_the_read_loader() {
+        let path = std::env::temp_dir().join(format!(
+            "atune-gui-observer-missing-{}-{}.atj",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let spec = path.to_str().expect("utf-8 temp path");
+        assert!(studies_for_spec(Some(spec)).is_err());
+        assert!(
+            !path.exists(),
+            "GUI observer opening never creates a journal"
+        );
+    }
+
+    #[test]
     fn absent_storage_spec_keeps_demo_mode() {
         assert!(studies_for_spec(None).is_ok_and(|studies| !studies.is_empty()));
     }
@@ -89,8 +229,14 @@ mod tests {
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn start() {
     use eframe::wasm_bindgen::JsCast as _;
+    use eframe::wasm_bindgen::closure::Closure;
 
     console_error_panic_hook::set_once();
+    // eframe 0.35 emits renderer failures through `log`. Install its browser
+    // bridge before starting WebRunner so those failures reach the captured
+    // console. An existing logger is preserved: repeated startup returns a
+    // SetLoggerError, which is deliberately consumed rather than panicking.
+    let _ = eframe::WebLogger::init(log::LevelFilter::Debug);
 
     wasm_bindgen_futures::spawn_local(async {
         let canvas = web_sys::window()
@@ -102,15 +248,71 @@ pub fn start() {
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .expect("#egui_canvas is not a canvas");
 
+        let location = eframe::web::web_location();
+        let studies = demo::demo_studies();
+        let visual_capture = location
+            .query_map
+            .keys()
+            .any(|key| matches!(key.as_str(), "view" | "study" | "trial" | "param"));
+        let selection = match selection::Selection::from_map(&location.query_map, &studies) {
+            Ok(selection) => selection.unwrap_or_default(),
+            Err(error) => {
+                web_sys::console::error_1(&format!("invalid atune_gui selection: {error}").into());
+                selection::Selection::default()
+            }
+        };
+        let view_slug = selection.view.slug().to_owned();
+        let study_index = selection.study.to_string();
+        let trial = readiness_trial(&selection);
+        let param = readiness_param(&selection);
+        let mut web_options = eframe::WebOptions::default();
+        if visual_capture {
+            web_options.webgl_context_option = eframe::WebGlContextOption::WebGl2;
+            web_options.dithering = false;
+            web_options.max_fps = Some(60);
+        }
+
         eframe::WebRunner::new()
             .start(
                 canvas,
-                eframe::WebOptions::default(),
-                Box::new(|_cc| {
-                    Ok(Box::new(app::GuiApp::new(demo::demo_studies())) as Box<dyn eframe::App>)
+                web_options,
+                Box::new(move |cc| {
+                    configure_context(&cc.egui_ctx, visual_capture);
+                    Ok(
+                        Box::new(app::GuiApp::new_with_selection(studies, selection))
+                            as Box<dyn eframe::App>,
+                    )
                 }),
             )
             .await
             .expect("failed to start eframe");
+
+        // Wait for two browser animation frames after the runner starts. The
+        // first gives eframe's initial repaint a chance to reach WebGL; the
+        // second publishes readiness only after that paint boundary.
+        let ready = Closure::once_into_js(move || {
+            let ready = Closure::once_into_js(move || {
+                let _ = web_sys::window()
+                    .and_then(|window| window.document())
+                    .and_then(|document| document.get_element_by_id("egui_canvas"))
+                    .and_then(|canvas| {
+                        canvas.set_attribute("data-atune-ready", "true").ok()?;
+                        canvas.set_attribute("data-atune-view", &view_slug).ok()?;
+                        canvas
+                            .set_attribute("data-atune-study", &study_index)
+                            .ok()?;
+                        canvas.set_attribute("data-atune-trial", &trial).ok()?;
+                        canvas.set_attribute("data-atune-param", &param).ok()
+                    });
+            });
+            web_sys::window()
+                .expect("no window")
+                .request_animation_frame(ready.unchecked_ref())
+                .expect("failed to schedule readiness frame");
+        });
+        web_sys::window()
+            .expect("no window")
+            .request_animation_frame(ready.unchecked_ref())
+            .expect("failed to schedule readiness frame");
     });
 }

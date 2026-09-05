@@ -489,6 +489,42 @@ y_has_nan = any(v is not None and math.isnan(v) for v in df["param_y"])
     });
 }
 
+/// A pruned multi-objective trial whose last report has the wrong width must
+/// fail closed in every objective column. It must not expose the one value it
+/// happened to report as a partial objective vector.
+#[test]
+fn trials_dataframe_nan_fills_every_wrong_width_objective() {
+    crate::init_python();
+    Python::attach(|py| {
+        if py.import("numpy").is_err() {
+            eprintln!("skipping trials_dataframe test: numpy is not importable");
+            return;
+        }
+        let module = run(
+            py,
+            c"dataframe_wrong_width",
+            cr#"
+import math
+import atune
+
+study = atune.create_study(direction=["minimize", "maximize"], seed=0)
+def objective(trial):
+    trial.report(0.25, 1)  # one value in a two-objective study
+    raise atune.Pruned()
+
+study.optimize(objective, n_trials=1)
+df = study.trials_dataframe()
+all_nan = math.isnan(df["values_0"][0]) and math.isnan(df["values_1"][0])
+"#,
+        );
+        let all_nan: bool = module.getattr("all_nan").unwrap().extract().unwrap();
+        assert!(
+            all_nan,
+            "a wrong-width objective vector must be NaN in every objective column"
+        );
+    });
+}
+
 /// 14. `lineage()` returns one node per trial, with correct numbers and roots.
 ///
 /// A PBT study is used; `optimize` now delegates to core, so fork children are
@@ -918,6 +954,130 @@ raw_top = list(raw.keys())[0]
         );
         assert_eq!(raw_top, "x", "the raw ranking agrees on the top parameter");
     });
+}
+
+/// A Python reporting read hydrates the same constraint state as core's
+/// canonical snapshot. An infeasible trial with the best objective value must
+/// not win `best_trial`, `pareto_front`, or the importance population, while
+/// `trials`/`get_trials` retain listing semantics while exposing the hydrated
+/// constraint state.
+fn write_constrained_python_analysis_study(path: &std::path::Path) -> Vec<(String, f64)> {
+    let storage = std::sync::Arc::new(atune_facade::storage::JournalStorage::open(path).unwrap());
+    let study = atune_facade::Study::builder()
+        .storage(
+            std::sync::Arc::clone(&storage) as std::sync::Arc<dyn atune_facade::storage::Storage>
+        )
+        .budget(atune_facade::Budget::trials(4))
+        .create(atune_facade::StudyConfig::new("constrained"))
+        .unwrap();
+    for (x, y) in [(0.0, 1.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0)] {
+        let mut params = atune_facade::space::Assignment::new();
+        params.insert("x", atune_facade::space::ParamValue::F64(x));
+        params.insert("y", atune_facade::space::ParamValue::F64(y));
+        study
+            .enqueue(atune_facade::trial::TrialTemplate::fixed(params))
+            .unwrap();
+    }
+    study
+        .optimize(|ctx| {
+            let x = ctx.suggest_f64("x", 0.0..=3.0, atune_facade::space::Scale::Linear)?;
+            ctx.suggest_f64("y", 0.0..=1.0, atune_facade::space::Scale::Linear)?;
+            ctx.record_constraints(if x == 0.0 { &[1.0] } else { &[-1.0] })?;
+            Ok(x.into())
+        })
+        .unwrap();
+    let snapshot = study.snapshot().unwrap();
+    atune_facade::normalized(
+        &atune_facade::importance::param_importances_snapshot(&snapshot, 0).unwrap(),
+    )
+}
+
+#[test]
+fn constrained_python_analysis_uses_the_snapshot_population() {
+    crate::init_python();
+    let path = std::env::temp_dir().join(format!(
+        "atune-py-constrained-{}-{}.atj",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let expected = write_constrained_python_analysis_study(&path);
+
+    Python::attach(|py| {
+        let loaded =
+            crate::load_study(path.to_str().unwrap(), None, None, None, None, None).unwrap();
+        let study = Bound::new(py, loaded).unwrap();
+        let best_number: u64 = study
+            .getattr("best_trial")
+            .unwrap()
+            .getattr("number")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let front = study.call_method0("pareto_front").unwrap();
+        let front_numbers: Vec<u64> = front
+            .try_iter()
+            .unwrap()
+            .map(|trial| trial.unwrap().getattr("number").unwrap().extract().unwrap())
+            .collect();
+        let importance = study.call_method0("param_importance").unwrap();
+        let items = py
+            .import("builtins")
+            .unwrap()
+            .getattr("list")
+            .unwrap()
+            .call1((importance.call_method0("items").unwrap(),))
+            .unwrap();
+        let actual: Vec<(String, f64)> = items.extract().unwrap();
+
+        assert_eq!(study.call_method0("get_trials").unwrap().len().unwrap(), 4);
+        let constraints: Vec<Option<Vec<f64>>> = study
+            .getattr("trials")
+            .unwrap()
+            .try_iter()
+            .unwrap()
+            .map(|trial| {
+                trial
+                    .unwrap()
+                    .getattr("constraints")
+                    .unwrap()
+                    .extract()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            constraints,
+            vec![
+                Some(vec![1.0]),
+                Some(vec![-1.0]),
+                Some(vec![-1.0]),
+                Some(vec![-1.0])
+            ],
+            "trial listings expose constraints from the canonical hydrated snapshot"
+        );
+        assert_eq!(best_number, 1, "the attractive infeasible trial cannot win");
+        assert_eq!(
+            front_numbers,
+            vec![1],
+            "the canonical front is feasible first"
+        );
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_name, actual_value), (expected_name, expected_value)) in
+            actual.iter().zip(expected.iter())
+        {
+            assert_eq!(
+                actual_name, expected_name,
+                "importance order follows snapshot"
+            );
+            assert_eq!(
+                actual_value, expected_value,
+                "importance uses snapshot view"
+            );
+        }
+    });
+    let _ = std::fs::remove_file(path);
 }
 
 /// 7. A `Trial` stashed by the objective and touched after `optimize` returns
@@ -2569,6 +2729,42 @@ fn fabricated_trial() -> atune_facade::trial::FrozenTrial {
     distributions.insert("amp".to_owned(), Distribution::Bool);
     core.distributions = distributions;
     core
+}
+
+/// `FrozenTrial.constraints` is an optional typed list: a declared vector
+/// survives the Python boundary, while an empty vector means undeclared.
+#[test]
+fn frozen_trial_constraints_are_typed_and_optional() {
+    crate::init_python();
+    Python::attach(|py| {
+        let mut constrained = fabricated_trial();
+        constrained.constraints = vec![1.0, -0.5];
+        let constrained = Bound::new(py, crate::frozen::FrozenTrial::new(constrained)).unwrap();
+        let undeclared =
+            Bound::new(py, crate::frozen::FrozenTrial::new(fabricated_trial())).unwrap();
+        let module = run(
+            py,
+            c"frozen_constraints",
+            c"
+def inspect(constrained, undeclared):
+    return (
+        constrained.constraints,
+        undeclared.constraints,
+        type(constrained.constraints).__name__,
+    )
+",
+        );
+        let seen = module
+            .getattr("inspect")
+            .unwrap()
+            .call1((&constrained, &undeclared))
+            .unwrap();
+        let (constraints, empty, type_name): (Option<Vec<f64>>, Option<Vec<f64>>, String) =
+            seen.extract().unwrap();
+        assert_eq!(constraints, Some(vec![1.0, -0.5]));
+        assert_eq!(empty, None);
+        assert_eq!(type_name, "list");
+    });
 }
 
 /// 37. `datetime_start`, `datetime_complete` and `duration` are real

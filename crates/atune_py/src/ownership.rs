@@ -207,6 +207,16 @@ pub(crate) struct ParkedTrial {
     token: TrialOwnerToken,
     owner_thread: ThreadId,
     active: AtomicBool,
+    /// Set while [`ParkedTrial::with_ctx`] holds the context.
+    ///
+    /// Same re-entrancy as [`BorrowedCtx::entered`], different failure: the
+    /// `Mutex` below already makes a second `&mut` impossible, so this path was
+    /// never *unsound* — it would simply deadlock, because `std`'s mutex is not
+    /// reentrant and the owner thread would wait on a lock only it can release.
+    /// A hang inside a garbage collection is a bug report with nothing in it, so
+    /// the flag is checked first and the caller gets the same named error the
+    /// borrowed path gives.
+    entered: AtomicBool,
 }
 
 impl ParkedTrial {
@@ -223,6 +233,7 @@ impl ParkedTrial {
             token,
             owner_thread: thread::current().id(),
             active: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
         }))
     }
 
@@ -232,6 +243,9 @@ impl ParkedTrial {
         f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>,
     ) -> PyResult<R> {
         self.ensure_active_on_owner()?;
+        // Before the lock, not after: taking it re-entrantly is the deadlock
+        // this replaces with a message. See the field's documentation.
+        let _entered = EntryGuard::claim(&self.entered).ok_or_else(reentrant_trial)?;
         let mut guard = self.lock_ctx();
         let ctx = guard.as_deref_mut().ok_or_else(expired_trial)?;
         f(ctx)
@@ -302,15 +316,30 @@ impl Drop for ParkedTrial {
 
 /// A non-owning view of the worker-stack context used by `optimize`.
 ///
-/// The pointer is only dereferenced after the creating-thread check. The
-/// wrapper is `Send` because Python may release its final reference elsewhere;
-/// moving the wrapper does not move or access the referent, and its only
-/// cross-thread action is an atomic liveness flip.
+/// The pointer is only dereferenced after the creating-thread check **and** the
+/// re-entrancy check, which are two different exclusions: the first rules out a
+/// second thread, the second rules out this thread calling in twice through a
+/// garbage-collector finalizer. The wrapper is `Send` because Python may release
+/// its final reference elsewhere; moving the wrapper does not move or access the
+/// referent, and its only cross-thread action is an atomic liveness flip.
 #[derive(Debug)]
 pub(crate) struct BorrowedCtx {
     ptr: NonNull<TrialCtx<'static>>,
     owner_thread: ThreadId,
     active: Arc<AtomicBool>,
+    /// Set while [`BorrowedCtx::with_ctx`] holds the `&mut`.
+    ///
+    /// The owner-thread check alone does **not** establish exclusivity, because
+    /// the thread can re-enter itself. Any Python allocation inside the closure
+    /// can drive a garbage collection, an arbitrary `__del__` can run there, and
+    /// that finalizer can call another `Trial` method — producing a second
+    /// `&mut` to the same context while the first is live. `Trial.params` is the
+    /// concrete case: it iterates `ctx.params()` while building a `dict`, so a
+    /// re-entrant `suggest` would insert into the map being iterated.
+    ///
+    /// Atomic rather than `Cell` only so the manual `Sync` impl stays true; the
+    /// flag is written by the owner thread alone.
+    entered: AtomicBool,
 }
 
 // SAFETY: the pointer is never dereferenced unless `owner_thread` matches the
@@ -318,9 +347,11 @@ pub(crate) struct BorrowedCtx {
 #[allow(unsafe_code)]
 unsafe impl Send for BorrowedCtx {}
 
-// SAFETY: sharing the wrapper cannot create two mutable accesses: only the
+// SAFETY: sharing the wrapper cannot create two mutable accesses. Only the
 // unique creating thread passes the owner check and dereferences the pointer;
-// every other thread can only observe or clear the atomic liveness flag.
+// every other thread can only observe or clear the atomic liveness flag. That
+// alone bounds it to one thread but not to one *frame*, so `entered` bounds it
+// to one frame as well — see the field, and `with_ctx`.
 #[allow(unsafe_code)]
 unsafe impl Sync for BorrowedCtx {}
 
@@ -333,6 +364,7 @@ impl BorrowedCtx {
                 ptr,
                 owner_thread: thread::current().id(),
                 active: Arc::clone(&active),
+                entered: AtomicBool::new(false),
             },
             active,
         )
@@ -349,9 +381,17 @@ impl BorrowedCtx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(expired_trial());
         }
-        // SAFETY: the owner-thread check above is the same thread contract as
-        // the core objective's `&mut TrialCtx` call, and `active` is cleared
-        // before the owning core stack context is returned or dropped.
+        // Claimed before the dereference and released by `Drop` on every exit,
+        // so the `&mut` below is the only one in existence for its whole life.
+        // See the field's documentation for the path this closes.
+        let _entered = EntryGuard::claim(&self.entered).ok_or_else(reentrant_trial)?;
+        // SAFETY: three conditions hold at this point and together give the
+        // `&mut` its exclusivity. The owner-thread check rejects every other
+        // thread, so no second *thread* can be here. The entry guard rejects
+        // this thread re-entering itself, so no second *frame* can be here.
+        // `active` is cleared before the core returns or drops the stack context
+        // this points at, so the referent outlives the borrow. The pointer came
+        // from a live `&mut TrialCtx`, so it is aligned and non-null.
         f(unsafe { &mut *self.ptr.as_ptr() })
     }
 
@@ -410,6 +450,41 @@ pub(crate) fn expired_trial() -> PyErr {
     AtuneError::new_err(
         "this trial is no longer active: its objective has already returned to atune",
     )
+}
+
+/// Error returned instead of entering a live context that is already entered.
+///
+/// The situation is always the same shape: a `Trial` method is running, that
+/// method allocates a Python object, the allocation drives a garbage collection,
+/// and the collection runs a `__del__` that reaches back into the same `Trial`
+/// on the same thread. Nothing about it is the caller's fault in an obvious way,
+/// so the message names the mechanism rather than blaming the call.
+pub(crate) fn reentrant_trial() -> PyErr {
+    AtuneError::new_err(
+        "this trial is already in use on this thread: a Trial method was re-entered \
+         from inside another one (usually a `__del__` run by the garbage collector \
+         during a Trial call). Move the work out of the finalizer, or call \
+         `gc.disable()` around the objective.",
+    )
+}
+
+/// Clears the re-entrancy flag however the guarded call leaves — return, Python
+/// error, or a panic pyo3 catches at the boundary.
+struct EntryGuard<'a>(&'a AtomicBool);
+
+impl Drop for EntryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<'a> EntryGuard<'a> {
+    /// Claims `flag`, or `None` if the context is already entered.
+    fn claim(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag))
+    }
 }
 
 /// Error returned instead of dereferencing a live context from another thread.
@@ -822,6 +897,81 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         core::mem::take(&mut events)
+    }
+
+    /// Re-entering a live context on the owner thread is refused rather than
+    /// aliased.
+    ///
+    /// The realistic trigger is a garbage collection: a `Trial` method allocates
+    /// a Python object, the allocation drives a collection, and the collection
+    /// runs a `__del__` that calls back into the same `Trial`. That path is
+    /// asserted here at the seam instead of through `CPython`, because reproducing
+    /// it through the collector means pinning *when* a collection happens — the
+    /// one thing `CPython` does not promise. The condition the guard exists for is
+    /// exactly this: `with_ctx` entered while `with_ctx` is on the stack.
+    ///
+    /// Without the guard the borrowed path hands out a second `&mut TrialCtx`
+    /// while the first is live, which is undefined behaviour and, on
+    /// `Trial.params`, a live iteration of the very map a re-entrant `suggest`
+    /// inserts into. The parked path is not unsound — its `Mutex` prevents the
+    /// second `&mut` — but `std`'s mutex is not reentrant, so it would hang on a
+    /// lock only this thread can release.
+    #[test]
+    fn a_re_entered_context_is_refused_on_both_owner_kinds() {
+        // The refusal is a `PyErr`, so rendering one needs a live interpreter.
+        crate::init_python();
+        let storage = Arc::new(FailingStorage::new(&Arc::new(AtomicU8::new(FAULT_NONE))));
+        let study = Arc::new(
+            atune_facade::Study::builder()
+                .storage(storage)
+                .create(StudyConfig::new("reentrancy"))
+                .expect("the study is created against an unbroken backend"),
+        );
+
+        // The borrowed owner: the shape `optimize` hands to a Python objective.
+        {
+            let mut ctx = study
+                .ask()
+                .expect("ask succeeds")
+                .expect("the default budget yields a trial");
+            let (borrowed, _active) = super::BorrowedCtx::new(&mut ctx);
+            let outcome = borrowed.with_ctx(|_outer| {
+                let inner = borrowed.with_ctx(|_inner| Ok(()));
+                Ok(inner)
+            });
+            let inner = outcome.expect("the outer call itself succeeds");
+            let error = inner.expect_err("the inner call must be refused");
+            assert!(
+                Python::attach(|_| error.to_string()).contains("already in use"),
+                "the refusal names the mechanism: {error}"
+            );
+            // And the flag is released, so the next ordinary call still works.
+            borrowed
+                .with_ctx(|_| Ok(()))
+                .expect("a later call is unaffected by the refused one");
+        }
+
+        // The parked owner: the shape `ask`/`tell` hands to Python.
+        let owner = {
+            let ctx = study
+                .ask()
+                .expect("ask succeeds")
+                .expect("the default budget yields a trial");
+            ParkedTrial::new(ctx, Arc::clone(&study)).expect("the context hands off its token")
+        };
+        let outcome = owner.with_ctx(|_outer| {
+            let inner = owner.with_ctx(|_inner| Ok(()));
+            Ok(inner)
+        });
+        let inner = outcome.expect("the outer call itself succeeds");
+        let error = inner.expect_err("the inner call must be refused, not deadlock");
+        assert!(
+            Python::attach(|_| error.to_string()).contains("already in use"),
+            "the refusal names the mechanism: {error}"
+        );
+        owner
+            .with_ctx(|_| Ok(()))
+            .expect("a later call is unaffected by the refused one");
     }
 
     #[test]

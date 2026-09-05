@@ -231,9 +231,14 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// trains toward the interval,
 /// [`record_checkpoint`](crate::objective::TrialCtx::record_checkpoint)s and
 /// [`report`](crate::objective::TrialCtx::report)s there; PBT ranks it; the child
-/// it forks resumes the winner. The population is the set of concurrent trials —
-/// run under [`parallelism(N)`](crate::study::StudyBuilder::parallelism) or a
-/// population ask/tell loop.
+/// it forks resumes the winner. The population at a decision is every trial
+/// that has reported at that step and is still rankable — running and paused
+/// trials *and* finished ones alike (see `occupies_population`) — so it
+/// accumulates over the study rather than being capped by
+/// [`parallelism(N)`](crate::study::StudyBuilder::parallelism); a
+/// single-threaded run forks once enough trials have crossed the same
+/// aligned step. Parallelism decides how much of the population is alive at
+/// once, not how large it is.
 ///
 /// **The one limitation.** The frozen [`Decision`] cannot both *stop* the
 /// reporting underperformer **and** *fork* a replacement in a single answer: a

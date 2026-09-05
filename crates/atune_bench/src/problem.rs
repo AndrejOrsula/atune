@@ -89,6 +89,12 @@ struct Var {
     low: f64,
     /// Inclusive upper bound.
     high: f64,
+    /// Sample uniformly in `ln(value)` instead of `value` — [`Problem::schema`]
+    /// then emits [`Distribution::float_log`]. Every classic constructor is
+    /// linear; only [`Problem::log_sphere`] sets this, because names the
+    /// log growth factor as the calibration a benchmark most needs to move and
+    /// a harness whose every arm is linear cannot measure it.
+    log: bool,
 }
 
 /// A synthetic benchmark problem: a boxed continuous domain and a pure
@@ -144,10 +150,12 @@ impl Problem {
     pub fn schema(&self) -> Result<SpaceSchema> {
         let mut specs = Vec::with_capacity(self.vars.len());
         for var in &self.vars {
-            specs.push(ParamSpec::new(
-                var.name.clone(),
-                Distribution::float(var.low, var.high)?,
-            )?);
+            let dist = if var.log {
+                Distribution::float_log(var.low, var.high)?
+            } else {
+                Distribution::float(var.low, var.high)?
+            };
+            specs.push(ParamSpec::new(var.name.clone(), dist)?);
         }
         SpaceSchema::new(specs)
     }
@@ -184,7 +192,12 @@ impl Problem {
         let offsets = vec![0.0; ranges.len()];
         let vars = ranges
             .into_iter()
-            .map(|(name, low, high)| Var { name, low, high })
+            .map(|(name, low, high)| Var {
+                name,
+                low,
+                high,
+                log: false,
+            })
             .collect();
         Self {
             name: name.to_owned(),
@@ -193,6 +206,91 @@ impl Problem {
             objective,
             optimum,
         }
+    }
+
+    /// Replaces the per-variable offsets, moving the optimum off the domain
+    /// centre — or, with an offset larger than the half-width, **outside the
+    /// box entirely**, which is the misplaced-optimum arm of the open-range
+    /// benchmark: nothing clamps an
+    /// offset to the domain, and the objective is a pure function that is
+    /// perfectly happy to be evaluated wherever a widened range sends it.
+    ///
+    /// `offsets` must have one entry per variable; a debug build stops on a
+    /// mismatch, a release build zips and ignores the excess exactly as
+    /// [`Problem::eval`] would.
+    #[must_use]
+    pub fn with_offsets(mut self, offsets: Vec<f64>) -> Self {
+        debug_assert_eq!(
+            offsets.len(),
+            self.vars.len(),
+            "one offset per variable ({} vars, {} offsets)",
+            self.vars.len(),
+            offsets.len()
+        );
+        self.offsets = offsets;
+        self
+    }
+
+    /// A `dim`-dimensional **log-scaled sphere**: `f(x) = Σ (ln xᵢ − ln c)²`
+    /// over `[low, high]^dim` searched in log space, minimum `0` at `xᵢ = c`.
+    ///
+    /// The log arm of the open-range benchmark. Displacement is expressed
+    /// through the fixed centre `c` rather than through
+    /// [`Problem::with_offsets`], because `eval`'s raw-coordinate subtraction
+    /// can push a log-scaled variable to zero or below, where its logarithm —
+    /// and the whole objective — stops existing; moving the optimum
+    /// multiplicatively keeps every evaluation inside the function's own
+    /// domain, which is also how a log parameter is misplaced in practice:
+    /// the right learning rate is 10× above the guessed range, not shifted by
+    /// an additive constant. The objective is a plain `fn` pointer, so `c`
+    /// cannot be a runtime argument; each arm is its own named constructor
+    /// with its centre baked in.
+    ///
+    /// [`Problem::log_sphere_centered`] puts `c = 1`; pick `low < 1 < high`
+    /// and the optimum is inside the box (the control arm).
+    #[must_use]
+    pub fn log_sphere_centered(dim: usize, low: f64, high: f64) -> Self {
+        fn objective(point: &[f64]) -> f64 {
+            point.iter().map(|&v| v.ln() * v.ln()).sum()
+        }
+        let mut problem = Self::build(
+            "log_sphere(c=1)",
+            Self::boxed(dim, low, high),
+            objective,
+            0.0,
+        );
+        for var in &mut problem.vars {
+            var.log = true;
+        }
+        problem
+    }
+
+    /// The misplaced arm of [`Problem::log_sphere_centered`]: the same
+    /// objective with its centre at `c = 10`. Pick a box whose `high` sits
+    /// below `10` — say `[1e-4, 1e-1]`, three decades short, the classic
+    /// too-timid learning-rate guess — and the optimum is outside it by a
+    /// factor of `high / 10`.
+    #[must_use]
+    pub fn log_sphere_displaced(dim: usize, low: f64, high: f64) -> Self {
+        fn objective(point: &[f64]) -> f64 {
+            point
+                .iter()
+                .map(|&v| {
+                    let d = v.ln() - 10.0_f64.ln();
+                    d * d
+                })
+                .sum()
+        }
+        let mut problem = Self::build(
+            "log_sphere(c=10)",
+            Self::boxed(dim, low, high),
+            objective,
+            0.0,
+        );
+        for var in &mut problem.vars {
+            var.log = true;
+        }
+        problem
     }
 
     /// A `dim`-dimensional box `[low, high]^dim` with variables `x0..x{dim-1}`.
@@ -449,7 +547,8 @@ impl CostProblem {
     /// A coordinate this problem declared but the assignment does not bind is a
     /// wiring mistake, not a search outcome: it trips a debug assertion rather
     /// than becoming a `NaN` row that merely never wins. Release builds keep
-    /// the total `NaN` contract — see [`coordinate`].
+    /// the total `NaN` contract: an unbound coordinate reads as `NaN` and the
+    /// row is scored as one, rather than aborting a benchmark sweep.
     #[must_use]
     pub fn eval(&self, assignment: &Assignment) -> (f64, f64) {
         let resource = coordinate(assignment, "r");

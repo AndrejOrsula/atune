@@ -10,7 +10,7 @@
 use atune::atune_core::scheduler::ScriptedSchedulerCapability;
 use atune::exec::{CommandTemplate, DEFAULT_PARAM_PREFIX, Subprocess};
 use atune::seed_protocol::{Aggregate, Pairing, SeedProtocol};
-use atune::space::SpaceSchema;
+use atune::space::{SpacePolicy, SpaceSchema};
 use atune::storage::Storage;
 use atune::study::{
     Budget, FinalReport, RetryPolicy, Study, StudyConfig, StudyCreateOutcome, StudyLocator,
@@ -40,14 +40,14 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     // duplicate parse on resume, this keeps an invalid invocation from leaving
     // behind an empty-but-real storage file that read commands could mistake
     // for an initialized study.
-    let supplied_space = if args.param.is_empty() {
+    let supplied = if args.param.is_empty() {
         None
     } else {
         Some(parse_params(&args.param)?)
     };
 
     let storage = open_journal(&args.study)?;
-    let existing_id = locate_study(&storage)?;
+    let existing_id = locate_study(storage.as_ref())?;
     let resuming = existing_id.is_some();
 
     // Resolve, together: the config to create (fresh study) or the space to
@@ -66,9 +66,10 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
                 "the stored study has no declared search space; it cannot be resumed with `atune run`",
             )
         })?;
-        if let Some(declared) = &supplied_space
+        if let Some((declared, policy)) = &supplied
             && *declared != space
         {
+            let _ = policy;
             return Err(CliError::usage(format!(
                 "the supplied --param declarations conflict with the study's stored search space. \
                  Resume without --param to reuse the stored space; supplied {declared:?}, stored {space:?}"
@@ -76,7 +77,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         }
         (None, space, stored)
     } else {
-        let parsed = supplied_space.ok_or_else(|| {
+        let (parsed, _) = supplied.clone().ok_or_else(|| {
             CliError::usage("no parameters to tune: pass at least one --param name=spec")
         })?;
         let protocol = build_protocol(args)?;
@@ -90,10 +91,19 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     };
 
     let sampler = build_sampler(args.sampler, Some(&exec_schema))?;
+    // a person watching this terminal must see a range move (and,
+    // more importantly, hear a brake — a brake moves no bound and is silent
+    // by construction. The event deliberately carries no bounds,
+    // so the line names the parameter, side and reason; the trial record and
+    // `atune doctor` carry the ranges.
     // No `.seed_protocol(..)` on the builder: the protocol now rides inside the
     // config on `create`, and on `load` comes from the stored config.
     let builder = Study::builder()
         .storage(storage.clone())
+        .observer(growth_printer(
+            &exec_schema,
+            supplied.as_ref().map(|(_, policy)| policy),
+        ))
         .sampler(sampler)
         .parallelism(args.parallel)
         .budget(Budget::trials(args.trials))
@@ -112,8 +122,31 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         })?)?,
     };
 
+    reconcile_policy(
+        &study,
+        resuming,
+        supplied.map(|(_, policy)| policy),
+        &exec_schema,
+    )?;
+
     let executor = build_executor(exec_schema, template, timeout, prune_code, args)?;
 
+    print_run_banner(args, &study, resuming, protocol);
+
+    executor.run(&study)?;
+    report::print_run_summary(&study)?;
+
+    // The final held-out-seed stage: re-rank the top configurations on the
+    // disjoint test seeds and report the tune-vs-test gap.
+    if protocol.has_test_stage() {
+        let report = study.reevaluate_with(&executor, args.test_top_k)?;
+        print_test_report(&study, &report)?;
+    }
+    Ok(())
+}
+
+/// The one-line study banner `atune run` opens with.
+fn print_run_banner(args: &RunArgs, study: &Study, resuming: bool, protocol: SeedProtocol) {
     println!(
         "atune run: study `{}` ({}), {} trials on {} worker(s), sampler {}{}{}",
         study.config().name(),
@@ -137,17 +170,6 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
             String::new()
         },
     );
-
-    executor.run(&study)?;
-    report::print_run_summary(&study)?;
-
-    // The final held-out-seed stage: re-rank the top configurations on the
-    // disjoint test seeds and report the tune-vs-test gap.
-    if protocol.has_test_stage() {
-        let report = study.reevaluate_with(&executor, args.test_top_k)?;
-        print_test_report(&study, &report)?;
-    }
-    Ok(())
 }
 
 /// The fan width when `--seeds` is absent (single-seed, no fan).
@@ -426,4 +448,116 @@ fn validate_prune_code(code: Option<i32>) -> CliResult<Option<i32>> {
             "--prune-exit-code must be in 1..=255 (0 means success), got {code}"
         ))),
     }
+}
+
+/// Open search space policy support for `run`. On create the
+/// parsed policy is registered into its per-parameter slots; on a resume that
+/// passed `--param`, the parsed policy must equal the stored slots exactly —
+/// the schema comparison in `run` is structurally blind to it, because
+/// the run-line printer as a study observer: a person watching this
+/// terminal must see a range move (and, more importantly, hear a brake — a
+/// brake moves no bound and is silent by construction). The event
+/// deliberately carries no bounds, so the line names the parameter,
+/// side and reason; the trial record and `atune doctor` carry the ranges.
+///
+/// The parameter index is resolved against the name-sorted union of the
+/// declared schema and the supplied policy — the same order the event was
+/// emitted under.
+fn growth_printer(
+    exec_schema: &SpaceSchema,
+    policy: Option<&SpacePolicy>,
+) -> std::sync::Arc<dyn atune::study::StudyObserver> {
+    let mut names: Vec<String> = exec_schema.names().map(str::to_owned).collect();
+    if let Some(policy) = policy {
+        for (name, _) in policy.iter() {
+            if !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort_unstable();
+    std::sync::Arc::new(move |event: &atune::study::StudyEvent| {
+        if let atune::study::StudyEvent::SpaceGrowthDecided {
+            param,
+            side,
+            reason,
+            ..
+        } = event
+        {
+            let name = names
+                .get(*param as usize)
+                .map_or("<unknown>", String::as_str);
+            let side = match side {
+                atune::space::Side::Low => "lower",
+                atune::space::Side::High => "upper",
+            };
+            let verdict = match reason {
+                atune::space::GrowthReason::Crowding => "range grew (crowding)",
+                atune::space::GrowthReason::VetoRolledBack => {
+                    "range rolled back — the added region only ever failed"
+                }
+                atune::space::GrowthReason::VetoFrozen => {
+                    "growth stopped — most trials in the added region failed"
+                }
+                atune::space::GrowthReason::LimitReached => "growth stopped at the declared limit",
+                atune::space::GrowthReason::CapReached => "growth stopped (expansion cap)",
+                atune::space::GrowthReason::SignBarrier => "growth stopped at zero (sign barrier)",
+                atune::space::GrowthReason::NotRepresentable => {
+                    "growth stopped (the next range would not be representable)"
+                }
+            };
+            println!("atune run: `{name}` {side} bound — {verdict}");
+        }
+    })
+}
+
+/// `open=up` and `open=down` lower to the same `Distribution`.
+fn reconcile_policy(
+    study: &Study,
+    resuming: bool,
+    supplied_policy: Option<SpacePolicy>,
+    exec_schema: &SpaceSchema,
+) -> CliResult<()> {
+    match (resuming, supplied_policy) {
+        (false, policy) => {
+            let policy = policy.unwrap_or_default();
+            study.register_policy(&policy)?;
+            let open_count = policy.iter().count();
+            if open_count > 0 {
+                println!(
+                    "atune run: {open_count} open parameter(s) recorded — bounds may grow \
+                     while the study runs; every decision is printed here and journaled"
+                );
+            }
+        }
+        (true, Some(policy)) => {
+            for spec in exec_schema {
+                let name = spec.name();
+                let stored = study.policy_for(name)?;
+                let parsed = policy.get(name);
+                let agree = match (&stored, parsed) {
+                    (None, None) => true,
+                    (Some(stored), Some(parsed)) => stored == parsed,
+                    _ => false,
+                };
+                if !agree {
+                    let stored_text = stored.as_ref().map_or_else(
+                        || "no open declaration".to_owned(),
+                        |open| format!("seeds {}", open.seed()),
+                    );
+                    let parsed_text = parsed.map_or_else(
+                        || "no open declaration".to_owned(),
+                        |open| format!("{}", open.seed()),
+                    );
+                    return Err(CliError::usage(format!(
+                        "the stored space policy for `{name}` {stored_text}; this run passes \
+                         {parsed_text}. A policy is fixed when it is first declared. Pass no \
+                         --param to reuse it, or start a new study"
+                    )));
+                }
+            }
+        }
+        (true, None) => {}
+    }
+    Ok(())
 }

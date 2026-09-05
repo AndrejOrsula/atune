@@ -27,6 +27,11 @@ command-line tool that can tune a program it knows nothing about.
   (median, ASHA, Hyperband, Wilcoxon), and multi-seed evaluation protocols —
   because a single seed does not settle whether one configuration beats
   another.
+- **A search space that can admit it was wrong.** A range declared
+  [open](concepts/search-spaces.md#open-search-spaces) grows while the study
+  runs when the best trials crowd its edge — bounded, journaled, and printed
+  as it happens — and [`atune doctor`](howto/read-a-doctor-report.md) reports
+  the same evidence as advice when you would rather move the bound yourself.
 - **Interoperable.** A Python package via PyO3, Optuna journal import and
   export so existing dashboards keep working, and a CLI that tunes any program
   that reads environment variables and prints a number.
@@ -51,8 +56,9 @@ repository, so what you read here is the file you would run.
 
 {{ code_block("rastrigin") }}
 
-The two arms are each idiomatic rather than line-for-line identical: the Rust
-one evaluates 256 trials with the default sampler, the Python one 200 with TPE.
+The two arms are each idiomatic rather than line-for-line identical, but they
+run the same study: 256 trials with the default sampler, in both languages —
+and a parity gate compares their results float for float.
 
 ### 3. Run it
 
@@ -77,6 +83,11 @@ The site is organised by what you are trying to do, not by module.
 | Read the API, symbol by symbol | **[Python API](api/python.md)** and **[Rust API](api/rust.md)** |
 | Look at a study without installing anything | **<a href="demo/">the study viewer</a>** — the `atune_gui` views compiled to WebAssembly, over a bundled deterministic demo study |
 | See how the samplers measure up | **<a href="bench/">the benchmark page</a>** — the kurobako suite's own interactive output, and [what it does and does not measure](explanation/benchmarks.md) |
+
+The browser viewer is demo-only: it renders bundled deterministic studies and
+cannot open a caller's storage. The native viewer accepts an explicit storage
+spec, reports an explicit load failure instead of silently switching to demo
+data, and remains read-only.
 
 ## Licence
 

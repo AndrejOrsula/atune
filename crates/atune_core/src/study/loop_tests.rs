@@ -717,8 +717,9 @@ fn a_failing_trial_is_recorded_invisible_and_retried_with_the_same_params() {
         assert!(!trial.params.is_empty(), "and the parameters survive");
     }
 
-    // The lineage is recorded, since `FrozenTrial::retries` has no writer in
-    // the frozen storage seam.
+    // The lineage is recorded, since `FrozenTrial::retries` has no writer in the
+    // frozen `Storage` seam: only the lifecycle replacement path stamps it, and
+    // a `RetryPolicy` retry does not go through that path.
     let ids: Vec<TrialId> = view.all().map(|trial| trial.id).collect();
     assert_eq!(study.retry_record(ids[0]).unwrap(), None);
     let first_retry = study.retry_record(ids[1]).unwrap().unwrap();

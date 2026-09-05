@@ -15,8 +15,8 @@
 //! # Grammar
 //!
 //! Whitespace (ASCII or Unicode) is insignificant everywhere. Function names
-//! and the keywords `bool`, `log` and `step` are lower-case and
-//! case-sensitive.
+//! and the keywords `bool`, `log`, `step`, `open`, `limit`, `times`, `plus`,
+//! `up` and `down` are lower-case and case-sensitive.
 //!
 //! | Form | Lowers to | Notes |
 //! |---|---|---|
@@ -71,6 +71,42 @@
 //!   have to be invented on every round trip; the degenerate continuous range
 //!   avoids that and still yields the constant.
 //!
+//! ## Growing declarations
+//!
+//! [`parse_growing`], [`parse_schema_growing`] and [`parse_schema_lines_growing`]
+//! are a **parallel** set of entry points -- `parse` and its own three callers
+//! are untouched -- that accept everything above plus zero or more trailing
+//! keyword arguments declaring an [`Open`] growth policy. [`render_growing`] is
+//! the counterpart that renders a distribution back through them, since `Open`
+//! is deliberately not part of [`Distribution`] and `Display` cannot carry it.
+//!
+//! | Form | Adds | Notes |
+//! |---|---|---|
+//! | `<form>, open` | an [`Open`] with [`Sides::Both`] | any form above, plus a bare `open` |
+//! | `<form>, open=up` | an [`Open`] with [`Sides::Up`] | only the upper bound may grow |
+//! | `<form>, open=down` | an [`Open`] with [`Sides::Down`] | only the lower bound may grow |
+//! | `<form>, limit=..=<n>` | a high [`Open::limit`] | inclusive; `..<n>` (exclusive) is rejected |
+//! | `<form>, limit=<n>..` | a low [`Open::limit`] | inclusive; the two `limit=` forms combine |
+//! | `around(c, times=<n>)` | [`Distribution::float_log`] seed `[c/n, c*n]`, plus an [`Open`] | multiplicative "no idea" declaration |
+//! | `around(c, plus=<n>)` | [`Distribution::float`] seed `[c-n, c+n]`, plus an [`Open`] | additive "no idea" declaration |
+//!
+//! `open`, `open=up`, `open=down` and `limit=<range>` may follow **any** call
+//! form above (`uniform`, `loguniform`, `int`) or an `around(...)`, in any
+//! combination and any order, after that form's own arguments -- which is why
+//! `loguniform(1e-5, 1e-2, open=up, limit=..=1.0)` has four arguments where
+//! [`parse`] accepts exactly two. `around` has no closed-form meaning (there is
+//! no plain [`Distribution`] for "no idea yet"), so it is recognized only by
+//! [`parse_growing`] and always produces a policy, with or without additional
+//! `open`/`limit` keywords. `limit` is independently optional per side, exactly
+//! as [`Open::limit`] is; setting the same side twice keeps the later value.
+//! `around ... times` lowers to a logarithmic seed, which cannot be stepped
+//! (compare [`Distribution::float_log`]), so a `step=` keyword after `around`
+//! is rejected outright rather than silently accepted.
+//!
+//! What reaches text is **only** the seed, the sides and the limit -- `factor`
+//! and `max_expansions` keep their defaults in text and are reachable only from
+//! the [`Open`] builder in Rust.
+//!
 //! # Round trip
 //!
 //! [`Distribution`] implements [`Display`](core::fmt::Display), and
@@ -82,6 +118,12 @@
 //! otherwise be re-read as an `int`. Display of a *hand-built invalid*
 //! distribution is best-effort and is not promised to re-parse.
 //!
+//! [`render_growing`] extends the same guarantee to a growth policy:
+//! `parse_growing(&render_growing(&d, open.as_ref()))` reconstructs an equal
+//! `(Distribution, Option<Open>)` pair for every pair `parse_growing` can
+//! produce. `render_growing(&d, None)` renders identically to `d.to_string()`,
+//! since `Open` -- not [`Distribution`] -- is the only thing it adds.
+//!
 //! # Whole spaces
 //!
 //! [`parse_schema`] turns an ordered sequence of `(name, spec)` pairs (a TOML
@@ -89,9 +131,16 @@
 //! declaration order; [`parse_named`] parses a single `name = spec` line; and
 //! [`parse_schema_lines`] parses a block of such lines (blank and `#`-comment
 //! lines are skipped).
+//!
+//! [`parse_schema_growing`] and [`parse_schema_lines_growing`] are the growing
+//! counterparts: each returns a [`SpacePolicy`] alongside the [`SpaceSchema`],
+//! holding one [`Open`] per parameter whose spec carried a growth keyword. A
+//! spec with none contributes nothing to the policy, so the returned
+//! `SpacePolicy` only ever names parameters that actually declared themselves
+//! open.
 
 use crate::error::{Error, Result};
-use crate::space::{Distribution, SpaceSchema};
+use crate::space::{Distribution, Open, Sides, SpacePolicy, SpaceSchema, Spread};
 use core::fmt::{self, Write as _};
 
 /// Parses a DSL spec into a [`Distribution`].
@@ -255,6 +304,132 @@ where
         schema.declare(name, dist)?;
     }
     Ok(schema)
+}
+
+// ------------------------------------------------------------------- growing
+
+/// Parses a growing DSL spec into a distribution and its optional growth
+/// policy -- the **parallel** entry point that adds `open`, `open=up`,
+/// `open=down`, `limit=<range>` and `around(...)` on top of everything
+/// [`parse`] already accepts -- see the [module documentation](self) for the
+/// full grammar. [`parse`] itself is untouched: a spec with no growth keyword
+/// parses to the identical [`Distribution`], with `None` in the second slot.
+///
+/// ```
+/// use atune_core::space::{dsl, Distribution};
+///
+/// let (dist, open) = dsl::parse_growing("loguniform(1e-5, 1e-2, open=up, limit=..=1.0)")?;
+/// assert_eq!(dist, Distribution::float_log(1e-5, 1e-2)?);
+/// assert!(open.is_some());
+///
+/// // A closed line is unaffected -- identical to `dsl::parse`.
+/// let (dist2, open2) = dsl::parse_growing("int(2, 512, log)")?;
+/// assert_eq!(dist2, dsl::parse("int(2, 512, log)")?);
+/// assert!(open2.is_none());
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Everything [`parse`] can return, plus [`Error::InvalidSpace`] for a
+/// malformed growth keyword and whatever [`Open::validate`] rejects (a
+/// categorical or boolean seed surfaces as [`Error::Unsupported`]).
+pub fn parse_growing(spec: &str) -> Result<(Distribution, Option<Open>)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("empty distribution specification"));
+    }
+    let Some(open_paren) = trimmed.find('(') else {
+        return Ok((parse(trimmed)?, None));
+    };
+    let name = trimmed[..open_paren].trim();
+    let inner = extract_call_body(trimmed, open_paren)?;
+    let args = split_top_level(inner);
+    parse_call_growing(name, &args)
+}
+
+/// Parses an ordered sequence of `(name, spec)` pairs into a [`SpaceSchema`]
+/// and the [`SpacePolicy`] its growth keywords declare -- the growing
+/// counterpart of [`parse_schema`]. A parameter whose spec carries no growth
+/// keyword contributes nothing to the returned policy.
+///
+/// ```
+/// use atune_core::space::dsl;
+///
+/// let (schema, policy) = dsl::parse_schema_growing([
+///     ("lr", "loguniform(1e-5, 1e-2, open=up, limit=..=1.0)"),
+///     ("batch", "int(16, 512, step=16)"),
+/// ])?;
+/// assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "batch"]);
+/// assert!(policy.get("lr").is_some());
+/// assert!(policy.get("batch").is_none());
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`parse_schema`], plus whatever [`parse_growing`] and [`Open::validate`]
+/// reject.
+pub fn parse_schema_growing<I, N, S>(entries: I) -> Result<(SpaceSchema, SpacePolicy)>
+where
+    I: IntoIterator<Item = (N, S)>,
+    N: Into<String>,
+    S: AsRef<str>,
+{
+    let mut schema = SpaceSchema::empty();
+    let mut policy = SpacePolicy::new();
+    for (name, spec) in entries {
+        let name = name.into();
+        let (dist, open) = parse_growing(spec.as_ref()).map_err(|err| with_param(&name, &err))?;
+        schema.declare(name.clone(), dist)?;
+        if let Some(open) = open {
+            policy = policy.insert(name, open)?;
+        }
+    }
+    Ok((schema, policy))
+}
+
+/// Parses a block of `name = spec` lines into a [`SpaceSchema`] and the
+/// [`SpacePolicy`] its growth keywords declare -- the growing counterpart of
+/// [`parse_schema_lines`]. Blank lines and `#`-comments are skipped, exactly
+/// as [`parse_schema_lines`] skips them.
+///
+/// ```
+/// use atune_core::space::dsl;
+///
+/// let (schema, policy) = dsl::parse_schema_lines_growing([
+///     "lr = loguniform(1e-5, 1e-2, open)",
+///     "epochs = int(1, 16)",
+/// ])?;
+/// assert_eq!(schema.len(), 2);
+/// assert!(policy.get("lr").is_some());
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`parse_schema_lines`], plus whatever [`parse_growing`] and
+/// [`Open::validate`] reject.
+pub fn parse_schema_lines_growing<I, S>(lines: I) -> Result<(SpaceSchema, SpacePolicy)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut schema = SpaceSchema::empty();
+    let mut policy = SpacePolicy::new();
+    for line in lines {
+        let line = line.as_ref();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (name, dist, open) = parse_named_growing(line)?;
+        schema.declare(name.clone(), dist)?;
+        if let Some(open) = open {
+            policy = policy.insert(name, open)?;
+        }
+    }
+    Ok((schema, policy))
 }
 
 // ----------------------------------------------------------------- internals
@@ -543,7 +718,264 @@ fn int_literal_to_f64(v: i64) -> f64 {
     v as f64
 }
 
+// --------------------------------------------------------- growing internals
+
+/// One trailing keyword argument recognized by the growing entry points,
+/// classified by key only -- [`apply_growth_token`] validates the value.
+#[derive(Debug, Clone, Copy)]
+enum GrowthToken<'a> {
+    /// The bare keyword `open` (`Sides::Both`).
+    Open,
+    /// `open=<value>` -- `<value>` is checked (`up`/`down`) when applied.
+    OpenSide(&'a str),
+    /// `limit=<value>` -- `<value>` is parsed as a range when applied.
+    Limit(&'a str),
+}
+
+/// Classifies one already-trimmed call argument as a growth keyword, by key
+/// only. `None` means "not shaped like a growth keyword at all", which is
+/// what lets [`split_growth_suffix`] tell a trailing `open`/`limit=...` run
+/// apart from a base form's own arguments: a bare `log`, a `step=<n>`, or a
+/// plain number all return `None` here and stay in the base form.
+fn classify_growth_token(arg: &str) -> Option<GrowthToken<'_>> {
+    if arg == "open" {
+        return Some(GrowthToken::Open);
+    }
+    let (key, value) = arg.split_once('=')?;
+    match key.trim() {
+        "open" => Some(GrowthToken::OpenSide(value.trim())),
+        "limit" => Some(GrowthToken::Limit(value.trim())),
+        _ => None,
+    }
+}
+
+/// Splits a call's arguments into the base form's own arguments and a
+/// trailing run of growth keywords, by peeling [`classify_growth_token`]
+/// matches off the end. Peeling from the end (rather than requiring a fixed
+/// position) is what lets `open`/`limit=...` follow *any* base form -- a
+/// 2-argument `uniform`, a 3-argument stepped `uniform`, a 2-or-3-argument
+/// `int` -- without the growing grammar needing to special-case each form's
+/// own arity; whatever is left is handed to the same [`parse_call`] the
+/// closed grammar uses, so a bad core argument count is reported by the exact
+/// message [`parse`] already gives for it.
+fn split_growth_suffix<'a, 'b>(args: &'b [&'a str]) -> (&'b [&'a str], Vec<GrowthToken<'a>>) {
+    let mut peeled = 0_usize;
+    for arg in args.iter().rev() {
+        if classify_growth_token(arg).is_none() {
+            break;
+        }
+        peeled += 1;
+    }
+    let split = args.len().saturating_sub(peeled);
+    let tokens = args[split..]
+        .iter()
+        .filter_map(|arg| classify_growth_token(arg))
+        .collect();
+    (&args[..split], tokens)
+}
+
+/// Applies one classified growth keyword to an in-progress [`Open`] builder.
+fn apply_growth_token(open: Open, token: GrowthToken<'_>) -> Result<Open> {
+    match token {
+        GrowthToken::Open => Ok(open),
+        GrowthToken::OpenSide(side) => match side {
+            "up" => Ok(open.up()),
+            "down" => Ok(open.down()),
+            other => Err(invalid(format!(
+                "`open` accepts `up` or `down`, got `{other}`"
+            ))),
+        },
+        GrowthToken::Limit(range) => apply_limit(open, range),
+    }
+}
+
+/// Parses a `limit=<range>` value and applies it to `open`.
+///
+/// Exactly two shapes are accepted, both inclusive/attainable per the DSL's
+/// one spelling for a hard bound: `..=<n>` (a high limit) and `<n>..` (a low
+/// limit); the two may be given in separate `limit=` arguments to set both
+/// sides, exactly as [`Open::limit`] merges across two calls. The exclusive
+/// spelling `..<n>` is rejected by name, since a limit that cannot be reached
+/// is not what a limit means here.
+fn apply_limit(open: Open, range: &str) -> Result<Open> {
+    let range = range.trim();
+    if let Some(value) = range.strip_prefix("..=") {
+        let high = number(value, "`limit` bound")?.as_f64();
+        return Ok(open.limit(..=high));
+    }
+    if let Some(rest) = range.strip_prefix("..") {
+        return Err(invalid(format!(
+            "a `limit` must be inclusive: write `..={rest}`, not `..{rest}` \
+             (a limit that cannot be reached is not a limit)"
+        )));
+    }
+    if let Some(value) = range.strip_suffix("..") {
+        let low = number(value, "`limit` bound")?.as_f64();
+        return Ok(open.limit(low..));
+    }
+    Err(invalid(format!(
+        "invalid `limit` range `{range}`: expected `..=<n>` (a high bound) or `<n>..` (a low \
+         bound)"
+    )))
+}
+
+/// Reads a `key=<value>` argument whose key is exactly `key`, trimmed on both
+/// sides -- the shape behind `times=`/`plus=`. Kept separate from
+/// [`strip_step_keyword`] (`step`'s own copy of the same shape) so neither
+/// caller can accidentally change the other keyword's behavior.
+fn strip_keyword<'a>(arg: &'a str, key: &str) -> Option<&'a str> {
+    let (found, value) = arg.split_once('=')?;
+    if found.trim() == key {
+        Some(value.trim())
+    } else {
+        None
+    }
+}
+
+/// `around`'s second argument: `times=<n>` (multiplicative) or `plus=<n>`
+/// (additive) -- see `Open::around`.
+fn parse_spread(arg: &str) -> Result<Spread> {
+    if let Some(value) = strip_keyword(arg, "times") {
+        Ok(Spread::Times(number(value, "`around` `times`")?.as_f64()))
+    } else if let Some(value) = strip_keyword(arg, "plus") {
+        Ok(Spread::Plus(number(value, "`around` `plus`")?.as_f64()))
+    } else {
+        Err(invalid(format!(
+            "`around`'s second argument must be `times=<n>` or `plus=<n>`, got `{arg}`"
+        )))
+    }
+}
+
+/// `around(center, times=<n>|plus=<n>[, open|open=<side>|limit=<range>, ...])`
+/// -- the one growing form with no closed-form meaning: there is no plain
+/// [`Distribution`] for "no idea yet", so [`parse`] does not know this name
+/// and this function always returns a policy. Built on `Open::around` itself
+/// (not a re-derivation of its center/spread arithmetic), so the returned
+/// seed is exactly what calling it from Rust would produce. `step=` is not
+/// one of the accepted trailing keywords -- `around ... times` lowers to a
+/// logarithmic seed, which cannot be stepped, so it is refused rather than
+/// silently accepted.
+fn parse_around(args: &[&str]) -> Result<(Distribution, Option<Open>)> {
+    let (center_arg, spread_arg, rest) = match args {
+        [center, spread, rest @ ..] => (*center, *spread, rest),
+        _ => {
+            return Err(invalid(format!(
+                "`around` expects at least 2 arguments (center, times=<n> or plus=<n>[, open | \
+                 open=<side> | limit=<range>, ...]), got {}",
+                args.len()
+            )));
+        }
+    };
+    let center = number(center_arg, "`around` center")?.as_f64();
+    let spread = parse_spread(spread_arg)?;
+    let mut open = Open::around(center, spread);
+    for &arg in rest {
+        let Some(token) = classify_growth_token(arg) else {
+            return Err(invalid(format!(
+                "unknown keyword argument `{arg}` for `around`: expected `open`, `open=up`, \
+                 `open=down`, or `limit=<range>` (a log range cannot be stepped, so `step=` is \
+                 not one of them)"
+            )));
+        };
+        open = apply_growth_token(open, token)?;
+    }
+    open.validate()?;
+    let dist = open.seed().clone();
+    Ok((dist, Some(open)))
+}
+
+/// Dispatches one growing call to the matching form, peeling any trailing
+/// growth keywords first (see [`split_growth_suffix`]). `around` is checked
+/// first, since it has no closed-form counterpart for [`split_growth_suffix`]
+/// to peel keywords away from.
+fn parse_call_growing(name: &str, args: &[&str]) -> Result<(Distribution, Option<Open>)> {
+    if name == "around" {
+        return parse_around(args);
+    }
+    let (core_args, tokens) = split_growth_suffix(args);
+    let dist = parse_call(name, core_args)?;
+    if tokens.is_empty() {
+        return Ok((dist, None));
+    }
+    let mut open = Open::new(dist.clone());
+    for token in tokens {
+        open = apply_growth_token(open, token)?;
+    }
+    open.validate()?;
+    Ok((dist, Some(open)))
+}
+
+/// Parses a single growing `name = spec` line -- the growing counterpart of
+/// [`parse_named`], used by [`parse_schema_lines_growing`].
+fn parse_named_growing(entry: &str) -> Result<(String, Distribution, Option<Open>)> {
+    let trimmed = entry.trim();
+    let (name, spec) = entry.split_once('=').ok_or_else(|| {
+        invalid(format!(
+            "expected `name = spec`, but found no `=` in `{trimmed}`"
+        ))
+    })?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(invalid(format!("empty parameter name in `{trimmed}`")));
+    }
+    let (dist, open) = parse_growing(spec).map_err(|err| with_param(name, &err))?;
+    Ok((name.to_owned(), dist, open))
+}
+
 // ------------------------------------------------------------------- display
+
+/// Renders a distribution and its optional growth policy in the string DSL --
+/// the counterpart of [`parse_growing`], and what makes its round trip
+/// expressible at all: `Open` is deliberately not part of [`Distribution`],
+/// so [`Display`](core::fmt::Display) alone cannot carry a policy.
+///
+/// `render_growing(d, None)` renders identically to `d.to_string()`. With
+/// `Some(open)`, the base form renders exactly as [`Display`](core::fmt::Display)
+/// would, followed by `open`/`open=up`/`open=down` (from [`Open::sides`]) and
+/// then `limit=<n>..`/`limit=..=<n>` for whichever side of [`Open::limit_low`]/
+/// [`Open::limit_high`] is set -- the same order [`parse_growing`] accepts and
+/// the module documentation's grammar table shows. `factor` and
+/// `max_expansions` never reach text (see the module documentation): they keep
+/// their defaults, reachable only from the [`Open`] builder in Rust.
+///
+/// ```
+/// use atune_core::space::{dsl, Distribution, Open};
+///
+/// let dist = Distribution::float_log(1e-5, 1e-2)?;
+/// let open = Open::new(dist.clone()).up().limit(..=1.0);
+/// assert_eq!(
+///     dsl::render_growing(&dist, Some(&open)),
+///     "loguniform(0.00001, 0.01, open=up, limit=..=1)"
+/// );
+/// assert_eq!(dsl::render_growing(&dist, None), dist.to_string());
+/// # Ok::<(), atune_core::Error>(())
+/// ```
+#[must_use]
+pub fn render_growing(dist: &Distribution, open: Option<&Open>) -> String {
+    let base = dist.to_string();
+    let Some(open) = open else {
+        return base;
+    };
+    let mut suffix = String::new();
+    suffix.push_str(match open.sides() {
+        Sides::Both => ", open",
+        Sides::Up => ", open=up",
+        Sides::Down => ", open=down",
+    });
+    if let Some(low) = open.limit_low() {
+        suffix.push_str(", limit=");
+        let _ = write_arg_float(&mut suffix, low);
+        suffix.push_str("..");
+    }
+    if let Some(high) = open.limit_high() {
+        suffix.push_str(", limit=..=");
+        let _ = write_arg_float(&mut suffix, high);
+    }
+    match base.strip_suffix(')') {
+        Some(prefix) => format!("{prefix}{suffix})"),
+        None => format!("{base}{suffix}"),
+    }
+}
 
 impl fmt::Display for Distribution {
     /// Renders the distribution in the string DSL.
@@ -676,7 +1108,11 @@ fn write_fixed_float(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
 /// `uniform(0.0, 1.0)`, and an integer literal is widened on re-parse). Only a
 /// magnitude too large for `i64` — which would otherwise re-read as an
 /// overflowing integer literal — is forced to float syntax.
-fn write_arg_float(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
+///
+/// Generic over `impl fmt::Write` (not just `fmt::Formatter`) so
+/// [`render_growing`] can share it when building a keyword suffix in a
+/// plain `String`.
+fn write_arg_float(f: &mut impl fmt::Write, v: f64) -> fmt::Result {
     let shortest = format!("{v}");
     if looks_like_integer(&shortest) && shortest.parse::<i64>().is_err() {
         write!(f, "{shortest}.0")
@@ -694,7 +1130,11 @@ fn write_arg_float(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
     reason = "tests may panic, and DSL round trips are exact by construction"
 )]
 mod tests {
-    use super::{parse, parse_named, parse_schema, parse_schema_lines};
+    use super::{
+        Open, Sides, int_literal_to_f64, parse, parse_growing, parse_named, parse_schema,
+        parse_schema_growing, parse_schema_lines, parse_schema_lines_growing, render_growing,
+    };
+    use crate::error::Error;
     use crate::seed::rng_from_seed;
     use crate::space::{Distribution, ParamValue};
     use rand::RngExt;
@@ -936,6 +1376,303 @@ mod tests {
         assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "epochs"]);
     }
 
+    // -------------------------------------------------------------- growing
+
+    #[test]
+    fn growing_closed_line_parses_identically_through_both() {
+        let specs = [
+            "uniform(0, 1)",
+            "uniform(0, 1, 0.25)",
+            "uniform(0, 1, step=0.25)",
+            "loguniform(1e-5, 1e-2)",
+            "int(2, 512)",
+            "int(2, 512, log)",
+            "int(0, 10, step=2)",
+            "choice(adam, sgd)",
+            "bool",
+            "bool()",
+            "42",
+            "-7",
+            "0.001",
+        ];
+        for spec in specs {
+            let expected = parse(spec).unwrap();
+            let (dist, open) = parse_growing(spec).unwrap();
+            assert_eq!(dist, expected, "spec {spec:?}");
+            assert!(
+                open.is_none(),
+                "spec {spec:?} should carry no policy, got {open:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn growing_bare_open_defaults_to_sides_both_with_no_limit() {
+        let (dist, open) = parse_growing("loguniform(1e-5, 1e-2, open)").unwrap();
+        assert_eq!(dist, Distribution::float_log(1e-5, 1e-2).unwrap());
+        let open = open.unwrap();
+        assert_eq!(open.sides(), Sides::Both);
+        assert_eq!(open.limit_low(), None);
+        assert_eq!(open.limit_high(), None);
+    }
+
+    #[test]
+    fn growing_open_up_and_down_set_sides() {
+        let (_, up) = parse_growing("uniform(0, 1, open=up)").unwrap();
+        assert_eq!(up.unwrap().sides(), Sides::Up);
+        let (_, down) = parse_growing("uniform(0, 1, open=down)").unwrap();
+        assert_eq!(down.unwrap().sides(), Sides::Down);
+    }
+
+    #[test]
+    fn growing_limit_high_and_low_forms_are_accepted_and_two_calls_merge() {
+        let (_, open) = parse_growing("loguniform(1e-5, 1e-2, open, limit=..=1.0)").unwrap();
+        let open = open.unwrap();
+        assert_eq!(open.limit_high(), Some(1.0));
+        assert_eq!(open.limit_low(), None);
+
+        let (_, open) = parse_growing("loguniform(1e-5, 1e-2, open, limit=1e-8..)").unwrap();
+        let open = open.unwrap();
+        assert_eq!(open.limit_low(), Some(1e-8));
+        assert_eq!(open.limit_high(), None);
+
+        let (_, open) =
+            parse_growing("loguniform(1e-5, 1e-2, open, limit=1e-8.., limit=..=1.0)").unwrap();
+        let open = open.unwrap();
+        assert_eq!(open.limit_low(), Some(1e-8));
+        assert_eq!(open.limit_high(), Some(1.0));
+    }
+
+    #[test]
+    fn growing_limit_alone_implies_open_both_sides() {
+        // `limit=` needs no separate `open` keyword to take effect: it is
+        // sufficient by itself, exactly as if bare `open` (`Sides::Both`) had
+        // also been written. Unlike the derive's own "`limit` without `open`"
+        // rule (Sec 6.2), this can never silently do nothing here, because
+        // every growth keyword routes through `Open::new` (default
+        // `Sides::Both`) before `Open::validate` ever runs.
+        let (_, open) = parse_growing("loguniform(1e-5, 1e-2, limit=..=1.0)").unwrap();
+        let open = open.unwrap();
+        assert_eq!(open.sides(), Sides::Both);
+        assert_eq!(open.limit_high(), Some(1.0));
+    }
+
+    #[test]
+    fn growing_around_times_lowers_to_the_spec_worked_example() {
+        let center = 3e-4_f64;
+        let factor = 10.0_f64;
+        let (dist, open) = parse_growing("around(3e-4, times=10)").unwrap();
+        assert_eq!(
+            dist,
+            Distribution::float_log(center / factor, center * factor).unwrap()
+        );
+        let open = open.unwrap();
+        assert_eq!(open.seed(), &dist);
+        assert_eq!(open.sides(), Sides::Both);
+    }
+
+    #[test]
+    fn growing_around_plus_lowers_to_the_spec_worked_example() {
+        let center = 0.99_f64;
+        let delta = 0.009_f64;
+        let (dist, open) = parse_growing("around(0.99, plus=0.009)").unwrap();
+        assert_eq!(
+            dist,
+            Distribution::float(center - delta, center + delta).unwrap()
+        );
+        assert_eq!(open.unwrap().seed(), &dist);
+    }
+
+    #[test]
+    fn growing_around_accepts_trailing_open_and_limit_keywords() {
+        let (dist, open) = parse_growing("around(3e-4, times=10, open=up, limit=..=1e-2)").unwrap();
+        assert_eq!(
+            dist,
+            Distribution::float_log(3e-4 / 10.0, 3e-4 * 10.0).unwrap()
+        );
+        let open = open.unwrap();
+        assert_eq!(open.sides(), Sides::Up);
+        assert_eq!(open.limit_high(), Some(1e-2));
+    }
+
+    #[test]
+    fn growing_open_rejects_an_invalid_side() {
+        let err = parse_growing("uniform(0, 1, open=sideways)")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("up") && err.contains("down") && err.contains("sideways"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn growing_limit_rejects_the_exclusive_spelling() {
+        // Sec 6.5: `..` is the wrong spelling for an attainable limit; `..=`
+        // is the one that survives.
+        let err = parse_growing("uniform(0, 1, open, limit=..0.5)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inclusive") && err.contains("..=0.5"), "{err}");
+    }
+
+    #[test]
+    fn growing_limit_rejects_a_shapeless_value() {
+        assert!(parse_growing("uniform(0, 1, open, limit=5)").is_err());
+        assert!(parse_growing("uniform(0, 1, open, limit=)").is_err());
+    }
+
+    #[test]
+    fn growing_around_rejects_wrong_argument_count() {
+        let err0 = parse_growing("around()").unwrap_err().to_string();
+        assert!(err0.contains("around") && err0.contains("got 0"), "{err0}");
+        let err1 = parse_growing("around(3e-4)").unwrap_err().to_string();
+        assert!(err1.contains("around") && err1.contains("got 1"), "{err1}");
+    }
+
+    #[test]
+    fn growing_around_rejects_an_unrecognized_second_argument() {
+        let err = parse_growing("around(3e-4, 10)").unwrap_err().to_string();
+        assert!(err.contains("times") && err.contains("plus"), "{err}");
+    }
+
+    #[test]
+    fn growing_around_times_rejects_a_step_keyword_rather_than_accepting_it() {
+        // `around ... times` lowers to a log distribution, which cannot be
+        // stepped -- this must be refused, not silently accepted.
+        let err = parse_growing("around(3e-4, times=10, step=0.01)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("step=0.01"), "{err}");
+        // `around` has no step concept on either scale.
+        assert!(parse_growing("around(0.99, plus=0.009, step=0.01)").is_err());
+    }
+
+    #[test]
+    fn growing_around_rejects_a_degenerate_spread() {
+        // `times=0` divides the center by zero; `Open::around` bakes the
+        // spread into the seed's bounds before `Open` stores it, so a
+        // non-finite spread surfaces as a non-finite seed bound through the
+        // ordinary seed-validation path -- no separate spread check needed
+        // here.
+        let err = parse_growing("around(3e-4, times=0)").unwrap_err();
+        assert!(matches!(err, Error::InvalidSpace(_)), "{err:?}");
+        // `times=1` is finite but zero-span (center / 1 == center * 1):
+        // caught by the same zero-span rule as any other degenerate seed.
+        let err = parse_growing("around(3e-4, times=1)").unwrap_err();
+        assert!(matches!(err, Error::InvalidSpace(_)), "{err:?}");
+    }
+
+    #[test]
+    fn growing_rejects_a_categorical_or_boolean_seed() {
+        let err = parse_growing("choice(a, b, open)").unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        let err = parse_growing("bool(open)").unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn growing_int_wrong_argument_count_matches_the_closed_message() {
+        // The brief's own easy-to-get-wrong case: `int`'s third slot is
+        // shared with a bare `log`, so a bad *core* argument count must be
+        // reported exactly as `parse` reports it, unaffected by however many
+        // growth keywords followed.
+        let closed = parse("int(64)").unwrap_err().to_string();
+        let growing = parse_growing("int(64, open=up)").unwrap_err().to_string();
+        assert_eq!(closed, growing);
+    }
+
+    #[test]
+    fn render_growing_with_none_matches_display() {
+        for spec in [
+            "uniform(0, 1)",
+            "loguniform(1e-5, 1e-2)",
+            "int(2, 512, log)",
+            "bool",
+            "42",
+        ] {
+            let dist = parse(spec).unwrap();
+            assert_eq!(render_growing(&dist, None), dist.to_string());
+        }
+    }
+
+    #[test]
+    fn render_growing_orders_open_before_limit_low_before_high() {
+        let dist = Distribution::float(0.2, 0.8).unwrap();
+        let open = Open::new(dist.clone()).limit(0.0..).limit(..=1.0);
+        assert_eq!(
+            render_growing(&dist, Some(&open)),
+            "uniform(0.2, 0.8, open, limit=0.., limit=..=1)"
+        );
+    }
+
+    #[test]
+    fn growing_round_trips_through_render_growing() {
+        let mut rng = rng_from_seed(0x6E0B_7157);
+        for _ in 0..2000 {
+            let seed = random_growable_distribution(&mut rng);
+            let open = if rng.random_range(0..10_u8) < 7 {
+                Some(random_open_for(&mut rng, &seed))
+            } else {
+                None
+            };
+            let text = render_growing(&seed, open.as_ref());
+            let (back_dist, back_open) = parse_growing(&text).unwrap_or_else(|e| {
+                panic!("parse_growing({text:?}) failed for seed {seed:?}, open {open:?}: {e}");
+            });
+            assert_eq!(
+                back_dist, seed,
+                "distribution round trip changed via {text:?}"
+            );
+            assert_eq!(back_open, open, "policy round trip changed via {text:?}");
+        }
+    }
+
+    #[test]
+    fn schema_growing_collects_a_policy_only_for_open_parameters() {
+        let (schema, policy) = parse_schema_growing([
+            ("lr", "loguniform(1e-5, 1e-2, open=up, limit=..=1.0)"),
+            ("batch", "int(16, 512, step=16)"),
+            ("width", "around(256, times=2)"),
+        ])
+        .unwrap();
+        assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "batch", "width"]);
+        assert!(policy.get("lr").is_some());
+        assert!(policy.get("batch").is_none());
+        assert!(policy.get("width").is_some());
+        assert_eq!(
+            schema.distribution("width"),
+            Some(&Distribution::float_log(128.0, 512.0).unwrap())
+        );
+    }
+
+    #[test]
+    fn schema_lines_growing_skips_blanks_and_comments_like_the_closed_version() {
+        let (schema, policy) = parse_schema_lines_growing([
+            "# comment",
+            "  ",
+            "lr = loguniform(1e-5, 1e-2, open)",
+            "epochs = int(1, 16)",
+        ])
+        .unwrap();
+        assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "epochs"]);
+        assert!(policy.get("lr").is_some());
+        assert!(policy.get("epochs").is_none());
+    }
+
+    #[test]
+    fn schema_growing_reports_the_named_param_on_error() {
+        let err = parse_schema_growing([("lr", "loguniform(1e-5, 1e-2, open=sideways)")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lr"), "{err}");
+
+        let err = parse_schema_lines_growing(["lr = loguniform(1e-5, 1e-2, open, limit=..1.0)"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lr"), "{err}");
+    }
+
     // ------------------------------------------------------- fuzz / robustness
 
     /// Nothing — no adversarial or random byte sequence — makes `parse` panic
@@ -1130,5 +1867,72 @@ mod tests {
         (0..len)
             .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
             .collect()
+    }
+
+    /// Draws a random growable seed: the [`Distribution`] kinds
+    /// [`Open::validate`] can accept (float or int, always non-zero span) --
+    /// [`random_distribution`]'s fixed (kinds 0/1) and categorical/boolean
+    /// (kinds 8/9) draws are excluded by retrying.
+    fn random_growable_distribution(rng: &mut ChaCha8Rng) -> Distribution {
+        loop {
+            let d = random_distribution(rng);
+            let excluded = match &d {
+                Distribution::Float { low, high, .. } => *low == *high,
+                Distribution::Int { low, high, .. } => low == high,
+                Distribution::Cat { .. } | Distribution::Bool => true,
+            };
+            if !excluded {
+                return d;
+            }
+        }
+    }
+
+    /// Draws a random, always-valid [`Open`] for `seed` -- covering the sides
+    /// and limit space the growing DSL can spell (never `factor`/
+    /// `max_expansions`: the DSL cannot spell them, so [`render_growing`]
+    /// never needs to round-trip them). Any limit drawn sits strictly outside
+    /// `seed`'s own bounds, so `Open::validate`'s "limit excludes the seed"
+    /// rule never fires here.
+    #[allow(
+        clippy::unreachable,
+        reason = "seed always comes from `random_growable_distribution`, which never returns \
+                  Cat/Bool -- a hard failure here is more informative than a silent fallback \
+                  value if that invariant ever changed"
+    )]
+    fn random_open_for(rng: &mut ChaCha8Rng, seed: &Distribution) -> Open {
+        let (low, high) = match seed {
+            Distribution::Float { low, high, .. } => (*low, *high),
+            Distribution::Int { low, high, .. } => {
+                (int_literal_to_f64(*low), int_literal_to_f64(*high))
+            }
+            Distribution::Cat { .. } | Distribution::Bool => {
+                unreachable!("random_growable_distribution only returns Float/Int")
+            }
+        };
+        let margin = (high - low).max(1.0);
+        let mut open = Open::new(seed.clone());
+        match rng.random_range(0..3_u8) {
+            0 => {
+                open = open.up();
+                if rng.random_range(0..2_u8) == 0 {
+                    open = open.limit(..=(high + margin));
+                }
+            }
+            1 => {
+                open = open.down();
+                if rng.random_range(0..2_u8) == 0 {
+                    open = open.limit((low - margin)..);
+                }
+            }
+            _ => {
+                if rng.random_range(0..2_u8) == 0 {
+                    open = open.limit(..=(high + margin));
+                }
+                if rng.random_range(0..2_u8) == 0 {
+                    open = open.limit((low - margin)..);
+                }
+            }
+        }
+        open
     }
 }

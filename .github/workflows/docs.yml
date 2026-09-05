@@ -50,11 +50,13 @@ permissions:
   contents: read
 
 env:
-  MSRV: "1.92"
+  MSRV: "1.92.0"
+  RUST_NIGHTLY: "nightly-2026-07-26"
   CARGO_TERM_COLOR: always
   # 3.10 is the abi3 floor, so the wheel this job builds and installs is
   # the oldest interpreter the project supports.
-  PYTHON_VERSION: "3.10"
+  PYTHON_VERSION: "3.10.12"
+  UV_VERSION: "0.8.24"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -70,23 +72,23 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # `cargo +nightly` still resolves. needs nightly because docs.rs itself
+      # exact nightly selector still resolves. needs nightly because docs.rs itself
       # builds on nightly — the gate's toolchain risk is exactly the risk it is
       # testing — and it must be a nightly at or above the workspace
       # `rust-version`, or it fails before compiling anything with a message
       # about MSRV rather than about documentation.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
-          toolchain: nightly
+          toolchain: ${{ env.RUST_NIGHTLY }}
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
@@ -98,11 +100,25 @@ jobs:
       # `error while loading shared libraries: libpython…so: cannot open shared
       # object file`, which is a loader failure rather than anything about
       # documentation. `rust.yml` carries the same note for the same reason.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      # Resolve into a temporary file and compare bytes with the checked-in
+      # universal, hash-pinned lock. A changed direct or transitive input is a
+      # red gate rather than a silent resolver update.
+      - name: documentation dependency lock is fresh
+        run: python3 docs/_build/check_requirements_lock.py
+
+      # The build/test environment has its own hash-locked closure: the
+      # universal docs lock intentionally contains only the four site runtime
+      # inputs, while this job also needs maturin, pytest, PyYAML and NumPy.
+      - name: documentation build Python locks are fresh
+        run: python3 .github/release/check_python_locks.py
 
       # Pinned to the version the bundle was first built with, and built
       # from the registry rather than fetched through a third-party installer
@@ -184,7 +200,7 @@ jobs:
           # `maturin` builds the wheel; `pytest` runs both Python suites;
           # `pyyaml` is what `docs/_build/macros.py` reads the API-link map with;
           # `numpy` is the runtime import `atune_py`'s dataframe test exercises.
-          uv pip install maturin pytest pyyaml numpy
+          uv pip install --require-hashes --only-binary=:all: -r .github/release/python-docs-build-requirements.txt
 
       # A real wheel, not `maturin develop`: it is what a user installs, it is
       # what `mkdocstrings` should be documenting, and the deploy job installs the
@@ -192,8 +208,8 @@ jobs:
       - name: build and install the atune wheel
         run: |
           set -euxo pipefail
-          maturin build --release -m crates/atune_py/Cargo.toml --out dist
-          uv pip install --reinstall dist/*.whl
+          maturin build --release --locked -m crates/atune_py/Cargo.toml --out dist
+          uv pip install --reinstall --no-deps dist/*.whl
           python -c "import atune, atune.samplers, atune.schedulers; print(atune.__file__)"
 
       - name: every Python example runs
@@ -204,7 +220,8 @@ jobs:
       #
       # Through `uv run --with-requirements`, not a bare `pytest`: the assembly
       # tests import `mkdocs.exceptions.PluginError`, and `mkdocs` is a
-      # *transitive* dependency of `docs/requirements.txt`'s four entries rather
+      # *transitive* dependency of the four direct entries in
+      # input at four direct entries, and
       # naming mkdocs in the venv install to satisfy an import would turn a
       # resolver's job into a hand-maintained list. Layering gets the same
       # environment the site build uses, and `uv run` layers over the activated
@@ -217,6 +234,9 @@ jobs:
       # Cross-language parity, both arms. The Rust half runs in `rust.yml` against committed
       # goldens; this is the cross-language comparison, which needs the wheel and
       # so cannot live there.
+      # `cargo dev` is the repository's custom cargo subcommand; its CLI does
+      # not accept Cargo's `--locked` flag, and these checks do not resolve the
+      # dependency graph themselves.
       - name: cross-language parity
         run: cargo dev check-parity
 
@@ -228,6 +248,15 @@ jobs:
       # generators need nothing but the workspace, measured under `env -i`.
       - name: generated pages are current
         run: cargo dev generate-all --mode check
+
+      # The public timing table is a narrow generated block inside narrative
+      # prose; check it against the committed measured artifact without running
+      # kurobako or rewriting the page in CI.
+      - name: benchmark table matches committed artifact
+        run: |
+          set -eu
+          python3 crates/atune_bench/bench/summarize.py --summary crates/atune_bench/bench/summary.json --check
+          python3 -m unittest crates/atune_bench/bench/test_summarize.py
 
       # — the docs.rs shape, and the ONLY gate that exercises `--cfg docsrs`.
       # Without it a `docsrs`-only rustdoc error ships to docs.rs with every local
@@ -255,7 +284,7 @@ jobs:
           set -euxo pipefail
           for crate in atune_core atune_derive atune atune_cli; do
             CARGO_TARGET_DIR=target/docsrs RUSTDOCFLAGS='--cfg docsrs' \
-              cargo +nightly doc --no-deps --all-features -p "$crate"
+              cargo +"$RUST_NIGHTLY" doc --locked --no-deps --all-features -p "$crate"
           done
 
       # The *published* Rust reference, from the default target directory.
@@ -265,7 +294,7 @@ jobs:
       # lib target is named `atune`, so `doc = false` keeps it out of the facade's
       # directory, and its API is Python.
       - name: the published Rust reference
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --locked --workspace --all-features --no-deps
 
       # Resolve the tree from `cargo metadata`, never from a hardcoded
       # `target/doc` — which is wrong whenever `CARGO_TARGET_DIR` is set
@@ -277,7 +306,7 @@ jobs:
       - name: locate the rustdoc tree
         run: |
           set -euxo pipefail
-          DOC_DIR="$(cargo metadata --format-version 1 --no-deps \
+          DOC_DIR="$(cargo metadata --locked --format-version 1 --no-deps \
             | python -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/doc"
           test -d "$DOC_DIR/atune"
           echo "ATUNE_DOCS_RUSTDOC=$DOC_DIR" >> "$GITHUB_ENV"
@@ -311,7 +340,7 @@ jobs:
         working-directory: crates/atune_gui
         run: |
           set -euxo pipefail
-          trunk build index.html --release --dist "$RUNNER_TEMP/demo" --public-url ./
+          trunk build index.html --release --locked --dist "$RUNNER_TEMP/demo" --public-url ./
           test -f "$RUNNER_TEMP/demo/index.html"
           echo "ATUNE_DOCS_DEMO=$RUNNER_TEMP/demo" >> "$GITHUB_ENV"
 
@@ -326,6 +355,22 @@ jobs:
         env:
           ATUNE_DOCS_VERSION: ${{ steps.version.outputs.version }}
           ATUNE_DOCS_REQUIRE_ARTEFACTS: "1"
+
+      # `exclude_docs` is an explicit source allow-list and also filters theme
+      # files. Pin the five Material runtime assets named in `mkdocs.yml`; the
+      # HTML link checker does not inspect script `src` values on every release.
+      - name: Material runtime assets are present
+        run: |
+          set -euxo pipefail
+          for asset in \
+            assets/images/favicon.png \
+            assets/javascripts/bundle.d7400e89.min.js \
+            assets/javascripts/workers/search.2c215733.min.js \
+            assets/stylesheets/main.ec1eaa64.min.css \
+            assets/stylesheets/palette.ab4e12ef.min.css
+          do
+            test -s "site/$asset"
+          done
 
       # Needs both build artefacts, which is why it is here and not in the
       # fast gate: the forward direction checks every `rust:` path against the
@@ -369,14 +414,14 @@ jobs:
       # with these arguments, 53 without. The action is a wrapper around that
       # binary, so what is unverified here is the wrapper, not the check.
       #
-      # The *binary* is pinned, not only the action. `@v2` is a floating major tag
+      # The *binary* is pinned, not only the action. A floating major action tag
       # and `lycheeVersion` is one of its inputs, so the checker this gate runs was
       # whatever that tag's current default happened to be — while the comment
       # above says the exclusions and the exit codes were measured against 0.24.2.
       # A link checker's exit codes and its notion of "offline" are exactly the
       # kind of thing a minor release changes.
       - name: no broken internal link
-        uses: lycheeverse/lychee-action@v2
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           lycheeVersion: v0.24.2
           args: >-
@@ -412,7 +457,7 @@ jobs:
         if: >-
           github.event_name == 'push' || github.event_name == 'release'
           || (github.event_name == 'workflow_dispatch' && inputs.deploy)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docs-deploy-inputs
           path: deploy-inputs/
@@ -422,7 +467,7 @@ jobs:
       # The built site, for a human to download and open on a pull request. This
       # is the only way to look at a documentation change before it is deployed.
       - name: upload the built site
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: site
           path: site/
@@ -462,17 +507,19 @@ jobs:
     steps:
       # `fetch-depth: 0` so `gh-pages` can be fetched below; `mike` reads the
       # existing versions from it and rewrites `versions.json` in place.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: ${{ env.UV_VERSION }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: docs-deploy-inputs
           path: deploy-inputs
@@ -486,8 +533,9 @@ jobs:
           uv venv --python "${{ env.PYTHON_VERSION }}" "$RUNNER_TEMP/venv"
           echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install pyyaml numpy
-          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install deploy-inputs/*.whl
+          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --require-hashes --only-binary=:all: \
+            -r .github/release/python-docs-build-requirements.txt
+          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --no-deps deploy-inputs/*.whl
 
       # Through `env:` for the reason the build job's copy of this step gives, and
       # here it matters more: this job holds `contents: write`.
@@ -521,10 +569,25 @@ jobs:
           set -euxo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin gh-pages:gh-pages || echo "no gh-pages branch yet; mike creates it"
+          # `git fetch` uses the same nonzero status for a missing ref and for
+          # transport/authentication failures. Probe the ref first: `ls-remote
+          # --exit-code` returns 2 only when the requested ref is absent. Any
+          # other probe failure, or a fetch failure after a positive probe, must
+          # stop the deploy while this job holds `contents: write`.
+          if git ls-remote --exit-code --heads origin refs/heads/gh-pages >/dev/null; then
+            git fetch origin gh-pages:gh-pages
+          else
+            status=$?
+            if [ "$status" -eq 2 ]; then
+              echo "no gh-pages branch yet; mike creates it"
+            else
+              echo "::error::failed to query origin/gh-pages (git ls-remote exit $status)"
+              exit "$status"
+            fi
+          fi
 
           mike="uv run --with-requirements docs/requirements.txt mike"
-          # `$ATUNE_DOCS_VERSION` above, not a second workflow expression here. The step
+          # `$ATUNE_DOCS_VERSION` above, not a second GitHub expression here. The step
           # output is derived from the tag, and a git refname may contain a
           # backtick, a `$` or a quote — it may not contain whitespace or a
           # newline, which is what keeps the `>> "$GITHUB_OUTPUT"` write safe —
@@ -584,11 +647,25 @@ jobs:
           #                       crates links to `/atune/latest/<page>/`
           #                       Without this arm the first deploy
           #                       ships a rustdoc full of dead guide links.
-          #   PRE-release     -> `<version>` only. A GitHub pre-release is a
-          #                       `release: published` event like any other, so
-          #                       without this arm publishing `v0.2.0-rc1` moved
-          #                       `latest` off the newest stable release and
-          #                       nothing put it back until the next stable one
+          #   PRE-release     -> `<version>` only, once `latest` already exists.
+          #                       A GitHub pre-release is a `release: published`
+          #                       event like any other, so moving `latest` off
+          #                       the newest stable release would be wrong
+          # A version-only pre-release cannot be the first publication: without
+          # an existing `latest`, it would leave the root redirect and every
+          # `/atune/latest/<page>/` link unresolved. permits `latest` to
+          # point at `dev` before the first stable release, so reject only when
+          # no version currently carries that alias.
+          if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" = "true" ]; then
+            case "$versions" in
+              *"[latest]"*) ;;
+              *)
+                echo "::error::Refusing prerelease deploy: no \`latest\` alias exists."
+                echo "::error::Deploy \`main\` first, or publish a stable release."
+                exit 1
+                ;;
+            esac
+          fi
           if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" = "true" ]; then
             $mike deploy --push "$version"
           elif [ "$EVENT_NAME" = "release" ]; then
@@ -602,9 +679,9 @@ jobs:
           # The redirect at the site root. Pointed at the alias rather than at a
           # version, so it never needs touching again — but only once something
           # carries the alias: `mike set-default latest` exits 1 with `error:
-          # identifier 'latest' does not exist`, and the two arms above that do
-          # not move `latest` can both run before any arm that does (a pre-release
-          # as the first deploy of all). Captured rather than piped, for the same
+          # identifier 'latest' does not exist`. The pre-release arm is rejected
+          # above when no version carries the alias, so this step cannot green
+          # while those links are dead. Captured rather than piped, for the same
           # reason the release question above is.
           if ! versions="$($mike list)"; then
             echo "::error::mike list failed after the deploy."

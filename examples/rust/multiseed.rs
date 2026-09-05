@@ -183,7 +183,11 @@ fn main() -> Result<()> {
             SeedProtocol::new()
                 .with_tune_seeds(TUNE_SEEDS)
                 .with_test_seeds(TEST_SEEDS)
-                .with_aggregate(Aggregate::Iqm),
+                .with_aggregate(Aggregate::Iqm)
+                // The default, written out because it is one of the protocol's
+                // four decisions: trials share tuning seeds (common random
+                // numbers), so comparisons subtract the seed's contribution.
+                .with_pairing(Pairing::Paired),
         )
         .create(StudyConfig::new(STUDY).with_seed(SEED))?;
 

@@ -306,7 +306,7 @@ fn carbs_beats_the_cost_blind_baseline_because_of_cost_awareness() {
     let cap = problem.cost_cap();
     assert!(
         cap > 1.0 && cap < 20.0,
-        "the cost cap must sit inside the cost range"
+        "the cost cap must sit inside the cost range (1.0, 20.0), got {cap}"
     );
 
     // (b) THE REGRESSION-BITE (the cleanest ablation: one flag). Cost-aware CARBS

@@ -51,10 +51,18 @@ than silent:
 
 - **Timestamps become import-time.** Optuna's own timestamps are not carried
   across.
-- **A paused trial cannot be represented.** atune's `Paused` state has no Optuna
-  equivalent.
+- **A paused trial exports as `RUNNING`.** atune's `Paused` state has no Optuna
+  equivalent, so it degrades to the nearest one rather than being dropped.
 - **Worker attribution, retry counts, and multi-seed parent/fan structure are
   dropped.** They have nowhere to go in Optuna's model.
+- **An open search space exports its trials, not its policy.** Every trial of
+  a grown study carries the range it was actually drawn from — the export
+  writes each trial with its own recorded distribution, so nothing about
+  what *happened* is lost — but the declaration itself (`open`, the sides,
+  the `limit`, the growth knobs) has no Optuna counterpart and is dropped. A
+  re-imported study is therefore a closed one; declare the range open again
+  and you have made a new declaration on a new study, exactly as the
+  write-once rule intends.
 - **A NaN objective becomes a failed trial**, which is Optuna's own semantics for
   it, with a note attribute recording what happened. A NaN *intermediate* uses
   Optuna's native encoding and is lossless.
@@ -65,8 +73,10 @@ regression-tested against a real Optuna load.
 
 ## What has no example on this site
 
-Every other how-to here pulls its code from a file under `examples/` that CI runs.
-This page does not, and the reason is worth stating rather than hiding:
+Nearly every other how-to here pulls its code from a file under `examples/`
+that CI runs ([Read a doctor report](read-a-doctor-report.md) is the other
+exception, for its own stated reason). This page does not, and the reason is
+worth stating rather than hiding:
 
 - **The Python binding cannot do this.** `atune_py` does not enable the
   `optuna-compat` feature and exposes no Optuna symbol, so there is no Python arm to

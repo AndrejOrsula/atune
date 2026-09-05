@@ -194,6 +194,20 @@ pub trait Sampler: Send + Sync {
         Ok(None)
     }
 
+    /// Whether this sampler enumerates a snapshot of the space it was
+    /// constructed with, rather than the space each ask presents.
+    ///
+    /// The sampler states this refusal rule itself because it is not
+    /// observable from the outside: a snapshotting
+    /// sampler has `state() == None` yet still cannot honour a growing
+    /// bound — the snapshot's cardinality would change underneath the
+    /// enumeration. A study that declares an open search space refuses such
+    /// a sampler at `create`. The default is `false`, which is correct for
+    /// every sampler that asks the space it is handed.
+    fn snapshots_space(&self) -> bool {
+        false
+    }
+
     /// Restores a sampler from a previously [persisted](Sampler::state) blob.
     ///
     /// The framework calls this **once**, when a study is constructed or

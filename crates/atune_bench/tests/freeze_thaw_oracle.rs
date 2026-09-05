@@ -151,8 +151,18 @@ fn a_scheduler_that_freezes_nothing_fails_the_exact_set() {
         7,
     )
     .unwrap();
-    assert!(report.paused_numbers().is_empty(), "nop freezes nothing");
-    assert!(report.resumed_numbers().is_empty(), "nop thaws nothing");
+    // Naming the offenders separates "one stray pause" from "the no-op is not a
+    // no-op at all", which want different investigations.
+    assert!(
+        report.paused_numbers().is_empty(),
+        "nop freezes nothing, but paused {:?}",
+        report.paused_numbers()
+    );
+    assert!(
+        report.resumed_numbers().is_empty(),
+        "nop thaws nothing, but resumed {:?}",
+        report.resumed_numbers()
+    );
     assert_eq!(report.total_steps, 60, "and spends the full budget");
 }
 

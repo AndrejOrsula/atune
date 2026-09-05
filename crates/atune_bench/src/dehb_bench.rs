@@ -686,14 +686,14 @@ fn build_study(
 
 /// Suggests every declared parameter, in schema order, and returns the point.
 ///
-/// Going through [`TrialCtx::suggest`](atune_core::objective::TrialCtx::suggest)
-/// with the declared distribution is what makes the sampler's joint (relative)
-/// draw the value the objective sees — the same path a
-/// `#[derive(Space)]` config takes.
+/// Going through
+/// [`TrialCtx::suggest_declared`](atune_core::objective::TrialCtx::suggest_declared)
+/// is what makes the sampler's joint (relative) draw the value the objective
+/// sees — the same path a `#[derive(Space)]` config takes.
 fn suggest_point(problem: &MultiFidelity, ctx: &mut TrialCtx<'_>) -> Result<Assignment> {
     let mut point = Assignment::new();
     for spec in problem.schema() {
-        let value = ctx.suggest(spec.name(), spec.distribution())?;
+        let value = ctx.suggest_declared(spec.name())?;
         point.insert(spec.name(), value);
     }
     Ok(point)

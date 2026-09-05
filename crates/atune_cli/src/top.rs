@@ -2,11 +2,11 @@
 //!
 //! The viewer — *renders a live study from storage without any
 //! server*. It opens the
-//! journal **read-only** — no create, no lock — builds a [`Study`] over it, and
-//! refreshes on a timer by re-syncing that handle's [`StudyView`]; a study being
-//! written concurrently by an `atune run` therefore just shows its latest synced
-//! state. `q` (or `Esc`, or `Ctrl-C`) quits, and terminal resize is handled by
-//! the next redraw picking up the new size.
+//! journal **read-only** — no create, no lock — builds a [`StudyReader`] over it,
+//! and refreshes on a timer by replacing that handle's hydrated snapshot; a
+//! study being written concurrently by an `atune run` therefore just shows its
+//! latest observed state. `q` (or `Esc`, or `Ctrl-C`) quits, and terminal resize
+//! is handled by the next redraw picking up the new size.
 //!
 //! # Running it live
 //!
@@ -29,7 +29,7 @@
 use std::io::{self, Stdout};
 use std::time::Duration;
 
-use atune::study::{Direction, Study};
+use atune::study::{Direction, StudyReader};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -55,8 +55,16 @@ const MIN_INTERVAL_MS: u64 = 100;
 /// summarizes the rest as `… N more`.
 const MAX_BEST_PARAMS: usize = 8;
 
+/// How many Pareto-front rows the best block lists before it summarizes the
+/// rest as `… N more`.
+const MAX_PARETO_LINES: usize = 6;
+
 /// The bar-height scale the optimization-history sparkline normalizes to.
 const SPARK_SCALE: u32 = 100;
+
+/// How many bound-movement lines the growth panel shows before eliding the
+/// oldest (the panel title always carries the full count).
+const MAX_GROWTH_LINES: usize = 4;
 
 /// Runs `atune top`.
 ///
@@ -72,10 +80,10 @@ const SPARK_SCALE: u32 = 100;
 /// on a terminal fault; [`CliError::Atune`](crate::common::CliError::Atune) on a
 /// backend fault while re-syncing.
 pub(crate) fn top(args: &TopArgs) -> CliResult<()> {
-    let study = common::load_study_read_only(&args.study)?;
+    let mut reader = common::load_study_read_only(&args.study)?;
     let interval = Duration::from_millis(args.interval.max(MIN_INTERVAL_MS));
     let mut guard = RawTerminal::enter()?;
-    run_loop(&mut guard.terminal, &study, interval)
+    run_loop(&mut guard.terminal, &mut reader, interval)
 }
 
 /// The alternate-screen terminal, restored on drop.
@@ -88,10 +96,46 @@ impl RawTerminal {
     /// Enables raw mode, switches to the alternate screen, and builds the
     /// terminal.
     fn enter() -> CliResult<Self> {
+        let mut rollback = TerminalSetupRollback::default();
         enable_raw_mode()?;
+        rollback.raw_mode = true;
+        // Mark the screen before issuing the command: a short write can leave
+        // the terminal in the alternate screen even when `execute!` reports
+        // an error, so rollback must always try to leave it.
+        rollback.alternate_screen = true;
         crossterm::execute!(io::stdout(), EnterAlternateScreen)?;
         let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        rollback.disarm();
         Ok(Self { terminal })
+    }
+}
+
+/// Best-effort cleanup for setup failures before [`RawTerminal`] exists.
+///
+/// Raw mode is enabled before the alternate-screen command and terminal
+/// construction can fail. Keeping this state in a guard closes that small but
+/// user-visible error window without requiring a live terminal in tests.
+#[derive(Default)]
+struct TerminalSetupRollback {
+    raw_mode: bool,
+    alternate_screen: bool,
+}
+
+impl TerminalSetupRollback {
+    fn disarm(&mut self) {
+        self.raw_mode = false;
+        self.alternate_screen = false;
+    }
+}
+
+impl Drop for TerminalSetupRollback {
+    fn drop(&mut self) {
+        if self.raw_mode {
+            let _ = disable_raw_mode();
+        }
+        if self.alternate_screen {
+            let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
+        }
     }
 }
 
@@ -109,12 +153,13 @@ impl Drop for RawTerminal {
 /// The refresh loop: summarize, draw, wait for input or the timer.
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    study: &Study,
+    reader: &mut StudyReader,
     interval: Duration,
 ) -> CliResult<()> {
     let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
     loop {
-        let summary = StudySummary::from_study(study)?;
+        reader.refresh()?;
+        let summary = StudySummary::from_reader(reader)?;
         terminal.draw(|frame| draw(frame, &summary, interval_ms))?;
         // Block for at most `interval`: a keypress redraws immediately, the
         // timeout redraws with a fresh snapshot. A resize event just falls
@@ -147,11 +192,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, summary: &StudySummary, interval_ms: u
 
 /// Renders the whole `top` view into `buf` over `area` — the pure, testable core.
 ///
-/// The layout is a bordered frame around five stacked regions: the header
-/// (direction/seed and the per-state counts), the best trial and its parameters,
-/// the optimization-history sparkline, the recent-trials table, and a footer
-/// hint. Every region clips to its area, so an arbitrarily small terminal
-/// renders a prefix rather than panicking.
+/// The layout is a bordered frame around stacked regions: the header
+/// (direction/seed and the per-state counts), the best trial and its parameters
+/// or multi-objective Pareto front,
+/// the optimization-history sparkline, growth and pending-finalization panels,
+/// the recent-trials table, and a footer hint. Every region clips to its area,
+/// so an arbitrarily small terminal renders a prefix rather than panicking.
 pub(crate) fn render_into(buf: &mut Buffer, area: Rect, summary: &StudySummary, interval_ms: u64) {
     if area.width < 3 || area.height < 3 {
         return;
@@ -163,28 +209,33 @@ pub(crate) fn render_into(buf: &mut Buffer, area: Rect, summary: &StudySummary, 
     outer.render(area, buf);
 
     let chunks = Layout::vertical([
-        Constraint::Length(2),                    // header
-        Constraint::Length(best_height(summary)), // best trial + params
-        Constraint::Length(3),                    // optimization history
-        Constraint::Min(2),                       // recent trials
-        Constraint::Length(1),                    // footer
+        Constraint::Length(2),                       // header
+        Constraint::Length(best_height(summary)),    // best trial + params
+        Constraint::Length(3),                       // optimization history
+        Constraint::Length(growth_height(summary)),  // bound movements (0 when closed)
+        Constraint::Length(pending_height(summary)), // pending finalizations
+        Constraint::Min(2),                          // recent trials
+        Constraint::Length(1),                       // footer
     ])
     .split(inner);
 
     render_header(buf, chunks[0], summary);
     render_best(buf, chunks[1], summary);
     render_history(buf, chunks[2], summary);
-    render_trials(buf, chunks[3], summary);
-    render_footer(buf, chunks[4], interval_ms);
+    render_growth(buf, chunks[3], summary);
+    render_pending(buf, chunks[4], summary);
+    render_trials(buf, chunks[5], summary);
+    render_footer(buf, chunks[6], interval_ms);
 }
 
 /// The header: one line of study metadata, one line of per-state counts.
 fn render_header(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     let mut meta = format!(
-        "direction: {}   seed: {}   unit: {}",
+        "direction: {}   seed: {}   unit: {}   consistency: {:?}",
         summary.direction_label(),
         summary.seed,
-        summary.resource_unit
+        summary.resource_unit,
+        summary.consistency,
     );
     if let Some(names) = &summary.metric_names {
         meta.push_str("   metrics: ");
@@ -214,6 +265,14 @@ fn render_header(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
 /// How tall the best-trial region needs to be: one headline plus one line per
 /// listed parameter (capped, with a `… N more` line when it overflows).
 fn best_height(summary: &StudySummary) -> u16 {
+    if summary.is_multi_objective() {
+        if summary.pareto_front.is_empty() {
+            return 1;
+        }
+        let shown = summary.pareto_front.len().min(MAX_PARETO_LINES);
+        let overflow = usize::from(summary.pareto_front.len() > MAX_PARETO_LINES);
+        return 2 + u16::try_from(shown + overflow).unwrap_or(u16::MAX);
+    }
     let Some(trial) = &summary.best else {
         return 1;
     };
@@ -225,35 +284,67 @@ fn best_height(summary: &StudySummary) -> u16 {
 /// The best trial and its parameters, or a reason there is none.
 fn render_best(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     let mut lines = Vec::new();
-    match &summary.best {
-        Some(trial) => {
-            let value = summary
-                .best_objective_text()
-                .unwrap_or_else(|| "—".to_owned());
-            lines.push(Line::from(
-                Span::raw(format!("best trial #{}   f = {value}", trial.number.get())).bold(),
-            ));
-            for (name, param) in trial.params.iter().take(MAX_BEST_PARAMS) {
-                lines.push(Line::from(format!(
-                    "  {name} = {}",
-                    common::render_value(trial.distributions.get(name), param)
-                )));
-            }
-            let extra = trial.params.len().saturating_sub(MAX_BEST_PARAMS);
-            if extra > 0 {
-                lines.push(Line::from(format!("  … {extra} more")));
-            }
+    if let Some(trial) = &summary.best {
+        let value = summary
+            .best_objective_text()
+            .unwrap_or_else(|| "—".to_owned());
+        lines.push(Line::from(
+            Span::raw(format!("best trial #{}   f = {value}", trial.number.get())).bold(),
+        ));
+        for (name, param) in trial.params.iter().take(MAX_BEST_PARAMS) {
+            lines.push(Line::from(format!(
+                "  {name} = {}",
+                common::render_value(trial.distributions.get(name), param)
+            )));
         }
-        None => lines.push(Line::from(if summary.is_multi_objective() {
+        let extra = trial.params.len().saturating_sub(MAX_BEST_PARAMS);
+        if extra > 0 {
+            lines.push(Line::from(format!("  … {extra} more")));
+        }
+    } else {
+        lines.push(Line::from(if summary.is_multi_objective() {
             format!(
                 "multi-objective study ({} objectives) — no single best; see the trials",
                 summary.directions.len()
             )
         } else {
             "no completed trials yet".to_owned()
-        })),
+        }));
+        if summary.is_multi_objective() && !summary.pareto_front.is_empty() {
+            render_pareto_lines(&mut lines, summary);
+        }
     }
     Paragraph::new(Text::from(lines)).render(area, buf);
+}
+
+/// Adds the canonical Pareto front to the multi-objective best block. The
+/// front is already constrained and number ordered by [`StudySummary`].
+fn render_pareto_lines(lines: &mut Vec<Line<'static>>, summary: &StudySummary) {
+    let qualifier = if summary.pareto_front_is_least_violating() {
+        " (least-violating; no feasible trial)"
+    } else {
+        ""
+    };
+    lines.push(Line::from(
+        format!(
+            "pareto front — {} trial(s){qualifier}",
+            summary.pareto_front.len()
+        )
+        .bold()
+        .cyan(),
+    ));
+    let shown = summary.pareto_front.len().min(MAX_PARETO_LINES);
+    for trial in summary.pareto_front.iter().take(shown) {
+        lines.push(Line::from(format!(
+            "  #{}   {}",
+            trial.number.get(),
+            summary::objective_cell(trial)
+        )));
+    }
+    let extra = summary.pareto_front.len().saturating_sub(shown);
+    if extra > 0 {
+        lines.push(Line::from(format!("  … {extra} more")));
+    }
 }
 
 /// The optimization-history sparkline (best value so far), oriented so that
@@ -278,6 +369,66 @@ fn render_history(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
 
 /// The recent-trials table: a column header and the tail of the trial list, as
 /// many rows as fit.
+/// How many rows the growth panel takes: none at all for a closed study, else
+/// the newest [`MAX_GROWTH_LINES`] movement lines plus the panel title.
+fn growth_height(summary: &StudySummary) -> u16 {
+    if summary.growth.is_empty() {
+        0
+    } else {
+        let lines = summary.growth.len().min(MAX_GROWTH_LINES);
+        u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(1)
+    }
+}
+
+/// The bound-movement record: one line per
+/// growth decision, newest last, elided from the front when there are more
+/// than fit — the title carries the full count so elision is visible.
+fn render_growth(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
+    if summary.growth.is_empty() || area.height == 0 {
+        return;
+    }
+    let total = summary.growth.len();
+    let shown = total.min(MAX_GROWTH_LINES);
+    let mut lines = vec![Line::from(
+        format!("growth — {total} decision(s)").bold().cyan(),
+    )];
+    for text in &summary.growth[total - shown..] {
+        lines.push(Line::from(text.as_str()));
+    }
+    Paragraph::new(Text::from(lines)).render(area, buf);
+}
+
+/// How tall the pending-finalization panel needs to be. The live view keeps
+/// the newest records when a study has an unusually large recovery backlog;
+/// the title still carries the full count.
+const MAX_PENDING_LINES: usize = 4;
+
+fn pending_height(summary: &StudySummary) -> u16 {
+    if summary.pending_finalizations.is_empty() {
+        0
+    } else {
+        let lines = summary.pending_finalizations.len().min(MAX_PENDING_LINES);
+        u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(1)
+    }
+}
+
+/// Renders pending terminal finalizations as data. This panel never advances
+/// an outbox or invokes recovery.
+fn render_pending(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
+    if summary.pending_finalizations.is_empty() || area.height == 0 {
+        return;
+    }
+    let total = summary.pending_finalizations.len();
+    let shown = total.min(MAX_PENDING_LINES);
+    let mut lines = vec![Line::from(
+        format!("pending finalizations — {total}").bold().yellow(),
+    )];
+    for record in &summary.pending_finalizations[total - shown..] {
+        lines.push(Line::from(summary::pending_finalization_text(record)));
+    }
+    Paragraph::new(Text::from(lines)).render(area, buf);
+}
+
 fn render_trials(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
     Paragraph::new(Line::from(Span::raw("recent trials").bold())).render(rows[0], buf);
@@ -288,24 +439,43 @@ fn render_trials(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
         return;
     }
     let mut lines = Vec::with_capacity(capacity);
-    lines.push(Line::from(
-        Span::raw(format!(
-            "{:>5}  {:<9}  {:<14}  params",
-            "#", "state", "objective"
-        ))
-        .dim(),
-    ));
+    let multi_objective = summary.is_multi_objective();
+    let header = if multi_objective {
+        format!(
+            "{:>5}  {:<9}  {:<14}  {:<6}  params",
+            "#", "state", "objective", "front"
+        )
+    } else {
+        format!("{:>5}  {:<9}  {:<14}  params", "#", "state", "objective")
+    };
+    lines.push(Line::from(Span::raw(header).dim()));
     // The tail: the most recent trials are the interesting ones for a live view.
     let data_rows = capacity.saturating_sub(1);
     let start = summary.trials.len().saturating_sub(data_rows);
     for trial in &summary.trials[start..] {
-        lines.push(Line::from(format!(
-            "{:>5}  {:<9}  {:<14}  {}",
-            trial.number.get(),
-            summary::state_label(trial.state),
-            summary::objective_cell(trial),
-            summary::params_inline(trial),
-        )));
+        if multi_objective {
+            let marker = if summary.is_on_pareto_front(trial.number.get()) {
+                "front"
+            } else {
+                ""
+            };
+            lines.push(Line::from(format!(
+                "{:>5}  {:<9}  {:<14}  {:<6}  {}",
+                trial.number.get(),
+                summary::state_label(trial.state),
+                summary::objective_cell(trial),
+                marker,
+                summary::params_inline(trial),
+            )));
+        } else {
+            lines.push(Line::from(format!(
+                "{:>5}  {:<9}  {:<14}  {}",
+                trial.number.get(),
+                summary::state_label(trial.state),
+                summary::objective_cell(trial),
+                summary::params_inline(trial),
+            )));
+        }
     }
     Paragraph::new(Text::from(lines)).render(body, buf);
 }
@@ -339,17 +509,24 @@ fn spark_bars(history: &[(u64, f64)], direction: Option<Direction>) -> Vec<u64> 
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
             (lo.min(v), hi.max(v))
         });
-    if !(min.is_finite() && max.is_finite()) || (max - min) <= f64::EPSILON {
+    // The degeneracy test is on the span's *sign*, not on an absolute
+    // `f64::EPSILON`: an epsilon is a threshold on the span's value rather than
+    // on its significance, so it flattened any small-magnitude curve — a loss
+    // around `1e-20`, say — however much it actually varied.
+    if !(min.is_finite() && max.is_finite()) || max <= min {
         return vec![u64::from(SPARK_SCALE) / 2; history.len()];
     }
-    let span = max - min;
     // `up ∈ [0, 1]`, so `up * max_bar ∈ [0, SPARK_SCALE - 1]` — a small,
     // non-negative height (`f64::from(u32)` is lossless, no precision cast).
     let max_bar = f64::from(SPARK_SCALE - 1);
     history
         .iter()
         .map(|&(_, v)| {
-            let frac = (v - min) / span;
+            // The shared helper rather than `(v - min) / (max - min)`: it
+            // centres a degenerate span, which is what the removed epsilon
+            // early-out did, and it survives a span too wide to subtract. See
+            // `summary::norm`.
+            let frac = summary::norm(v, min, max);
             // Minimize: a lower value is better, so invert to make it a taller bar.
             let up = match direction {
                 Direction::Maximize => frac,
@@ -374,17 +551,23 @@ fn spark_bars(history: &[(u64, f64)], direction: Option<Direction>) -> Vec<u64> 
     reason = "tests may panic and compare exact values"
 )]
 mod tests {
-    use super::{draw, render_into, spark_bars};
+    use super::{TerminalSetupRollback, draw, render_into, spark_bars};
     use crate::summary::StudySummary;
     use atune::id::{StudyId, TrialId, TrialNumber};
     use atune::space::{Distribution, ParamValue};
-    use atune::study::{Direction, StudyConfig, StudyView};
+    use atune::storage::{
+        FinalizationIntent, JournalStorage, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
+        SnapshotConsistency, Storage, TerminalOutcome,
+    };
+    use atune::study::{Direction, StudyConfig, StudyReader, StudyView};
     use atune::trial::{FrozenTrial, TrialState};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
 
     const STUDY: StudyId = StudyId::new(0);
 
@@ -418,6 +601,43 @@ mod tests {
         view.upsert(pruned);
         view.upsert(trial(5, TrialState::Failed, None, 9e-3));
         StudySummary::from_view(&config, &view)
+    }
+
+    /// The growth panel: hidden for a closed study, shown with the newest
+    /// lines and an honest total when a study grew, with one line per bound
+    /// movement in the live viewer.
+    #[test]
+    fn growth_panel_shows_newest_movements_and_total() {
+        let closed = demo_summary();
+        assert_eq!(super::growth_height(&closed), 0, "closed study: no panel");
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        render_into(&mut buf, area, &closed, 1000);
+        assert!(
+            !buffer_text(&buf).contains("growth"),
+            "closed study renders no growth panel"
+        );
+
+        let mut grown = demo_summary();
+        grown.growth = (0..5)
+            .map(|n| format!("after {n} trial(s): `lr` upper bound grew"))
+            .collect();
+        assert_eq!(
+            super::growth_height(&grown),
+            5,
+            "four newest lines plus the title"
+        );
+        let mut buf = Buffer::empty(area);
+        render_into(&mut buf, area, &grown, 1000);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("growth — 5 decision(s)"),
+            "the title carries the full count:\n{text}"
+        );
+        assert!(
+            text.contains("after 4 trial(s)") && !text.contains("after 0 trial(s)"),
+            "newest shown, oldest elided:\n{text}"
+        );
     }
 
     /// Flattens a rendered buffer to newline-separated rows of its symbols.
@@ -489,6 +709,157 @@ mod tests {
         assert!(text.contains("best trial #2"));
         assert!(text.contains("3 complete"));
         assert!(text.contains("refresh 500ms"));
+    }
+
+    #[test]
+    fn render_labels_best_effort_observation() {
+        let mut summary = demo_summary();
+        summary.consistency = SnapshotConsistency::BestEffort;
+        let area = Rect::new(0, 0, 100, 26);
+        let mut buf = Buffer::empty(area);
+        render_into(&mut buf, area, &summary, 1000);
+        assert!(buffer_text(&buf).contains("consistency: BestEffort"));
+    }
+
+    #[test]
+    fn constrained_best_and_pending_state_reach_the_tui() {
+        let mut summary = crate::summary::constrained_fixture();
+        assert_eq!(
+            summary.best.as_ref().map(|trial| trial.number.get()),
+            Some(1)
+        );
+        let key = OutboxKey::new(TrialId::new(1), atune::id::WorkerId::new(7), 3);
+        summary.pending_finalizations.push(OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![10.0]),
+            phase: OutboxPhase::Effects,
+            intent: FinalizationIntent::default(),
+            completed_effects: vec![OutboxEffectKey::new(key, 11)],
+        });
+
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        render_into(&mut buf, area, &summary, 1000);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("best trial #1"),
+            "feasible trial wins:\n{text}"
+        );
+        assert!(
+            text.contains("pending finalizations — 1") && text.contains("phase Effects"),
+            "pending outbox is data, not work:\n{text}"
+        );
+    }
+
+    #[test]
+    fn multi_objective_top_lists_the_canonical_constrained_front() {
+        let config = StudyConfig::new("multi-constrained")
+            .with_directions([Direction::Minimize, Direction::Minimize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Minimize], None);
+        let cases = [
+            (0, vec![0.0, 0.0], vec![5.0]),
+            (1, vec![9.0, 1.0], vec![1.0]),
+            (2, vec![1.0, 9.0], vec![1.0]),
+            (3, vec![2.0, 2.0], vec![2.0]),
+            (4, vec![0.0, 0.0], Vec::new()),
+        ];
+        for (number, values, constraints) in cases {
+            let mut trial = trial(number, TrialState::Complete, None, 0.5);
+            trial.values = Some(values);
+            trial.constraints = constraints;
+            view.upsert(trial);
+        }
+        let summary = StudySummary::from_view(&config, &view);
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        render_into(&mut buf, area, &summary, 1000);
+        let text = buffer_text(&buf);
+        let front = text
+            .split_once("pareto front")
+            .and_then(|(_, rest)| {
+                rest.split_once("optimization history")
+                    .map(|(front, _)| front)
+            })
+            .expect("top renders a Pareto section before history");
+        assert!(front.contains("2 trial(s)"), "front count:\n{front}");
+        assert!(
+            front.contains("#1") && front.contains("#2"),
+            "front rows:\n{front}"
+        );
+        assert!(
+            front.find("#1") < front.find("#2"),
+            "front rows stay in trial-number order:\n{front}"
+        );
+    }
+
+    fn canonical_reader(name: &str) -> (tempfile::TempDir, StudyReader) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../atune_core/tests/fixtures/canonical")
+            .join(name);
+        let copy = temp.path().join(name);
+        std::fs::copy(&source, &copy).unwrap();
+        let storage = Arc::new(JournalStorage::open_read_only(&copy).unwrap());
+        let reader =
+            StudyReader::new(Arc::clone(&storage) as Arc<dyn Storage>, StudyId::new(0)).unwrap();
+        (temp, reader)
+    }
+
+    #[test]
+    fn canonical_shared_fixtures_reach_the_top_model() {
+        let (_single_temp, single) = canonical_reader("single.atj");
+        let single_summary = StudySummary::from_reader(&single).unwrap();
+        assert_eq!(single_summary.counts.total, 45);
+        assert_eq!(single_summary.counts.complete, 44);
+        assert_eq!(
+            single_summary.best.as_ref().map(|trial| trial.number.get()),
+            Some(1)
+        );
+
+        let single_area = Rect::new(0, 0, 120, 40);
+        let mut single_buffer = Buffer::empty(single_area);
+        render_into(&mut single_buffer, single_area, &single_summary, 1000);
+        let single_text = buffer_text(&single_buffer);
+        assert!(single_text.contains("best trial #1"), "{single_text}");
+        assert!(single_text.contains("45 total") && single_text.contains("44 complete"));
+
+        let (_multi_temp, multi) = canonical_reader("multi.atj");
+        let multi_summary = StudySummary::from_reader(&multi).unwrap();
+        assert!(multi_summary.best.is_none());
+        assert_eq!(
+            multi_summary
+                .pareto_front
+                .iter()
+                .map(|trial| trial.number.get())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let multi_area = Rect::new(0, 0, 120, 40);
+        let mut multi_buffer = Buffer::empty(multi_area);
+        render_into(&mut multi_buffer, multi_area, &multi_summary, 1000);
+        let multi_text = buffer_text(&multi_buffer);
+        let front = multi_text
+            .split_once("pareto front")
+            .and_then(|(_, rest)| {
+                rest.split_once("optimization history")
+                    .map(|(front, _)| front)
+            })
+            .expect("top renders the canonical front before history");
+        assert!(front.contains("2 trial(s)"));
+        assert!(front.contains("#1") && front.contains("#2"));
+        assert!(front.find("#1") < front.find("#2"));
+    }
+
+    #[test]
+    fn terminal_setup_rollback_is_armed_until_setup_finishes() {
+        let mut rollback = TerminalSetupRollback {
+            raw_mode: true,
+            alternate_screen: true,
+        };
+        rollback.disarm();
+        assert!(!rollback.raw_mode && !rollback.alternate_screen);
     }
 
     #[test]

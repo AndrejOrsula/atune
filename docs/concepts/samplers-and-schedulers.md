@@ -43,6 +43,14 @@ about a type:
   coverage comes from. Statelessness is a property of what a sampler reads, not
   of how much it knows.
 
+One constraint cuts across the grades: a study that declares an
+[open search space](search-spaces.md#open-search-spaces) refuses `Grid`,
+`Cmaes`, `Dehb` and `Nsga2` at `create` — `Grid` enumerates a snapshot of the
+space, the other three keep their model in coordinates relative to a fixed
+box, and neither can follow a bound that grows mid-study. The samplers that
+recompute from history each ask (`Random`, `Qmc`, `Tpe`, `GpEi`, `Carbs`)
+work unchanged.
+
 There is also a helper that picks one for you from the space, the budget and the
 directions — multi-objective goes to `Nsga2`, a small finite space to `Grid`, a
 tiny budget to `Qmc`, a categorical-heavy space to `Tpe`, and so on. It is a

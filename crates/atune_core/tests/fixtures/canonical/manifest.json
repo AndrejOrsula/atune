@@ -1,0 +1,45 @@
+{
+  "format": 1,
+  "single": {
+    "file": "single.atj",
+    "study_id": 0,
+    "name": "canonical-single",
+    "trial_count": 45,
+    "completed_count": 44,
+    "order_first": 0,
+    "order_last": 44,
+    "best_trial_number": 1,
+    "front_trial_numbers": [1],
+    "declared_infeasible": [0],
+    "declared_feasible_first": 1,
+    "declared_feasible_last": 41,
+    "explicit_empty": [42],
+    "undeclared": [43],
+    "malformed_objective": [44],
+    "malformed_objective_width": 2,
+    "fan": {
+      "trial_numbers": [0, 1],
+      "tune_width": 2,
+      "test_width": 0
+    }
+  },
+  "multi": {
+    "file": "multi.atj",
+    "study_id": 0,
+    "name": "canonical-multi",
+    "trial_count": 8,
+    "completed_count": 7,
+    "order_first": 0,
+    "order_last": 7,
+    "best_trial_number": null,
+    "front_trial_numbers": [1, 2],
+    "declared_infeasible": [0],
+    "declared_feasible_first": 1,
+    "declared_feasible_last": 4,
+    "explicit_empty": [5],
+    "undeclared": [6],
+    "malformed_objective": [7],
+    "malformed_objective_width": 1,
+    "fan": null
+  }
+}

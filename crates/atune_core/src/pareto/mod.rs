@@ -66,6 +66,7 @@ pub use dominance::{
     constrained_dominates, dominates, fast_non_dominated_sort, non_domination_ranks,
     pareto_front_indices,
 };
+pub(crate) use dominance::{constraint_front_indices, quality_cmp};
 pub use hypervolume::{MAX_EXACT_HYPERVOLUME_DIM, hypervolume, nadir_point};
 
 /// One solution as the comparison layer sees it: its objectives and, if it

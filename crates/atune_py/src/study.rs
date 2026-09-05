@@ -244,10 +244,11 @@ impl Study {
     ///
     /// # Errors
     ///
-    /// Whatever opening the study's view surfaces.
+    /// Whatever opening the study's canonical snapshot surfaces.
     fn all_trials(&self) -> PyResult<Vec<FrozenTrial>> {
         self.ensure_owner()?;
-        let view = self.inner.view().map_err(err_to_py)?;
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let view = snapshot.view();
         Ok(view.all().cloned().map(FrozenTrial::new).collect())
     }
 
@@ -841,7 +842,8 @@ impl Study {
             .iter()
             .map(|state| state_from_str(state))
             .collect::<PyResult<_>>()?;
-        let view = self.inner.view().map_err(err_to_py)?;
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let view = snapshot.view();
         Ok(view
             .all()
             .filter(|trial| wanted.contains(&trial.state))
@@ -936,9 +938,9 @@ impl Study {
         normalize: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_owner()?;
-        let view = self.inner.view().map_err(err_to_py)?;
-        let raw =
-            atune_facade::importance::param_importances(&view, objective).map_err(err_to_py)?;
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let raw = atune_facade::importance::param_importances_snapshot(&snapshot, objective)
+            .map_err(err_to_py)?;
         let importances = if normalize {
             atune_facade::normalized(&raw)
         } else {
@@ -961,15 +963,14 @@ impl Study {
     /// study's population tree is fully recoverable from storage.
     fn lineage(&self) -> PyResult<Vec<LineageNode>> {
         self.ensure_owner()?;
-        let entries = self.inner.lineage().map_err(err_to_py)?;
-        // Resolve each parent id to a per-study number by scanning the view.
-        let all: Vec<atune_facade::trial::FrozenTrial> = self
-            .inner
-            .view()
-            .map_err(err_to_py)?
-            .all()
-            .cloned()
-            .collect();
+        // Reconstruct the lineage and resolve parent ids from one hydrated
+        // presentation snapshot. The raw `StudyView` remains the sampler and
+        // listing seam; reporting must not mix a later trial read with the
+        // lineage it is explaining.
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let view = snapshot.view();
+        let entries = atune_facade::study::fork_lineage(view);
+        let all: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
         Ok(entries
             .iter()
             .map(|entry| {
@@ -1024,7 +1025,10 @@ impl Study {
     /// column of `atune.TrialState` members, which are the lowercase state
     /// strings), `"value"` (float64, `NaN` where a trial has none)
     /// for a single-objective study or `"values_0".."values_{m-1}"` for a
-    /// multi-objective one, and one `"param_<name>"` per distinct parameter —
+    /// multi-objective one. A multi-objective trial whose value vector does not
+    /// have exactly one entry per direction is treated as missing, so every
+    /// `values_*` column contains `NaN` for that trial. There is also one
+    /// `"param_<name>"` per distinct parameter —
     /// float64 (`NaN` for a trial missing it) for numeric parameters, `0.0`/`1.0`
     /// for booleans, and an object column for categoricals whose entries carry
     /// the same recorded type `FrozenTrial.params` gives them
@@ -1056,7 +1060,8 @@ impl Study {
                 "trials_dataframe() requires numpy; install it with `pip install numpy`",
             )
         })?;
-        let view = self.inner.view().map_err(err_to_py)?;
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let view = snapshot.view();
         let trials: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
         let directions = self.inner.config().directions().len();
         let dict = PyDict::new(py);
@@ -1092,6 +1097,7 @@ impl Study {
                     .map(|trial| {
                         trial
                             .objective_value()
+                            .filter(|values| values.len() == directions)
                             .and_then(|values| values.get(obj).copied())
                             .unwrap_or(f64::NAN)
                     })

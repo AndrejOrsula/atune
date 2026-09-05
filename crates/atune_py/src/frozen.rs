@@ -99,6 +99,13 @@ impl FrozenTrial {
         self.inner.objective_value().map(<[f64]>::to_vec)
     }
 
+    /// The declared constraint values, or `None` when this trial has no
+    /// constraint declaration.
+    #[getter]
+    fn constraints(&self) -> Option<Vec<f64>> {
+        self.inner.declared_constraints().map(<[f64]>::to_vec)
+    }
+
     /// The failure message for a `failed` trial, else `None`. Preserved on
     /// purpose — a failed trial keeps the most interesting data a run produces.
     #[getter]

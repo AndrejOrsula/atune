@@ -58,7 +58,8 @@
 //!   [`trial_user_attrs`](super::trial_user_attrs) the journal uses, their JSON
 //!   values rendered by the same writer, into `study_user_attributes` /
 //!   `trial_user_attributes` (`value_json` is `json.dumps(value)`, so a string
-//!   attr is stored quoted).
+//!   attr is stored quoted). This includes the canonical trial constraints and
+//!   each replicate's constraint vector.
 //!
 //! RDB-specific encodings:
 //!
@@ -105,7 +106,7 @@ use std::path::Path;
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::seed_protocol::ReplicateFan;
-use atune_core::study::{Direction, Study, StudyConfig};
+use atune_core::study::{Direction, Study, StudyConfig, StudyReader};
 use atune_core::trial::{FrozenTrial, TrialState};
 use rusqlite::{Connection, params};
 
@@ -248,10 +249,10 @@ CREATE INDEX ix_trials_study_id ON trials (study_id);
 
 /// Reads a study through its handle and writes it as an Optuna RDB-sqlite file.
 ///
-/// The RDB counterpart of [`export_study`](super::export_study): it takes the
-/// same read path (`study.view()` for the trials, `study.trial_fan(id)` for each
-/// trial's per-seed fan) and writes a fresh sqlite database Optuna's `RDBStorage`
-/// opens directly. `path` is **replaced** if it exists (the same truncate-on-write
+/// The RDB counterpart of [`export_study`](super::export_study): it takes one
+/// canonical hydrated study snapshot for the trials and each trial's per-seed
+/// fan, then writes a fresh sqlite database Optuna's `RDBStorage` opens
+/// directly. `path` is **replaced** if it exists (the same truncate-on-write
 /// contract `--optuna <file>` has), because Optuna's loader expects to own the
 /// schema and `CREATE TABLE` would fail against a populated file.
 ///
@@ -263,15 +264,42 @@ CREATE INDEX ix_trials_study_id ON trials (study_id);
 pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
     let config = study.config();
     let user_attrs = study.user_attrs()?;
-    let view = study.view()?;
+    let snapshot = study.snapshot()?;
+    let view = snapshot.view();
 
     // `all()` is already ordered by trial number; collect owned snapshots so the
     // fans can be fetched and then borrowed by the writer (mirrors `export_study`).
     let trials: Vec<FrozenTrial> = view.all().cloned().collect();
     let fans: Vec<Option<ReplicateFan>> = trials
         .iter()
-        .map(|trial| study.trial_fan(trial.id))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|trial| snapshot.trial_fan(trial.id).cloned())
+        .collect();
+    let exports: Vec<ExportTrial<'_>> = trials
+        .iter()
+        .zip(fans.iter())
+        .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
+        .collect();
+
+    write_rdb(path, config, &user_attrs, &exports)
+}
+
+/// Reads a non-recovering [`StudyReader`] and writes the observer snapshot to
+/// an Optuna RDB-sqlite database. The source backend is queried only; the
+/// destination is the explicitly requested export file.
+///
+/// # Errors
+///
+/// [`Error::Storage`] on a source read fault, or while replacing/writing the
+/// destination database.
+pub fn export_reader_rdb(reader: &StudyReader, path: &Path) -> Result<()> {
+    let config = reader.config();
+    let user_attrs = reader.user_attrs()?;
+    let snapshot = reader.snapshot();
+    let trials: Vec<FrozenTrial> = snapshot.view().all().cloned().collect();
+    let fans: Vec<Option<ReplicateFan>> = trials
+        .iter()
+        .map(|trial| snapshot.trial_fan(trial.id).cloned())
+        .collect();
     let exports: Vec<ExportTrial<'_>> = trials
         .iter()
         .zip(fans.iter())
@@ -1183,8 +1211,7 @@ mod tests {
         Command::new("python3")
             .args(["-c", "import optuna"])
             .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+            .is_ok_and(|status| status.success())
     }
 
     #[test]

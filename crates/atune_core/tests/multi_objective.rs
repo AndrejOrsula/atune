@@ -269,7 +269,15 @@ fn a_recorded_constraint_drives_the_feasible_front() {
                 .is_some_and(|values| !is_feasible(&values))
         })
         .count();
-    assert!(violating > 0, "the constraint must actually bite");
+    // The denominator is what makes the failure readable: `0 of 20` means the
+    // constraint never bit and the assertions below prove nothing, while
+    // `0 of 0` means the study produced no completed trials at all — a broken
+    // fixture wearing the same error message.
+    assert!(
+        violating > 0,
+        "the constraint must actually bite: {violating} of {} completed trials violated it",
+        view.completed().count()
+    );
 
     // …and every front member is feasible.
     let front = study.pareto_front().unwrap();

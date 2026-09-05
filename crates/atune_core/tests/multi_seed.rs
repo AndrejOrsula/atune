@@ -263,6 +263,47 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
     assert_eq!(fan.test.len(), 3);
 }
 
+/// Held-out selection uses the same feasibility-first population as study
+/// ranking: an attractive objective cannot make an infeasible configuration
+/// enter the re-evaluation set ahead of a feasible one.
+#[test]
+fn reevaluation_does_not_select_an_infeasible_objective_winner() {
+    let protocol = SeedProtocol::new().with_test_seeds(1);
+    let space =
+        SpaceSchema::new([ParamSpec::new("c", Distribution::int(0, 1).unwrap()).unwrap()]).unwrap();
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .sampler(Arc::new(Grid::new(space.clone()).unwrap()))
+        .budget(Budget::trials(2))
+        .seed_protocol(protocol)
+        .create(
+            StudyConfig::new("reevaluate-constraints")
+                .with_seed(7)
+                .with_space(space),
+        )
+        .unwrap();
+
+    let objective = |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+        let c = ctx.suggest_int("c", 0..=1, Scale::Linear)?;
+        // Trial 0 has the better objective but violates; trial 1 is feasible.
+        ctx.record_constraints(if c == 0 { &[1.0] } else { &[-1.0] })?;
+        Ok(if c == 0 { 0.0 } else { 10.0 }.into())
+    };
+    study.optimize(objective).unwrap();
+
+    let report = study.reevaluate(objective, 1).unwrap();
+    assert_eq!(
+        report
+            .entries
+            .iter()
+            .map(|entry| entry.number.get())
+            .collect::<Vec<_>>(),
+        vec![1],
+        "feasible trial must be selected despite its worse objective"
+    );
+    assert_eq!(report.best, Some(atune_core::id::TrialNumber::new(1)));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum HeldoutFault {
     Failure,

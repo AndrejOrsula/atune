@@ -61,6 +61,7 @@ use crate::space::{Distribution, ParamValue};
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A position in a study's change log.
 ///
@@ -249,6 +250,246 @@ impl StateBlob {
     }
 }
 
+/// The consistency guarantee attached to a [`StorageSnapshot`].
+///
+/// Exact built-in backends (`Memory`, `Journal`, and `SQLite`) return
+/// [`Atomic`](Self::Atomic): trial deltas, requested state, and outbox records
+/// came from one backend read epoch. A remote wrapper preserves that marker
+/// only when its wrapped backend does; a remote wrapper around a
+/// source-compatible custom backend remains [`BestEffort`](Self::BestEffort).
+/// The default [`Storage::read_snapshot`]
+/// implementation preserves third-party source compatibility through separate
+/// reads and therefore returns [`BestEffort`](Self::BestEffort). Callers must
+/// not present that result as an atomic observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotConsistency {
+    /// Every returned component came from one backend linearization point.
+    Atomic,
+    /// Components were read sequentially and can span concurrent writes.
+    BestEffort,
+}
+
+/// A request for one hydrated storage read.
+///
+/// Explicit scopes are read verbatim, even when they belong to another study;
+/// this raw storage seam spans all studies. Typed
+/// [`crate::study::StudySnapshot`] hydration owns one-study isolation. A
+/// trial-state kind such as
+/// `"atune.constraints"` requests `Scope::Named(study, "<kind>.<trial-id>")`
+/// for every trial returned by the snapshot. Named prefixes let an exact
+/// backend enumerate study-owned slots such as space policies without adding a
+/// general public key-listing operation. The source-compatible default cannot
+/// enumerate prefixes; callers using it should also supply every currently
+/// known matching scope and retain the [`SnapshotConsistency::BestEffort`]
+/// marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRequest {
+    study: StudyId,
+    cursor: Cursor,
+    scopes: BTreeSet<Scope>,
+    trial_state_kinds: BTreeSet<String>,
+    named_prefixes: BTreeSet<String>,
+    include_trial_scopes: bool,
+    include_outbox: bool,
+}
+
+impl SnapshotRequest {
+    /// Starts a full-study request at [`Cursor::BEGIN`].
+    #[must_use]
+    pub fn new(study: StudyId) -> Self {
+        Self {
+            study,
+            cursor: Cursor::BEGIN,
+            scopes: BTreeSet::new(),
+            trial_state_kinds: BTreeSet::new(),
+            named_prefixes: BTreeSet::new(),
+            include_trial_scopes: false,
+            include_outbox: false,
+        }
+    }
+
+    /// Reads deltas strictly after `cursor` instead of the whole study.
+    #[must_use]
+    pub const fn after(mut self, cursor: Cursor) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
+    /// Adds one exact state scope.
+    #[must_use]
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        self.scopes.insert(scope);
+        self
+    }
+
+    /// Adds exact state scopes.
+    #[must_use]
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = Scope>) -> Self {
+        self.scopes.extend(scopes);
+        self
+    }
+
+    /// Adds one per-returned-trial named state kind.
+    #[must_use]
+    pub fn with_trial_state_kind(mut self, kind: impl Into<String>) -> Self {
+        self.trial_state_kinds.insert(kind.into());
+        self
+    }
+
+    /// Includes each returned trial's historical [`Scope::Trial`] slot.
+    #[must_use]
+    pub const fn with_trial_scopes(mut self) -> Self {
+        self.include_trial_scopes = true;
+        self
+    }
+
+    /// Requests every [`Scope::Named`] slot in this study whose key begins
+    /// with `prefix`.
+    #[must_use]
+    pub fn with_named_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.named_prefixes.insert(prefix.into());
+        self
+    }
+
+    /// Includes this study's durable finalization outbox records.
+    #[must_use]
+    pub const fn with_outbox(mut self) -> Self {
+        self.include_outbox = true;
+        self
+    }
+
+    /// The requested study.
+    #[must_use]
+    pub const fn study(&self) -> StudyId {
+        self.study
+    }
+
+    /// The requested trial cursor.
+    #[must_use]
+    pub const fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// Exact requested state scopes, in deterministic order.
+    pub fn scopes(&self) -> impl Iterator<Item = &Scope> {
+        self.scopes.iter()
+    }
+
+    /// Per-returned-trial named state kinds, in deterministic order.
+    pub fn trial_state_kinds(&self) -> impl Iterator<Item = &str> {
+        self.trial_state_kinds.iter().map(String::as_str)
+    }
+
+    /// Named study-slot prefixes, in deterministic order.
+    pub fn named_prefixes(&self) -> impl Iterator<Item = &str> {
+        self.named_prefixes.iter().map(String::as_str)
+    }
+
+    /// Whether historical [`Scope::Trial`] values were requested.
+    #[must_use]
+    pub const fn includes_trial_scopes(&self) -> bool {
+        self.include_trial_scopes
+    }
+
+    /// Whether durable finalization outboxes were requested.
+    #[must_use]
+    pub const fn includes_outbox(&self) -> bool {
+        self.include_outbox
+    }
+
+    /// Expands exact and per-returned-trial selectors into concrete scopes.
+    ///
+    /// Backend implementations use this after reading the trial deltas at
+    /// their snapshot epoch. Named-prefix selectors still require backend
+    /// enumeration and are intentionally not included here.
+    #[must_use]
+    pub fn concrete_scopes(&self, deltas: &[TrialDelta]) -> BTreeSet<Scope> {
+        let mut scopes = self.scopes.clone();
+        for delta in deltas {
+            let trial = delta.trial.id;
+            for kind in &self.trial_state_kinds {
+                scopes.insert(Scope::Named(self.study, format!("{kind}.{}", trial.get())));
+            }
+            if self.include_trial_scopes {
+                scopes.insert(Scope::Trial(trial));
+            }
+        }
+        scopes
+    }
+}
+
+/// Trial deltas and side state read for one study observation.
+///
+/// This type is deliberately not serialized as a public persistence format.
+/// Remote transport owns a versioned wire representation instead. Because this
+/// is the raw storage seam, explicitly requested foreign scopes remain in
+/// `states`; [`crate::study::StudySnapshot`] applies typed one-study filtering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StorageSnapshot {
+    pub(crate) deltas: Vec<TrialDelta>,
+    pub(crate) cursor: Cursor,
+    pub(crate) states: BTreeMap<Scope, StateBlob>,
+    pub(crate) outboxes: Vec<OutboxRecord>,
+    pub(crate) consistency: SnapshotConsistency,
+}
+
+impl StorageSnapshot {
+    /// Constructs a snapshot from backend-owned read results.
+    #[must_use]
+    pub fn new(
+        deltas: Vec<TrialDelta>,
+        cursor: Cursor,
+        states: BTreeMap<Scope, StateBlob>,
+        outboxes: Vec<OutboxRecord>,
+        consistency: SnapshotConsistency,
+    ) -> Self {
+        Self {
+            deltas,
+            cursor,
+            states,
+            outboxes,
+            consistency,
+        }
+    }
+
+    /// Whole-trial deltas returned by this read.
+    #[must_use]
+    pub fn deltas(&self) -> &[TrialDelta] {
+        &self.deltas
+    }
+
+    /// Cursor covering [`deltas`](Self::deltas).
+    #[must_use]
+    pub const fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// Present requested state values, in scope order. Missing requested state
+    /// is absent from this map.
+    #[must_use]
+    pub const fn states(&self) -> &BTreeMap<Scope, StateBlob> {
+        &self.states
+    }
+
+    /// One requested state value, when present.
+    #[must_use]
+    pub fn state(&self, scope: &Scope) -> Option<&StateBlob> {
+        self.states.get(scope)
+    }
+
+    /// Durable finalization records belonging to this study, in key order.
+    #[must_use]
+    pub fn outboxes(&self) -> &[OutboxRecord] {
+        &self.outboxes
+    }
+
+    /// Whether the backend used one read epoch or the compatible fallback.
+    #[must_use]
+    pub const fn consistency(&self) -> SnapshotConsistency {
+        self.consistency
+    }
+}
+
 /// The stable identity data exposed by the optional study catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudySummary {
@@ -375,6 +616,10 @@ pub trait Storage: Send + Sync {
     ///   space, resource unit and metric names all come back from
     ///   [`study_config`](Storage::study_config) unchanged. That is what lets a
     ///   second process reproduce the first one's sampling.
+    /// - A study's [`StudyConfig`] is immutable after this call. There is no
+    ///   configuration-update operation in this trait; readers may therefore
+    ///   pair one [`study_config`](Storage::study_config) result with a later
+    ///   snapshot without a torn-config concern.
     ///
     /// # Errors
     ///
@@ -391,6 +636,9 @@ pub trait Storage: Send + Sync {
     ///
     /// The returned configuration equals the stored one, including the seed —
     /// which is what lets a second process reproduce the first one's sampling.
+    /// It is immutable after [`create_study`](Storage::create_study), so a
+    /// [`StudyReader`](crate::study::StudyReader) may retain it while refreshing
+    /// its observation.
     ///
     /// # Errors
     ///
@@ -695,6 +943,61 @@ pub trait Storage: Send + Sync {
     /// missing blob is `Ok(None)`, not an error.
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>>;
 
+    /// Reads trial deltas, requested side state, and optional finalization
+    /// records for one observation.
+    ///
+    /// The default implementation is deliberately
+    /// [`SnapshotConsistency::BestEffort`]: for each pass it makes one
+    /// [`sync`](Self::sync) trial-list read, one [`get_state`](Self::get_state)
+    /// call per concrete scope, and, when the request includes an outbox and
+    /// the lifecycle capability is present, one
+    /// [`TrialLifecycleStorage::list_outbox`] call followed by one
+    /// [`get_trial`](Self::get_trial) call per listed record. Concrete scopes
+    /// are the explicit scopes plus the per-returned-trial selectors; named
+    /// prefixes cannot be enumerated by this fallback. This keeps third-party
+    /// storage implementations source-compatible, but concurrent writes can
+    /// appear between those calls. Built-in backends override this method and
+    /// perform every component under one lock or transaction.
+    ///
+    /// [`crate::study::StudySnapshot`] may make one second fallback pass when
+    /// returned trial parameters reveal policy names absent from the immutable
+    /// study configuration. It never repeats policy discovery indefinitely;
+    /// both passes retain the [`SnapshotConsistency::BestEffort`] marker. A
+    /// state-only write does not advance [`Cursor`], so a second cursor read
+    /// cannot upgrade this result into an atomic claim.
+    ///
+    /// # Errors
+    ///
+    /// Any trial, state, or outbox read error from the backend.
+    fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
+        let (deltas, cursor) = self.sync(request.study, request.cursor)?;
+        let mut states = BTreeMap::new();
+        for scope in request.concrete_scopes(&deltas) {
+            if let Some(blob) = self.get_state(scope.clone())? {
+                states.insert(scope, blob);
+            }
+        }
+
+        let mut outboxes = Vec::new();
+        if request.include_outbox
+            && let Some(lifecycle) = self.trial_lifecycle()
+        {
+            for record in lifecycle.list_outbox()? {
+                if self.get_trial(record.key.trial_id())?.study == request.study {
+                    outboxes.push(record);
+                }
+            }
+        }
+
+        Ok(StorageSnapshot::new(
+            deltas,
+            cursor,
+            states,
+            outboxes,
+            SnapshotConsistency::BestEffort,
+        ))
+    }
+
     /// Returns the backend's atomic trial-lifecycle capability, if available.
     ///
     /// This default keeps existing storage implementations source-compatible.
@@ -810,8 +1113,9 @@ pub trait Storage: Send + Sync {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::{Cursor, Scope, StateBlob, Storage};
-    use crate::id::{StudyId, TrialId};
+    use super::{Cursor, Scope, SnapshotRequest, StateBlob, Storage};
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::trial::{FrozenTrial, TrialDelta};
     use serde::{Deserialize, Serialize};
 
     /// The trait must stay object-safe: the study holds `Arc<dyn Storage>`.
@@ -845,6 +1149,34 @@ mod tests {
             Scope::Named(study, "b".into())
         );
         assert_ne!(Scope::Trial(TrialId::new(1)), Scope::Trial(TrialId::new(2)));
+    }
+
+    #[test]
+    fn snapshot_request_expands_trial_state_scopes_deterministically() {
+        let study = StudyId::new(7);
+        let trial = TrialId::new(11);
+        let request = SnapshotRequest::new(study)
+            .with_scope(Scope::Sampler(study))
+            .with_trial_state_kind("atune.fan")
+            .with_trial_state_kind("atune.constraints")
+            .with_trial_scopes();
+        let scopes: Vec<Scope> = request
+            .concrete_scopes(&[TrialDelta::new(
+                1,
+                FrozenTrial::new(trial, TrialNumber::new(0), study, 0),
+            )])
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            scopes,
+            [
+                Scope::Sampler(study),
+                Scope::Trial(trial),
+                Scope::Named(study, "atune.constraints.11".into()),
+                Scope::Named(study, "atune.fan.11".into()),
+            ]
+        );
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]

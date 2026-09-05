@@ -29,6 +29,13 @@ the capability was not located in that version's source under any name looked
 for. A tool may provide it through a plugin, an example, or a name the search
 missed; if you know of one, the page's edit link is at the top right.
 
+One row was added later: *declared bounds that grow during the study* was
+checked on **2026-08-25**, against the same four checkouts, when the
+capability landed in atune. The nearest thing found anywhere was a
+commented-out trust-region experiment in SMAC3's `smac/main/old/` — a local
+*subspace* that moves inside the declared box, never a declared bound that
+moves outward.
+
 The Optuna row is worth one caveat: the checkout is a development snapshot, which
 is why its version string is a `.dev`. The Optuna arm on
 [Benchmarks](benchmarks.md) is the released 4.9.0, a different thing measured for
@@ -41,7 +48,7 @@ a different purpose.
 | Core in a compiled language | Python package | Python package | Python package | Rust crate | Rust crate |
 | Space as a declarative object, separate from the objective | `optuna.distributions` (per parameter) | `syne_tune.config_space` | `ConfigSpace` | `Parameter` trait | `SpaceSchema`, TOML `[space]` |
 | Space derived from the program's own config type | none found | none found | none found | `#[derive(Categorical)]` (enum choices only) | `#[derive(Space)]` |
-| Suggest a parameter inside the objective (define-by-run) | `Trial.suggest_float` | none found | none found | `Trial::suggest_param` | `Trial::suggest_f64` |
+| Suggest a parameter inside the objective (define-by-run) | `Trial.suggest_float` | none found | none found | `Trial::suggest_param` | `TrialCtx::suggest_f64` |
 | Successive halving / Hyperband | `SuccessiveHalvingPruner`, `HyperbandPruner` | `AsynchronousSuccessiveHalving` | `smac.intensifier.hyperband` | `pruner/successive_halving.rs` | `AshaPruner`, `HyperbandPruner` |
 | Pause, resume and fork a running trial | none found | `PopulationBasedTraining` | none found | none found | `Pbt`, `FreezeThaw` |
 | DEHB | none found | none found in the package (named in its docs) | none found | none found | `Dehb` |
@@ -52,6 +59,7 @@ a different purpose.
 | Hyperparameter importance | `PedAnovaImportanceEvaluator` | none found | none found | `optimizer::fanova` | `param_importances` |
 | Multi-objective optimisation | `NSGAIISampler` | `optimizer/schedulers/multiobjective` | `smac.multi_objective` | `multi_objective.rs` | `Nsga2` |
 | Tuning inside a single training run | none found | none found | none found | none found | `OnlineTuner` |
+| Declared bounds that grow during the study | none found | none found | none found | none found | `Open`, `suggest_open_f64` |
 | Core builds for a browser target | none found | none found | none found | none found | `wasm32-unknown-unknown`, gated on every change |
 
 Some rows have exactly one filled cell. That is not a claim of superiority — it
@@ -90,9 +98,12 @@ Attribution, since the table above does not carry it:
 - **Ray Tune** supplies the idea that a scheduler and a searcher are different
   objects, and that a scheduler may pause, resume and mutate a trial rather than
   only stopping it.
-- **SMAC3** supplies, through ConfigSpace, the model for atune's schema-level
-  conditionals: a conditional search space as a serialisable object rather than
-  as control flow inside the objective.
+- **SMAC3** supplies, through ConfigSpace, the model of the search space as a
+  serialisable object separate from the objective — which is how atune's
+  `SpaceSchema` and TOML `[space]` overlay are shaped. ConfigSpace's schema-level
+  *conditionals* were read and deliberately not adopted: atune keeps conditional
+  structure as control flow inside a define-by-run objective
+  ([search spaces](../concepts/search-spaces.md) states the trade).
 - **Syne Tune** was the scheduler reading list: the breadth of its zoo is what
   told atune which schedulers were worth implementing.
 - **`optimizer`** is the Rust framework atune's seams were designed against, and

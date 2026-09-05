@@ -30,10 +30,124 @@ use crate::storage::{
     OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPhase, ReplacementSpec,
     Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
 };
+use crate::study::runtime::LeaseGuard;
 use crate::study::{Direction, StudyConfig};
+use crate::telemetry::{ActiveTrialLeaseGauge, METRICS_TARGET, OperationId};
 use crate::trial::{TrialState, TrialTemplate};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Default)]
+struct CapturedMetric {
+    metric: String,
+    outcome: String,
+    value: Option<u64>,
+}
+
+impl tracing::field::Visit for CapturedMetric {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "value" {
+            self.value = format!("{value:?}").parse().ok();
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "metric" => self.metric = value.to_owned(),
+            "outcome" => self.outcome = value.to_owned(),
+            _ => {}
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "value" {
+            self.value = Some(value);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MetricCapture {
+    events: Arc<Mutex<Vec<CapturedMetric>>>,
+}
+
+impl tracing::Subscriber for MetricCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == METRICS_TARGET
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut captured = CapturedMetric::default();
+        event.record(&mut captured);
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(captured);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn capture_metrics(f: impl FnOnce()) -> Vec<CapturedMetric> {
+    open_global_metrics_gate();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(
+        MetricCapture {
+            events: Arc::clone(&events),
+        },
+        f,
+    );
+    Arc::try_unwrap(events)
+        .expect("metric capture has no outstanding subscribers")
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Opens tracing's process-global interest gate before a scoped capture runs.
+///
+/// `tracing` caches a callsite's interest from the global dispatcher; a scoped
+/// subscriber alone is not enough when another test first touched the metric
+/// callsite under `NoSubscriber`.
+fn open_global_metrics_gate() {
+    #[derive(Debug)]
+    struct Permissive;
+
+    impl tracing::Subscriber for Permissive {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    static OPEN: std::sync::Once = std::sync::Once::new();
+    OPEN.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Permissive);
+    });
+}
 
 // =========================================================================
 // a self-cleaning temp directory
@@ -118,7 +232,7 @@ fn conformance_root() -> &'static Path {
 /// ignored, because a tidy-up must never be able to fail a test.
 fn sweep_stale_conformance_dirs() {
     /// Older than this and no run can still be using it.
-    const STALE: std::time::Duration = std::time::Duration::from_secs(600);
+    const STALE: std::time::Duration = std::time::Duration::from_mins(10);
 
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
@@ -640,7 +754,7 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
             OutboxPhase::Initial
         );
 
-        let sampler = StateBlob::new("sampler", 2, serde_json::json!({"generation": 2}));
+        let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 2}));
         assert_eq!(
             lifecycle
                 .advance_outbox(
@@ -686,7 +800,7 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
         resumed.get_state(Scope::Sampler(study)).unwrap(),
         Some(StateBlob::new(
             "sampler",
-            2,
+            1,
             serde_json::json!({"generation": 2})
         ))
     );
@@ -1164,8 +1278,9 @@ fn a_snapshot_from_a_different_journal_is_ignored() {
 
 #[test]
 fn os_durability_still_replays_after_a_clean_drop() {
-    // `Durability::Os` skips the per-record fsync; a clean drop (no machine
-    // crash) still leaves every record readable.
+    // `Durability::Os` still syncs each complete staged image so a clean drop
+    // (no machine crash) leaves every record readable; it only leaves the
+    // containing-directory metadata to filesystem policy.
     let dir = temp_dir("os-durability");
     let path = dir.join("study.jsonl");
     let trial = {
@@ -1479,7 +1594,14 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
 
     let lock_path = dir.join("study.jsonl.lock");
     let mut old = FileLock::acquire(&lock_path, WorkerId::new(1), &old_clock, 10, 50).unwrap();
-    let mut log = Log::open(&path, WorkerId::new(1), clock.now_millis(), &old).unwrap();
+    let mut log = Log::open(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &old,
+        Durability::Record,
+    )
+    .unwrap();
     let mut old_state = super::state::JournalState::default();
     log.catch_up(&mut old_state).unwrap();
     let record = OpRecord {
@@ -1510,8 +1632,14 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
         op: record.op.clone(),
         ..record.clone()
     };
-    let mut successor_log =
-        Log::open(&path, WorkerId::new(2), clock.now_millis(), &successor).unwrap();
+    let mut successor_log = Log::open(
+        &path,
+        WorkerId::new(2),
+        clock.now_millis(),
+        &successor,
+        Durability::Record,
+    )
+    .unwrap();
     let mut successor_state = super::state::JournalState::default();
     successor_log.catch_up(&mut successor_state).unwrap();
     successor_log
@@ -1682,6 +1810,641 @@ fn a_lock_that_cannot_be_taken_times_out_cleanly() {
     // Remove it and the backend recovers.
     std::fs::remove_file(&lock_path).unwrap();
     assert_eq!(storage.create_trial(study, None).unwrap().number.get(), 0);
+}
+
+#[test]
+fn staged_bytes_and_canonical_size_match_each_fixed_image() {
+    let dir = temp_dir("telemetry-shape");
+    let path = dir.join("study.jsonl");
+    let events = capture_metrics(|| {
+        let storage =
+            JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None))
+                .unwrap();
+        let study = storage.create_study(StudyConfig::new("telemetry")).unwrap();
+        storage.create_trial(study, None).unwrap();
+    });
+
+    let staged: Vec<u64> = events
+        .iter()
+        .filter(|event| event.metric == "journal_bytes_staged")
+        .map(|event| event.value.expect("staged bytes are numeric"))
+        .collect();
+    let canonical: Vec<u64> = events
+        .iter()
+        .filter(|event| event.metric == "journal_canonical_size")
+        .map(|event| event.value.expect("canonical size is numeric"))
+        .collect();
+    assert_eq!(
+        staged.len(),
+        3,
+        "header and two fixed mutations stage once each"
+    );
+    assert_eq!(canonical.len(), staged.len());
+    assert_eq!(staged, canonical, "each complete image becomes canonical");
+    assert!(staged.windows(2).all(|sizes| sizes[1] > sizes[0]));
+    assert_eq!(
+        staged.last().copied(),
+        Some(std::fs::metadata(&path).unwrap().len())
+    );
+}
+
+#[test]
+fn canonical_size_failure_after_publish_is_a_failed_metric() {
+    let dir = temp_dir("canonical-size-failure");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(4_000));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let storage = JournalStorage::with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(1))
+            .clock(Arc::clone(&clock_dyn))
+            .snapshot_every(None),
+    )
+    .unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("canonical-size-failure"))
+        .unwrap();
+    let lock =
+        FileLock::acquire(storage.lock_path(), WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+    let mut log = Log::open(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &lock,
+        Durability::Record,
+    )
+    .unwrap();
+    let mut state = super::state::JournalState::default();
+    log.catch_up(&mut state).unwrap();
+    let record = OpRecord {
+        seq: log.ops() + 1,
+        worker: WorkerId::new(1),
+        at_millis: clock.now_millis(),
+        op: Op::CreateTrial {
+            study,
+            trial: TrialId::new(0),
+            number: TrialNumber::new(0),
+            template: None,
+        },
+    };
+    log.stage_append(&record, Durability::Record, &lock)
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let events = capture_metrics(|| {
+        let error = log.publish_append_with_size(&lock, |_| {
+            Err(crate::error::Error::Storage(
+                "injected canonical-size lookup failure".into(),
+            ))
+        });
+        assert!(
+            error.is_ok(),
+            "a post-publish observer failure is not a write failure"
+        );
+    });
+
+    let after = std::fs::read(&path).unwrap();
+    assert_ne!(after, before, "publication happened before size lookup");
+    let canonical: Vec<&CapturedMetric> = events
+        .iter()
+        .filter(|event| event.metric == "journal_canonical_size")
+        .collect();
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(canonical[0].outcome, "failed");
+    assert_eq!(canonical[0].value, Some(0));
+}
+
+#[test]
+fn fresh_log_header_honors_the_selected_durability() {
+    fn open_empty(durability: Durability, suffix: &str) -> usize {
+        let dir = temp_dir(suffix);
+        let path = dir.join("study.jsonl");
+        let clock = Arc::new(ManualClock::new(4_250));
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let lock = FileLock::acquire(
+            &dir.join("study.jsonl.lock"),
+            WorkerId::new(1),
+            &clock_dyn,
+            10,
+            50,
+        )
+        .unwrap();
+        let _ = super::durable_dir::take_test_sync_count();
+        let _log = Log::open(
+            &path,
+            WorkerId::new(1),
+            clock.now_millis(),
+            &lock,
+            durability,
+        )
+        .unwrap();
+        super::durable_dir::take_test_sync_count()
+    }
+
+    assert_eq!(
+        open_empty(Durability::Os, "header-os-durability"),
+        0,
+        "Os must not request a containing-directory sync for the fresh header"
+    );
+    assert_eq!(
+        open_empty(Durability::Record, "header-record-durability"),
+        1,
+        "Record must request one containing-directory sync for the fresh header"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the refresh contract test covers both recoverable and committed-unknown paths"
+)]
+fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
+    let dir = temp_dir("refresh-after-publish");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(4_500));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let storage = JournalStorage::with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(1))
+            .clock(Arc::clone(&clock_dyn))
+            .snapshot_every(None),
+    )
+    .unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("refresh-after-publish"))
+        .unwrap();
+    let lock =
+        FileLock::acquire(storage.lock_path(), WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+    let mut log = Log::open(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &lock,
+        Durability::Record,
+    )
+    .unwrap();
+    let mut state = super::state::JournalState::default();
+    log.catch_up(&mut state).unwrap();
+
+    let record = OpRecord {
+        seq: log.ops() + 1,
+        worker: WorkerId::new(1),
+        at_millis: clock.now_millis(),
+        op: Op::CreateTrial {
+            study,
+            trial: TrialId::new(0),
+            number: TrialNumber::new(0),
+            template: None,
+        },
+    };
+    log.stage_append(&record, Durability::Record, &lock)
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let events = capture_metrics(|| {
+        let result = log.publish_append_with_refresh_and_size(
+            &lock,
+            |_| {
+                Err(crate::error::Error::Storage(
+                    "injected first refresh failure".into(),
+                ))
+            },
+            Log::reconcile,
+            Log::len,
+        );
+        assert!(
+            result.is_ok(),
+            "a successful reconciliation keeps a committed publication successful"
+        );
+    });
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    let canonical: Vec<&CapturedMetric> = events
+        .iter()
+        .filter(|event| event.metric == "journal_canonical_size")
+        .collect();
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(canonical[0].outcome, "ok");
+    assert_eq!(
+        canonical[0].value,
+        Some(std::fs::metadata(&path).unwrap().len())
+    );
+
+    // A FileLock owns one generation-bound append ticket. The first publish
+    // consumed it, so the next append must acquire a fresh lease/ticket just
+    // like the production mutation path does.
+    drop(lock);
+    let lock =
+        FileLock::acquire(storage.lock_path(), WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+
+    // Reconcile the first committed record so the next staged prefix is
+    // complete, then inject an unrecoverable local refresh. The publication
+    // must be reported as committed-but-unknown, not as an ordinary retryable
+    // write failure, and the size observer must not claim a size it did not
+    // obtain.
+    log.catch_up(&mut state).unwrap();
+    let second = OpRecord {
+        seq: log.ops() + 1,
+        worker: WorkerId::new(1),
+        at_millis: clock.now_millis(),
+        op: Op::CreateTrial {
+            study,
+            trial: TrialId::new(1),
+            number: TrialNumber::new(1),
+            template: None,
+        },
+    };
+    log.stage_append(&second, Durability::Record, &lock)
+        .unwrap();
+    let before_unknown = std::fs::read(&path).unwrap();
+    let events = capture_metrics(|| {
+        let error = log.publish_append_with_refresh_and_size(
+            &lock,
+            |_| {
+                Err(crate::error::Error::Storage(
+                    "injected refresh failure".into(),
+                ))
+            },
+            |_| {
+                Err(crate::error::Error::Storage(
+                    "injected reconciliation failure".into(),
+                ))
+            },
+            |_| panic!("size observer must not run for an unknown view"),
+        );
+        let error = error.expect_err("unreconciled post-commit refresh must be explicit");
+        let message = error.to_string();
+        assert!(message.contains("publication committed"), "{message}");
+        assert!(message.contains("reopen before retrying"), "{message}");
+    });
+    assert_ne!(std::fs::read(&path).unwrap(), before_unknown);
+    let canonical: Vec<&CapturedMetric> = events
+        .iter()
+        .filter(|event| event.metric == "journal_canonical_size")
+        .collect();
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(canonical[0].outcome, "failed");
+    assert_eq!(canonical[0].value, Some(0));
+
+    // The documented recovery is to reopen/replay before retrying. It sees
+    // exactly the two committed records, so retrying is not needed and cannot
+    // duplicate the second publication.
+    let mut reopened = Log::open(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &lock,
+        Durability::Record,
+    )
+    .unwrap();
+    let mut reopened_state = super::state::JournalState::default();
+    reopened.catch_up(&mut reopened_state).unwrap();
+    assert_eq!(
+        reopened.ops(),
+        3,
+        "one study record plus the two committed trial records; no retry duplicate"
+    );
+}
+
+#[test]
+fn journal_lease_guard_renews_with_the_real_worker() {
+    let dir = temp_dir("journal-lease-worker");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let storage = Arc::new(
+        JournalStorage::with_options(
+            &path,
+            JournalOptions::new()
+                .worker(WorkerId::new(1))
+                .clock(Arc::clone(&clock_dyn))
+                .snapshot_every(None),
+        )
+        .unwrap(),
+    );
+    let study = storage
+        .create_study(StudyConfig::new("journal-lease-worker"))
+        .unwrap();
+    let reservation = match storage
+        .trial_lifecycle()
+        .unwrap()
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(1)))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("reservation should fit"),
+    };
+    let token = storage
+        .trial_lifecycle()
+        .unwrap()
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            clock.now_millis(),
+        ))
+        .unwrap();
+    let before = storage
+        .trial_lifecycle()
+        .unwrap()
+        .observe(token.trial_id())
+        .unwrap();
+    let storage_dyn: Arc<dyn Storage> = storage.clone();
+    let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
+    let mut guard =
+        LeaseGuard::start_with_gauge(&storage_dyn, clock_dyn, token, OperationId::NONE, gauge)
+            .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while storage
+        .trial_lifecycle()
+        .unwrap()
+        .observe(token.trial_id())
+        .unwrap()
+        .heartbeat_seq()
+        <= before.heartbeat_seq()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "diagnostic timeout: Journal lease worker did not renew"
+        );
+        std::thread::yield_now();
+    }
+    guard.stop();
+
+    let after = storage
+        .trial_lifecycle()
+        .unwrap()
+        .observe(token.trial_id())
+        .unwrap();
+    assert!(after.heartbeat_seq() > before.heartbeat_seq());
+    assert_eq!(
+        gauge.current(),
+        0,
+        "stopping the real worker releases the gauge"
+    );
+}
+
+#[test]
+fn lock_wait_metric_records_success_and_timeout() {
+    let dir = temp_dir("lock-telemetry");
+    let path = dir.join("study.jsonl");
+    let storage = JournalStorage::with_options(
+        &path,
+        JournalOptions::new()
+            .lock_timeout_millis(20)
+            .lock_grace_millis(60_000)
+            .snapshot_every(None),
+    )
+    .unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("lock-telemetry"))
+        .unwrap();
+
+    let success = capture_metrics(|| {
+        storage.create_trial(study, None).unwrap();
+    });
+    let success: Vec<&CapturedMetric> = success
+        .iter()
+        .filter(|event| event.metric == "journal_lock_wait")
+        .collect();
+    assert_eq!(success.len(), 1);
+    assert_eq!(success[0].outcome, "ok");
+    assert!(success[0].value.is_some());
+
+    let lock_path = dir.join("study.jsonl.lock");
+    plant_lock(&lock_path, 999, u64::MAX / 2);
+    let failure = capture_metrics(|| {
+        assert!(storage.create_trial(study, None).is_err());
+    });
+    let failure: Vec<&CapturedMetric> = failure
+        .iter()
+        .filter(|event| event.metric == "journal_lock_wait")
+        .collect();
+    assert_eq!(failure.len(), 1);
+    assert_eq!(
+        failure[0].outcome, "failed",
+        "terminal timeout is failed even though acquisition was contended"
+    );
+    assert!(failure[0].value.is_some());
+    std::fs::remove_file(lock_path).unwrap();
+}
+
+/// Child-process entry point for the structural journal metric proof below.
+///
+/// The normal unit-test run invokes this with no environment and it is a
+/// no-op. A parent test sets the paths, keeps the append lease held, and then
+/// runs this one test in a fresh process. The child first performs a zero-time
+/// acquisition, writes its completion marker only after that acquisition has
+/// failed, then waits for the parent to release the lease before collecting
+/// successful publication metrics.
+#[test]
+fn journal_metric_child() {
+    let Ok(journal) = std::env::var("ATUNE_JOURNAL_METRIC_PATH") else {
+        return;
+    };
+    let attempted = std::env::var("ATUNE_JOURNAL_METRIC_ATTEMPTED").unwrap();
+    let release = std::env::var("ATUNE_JOURNAL_METRIC_RELEASE").unwrap();
+    let output = std::env::var("ATUNE_JOURNAL_METRIC_OUTPUT").unwrap();
+
+    open_global_metrics_gate();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(
+        MetricCapture {
+            events: Arc::clone(&events),
+        },
+        || {
+            let contended = JournalStorage::with_options(
+                &journal,
+                JournalOptions::new()
+                    .worker(WorkerId::new(2))
+                    .snapshot_every(None)
+                    .lock_grace_millis(60_000)
+                    .lock_timeout_millis(0),
+            );
+            assert!(contended.is_err(), "parent must hold the append lease");
+            std::fs::write(&attempted, b"attempted").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !Path::new(&release).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "diagnostic timeout: parent did not release the Journal lease"
+                );
+                std::thread::yield_now();
+            }
+            let storage = JournalStorage::with_options(
+                &journal,
+                JournalOptions::new()
+                    .worker(WorkerId::new(2))
+                    .snapshot_every(None)
+                    .lock_grace_millis(60_000)
+                    .lock_timeout_millis(60_000),
+            )
+            .unwrap();
+            storage
+                .create_trial(crate::id::StudyId::new(0), None)
+                .unwrap();
+        },
+    );
+
+    let lines = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .fold(String::new(), |mut lines, event| {
+            let _ = writeln!(
+                lines,
+                "{}|{}|{}",
+                event.metric,
+                event.outcome,
+                event
+                    .value
+                    .map_or_else(|| "none".to_owned(), |value| value.to_string())
+            );
+            lines
+        });
+    std::fs::write(output, lines).unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the spawned-process proof records contention, publication, and exact event counts"
+)]
+fn spawned_journal_worker_emits_contention_and_publish_metrics() {
+    let dir = temp_dir("spawned-metric-contention");
+    let path = dir.join("study.jsonl");
+    let storage = JournalStorage::with_options(
+        &path,
+        JournalOptions::new()
+            .worker(WorkerId::new(1))
+            .snapshot_every(None),
+    )
+    .unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("spawned-metric-contention"))
+        .unwrap();
+    assert_eq!(study, crate::id::StudyId::new(0));
+    let before = std::fs::metadata(&path).unwrap().len();
+
+    let attempted = dir.join("child-attempted");
+    let release = dir.join("child-release");
+    let output = dir.join("child-metrics");
+    // Hold the lease before starting the child. Its zero-time acquisition must
+    // fail while this lease is held; the child creates `attempted` only after
+    // that result, so releasing after the marker cannot race the contention
+    // attempt. No wall-clock threshold is used.
+    let clock = Arc::new(ManualClock::new(0));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let held = FileLock::acquire(
+        storage.lock_path(),
+        WorkerId::new(99),
+        &clock_dyn,
+        60_000,
+        60_000,
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("journal_metric_child")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env("ATUNE_JOURNAL_METRIC_PATH", &path)
+        .env("ATUNE_JOURNAL_METRIC_ATTEMPTED", &attempted)
+        .env("ATUNE_JOURNAL_METRIC_RELEASE", &release)
+        .env("ATUNE_JOURNAL_METRIC_OUTPUT", &output)
+        .spawn()
+        .unwrap();
+
+    let attempted_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if attempted.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("metric child exited before contention completion: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < attempted_deadline,
+            "diagnostic timeout: Journal metric child did not report contention"
+        );
+        std::thread::yield_now();
+    }
+    drop(held);
+    std::fs::write(&release, b"release").unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "diagnostic timeout: Journal metric child did not exit"
+        );
+        std::thread::yield_now();
+    };
+    assert!(status.success(), "metric child failed: {status}");
+    let events: Vec<CapturedMetric> = std::fs::read_to_string(output)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut fields = line.split('|');
+            CapturedMetric {
+                metric: fields.next().unwrap().to_owned(),
+                outcome: fields.next().unwrap().to_owned(),
+                value: fields.next().unwrap().parse().ok(),
+            }
+        })
+        .collect();
+
+    let locks: Vec<&CapturedMetric> = events
+        .iter()
+        .filter(|event| event.metric == "journal_lock_wait")
+        .collect();
+    let staged: Vec<&CapturedMetric> = events
+        .iter()
+        .filter(|event| event.metric == "journal_bytes_staged")
+        .collect();
+    let canonical: Vec<&CapturedMetric> = events
+        .iter()
+        .filter(|event| event.metric == "journal_canonical_size")
+        .collect();
+
+    // The zero-time acquisition failed while the parent lease was held. The
+    // later open and mutation each succeed. Exact event counts plus the
+    // completion/release markers establish contention without timing
+    // thresholds.
+    assert_eq!(
+        locks.len(),
+        3,
+        "child contention, open, and mutation acquire"
+    );
+    assert_eq!(
+        locks[0].outcome, "failed",
+        "the child timed out while contended; it did not acquire the lock"
+    );
+    assert!(locks[1..].iter().all(|event| event.outcome == "ok"));
+    assert_eq!(
+        staged.len(),
+        1,
+        "one child mutation stages one complete image"
+    );
+    assert_eq!(canonical.len(), 1, "one child mutation publishes one image");
+    assert!(staged[0].value.is_some());
+    assert!(canonical[0].value.is_some());
+    assert!(
+        staged[0].value.unwrap() > before,
+        "staged image grows beyond the pre-child canonical image"
+    );
+    assert!(
+        canonical[0].value.unwrap() > before,
+        "canonical-size event proves the published image grew"
+    );
+    assert_eq!(
+        canonical[0].value,
+        Some(std::fs::metadata(&path).unwrap().len()),
+        "canonical-size event matches the published file"
+    );
 }
 
 #[test]

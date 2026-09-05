@@ -39,6 +39,7 @@ Usage: atune <COMMAND>
 - `atune report` — Write a study as a self-contained static HTML report
 - `atune importance` — Rank a study's parameters by PED-ANOVA importance
 - `atune serve` — Serve a study over TCP so remote workers can share it (`RemoteStorage`)
+- `atune doctor` — Read a study and report findings that likely cost you budget
 
 **Options**
 
@@ -59,11 +60,15 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
 
     The first element is the program; the rest are its arguments, in which `{param}` is replaced by that parameter's sampled value.
 
+    `atune run` executes the program directly; it is not a sandbox. Treat an untrusted objective/program as untrusted code and provide an OS/container sandbox with least privilege; atune does not enforce this.
+
     Required.
 
 **Options**
 
-- `--study <PATH>` — The journal file the study lives in (created if it does not exist)
+- `--study <PATH>` — The journal file the study lives in (created if it does not exist).
+
+    Journal files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
 
     Required.
 - `--trials <N>` — How many trials to run in total (counts the trials already in the study)
@@ -147,7 +152,9 @@ Usage: atune ask [OPTIONS] <NAME> <SPEC>
 
 **Options**
 
-- `--study <PATH>` — The journal file (defaults to `$ATUNE_JOURNAL`)
+- `--study <PATH>` — The journal file (defaults to `$ATUNE_JOURNAL`).
+
+    Journal files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
 - `--seed <SEED>` — The study seed — only used when the study is first created
 
     Default: `0`.
@@ -181,8 +188,10 @@ Usage: atune tell [OPTIONS] <VALUE>...
 
 **Options**
 
-- `--study <PATH>` — The journal file (defaults to `$ATUNE_JOURNAL`)
-- `-h, --help` — Print help
+- `--study <PATH>` — The journal file (defaults to `$ATUNE_JOURNAL`).
+
+    Journal files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
+- `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune best`
 
@@ -194,7 +203,11 @@ Usage: atune best [OPTIONS] --study <PATH>
 
 **Options**
 
-- `--study <PATH>` — The journal file the study lives in
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
 
     Required.
 - `--format <FORMAT>` — How to render the output
@@ -217,7 +230,11 @@ Usage: atune trials [OPTIONS] --study <PATH>
 
 **Options**
 
-- `--study <PATH>` — The journal file the study lives in
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
 
     Required.
 - `--format <FORMAT>` — How to render the output
@@ -240,15 +257,21 @@ Usage: atune export [OPTIONS] --study <PATH>
 
 **Options**
 
-- `--study <PATH>` — The atune journal file to read
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
 
     Required.
 - `--optuna <PATH>` — Write the Optuna journal to this path (omit, or `-`, for stdout).
 
     `--optuna PATH` selects Optuna's journal-file format and names the output. With neither `--optuna` nor `--optuna-rdb`, the journal goes to stdout; if only `--optuna-rdb` is given, nothing goes to stdout.
+
+    Export output is plaintext study data. Require restrictive file permissions, an encrypted volume, and protected backups.
 - `--optuna-rdb <PATH>` — Also write an Optuna **RDB-sqlite** database to this path.
 
-    Optuna's relational on-disk form: `optuna-dashboard sqlite:///<PATH>` or `optuna.load_study(storage="sqlite:///<PATH>")` opens it. An existing file at `PATH` is replaced. May be combined with `--optuna` (each names its own output). Unlike `--optuna`, it has no stdout form — a database needs a path.
+    Optuna's relational on-disk form: `optuna-dashboard sqlite:///<PATH>` or `optuna.load_study(storage="sqlite:///<PATH>")` opens it. An existing file at `PATH` is replaced. May be combined with `--optuna` (each names its own output). Unlike `--optuna`, it has no stdout form — a database needs a path. The `SQLite` output is plaintext study data; require restrictive file permissions, an encrypted volume, and protected backups.
 - `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune import`
@@ -267,10 +290,12 @@ Usage: atune import --storage <SPEC> <INPUT>
 
 **Options**
 
-- `--storage <SPEC>` — The destination storage, as a spec: `:memory:`, a `*.atj` journal, or a `*.db`/`*.sqlite` database
+- `--storage <SPEC>` — The destination storage, as a spec: `:memory:`, a `*.atj` journal, or a `*.db`/`*.sqlite`/`*.sqlite3` database.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
 
     Required.
-- `-h, --help` — Print help
+- `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune top`
 
@@ -282,13 +307,17 @@ Usage: atune top [OPTIONS] --study <PATH>
 
 **Options**
 
-- `--study <PATH>` — The journal file the study lives in
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
 
     Required.
 - `--interval <MS>` — How often to re-read the study, in milliseconds (floored at 100)
 
     Default: `1000`.
-- `-h, --help` — Print help
+- `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune report`
 
@@ -300,11 +329,17 @@ Usage: atune report [OPTIONS] --study <PATH>
 
 **Options**
 
-- `--study <PATH>` — The journal file the study lives in
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
 
     Required.
-- `--out <PATH>` — Write the HTML report to this path (omit for standard output)
-- `-h, --help` — Print help
+- `--out <PATH>` — Write the HTML report to this path (omit for standard output).
+
+    Report output is plaintext study data. Require restrictive file permissions, an encrypted volume, and protected backups.
+- `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune importance`
 
@@ -316,14 +351,18 @@ Usage: atune importance [OPTIONS] --study <PATH>
 
 **Options**
 
-- `--study <PATH>` — The journal file the study lives in
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
 
     Required.
 - `--objective <OBJECTIVE>` — Which objective to assess, for a multi-objective study (`0` = the first)
 
     Default: `0`.
 - `--raw` — Print the raw (un-normalized) PED-ANOVA values instead of the sum-to-one normalized importances
-- `-h, --help` — Print help
+- `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune serve`
 
@@ -335,17 +374,57 @@ Usage: atune serve [OPTIONS] --storage <SPEC>
 
 **Options**
 
-- `--storage <SPEC>` — The backing storage to serve, as a spec: `:memory:`, a `*.atj` journal, or a `*.db`/`*.sqlite` database. Created if it does not exist
+- `--storage <SPEC>` — The backing storage to serve, as a spec: `:memory:`, a `*.atj` journal, or a `*.db`/`*.sqlite`/`*.sqlite3` database. Created if it does not exist.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
 
     Required.
 - `--bind <ADDR>` — The address to bind. Defaults to `127.0.0.1:7878` (loopback only).
 
-    A non-loopback address (`0.0.0.0:PORT`, a tailscale/LAN IP) EXPOSES the store with NO authentication and NO encryption: anyone who can reach the address can read and modify every study in it. Only bind non-loopback on a network that supplies the transport identity atune deliberately does not — tailscale, a VPN, or a private LAN. See [resuming and scaling a study](../howto/resume-and-scale.md).
+    A non-loopback address (`0.0.0.0:PORT`, a VPN IP) exposes the store with no authentication and no TLS: anyone who can reach the address can read and modify every study in it. Use loopback, or a private VPN with host firewall and cloud/network ACL controls; put an mTLS proxy in front when client identity is required. A private LAN alone is not an identity boundary. See [resuming and scaling a study](../howto/resume-and-scale.md).
 - `--max-connections <N>` — How many workers may be connected at the same time.
 
     Each connection costs one thread on the server, so this is the bound on what a crowd of workers — or a stuck one that never disconnects — can make the process hold. A worker that arrives when the limit is already reached is refused immediately with an error naming the limit, rather than queued or left waiting, and may retry once another disconnects.
 
     Default: `128`.
+- `-h, --help` — Print help (see a summary with '-h')
+
+## `atune doctor`
+
+Read a study and report findings that likely cost you budget
+
+```console
+Usage: atune doctor [OPTIONS] --study <PATH>
+```
+
+**Options**
+
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups.
+
+    Required.
+- `--format <FORMAT>` — How to render the output
+
+    Default: `text`.
+
+    One of:
+
+    - `text` — A compact human-readable table
+    - `json` — Machine-readable JSON
+- `--sampler <SAMPLER>` — The sampler the study is actually configured with, if known.
+
+    A study's journal never records which sampler produced it — a sampler is a runtime object a caller injects, not study-recorded data — so this cannot be inferred from `--study` alone. Passing it enables the two findings that compare against it (a sampler that no longer fits the study, and too few trials for the configured sampler's model); without it — or for a study created with a sampler this flag cannot name (`Dehb`, `Carbs`, or a third-party one) — those two findings are silently skipped rather than guessed.
+
+    One of:
+
+    - `random` — Uniform independent draws
+    - `tpe` — Tree-structured Parzen estimator
+    - `qmc` — Low-discrepancy Sobol coverage
+    - `grid` — Every point of a finite space, once each
+    - `nsga2` — Multi-objective NSGA-II
 - `-h, --help` — Print help (see a summary with '-h')
 
 <!-- End auto-generated cli -->

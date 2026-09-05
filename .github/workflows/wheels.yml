@@ -6,16 +6,14 @@ name: Wheels
 # so it runs on demand and on a published release.
 #
 # The primary artifact is a single **abi3-py310** wheel per platform: one
-# wheel covers CPython >= 3.10 because `pyo3`'s `abi3-py310` feature links only
-# the stable ABI. The manifest keeps `extension-module` off by default (so the
-# gate can link libpython for the embedded tests); maturin turns it on through
-# `[tool.maturin] features` in `crates/atune_py/pyproject.toml`.
+# wheel covers GIL-enabled CPython >= 3.10 because `pyo3`'s `abi3-py310` feature
+# links only the stable ABI. The manifest keeps `extension-module` off by
+# default (so the gate can link libpython for the embedded tests); maturin turns
+# it on through `[tool.maturin] features` in `crates/atune_py/pyproject.toml`.
 #
-# A second, forward-looking job builds a free-threaded **cp314t** wheel: abi3
-# does not cover free-threaded builds (planning-pass
-# amendment), so that wheel is version-specific and non-abi3. It is
-# `continue-on-error` until the free-threaded toolchain settles and PEP 803
-# `abi3t` can replace it — tracked, not yet a release blocker.
+# Free-threaded CPython is intentionally absent. The abi3-py310 wheel is the
+# supported release artifact; a version-specific free-threaded build needs a
+# separate native install proof before it can enter a release matrix.
 
 on:
   workflow_dispatch:
@@ -26,14 +24,20 @@ permissions:
   contents: read
 
 env:
+  LC_ALL: C
   MANIFEST: crates/atune_py/Cargo.toml
+  RUST_VERSION: "1.98.0"
+  MATURIN_VERSION: "1.15.0"
+  PIP_VERSION: "25.3"
+  PYTHON_VERSION: "3.10.12"
+  ARTIFACT_RETENTION_DAYS: "30"
 
 jobs:
   # -------------------------------------------------------------------------
   # The real deliverable: one abi3-py310 wheel per platform + arch.
   # -------------------------------------------------------------------------
   abi3-wheels:
-    name: abi3 wheel (${{ matrix.platform.os }} ${{ matrix.platform.target }})
+    name: abi3 wheel (${{ matrix.platform.os }} ${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.runner }}
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
@@ -43,34 +47,170 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - { runner: ubuntu-latest,  os: linux,   target: x86_64,  manylinux: auto }
-          - { runner: ubuntu-latest,  os: linux,   target: aarch64, manylinux: auto }
-          - { runner: macos-13,       os: macos,   target: x86_64,  manylinux: "" }
-          - { runner: macos-14,       os: macos,   target: aarch64, manylinux: "" }
-          - { runner: windows-latest, os: windows, target: x64,     manylinux: "" }
+          # ARM rows run on native hosted ARM runners so the install/import
+          # smoke is an executable test, not only a cross-built archive check.
+          - { runner: ubuntu-latest,   os: linux,   arch: x86_64, target: x86_64-unknown-linux-gnu,   manylinux: "2_17", python: "3.10.12" }
+          - { runner: ubuntu-24.04-arm, os: linux,   arch: aarch64, target: aarch64-unknown-linux-gnu,   manylinux: "2_17", python: "3.10.12" }
+          - { runner: macos-15-intel,  os: macos,   arch: x86_64, target: x86_64-apple-darwin,         manylinux: "",   python: "3.10.12" }
+          # setup-python has no 3.10.12 macOS arm64 asset; 3.10.11 is the
+          # oldest exact arm64 build and still exercises the abi3-py310 floor.
+          - { runner: macos-14,        os: macos,   arch: aarch64, target: aarch64-apple-darwin,         manylinux: "",   python: "3.10.11" }
+          # The final CPython 3.10 Windows installer is likewise 3.10.11.
+          - { runner: windows-latest,  os: windows, arch: x64,     target: x86_64-pc-windows-msvc,       manylinux: "",   python: "3.10.11" }
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.platform.python }}
 
       - name: Build abi3 wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: build
+          maturin-version: v${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_VERSION }}
           # `--release` for the artifact; `--manifest-path` because the crate is
           # not at the repo root. The abi3 feature comes from the crate manifest.
-          args: --release --out dist --manifest-path ${{ env.MANIFEST }}
+          args: --release --locked --out dist --manifest-path ${{ env.MANIFEST }}
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
           sccache: "true"
 
-      - uses: actions/upload-artifact@v4
+      - name: validate the exact wheel filename and WHEEL tags
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          python - "$wheel" "${{ matrix.platform.os }}" "${{ matrix.platform.arch }}" <<'PY'
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          wheel = Path(sys.argv[1])
+          os_name = sys.argv[2]
+          arch = sys.argv[3]
+          project = Path("crates/atune_py/pyproject.toml").read_text(encoding="utf-8")
+          name = re.search(r"^name = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          version = re.search(r"^version = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          normalized_name = re.sub(r"[-_.]+", "_", name)
+          parts = wheel.name[:-4].split("-")
+          if len(parts) < 5 or parts[0] != normalized_name or parts[1] != version:
+              raise SystemExit(f"unexpected wheel identity: {wheel.name}")
+          python_tag, abi_tag, platform_tag = parts[-3:]
+          if (python_tag, abi_tag) != ("cp310", "abi3"):
+              raise SystemExit(f"wheel is not cp310-abi3: {wheel.name}")
+          platform_tokens = platform_tag.split(".")
+          if os_name == "linux":
+              expected_platform = f"manylinux_2_17_{arch}"
+              if expected_platform not in platform_tokens:
+                  raise SystemExit(f"unexpected Linux wheel platform: {wheel.name}")
+          elif os_name == "macos":
+              expected_suffix = "x86_64" if arch == "x86_64" else "arm64"
+              if not all(token.startswith("macosx_") for token in platform_tokens):
+                  raise SystemExit(f"unexpected macOS wheel platform: {wheel.name}")
+              if not all(token.endswith(expected_suffix) for token in platform_tokens):
+                  raise SystemExit(f"unexpected macOS wheel architecture: {wheel.name}")
+          elif os_name == "windows":
+              if platform_tokens != ["win_amd64"]:
+                  raise SystemExit(f"unexpected Windows wheel platform: {wheel.name}")
+          else:
+              raise SystemExit(f"unsupported wheel OS: {os_name}")
+          expected_wheel_member = f"{normalized_name}-{version}.dist-info/WHEEL"
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_members = [member for member in archive.namelist() if member.endswith(".dist-info/WHEEL")]
+              if wheel_members != [expected_wheel_member]:
+                  raise SystemExit(f"unexpected WHEEL members: {wheel_members}")
+              wheel_text = archive.read(expected_wheel_member).decode("utf-8")
+          tags = [line.removeprefix("Tag: ").strip() for line in wheel_text.splitlines() if line.startswith("Tag: ")]
+          expected_tags = {f"cp310-abi3-{token}" for token in platform_tokens}
+          if sorted(tags) != sorted(expected_tags):
+              raise SystemExit(f"WHEEL tags do not match filename: {tags} != {sorted(expected_tags)}")
+          print(f"validated {wheel.name}: {sorted(expected_tags)}")
+          PY
+
+      # Test the artifact a user receives, in a fresh environment, before it
+      # enters the release artifact set. The committed hash lock supplies the
+      # native runtime; the wheel is installed without resolving dependencies.
+      - name: install and import the wheel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          python -m venv "$RUNNER_TEMP/atune-wheel-smoke"
+          smoke_python="$RUNNER_TEMP/atune-wheel-smoke/bin/python"
+          if [ "$RUNNER_OS" = Windows ]; then
+            smoke_python="$RUNNER_TEMP/atune-wheel-smoke/Scripts/python.exe"
+          fi
+          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r .github/release/python-runtime-requirements.txt
+          "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
+          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+
+      - name: type-check the installed wheel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          typing_venv="$RUNNER_TEMP/atune-typing-venv"
+          python -m venv "$typing_venv"
+          typing_python="$typing_venv/bin/python"
+          typing_pyright="$typing_venv/bin/pyright"
+          if [ "$RUNNER_OS" = Windows ]; then
+            typing_python="$typing_venv/Scripts/python.exe"
+            typing_pyright="$typing_venv/Scripts/pyright.exe"
+          fi
+          "$typing_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r crates/atune_py/tests/typing/requirements.txt
+          "$typing_python" -m pip install --disable-pip-version-check --force-reinstall --no-deps "$wheel"
+          fixture="$(mktemp -d "$RUNNER_TEMP/atune-typing-fixture.XXXXXX")"
+          cp crates/atune_py/tests/typing/consumer.py crates/atune_py/tests/typing/mypy.ini \
+            crates/atune_py/tests/typing/pyrightconfig.json "$fixture/"
+          "$typing_python" - "$wheel" <<'PY'
+          import sys
+          import zipfile
+
+          required = {
+              "atune/__init__.pyi",
+              "atune/samplers.pyi",
+              "atune/schedulers.pyi",
+              "atune/py.typed",
+          }
+          with zipfile.ZipFile(sys.argv[1]) as wheel:
+              members = set(wheel.namelist())
+          missing = sorted(required - members)
+          if missing:
+              raise SystemExit(f"wheel missing typing members: {missing}")
+          PY
+          "$typing_python" - "$fixture/pyrightconfig.json" "$typing_venv" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          config_path = Path(sys.argv[1])
+          venv = Path(sys.argv[2])
+          config = json.loads(config_path.read_text(encoding="utf-8"))
+          config["venvPath"] = str(venv.parent)
+          config["venv"] = venv.name
+          config_path.write_text(
+              json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          (
+            cd "$fixture"
+            PYTHONPATH='' "$typing_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+            PYTHONPATH='' "$typing_python" -m mypy --config-file mypy.ini .
+            PYTHONPATH='' "$typing_pyright" --project pyrightconfig.json
+          )
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: wheel-abi3-${{ matrix.platform.os }}-${{ matrix.platform.target }}
+          name: wheel-abi3-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: dist
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # -------------------------------------------------------------------------
   # The source distribution.
@@ -83,54 +223,131 @@ jobs:
     # so it fires on a hang rather than on a slow runner.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.8.24"
+
+      - name: verify release Python lock freshness
+        run: python3 .github/release/check_python_locks.py
 
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: sdist
+          maturin-version: v${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_VERSION }}
           args: --out dist --manifest-path ${{ env.MANIFEST }}
 
-      - uses: actions/upload-artifact@v4
+      - name: install and import the source distribution
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sdist="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.tar.gz')"
+          python - "$sdist" <<'PY'
+          import re
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          archive = Path(sys.argv[1])
+          project = Path("crates/atune_py/pyproject.toml").read_text(encoding="utf-8")
+          name = re.search(r"^name = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          version = re.search(r"^version = \"([^\"]+)\"$", project, re.MULTILINE).group(1)
+          expected_name = f"{re.sub(r'[-_.]+', '_', name)}-{version}.tar.gz"
+          if archive.name != expected_name:
+              raise SystemExit(f"unexpected sdist filename: {archive.name} != {expected_name}")
+          required = {
+              "atune/__init__.py",
+              "atune/__init__.pyi",
+              "atune/samplers.pyi",
+              "atune/schedulers.pyi",
+              "atune/py.typed",
+          }
+          with tarfile.open(archive, "r:gz") as source:
+              members = set()
+              for member in source.getmembers():
+                  path = Path(member.name)
+                  if not member.isfile() or len(path.parts) <= 1:
+                      continue
+                  relative = path.relative_to(path.parts[0])
+                  if relative.parts[:1] == ("python",):
+                      relative = relative.relative_to("python")
+                  members.add(relative.as_posix())
+          missing = sorted(required - members)
+          if missing:
+              raise SystemExit(f"sdist missing typing members: {missing}")
+          print(f"validated sdist filename and typing members: {archive.name}")
+          PY
+          python -m venv "$RUNNER_TEMP/atune-sdist-smoke"
+          smoke_python="$RUNNER_TEMP/atune-sdist-smoke/bin/python"
+          smoke_pyright="$RUNNER_TEMP/atune-sdist-smoke/bin/pyright"
+          if [ "$RUNNER_OS" = Windows ]; then
+            smoke_python="$RUNNER_TEMP/atune-sdist-smoke/Scripts/python.exe"
+            smoke_pyright="$RUNNER_TEMP/atune-sdist-smoke/Scripts/pyright.exe"
+          fi
+          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r .github/release/python-runtime-requirements.txt
+          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r crates/atune_py/tests/typing/requirements.txt
+          constraints="$GITHUB_WORKSPACE/.github/release/python-build-constraints.txt"
+          compat_constraints="$GITHUB_WORKSPACE/.github/release/python-build-constraints-compat.txt"
+          builder_wheels="$RUNNER_TEMP/atune-sdist-builder-wheels"
+          mkdir -p "$builder_wheels"
+          "$smoke_python" -m pip download --disable-pip-version-check \
+            --require-hashes --only-binary=:all: --dest "$builder_wheels" \
+            -r .github/release/python-build-constraints.txt
+          pip_version="$("$smoke_python" -m pip --version)"
+          case "$pip_version" in
+            "pip $PIP_VERSION "*) ;;
+            *) echo "unexpected pip version: $pip_version"; exit 1 ;;
+          esac
+          PIP_BUILD_CONSTRAINT="$compat_constraints" PIP_CONSTRAINT="$compat_constraints" \
+          PIP_FIND_LINKS="$builder_wheels" PIP_NO_INDEX=1 "$smoke_python" -m pip install --disable-pip-version-check \
+            --no-deps "$sdist"
+          sdist_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$sdist")"
+          constraint_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$constraints")"
+          compat_constraint_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$compat_constraints")"
+          {
+            echo "sdist_filename=$(basename "$sdist")"
+            echo "sdist_sha256=$sdist_sha256"
+            echo "pip_version=$pip_version"
+            echo "PIP_BUILD_CONSTRAINT=$compat_constraints"
+            echo "PIP_CONSTRAINT=$compat_constraints"
+            echo "constraint_sha256=$constraint_sha256; compat_constraint_sha256=$compat_constraint_sha256; effect=isolated PEP 517 maturin==$MATURIN_VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          fixture="$(mktemp -d "$RUNNER_TEMP/atune-sdist-typing-fixture.XXXXXX")"
+          cp crates/atune_py/tests/typing/consumer.py crates/atune_py/tests/typing/mypy.ini \
+            crates/atune_py/tests/typing/pyrightconfig.json "$fixture/"
+          "$smoke_python" - "$fixture/pyrightconfig.json" "$RUNNER_TEMP/atune-sdist-smoke" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          config_path = Path(sys.argv[1])
+          venv = Path(sys.argv[2])
+          config = json.loads(config_path.read_text(encoding="utf-8"))
+          config["venvPath"] = str(venv.parent)
+          config["venv"] = venv.name
+          config_path.write_text(
+              json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          (
+            cd "$fixture"
+            PYTHONPATH='' "$smoke_python" -m mypy --config-file mypy.ini .
+            PYTHONPATH='' "$smoke_pyright" --project pyrightconfig.json
+          )
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdist
           path: dist
-
-  # -------------------------------------------------------------------------
-  # Forward-looking: a free-threaded cp314t wheel. abi3 cannot express a
-  # free-threaded build, so this is a version-specific wheel and requires an
-  # abi3-off build variant of the crate. Left `continue-on-error` until the
-  # toolchain settles (PEP 803 abi3t).
-  # -------------------------------------------------------------------------
-  free-threaded:
-    name: cp314t wheel (linux x86_64, forward-looking)
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    # A bound, because the default is GitHub's six hours: a hung job holds a
-    # runner and reports nothing until then. Generous against the observed cost,
-    # so it fires on a hang rather than on a slow runner.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14t"
-
-      - name: Build free-threaded wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          # `-i python3.14t` targets the free-threaded interpreter; the crate's
-          # abi3 pin must be disabled for a version-specific build once the
-          # abi3-off variant lands. Best-effort today.
-          args: --release --out dist -i python3.14t --manifest-path ${{ env.MANIFEST }}
-          target: x86_64
-          manylinux: auto
-          sccache: "true"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-cp314t-linux-x86_64
-          path: dist
-        continue-on-error: true
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}

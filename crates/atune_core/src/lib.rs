@@ -158,7 +158,9 @@ pub mod prelude {
         ReserveAndCreateRequest, ReserveOutcome, Scope, StateBlob, Storage, TerminalOutcome,
         TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
     };
-    pub use crate::study::{Budget, Direction, ResourceUnit, StudyConfig, StudyView};
+    pub use crate::study::{
+        Budget, Direction, ResourceUnit, StudyConfig, StudyReader, StudySnapshot, StudyView,
+    };
     pub use crate::trial::{
         FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
     };

@@ -75,8 +75,8 @@ points *this solver* suggested — follows from that seed.
 
 ## Not captured here
 
-Three of the translation table's five rows are above. The two that are not, and
-why neither could be:
+Three of the translation table's five rows are above. The two that are not —
+plus two whole capability classes outside the table — and why none could be:
 
 - **`CATEGORICAL`.** No kurobako *built-in* problem has a categorical domain
   without a multi-gigabyte dataset download (`nasbench`, `hpobench`), so the

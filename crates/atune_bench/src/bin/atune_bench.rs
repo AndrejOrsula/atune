@@ -16,9 +16,15 @@
 //! full-fidelity baselines on the *resource-unit* axis, because a multi-fidelity
 //! sampler compared at a matched trial count is being handed `max/min` times the
 //! compute (`atune_bench::dehb_bench`).
+//!
+//! With `ATUNE_BENCH_JSON=<path>` set, the same numbers are additionally
+//! written as a JSON artifact — final gaps per (problem, sampler) and the
+//! multi-fidelity incumbents — so a documentation page quoting them can cite a
+//! committed file instead of transcribed stdout.
 
 use atune_bench::dehb_bench::{DeKnobs, MultiFidelity, run_dehb, run_full_fidelity};
 use atune_bench::{Problem, SamplerKind, optimize};
+use serde_json::json;
 use std::process::ExitCode;
 
 /// The default number of trials per run.
@@ -132,6 +138,7 @@ fn run() -> Result<(), String> {
          curves are best-so-far (minimizing); each cell is trial:value\n"
     );
 
+    let mut single = Vec::new();
     for problem in problems() {
         println!(
             "{} (dim {}, optimum {:.6})",
@@ -163,18 +170,58 @@ fn run() -> Result<(), String> {
             };
             println!("      {:<7} final gap {gap:.4e}{verdict}", kind.label());
         }
+        single.push(json!({
+            "problem": problem.name(),
+            "dimension": problem.dimension(),
+            "optimum": problem.optimum(),
+            "final_gap": finals
+                .iter()
+                .map(|(kind, value)| (kind.label().to_owned(), json!(value - problem.optimum())))
+                .collect::<serde_json::Map<_, _>>(),
+        }));
         println!();
     }
-    multi_fidelity(seeds)
+    let multi = multi_fidelity(seeds)?;
+    write_json_artifact(budget, seeds, &single, &multi)
+}
+
+/// Writes the machine-readable half when `ATUNE_BENCH_JSON` names a path.
+///
+/// The printer's stdout stays the human surface; this file exists so a page
+/// quoting the numbers can point at a committed artifact. Absent the variable,
+/// nothing is written — the ordinary test-gate invocations stay side-effect
+/// free.
+fn write_json_artifact(
+    budget: usize,
+    seeds: u64,
+    single: &[serde_json::Value],
+    multi_fidelity: &[serde_json::Value],
+) -> Result<(), String> {
+    let Ok(path) = std::env::var("ATUNE_BENCH_JSON") else {
+        return Ok(());
+    };
+    let artifact = json!({
+        "budget": budget,
+        "seeds": seeds,
+        "unit_budget": DEFAULT_UNIT_BUDGET,
+        "single_fidelity": single,
+        "multi_fidelity": multi_fidelity,
+    });
+    let mut text = serde_json::to_string_pretty(&artifact).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(&path, text).map_err(|e| format!("writing `{path}`: {e}"))?;
+    println!("json artifact: {path}");
+    Ok(())
 }
 
 /// Prints the multi-fidelity section: DEHB against full-fidelity searchers at a
-/// matched **resource-unit** budget.
+/// matched **resource-unit** budget. Returns the same numbers as JSON rows for
+/// the optional artifact.
 ///
 /// Each line is a searcher's mean incumbent — the true value of the best
 /// configuration it evaluated at the full budget — so the numbers are comparable
 /// across searchers that spend their units very differently.
-fn multi_fidelity(seeds: u64) -> Result<(), String> {
+fn multi_fidelity(seeds: u64) -> Result<Vec<serde_json::Value>, String> {
     println!(
         "multi-fidelity — budget {DEFAULT_UNIT_BUDGET} fidelity units, mean of {seeds} seeds\n\
          quality is the true value of the best configuration evaluated at the FULL budget\n"
@@ -184,6 +231,7 @@ fn multi_fidelity(seeds: u64) -> Result<(), String> {
         ("rugged", MultiFidelity::rugged()),
         ("wide-bowl", MultiFidelity::wide_bowl()),
     ];
+    let mut sections = Vec::new();
     for (label, built) in problems {
         let problem = built.map_err(|e| e.to_string())?;
         let ladder = problem.fidelities().map_err(|e| e.to_string())?;
@@ -216,9 +264,22 @@ fn multi_fidelity(seeds: u64) -> Result<(), String> {
                 evals / n
             );
         }
+        sections.push(json!({
+            "label": label,
+            "problem": problem.name(),
+            "ladder": ladder,
+            "mean_incumbent": rows
+                .iter()
+                .map(|(name, total, _)| (name.clone(), json!(total / n)))
+                .collect::<serde_json::Map<_, _>>(),
+            "mean_evaluations": rows
+                .iter()
+                .map(|(name, _, evals)| (name.clone(), json!(evals / n)))
+                .collect::<serde_json::Map<_, _>>(),
+        }));
         println!();
     }
-    Ok(())
+    Ok(sections)
 }
 
 /// Folds one run into the per-searcher accumulator, preserving insertion order.

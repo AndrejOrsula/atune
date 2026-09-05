@@ -30,8 +30,8 @@ Generated from the `//!` documentation of `crates/atune_core/src/space/dsl.rs`, 
 ### Grammar
 
 Whitespace (ASCII or Unicode) is insignificant everywhere. Function names
-and the keywords `bool`, `log` and `step` are lower-case and
-case-sensitive.
+and the keywords `bool`, `log`, `step`, `open`, `limit`, `times`, `plus`,
+`up` and `down` are lower-case and case-sensitive.
 
 | Form | Lowers to | Notes |
 |---|---|---|
@@ -86,6 +86,42 @@ numeric kind:
   have to be invented on every round trip; the degenerate continuous range
   avoids that and still yields the constant.
 
+#### Growing declarations
+
+`parse_growing`, `parse_schema_growing` and `parse_schema_lines_growing`
+are a **parallel** set of entry points -- `parse` and its own three callers
+are untouched -- that accept everything above plus zero or more trailing
+keyword arguments declaring an `Open` growth policy. `render_growing` is
+the counterpart that renders a distribution back through them, since `Open`
+is deliberately not part of `Distribution` and `Display` cannot carry it.
+
+| Form | Adds | Notes |
+|---|---|---|
+| `<form>, open` | an `Open` with `Sides::Both` | any form above, plus a bare `open` |
+| `<form>, open=up` | an `Open` with `Sides::Up` | only the upper bound may grow |
+| `<form>, open=down` | an `Open` with `Sides::Down` | only the lower bound may grow |
+| `<form>, limit=..=<n>` | a high `Open::limit` | inclusive; `..<n>` (exclusive) is rejected |
+| `<form>, limit=<n>..` | a low `Open::limit` | inclusive; the two `limit=` forms combine |
+| `around(c, times=<n>)` | `Distribution::float_log` seed `[c/n, c*n]`, plus an `Open` | multiplicative "no idea" declaration |
+| `around(c, plus=<n>)` | `Distribution::float` seed `[c-n, c+n]`, plus an `Open` | additive "no idea" declaration |
+
+`open`, `open=up`, `open=down` and `limit=<range>` may follow **any** call
+form above (`uniform`, `loguniform`, `int`) or an `around(...)`, in any
+combination and any order, after that form's own arguments -- which is why
+`loguniform(1e-5, 1e-2, open=up, limit=..=1.0)` has four arguments where
+`parse` accepts exactly two. `around` has no closed-form meaning (there is
+no plain `Distribution` for "no idea yet"), so it is recognized only by
+`parse_growing` and always produces a policy, with or without additional
+`open`/`limit` keywords. `limit` is independently optional per side, exactly
+as `Open::limit` is; setting the same side twice keeps the later value.
+`around ... times` lowers to a logarithmic seed, which cannot be stepped
+(compare `Distribution::float_log`), so a `step=` keyword after `around`
+is rejected outright rather than silently accepted.
+
+What reaches text is **only** the seed, the sides and the limit -- `factor`
+and `max_expansions` keep their defaults in text and are reachable only from
+the `Open` builder in Rust.
+
 ### Round trip
 
 `Distribution` implements `Display`, and
@@ -97,6 +133,12 @@ that round-trips and always carry float syntax where a bare integer would
 otherwise be re-read as an `int`. Display of a *hand-built invalid*
 distribution is best-effort and is not promised to re-parse.
 
+`render_growing` extends the same guarantee to a growth policy:
+`parse_growing(&render_growing(&d, open.as_ref()))` reconstructs an equal
+`(Distribution, Option<Open>)` pair for every pair `parse_growing` can
+produce. `render_growing(&d, None)` renders identically to `d.to_string()`,
+since `Open` -- not `Distribution` -- is the only thing it adds.
+
 ### Whole spaces
 
 `parse_schema` turns an ordered sequence of `(name, spec)` pairs (a TOML
@@ -104,6 +146,13 @@ table, a map, CLI `--param` pairs) into a `SpaceSchema`, preserving
 declaration order; `parse_named` parses a single `name = spec` line; and
 `parse_schema_lines` parses a block of such lines (blank and `#`-comment
 lines are skipped).
+
+`parse_schema_growing` and `parse_schema_lines_growing` are the growing
+counterparts: each returns a `SpacePolicy` alongside the `SpaceSchema`,
+holding one `Open` per parameter whose spec carried a growth keyword. A
+spec with none contributes nothing to the policy, so the returned
+`SpacePolicy` only ever names parameters that actually declared themselves
+open.
 
 ## The `#[derive(Space)]` attributes
 

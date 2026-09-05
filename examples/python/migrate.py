@@ -491,9 +491,11 @@ def run_read_model() -> str:
 def run_storage_specs() -> str:
     """Optuna's storage URLs, and what each is answered with.
 
-    A spec is a path or an ``atune://`` address, never a SQLAlchemy URL. Both
-    refusals name the thing to do instead, because "unable to open database file:
-    sqlite:///study.db" is loud and teaches nothing.
+    Python storage specs are filesystem paths, never SQLAlchemy URLs or
+    ``atune://`` addresses. The remote locator is available through Rust and
+    the CLI only. Both SQLAlchemy refusals name the thing to do instead, because
+    "unable to open database file: sqlite:///study.db" is loud and teaches
+    nothing.
     """
     answers = {}
     for spec in ("sqlite:///study.db", "postgresql://localhost/optuna"):

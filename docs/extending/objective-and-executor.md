@@ -32,6 +32,7 @@ chosen at run time.
 | Through the context | For |
 |---|---|
 | `suggest_*` | Asking for a parameter by name and distribution — the define-by-run path. Resolved through a five-step priority chain: replay, enqueued, single-valued, the sampler's joint draw, then an independent draw. |
+| `suggest_declared`, `suggest_open_*` | The study-owned spellings: `suggest_declared` draws a parameter whose range the study already declared (no range restated at the call site), and `suggest_open_f64`/`suggest_open_int` declare a growing range in place ([open search spaces](../concepts/search-spaces.md#open-search-spaces)). On a parameter governed by an open policy, a caller-ranged `suggest_f64` is **refused** — one range, one home. |
 | `report`, `should_stop` | Publishing an intermediate value at a `step`, and receiving the scheduler's decision back — or asking for it without reporting. |
 | Seeds | The objective's own randomness, and one stream per replicate of a multi-seed fan. |
 | Checkpoints | Reading the reference a forked or resumed trial inherited, and recording one for whatever inherits from this trial. A *reference*, never bytes. |
@@ -61,9 +62,12 @@ An objective does not set a trial's state; the error it returns does.
 | a panic | failed — caught per trial, so one bad configuration cannot poison the study. Two cases cannot be caught and are documented rather than papered over: a build without the `system` feature, and a profile compiled with `panic = "abort"`. |
 
 The first two are **sentinels, not faults**: `report` returns them, and letting `?`
-propagate is the idiomatic path rather than a shortcut.
+propagate is the idiomatic path rather than a shortcut — the study listing below
+carries the `ctx.report(step, &values)?` call, applied to this curve:
 
 {{ code_block("pruning", section="objective") }}
+
+{{ code_block("pruning", section="study") }}
 
 ## The three ways to drive a trial
 

@@ -21,8 +21,9 @@
 //! be a new way to be subtly not-a-string. So the classes are created at
 //! module-init through Python's own `enum.Enum` functional API with `type=str`,
 //! which produces exactly the class above, and the extension holds a reference
-//! to each. No Python source layer is needed in the wheel: the `enum` module is
-//! in the standard library and the classes are built in process.
+//! to each. The package's Python source layer only supplies the mixed-layout
+//! import shim and generated stubs; the `enum` module is in the standard library
+//! and the classes are built in process.
 //!
 //! Two dunders are replaced after construction, because `enum.StrEnum` (which
 //! does this itself) is Python 3.11 and this wheel is `abi3-py310`:

@@ -26,6 +26,15 @@ study.optimize(objective, n_trials=100, n_jobs=8)
 print(study.best_trial.value, study.best_trial.params)
 ```
 
+## Security boundary
+
+Python objective callbacks are arbitrary operator code in the atune process.
+They run with the same OS privileges, environment, filesystem, and network
+access as the launcher; atune does not sandbox callbacks. For untrusted
+workloads, run the whole tuner in an external OS/container/VM/job sandbox with
+a dedicated unprivileged identity and explicit resource and network-egress
+limits.
+
 ## Features
 
 - **The live objective path**: `create_study`, `Study.optimize`/`ask`/`tell`,
@@ -34,7 +43,7 @@ print(study.best_trial.value, study.best_trial.params)
   released around the Rust ask/tell bookkeeping and re-taken only for each
   objective call, so `n_jobs` gives real parallel bookkeeping with objectives
   serialized on the GIL.
-- **The run loop**: `optimize(objective, n_trials=None, timeout=None, n_jobs=1, catch=(), callbacks=None)` — Optuna's signature and positional order.
+- **The run loop**: `optimize(objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None)` — Optuna's signature and positional order.
   `n_trials=None` runs until something else stops the study; `timeout` is a
   wall-clock budget in seconds meaning "start no new trial after the deadline"
   (a trial in flight always finishes); `Study.stop()` is the same request made
@@ -67,6 +76,11 @@ print(study.best_trial.value, study.best_trial.params)
   held-out-seed re-evaluation stage that exposes overfitting.
 - **Warm start**: `Study.enqueue({...})` fixes a configuration for the next
   trial, ahead of anything the sampler would have drawn.
+- **Open search spaces**: `Trial.suggest_open_float(...)` /
+  `Trial.suggest_open_int(...)` declare a bound as a guess — with the
+  `around`/`times`/`plus`/`sides`/`limit` keywords — and the range then
+  *grows during the study* whenever the best trials crowd its edge, bounded,
+  journaled, and recorded per trial.
 - **Optuna-familiar names**: four of Optuna's spellings are accepted for
   atune's, so the most common mechanical edits in a migrated script are not
   needed — `create_study(pruner=...)` for `scheduler=`, `study_name=` for
@@ -81,17 +95,21 @@ print(study.best_trial.value, study.best_trial.params)
   `str` enums, so `trial.state == "complete"` and
   `trial.state == atune.TrialState.COMPLETE` are both true and either may be
   used. `atune.__version__` is the crate version the wheel was built from.
-- **Analysis**: `Study.trials_dataframe()` (a `dict` of `numpy` arrays),
+- **Analysis**: `Study.trials_dataframe()` (a dict with NumPy arrays for numeric
+  and objective columns and Python lists for `state` and categorical columns),
   `Study.param_importance()` (PED-ANOVA, deterministic and closed-form),
   `Study.lineage()`, `FrozenTrial.intermediates`, and manual
   `tell(..., state="pruned"/"failed")`.
 
 The Rust library carries more than this — the `GpEi` and `Carbs` samplers, the
-`FreezeThaw` and `Pb2` schedulers, the Optuna journal/RDB interop and the network
-storage backend have no Python binding yet.
+`FreezeThaw` and `Pb2` schedulers, the Optuna journal/RDB interop, the network
+storage backend and the `diagnose` study doctor have no Python binding yet.
 
 `examples/python/` in the repository has `rastrigin.py`, `pruning.py`,
-`multiseed.py`, `multiobjective.py`, `pbt.py` and `resume.py`; each is run as a
-test, and each is compared against its Rust twin float for float.
+`multiseed.py`, `multiobjective.py`, `pbt.py`, `open_range.py`, `resume.py`
+and `migrate.py`; each is run as a test, and each except `migrate.py` (an
+Optuna-import walkthrough with no Rust twin) is compared against its Rust
+twin float for float — `open_range.py` with the growth trajectory inside the
+compared block.
 
 Licensed under Apache-2.0 OR MIT.

@@ -38,7 +38,13 @@ strict: true
 exclude_docs: |
   *
   !*.md
+  !assets/images/favicon.png
+  !assets/javascripts/bundle.d7400e89.min.js
+  !assets/javascripts/workers/search.2c215733.min.js
+  !assets/stylesheets/main.ec1eaa64.min.css
+  !assets/stylesheets/palette.ab4e12ef.min.css
   design/**
+  superpowers/**
   _build/**
 
 # Five of the seven below default to `info`, i.e. invisible; `nav.not_found` and
@@ -100,7 +106,7 @@ theme:
     # Pairs with `edit_uri`. A typo found by a reader should cost them one
     # click, not a bug report.
     - content.action.edit
-    # Nine top-level sections. As a sidebar they are a 39-entry
+    # Nine top-level sections. As a sidebar they are a 40-entry
     # accordion; as header tabs the sidebar only ever shows the section you are
     # in.
     - navigation.tabs
@@ -108,9 +114,9 @@ theme:
     # a page is navigation, not decoration.
     - navigation.footer
     # The generated reference pages are long by nature (`reference/cli.md` is
-    # 346 lines today) even though prose pages are capped at 200.
+    # 387 lines today) even though prose pages are capped at 200.
     - navigation.top
-    # Pairs with the above: on a 346-line reference page the sidebar's table of
+    # Pairs with the above: on a 387-line reference page the sidebar's table of
     # contents scrolls to follow the section being read, so "where am I" has an
     # answer without scrolling back.
     - toc.follow
@@ -124,7 +130,7 @@ plugins:
   - search
   # Hand-written pages contain no code, only `{{ code_block(...) }}`
   # calls. The rule is scoped to hand-written directories and the generated
-  # reference pages are exempt by construction — `reference/cli.md` carries 12
+  # reference pages are exempt by construction — `reference/cli.md` carries 13
   # literal fences and `catalog.md`, `features.md` and `journal-format.md` one
   # each, all emitted by `cargo dev` from the live API, which is a stronger
   # guarantee than an example file, not a weaker one.
@@ -170,7 +176,7 @@ plugins:
       # picks. With it they all name the copy a reader should land on.
       # The cost, measured rather than assumed: `mike` applies this by rewriting
       # `site_url` itself, so it also lands in the **sitemap** — `/atune/0.1/`
-      # will ship a `sitemap.xml` whose 39 entries all read `/atune/latest/…`,
+      # will ship a `sitemap.xml` whose 40 entries all read `/atune/latest/…`,
       # describing a different site than the one serving it. Accepted, because
       # the alternative is competing canonicals; a per-version sitemap that
       # disagrees with a per-version canonical would be worse. If this ever needs
@@ -242,6 +248,7 @@ nav:
       - howto/migrate-from-optuna.md
       - howto/optuna-interop.md
       - howto/inspect-a-study.md
+      - howto/read-a-doctor-report.md
   - Concepts:
       - concepts/study-and-trial.md
       - concepts/search-spaces.md
@@ -271,6 +278,7 @@ nav:
       - project/changelog.md
       - project/versioning-and-stability.md
       - project/contributing.md
+      - project/parity-gate.md
   - API:
       - api/python.md
       - api/rust.md

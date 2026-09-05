@@ -48,7 +48,8 @@ is visible rather than buried in a framework.
 
 A flat list of trials is the wrong shape for a PBT study — it hides the only
 structure that matters. `study.lineage()` rebuilds the tree from storage: who
-forked from whom, at what step, and with which perturbation.
+forked from whom, and — on the Rust side — with which perturbation; the Python
+view carries each node's parent, fork flag and value.
 
 PBT persists no scheduler state of its own. The tree **is** the record, which is
 also why a PBT study resumes correctly: reopen the storage and the population's
@@ -67,9 +68,14 @@ a fork measurably better than a cold trial that drew the same learning rate.
 Longer segments erase the effect, not because PBT stopped working but because
 there was nothing left to inherit.
 
-**The population must be large enough to have a top and a bottom fifth.** With
-four trials in flight, "the bottom 20%" is less than one trial and no exploit ever
-fires. Population size here is `parallelism`, not the trial budget.
+**The population must be large enough to have a top and a bottom fifth.** The
+population at a decision is every trial that has reported at that step and is
+still rankable — running and paused trials *and* finished ones alike — so it
+accumulates over the study rather than being capped by `parallelism` (the
+example runs single-threaded and still forks). What matters is that enough
+trials report at the *same* aligned steps: with only a handful having reached
+a step, "the bottom 20%" is less than one trial and no exploit fires there
+yet.
 
 ## PB2, and when to reach for it
 

@@ -1,0 +1,15 @@
+# Direct documentation-build inputs. Keep this list at four entries; the
+# generated universal lock in requirements.txt owns every transitive package
+# and distribution hash.
+
+# Versioned deploys to GitHub Pages.
+mike==2.2.0
+
+# `{{ code_block(...) }}` source extraction.
+mkdocs-macros-plugin==1.5.0
+
+# Site theme, search, and Markdown extensions.
+mkdocs-material==9.7.7
+
+# Python API reference.
+mkdocstrings[python]==1.0.6

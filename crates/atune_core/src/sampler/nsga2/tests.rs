@@ -183,7 +183,7 @@ fn polynomial_mutation_is_the_hand_computed_delta() {
     //   u = 0.5 → δ = 1 − 1^(1/21) = 0 (no perturbation at all)
     assert_eq!(polynomial_delta(0.5, eta), 0.0);
     //   u → 1   → δ → 1
-    assert!(polynomial_delta(1.0, eta) == 1.0);
+    assert_eq!(polynomial_delta(1.0, eta), 1.0);
 
     // Symmetry about u = 0.5: δ(0.5+t) = −δ(0.5−t).
     for t in [0.1_f64, 0.2, 0.45] {

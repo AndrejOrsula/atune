@@ -7,7 +7,12 @@ file, with the `atune` binary alone — no server to start, no notebook, no brow
 required.
 
 The commands are read-only. Pointing them at a study that four workers are
-currently writing to is safe and is the intended use of `atune top`.
+currently writing to is safe and is the intended use of `atune top`. Two
+findings-shaped extras ride along for free: the HTML `atune report` ends with
+a *Findings* section — the same advice `atune doctor` prints, computed
+sampler-free — and on a study with an
+[open search space](../concepts/search-spaces.md#open-search-spaces)
+`atune top` shows a bound-movement panel, one line per growth decision.
 
 The transcript below is a file in
 [`examples/cli/`](https://github.com/AndrejOrsula/atune/tree/main/examples/cli)
@@ -47,5 +52,6 @@ narrows that list to the states you care about.
 | Understand what a trial's state and number mean | [Study and trial](../concepts/study-and-trial.md) |
 | Read the study file yourself, or write your own reader | [Journal format](../reference/journal-format.md) |
 | Open the study in Optuna's dashboard | [Optuna interop](optuna-interop.md) |
+| Ask whether the study's search space itself cost you budget | [Read a doctor report](read-a-doctor-report.md) |
 | Produce a study to inspect in the first place | [Tune any program](tune-any-program.md) |
 | Read a study from Rust or Python instead of the shell | [Rust API](../api/rust.md), [Python API](../api/python.md) |

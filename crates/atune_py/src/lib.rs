@@ -18,13 +18,34 @@
 //! free-threaded `CPython` that serialization disappears with no atune change,
 //! because the Rust side already releases the GIL.
 //!
+//! # `cargo test --all-features` cannot build this crate
+//!
+//! Not a defect, and stated here rather than only on [`init_python`] because of
+//! where the failure is met. The `extension-module` feature tells pyo3 to leave
+//! every `Py*` symbol unresolved — a wheel gets them from the interpreter that
+//! loads it — and a **test binary** has no such host: it is a program, and it
+//! has to link. So `--all-features`, which turns the feature on, produces a
+//! screen of `mold: error: undefined symbol: PySet_Type` naming an object file
+//! in `target/debug/deps`, with no crate, no feature and no cause in it.
+//!
+//! `--all-features` is fine for `clippy`, `doc` and `check`, which build the
+//! test targets without linking them, and the repository gates all three that
+//! way. For tests, name the features, or pass `--exclude atune_py`.
+//!
+//! This cannot be turned into a `compile_error!` on
+//! `cfg(all(test, feature = "extension-module"))`, which was tried: `cfg(test)`
+//! is equally true for the check that works and the link that cannot, so the
+//! guard fires during `clippy --all-targets --all-features` and takes two green
+//! gates with it.
+//!
 //! # A note on `unsafe`
 //!
 //! The no-unsafe rule is relaxed for this crate from `forbid` to `deny`: the
-//! live-objective bridge needs two tiny, isolated hand-written `unsafe`
-//! operations — a lifetime erasure and one guarded pointer dereference in
-//! `ownership`, each carrying a `// SAFETY:` proof — and pyo3's own proc-macros
-//! expand to `unsafe` a crate-level `forbid` would reject.
+//! live-objective bridge needs four tiny, isolated hand-written `unsafe`
+//! operations in `ownership`: `Send`/`Sync` implementations for the parked
+//! context, one guarded pointer dereference, and one lifetime erasure. Each
+//! carries a `// SAFETY:` proof. Pyo3's own proc-macros also expand to `unsafe`
+//! a crate-level `forbid` would reject.
 
 use std::sync::Arc;
 
@@ -219,8 +240,8 @@ fn create_study(
 /// Loads the one study `storage` holds.
 ///
 /// The reopen half of the one-study-per-storage-spec model: `storage` is a spec
-/// string [`create_study`] would accept (a `*.atj` journal, a `*.db` `SQLite`
-/// file, an `atune://host:port` server), it holds exactly one study, and this
+/// string [`create_study`] would accept (a `*.atj` journal or a `*.db` `SQLite`
+/// file), it holds exactly one study, and this
 /// returns a handle over it. The trial numbering, the seed, the direction, the
 /// metric names and the multi-seed protocol all come back **out of storage**, so
 /// a resumed study cannot silently disagree with the one it continues:
@@ -460,10 +481,9 @@ fn build_seed_protocol(
 /// The dotted name the compiled module is imported under.
 ///
 /// Hard-coded rather than read from `module.name()`, because the two are not
-/// the same string. maturin builds this crate under its *pure Rust* layout, so
-/// the wheel is a package — `atune/__init__.py` (`from .atune import *`) beside
-/// `atune/atune.abi3.so` — and the extension's own `__name__` is therefore
-/// `atune.atune`, while under the embedded interpreter the tests and the
+/// the same string. Maturin's mixed-package layout puts the extension beside
+/// the Python shim at `atune/atune.abi3.so`, so the extension's own `__name__`
+/// is `atune.atune`, while under the embedded interpreter the tests and the
 /// `pystub` generator use (`append_to_inittab!`) it is plain `atune`. The name a
 /// *user* imports is `atune` in both, and that is the prefix every submodule
 /// must be registered under.
@@ -580,9 +600,9 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// Two callers, and the second is why this is `pub` rather than `#[cfg(test)]`:
 /// this crate's own embedded-Python tests, and `atune_dev`'s `pystub`
-/// generator, which reads the live module to write `atune.pyi`. Building the
-/// wheel first would push that generator out of the fast `rust.yml` gate,
-/// which is the one thing it must not need.
+/// generator, which reads the live module to write the three package stubs.
+/// Building the wheel first would push that generator out of the fast `rust.yml`
+/// gate, which is the one thing it must not need.
 ///
 /// # Linking
 ///

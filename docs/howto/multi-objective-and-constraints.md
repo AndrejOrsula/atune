@@ -27,7 +27,8 @@ random search wearing a genetic algorithm's name.
 
 `study.best_trial()` returns `None` for a multi-objective study, on purpose:
 there is no single best, and returning an arbitrary member of the front would be a
-lie the type system can prevent. Use `best_trials()`, which is the front.
+lie the type system can prevent. Use the front instead: `pareto_front()` in
+Rust, the `best_trials` property in Python.
 
 The front is what you present. Its *size* is also the first diagnostic: a front
 holding every trial in the study means your objectives do not actually conflict.

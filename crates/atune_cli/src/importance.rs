@@ -5,13 +5,15 @@
 //! two-column table most-important-first. It reads the journal **read-only** (no
 //! create, no lock, exactly as `best`/`trials`/`report`/`export` do) and is a
 //! pure function of the stored trials — the same study always prints the same
-//! ranking. The heavy lifting lives in [`atune::importance`]; this module is the
-//! CLI shell around it.
+//! ranking. Best-effort snapshot reads and pending finalizations are reported
+//! on stderr; the table itself remains unchanged. The heavy lifting lives in
+//! [`atune::importance`]; this module is the CLI shell around it.
 
 use core::fmt::Write as _;
 
 use crate::cli::ImportanceArgs;
 use crate::common::{self, CliResult};
+use crate::summary;
 
 /// Runs `atune importance`.
 ///
@@ -27,14 +29,14 @@ use crate::common::{self, CliResult};
 /// on a backend fault or an out-of-range `--objective`.
 pub(crate) fn importance(args: &ImportanceArgs) -> CliResult<()> {
     let study = common::load_study_read_only(&args.study)?;
-    let view = study.view()?;
-    let raw = atune::importance::param_importances(&view, args.objective)?;
+    let raw = atune::importance::param_importances_snapshot(study.snapshot(), args.objective)?;
     let importances = if args.raw {
         raw
     } else {
         atune::normalized(&raw)
     };
     print!("{}", importance_table(&importances, args.raw));
+    summary::emit_observer_status(study.consistency(), study.pending_finalizations());
     Ok(())
 }
 

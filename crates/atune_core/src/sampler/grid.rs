@@ -250,6 +250,13 @@ impl Grid {
 }
 
 impl super::Sampler for Grid {
+    /// `true`: the grid is an enumeration of the space snapshotted in
+    /// [`Grid::new`], so a bound that grows mid-study would change the
+    /// grid's cardinality underneath the trial-number-to-point mapping
+    fn snapshots_space(&self) -> bool {
+        true
+    }
+
     /// The space the grid was constructed with.
     ///
     /// Deliberately **not** the study's declared space: a `Grid` enumerates

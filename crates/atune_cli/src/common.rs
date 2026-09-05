@@ -8,9 +8,9 @@
 use atune::error::Error as AtuneError;
 use atune::id::{StudyId, TrialId, WorkerId};
 use atune::sampler::{Grid, Qmc, Random, Sampler, Tpe};
-use atune::space::{Distribution, ParamValue, SpaceSchema, dsl};
-use atune::storage::JournalStorage;
-use atune::study::{Direction, Study, StudyLoadOutcome, StudyLocator};
+use atune::space::{Distribution, ParamValue, SpacePolicy, SpaceSchema, dsl};
+use atune::storage::{JournalStorage, Storage};
+use atune::study::{Direction, StudyLoadOutcome, StudyLocator, StudyReader};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,6 +64,10 @@ pub(crate) type CliResult<T> = Result<T, CliError>;
 
 /// Opens (creating if absent) the journal at `path`.
 ///
+/// Local Journal and `SQLite` files are plaintext; require restrictive file
+/// permissions, an encrypted volume, and protected backups (encrypted when
+/// transferred).
+///
 /// # Errors
 ///
 /// [`CliError::Atune`] if the file cannot be created or read or is not a
@@ -72,98 +76,52 @@ pub(crate) fn open_journal(path: &Path) -> CliResult<Arc<JournalStorage>> {
     Ok(Arc::new(JournalStorage::open(path)?))
 }
 
-/// Opens the journal at `path` **read-only**, for a pure query (`best`, `trials`).
-///
-/// It neither creates the file nor takes the append lock, so a mistyped path
-/// leaves nothing behind and a study in a read-only directory is still readable.
-/// The caller should check existence first for a friendly "no study yet" message
-/// (the `report` module's `load_study` does exactly this).
-///
-/// # Errors
-///
-/// [`CliError::Atune`] if the file cannot be read or is not a journal.
-pub(crate) fn open_journal_read_only(path: &Path) -> CliResult<Arc<JournalStorage>> {
-    match JournalStorage::open_read_only(path) {
-        Ok(storage) => Ok(Arc::new(storage)),
-        // The read/porcelain commands open a journal file directly; `import` and
-        // `serve` are the multi-backend commands (`.db`/`atune://` via
-        // `open_storage`). If a journal open fails on what is plainly a
-        // different backend, say so instead of misdiagnosing a valid SQLite
-        // database as a corrupt journal.
-        Err(err) => Err(non_journal_read_target(path).unwrap_or_else(|| CliError::Atune(err))),
-    }
-}
-
-/// A friendly usage error when a read command is pointed at a study that is not
-/// a journal file — a `SQLite` database or an `atune://` remote spec — which
-/// these commands cannot open (they read `*.atj` journals only).
-fn non_journal_read_target(path: &Path) -> Option<CliError> {
-    let shown = path.display().to_string();
-    let ext_is_sqlite = path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "db" | "sqlite" | "sqlite3"
-            )
-        });
-    let is_sqlite = ext_is_sqlite || file_has_sqlite_magic(path);
-    if shown.starts_with("atune://") {
-        return Some(CliError::usage(format!(
-            "`{shown}` is a remote (`atune://`) study, which the read commands cannot open — \
-             they read a local journal file (`*.atj`). Use the `RemoteStorage` library API for \
-             remote reads."
-        )));
-    }
-    if is_sqlite {
-        return Some(CliError::usage(format!(
-            "`{shown}` is a SQLite database, which the read commands cannot open — they read a \
-             journal file (`*.atj`). `atune import`/`serve` accept `.db` via the storage spec, \
-             but `best`/`trials`/`report`/`importance`/`export`/`top` are journal-only; export or \
-             import into a `*.atj` file to inspect it here."
-        )));
-    }
-    None
-}
-
-/// Whether `path`'s first bytes are the `SQLite` file header (`SQLite format
-/// 3\0`).
-fn file_has_sqlite_magic(path: &Path) -> bool {
-    use std::io::Read as _;
-    let mut header = [0_u8; 16];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && &header == b"SQLite format 3\0"
-}
-
 /// Loads the study a **read-only** viewer (`top`, `report`) points at.
 ///
-/// A pure viewer must neither create the journal (a mistyped `--study` would
-/// otherwise leave an empty file) nor lock it (which fails in a read-only
-/// directory), so this checks existence, opens read-only, and confirms the study
-/// is there before loading it. It is the shared front door for the two
-/// viewers, and it guarantees the read-only, no-lock contract for both.
+/// A pure viewer must neither create a file (a mistyped `--study` would
+/// otherwise leave an empty file behind) nor load writable lifecycle state.
+/// This checks ordinary paths for existence, opens the facade's read-only
+/// backend (including a supported remote observer spec), and constructs
+/// [`StudyReader`], which never performs recovery.
+///
+/// A remote `atune://` observer uses plaintext TCP with no authentication and
+/// no TLS. Use loopback, or a private VPN with host firewall and cloud/network
+/// ACLs, and an mTLS proxy when client identity is required. A private LAN
+/// alone is not an identity boundary.
 ///
 /// # Errors
 ///
-/// [`CliError::Usage`] if the file is absent or holds no study yet;
+/// [`CliError::Usage`] if the local file is absent or the storage holds no
+/// study yet;
 /// [`CliError::Atune`] on a backend fault.
-pub(crate) fn load_study_read_only(path: &Path) -> CliResult<Study> {
-    // A remote / SQLite target the read path cannot open earns an actionable
-    // message, not a misleading "no study yet".
-    if let Some(err) = non_journal_read_target(path) {
-        return Err(err);
-    }
-    if !path.exists() {
+pub(crate) fn load_study_read_only(path: &Path) -> CliResult<StudyReader> {
+    let spec = path.to_str().ok_or_else(|| {
+        CliError::usage(format!(
+            "study path `{}` is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    // A remote spec is not a filesystem path. Let the facade decide whether
+    // this build supports observer access rather than rejecting the scheme in
+    // the CLI; local missing paths still fail without creating anything.
+    if !is_remote_storage_spec(path) && !path.exists() {
         return Err(no_study_yet(path));
     }
-    let storage = open_journal_read_only(path)?;
-    let Some(study_id) = locate_study(&storage)? else {
+    let storage = atune::open_storage_read_only(spec)?;
+    let Some(study_id) = locate_study(storage.as_ref())? else {
         return Err(no_study_yet(path));
     };
-    Ok(Study::builder().storage(storage).load(study_id)?)
+    Ok(StudyReader::new(storage, study_id)?)
+}
+
+/// Whether `path` is being used as a non-filesystem storage specification.
+///
+/// An `atune://host:port` observer is plaintext TCP with no authentication and
+/// no TLS; constrain it with loopback or a private VPN plus firewall and ACLs,
+/// or an mTLS proxy when client identity is required.
+pub(crate) fn is_remote_storage_spec(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|spec| spec.starts_with("atune://"))
 }
 
 /// The "no study yet" usage error a viewer reports for an absent or empty file.
@@ -179,7 +137,7 @@ fn no_study_yet(path: &Path) -> CliError {
 /// # Errors
 /// [`CliError::Usage`] if a journal violates the CLI's one-study policy;
 /// [`CliError::Atune`] on a catalog/backend fault.
-pub(crate) fn locate_study(storage: &JournalStorage) -> CliResult<Option<StudyId>> {
+pub(crate) fn locate_study(storage: &dyn Storage) -> CliResult<Option<StudyId>> {
     match StudyLocator::new(storage).find_only()? {
         StudyLoadOutcome::Loaded(id) => Ok(Some(id)),
         StudyLoadOutcome::NotFound => Ok(None),
@@ -199,13 +157,13 @@ pub(crate) fn locate_study(storage: &JournalStorage) -> CliResult<Option<StudyId
 ///
 /// [`CliError::Usage`] if no parameters were given; [`CliError::Atune`] if any
 /// spec fails to parse or a name is duplicated.
-pub(crate) fn parse_params(entries: &[String]) -> CliResult<SpaceSchema> {
+pub(crate) fn parse_params(entries: &[String]) -> CliResult<(SpaceSchema, SpacePolicy)> {
     if entries.is_empty() {
         return Err(CliError::usage(
             "no parameters to tune: pass at least one --param name=spec",
         ));
     }
-    Ok(dsl::parse_schema_lines(entries)?)
+    Ok(dsl::parse_schema_lines_growing(entries)?)
 }
 
 /// Builds the requested sampler.
@@ -477,30 +435,6 @@ pub(crate) fn canonical_storage_identity(study: &Path) -> CliResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A read command pointed at a non-journal study gets an actionable hint,
-    /// not a cryptic "corrupt journal" error; a real journal path is untouched.
-    #[test]
-    fn non_journal_targets_get_an_actionable_hint() {
-        let db = non_journal_read_target(Path::new("run.db"));
-        assert!(
-            db.is_some_and(|err| err.to_string().contains("SQLite")),
-            "a `.db` study should surface the SQLite hint"
-        );
-        let remote = non_journal_read_target(Path::new("atune://host:9000"));
-        assert!(
-            remote.is_some_and(|err| err.to_string().contains("atune://")),
-            "an `atune://` spec should surface the remote hint"
-        );
-        assert!(
-            non_journal_read_target(Path::new("study.atj")).is_none(),
-            "a journal path is not diverted"
-        );
-        assert!(
-            non_journal_read_target(Path::new("does_not_exist.atj")).is_none(),
-            "a missing journal path is not diverted (nothing to sniff)"
-        );
-    }
 
     #[test]
     fn a_bare_session_filename_syncs_the_current_directory() {

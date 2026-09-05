@@ -1,0 +1,5 @@
+# Direct pins for the documentation workflow's build and test tools.
+maturin==1.15.0
+pytest==9.1.1
+pyyaml==6.0.3
+numpy==2.2.6

@@ -24,9 +24,13 @@
 //! traits are usable from outside" — still worth having, and it is the run that
 //! happens on every push.
 //!
-//! What neither proves is that the *published* `atune_core` is enough: both builds
-//! resolve the path dependency in this repository. That gap closes at the first
-//! release, when `cargo package` can verify the whole workspace.
+//! The dispatch-only release-staging workflow adds a stronger package-boundary
+//! check. It copies this crate unchanged into a disposable workspace, places the
+//! extracted `atune_core` crate archive at this manifest's relative path, proves
+//! that no `atune_core` feature was enabled, then builds and runs these tests.
+//! That is proof about the staged archive bytes, not a claim that a registry
+//! publication exists; only a clean consumer resolving the published version can
+//! close that final gap.
 //!
 //! # The sampler
 //!

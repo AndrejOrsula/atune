@@ -706,6 +706,15 @@ const fn draw_cat(draw: Draw) -> Option<u32> {
 }
 
 /// `n_good = ceil(gamma·√n)`, clamped so both sets are non-empty for `n ≥ 2`.
+///
+/// A `NaN` `gamma` is treated as the default rather than passed through.
+/// [`f64::clamp`] returns `NaN` for a `NaN` input, and `NaN as usize` is `0`,
+/// so the split would silently be *empty*: `l(x)` would collapse to its prior
+/// while `g(x)` kept every observation, and maximizing `log l − log g` would
+/// then search **away** from everything the study has learned. That is the
+/// failure [`ParamEstimator::score`] warns about, reached through a knob whose
+/// own documentation promises the value is "clamped into `(0, 1]`" — so make
+/// that promise true here, where the clamp actually happens.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -716,6 +725,7 @@ fn split_point(n: usize, gamma: f64) -> usize {
     if n <= 1 {
         return n;
     }
+    let gamma = if gamma.is_nan() { DEFAULT_GAMMA } else { gamma };
     let gamma = gamma.clamp(f64::MIN_POSITIVE, 1.0);
     let raw = (gamma * (n as f64).sqrt()).ceil();
     let clamped = raw.clamp(1.0, (n - 1) as f64);

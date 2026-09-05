@@ -36,12 +36,14 @@ doc = false
 # `atune export --optuna-rdb`, the Optuna RDB-sqlite database writer — and
 # `remote` for `atune serve` + the `atune://` storage spec. `importance`
 # powers `atune importance` and the report's importance section.
+# `diagnose` (which implies `importance`) powers `atune doctor`.
 atune = { workspace = true, features = [
     "system",
     "optuna-compat",
     "optuna-rdb",
     "remote",
     "importance",
+    "diagnose",
 ] }
 # Argument parsing. `derive` gives the declarative `#[derive(Parser)]` surface;
 # the crate is host-only (a CLI never targets `wasm32`), so it does not touch

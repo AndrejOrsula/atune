@@ -1,0 +1,4 @@
+# Direct pins for release build and runtime bootstrap environments.
+pip==25.3
+maturin==1.15.0
+numpy==2.2.6
