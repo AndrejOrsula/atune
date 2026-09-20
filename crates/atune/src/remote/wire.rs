@@ -30,17 +30,20 @@ use atune_core::seed_protocol::ReplicateResult;
 use atune_core::space::{Assignment, CatChoiceValue, CatChoices, Distribution, ParamValue};
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
-    FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation,
-    OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
-    OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
-    ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
-    SnapshotConsistency, SnapshotRequest, StateBlob, StudyCreateOutcome, StudyLoadOutcome,
-    StudySummary, SyncPage, TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
+    FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
+    FinalizationToken, FinalizedStateRequest, ImportBatchResult, ImportStudy, ImportTrial,
+    LeaseObservation, OutboxAdvanceRequest, OutboxCursor, OutboxEffect, OutboxEffectCompletion,
+    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem, OutboxPageRequest,
+    OutboxPhase, OutboxRecord, ParamWrite, RenewRequest, ReplacementOutcome, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest,
+    StateBlob, StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage, TerminalOutcome,
+    TerminalRequest, TrialOwnerToken, TrialReservation,
 };
 use atune_core::study::StudyConfig;
 use atune_core::telemetry::OperationId;
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use serde::de::{self, Visitor};
+use serde::ser::{SerializeSeq, SerializeTuple};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Write};
@@ -64,6 +67,18 @@ pub(crate) const LIFECYCLE_VERSION: u32 = 4;
 /// future replay protocol can fail closed without changing CRUD framing.
 pub(crate) const LIFECYCLE_OPERATION_VERSION: u32 = 1;
 
+/// Version of the optional bounded outbox-page capability inside lifecycle V1.
+/// It is negotiated independently so old peers keep the existing unbounded
+/// `ListOutbox` grammar and newer peers only send page DTOs after an exact
+/// match.
+pub(crate) const OUTBOX_PAGES_VERSION: u32 = 1;
+
+/// Version of the optional whole-import staging capability.
+pub(crate) const ATOMIC_IMPORT_VERSION: u32 = 1;
+
+/// Version of the optional study-wide finalization ownership capability.
+pub(crate) const FINALIZATION_OWNERSHIP_VERSION: u32 = 1;
+
 /// The largest single frame either side will read, in bytes (64 MiB).
 ///
 /// A frame longer than this is rejected *before* its bytes are accumulated, so
@@ -82,11 +97,25 @@ pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// syncs in one round trip. This is not a total allocation bound.
 pub(crate) const DEFAULT_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 
+/// Working encoded request budget for one atomic-import staging chunk. The
+/// complete staged batch may span many chunks, while one request remains well
+/// below the transport frame cap and leaves room for its envelope.
+pub(crate) const DEFAULT_IMPORT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
 /// The largest number of trials one `sync` page carries.
 pub(crate) const DEFAULT_PAGE_TRIALS: u32 = 512;
 
 /// The largest number of intermediate reports one trial chunk carries.
 pub(crate) const DEFAULT_PAGE_INTERMEDIATES: u32 = 16_384;
+
+/// The largest record count a remote outbox page may request. Local trusted
+/// callers can choose larger finite core limits; a network peer gets the
+/// finite server policy used by the default remote page walk.
+pub(crate) const MAX_OUTBOX_PAGE_RECORDS: usize = DEFAULT_PAGE_TRIALS as usize;
+
+/// The largest encoded record budget a remote outbox page may request. The
+/// final response still gets checked against the transport cap before write.
+pub(crate) const MAX_OUTBOX_PAGE_BYTES: usize = DEFAULT_PAGE_BYTES as usize;
 
 /// The floor a byte budget is clamped to, so a hostile or clumsy peer cannot
 /// ask for pages too small to carry one trial head and make progress.
@@ -101,6 +130,17 @@ const FRAME_RESERVE: usize = 1024 * 1024;
 /// before response framing, so the client never has to learn through an
 /// over-cap replacement frame.
 pub(crate) const PAGE_ITEM_TOO_LARGE_PREFIX: &str = "remote page item exceeds page budget";
+
+/// Prefix carried in the existing `WireError::Storage` arm for a typed core
+/// backpressure refusal. Keeping the wire arm unchanged preserves v5 grammar
+/// while the client still rebuilds `Error::Backpressure`.
+pub(crate) const BACKPRESSURE_PREFIX: &str = "remote backpressure: ";
+
+/// Stable marker for a committed atomic import whose result could not be
+/// acknowledged. The marker stays in the existing `Storage` wire arm so v5
+/// peers do not need a new grammar variant to fail closed.
+pub(crate) const ATOMIC_IMPORT_UNKNOWN_PREFIX: &str =
+    "remote atomic-import commit outcome is unknown; do not retry: ";
 
 /// The default address `atune serve` binds when `--bind` is omitted: loopback
 /// only, so the store is not exposed off the machine unless asked ([add
@@ -234,6 +274,48 @@ impl LifecycleCapability {
     };
 }
 
+/// Optional capability for study-scoped bounded outbox history pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OutboxPagesCapability {
+    /// The private bounded-page DTO version.
+    #[serde(default)]
+    pub(crate) version: u32,
+}
+
+impl OutboxPagesCapability {
+    pub(crate) const CURRENT: Self = Self {
+        version: OUTBOX_PAGES_VERSION,
+    };
+}
+
+/// Optional capability for all-or-none import publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AtomicImportCapability {
+    /// The private staged-import DTO version.
+    #[serde(default)]
+    pub(crate) version: u32,
+}
+
+impl AtomicImportCapability {
+    pub(crate) const CURRENT: Self = Self {
+        version: ATOMIC_IMPORT_VERSION,
+    };
+}
+
+/// Optional capability for study-wide fenced finalization ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FinalizationOwnershipCapability {
+    /// The private guarded-lifecycle DTO version.
+    #[serde(default)]
+    pub(crate) version: u32,
+}
+
+impl FinalizationOwnershipCapability {
+    pub(crate) const CURRENT: Self = Self {
+        version: FINALIZATION_OWNERSHIP_VERSION,
+    };
+}
+
 /// The first line a client sends: the version it speaks and its optional
 /// lifecycle capability.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -243,6 +325,15 @@ pub(crate) struct ClientHello {
     /// Optional for compatibility with peers that predate lifecycle support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lifecycle: Option<LifecycleCapability>,
+    /// Optional bounded outbox-page capability. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outbox_pages: Option<OutboxPagesCapability>,
+    /// Optional whole-import capability. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) atomic_import: Option<AtomicImportCapability>,
+    /// Optional finalization-ownership capability. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finalization_ownership: Option<FinalizationOwnershipCapability>,
     /// The requested transport role. Missing on a pre-v5 hello means writer.
     #[serde(default)]
     pub(crate) role: ClientRole,
@@ -260,6 +351,15 @@ pub(crate) struct ServerHello {
     /// capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lifecycle: Option<LifecycleCapability>,
+    /// Optional bounded outbox-page capability. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outbox_pages: Option<OutboxPagesCapability>,
+    /// Optional whole-import capability. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) atomic_import: Option<AtomicImportCapability>,
+    /// Optional finalization-ownership capability. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finalization_ownership: Option<FinalizationOwnershipCapability>,
     /// A typed handshake failure, when the advertised optional capability is
     /// not understood. Old peers ignore this unknown field and still fail
     /// closed because `accepted` is false.
@@ -513,6 +613,35 @@ pub(crate) struct FrozenTrialRepr {
 }
 
 impl FrozenTrialRepr {
+    /// Builds the immutable trial head without copying any intermediate
+    /// reports. Paging uses this as the fixed portion of every chunk; report
+    /// rows are copied only after their encoded size admits them.
+    fn from_trial_head(trial: &FrozenTrial) -> Self {
+        Self {
+            id: trial.id,
+            number: trial.number,
+            study: trial.study,
+            state: trial.state,
+            params: assignment_to_repr(&trial.params),
+            distributions: trial.distributions.clone(),
+            values: trial
+                .values
+                .as_ref()
+                .map(|values| WireF64::wrap_all(values)),
+            intermediates: Vec::new(),
+            created_at_millis: trial.created_at_millis,
+            finished_at_millis: trial.finished_at_millis,
+            heartbeat_millis: trial.heartbeat_millis,
+            retries: trial.retries,
+            error: trial.error.clone(),
+            worker: trial.worker,
+            parent: trial.parent,
+            replicates: trial.replicates.clone(),
+            constraints: WireF64::wrap_all(&trial.constraints),
+            user_attrs: trial.user_attrs.clone(),
+        }
+    }
+
     /// Compares all immutable trial metadata while ignoring the report window
     /// carried by a page. This is the client-side guard against combining
     /// chunks from two revisions when a peer violates the session contract.
@@ -678,18 +807,28 @@ fn wire_steps_bits_eq(left: &[(u64, Vec<f64>)], right: &[(u64, Vec<f64>)]) -> bo
 
 impl From<FrozenTrial> for FrozenTrialRepr {
     fn from(trial: FrozenTrial) -> Self {
+        // Keep this owned conversion move-based.  Page sizing uses the
+        // borrowed `from_trial_head` helper, but a complete response must not
+        // clone every immutable trial field before serializing it.
+        let params = trial
+            .params
+            .into_iter()
+            .map(|(name, value)| (name, value.into()))
+            .collect();
         Self {
             id: trial.id,
             number: trial.number,
             study: trial.study,
             state: trial.state,
-            params: assignment_to_repr(&trial.params),
+            params,
             distributions: trial.distributions,
-            values: trial.values.map(|values| WireF64::wrap_all(&values)),
+            values: trial
+                .values
+                .map(|values| values.into_iter().map(WireF64).collect::<Vec<_>>()),
             intermediates: trial
                 .intermediates
                 .into_iter()
-                .map(|(step, values)| (step, WireF64::wrap_all(&values)))
+                .map(|(step, values)| (step, values.into_iter().map(WireF64).collect::<Vec<_>>()))
                 .collect(),
             created_at_millis: trial.created_at_millis,
             finished_at_millis: trial.finished_at_millis,
@@ -699,7 +838,7 @@ impl From<FrozenTrial> for FrozenTrialRepr {
             worker: trial.worker,
             parent: trial.parent,
             replicates: trial.replicates,
-            constraints: WireF64::wrap_all(&trial.constraints),
+            constraints: trial.constraints.into_iter().map(WireF64).collect(),
             user_attrs: trial.user_attrs,
         }
     }
@@ -944,6 +1083,99 @@ pub(crate) fn encoded_len<T: Serialize>(value: &T) -> io::Result<usize> {
     Ok(counter.bytes)
 }
 
+/// A borrowed JSON representation of one intermediate report.  It exists for
+/// sizing retained sessions without first cloning every report into wire
+/// wrappers.  The emitted chunk still owns its selected rows.
+struct IntermediateRef<'a> {
+    step: u64,
+    values: &'a [f64],
+}
+
+impl Serialize for IntermediateRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&self.step)?;
+        tuple.serialize_element(&WireValuesRef(self.values))?;
+        tuple.end()
+    }
+}
+
+struct WireValuesRef<'a>(&'a [f64]);
+
+impl Serialize for WireValuesRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            sequence.serialize_element(&WireF64(*value))?;
+        }
+        sequence.end()
+    }
+}
+
+/// Exact JSON size of a full trial representation, measured without cloning
+/// its report history.
+pub(crate) fn encoded_len_frozen_trial(trial: &FrozenTrial) -> io::Result<usize> {
+    let head = FrozenTrialRepr::from_trial_head(trial);
+    let mut bytes = encoded_len(&head)?;
+    for (index, (step, values)) in trial.intermediates.iter().enumerate() {
+        bytes = bytes.saturating_add(encoded_len(&IntermediateRef {
+            step: *step,
+            values,
+        })?);
+        if index != 0 {
+            bytes = bytes.saturating_add(1);
+        }
+    }
+    Ok(bytes)
+}
+
+/// Exact JSON size of one full sync delta representation, measured without
+/// cloning its report history.
+pub(crate) fn encoded_len_trial_delta(delta: &TrialDelta) -> io::Result<usize> {
+    let head = TrialDeltaRepr {
+        seq: delta.seq,
+        trial: FrozenTrialRepr::from_trial_head(&delta.trial),
+    };
+    let mut bytes = encoded_len(&head)?;
+    for (index, (step, values)) in delta.trial.intermediates.iter().enumerate() {
+        bytes = bytes.saturating_add(encoded_len(&IntermediateRef {
+            step: *step,
+            values,
+        })?);
+        if index != 0 {
+            bytes = bytes.saturating_add(1);
+        }
+    }
+    Ok(bytes)
+}
+
+/// Exact JSON size of a vector of full sync delta representations, measured
+/// without cloning report histories.
+pub(crate) fn encoded_len_trial_deltas(deltas: &[TrialDelta]) -> io::Result<usize> {
+    let mut bytes = 2_usize; // `[]`
+    for (index, delta) in deltas.iter().enumerate() {
+        if index != 0 {
+            bytes = bytes.saturating_add(1);
+        }
+        bytes = bytes.saturating_add(encoded_len_trial_delta(delta)?);
+    }
+    Ok(bytes)
+}
+
+/// Structural work performed while making one trial chunk.  These counters
+/// describe emitted work, not elapsed time or throughput.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChunkWork {
+    /// Number of fixed trial heads copied into wire chunks.
+    pub(crate) trial_heads_cloned: usize,
+    /// Number of report rows inspected from the indexed continuation window.
+    pub(crate) report_rows_scanned: usize,
+    /// Number of report rows copied into the emitted chunk.
+    pub(crate) report_rows_cloned: usize,
+    /// Number of sizing serializations performed.
+    pub(crate) encoded_components: usize,
+}
+
 /// One trial, or as much of it as the budget allowed.
 ///
 /// A trial's unbounded dimension is its intermediate reports, so that is the
@@ -1014,29 +1246,50 @@ pub(crate) struct TrialDeltaChunkRepr {
 ///
 /// An [`io::Error`] if measuring the payload fails.
 pub(crate) fn chunk_trial(
-    trial: FrozenTrial,
+    trial: &FrozenTrial,
     from: u64,
     limit: PageLimit,
     budget: usize,
 ) -> io::Result<(TrialChunkRepr, usize)> {
-    let mut repr = FrozenTrialRepr::from(trial);
-    let all = core::mem::take(&mut repr.intermediates);
-    let total = all.len() as u64;
+    let mut work = ChunkWork::default();
+    chunk_trial_with_work(trial, from, limit, budget, &mut work)
+}
 
-    // `repr` is now the head — everything whose size the study's *shape*
-    // bounds, rather than its history.
+/// [`chunk_trial`] with structural work counters for the remote server's
+/// diagnostics and deterministic allocation-shape tests.
+pub(crate) fn chunk_trial_with_work(
+    trial: &FrozenTrial,
+    from: u64,
+    limit: PageLimit,
+    budget: usize,
+    work: &mut ChunkWork,
+) -> io::Result<(TrialChunkRepr, usize)> {
+    let mut repr = FrozenTrialRepr::from_trial_head(trial);
+    work.trial_heads_cloned = work.trial_heads_cloned.saturating_add(1);
+    // `repr` is now the head — everything whose size the study's shape bounds
+    // rather than its history.
     let mut used = encoded_len(&repr)?;
+    work.encoded_components = work.encoded_components.saturating_add(1);
     if used > budget {
         return Err(page_item_too_large("trial head", used, budget));
     }
-    let mut window = Vec::new();
-    for entry in all
-        .into_iter()
-        .skip(usize::try_from(from).unwrap_or(usize::MAX))
-        .take(limit.intermediates())
-    {
+
+    let start = usize::try_from(from)
+        .unwrap_or(usize::MAX)
+        .min(trial.intermediates.len());
+    let end = start
+        .saturating_add(limit.intermediates())
+        .min(trial.intermediates.len());
+    let mut window = Vec::with_capacity(end.saturating_sub(start));
+    for (step, values) in &trial.intermediates[start..end] {
+        work.report_rows_scanned = work.report_rows_scanned.saturating_add(1);
         // One separator per entry, so the accounting never undershoots.
-        let entry_bytes = encoded_len(&entry)?.saturating_add(1);
+        let entry_bytes = encoded_len(&IntermediateRef {
+            step: *step,
+            values,
+        })?
+        .saturating_add(1);
+        work.encoded_components = work.encoded_components.saturating_add(1);
         if used.saturating_add(entry_bytes) > budget {
             if window.is_empty() {
                 return Err(page_item_too_large(
@@ -1048,7 +1301,8 @@ pub(crate) fn chunk_trial(
             break;
         }
         used = used.saturating_add(entry_bytes);
-        window.push(entry);
+        work.report_rows_cloned = work.report_rows_cloned.saturating_add(1);
+        window.push((*step, WireF64::wrap_all(values)));
     }
     repr.intermediates = window;
 
@@ -1056,7 +1310,7 @@ pub(crate) fn chunk_trial(
         TrialChunkRepr {
             trial: repr,
             from,
-            total,
+            total: trial.intermediates.len() as u64,
             session: None,
         },
         used,
@@ -1091,7 +1345,7 @@ pub(crate) fn chunk_sync_page(page: SyncPage, limit: PageLimit) -> io::Result<Pa
             break;
         }
         let seq = delta.seq;
-        let (chunk, bytes) = match chunk_trial(delta.trial, 0, limit, budget) {
+        let (chunk, bytes) = match chunk_trial(&delta.trial, 0, limit, budget) {
             Ok(result) => result,
             Err(error) if !deltas.is_empty() && is_page_item_too_large(&error) => {
                 dropped = true;
@@ -1717,6 +1971,156 @@ impl TryFrom<LifecycleOutboxRecordRepr> for OutboxRecord {
     }
 }
 
+/// The opaque study-scoped cursor used by bounded outbox traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LifecycleOutboxCursorRepr {
+    study: u64,
+    horizon: u64,
+    position: u64,
+    key: LifecycleOutboxKeyRepr,
+}
+
+impl From<OutboxCursor> for LifecycleOutboxCursorRepr {
+    fn from(cursor: OutboxCursor) -> Self {
+        Self {
+            study: cursor.study().get(),
+            horizon: cursor.horizon(),
+            position: cursor.position(),
+            key: cursor.key().into(),
+        }
+    }
+}
+
+impl From<LifecycleOutboxCursorRepr> for OutboxCursor {
+    fn from(cursor: LifecycleOutboxCursorRepr) -> Self {
+        Self::new(
+            StudyId::new(cursor.study),
+            cursor.horizon,
+            cursor.position,
+            cursor.key.into(),
+        )
+    }
+}
+
+/// A bounded outbox page request in the private lifecycle grammar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LifecycleOutboxPageRequestRepr {
+    study: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<LifecycleOutboxCursorRepr>,
+    max_records: u64,
+    max_bytes: u64,
+}
+
+impl From<OutboxPageRequest> for LifecycleOutboxPageRequestRepr {
+    fn from(request: OutboxPageRequest) -> Self {
+        Self {
+            study: request.study().get(),
+            after: request.after().map(Into::into),
+            max_records: request.max_records() as u64,
+            max_bytes: request.max_bytes() as u64,
+        }
+    }
+}
+
+impl TryFrom<LifecycleOutboxPageRequestRepr> for OutboxPageRequest {
+    type Error = Error;
+
+    fn try_from(request: LifecycleOutboxPageRequestRepr) -> Result<Self> {
+        let max_records =
+            usize::try_from(request.max_records).map_err(|_| Error::ResourceLimit {
+                resource: "outbox page records".to_owned(),
+                limit: usize::MAX,
+            })?;
+        let max_bytes = usize::try_from(request.max_bytes).map_err(|_| Error::ResourceLimit {
+            resource: "outbox page bytes".to_owned(),
+            limit: usize::MAX,
+        })?;
+        if max_records > MAX_OUTBOX_PAGE_RECORDS {
+            return Err(Error::ResourceLimit {
+                resource: "outbox page records".to_owned(),
+                limit: MAX_OUTBOX_PAGE_RECORDS,
+            });
+        }
+        if max_bytes > MAX_OUTBOX_PAGE_BYTES {
+            return Err(Error::ResourceLimit {
+                resource: "outbox page bytes".to_owned(),
+                limit: MAX_OUTBOX_PAGE_BYTES,
+            });
+        }
+        let after = request.after;
+        let request =
+            OutboxPageRequest::try_new(StudyId::new(request.study), max_records, max_bytes)?;
+        Ok(match after {
+            Some(after) => request.with_after(after.into()),
+            None => request,
+        })
+    }
+}
+
+/// One bounded outbox record and its post-record cursor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LifecycleOutboxPageItemRepr {
+    cursor: LifecycleOutboxCursorRepr,
+    record: LifecycleOutboxRecordRepr,
+}
+
+impl From<OutboxPageItem> for LifecycleOutboxPageItemRepr {
+    fn from(item: OutboxPageItem) -> Self {
+        Self {
+            cursor: item.cursor.into(),
+            record: item.record.into(),
+        }
+    }
+}
+
+impl TryFrom<LifecycleOutboxPageItemRepr> for OutboxPageItem {
+    type Error = Error;
+
+    fn try_from(item: LifecycleOutboxPageItemRepr) -> Result<Self> {
+        Ok(Self::new(item.cursor.into(), item.record.try_into()?))
+    }
+}
+
+/// A bounded outbox page returned by the private lifecycle grammar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LifecycleOutboxPageRepr {
+    items: Vec<LifecycleOutboxPageItemRepr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<LifecycleOutboxCursorRepr>,
+    horizon: u64,
+    more: bool,
+}
+
+impl From<OutboxPage> for LifecycleOutboxPageRepr {
+    fn from(page: OutboxPage) -> Self {
+        Self {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next: page.next.map(Into::into),
+            horizon: page.horizon,
+            more: page.more,
+        }
+    }
+}
+
+impl TryFrom<LifecycleOutboxPageRepr> for OutboxPage {
+    type Error = Error;
+
+    fn try_from(page: LifecycleOutboxPageRepr) -> Result<Self> {
+        let items = page
+            .items
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::new(
+            items,
+            page.next.map(Into::into),
+            page.horizon,
+            page.more,
+        ))
+    }
+}
+
 /// A phase advance with optional seam-state replacement and newly discovered
 /// effects.
 ///
@@ -1969,6 +2373,86 @@ impl From<LifecycleObservationRepr> for LeaseObservation {
             observation.heartbeat_millis,
             observation.heartbeat_seq,
         )
+    }
+}
+
+/// The opaque study-wide finalization owner token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LifecycleFinalizationTokenRepr {
+    study: u64,
+    fence: u64,
+}
+
+impl From<FinalizationToken> for LifecycleFinalizationTokenRepr {
+    fn from(token: FinalizationToken) -> Self {
+        Self {
+            study: token.study().get(),
+            fence: token.fence(),
+        }
+    }
+}
+
+impl From<LifecycleFinalizationTokenRepr> for FinalizationToken {
+    fn from(token: LifecycleFinalizationTokenRepr) -> Self {
+        Self::from_parts(StudyId::new(token.study), token.fence)
+    }
+}
+
+/// One read-only observation of a study-wide finalization claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LifecycleFinalizationObservationRepr {
+    study: u64,
+    fence: u64,
+    heartbeat_seq: u64,
+    held: bool,
+}
+
+impl From<FinalizationObservation> for LifecycleFinalizationObservationRepr {
+    fn from(observation: FinalizationObservation) -> Self {
+        Self {
+            study: observation.study().get(),
+            fence: observation.fence(),
+            heartbeat_seq: observation.heartbeat_seq(),
+            held: observation.held(),
+        }
+    }
+}
+
+impl From<LifecycleFinalizationObservationRepr> for FinalizationObservation {
+    fn from(observation: LifecycleFinalizationObservationRepr) -> Self {
+        Self::from_parts(
+            StudyId::new(observation.study),
+            observation.fence,
+            observation.heartbeat_seq,
+            observation.held,
+        )
+    }
+}
+
+/// A finalization claim acquisition request, including an optional exact stale
+/// observation used for reclaim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LifecycleFinalizationAcquireRepr {
+    study: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stale_observation: Option<LifecycleFinalizationObservationRepr>,
+}
+
+impl From<FinalizationAcquireRequest> for LifecycleFinalizationAcquireRepr {
+    fn from(request: FinalizationAcquireRequest) -> Self {
+        Self {
+            study: request.study.get(),
+            stale_observation: request.stale_observation.map(Into::into),
+        }
+    }
+}
+
+impl From<LifecycleFinalizationAcquireRepr> for FinalizationAcquireRequest {
+    fn from(request: LifecycleFinalizationAcquireRepr) -> Self {
+        let request = Self::new(StudyId::new(request.study));
+        request.stale_observation.map_or(request, |observation| {
+            request.with_stale_observation(observation)
+        })
     }
 }
 
@@ -2235,6 +2719,20 @@ pub(crate) enum LifecycleV1Request {
     },
     /// Read the complete lease observation.
     Observe { trial: u64 },
+    /// Read the study-wide finalization ownership observation.
+    ObserveFinalization { study: u64 },
+    /// Acquire or reclaim the study-wide finalization owner.
+    AcquireFinalization {
+        request: LifecycleFinalizationAcquireRepr,
+    },
+    /// Renew a held study-wide finalization owner.
+    RenewFinalization {
+        token: LifecycleFinalizationTokenRepr,
+    },
+    /// Release a held study-wide finalization owner.
+    ReleaseFinalization {
+        token: LifecycleFinalizationTokenRepr,
+    },
     /// Claim a reservation or paused trial with initial data.
     Claim {
         target: LifecycleClaimTargetRepr,
@@ -2275,12 +2773,35 @@ pub(crate) enum LifecycleV1Request {
         outcome: LifecycleTerminalOutcomeRepr,
         intent: LifecycleFinalizationIntentRepr,
     },
+    /// Atomically commit a terminal result and initial intent under a
+    /// study-wide finalization owner.
+    TerminalWithIntentOwned {
+        owner: LifecycleFinalizationTokenRepr,
+        token: LifecycleOwnerTokenRepr,
+        outcome: LifecycleTerminalOutcomeRepr,
+        intent: LifecycleFinalizationIntentRepr,
+    },
+    /// Apply one fenced mutation under a study-wide finalization owner.
+    MutateOwned {
+        owner: LifecycleFinalizationTokenRepr,
+        token: LifecycleOwnerTokenRepr,
+        mutation: LifecycleMutationRepr,
+    },
+    /// Advance one outbox phase under a study-wide finalization owner.
+    AdvanceOutboxOwned {
+        owner: LifecycleFinalizationTokenRepr,
+        request: LifecycleOutboxAdvanceRepr,
+    },
     /// Atomically advance one outbox phase and any current-phase payload.
     AdvanceOutbox { request: LifecycleOutboxAdvanceRepr },
     /// Read one outbox record.
     GetOutbox { key: LifecycleOutboxKeyRepr },
     /// List all outbox records in key order.
     ListOutbox,
+    /// Read one bounded study-scoped outbox page.
+    ListOutboxPage {
+        request: LifecycleOutboxPageRequestRepr,
+    },
     /// Acknowledge one externally executed effect.
     CompleteOutboxEffect {
         request: LifecycleOutboxEffectCompletionRepr,
@@ -2300,15 +2821,23 @@ impl LifecycleV1Request {
             Self::ReserveAndCreate { .. } => "lifecycle.reserve_and_create",
             Self::Abandon { .. } => "lifecycle.abandon",
             Self::Observe { .. } => "lifecycle.observe",
+            Self::ObserveFinalization { .. } => "lifecycle.observe_finalization",
+            Self::AcquireFinalization { .. } => "lifecycle.acquire_finalization",
+            Self::RenewFinalization { .. } => "lifecycle.renew_finalization",
+            Self::ReleaseFinalization { .. } => "lifecycle.release_finalization",
             Self::Claim { .. } => "lifecycle.claim",
             Self::Renew { .. } => "lifecycle.renew",
             Self::FailStale { .. } => "lifecycle.fail_stale",
             Self::FencedMutate { .. } => "lifecycle.fenced_mutate",
             Self::Terminal { .. } => "lifecycle.terminal",
             Self::TerminalWithIntent { .. } => "lifecycle.terminal_with_intent",
+            Self::TerminalWithIntentOwned { .. } => "lifecycle.terminal_with_intent_owned",
+            Self::MutateOwned { .. } => "lifecycle.mutate_owned",
+            Self::AdvanceOutboxOwned { .. } => "lifecycle.advance_outbox_owned",
             Self::AdvanceOutbox { .. } => "lifecycle.advance_outbox",
             Self::GetOutbox { .. } => "lifecycle.get_outbox",
             Self::ListOutbox => "lifecycle.list_outbox",
+            Self::ListOutboxPage { .. } => "lifecycle.list_outbox_page",
             Self::CompleteOutboxEffect { .. } => "lifecycle.complete_outbox_effect",
             Self::CreateReplacement { .. } => "lifecycle.create_replacement",
             Self::PutFinalizedState { .. } => "lifecycle.put_finalized_state",
@@ -2320,7 +2849,25 @@ impl LifecycleV1Request {
     pub(crate) const fn is_mutation(&self) -> bool {
         !matches!(
             self,
-            Self::Observe { .. } | Self::GetOutbox { .. } | Self::ListOutbox
+            Self::Observe { .. }
+                | Self::ObserveFinalization { .. }
+                | Self::GetOutbox { .. }
+                | Self::ListOutbox
+                | Self::ListOutboxPage { .. }
+        )
+    }
+
+    /// Whether this request uses the optional study-wide finalization owner.
+    pub(crate) const fn requires_finalization_ownership(&self) -> bool {
+        matches!(
+            self,
+            Self::ObserveFinalization { .. }
+                | Self::AcquireFinalization { .. }
+                | Self::RenewFinalization { .. }
+                | Self::ReleaseFinalization { .. }
+                | Self::TerminalWithIntentOwned { .. }
+                | Self::MutateOwned { .. }
+                | Self::AdvanceOutboxOwned { .. }
         )
     }
 }
@@ -2491,8 +3038,12 @@ pub(crate) enum LifecycleV1Response {
     Bool(bool),
     /// A complete lease observation.
     Observation(LifecycleObservationRepr),
+    /// A study-wide finalization ownership observation.
+    FinalizationObservation(LifecycleFinalizationObservationRepr),
     /// A newly issued owner token.
     OwnerToken(LifecycleOwnerTokenRepr),
+    /// A newly issued study-wide finalization token.
+    FinalizationToken(LifecycleFinalizationTokenRepr),
     /// The key of a newly committed initial outbox record.
     OutboxKey(LifecycleOutboxKeyRepr),
     /// The current outbox phase.
@@ -2501,6 +3052,8 @@ pub(crate) enum LifecycleV1Response {
     Outbox(Option<LifecycleOutboxRecordRepr>),
     /// All outbox records in key order.
     Outboxes(Vec<LifecycleOutboxRecordRepr>),
+    /// One bounded study-scoped outbox page.
+    OutboxPage(LifecycleOutboxPageRepr),
     /// The result of idempotent replacement creation.
     Replacement(LifecycleReplacementOutcomeRepr),
 }
@@ -2560,6 +3113,95 @@ impl From<CatalogLoadOutcomeRepr> for StudyLoadOutcome {
             CatalogLoadOutcomeRepr::Conflict => Self::Conflict,
         }
     }
+}
+
+/// Opaque identity for one staged whole-import session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct AtomicImportToken {
+    /// The server process that minted this session.
+    server_incarnation: u64,
+    /// The process-local session number.
+    sequence: u64,
+}
+
+impl AtomicImportToken {
+    pub(crate) const fn new(server_incarnation: u64, sequence: u64) -> Self {
+        Self {
+            server_incarnation,
+            sequence,
+        }
+    }
+
+    /// The server incarnation that minted this session.
+    pub(crate) const fn server_incarnation(self) -> u64 {
+        self.server_incarnation
+    }
+
+    /// The process-local session number.
+    #[allow(dead_code)]
+    pub(crate) const fn sequence(self) -> u64 {
+        self.sequence
+    }
+}
+
+/// One versioned request in the optional atomic-import capability.
+///
+/// Begin and chunk only touch bounded server staging. Commit is the sole arm
+/// that invokes the backend capability, and it consumes the session before
+/// doing so so a lost response cannot be retried as a second publication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum AtomicImportV1Request {
+    /// Start one empty staged batch with source-order cardinalities.
+    Begin { studies: u64, trials: u64 },
+    /// Append source-order studies and/or trials to a staged batch.
+    Chunk {
+        session: AtomicImportToken,
+        studies: Vec<ImportStudy>,
+        trials: Vec<ImportTrial>,
+    },
+    /// Publish the complete staged batch exactly once.
+    Commit { session: AtomicImportToken },
+    /// Abandon a staged batch without touching the backend.
+    Abort { session: AtomicImportToken },
+}
+
+impl AtomicImportV1Request {
+    /// Stable operation name used for bounded diagnostics.
+    pub(crate) const fn method(&self) -> &'static str {
+        match self {
+            Self::Begin { .. } => "atomic_import.begin",
+            Self::Chunk { .. } => "atomic_import.chunk",
+            Self::Commit { .. } => "atomic_import.commit",
+            Self::Abort { .. } => "atomic_import.abort",
+        }
+    }
+}
+
+/// The versioned optional atomic-import request envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum AtomicImportRequestEnvelope {
+    /// Version one of the staged import grammar.
+    #[serde(rename = "AtomicImportV1")]
+    AtomicImportV1(AtomicImportV1Request),
+}
+
+/// One versioned response in the optional atomic-import capability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum AtomicImportV1Response {
+    /// The newly allocated opaque staging session.
+    Session(AtomicImportToken),
+    /// A chunk or abort was accepted.
+    Unit,
+    /// The backend's all-or-none publication result.
+    Result(ImportBatchResult),
+}
+
+/// The versioned optional atomic-import response envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum AtomicImportResponseEnvelope {
+    /// Version one of the staged import grammar.
+    #[serde(rename = "AtomicImportV1")]
+    AtomicImportV1(AtomicImportV1Response),
 }
 
 /// One [`Storage`](atune_core::storage::Storage) call, in flight.
@@ -2662,6 +3304,10 @@ pub(crate) enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<PageToken>,
     },
+    /// The optional staged whole-import capability.
+    AtomicImport {
+        request: AtomicImportRequestEnvelope,
+    },
     /// The versioned atomic trial-lifecycle envelope.
     Lifecycle { envelope: LifecycleRequestEnvelope },
 }
@@ -2690,6 +3336,9 @@ impl Request {
             Self::Sync { .. } => "sync",
             Self::GetTrial { .. } => "get_trial",
             Self::Snapshot { .. } => "read_snapshot",
+            Self::AtomicImport { request } => match request {
+                AtomicImportRequestEnvelope::AtomicImportV1(request) => request.method(),
+            },
             Self::Lifecycle { envelope } => match envelope {
                 LifecycleRequestEnvelope::LifecycleV1(envelope) => envelope.request.method(),
             },
@@ -2773,6 +3422,8 @@ pub(crate) enum Payload {
     Trial(TrialChunkRepr),
     /// One page of a canonical storage snapshot.
     Snapshot(SnapshotPageRepr),
+    /// A versioned staged whole-import result.
+    AtomicImport(AtomicImportResponseEnvelope),
     /// A versioned atomic trial-lifecycle result.
     Lifecycle(LifecycleResponseEnvelope),
 }
@@ -2897,6 +3548,8 @@ pub(crate) enum WireError {
     InvalidSpace(String),
     /// [`Error::OutOfRange`].
     OutOfRange { param: String, detail: String },
+    /// [`Error::ResourceLimit`].
+    ResourceLimit { resource: String, limit: usize },
     /// [`Error::Storage`] — and the catch-all for any variant a Storage method
     /// is not documented to return (its `Display` text is preserved).
     Storage(String),
@@ -2930,8 +3583,15 @@ impl WireError {
                 param: param.clone(),
                 detail: detail.clone(),
             },
+            Error::ResourceLimit { resource, limit } => Self::ResourceLimit {
+                resource: resource.clone(),
+                limit: *limit,
+            },
             Error::Unsupported(message) => Self::Unsupported(message.clone()),
             Error::LeaseLost => Self::LeaseLost,
+            Error::Backpressure(message) => {
+                Self::Storage(format!("{BACKPRESSURE_PREFIX}{message}"))
+            }
             Error::Storage(message) if message.starts_with("remote page session expired") => {
                 Self::PageRestart(message.clone())
             }
@@ -2959,6 +3619,7 @@ impl WireError {
             Self::Incompatible { param, reason } => Error::Incompatible { param, reason },
             Self::InvalidSpace(message) => Error::InvalidSpace(message),
             Self::OutOfRange { param, detail } => Error::OutOfRange { param, detail },
+            Self::ResourceLimit { resource, limit } => Error::ResourceLimit { resource, limit },
             Self::Unsupported(message) => Error::Unsupported(message),
             Self::LeaseLost => Error::LeaseLost,
             Self::PageRestart(reason) => {
@@ -2972,6 +3633,9 @@ impl WireError {
             }
             Self::ObserverReadOnly => {
                 Error::Unsupported("remote observer role is read-only".to_owned())
+            }
+            Self::Storage(message) if message.starts_with(BACKPRESSURE_PREFIX) => {
+                Error::Backpressure(message[BACKPRESSURE_PREFIX.len()..].to_owned())
             }
             Self::Storage(message) => Error::Storage(message),
         }
@@ -3059,6 +3723,19 @@ pub(crate) fn write_response<W: Write>(
     write_response_capped(writer, seq, request_id, response, MAX_FRAME_BYTES)
 }
 
+/// Writes an atomic-import commit response with an ambiguity marker if the
+/// response itself cannot fit the transport frame. The backend has already
+/// consumed the staged session before this point, so a caller must not be
+/// invited to retry merely because the result was too large to acknowledge.
+pub(crate) fn write_response_atomic_import_commit<W: Write>(
+    writer: W,
+    seq: u64,
+    request_id: u64,
+    response: &WireResult,
+) -> io::Result<()> {
+    write_response_capped_with_context(writer, seq, request_id, response, MAX_FRAME_BYTES, true)
+}
+
 /// [`write_response`] with an explicit cap, so the substitution path is testable
 /// without materializing a 64-MiB payload.
 fn write_response_capped<W: Write>(
@@ -3067,6 +3744,28 @@ fn write_response_capped<W: Write>(
     request_id: u64,
     response: &WireResult,
     cap: usize,
+) -> io::Result<()> {
+    write_response_capped_with_context(writer, seq, request_id, response, cap, false)
+}
+
+#[cfg(test)]
+fn write_response_capped_atomic_import_commit<W: Write>(
+    writer: W,
+    seq: u64,
+    request_id: u64,
+    response: &WireResult,
+    cap: usize,
+) -> io::Result<()> {
+    write_response_capped_with_context(writer, seq, request_id, response, cap, true)
+}
+
+fn write_response_capped_with_context<W: Write>(
+    writer: W,
+    seq: u64,
+    request_id: u64,
+    response: &WireResult,
+    cap: usize,
+    atomic_import_commit: bool,
 ) -> io::Result<()> {
     let envelope = ResponseEnvelopeRef {
         seq,
@@ -3083,7 +3782,7 @@ fn write_response_capped<W: Write>(
             &ResponseEnvelopeRef {
                 seq,
                 request_id,
-                result: &over_cap_response(cap),
+                result: &over_cap_response(cap, atomic_import_commit),
             },
         ),
     }
@@ -3091,10 +3790,65 @@ fn write_response_capped<W: Write>(
 
 /// The small, aligned error frame substituted for a response that overflows the
 /// cap.
-fn over_cap_response(cap: usize) -> WireResult {
-    WireResult::Err(WireError::Storage(format!(
-        "response exceeds the {cap}-byte frame limit; retry with a smaller page limit"
-    )))
+fn over_cap_response(cap: usize, atomic_import_commit: bool) -> WireResult {
+    let message = if atomic_import_commit {
+        format!("{ATOMIC_IMPORT_UNKNOWN_PREFIX}response exceeds the {cap}-byte frame limit")
+    } else {
+        format!("response exceeds the {cap}-byte frame limit; retry with a smaller page limit")
+    };
+    WireResult::Err(WireError::Storage(message))
+}
+
+/// Trims an outbox page until its complete response envelope fits `cap`.
+///
+/// Core page accounting measures only the durable record representations. The
+/// lifecycle DTO adds a cursor and page wrapper around every item, so the
+/// transport performs one final exact check before writing. Removing only the
+/// trailing items preserves the keyset continuation: the final retained
+/// cursor becomes the next page's `after` anchor. A page whose one remaining
+/// item cannot fit is converted to the existing typed page-too-large error.
+pub(crate) fn trim_outbox_page_response(
+    seq: u64,
+    request_id: u64,
+    response: &mut WireResult,
+    cap: usize,
+) -> io::Result<()> {
+    if !matches!(
+        response,
+        WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
+            LifecycleV1Response::OutboxPage(_)
+        )))
+    ) {
+        return Ok(());
+    }
+    loop {
+        let size = encoded_len(&ResponseEnvelopeRef {
+            seq,
+            request_id,
+            result: response,
+        })?;
+        if size <= cap {
+            return Ok(());
+        }
+
+        let WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
+            LifecycleV1Response::OutboxPage(page),
+        ))) = response
+        else {
+            return Ok(());
+        };
+
+        if page.items.len() <= 1 {
+            *response = WireResult::Err(WireError::PageTooLarge(format!(
+                "{PAGE_ITEM_TOO_LARGE_PREFIX}: outbox page item cannot fit the {cap}-byte frame"
+            )));
+            return Ok(());
+        }
+
+        page.items.pop();
+        page.next = page.items.last().map(|item| item.cursor);
+        page.more = true;
+    }
 }
 
 /// Reads one newline-terminated frame, capped at `cap` bytes.
@@ -3271,18 +4025,25 @@ pub(crate) fn is_page_item_too_large(error: &io::Error) -> bool {
 )]
 mod tests {
     use super::{
-        ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FRAME_RESERVE, FrozenTrialRepr,
-        LIFECYCLE_VERSION, LifecycleChoicesRepr, MAX_FRAME_BYTES, MIN_PAGE_BYTES, PageLimit,
+        ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportResponseEnvelope, AtomicImportV1Response,
+        ChunkWork, ClientHello, ClientRole, DEFAULT_PAGE_BYTES, FRAME_RESERVE, FrozenTrialRepr,
+        LIFECYCLE_VERSION, LifecycleChoicesRepr, LifecycleOutboxCursorRepr, LifecycleOutboxKeyRepr,
+        LifecycleOutboxPageItemRepr, LifecycleOutboxPageRepr, LifecycleOutboxPageRequestRepr,
+        LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, MIN_PAGE_BYTES, PageLimit,
         Payload, Request, RequestEnvelope, RequestEnvelopeRef, ResponseEnvelope,
         ResponseEnvelopeRef, ServerHello, WIRE_VERSION, WireError, WireF64, WireResult,
-        chunk_sync_page, chunk_trial, encode_frame, encoded_len, read_frame, write_frame,
-        write_response_capped,
+        chunk_sync_page, chunk_trial, chunk_trial_with_work, encode_frame, encoded_len,
+        encoded_len_frozen_trial, read_frame, trim_outbox_page_response, write_frame,
+        write_response_capped, write_response_capped_atomic_import_commit,
     };
     use atune_core::error::Error;
-    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
     use atune_core::seed_protocol::ReplicateResult;
     use atune_core::space::{CatChoices, Distribution, ParamValue};
-    use atune_core::storage::SyncPage;
+    use atune_core::storage::{
+        ImportBatchResult, ImportTrialOutcome, OutboxCursor, OutboxKey, OutboxPageItem,
+        OutboxPageRequest, OutboxPhase, OutboxRecord, SyncPage, TerminalOutcome,
+    };
     use atune_core::trial::{FrozenTrial, TrialDelta};
     use std::io::Cursor;
 
@@ -3314,11 +4075,12 @@ mod tests {
             ..PageLimit::default()
         };
 
+        let trial = dense_trial(1, REPORTS);
         let mut collected: Vec<(u64, Vec<WireF64>)> = Vec::new();
         let mut from = 0;
         loop {
-            let (chunk, _) = chunk_trial(dense_trial(1, REPORTS), from, limit, MIN_PAGE_BYTES)
-                .expect("chunking must succeed");
+            let (chunk, _) =
+                chunk_trial(&trial, from, limit, MIN_PAGE_BYTES).expect("chunking must succeed");
             assert_eq!(chunk.total, REPORTS);
             assert_eq!(chunk.from, from);
             assert!(chunk.len() <= 32, "a chunk must honour its bound");
@@ -3339,6 +4101,33 @@ mod tests {
                 .all(|(index, (step, _))| *step == index as u64),
             "the windows must concatenate in report order"
         );
+    }
+
+    #[test]
+    fn indexed_continuation_scans_only_the_emitted_window() {
+        let trial = dense_trial(1, 10_000);
+        let limit = PageLimit {
+            max_intermediates: 2,
+            ..PageLimit::default()
+        };
+        let mut work = ChunkWork::default();
+        let (chunk, _) = chunk_trial_with_work(&trial, 9_000, limit, MIN_PAGE_BYTES, &mut work)
+            .expect("the indexed window fits");
+        assert_eq!(chunk.from, 9_000);
+        assert_eq!(chunk.len(), 2);
+        assert_eq!(work.report_rows_cloned, 2);
+        assert!(
+            work.report_rows_scanned <= 3,
+            "continuation work must not rescan the 9,000-row prefix: {work:?}"
+        );
+        assert_eq!(work.trial_heads_cloned, 1);
+    }
+
+    #[test]
+    fn full_trial_sizing_matches_the_wire_representation_without_report_cloning() {
+        let trial = dense_trial(1, 33);
+        let expected = encoded_len(&FrozenTrialRepr::from(trial.clone())).unwrap();
+        assert_eq!(encoded_len_frozen_trial(&trial).unwrap(), expected);
     }
 
     #[test]
@@ -3367,7 +4156,7 @@ mod tests {
         let mut head: Option<FrozenTrialRepr> = None;
         let mut pages = 0;
         loop {
-            let (chunk, _) = chunk_trial(trial.clone(), from, limit, MIN_PAGE_BYTES)
+            let (chunk, _) = chunk_trial(&trial, from, limit, MIN_PAGE_BYTES)
                 .expect("the nonfinite trial must split into bounded pages");
             let (page_head, _) = chunk.clone().split();
             if let Some(expected) = &head {
@@ -3414,7 +4203,7 @@ mod tests {
     fn a_single_report_over_the_page_budget_is_rejected_before_emission() {
         let mut trial = dense_trial(1, 0);
         trial.intermediates = vec![(0, vec![0.5; 20_000])];
-        let error = chunk_trial(trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
+        let error = chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
             .expect_err("a report larger than one page must fail closed");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("page budget"), "{error}");
@@ -3427,7 +4216,7 @@ mod tests {
             "large".to_owned(),
             serde_json::Value::String("x".repeat(MIN_PAGE_BYTES)),
         );
-        let error = chunk_trial(trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
+        let error = chunk_trial(&trial, 0, PageLimit::default(), MIN_PAGE_BYTES)
             .expect_err("a trial head larger than one page must fail closed");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("page budget"), "{error}");
@@ -3565,7 +4354,7 @@ mod tests {
         let mut from = 0;
         let mut walks = 0;
         loop {
-            let (chunk, measured) = chunk_trial(trial.clone(), from, limit, budget).unwrap();
+            let (chunk, measured) = chunk_trial(&trial, from, limit, budget).unwrap();
             let frame = encoded_len(&WireResult::Ok(Payload::Trial(chunk.clone()))).unwrap();
             assert!(
                 frame <= budget + FRAME_RESERVE,
@@ -3674,6 +4463,100 @@ mod tests {
         let second = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
         let value: String = serde_json::from_slice(&second).unwrap();
         assert_eq!(value, "next", "the stream must stay aligned after a cap");
+    }
+
+    #[test]
+    fn atomic_import_over_cap_response_marks_commit_outcome_unknown() {
+        let response = WireResult::Ok(Payload::AtomicImport(
+            AtomicImportResponseEnvelope::AtomicImportV1(AtomicImportV1Response::Result(
+                ImportBatchResult {
+                    study_ids: Vec::new(),
+                    outcomes: vec![ImportTrialOutcome::Committed],
+                },
+            )),
+        ));
+        let mut buf = Vec::new();
+        write_response_capped_atomic_import_commit(&mut buf, 7, 0x1_0000_0007, &response, 8)
+            .unwrap();
+        let frame = read_frame(&mut Cursor::new(buf), MAX_FRAME_BYTES)
+            .unwrap()
+            .expect("the replacement error frame is present");
+        let envelope: ResponseEnvelope = serde_json::from_slice(&frame).unwrap();
+        assert!(matches!(
+            envelope.result,
+            WireResult::Err(WireError::Storage(message))
+                if message.starts_with(ATOMIC_IMPORT_UNKNOWN_PREFIX)
+        ));
+    }
+
+    #[test]
+    fn outbox_page_final_wire_size_trims_trailing_items_with_a_cursor() {
+        fn item(id: u64) -> LifecycleOutboxPageItemRepr {
+            let key = OutboxKey::new(TrialId::new(id), WorkerId::new(1), 0);
+            LifecycleOutboxPageItemRepr::from(OutboxPageItem::new(
+                OutboxCursor::new(StudyId::new(1), 3, id, key),
+                OutboxRecord {
+                    key,
+                    terminal: TerminalOutcome::Pruned,
+                    phase: OutboxPhase::Initial,
+                    intent: atune_core::storage::FinalizationIntent::new(),
+                    completed_effects: Vec::new(),
+                },
+            ))
+        }
+
+        let cursor = |id| LifecycleOutboxCursorRepr {
+            study: 1,
+            horizon: 3,
+            position: id,
+            key: LifecycleOutboxKeyRepr {
+                trial: id,
+                worker: 1,
+                epoch: 0,
+            },
+        };
+        let page = LifecycleOutboxPageRepr {
+            items: vec![item(1), item(2), item(3)],
+            next: Some(cursor(3)),
+            horizon: 3,
+            more: false,
+        };
+        let full = WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
+            LifecycleV1Response::OutboxPage(page.clone()),
+        )));
+        let mut two = page;
+        two.items.pop();
+        two.next = two.items.last().map(|entry| entry.cursor);
+        two.more = true;
+        let two_response = WireResult::Ok(Payload::Lifecycle(
+            LifecycleResponseEnvelope::LifecycleV1(LifecycleV1Response::OutboxPage(two)),
+        ));
+        let cap = encoded_len(&ResponseEnvelopeRef {
+            seq: 7,
+            request_id: 0x1_0000_0007,
+            result: &two_response,
+        })
+        .unwrap();
+        let mut trimmed = full;
+        trim_outbox_page_response(7, 0x1_0000_0007, &mut trimmed, cap).unwrap();
+        let WireResult::Ok(Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(
+            LifecycleV1Response::OutboxPage(page),
+        ))) = &trimmed
+        else {
+            panic!("expected a trimmed outbox page");
+        };
+        assert_eq!(page.items.len(), 2);
+        assert!(page.more);
+        assert_eq!(page.next, page.items.last().map(|entry| entry.cursor));
+        assert!(
+            encoded_len(&ResponseEnvelopeRef {
+                seq: 7,
+                request_id: 0x1_0000_0007,
+                result: &trimmed,
+            })
+            .unwrap()
+                <= cap
+        );
     }
 
     #[test]
@@ -3787,6 +4670,7 @@ mod tests {
                 reason: "kind changed".into(),
             },
             Error::InvalidSpace("bad".into()),
+            Error::Backpressure("full".into()),
             Error::OutOfRange {
                 param: "x".into(),
                 detail: "nope".into(),
@@ -3806,6 +4690,7 @@ mod tests {
                 | (Error::InvalidSpace(_), Error::InvalidSpace(_))
                 | (Error::Storage(_), Error::Storage(_))
                 | (Error::Unsupported(_), Error::Unsupported(_))
+                | (Error::Backpressure(_), Error::Backpressure(_))
                 | (Error::LeaseLost, Error::LeaseLost) => {}
                 (Error::Incompatible { param: a, .. }, Error::Incompatible { param: b, .. }) => {
                     assert_eq!(a, b, "the offending parameter must survive");
@@ -3852,6 +4737,19 @@ mod tests {
             Error::Incompatible { param, reason }
                 if param == "<categorical>" && reason.contains("schema version 99")
         ));
+    }
+
+    #[test]
+    fn remote_outbox_page_rejects_limits_above_server_budget() {
+        let request = LifecycleOutboxPageRequestRepr {
+            study: 1,
+            after: None,
+            max_records: u64::MAX - 1,
+            max_bytes: u64::MAX - 1,
+        };
+        let error = OutboxPageRequest::try_from(request)
+            .expect_err("the remote must not forward near-unbounded page limits");
+        assert!(matches!(error, Error::ResourceLimit { .. }), "{error:?}");
     }
 
     #[test]

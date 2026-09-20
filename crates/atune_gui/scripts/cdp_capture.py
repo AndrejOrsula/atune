@@ -595,14 +595,30 @@ def main() -> int:
         expected_study = json.dumps(args.study)
         expected_trial = json.dumps(args.trial)
         expected_param = json.dumps(args.param)
+        # Query the context owned by eframe's canvas. The declared WebGL2
+        # route is only accepted when this exact canvas reports a renderer;
+        # external glxinfo or a browser launch flag is not application
+        # renderer evidence. Prefer the unmasked identity when the debug
+        # extension is available, with the standard WebGL2 renderer as the
+        # privacy-preserving fallback.
         expression = (
             "(() => { const canvas = document.querySelector('canvas[data-atune-ready=\"true\"]'); "
             f"if (!canvas || canvas.dataset.atuneView !== {expected_view} "
             f"|| canvas.dataset.atuneStudy !== String({expected_study}) "
             f"|| canvas.dataset.atuneTrial !== {expected_trial} "
             f"|| canvas.dataset.atuneParam !== {expected_param}) return null; "
+            "const gl = canvas.getContext('webgl2'); if (!gl) return null; "
+            "const debug = gl.getExtension('WEBGL_debug_renderer_info'); "
+            "const rendererParameter = debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER; "
+            "const vendorParameter = debug ? debug.UNMASKED_VENDOR_WEBGL : gl.VENDOR; "
+            "const renderer = gl.getParameter(rendererParameter); "
+            "const vendor = gl.getParameter(vendorParameter); "
+            "const version = gl.getParameter(gl.VERSION); "
+            "if ([renderer, vendor, version].some(value => typeof value !== 'string' || !value.trim())) return null; "
             "return {view: canvas.dataset.atuneView, study: canvas.dataset.atuneStudy, "
             "trial: canvas.dataset.atuneTrial, param: canvas.dataset.atuneParam, "
+            "renderer, vendor, version, "
+            "renderer_source: debug ? 'WEBGL_debug_renderer_info' : 'WebGL2RenderingContext.RENDERER', "
             "consoleErrors: Number(document.getElementById('atune-console-errors')?.dataset.count ?? 0)}; })()"
         )
         state: object | None = None

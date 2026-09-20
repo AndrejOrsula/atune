@@ -4,7 +4,7 @@ The mandatory, dependency-light core of [`atune`](https://github.com/AndrejOrsul
 the domain model (studies, trials, search spaces), the four plugin seams
 (`Storage`, `Sampler`, `Scheduler`, `Objective`), and every built-in
 implementation of them that needs no numerical or database dependency. Its whole
-graph is `rand`, `rand_chacha`, `serde`, `serde_json`, `thiserror` — and, on
+graph is `rand`, `rand_chacha`, `serde`, `serde_json`, `thiserror`, `tracing` — and, on
 Unix under the `system` feature, `rustix`.
 
 Most users should depend on the [`atune`](https://crates.io/crates/atune) facade
@@ -46,6 +46,17 @@ operating system — the system clock, thread-parallel `optimize`, the
 filesystem-backed journal and the subprocess executor — sits behind the `system`
 feature, which is on by default and off under `--no-default-features`. CI
 compiles the crate for `wasm32-unknown-unknown` on every change.
+
+## Callback admission
+
+Finalization excludes concurrent calls into the same handle's sampler and
+scheduler. Keep finalization callbacks and synchronous observers short; do not
+synchronously join a worker that needs those seams. Same-thread reentry returns `Error::Backpressure`
+immediately. With `system`, a previously admitted trial reaching a seam during
+another thread's callback waits up to one second, then returns backpressure;
+without `system`, callback contention returns immediately. A long callback can
+therefore interrupt a concurrent objective. This is admission failure, not
+permission to rerun an objective or report with already-persisted effects.
 
 ## Features
 

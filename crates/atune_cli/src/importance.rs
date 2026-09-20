@@ -57,14 +57,18 @@ fn importance_table(importances: &[(String, f64)], raw: bool) -> String {
     } else {
         "importance"
     };
-    let name_width = importances
+    let display_names: Vec<(String, f64)> = importances
+        .iter()
+        .map(|(name, value)| (common::escape_plain_text(name), *value))
+        .collect();
+    let name_width = display_names
         .iter()
         .map(|(name, _)| name.chars().count())
         .max()
         .unwrap_or(0)
         .max("parameter".len());
     let mut out = format!("{:<name_width$}  {:>16}\n", "parameter", header);
-    for (name, value) in importances {
+    for (name, value) in &display_names {
         // Writing into a `String` is infallible; the result is discarded.
         let _ = writeln!(out, "{name:<name_width$}  {:>16}", format!("{value:.6}"));
     }

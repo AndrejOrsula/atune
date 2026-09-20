@@ -418,7 +418,14 @@ fn an_expired_page_emits_a_distinct_restart_event() {
         let config = ServeConfig::new().with_page_session_ttl(Duration::ZERO);
         let _server = std::thread::spawn(move || serve_with(backend, listener, config));
         let remote = RemoteStorage::connect(addr).unwrap();
-        let result = remote.sync_limited(study, atune_core::storage::Cursor::BEGIN, 1);
+        let first = remote
+            .sync_limited(study, atune_core::storage::Cursor::BEGIN, 1)
+            .unwrap();
+        assert!(
+            first.more,
+            "the first page must retain an expiring continuation"
+        );
+        let result = remote.sync_limited(study, first.cursor, 1);
         assert!(
             matches!(result, Err(atune_core::error::Error::Storage(message)) if message.contains("page session"))
         );

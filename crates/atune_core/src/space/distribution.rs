@@ -88,6 +88,21 @@ fn float_grid(low: f64, high: f64, step: f64) -> Option<(f64, f64)> {
     }
 }
 
+/// Whether a finite cell coordinate identifies an integer cell.
+///
+/// This deliberately uses the original strict fractional-cell rule rather than
+/// a magnitude-growing tolerance: a relative tolerance eventually accepts a
+/// genuine half-cell once the quotient grows large. Coordinates outside
+/// `f64`'s exact integer window are refused because their fractional part is no
+/// longer evidence that the original real-valued ratio was integral.
+fn is_representable_cell(cells: f64) -> bool {
+    const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0; // 2^53
+    if !cells.is_finite() || !(0.0..=MAX_EXACT_INTEGER).contains(&cells) {
+        return false;
+    }
+    cells.fract().abs() < f64::EPSILON
+}
+
 /// Whether a numeric range is walked linearly or logarithmically.
 ///
 /// This is the ergonomic front end of the `log` flag on
@@ -427,6 +442,13 @@ impl Distribution {
         reason = "the seed's fields deliberately mirror the live ones, field for field"
     )]
     pub fn is_expansion_of(&self, seed: &Self) -> bool {
+        // This is a public predicate over public enum fields. Do not let an
+        // invalid hand-built value reach the arithmetic below: NaN comparisons
+        // and infinities can otherwise turn an unrepresentable alignment into
+        // a false positive.
+        if self.validate().is_err() || seed.validate().is_err() {
+            return false;
+        }
         match (self, seed) {
             (
                 Self::Float {
@@ -455,7 +477,7 @@ impl Distribution {
                         // derived), and the anchor moved by a whole number
                         // of steps (or not at all).
                         step.to_bits() == seed_step.to_bits()
-                            && ((seed_low - low) / step).fract().abs() < f64::EPSILON
+                            && is_representable_cell(cells_between(*seed_low, *low, *step))
                     }
                     _ => true,
                 }
@@ -1848,6 +1870,108 @@ mod tests {
         );
         assert!(!cat.is_compatible_with(&Distribution::boolean()));
         assert!(Distribution::boolean().is_compatible_with(&Distribution::boolean()));
+    }
+
+    /// Expansion checks accept ordinary exact grids and refuse a genuinely
+    /// half-cell anchor.
+    #[test]
+    fn stepped_expansion_uses_strict_lattice_alignment() {
+        let seed = Distribution::float_step(0.0, 0.75, 0.25).unwrap();
+        let expanded = Distribution::float_step(-0.5, 1.0, 0.25).unwrap();
+        assert!(expanded.is_expansion_of(&seed));
+
+        let misaligned = Distribution::float_step(-0.125, 1.0, 0.25).unwrap();
+        assert!(!misaligned.is_expansion_of(&seed));
+
+        // At 2^51 a magnitude-growing tolerance of `2 * EPSILON * cells`
+        // already spans a half-cell. The original strict fractional-cell rule
+        // must still reject this genuine misalignment.
+        let seed_low = 2_251_799_813_685_248.5; // 2^51 + 0.5, exactly representable
+        let seed = Distribution::Float {
+            low: seed_low,
+            high: seed_low + 1.0,
+            log: false,
+            step: Some(1.0),
+        };
+        let expanded = Distribution::Float {
+            low: 0.0,
+            high: seed_low + 2.0,
+            log: false,
+            step: Some(1.0),
+        };
+        assert!(!expanded.is_expansion_of(&seed));
+    }
+
+    /// The anchor difference may overflow even though the number of cells is
+    /// ordinary. The scaled subtraction path handles an aligned endpoint and
+    /// still rejects a half-cell offset.
+    #[test]
+    fn stepped_expansion_handles_finite_wide_anchors() {
+        let seed_low = 1.0e308;
+        let seed_high = 1.01e308;
+        let step = 1.0e300;
+        let seed = Distribution::Float {
+            low: seed_low,
+            high: seed_high,
+            log: false,
+            step: Some(step),
+        };
+        let aligned = Distribution::Float {
+            low: -1.0e308,
+            high: seed_high,
+            log: false,
+            step: Some(step),
+        };
+        assert!(seed.validate().is_ok());
+        assert!(aligned.validate().is_ok());
+        assert_eq!(seed_low - (-1.0e308), f64::INFINITY);
+        assert!(aligned.is_expansion_of(&seed));
+
+        let misaligned = Distribution::Float {
+            low: -1.0e308 + 0.5e300,
+            high: seed_high,
+            log: false,
+            step: Some(step),
+        };
+        assert!(misaligned.validate().is_ok());
+        assert!(!misaligned.is_expansion_of(&seed));
+    }
+
+    /// A ratio too fine or too large to carry an exact cell coordinate is not
+    /// evidence of alignment. Public hand-built malformed variants also stay a
+    /// clean false rather than exploiting NaN comparison behavior.
+    #[test]
+    fn stepped_expansion_rejects_unrepresentable_and_invalid_inputs() {
+        let seed = Distribution::Float {
+            low: 0.0,
+            high: 1.0e-320,
+            log: false,
+            step: Some(1.0e-320),
+        };
+        let too_fine = Distribution::Float {
+            low: -1.0,
+            high: 1.0e-320,
+            log: false,
+            step: Some(1.0e-320),
+        };
+        assert!(!too_fine.is_expansion_of(&seed));
+
+        let valid = Distribution::float(0.0, 1.0).unwrap();
+        let reversed = Distribution::Float {
+            low: 1.0,
+            high: 0.0,
+            log: false,
+            step: None,
+        };
+        let nonfinite = Distribution::Float {
+            low: 0.0,
+            high: f64::INFINITY,
+            log: false,
+            step: None,
+        };
+        assert!(!valid.is_expansion_of(&reversed));
+        assert!(!valid.is_expansion_of(&nonfinite));
+        assert!(!nonfinite.is_expansion_of(&valid));
     }
 
     // ----------------------------------------------------------------- serde

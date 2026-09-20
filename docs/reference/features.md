@@ -35,7 +35,7 @@ hand-written and is never touched.
 
 Forwards `atune_core`'s OS-facility gate (system clock, thread-parallel `optimize`). Turning it off keeps the facade `wasm32`-compatible.
 
-Enables `atune_core/system`.
+Enables `atune_core/system`, `dep:same-file`, `dep:tempfile`, `dep:rustix`, `dep:exacl`, `dep:windows-permissions`.
 
 ### `conformance`
 

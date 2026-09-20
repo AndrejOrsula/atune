@@ -193,9 +193,10 @@ pub(crate) fn config_block(trial: &FrozenTrial) -> String {
     let mut out = String::new();
     for (name, value) in &trial.params {
         out.push_str("  ");
-        out.push_str(name);
+        out.push_str(&common::escape_plain_text(name));
         out.push_str(" = ");
-        out.push_str(&common::render_value(trial.distributions.get(name), value));
+        let rendered = common::render_value(trial.distributions.get(name), value);
+        out.push_str(&common::escape_plain_text(&rendered));
         out.push('\n');
     }
     out
@@ -253,8 +254,12 @@ fn format_params(trial: &FrozenTrial) -> String {
         .iter()
         .map(|(name, value)| {
             format!(
-                "{name}={}",
-                common::render_value(trial.distributions.get(name), value)
+                "{}={}",
+                common::escape_plain_text(name),
+                common::escape_plain_text(&common::render_value(
+                    trial.distributions.get(name),
+                    value,
+                ))
             )
         })
         .collect::<Vec<_>>()

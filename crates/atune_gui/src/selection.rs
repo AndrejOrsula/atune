@@ -1,7 +1,7 @@
 //! Validated, stable view selection for visual evidence and browser links.
 
 use crate::data::StudyData;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Which chart is on screen, in the order used by the sidebar and harness.
@@ -129,8 +129,12 @@ impl Selection {
     ///
     /// Recognized keys are `view`, `study`, `trial`, and `param`. Unknown keys
     /// are ignored so ordinary browser query extensions do not alter the app.
-    /// Missing keys keep the normal defaults. Recognized values are strict and
-    /// validated against the supplied study data.
+    /// Missing keys keep the normal defaults. Recognized values are strict.
+    /// View, study, trial, and argument combinations are validated against the
+    /// supplied study data, while a requested slice/growth parameter is
+    /// retained even when it has no observation. The view then renders an
+    /// explicit no-data state instead of silently selecting a different
+    /// parameter.
     pub(crate) fn from_map(
         map: &BTreeMap<String, Vec<String>>,
         studies: &[StudyData],
@@ -158,7 +162,7 @@ impl Selection {
         let trial = parse_u64(one(map, "trial")?, "trial")?;
         let parameter = one(map, "param")?.map(str::to_owned);
         let fanned = fanned_trials(&studies[study]);
-        let parameters = parameter_names(&studies[study]);
+        let parameters = studies[study].parameter_names();
 
         let band_trial = match (view, trial) {
             (ViewKind::Bands, Some(number)) => {
@@ -181,20 +185,9 @@ impl Selection {
         };
 
         let parameter = match (view, parameter) {
-            (ViewKind::Slice | ViewKind::Growth, Some(name)) => {
-                if !parameters.contains(&name) {
-                    return Err(SelectionError(format!(
-                        "parameter `{name}` is not present in study {study}"
-                    )));
-                }
-                name
-            }
+            (ViewKind::Slice | ViewKind::Growth, Some(name)) => name,
             (ViewKind::Slice | ViewKind::Growth, None) => {
-                parameters.first().cloned().ok_or_else(|| {
-                    SelectionError(format!(
-                        "study {study} has no parameter for the selected view"
-                    ))
-                })?
+                parameters.first().cloned().unwrap_or_default()
             }
             (_, Some(_)) => {
                 return Err(SelectionError(
@@ -272,20 +265,64 @@ fn fanned_trials(data: &StudyData) -> Vec<u64> {
         .collect()
 }
 
-fn parameter_names(data: &StudyData) -> Vec<String> {
-    data.view
-        .completed()
-        .flat_map(|trial| trial.params.names().cloned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Selection, ViewKind};
+    use crate::data::StudyData;
     use crate::demo;
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use atune_core::storage::SnapshotConsistency;
+    use atune_core::study::{Direction, StudyView};
+    use atune_core::trial::{FrozenTrial, TrialState};
     use std::collections::BTreeMap;
+
+    fn ongoing_fixture() -> Vec<StudyData> {
+        let study = StudyId::new(7);
+        let schema =
+            SpaceSchema::new([
+                ParamSpec::new("declared", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+            ])
+            .unwrap();
+        let mut view = StudyView::new(study, vec![Direction::Minimize], Some(schema));
+
+        let mut running = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), study, 0);
+        running.state = TrialState::Running;
+        running.params.insert("running", ParamValue::F64(0.5));
+        view.upsert(running);
+
+        let mut failed = FrozenTrial::new(TrialId::new(2), TrialNumber::new(1), study, 0);
+        failed.state = TrialState::Failed;
+        failed.params.insert("failed", ParamValue::F64(0.4));
+        view.upsert(failed);
+
+        let mut pruned = FrozenTrial::new(TrialId::new(3), TrialNumber::new(2), study, 0);
+        pruned.state = TrialState::Pruned;
+        pruned.params.insert("pruned", ParamValue::F64(0.3));
+        pruned.distributions.insert(
+            "pruned_policy".to_owned(),
+            Distribution::float(0.0, 1.0).unwrap(),
+        );
+        view.upsert(pruned);
+
+        let mut paused = FrozenTrial::new(TrialId::new(4), TrialNumber::new(3), study, 0);
+        paused.state = TrialState::Paused;
+        paused
+            .params
+            .insert("conditional.branch", ParamValue::F64(0.2));
+        view.upsert(paused);
+
+        vec![StudyData {
+            name: "ongoing".to_owned(),
+            source: "fixture".to_owned(),
+            consistency: SnapshotConsistency::Atomic,
+            pending_finalizations: Vec::new(),
+            view,
+            policies: atune_core::space::SpacePolicy::new(),
+            importances: Vec::new(),
+            findings: Vec::new(),
+        }]
+    }
 
     #[test]
     fn every_view_has_a_stable_round_trip_slug() {
@@ -339,5 +376,87 @@ mod tests {
             (String::from("trial"), vec![String::from("1")]),
         ]);
         assert!(Selection::from_map(&invalid, &studies).is_err());
+    }
+
+    #[test]
+    fn route_retains_requested_unavailable_parameter_for_no_data() {
+        let studies = demo::demo_studies();
+        for view in [ViewKind::Slice, ViewKind::Growth] {
+            let map = BTreeMap::from([
+                (String::from("view"), vec![view.slug().to_owned()]),
+                (String::from("param"), vec![String::from("missing")]),
+            ]);
+            let selection = Selection::from_map(&map, &studies)
+                .expect("an unavailable observation is a valid empty selection")
+                .expect("route present");
+            assert_eq!(selection.view, view);
+            assert_eq!(selection.parameter, "missing");
+        }
+    }
+
+    #[test]
+    fn route_keeps_empty_parameter_for_empty_slice_or_growth_study() {
+        let study = StudyId::new(9);
+        let studies = vec![StudyData {
+            name: "empty".to_owned(),
+            source: "fixture".to_owned(),
+            consistency: SnapshotConsistency::Atomic,
+            pending_finalizations: Vec::new(),
+            view: StudyView::new(study, vec![Direction::Minimize], None),
+            policies: atune_core::space::SpacePolicy::new(),
+            importances: Vec::new(),
+            findings: Vec::new(),
+        }];
+
+        for view in [ViewKind::Slice, ViewKind::Growth] {
+            let map = BTreeMap::from([(String::from("view"), vec![view.slug().to_owned()])]);
+            let selection = Selection::from_map(&map, &studies)
+                .expect("an empty study still has a valid view selection")
+                .expect("route present");
+            assert_eq!(selection.view, view);
+            assert!(selection.parameter.is_empty());
+        }
+    }
+
+    #[test]
+    fn route_still_rejects_invalid_view_study_and_irrelevant_arguments() {
+        let studies = demo::demo_studies();
+
+        let unknown_view = BTreeMap::from([(String::from("view"), vec![String::from("nope")])]);
+        assert!(Selection::from_map(&unknown_view, &studies).is_err());
+
+        let unknown_study = BTreeMap::from([
+            (String::from("view"), vec![String::from("history")]),
+            (String::from("study"), vec![String::from("99")]),
+        ]);
+        assert!(Selection::from_map(&unknown_study, &studies).is_err());
+
+        let irrelevant_param = BTreeMap::from([
+            (String::from("view"), vec![String::from("history")]),
+            (String::from("param"), vec![String::from("missing")]),
+        ]);
+        assert!(Selection::from_map(&irrelevant_param, &studies).is_err());
+    }
+
+    #[test]
+    fn route_accepts_parameters_from_running_failed_and_pruned_trials() {
+        let studies = ongoing_fixture();
+        for parameter in [
+            "declared",
+            "running",
+            "failed",
+            "pruned",
+            "pruned_policy",
+            "conditional.branch",
+        ] {
+            let map = BTreeMap::from([
+                (String::from("view"), vec![String::from("slice")]),
+                (String::from("param"), vec![String::from(parameter)]),
+            ]);
+            let selection = Selection::from_map(&map, &studies)
+                .expect("parameter from every trial state should validate")
+                .expect("route present");
+            assert_eq!(selection.parameter, parameter);
+        }
     }
 }

@@ -76,6 +76,9 @@ syn = { workspace = true, features = ["visit"] }
 # `atune_derive`'s, and already in the lockfile as syn's own dependency.
 proc-macro2 = { workspace = true }
 thiserror = { workspace = true }
+# Cargo's metadata output is JSON. Decode it with the workspace's exact parser
+# rather than splitting escaped strings by hand.
+serde_json = { workspace = true }
 # The feature matrix documents each feature with the comment block above it in
 # `Cargo.toml`, and a serde-shaped `toml` parse DISCARDS comments — they are not
 # data. `toml_edit` keeps them as key decoration, which is the only way to read

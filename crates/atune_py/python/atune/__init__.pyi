@@ -401,10 +401,10 @@ class Study:
         outside the distribution the objective declares raises then, faithfully.
 
         On determinism: an enqueued study is **replayable, not pre-determined**.
-        Which trial number
-        a template lands on depends on which `ask` claims it, and under `n_jobs > 1`
-        that is thread scheduling. The values are of course exactly what was
-        enqueued.
+        Which trial number a template lands on depends on which `ask` claims it,
+        and under `n_jobs > 1` that is thread scheduling. The values are of
+        course exactly what was enqueued. Unconsumed templates remain in the
+        in-process core queue after a stopped or failed run.
         """
 
     def get_trials(self, states: Sequence[str | TrialState] | None = None) -> list[FrozenTrial]:
@@ -636,10 +636,10 @@ class Study:
         study.optimize(objective, n_trials=None)   # ends at the first good trial
         ```
 
-        Calling it **outside** a run is harmless and does nothing: `optimize`
-        clears the flag before its first trial, so a stray `stop()` cannot make
+        Calling it **outside** a run is harmless and does nothing: each
+        `optimize` owns a fresh run-local flag, so a stray `stop()` cannot make
         the next run end before it starts. (Optuna raises there instead. A
-        no-op is this binding's answer because the flag has no run to act on, and
+        no-op is this binding's answer because no active session exists, and
         nothing about the study is left changed by the call.)
 
         It is a request about *new* trials, not a cancellation: the objective in

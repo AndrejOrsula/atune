@@ -141,16 +141,20 @@ fn finding_block(finding: &Finding) -> String {
     let mut out = String::new();
     match &finding.parameter {
         Some(name) => {
-            let _ = writeln!(out, "! {name}");
-            let _ = writeln!(out, "  {}", finding.message);
+            let _ = writeln!(out, "! {}", common::escape_plain_text(name));
+            let _ = writeln!(out, "  {}", common::escape_plain_text(&finding.message));
         }
         None => {
-            let _ = writeln!(out, "! {}", finding.message);
+            let _ = writeln!(out, "! {}", common::escape_plain_text(&finding.message));
         }
     }
-    let _ = writeln!(out, "  Fix:  {}", finding.fix.description);
+    let _ = writeln!(
+        out,
+        "  Fix:  {}",
+        common::escape_plain_text(&finding.fix.description)
+    );
     if let Some(param_line) = &finding.fix.param_line {
-        let _ = writeln!(out, "  Try:  {param_line}");
+        let _ = writeln!(out, "  Try:  {}", common::escape_plain_text(param_line));
     }
     out
 }

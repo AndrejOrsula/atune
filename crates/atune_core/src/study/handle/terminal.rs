@@ -5,6 +5,8 @@ use super::{
     StudyView, TerminalOutcome, TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage,
     TrialNumber, TrialOwnerToken, TrialState, TrialTemplate, combine_errors, terminal_state,
 };
+use crate::storage::OutboxPageRequest;
+use crate::study::finalization::FinalizationLease;
 use crate::telemetry::OperationId;
 
 impl Study {
@@ -93,6 +95,17 @@ impl Study {
     /// runs the same atomic outbox and callback pipeline as [`tell`](Self::tell).
     #[doc(hidden)]
     pub fn finalize_owned(&self, token: TrialOwnerToken, outcome: TerminalOutcome) -> Result<()> {
+        let admission = self.enter_finalization()?;
+        let result = self.finalize_owned_inner(token, outcome, &admission);
+        self.complete_finalization_owned(admission, result)
+    }
+
+    fn finalize_owned_inner(
+        &self,
+        token: TrialOwnerToken,
+        outcome: TerminalOutcome,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<()> {
         let trial = self.storage.get_trial(token.trial_id())?;
         if trial.study != self.id {
             return Err(Error::Conflict(format!(
@@ -125,17 +138,17 @@ impl Study {
         } else {
             let mut intent = FinalizationIntent::new();
             let intent = match (|| -> Result<FinalizationIntent> {
-                if let Some(state) = self.sampler.state()? {
+                if let Some(state) = self.capture_sampler_state(admission)? {
                     intent = intent.with_sampler_state(state);
                 }
-                if let Some(state) = self.scheduler.state()? {
+                if let Some(state) = self.capture_scheduler_state(admission)? {
                     intent = intent.with_scheduler_state(state);
                 }
                 Ok(intent)
             })() {
                 Ok(intent) => intent,
                 Err(error) => {
-                    return self.terminalize_failed_after_error(
+                    return self.terminalize_failed_after_error_owned(
                         lifecycle,
                         token,
                         trial.id,
@@ -143,17 +156,19 @@ impl Study {
                         error,
                         FinalizationIntent::new(),
                         "external terminal preparation failed",
+                        admission,
                     );
                 }
             };
-            if let Err(error) = lifecycle.terminal_with_intent(
+            if let Err(error) = lifecycle.terminal_with_intent_owned(
+                admission.token(),
                 TerminalRequest::new(token, outcome).with_operation(operation),
                 intent,
             ) {
                 if matches!(error, Error::LeaseLost) {
                     return Err(error);
                 }
-                return self.terminalize_failed_after_error(
+                return self.terminalize_failed_after_error_owned(
                     lifecycle,
                     token,
                     trial.id,
@@ -161,6 +176,7 @@ impl Study {
                     error,
                     FinalizationIntent::new(),
                     "external terminalization failed",
+                    admission,
                 );
             }
             true
@@ -179,7 +195,7 @@ impl Study {
                 operation: self.end_trial_operation(trial.id),
             });
         }
-        self.process_outbox(key, operation)
+        self.process_outbox_owned(key, operation, admission)
     }
 
     /// Suspends a trial, keeping its checkpoint — the execution of
@@ -213,17 +229,27 @@ impl Study {
     /// Recoverable non-consuming form of [`tell_paused`](Self::tell_paused).
     #[doc(hidden)]
     pub fn tell_paused_recoverable(&self, ctx: &mut TrialCtx<'_>) -> Result<()> {
+        let admission = self.enter_finalization()?;
+        let result = self.tell_paused_recoverable_owned(ctx, &admission);
+        self.complete_finalization_owned(admission, result)
+    }
+
+    fn tell_paused_recoverable_owned(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<()> {
         let meta = *ctx.meta();
         let trial = meta.id;
         let lifecycle = self.lifecycle()?;
         let token = ctx.owner_token()?;
         let retry = self.retry_for_attempt(ctx);
-        let sampler_state = match self.sampler.state() {
+        let sampler_state = match self.capture_sampler_state(admission) {
             Ok(state) => state,
             Err(error) => {
                 let intent = self.fallback_finalization_intent(ctx, retry);
                 ctx.stop_lease();
-                return self.terminalize_failed_after_error(
+                return self.terminalize_failed_after_error_owned(
                     lifecycle,
                     token,
                     trial,
@@ -231,16 +257,17 @@ impl Study {
                     error,
                     intent,
                     "pause state preparation failed",
+                    admission,
                 );
             }
         };
-        let scheduler_state = match self.scheduler.state() {
+        let scheduler_state = match self.capture_scheduler_state(admission) {
             Ok(state) => state,
             Err(error) => {
                 let mut intent = self.fallback_finalization_intent(ctx, retry);
                 intent.sampler_state = sampler_state;
                 ctx.stop_lease();
-                return self.terminalize_failed_after_error(
+                return self.terminalize_failed_after_error_owned(
                     lifecycle,
                     token,
                     trial,
@@ -248,20 +275,24 @@ impl Study {
                     error,
                     intent,
                     "pause state preparation failed",
+                    admission,
                 );
             }
         };
-        if let Err(error) = ctx.fenced_mutate(FencedMutation::PauseWithState {
-            sampler_state,
-            scheduler_state,
-        }) {
+        if let Err(error) = ctx.fenced_mutate_owned(
+            admission.token(),
+            FencedMutation::PauseWithState {
+                sampler_state,
+                scheduler_state,
+            },
+        ) {
             if matches!(error, Error::LeaseLost) {
                 ctx.stop_lease();
                 return Err(error);
             }
             let intent = self.fallback_finalization_intent(ctx, retry);
             ctx.stop_lease();
-            return self.terminalize_failed_after_error(
+            return self.terminalize_failed_after_error_owned(
                 lifecycle,
                 token,
                 trial,
@@ -269,6 +300,7 @@ impl Study {
                 error,
                 intent,
                 "pause commit failed",
+                admission,
             );
         }
         ctx.stop_lease();
@@ -317,18 +349,13 @@ impl Study {
         FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(0, replacement))
     }
 
-    /// Terminalizes a still-running owner as `Failed` after a prior lifecycle
-    /// step failed.
-    ///
-    /// This is the last safety boundary before a consumed context is dropped.
-    /// The fallback always asks storage for the atomic terminal-plus-initial-
-    /// outbox commit. If that fallback or its durable cleanup fails, both
-    /// failures are returned alongside the original error.
+    /// Terminalizes a failure while the caller already owns local finalization
+    /// admission.
     #[allow(
         clippy::too_many_arguments,
         reason = "the recovery boundary records the exact lifecycle token, trial identity, cause, intent, and diagnostic context"
     )]
-    fn terminalize_failed_after_error(
+    fn terminalize_failed_after_error_owned(
         &self,
         lifecycle: &dyn TrialLifecycleStorage,
         token: TrialOwnerToken,
@@ -337,10 +364,12 @@ impl Study {
         primary: Error,
         intent: FinalizationIntent,
         context: &str,
+        admission: &FinalizationLease<'_>,
     ) -> Result<()> {
         let failure = TerminalOutcome::Failed(format!("{context}: {primary}"));
         let operation = self.trial_operation(trial);
-        match lifecycle.terminal_with_intent(
+        match lifecycle.terminal_with_intent_owned(
+            admission.token(),
             TerminalRequest::new(token, failure).with_operation(operation),
             intent,
         ) {
@@ -354,7 +383,7 @@ impl Study {
                     to: TrialState::Failed,
                     operation: self.end_trial_operation(trial),
                 });
-                match self.process_outbox(key, operation) {
+                match self.process_outbox_owned(key, operation, admission) {
                     Ok(()) => Err(primary),
                     Err(cleanup) => Err(combine_errors(
                         "failed lifecycle recovery cleanup",
@@ -387,13 +416,46 @@ impl Study {
     ) -> Result<()> {
         let meta = *ctx.meta();
         let token = ctx.owner_token()?;
-        let key = OutboxKey::from_token(token);
-        let terminal_state = terminal_state(&outcome);
         // The operation is owned by the running trial. Read it before the
         // terminal event below removes it, then use the same value for every
         // outbox request in this live drain.
         let operation = self.trial_operation(meta.id);
         let lifecycle = self.lifecycle()?;
+        let admission = match self.enter_finalization() {
+            Ok(admission) => admission,
+            Err(Error::Backpressure(_)) => {
+                // A same-handle finalizer cannot be joined from a callback:
+                // doing so would wait on the very callback that is trying to
+                // re-enter the handle. Commit only the state-free terminal
+                // intent and let the active drainer rescan it. A durable
+                // owner on another handle follows the same path, but the
+                // recovery attempt below reports typed backpressure.
+                return self.terminal_ctx_state_free(ctx, &outcome, retry, operation, lifecycle);
+            }
+            Err(error) => return Err(error),
+        };
+        let result =
+            self.terminal_ctx_owned(ctx, outcome, retry, token, operation, lifecycle, &admission);
+        self.complete_finalization_owned(admission, result)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the durable outbox phase machine keeps its ordered recovery steps together"
+    )]
+    fn terminal_ctx_owned(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        outcome: TerminalOutcome,
+        retry: Option<(TrialId, u32)>,
+        token: TrialOwnerToken,
+        operation: OperationId,
+        lifecycle: &dyn TrialLifecycleStorage,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<()> {
+        let meta = *ctx.meta();
+        let key = OutboxKey::from_token(token);
+        let terminal_state = terminal_state(&outcome);
         let committed_now = if let Some(record) = lifecycle.get_outbox(key)? {
             if record.key != key {
                 return Err(Error::Conflict(format!(
@@ -409,13 +471,13 @@ impl Study {
             }
             false
         } else {
-            let intent = match self.prepare_finalization_intent(ctx, retry) {
+            let intent = match self.prepare_finalization_intent(ctx, retry, admission) {
                 Ok(intent) => intent,
                 Err(error) => {
                     let fallback_retry = retry.or_else(|| self.retry_for_attempt(ctx));
                     let fallback = self.fallback_finalization_intent(ctx, fallback_retry);
                     ctx.stop_lease();
-                    return self.terminalize_failed_after_error(
+                    return self.terminalize_failed_after_error_owned(
                         lifecycle,
                         token,
                         meta.id,
@@ -423,10 +485,12 @@ impl Study {
                         error,
                         fallback,
                         "terminal preparation failed",
+                        admission,
                     );
                 }
             };
-            if let Err(error) = lifecycle.terminal_with_intent(
+            if let Err(error) = lifecycle.terminal_with_intent_owned(
+                admission.token(),
                 TerminalRequest::new(token, outcome).with_operation(operation),
                 intent,
             ) {
@@ -437,7 +501,7 @@ impl Study {
                 let fallback_retry = retry.or_else(|| self.retry_for_attempt(ctx));
                 let fallback = self.fallback_finalization_intent(ctx, fallback_retry);
                 ctx.stop_lease();
-                return self.terminalize_failed_after_error(
+                return self.terminalize_failed_after_error_owned(
                     lifecycle,
                     token,
                     meta.id,
@@ -445,6 +509,7 @@ impl Study {
                     error,
                     fallback,
                     "terminalization failed",
+                    admission,
                 );
             }
             true
@@ -461,7 +526,182 @@ impl Study {
                 operation: self.end_trial_operation(meta.id),
             });
         }
-        self.process_outbox(key, operation)
+        self.process_outbox_owned(key, operation, admission)
+    }
+
+    /// Commits a terminal outcome without invoking or replacing either shared
+    /// sampler/scheduler seam while another finalizer owns the study.
+    ///
+    /// The active drainer is notified after the atomic terminal/outbox commit.
+    /// If contention came from another handle or process, this method attempts
+    /// a normal recovery so the caller gets a typed backpressure error instead
+    /// of silently claiming that the outbox was drained.
+    fn terminal_ctx_state_free(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        outcome: &TerminalOutcome,
+        retry: Option<(TrialId, u32)>,
+        operation: OperationId,
+        lifecycle: &dyn TrialLifecycleStorage,
+    ) -> Result<()> {
+        let meta = *ctx.meta();
+        let token = ctx.owner_token()?;
+        let intent = match self.prepare_state_free_intent(ctx, retry) {
+            Ok(intent) => intent,
+            Err(error) => {
+                let fallback_retry = retry.or_else(|| self.retry_for_attempt(ctx));
+                let fallback = self.fallback_finalization_intent(ctx, fallback_retry);
+                ctx.stop_lease();
+                return self.terminalize_failed_state_free_after_error(
+                    ctx,
+                    token,
+                    meta.id,
+                    meta.number,
+                    error,
+                    fallback,
+                    "terminal preparation failed",
+                    operation,
+                    lifecycle,
+                );
+            }
+        };
+        if let Err(error) = lifecycle.terminal_with_intent(
+            TerminalRequest::new(token, outcome.clone()).with_operation(operation),
+            intent,
+        ) {
+            if matches!(error, Error::LeaseLost) {
+                ctx.stop_lease();
+                return Err(error);
+            }
+            let fallback_retry = retry.or_else(|| self.retry_for_attempt(ctx));
+            let fallback = self.fallback_finalization_intent(ctx, fallback_retry);
+            ctx.stop_lease();
+            return self.terminalize_failed_state_free_after_error(
+                ctx,
+                token,
+                meta.id,
+                meta.number,
+                error,
+                fallback,
+                "terminalization failed",
+                operation,
+                lifecycle,
+            );
+        }
+        self.finish_state_free_terminal(ctx, meta.id, meta.number, terminal_state(outcome))
+    }
+
+    /// Commits a failed terminal outcome after state-free preparation or commit
+    /// failed. The fallback intent contains only the already-decided retry;
+    /// fork preparation is intentionally not attempted again.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the state-free recovery boundary records the exact lifecycle token, trial identity, cause, intent, and diagnostic context"
+    )]
+    fn terminalize_failed_state_free_after_error(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        token: TrialOwnerToken,
+        trial: TrialId,
+        number: TrialNumber,
+        primary: Error,
+        intent: FinalizationIntent,
+        context: &str,
+        operation: OperationId,
+        lifecycle: &dyn TrialLifecycleStorage,
+    ) -> Result<()> {
+        let failure = TerminalOutcome::Failed(format!("{context}: {primary}"));
+        match lifecycle.terminal_with_intent(
+            TerminalRequest::new(token, failure).with_operation(operation),
+            intent,
+        ) {
+            Ok(_) => {
+                match self.finish_state_free_terminal(ctx, trial, number, TrialState::Failed) {
+                    Ok(()) => Err(primary),
+                    Err(cleanup) => Err(combine_errors(
+                        "failed lifecycle recovery cleanup",
+                        &primary,
+                        &cleanup,
+                    )),
+                }
+            }
+            Err(cleanup) => Err(combine_errors(
+                "failed lifecycle recovery terminal fallback",
+                &primary,
+                &cleanup,
+            )),
+        }
+    }
+
+    /// Publishes a state-free terminal event and either hands its outbox to an
+    /// active drainer or acquires admission for a local recovery pass.
+    fn finish_state_free_terminal(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        trial: TrialId,
+        number: TrialNumber,
+        state: TrialState,
+    ) -> Result<()> {
+        ctx.stop_lease();
+        self.emit(StudyEvent::TrialStateChanged {
+            study: self.id,
+            trial,
+            number,
+            worker: self.worker,
+            from: TrialState::Running,
+            to: state,
+            operation: self.end_trial_operation(trial),
+        });
+
+        if self.request_finalization_rescan()? {
+            return Ok(());
+        }
+        // Another worker may still be inside an ordinary sampler/scheduler
+        // callback. The state-free terminal commit is safe, but finalization
+        // admission must wait for that callback to leave. The enclosing
+        // optimization loop performs one recovery pass after all workers
+        // join; a manual caller can invoke `recover_finalizations` explicitly.
+        if self.seam_calls_in_flight()? {
+            return Ok(());
+        }
+        let Some(admission) = self.try_enter_finalization_for_recovery()? else {
+            // A same-handle drainer or an ordinary seam call won the race
+            // after the state-free commit. Its eventual optimization recovery
+            // owns the durable outbox; this caller must not report a transient
+            // local admission collision as an objective failure.
+            return Ok(());
+        };
+        self.recover_finalizations_owned(admission)
+    }
+
+    /// Builds fork/retry effects without touching stateful seams.
+    fn prepare_state_free_intent(
+        &self,
+        ctx: &TrialCtx<'_>,
+        retry: Option<(TrialId, u32)>,
+    ) -> Result<FinalizationIntent> {
+        let mut intent = FinalizationIntent::new();
+        let mut next_id = 0_u32;
+        for fork in ctx.forks() {
+            let template = self.build_fork_template(fork.parent, &fork.mutation)?;
+            let replacement =
+                ReplacementSpec::new(template, 0, None).with_max_trials(self.budget.max_trials);
+            intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
+            next_id = next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
+                param: "forks".into(),
+                detail: "more than u32::MAX finalization effects".into(),
+            })?;
+        }
+        if let Some((source, attempt)) = retry {
+            let replacement = ReplacementSpec::new(
+                TrialTemplate::fixed(ctx.configuration_snapshot()),
+                attempt,
+                Some(source),
+            )
+            .with_max_trials(self.budget.max_trials);
+            intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
+        }
+        Ok(intent)
     }
 
     /// Builds state and effects that must commit with the terminal outcome.
@@ -469,12 +709,13 @@ impl Study {
         &self,
         ctx: &TrialCtx<'_>,
         retry: Option<(TrialId, u32)>,
+        admission: &FinalizationLease<'_>,
     ) -> Result<FinalizationIntent> {
         let mut intent = FinalizationIntent::new();
-        if let Some(state) = self.sampler.state()? {
+        if let Some(state) = self.capture_sampler_state(admission)? {
             intent = intent.with_sampler_state(state);
         }
-        if let Some(state) = self.scheduler.state()? {
+        if let Some(state) = self.capture_scheduler_state(admission)? {
             intent = intent.with_scheduler_state(state);
         }
         let mut next_id = 0_u32;
@@ -500,27 +741,195 @@ impl Study {
         Ok(intent)
     }
 
+    /// Captures the sampler state while the finalization coordinator owns the
+    /// local seam runtime.
+    fn capture_sampler_state(
+        &self,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<Option<crate::storage::StateBlob>> {
+        let baseline_present = self.storage.get_state(Scope::Sampler(self.id))?.is_some();
+        admission.call_with_baseline(baseline_present, || self.sampler.state())
+    }
+
+    /// Captures the scheduler state while the finalization coordinator owns the
+    /// local seam runtime.
+    fn capture_scheduler_state(
+        &self,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<Option<crate::storage::StateBlob>> {
+        let baseline_present = self.storage.get_state(Scope::Scheduler(self.id))?.is_some();
+        admission.call_with_baseline(baseline_present, || self.scheduler.state())
+    }
+
+    /// Completes every exit from a locally admitted finalization.
+    ///
+    /// A concurrent state-free terminal may have committed an outbox while
+    /// this admission was active. The lease must observe that handoff before
+    /// it releases local and durable ownership. On an error, retain the
+    /// original failure and append only cleanup or rescan failures.
+    fn complete_finalization_owned(
+        &self,
+        mut admission: FinalizationLease<'_>,
+        mut result: Result<()>,
+    ) -> Result<()> {
+        loop {
+            match result {
+                Ok(()) => {
+                    if admission.finish_or_rescan()? {
+                        result = self.recover_finalizations_inner(&admission);
+                    } else {
+                        return Ok(());
+                    }
+                }
+                Err(primary) => match admission.finish_or_rescan() {
+                    Ok(true) => {
+                        result = match self.recover_finalizations_inner(&admission) {
+                            Ok(()) => Err(primary),
+                            Err(cleanup) => Err(combine_errors(
+                                "finalization rescan cleanup",
+                                &primary,
+                                &cleanup,
+                            )),
+                        };
+                    }
+                    Ok(false) => return Err(primary),
+                    Err(cleanup) => {
+                        return Err(combine_errors(
+                            "finalization completion cleanup",
+                            &primary,
+                            &cleanup,
+                        ));
+                    }
+                },
+            }
+        }
+    }
+
     /// Replays incomplete finalizations and reconstructs actionable effects
     /// from completed records. This is safe to call repeatedly.
     #[doc(hidden)]
     pub fn recover_finalizations(&self) -> Result<()> {
-        for record in self.lifecycle()?.list_outbox()? {
-            if self.storage.get_trial(record.key.trial_id())?.study == self.id {
-                // Recovery has no live caller operation. NONE is intentional:
-                // replay identity and telemetry identity must not masquerade
-                // as a worker lifecycle correlation.
-                self.process_outbox(record.key, OperationId::NONE)?;
+        let admission = self.enter_finalization()?;
+        self.recover_finalizations_owned(admission)
+    }
+
+    /// Replays outboxes while the caller owns both local and durable
+    /// finalization admission.
+    fn recover_finalizations_owned(&self, admission: FinalizationLease<'_>) -> Result<()> {
+        let result = self.recover_finalizations_inner(&admission);
+        self.complete_finalization_owned(admission, result)
+    }
+
+    fn recover_finalizations_inner(&self, admission: &FinalizationLease<'_>) -> Result<()> {
+        // Writable recovery owns the same claim before restoring canonical
+        // sampler/scheduler state. This closes the restart window in which an
+        // older handle could restore a stale seam while another drainer runs.
+        self.restore_seam_state_owned(admission)?;
+        let lifecycle = self.lifecycle()?;
+        let mut request = OutboxPageRequest::defaults(self.id);
+        let mut horizon = None;
+        loop {
+            let page = match lifecycle.list_outbox_page(request.clone()) {
+                Ok(page) => page,
+                Err(Error::Unsupported(_) | Error::ResourceLimit { .. }) => {
+                    // Older third-party lifecycle implementations expose only
+                    // the unbounded listing. Preserve that compatibility path
+                    // when bounded paging is unavailable or one record cannot
+                    // fit the finite page byte budget.
+                    for record in lifecycle.list_outbox()? {
+                        if self.storage.get_trial(record.key.trial_id())?.study == self.id {
+                            // Recovery has no live caller operation. NONE is
+                            // intentional: replay identity and telemetry
+                            // identity must not masquerade as worker identity.
+                            self.process_outbox_owned(record.key, OperationId::NONE, admission)?;
+                        }
+                    }
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(expected) = horizon {
+                if page.horizon != expected {
+                    return Err(Error::Conflict(
+                        "outbox page horizon changed during recovery traversal".into(),
+                    ));
+                }
+            } else {
+                horizon = Some(page.horizon);
+            }
+
+            let mut previous = request
+                .after()
+                .map(|cursor| (cursor.position(), cursor.key()));
+            let page_last = page.items.last().map(|item| item.cursor);
+            for item in page.items {
+                let cursor = item.cursor;
+                if cursor.study() != self.id || cursor.horizon() != page.horizon {
+                    return Err(Error::Conflict(
+                        "outbox page cursor is not scoped to this recovery".into(),
+                    ));
+                }
+                if item.record.key != cursor.key() {
+                    return Err(Error::Conflict(
+                        "outbox page record key disagrees with its cursor".into(),
+                    ));
+                }
+                let position = (cursor.position(), cursor.key());
+                if previous.is_some_and(|previous| position <= previous) {
+                    return Err(Error::Conflict(
+                        "outbox page records did not advance during recovery".into(),
+                    ));
+                }
+                previous = Some(position);
+                if self.storage.get_trial(item.record.key.trial_id())?.study == self.id {
+                    // Recovery has no live caller operation. NONE is
+                    // intentional: replay identity and telemetry identity
+                    // must not masquerade as worker identity.
+                    self.process_outbox_owned(item.record.key, OperationId::NONE, admission)?;
+                }
+            }
+
+            match (page.more, page.next, page_last) {
+                (false, None, _) => break,
+                (false, Some(_), _) => {
+                    return Err(Error::Conflict(
+                        "outbox page supplied a continuation after recovery ended".into(),
+                    ));
+                }
+                (true, None, _) => {
+                    return Err(Error::Conflict(
+                        "outbox page omitted its recovery continuation".into(),
+                    ));
+                }
+                (true, Some(next), Some(last)) => {
+                    if next != last || next.horizon() != page.horizon {
+                        return Err(Error::Conflict(
+                            "outbox page continuation does not follow recovery order".into(),
+                        ));
+                    }
+                    request = OutboxPageRequest::defaults(self.id).with_after(next);
+                }
+                (true, Some(_), None) => {
+                    return Err(Error::Conflict(
+                        "outbox page continued recovery without records".into(),
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    /// Drives one outbox from its durable phase cursor.
+    /// Drives one outbox while the caller owns local finalization admission.
     #[allow(
         clippy::too_many_lines,
         reason = "the durable outbox phase machine keeps its ordered recovery steps together"
     )]
-    fn process_outbox(&self, key: OutboxKey, operation: OperationId) -> Result<()> {
+    fn process_outbox_owned(
+        &self,
+        key: OutboxKey,
+        operation: OperationId,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<()> {
         let mut context: Option<(StudyView, FrozenTrial)> = None;
         // How many phases this drain had to replay. Zero is the healthy steady
         // state — the record was already `Done` — and anything above it is work
@@ -534,30 +943,43 @@ impl Study {
             replayed = replayed.saturating_add(1);
             match record.phase {
                 OutboxPhase::Initial => {
-                    self.restore_seam_state()?;
+                    self.restore_seam_state_owned(admission)?;
                     if context.is_none() {
                         context = Some(self.finalization_context(key.trial_id())?);
                     }
                     let (view, frozen) = context
                         .as_ref()
                         .ok_or_else(|| Error::Storage("missing finalization context".into()))?;
-                    self.sampler.after_trial(view, frozen)?;
+                    let baseline_present =
+                        self.storage.get_state(Scope::Sampler(self.id))?.is_some();
+                    admission.call_with_baseline(baseline_present, || {
+                        self.sampler.after_trial(view, frozen)
+                    })?;
                     let mut request = OutboxAdvanceRequest::new(key, OutboxPhase::Initial);
-                    if let Some(state) = self.sampler.state()? {
+                    if let Some(state) =
+                        admission.call_with_baseline(baseline_present, || self.sampler.state())?
+                    {
                         request = request.with_sampler_state(state);
                     }
-                    self.lifecycle()?
-                        .advance_outbox_with_operation(request, operation)?;
+                    self.lifecycle()?.advance_outbox_owned(
+                        admission.token(),
+                        request,
+                        operation,
+                    )?;
                 }
                 OutboxPhase::Sampler => {
-                    self.restore_seam_state()?;
+                    self.restore_seam_state_owned(admission)?;
                     if context.is_none() {
                         context = Some(self.finalization_context(key.trial_id())?);
                     }
                     let (view, frozen) = context
                         .as_ref()
                         .ok_or_else(|| Error::Storage("missing finalization context".into()))?;
-                    let commands = self.scheduler.on_trial_end(view, frozen)?;
+                    let baseline_present =
+                        self.storage.get_state(Scope::Scheduler(self.id))?.is_some();
+                    let commands = admission.call_with_baseline(baseline_present, || {
+                        self.scheduler.on_trial_end(view, frozen)
+                    })?;
                     let mut next_id = record
                         .intent
                         .effects
@@ -581,27 +1003,35 @@ impl Study {
                     }
                     let mut request =
                         OutboxAdvanceRequest::new(key, OutboxPhase::Sampler).with_effects(effects);
-                    if let Some(state) = self.scheduler.state()? {
+                    if let Some(state) =
+                        admission.call_with_baseline(baseline_present, || self.scheduler.state())?
+                    {
                         request = request.with_scheduler_state(state);
                     }
-                    self.lifecycle()?
-                        .advance_outbox_with_operation(request, operation)?;
+                    self.lifecycle()?.advance_outbox_owned(
+                        admission.token(),
+                        request,
+                        operation,
+                    )?;
                 }
                 OutboxPhase::Scheduler => {
-                    self.lifecycle()?.advance_outbox_with_operation(
+                    self.lifecycle()?.advance_outbox_owned(
+                        admission.token(),
                         OutboxAdvanceRequest::new(key, OutboxPhase::Scheduler),
                         operation,
                     )?;
                 }
                 OutboxPhase::Resume => {
-                    self.lifecycle()?.advance_outbox_with_operation(
+                    self.lifecycle()?.advance_outbox_owned(
+                        admission.token(),
                         OutboxAdvanceRequest::new(key, OutboxPhase::Resume),
                         operation,
                     )?;
                 }
                 OutboxPhase::Effects => {
                     self.replay_outbox_effects(&record, operation)?;
-                    if self.lifecycle()?.advance_outbox_with_operation(
+                    if self.lifecycle()?.advance_outbox_owned(
+                        admission.token(),
                         OutboxAdvanceRequest::new(key, OutboxPhase::Effects),
                         operation,
                     )? == OutboxPhase::Effects
@@ -617,12 +1047,15 @@ impl Study {
                 }
                 OutboxPhase::Done => {
                     self.rehydrate_outbox_effects(&record, operation)?;
-                    crate::telemetry::record(
-                        crate::telemetry::Metric::OutboxLag,
-                        crate::telemetry::Outcome::Ok,
-                        replayed.saturating_sub(1),
-                        operation,
-                    );
+                    let lag = replayed.saturating_sub(1);
+                    if lag != 0 {
+                        crate::telemetry::record(
+                            crate::telemetry::Metric::OutboxLag,
+                            crate::telemetry::Outcome::Ok,
+                            lag,
+                            operation,
+                        );
+                    }
                     return Ok(());
                 }
             }
@@ -754,23 +1187,13 @@ impl Study {
         Ok((view, frozen))
     }
 
-    /// Reads the persisted sampler and scheduler state and restores it into the
-    /// seams — once, on study construction or resume.
-    ///
-    /// Reads [`Scope::Sampler`] and [`Scope::Scheduler`] and, when a blob is
-    /// present, hands it to
-    /// [`Sampler::restore_state`](crate::sampler::Sampler::restore_state) /
-    /// [`Scheduler::restore_state`](crate::scheduler::Scheduler::restore_state).
-    /// For a freshly created study both scopes are empty and this is a no-op;
-    /// for a resumed one it is what lets a stateful sampler (CMA-ES) or scheduler
-    /// (PBT) continue with the exact state the previous handle left behind. A
-    /// stateless seam ignores the call (its `restore_state` default is a no-op).
-    pub(super) fn restore_seam_state(&self) -> Result<()> {
+    /// Restores canonical seam state while finalization admission is held.
+    fn restore_seam_state_owned(&self, admission: &FinalizationLease<'_>) -> Result<()> {
         if let Some(blob) = self.storage.get_state(Scope::Sampler(self.id))? {
-            self.sampler.restore_state(&blob)?;
+            admission.call_with_baseline(true, || self.sampler.restore_state(&blob))?;
         }
         if let Some(blob) = self.storage.get_state(Scope::Scheduler(self.id))? {
-            self.scheduler.restore_state(&blob)?;
+            admission.call_with_baseline(true, || self.scheduler.restore_state(&blob))?;
         }
         Ok(())
     }

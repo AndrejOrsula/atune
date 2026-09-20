@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use crate::cli::{AggregateKind, PairingKind, RunArgs};
 use crate::common::{
-    CliError, CliResult, ENV_SAMPLER, build_sampler, direction, locate_study, open_journal,
-    parse_params, study_name,
+    CliError, CliResult, ENV_SAMPLER, build_sampler, direction, escape_plain_text, locate_study,
+    open_journal, parse_params, study_name,
 };
 use crate::report;
 
@@ -149,7 +149,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
 fn print_run_banner(args: &RunArgs, study: &Study, resuming: bool, protocol: SeedProtocol) {
     println!(
         "atune run: study `{}` ({}), {} trials on {} worker(s), sampler {}{}{}",
-        study.config().name(),
+        escape_plain_text(study.config().name()),
         if resuming { "resumed" } else { "new" },
         args.trials,
         args.parallel,
@@ -506,7 +506,10 @@ fn growth_printer(
                     "growth stopped (the next range would not be representable)"
                 }
             };
-            println!("atune run: `{name}` {side} bound — {verdict}");
+            println!(
+                "atune run: `{}` {side} bound — {verdict}",
+                escape_plain_text(name)
+            );
         }
     })
 }

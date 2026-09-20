@@ -16,7 +16,6 @@ use crate::data::StudyData;
 use crate::geometry::{P, bands, growth, history, importance, lineage, parallel, pareto, slice};
 use crate::selection::{Selection, ViewKind};
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
-use std::collections::BTreeSet;
 
 /// Resolved theme colours, pulled from the viewer's egui visuals each frame so
 /// the charts follow light/dark mode.
@@ -49,7 +48,8 @@ pub(crate) struct GuiApp {
     /// The trial number whose fan the band view draws (falls back to the first
     /// fanned trial when invalid for the active study).
     band_trial: u64,
-    /// The parameter the slice view plots (falls back to the first parameter).
+    /// The parameter the slice view plots (defaults to the first parameter when
+    /// no route selected one).
     slice_param: String,
     growth_param: String,
 }
@@ -163,17 +163,27 @@ impl GuiApp {
                     });
             }
             ViewKind::Slice => {
-                let params = param_names(self.active());
+                let params = self.active().parameter_names();
                 if params.is_empty() {
                     ui.label("no parameters");
                     return;
                 }
-                if !params.contains(&self.slice_param) {
+                if self.slice_param.is_empty() {
                     self.slice_param.clone_from(&params[0]);
+                }
+                if !params.contains(&self.slice_param) {
+                    ui.label(format!(
+                        "parameter `{}` unavailable in this study",
+                        self.slice_param
+                    ));
                 }
                 ui.label("parameter");
                 egui::ComboBox::from_id_salt("slice_param")
-                    .selected_text(self.slice_param.clone())
+                    .selected_text(if params.contains(&self.slice_param) {
+                        self.slice_param.clone()
+                    } else {
+                        format!("unavailable: {}", self.slice_param)
+                    })
                     .show_ui(ui, |ui| {
                         for name in params {
                             ui.selectable_value(&mut self.slice_param, name.clone(), name);
@@ -181,17 +191,27 @@ impl GuiApp {
                     });
             }
             ViewKind::Growth => {
-                let params = param_names(self.active());
+                let params = self.active().parameter_names();
                 if params.is_empty() {
                     ui.label("no parameters");
                     return;
                 }
-                if !params.contains(&self.growth_param) {
+                if self.growth_param.is_empty() {
                     self.growth_param.clone_from(&params[0]);
+                }
+                if !params.contains(&self.growth_param) {
+                    ui.label(format!(
+                        "parameter `{}` unavailable in this study",
+                        self.growth_param
+                    ));
                 }
                 ui.label("parameter");
                 egui::ComboBox::from_id_salt("growth_param")
-                    .selected_text(self.growth_param.clone())
+                    .selected_text(if params.contains(&self.growth_param) {
+                        self.growth_param.clone()
+                    } else {
+                        format!("unavailable: {}", self.growth_param)
+                    })
                     .show_ui(ui, |ui| {
                         for name in params {
                             ui.selectable_value(&mut self.growth_param, name.clone(), name);
@@ -286,6 +306,19 @@ impl GuiApp {
             );
             return;
         }
+        let parameters = data.parameter_names();
+        if !parameters.contains(&self.slice_param) {
+            let message = if self.slice_param.is_empty() {
+                "no parameter is available in this study".to_owned()
+            } else {
+                format!(
+                    "parameter `{}` is not present in this study",
+                    self.slice_param
+                )
+            };
+            note(painter, plot, palette, &message);
+            return;
+        }
         let points = slice::slice_points(&data.view, &self.slice_param, 0);
         if points.is_empty() {
             note(
@@ -315,6 +348,19 @@ impl GuiApp {
         palette: &Palette,
         data: &StudyData,
     ) {
+        let parameters = data.parameter_names();
+        if !parameters.contains(&self.growth_param) {
+            let message = if self.growth_param.is_empty() {
+                "no parameter is available in this study".to_owned()
+            } else {
+                format!(
+                    "parameter `{}` is not present in this study",
+                    self.growth_param
+                )
+            };
+            note(painter, plot, palette, &message);
+            return;
+        }
         let series = growth::bounds_series(&data.view, &self.growth_param);
         if series.is_empty() {
             note(
@@ -362,6 +408,10 @@ impl eframe::App for GuiApp {
 /// caption weak. Text only on purpose — this is `atune doctor` in a window,
 /// not a chart.
 fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
+    if data.findings.is_empty() {
+        note(painter, plot, palette, "no findings for this study");
+        return;
+    }
     let line_height = 18.0;
     let font = FontId::monospace(13.0);
     let text_painter = painter.with_clip_rect(plot);
@@ -714,16 +764,6 @@ fn fanned_trials(data: &StudyData) -> Vec<u64> {
         .collect()
 }
 
-/// Every parameter name any completed trial of the study set, in name order.
-fn param_names(data: &StudyData) -> Vec<String> {
-    data.view
-        .completed()
-        .flat_map(|t| t.params.names().cloned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 /// The status line distinguishes bundled fixtures from an explicitly loaded
 /// storage spec; a loaded study must never present itself as demo data.
 fn source_caption(data: &StudyData) -> String {
@@ -763,14 +803,17 @@ fn pending_line(record: &OutboxRecord) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::{GuiApp, ViewKind, source_caption, summary_status_lines};
+    use super::{GuiApp, Selection, ViewKind, source_caption, summary_status_lines};
+    use crate::data::StudyData;
     use crate::demo;
     use atune_core::id::{TrialId, WorkerId};
     use atune_core::storage::{
         FinalizationIntent, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase,
         OutboxRecord, SnapshotConsistency, TerminalOutcome,
     };
+    use atune_core::study::{Direction, StudyView};
     use egui::{Context, RawInput, Rect, pos2, vec2};
+    use std::collections::BTreeMap;
 
     /// A headless frame with a real screen rect (no window, no GPU): every view,
     /// on every demo study, must render without panicking. This exercises the
@@ -883,6 +926,72 @@ mod tests {
                 .any(|clipped| painted_text(&clipped.shape, "finalization Scheduler")),
             "pending phase is painted in the summary"
         );
+    }
+
+    #[test]
+    fn an_unavailable_selected_parameter_paints_explicit_no_data() {
+        let studies = demo::demo_studies();
+        let route = BTreeMap::from([
+            (String::from("view"), vec![String::from("slice")]),
+            (String::from("param"), vec![String::from("missing")]),
+        ]);
+        let selection = Selection::from_map(&route, &studies)
+            .expect("unavailable parameter remains a valid route")
+            .expect("route present");
+        let mut app = GuiApp::new_with_selection(studies, selection);
+        let ctx = Context::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.render(ui));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| painted_text(&clipped.shape, "parameter `missing` is not present")),
+            "an unavailable selection must be visible instead of silently switching"
+        );
+        assert_eq!(app.slice_param, "missing");
+    }
+
+    #[test]
+    fn every_view_renders_an_empty_study_headlessly() {
+        let data = StudyData {
+            name: "empty".to_owned(),
+            source: "fixture".to_owned(),
+            consistency: SnapshotConsistency::Atomic,
+            pending_finalizations: Vec::new(),
+            view: StudyView::new(
+                atune_core::id::StudyId::new(8),
+                vec![Direction::Minimize],
+                None,
+            ),
+            policies: atune_core::space::SpacePolicy::new(),
+            importances: Vec::new(),
+            findings: Vec::new(),
+        };
+        for view in ViewKind::ALL {
+            let mut app = GuiApp::new_with_selection(
+                vec![data.clone()],
+                Selection {
+                    study: 0,
+                    view,
+                    band_trial: 0,
+                    parameter: String::new(),
+                },
+            );
+            let ctx = Context::default();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.render(ui));
+            assert!(
+                !output.shapes.is_empty(),
+                "empty study view {view:?} drew nothing"
+            );
+        }
     }
 
     #[cfg(all(feature = "system", not(target_arch = "wasm32")))]

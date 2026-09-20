@@ -12,10 +12,11 @@
 //!   directly — the first real study is viewable without atune shipping a single
 //!   line of dashboard code.
 //! - [`import_journal`](crate::optuna_compat::import_journal) is the **reader**
-//!  half: it replays an Optuna journal op log into any atune
-//!   [`Storage`], so a study produced by `optuna.optimize` (or
-//!   `study.add_trial`) can be read, resumed and tuned by atune
-//!  (`atune import`). It closes.
+//!  half: it replays an Optuna journal op log into an atune
+//!   [`Storage`] backend with the additive atomic-import capability, so a
+//!   study produced by `optuna.optimize` (or `study.add_trial`) can be read,
+//!   resumed and tuned by atune (`atune import`). Backends without that
+//!  capability are rejected before mutation. It closes.
 //!
 //! ```no_run
 //! use atune::optuna_compat;
@@ -138,7 +139,11 @@ use mapping::{
     internal_repr, state_code,
 };
 
-pub use import::{ImportReport, import_journal};
+pub use import::{
+    DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
+    DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, ImportReport, import_journal,
+    import_journal_with_options,
+};
 pub use mapping::EXPORT_WORKER_ID;
 #[cfg(feature = "optuna-rdb")]
 pub use rdb::{export_reader_rdb, export_study_rdb};

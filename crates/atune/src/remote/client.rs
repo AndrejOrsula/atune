@@ -11,13 +11,16 @@
 use crate::remote::server::EmbeddedServer;
 use crate::remote::server::MAX_PAGE_RESTARTS;
 use crate::remote::wire::{
-    CONNECT_TIMEOUT, ClientHello, ClientRole, HANDSHAKE_TIMEOUT, LifecycleAttempt,
-    LifecycleCapability, LifecycleOperationId, LifecycleRequestEnvelope, LifecycleResponseEnvelope,
-    LifecycleV1Request, LifecycleV1RequestEnvelope, LifecycleV1Response, MAX_FRAME_BYTES,
+    ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportCapability, AtomicImportRequestEnvelope,
+    AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, CONNECT_TIMEOUT, ClientHello,
+    ClientRole, FinalizationOwnershipCapability, HANDSHAKE_TIMEOUT, LifecycleAttempt,
+    LifecycleCapability, LifecycleOperationId, LifecycleOutboxPageRequestRepr,
+    LifecycleRequestEnvelope, LifecycleResponseEnvelope, LifecycleV1Request,
+    LifecycleV1RequestEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, OutboxPagesCapability,
     PageLimit, PageToken, Payload, REQUEST_ID_FIRST, REQUEST_ID_UNKNOWN, Request,
     RequestEnvelopeRef, ResponseEnvelope, SEQ_UNKNOWN, ServerHello, SnapshotRequestRepr,
-    TrialChunkRepr, WIRE_VERSION, WireF64, WireResult, batch_to_repr, encode_frame, read_frame,
-    read_frame_with_deadline, set_io_deadline, set_io_timeouts, write_bytes,
+    TrialChunkRepr, WIRE_VERSION, WireF64, WireResult, batch_to_repr, encode_frame, encoded_len,
+    read_frame, read_frame_with_deadline, set_io_deadline, set_io_timeouts, write_bytes,
     write_frame_with_deadline,
 };
 use atune_core::attrs::UserAttrs;
@@ -25,9 +28,11 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
-    FinalizationIntent, FinalizedStateRequest, LeaseObservation, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, RenewRequest,
+    AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor, FailStaleRequest,
+    FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
+    FinalizationToken, FinalizedStateRequest, ImportBatch, ImportBatchResult, ImportStudy,
+    ImportTrial, LeaseObservation, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey,
+    OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest,
     ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, SnapshotConsistency,
     SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
     StudyLoadOutcome, StudySummary, SyncPage, TerminalRequest, TrialLifecycleStorage,
@@ -141,6 +146,10 @@ fn record_page_restart() {
 /// default. A non-loopback deployment needs a private VPN plus firewall,
 /// cloud/network ACLs, or an mTLS proxy; network reachability is not identity.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the public handle keeps independent negotiated capability bits for compatibility"
+)]
 pub struct RemoteStorage {
     // Declared before `_server` so that, on drop, the client disconnects first
     // (letting the server's handler thread see EOF) *then* the embedded server
@@ -163,6 +172,9 @@ pub struct RemoteStorage {
     addr: SocketAddr,
     role: ClientRole,
     lifecycle_v1: bool,
+    outbox_pages: bool,
+    atomic_import_v1: bool,
+    finalization_ownership_v1: bool,
     client_namespace: u64,
     next_operation: AtomicU64,
     _server: Option<EmbeddedServer>,
@@ -171,10 +183,17 @@ pub struct RemoteStorage {
 /// One buffered TCP connection. Reads and writes share the underlying stream;
 /// the enclosing [`Mutex`] serializes access.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the connection stores independent optional protocol capabilities"
+)]
 struct Connection {
     reader: BufReader<TcpStream>,
     addr: SocketAddr,
     lifecycle_v1: bool,
+    outbox_pages: bool,
+    atomic_import_v1: bool,
+    finalization_ownership_v1: bool,
     server_incarnation: u64,
     /// Set the moment any framing or IO read/write error is seen (a torn frame,
     /// an EOF mid-frame, a socket timeout). A broken byte stream can never be
@@ -443,6 +462,9 @@ impl RemoteStorage {
     fn connect_with_role(addr: impl ToSocketAddrs, role: ClientRole) -> Result<Self> {
         let connection = Self::dial(addr, role)?;
         let lifecycle_v1 = connection.lifecycle_v1;
+        let outbox_pages = connection.outbox_pages;
+        let atomic_import_v1 = connection.atomic_import_v1;
+        let finalization_ownership_v1 = connection.finalization_ownership_v1;
         let resolved = connection.addr;
         Ok(Self {
             conn: Mutex::new(connection),
@@ -452,6 +474,9 @@ impl RemoteStorage {
             addr: resolved,
             role,
             lifecycle_v1,
+            outbox_pages,
+            atomic_import_v1,
+            finalization_ownership_v1,
             client_namespace: new_client_namespace(),
             next_operation: AtomicU64::new(1),
             _server: None,
@@ -475,6 +500,9 @@ impl RemoteStorage {
             .map_err(|err| Error::Storage(format!("remote: embedded server failed: {err}")))?;
         let conn = Self::dial(server.addr(), ClientRole::Writer)?;
         let lifecycle_v1 = conn.lifecycle_v1;
+        let outbox_pages = conn.outbox_pages;
+        let atomic_import_v1 = conn.atomic_import_v1;
+        let finalization_ownership_v1 = conn.finalization_ownership_v1;
         let addr = conn.addr;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -484,6 +512,9 @@ impl RemoteStorage {
             addr,
             role: ClientRole::Writer,
             lifecycle_v1,
+            outbox_pages,
+            atomic_import_v1,
+            finalization_ownership_v1,
             client_namespace: new_client_namespace(),
             next_operation: AtomicU64::new(1),
             _server: Some(server),
@@ -531,6 +562,10 @@ impl RemoteStorage {
     }
 
     /// Completes the handshake on an already-connected stream.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "handshake validation keeps all optional capability checks in one fail-closed path"
+    )]
     fn handshake(stream: TcpStream, addr: SocketAddr, role: ClientRole) -> Result<Connection> {
         let _ = stream.set_nodelay(true);
         // A silent partition must fail a call, not wedge the shared handle
@@ -545,6 +580,9 @@ impl RemoteStorage {
             &ClientHello {
                 atune_wire: WIRE_VERSION,
                 lifecycle: Some(LifecycleCapability::CURRENT),
+                outbox_pages: Some(OutboxPagesCapability::CURRENT),
+                atomic_import: Some(AtomicImportCapability::CURRENT),
+                finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
                 role,
             },
             deadline,
@@ -586,6 +624,58 @@ impl RemoteStorage {
             }
         };
 
+        let outbox_pages = match hello.outbox_pages {
+            None => false,
+            Some(capability) if capability.version == crate::remote::wire::OUTBOX_PAGES_VERSION => {
+                true
+            }
+            Some(capability) => {
+                return Err(Error::Incompatible {
+                    param: "remote.outbox_pages".to_owned(),
+                    reason: format!(
+                        "server advertised unsupported outbox-pages version {}",
+                        capability.version
+                    ),
+                });
+            }
+        };
+
+        let atomic_import_v1 = match hello.atomic_import {
+            None => false,
+            Some(capability)
+                if capability.version == crate::remote::wire::ATOMIC_IMPORT_VERSION =>
+            {
+                true
+            }
+            Some(capability) => {
+                return Err(Error::Incompatible {
+                    param: "remote.atomic_import".to_owned(),
+                    reason: format!(
+                        "server advertised unsupported atomic-import version {}",
+                        capability.version
+                    ),
+                });
+            }
+        };
+
+        let finalization_ownership_v1 = match hello.finalization_ownership {
+            None => false,
+            Some(capability)
+                if capability.version == crate::remote::wire::FINALIZATION_OWNERSHIP_VERSION =>
+            {
+                true
+            }
+            Some(capability) => {
+                return Err(Error::Incompatible {
+                    param: "remote.finalization_ownership".to_owned(),
+                    reason: format!(
+                        "server advertised unsupported finalization-ownership version {}",
+                        capability.version
+                    ),
+                });
+            }
+        };
+
         if hello.role != role {
             return Err(Error::Storage(
                 "remote: server negotiated a different client role".to_owned(),
@@ -604,6 +694,9 @@ impl RemoteStorage {
             reader,
             addr,
             lifecycle_v1,
+            outbox_pages,
+            atomic_import_v1,
+            finalization_ownership_v1,
             server_incarnation: hello.server_incarnation,
             poisoned: false,
             next_seq: 1,
@@ -785,6 +878,16 @@ impl RemoteStorage {
                 "remote trial lifecycle capability was not negotiated".to_owned(),
             ));
         }
+        if matches!(&request, LifecycleV1Request::ListOutboxPage { .. }) && !self.outbox_pages {
+            return Err(Error::Unsupported(
+                "remote bounded outbox pages capability was not negotiated".to_owned(),
+            ));
+        }
+        if request.requires_finalization_ownership() && !self.finalization_ownership_v1 {
+            return Err(Error::Unsupported(
+                "remote finalization-ownership capability was not negotiated".to_owned(),
+            ));
+        }
         let method = request.method();
         let sequence = self
             .next_operation
@@ -806,6 +909,95 @@ impl RemoteStorage {
             Payload::Lifecycle(LifecycleResponseEnvelope::LifecycleV1(response)) => Ok(response),
             _ => Err(unexpected(method)),
         }
+    }
+
+    /// Sends one atomic-import control request without replaying it. Begin and
+    /// chunk requests only touch server staging; commit consumes its session
+    /// before invoking the backend, so a lost commit response is intentionally
+    /// returned as ambiguity rather than retried.
+    fn atomic_import_call(&self, request: AtomicImportV1Request) -> Result<AtomicImportV1Response> {
+        if !self.atomic_import_v1 {
+            return Err(Error::Unsupported(
+                "remote atomic-import capability was not negotiated".to_owned(),
+            ));
+        }
+        let method = request.method();
+        let commit = matches!(&request, AtomicImportV1Request::Commit { .. });
+        let payload = match self.call(&Request::AtomicImport {
+            request: AtomicImportRequestEnvelope::AtomicImportV1(request),
+        }) {
+            Ok(payload) => payload,
+            Err(error) if commit => {
+                let poisoned = self
+                    .conn
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .poisoned;
+                let explicit_unknown = matches!(
+                    &error,
+                    Error::Storage(message)
+                        if message.starts_with(ATOMIC_IMPORT_UNKNOWN_PREFIX)
+                );
+                if poisoned || explicit_unknown {
+                    if explicit_unknown {
+                        return Err(error);
+                    }
+                    return Err(Error::Storage(format!(
+                        "{ATOMIC_IMPORT_UNKNOWN_PREFIX}{error}"
+                    )));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        match payload {
+            Payload::AtomicImport(
+                crate::remote::wire::AtomicImportResponseEnvelope::AtomicImportV1(response),
+            ) if !commit || matches!(&response, AtomicImportV1Response::Result(_)) => Ok(response),
+            _ if commit => Err(unknown_atomic_import_commit(method)),
+            _ => Err(unexpected(method)),
+        }
+    }
+
+    /// Checks one staged chunk against a deliberately smaller working budget
+    /// than the transport frame cap. A single source item larger than this
+    /// budget fails before any chunk request is sent.
+    fn check_import_chunk_size(
+        session: AtomicImportToken,
+        studies: &[ImportStudy],
+        trials: &[ImportTrial],
+    ) -> Result<()> {
+        let request = Request::AtomicImport {
+            request: AtomicImportRequestEnvelope::AtomicImportV1(AtomicImportV1Request::Chunk {
+                session,
+                studies: studies.to_owned(),
+                trials: trials.to_owned(),
+            }),
+        };
+        let size = encoded_len(&RequestEnvelopeRef {
+            seq: 1,
+            request_id: REQUEST_ID_FIRST,
+            request: &request,
+        })
+        .map_err(|error| {
+            Error::Storage(format!(
+                "remote: atomic-import chunk sizing failed: {error}"
+            ))
+        })?;
+        if size > crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES {
+            return Err(Error::ResourceLimit {
+                resource: "atomic import chunk bytes".to_owned(),
+                limit: crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    /// Abandons a staged session on deterministic client-side staging failure.
+    /// A transport failure may have left the session on the server, but abort
+    /// is best effort and expiry still releases its bounded staging budget.
+    fn abort_import_session(&self, session: AtomicImportToken) {
+        let _ = self.atomic_import_call(AtomicImportV1Request::Abort { session });
     }
 }
 
@@ -1023,6 +1215,17 @@ impl RemoteStorage {
 fn unexpected(method: &str) -> Error {
     Error::Storage(format!(
         "remote: unexpected response payload for `{method}`"
+    ))
+}
+
+/// A commit consumes the server's staging session before its response is
+/// written. Any well-formed but semantically wrong success payload therefore
+/// leaves publication unknown and must never be retried as an ordinary shape
+/// error.
+fn unknown_atomic_import_commit(method: &str) -> Error {
+    Error::Storage(format!(
+        "{ATOMIC_IMPORT_UNKNOWN_PREFIX}{}",
+        unexpected(method)
     ))
 }
 
@@ -1245,6 +1448,11 @@ impl Storage for RemoteStorage {
             .then_some(self as &dyn TrialLifecycleStorage)
     }
 
+    fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
+        self.atomic_import_v1
+            .then_some(self as &dyn AtomicImportStorage)
+    }
+
     fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
         Some(self)
     }
@@ -1445,6 +1653,60 @@ impl Storage for RemoteStorage {
     }
 }
 
+impl AtomicImportStorage for RemoteStorage {
+    fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
+        let studies = u64::try_from(batch.studies.len()).map_err(|_| Error::ResourceLimit {
+            resource: "atomic import study count".to_owned(),
+            limit: usize::MAX,
+        })?;
+        let trials = u64::try_from(batch.trials.len()).map_err(|_| Error::ResourceLimit {
+            resource: "atomic import trial count".to_owned(),
+            limit: usize::MAX,
+        })?;
+        let AtomicImportV1Response::Session(session) =
+            self.atomic_import_call(AtomicImportV1Request::Begin { studies, trials })?
+        else {
+            return Err(unexpected("atomic_import.begin"));
+        };
+
+        for study in &batch.studies {
+            let studies = vec![study.clone()];
+            if let Err(error) = Self::check_import_chunk_size(session, &studies, &[]) {
+                self.abort_import_session(session);
+                return Err(error);
+            }
+            if let Err(error) = self.atomic_import_call(AtomicImportV1Request::Chunk {
+                session,
+                studies,
+                trials: Vec::new(),
+            }) {
+                self.abort_import_session(session);
+                return Err(error);
+            }
+        }
+        for trial in &batch.trials {
+            let trials = vec![trial.clone()];
+            if let Err(error) = Self::check_import_chunk_size(session, &[], &trials) {
+                self.abort_import_session(session);
+                return Err(error);
+            }
+            if let Err(error) = self.atomic_import_call(AtomicImportV1Request::Chunk {
+                session,
+                studies: Vec::new(),
+                trials,
+            }) {
+                self.abort_import_session(session);
+                return Err(error);
+            }
+        }
+
+        match self.atomic_import_call(AtomicImportV1Request::Commit { session })? {
+            AtomicImportV1Response::Result(result) => Ok(result),
+            _ => Err(unknown_atomic_import_commit("atomic_import.commit")),
+        }
+    }
+}
+
 impl StudyCatalog for RemoteStorage {
     fn create_if_empty(&self, cfg: StudyConfig) -> Result<StudyCreateOutcome> {
         cfg.validate()?;
@@ -1468,6 +1730,84 @@ impl StudyCatalog for RemoteStorage {
             Payload::CatalogLoad(outcome) => Ok(outcome.into()),
             _ => Err(unexpected("catalog_find_by_name")),
         }
+    }
+}
+
+impl RemoteStorage {
+    fn list_outbox_legacy(&self) -> Result<Vec<OutboxRecord>> {
+        match self.lifecycle_call(LifecycleV1Request::ListOutbox)? {
+            LifecycleV1Response::Outboxes(records) => {
+                records.into_iter().map(TryInto::try_into).collect()
+            }
+            _ => Err(unexpected("lifecycle.list_outbox")),
+        }
+    }
+
+    fn list_outbox_study_pages(&self, study: StudyId) -> Result<Vec<OutboxRecord>> {
+        let mut records = Vec::new();
+        let mut after = None;
+        let mut horizon = None;
+        loop {
+            let request = OutboxPageRequest::defaults(study);
+            let request = match after {
+                Some(cursor) => request.with_after(cursor),
+                None => request,
+            };
+            let page = self.list_outbox_page(request)?;
+            if let Some(expected) = horizon {
+                if expected != page.horizon {
+                    return Err(Error::Conflict(
+                        "remote outbox page horizon changed during traversal".to_owned(),
+                    ));
+                }
+            } else {
+                horizon = Some(page.horizon);
+            }
+            for item in &page.items {
+                if item.cursor.study() != study || item.cursor.key() != item.record.key {
+                    return Err(Error::Conflict(
+                        "remote outbox page item cursor does not match its record".to_owned(),
+                    ));
+                }
+                if item.cursor.horizon() != page.horizon {
+                    return Err(Error::Conflict(
+                        "remote outbox page item has a mismatched horizon".to_owned(),
+                    ));
+                }
+            }
+            records.extend(page.items.into_iter().map(|item| item.record));
+            if !page.more {
+                if page.next.is_some() {
+                    return Err(Error::Conflict(
+                        "remote complete outbox page carried a continuation".to_owned(),
+                    ));
+                }
+                break;
+            }
+            let next = page.next.ok_or_else(|| {
+                Error::Storage(
+                    "remote incomplete outbox page was missing its continuation cursor".to_owned(),
+                )
+            })?;
+            let last = records.last().ok_or_else(|| {
+                Error::Storage(
+                    "remote incomplete outbox page was empty and could not make progress"
+                        .to_owned(),
+                )
+            })?;
+            if next.key() != last.key {
+                return Err(Error::Conflict(
+                    "remote outbox page continuation does not match its final item".to_owned(),
+                ));
+            }
+            if after.is_some_and(|previous| next <= previous) {
+                return Err(Error::Conflict(
+                    "remote outbox page continuation did not advance".to_owned(),
+                ));
+            }
+            after = Some(next);
+        }
+        Ok(records)
     }
 }
 
@@ -1495,6 +1835,43 @@ impl TrialLifecycleStorage for RemoteStorage {
         match self.lifecycle_call(LifecycleV1Request::Observe { trial: trial.get() })? {
             LifecycleV1Response::Observation(observation) => Ok(observation.into()),
             _ => Err(unexpected("lifecycle.observe")),
+        }
+    }
+
+    fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+        match self.lifecycle_call(LifecycleV1Request::ObserveFinalization { study: study.get() })? {
+            LifecycleV1Response::FinalizationObservation(observation) => Ok(observation.into()),
+            _ => Err(unexpected("lifecycle.observe_finalization")),
+        }
+    }
+
+    fn acquire_finalization(
+        &self,
+        request: FinalizationAcquireRequest,
+    ) -> Result<FinalizationToken> {
+        match self.lifecycle_call(LifecycleV1Request::AcquireFinalization {
+            request: request.into(),
+        })? {
+            LifecycleV1Response::FinalizationToken(token) => Ok(token.into()),
+            _ => Err(unexpected("lifecycle.acquire_finalization")),
+        }
+    }
+
+    fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
+        match self.lifecycle_call(LifecycleV1Request::RenewFinalization {
+            token: token.into(),
+        })? {
+            LifecycleV1Response::FinalizationObservation(observation) => Ok(observation.into()),
+            _ => Err(unexpected("lifecycle.renew_finalization")),
+        }
+    }
+
+    fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
+        match self.lifecycle_call(LifecycleV1Request::ReleaseFinalization {
+            token: token.into(),
+        })? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(unexpected("lifecycle.release_finalization")),
         }
     }
 
@@ -1550,6 +1927,60 @@ impl TrialLifecycleStorage for RemoteStorage {
         }
     }
 
+    fn terminal_with_intent_owned(
+        &self,
+        owner: FinalizationToken,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(
+            LifecycleV1Request::TerminalWithIntentOwned {
+                owner: owner.into(),
+                token: request.token.into(),
+                outcome: request.outcome.into(),
+                intent: intent.into(),
+            },
+            correlation,
+        )? {
+            LifecycleV1Response::OutboxKey(key) => Ok(key.into()),
+            _ => Err(unexpected("lifecycle.terminal_with_intent_owned")),
+        }
+    }
+
+    fn mutate_owned(&self, owner: FinalizationToken, request: FencedMutationRequest) -> Result<()> {
+        let correlation = request.operation;
+        match self.lifecycle_call_for(
+            LifecycleV1Request::MutateOwned {
+                owner: owner.into(),
+                token: request.token.into(),
+                mutation: request.mutation.into(),
+            },
+            correlation,
+        )? {
+            LifecycleV1Response::Unit => Ok(()),
+            _ => Err(unexpected("lifecycle.mutate_owned")),
+        }
+    }
+
+    fn advance_outbox_owned(
+        &self,
+        owner: FinalizationToken,
+        request: OutboxAdvanceRequest,
+        operation: OperationId,
+    ) -> Result<OutboxPhase> {
+        match self.lifecycle_call_for(
+            LifecycleV1Request::AdvanceOutboxOwned {
+                owner: owner.into(),
+                request: request.into(),
+            },
+            operation,
+        )? {
+            LifecycleV1Response::OutboxPhase(phase) => Ok(phase.into()),
+            _ => Err(unexpected("lifecycle.advance_outbox_owned")),
+        }
+    }
+
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
         self.advance_outbox_with_operation(request, OperationId::NONE)
     }
@@ -1572,13 +2003,51 @@ impl TrialLifecycleStorage for RemoteStorage {
         }
     }
 
-    fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
-        match self.lifecycle_call(LifecycleV1Request::ListOutbox)? {
-            LifecycleV1Response::Outboxes(records) => {
-                records.into_iter().map(TryInto::try_into).collect()
-            }
-            _ => Err(unexpected("lifecycle.list_outbox")),
+    fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
+        let wire_request = LifecycleOutboxPageRequestRepr::from(request);
+        match self.lifecycle_call(LifecycleV1Request::ListOutboxPage {
+            request: wire_request,
+        })? {
+            LifecycleV1Response::OutboxPage(page) => page.try_into(),
+            _ => Err(unexpected("lifecycle.list_outbox_page")),
         }
+    }
+
+    fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
+        if !self.outbox_pages {
+            return self.list_outbox_legacy();
+        }
+        let studies = match self.list_studies() {
+            Ok(studies) => studies,
+            // A backend may expose lifecycle without the optional catalog
+            // seam. Preserve the legacy compatibility API in that case.
+            Err(Error::Unsupported(_)) => return self.list_outbox_legacy(),
+            Err(error) => return Err(error),
+        };
+        let mut records = Vec::new();
+        for study in studies {
+            match self.list_outbox_study_pages(study.id) {
+                Ok(study_records) => records.extend(study_records),
+                // A custom lifecycle backend may implement the legacy list
+                // seam but retain the additive page method's default
+                // `Unsupported`. The negotiated transport field cannot prove
+                // an implementation override, so preserve the old convenience
+                // path when the backend declines the new seam.
+                // The full public list is intentionally unbounded. A finite
+                // page can reject one large record while the legacy response
+                // still fits the transport frame, so recover through that
+                // source-compatible seam instead of surfacing the page bound.
+                Err(Error::Unsupported(_) | Error::ResourceLimit { .. }) => {
+                    return self.list_outbox_legacy();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The legacy convenience API is key ordered, whereas bounded pages
+        // are ordered by immutable terminal sequence. Restore the old public
+        // order after assembling all study-scoped pages.
+        records.sort_unstable_by_key(|record| record.key);
+        Ok(records)
     }
 
     fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
@@ -1624,5 +2093,105 @@ impl TrialLifecycleStorage for RemoteStorage {
             LifecycleV1Response::Unit => Ok(()),
             _ => Err(unexpected("lifecycle.put_finalized_state")),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "the fake peer deliberately uses direct assertions to prove commit ambiguity"
+)]
+mod tests {
+    use super::{Connection, RemoteStorage};
+    use crate::remote::wire::{
+        ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
+        AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, ClientRole,
+        MAX_FRAME_BYTES, Payload, REQUEST_ID_FIRST, Request, RequestEnvelope, ResponseEnvelopeRef,
+        WireResult, read_frame, write_frame,
+    };
+    use atune_core::error::Error;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::BufReader;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+    use std::thread;
+
+    #[test]
+    fn semantic_commit_mismatch_is_unknown_without_poisoning_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for result in [
+                WireResult::Ok(Payload::Unit),
+                WireResult::Ok(Payload::AtomicImport(
+                    AtomicImportResponseEnvelope::AtomicImportV1(AtomicImportV1Response::Unit),
+                )),
+            ] {
+                let bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+                let request: RequestEnvelope = serde_json::from_slice(&bytes).unwrap();
+                assert!(matches!(
+                    &request.request,
+                    Request::AtomicImport {
+                        request: AtomicImportRequestEnvelope::AtomicImportV1(
+                            AtomicImportV1Request::Commit { .. }
+                        )
+                    }
+                ));
+                write_frame(
+                    &mut stream,
+                    &ResponseEnvelopeRef {
+                        seq: request.seq,
+                        request_id: request.request_id,
+                        result: &result,
+                    },
+                )
+                .unwrap();
+            }
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let remote = RemoteStorage {
+            conn: Mutex::new(Connection {
+                reader: BufReader::new(stream),
+                addr,
+                lifecycle_v1: false,
+                outbox_pages: false,
+                atomic_import_v1: true,
+                finalization_ownership_v1: false,
+                server_incarnation: 7,
+                poisoned: false,
+                next_seq: 1,
+                next_request_id: REQUEST_ID_FIRST,
+            }),
+            control: Mutex::new(None),
+            page_sessions: Mutex::new(BTreeMap::new()),
+            active_page_walks: Mutex::new(BTreeSet::new()),
+            addr,
+            role: ClientRole::Writer,
+            lifecycle_v1: false,
+            outbox_pages: false,
+            atomic_import_v1: true,
+            finalization_ownership_v1: false,
+            client_namespace: 1,
+            next_operation: AtomicU64::new(1),
+            _server: None,
+        };
+
+        for sequence in 1..=2 {
+            assert!(matches!(
+                remote.atomic_import_call(AtomicImportV1Request::Commit {
+                    session: AtomicImportToken::new(7, sequence),
+                }),
+                Err(Error::Storage(message))
+                    if message.starts_with(ATOMIC_IMPORT_UNKNOWN_PREFIX)
+            ));
+        }
+        assert!(!remote.conn.lock().unwrap().poisoned);
+        peer.join().unwrap();
     }
 }

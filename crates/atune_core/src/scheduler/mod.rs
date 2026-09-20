@@ -17,12 +17,13 @@
 //!
 //! # The built-in schedulers
 //!
-//! | Scheduler | Kind | Prunes when |
+//! | Scheduler | Kind | Acts when |
 //! |---|---|---|
 //! | [`NopScheduler`] | none | never — the default |
 //! | [`MedianPruner`] | pruner | worse than the percentile of the completed trials at the same step (variance-aware variant available) |
 //! | [`AshaPruner`] | pruner | not in the top `1/η` of the trials that reached a rung |
 //! | [`HyperbandPruner`] | pruner | as ASHA, within a `crc32(study, trial)`-assigned bracket |
+//! | [`FreezeThaw`] | scheduler | pauses underperformers by extrapolated learning-curve asymptotes and resumes promising paused trials when a slot opens |
 //! | [`Patient`] | decorator | delays an inner prune until `N` non-improving reports |
 //! | [`WilcoxonPruner`] | pruner | significantly worse than the incumbent under a paired signed-rank test |
 //! | [`Pbt`] | scheduler | forks an underperformer from a top performer at each interval (exploit + explore) |

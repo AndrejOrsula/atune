@@ -25,7 +25,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated errors -->
 
-`atune_core::Error` — re-exported as `atune::Error` — has 17 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
+`atune_core::Error` — re-exported as `atune::Error` — has 18 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
 
 ### `Error::TrialPruned`
 
@@ -104,6 +104,19 @@ Callers should re-read state and retry rather than fail the study.
 A bounded internal buffer is full, so the operation was refused.
 
 This is deliberately *not* silence: the alternative — dropping the oldest entry to make room — loses the record that lets a finished trial be matched back to the work that produced it, and a search that has quietly stopped learning looks exactly like one that is working. Retrying after outstanding work drains is the intended response.
+
+### `Error::ResourceLimit`
+
+**Message:** `resource limit for {resource}: {limit}`
+
+A bounded resource cannot fit the requested operation.
+
+This is distinct from `Backpressure`: the operation is too large for its configured bound even when no other caller is contending for capacity.
+
+**Fields**
+
+- `resource` — The bounded resource that rejected the operation.
+- `limit` — The configured finite limit.
 
 ### `Error::Unsupported`
 

@@ -1,8 +1,9 @@
 //! Backend-independent stale-worker fail-over.
 
 use super::{
-    Cursor, FailStaleRequest, FinalizationIntent, LeaseObservation, OutboxEffectIntent,
-    OutboxEffectKey, OutboxKey, ReplacementOutcome, ReplacementSpec, Storage,
+    Cursor, FailStaleRequest, FinalizationIntent, LeaseObservation, OutboxEffect,
+    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPageRequest, OutboxRecord,
+    ReplacementOutcome, ReplacementSpec, Storage, TrialLifecycleStorage,
 };
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
@@ -180,6 +181,7 @@ pub fn fail_over_stale(
     // Enumerate through the trait, not through journal internals. Coalesce the
     // full sync because a conforming backend may expose historical mutations.
     let (deltas, _) = storage.sync(study, Cursor::BEGIN)?;
+    let terminal_sequences = latest_terminal_sequences(&deltas);
     let snapshots: Vec<FrozenTrial> = latest_snapshots(deltas)
         .into_iter()
         .filter(|trial| trial.state == TrialState::Running)
@@ -210,25 +212,51 @@ pub fn fail_over_stale(
         }
         candidates.push((trial, observation));
     }
+    // Recover a replacement whose earlier sweep committed stale failure and
+    // intent but lost the backend response before/while creating the child.
+    // This comes after preflight so a raw running trial cannot turn recovery
+    // into an otherwise surprising partial write. Page traversal itself is
+    // read-only; defer every effect until the complete history has been
+    // validated so a malformed later page cannot leave an earlier replacement
+    // created.
+    let recovery_effects =
+        collect_recovery_effects(storage, lifecycle, study, &terminal_sequences)?;
     let candidate_ids = candidates
         .iter()
         .map(|(trial, _)| trial.id)
         .collect::<BTreeSet<_>>();
     policy.retain_candidates(study, &candidate_ids)?;
 
-    // Recover a replacement whose earlier sweep committed stale failure and
-    // intent but lost the backend response before/while creating the child.
-    // This comes after preflight so a raw running trial cannot turn recovery
-    // into an otherwise surprising partial write.
-    for record in lifecycle.list_outbox()? {
-        if storage.get_trial(record.key.trial_id())?.study != study {
-            continue;
+    // Re-read every selected key immediately before replay. The page payload
+    // is only a traversal snapshot; phase/effect updates may have happened
+    // while later pages were being read. The lifecycle operation is itself
+    // idempotent, so completed effects from a Done record remain safe to
+    // revisit and are not silently dropped.
+    let mut replay_effects = Vec::with_capacity(recovery_effects.len());
+    for effect_key in recovery_effects {
+        let record = lifecycle.get_outbox(effect_key.outbox())?.ok_or_else(|| {
+            Error::Conflict(format!(
+                "outbox {}:{} disappeared before recovery",
+                effect_key.outbox().trial_id(),
+                effect_key.outbox().epoch()
+            ))
+        })?;
+        if !validate_recovery_record(storage, study, effect_key.outbox(), &record)?
+            .contains(&effect_key)
+        {
+            return Err(Error::Conflict(format!(
+                "outbox effect {}:{} disappeared or changed before recovery",
+                effect_key.outbox().trial_id(),
+                effect_key.effect_id()
+            )));
         }
-        for effect in &record.intent.effects {
-            if matches!(&effect.effect, super::OutboxEffect::CreateReplacement(_)) {
-                lifecycle.create_replacement(effect.key(record.key))?;
-            }
-        }
+        replay_effects.push(effect_key);
+    }
+    // Only after every selected key has been reread and validated may recovery
+    // execute the idempotent effects. A late missing or changed key therefore
+    // cannot leave an earlier key replayed.
+    for effect_key in replay_effects {
+        lifecycle.create_replacement(effect_key)?;
     }
 
     let mut failed = Vec::new();
@@ -311,6 +339,200 @@ pub fn fail_over_stale(
     Ok(failed)
 }
 
+/// Reads all study outbox pages into a compact set of replacement effect keys.
+///
+/// Recovery must not use the legacy whole-history listing: that would defeat
+/// the bounded backend seam and could make a large history unserviceable. The
+/// records themselves are inspected while each page is live, but only stable
+/// effect identities survive the read so replay still happens after the full
+/// preflight. Done records and already-completed effects are retained in the
+/// keyset; the lifecycle operation is idempotent and this preserves the legacy
+/// recovery behavior for a response lost after effect completion.
+#[allow(
+    clippy::too_many_lines,
+    reason = "page traversal validation stays together to make preflight ordering auditable"
+)]
+fn collect_recovery_effects(
+    storage: &dyn Storage,
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    terminal_sequences: &BTreeMap<TrialId, u64>,
+) -> Result<BTreeSet<OutboxEffectKey>> {
+    let mut request = OutboxPageRequest::defaults(study);
+    let mut expected_horizon = None;
+    let mut previous = None;
+    let mut seen_keys = BTreeSet::new();
+    let mut effects = BTreeSet::new();
+
+    loop {
+        let page = lifecycle.list_outbox_page(request.clone())?;
+        if let Some(horizon) = expected_horizon {
+            if page.horizon != horizon {
+                return Err(Error::Conflict(
+                    "outbox page horizon changed during failover traversal".into(),
+                ));
+            }
+        } else {
+            expected_horizon = Some(page.horizon);
+        }
+
+        if page.items.is_empty() && request.after().is_some() {
+            return Err(Error::Conflict(
+                "outbox page continuation returned an empty page".into(),
+            ));
+        }
+
+        let mut page_last = None;
+        for item in page.items {
+            let cursor = item.cursor;
+            if cursor.study() != study {
+                return Err(Error::Conflict(
+                    "outbox page returned a cursor for another study".into(),
+                ));
+            }
+            if cursor.horizon() != page.horizon {
+                return Err(Error::Conflict(
+                    "outbox page item cursor has an incompatible horizon".into(),
+                ));
+            }
+            if cursor.key() != item.record.key {
+                return Err(Error::Conflict(
+                    "outbox page item cursor does not match its record key".into(),
+                ));
+            }
+            if cursor.position() > page.horizon {
+                return Err(Error::Conflict(
+                    "outbox page item cursor is beyond its history horizon".into(),
+                ));
+            }
+            if terminal_sequences
+                .get(&cursor.key().trial_id())
+                .is_some_and(|sequence| cursor.position() != *sequence)
+            {
+                return Err(Error::Conflict(
+                    "outbox page item cursor has an incompatible terminal sequence".into(),
+                ));
+            }
+            if !seen_keys.insert(item.record.key) {
+                return Err(Error::Conflict(
+                    "outbox page traversal returned a duplicate record".into(),
+                ));
+            }
+            let position = (cursor.position(), cursor.key());
+            if previous.is_some_and(|previous| position <= previous) {
+                return Err(Error::Conflict(
+                    "outbox page traversal did not advance in terminal order".into(),
+                ));
+            }
+            previous = Some(position);
+            page_last = Some(cursor);
+
+            // Validate and scope the complete record before any replay. The
+            // backend page is study-scoped, but retaining the old list API's
+            // foreign-study filtering keeps a compatible custom backend from
+            // leaking another study into this failover.
+            effects.extend(validate_recovery_record(
+                storage,
+                study,
+                item.record.key,
+                &item.record,
+            )?);
+        }
+
+        match (page.more, page.next, page_last) {
+            (false, None, _) => break,
+            (false, Some(_), _) => {
+                return Err(Error::Conflict(
+                    "outbox page supplied a continuation after the final page".into(),
+                ));
+            }
+            (true, None, _) => {
+                return Err(Error::Conflict(
+                    "outbox page marked more data without a continuation".into(),
+                ));
+            }
+            (true, Some(_), None) => {
+                return Err(Error::Conflict(
+                    "outbox page marked more data without an item".into(),
+                ));
+            }
+            (true, Some(next), Some(last)) => {
+                if next != last || next.study() != study || next.horizon() != page.horizon {
+                    return Err(Error::Conflict(
+                        "outbox page continuation does not follow its final item".into(),
+                    ));
+                }
+                if next.position() > page.horizon {
+                    return Err(Error::Conflict(
+                        "outbox page continuation is beyond its history horizon".into(),
+                    ));
+                }
+                let next_position = (next.position(), next.key());
+                if request
+                    .after()
+                    .is_some_and(|after| next_position <= (after.position(), after.key()))
+                {
+                    return Err(Error::Conflict(
+                        "outbox page continuation did not advance".into(),
+                    ));
+                }
+                request = OutboxPageRequest::defaults(study).with_after(next);
+            }
+        }
+    }
+    Ok(effects)
+}
+
+/// Validates one page/re-read payload and returns its replacement effects when
+/// its source trial belongs to the requested study.
+fn validate_recovery_record(
+    storage: &dyn Storage,
+    study: StudyId,
+    key: OutboxKey,
+    record: &OutboxRecord,
+) -> Result<BTreeSet<OutboxEffectKey>> {
+    if record.key != key {
+        return Err(Error::Conflict(
+            "outbox recovery record key does not match its requested key".into(),
+        ));
+    }
+    let trial = storage.get_trial(key.trial_id())?;
+    // Preserve the legacy failover scope filter even if a compatible page
+    // adapter accidentally includes another study's record. Its payload is
+    // not part of this traversal and must not affect this study's recovery.
+    if trial.study != study {
+        return Ok(BTreeSet::new());
+    }
+    if !trial.state.is_finished() {
+        return Err(Error::Conflict(format!(
+            "outbox {}:{} belongs to nonterminal trial {}",
+            key.trial_id(),
+            key.epoch(),
+            key.trial_id()
+        )));
+    }
+    let mut effect_ids = BTreeSet::new();
+    let mut effects = BTreeSet::new();
+    for effect in &record.intent.effects {
+        if !effect_ids.insert(effect.id) {
+            return Err(Error::Conflict(
+                "outbox recovery record contains a duplicate effect id".into(),
+            ));
+        }
+        if matches!(&effect.effect, OutboxEffect::CreateReplacement(_)) {
+            effects.insert(effect.key(key));
+        }
+    }
+    for completed in &record.completed_effects {
+        if completed.outbox() != key || !effect_ids.contains(&completed.effect_id()) {
+            return Err(Error::Conflict(
+                "outbox recovery record contains an unknown completed effect".into(),
+            ));
+        }
+    }
+    Ok(effects)
+}
+
 /// Coalesces a full sync defensively, keeping the newest snapshot per trial.
 ///
 /// First-party backends already return at most one outstanding snapshot per
@@ -328,6 +550,26 @@ fn latest_snapshots(deltas: Vec<TrialDelta>) -> Vec<FrozenTrial> {
         }
     }
     latest.into_values().map(|(_, snapshot)| snapshot).collect()
+}
+
+/// Keeps terminal sequence anchors from the same complete sync that selected
+/// failover candidates. A page cursor for an already-observed terminal trial
+/// must point at that trial's immutable terminal sequence, not merely at a
+/// numerically advancing position invented by a page adapter.
+fn latest_terminal_sequences(deltas: &[TrialDelta]) -> BTreeMap<TrialId, u64> {
+    let mut latest = BTreeMap::<TrialId, (u64, TrialState)>::new();
+    for delta in deltas {
+        let replace = latest
+            .get(&delta.trial.id)
+            .is_none_or(|(sequence, _)| delta.seq > *sequence);
+        if replace {
+            latest.insert(delta.trial.id, (delta.seq, delta.trial.state));
+        }
+    }
+    latest
+        .into_iter()
+        .filter_map(|(trial, (sequence, state))| state.is_finished().then_some((trial, sequence)))
+        .collect()
 }
 
 #[cfg(test)]

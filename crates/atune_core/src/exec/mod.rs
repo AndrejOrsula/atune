@@ -179,11 +179,6 @@ use std::time::{Duration, Instant};
 /// and differ from `0`.
 pub const PRUNE_EXIT_CODE: i32 = 42;
 
-/// Set only on an executor worker so nested capped operations inherit the
-/// executor-owned process group. A nested operation must not create a second
-/// group that an outer timeout cannot reach.
-const INHERIT_PROCESS_GROUP_ENV: &str = "ATUNE_EXEC_PARENT_GROUP";
-
 /// Validates the exit-status namespace reserved for pruning.
 fn validate_prune_exit_code(code: i32) -> Result<()> {
     if (1..=255).contains(&code) {
@@ -211,6 +206,74 @@ fn validate_capture_limit(bytes: usize) -> Result<()> {
             "the capture limit must be in 1..={MAX_OUTPUT_CAPTURE_LIMIT} bytes, got {bytes}"
         )))
     }
+}
+
+/// Whether `key` belongs to the reserved exported-parameter namespace.
+///
+/// Environment keys are byte strings on Unix and UTF-16 strings on Windows.
+/// Lossy conversion is sufficient for this ASCII prefix: invalid suffix bytes
+/// do not hide a key whose prefix is reserved, while keys that are not in the
+/// namespace remain untouched. Windows compares environment names without
+/// regard to ASCII case.
+fn is_reserved_param_env_key(key: &OsString) -> bool {
+    let key = key.to_string_lossy();
+    #[cfg(windows)]
+    {
+        key.get(..DEFAULT_PARAM_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DEFAULT_PARAM_PREFIX))
+    }
+    #[cfg(not(windows))]
+    {
+        key.starts_with(DEFAULT_PARAM_PREFIX)
+    }
+}
+
+/// Validates the environment keys an executor would export.
+///
+/// Search-space names intentionally have a smaller contract than operating
+/// system environment keys. Keep that distinction here: only an enabled
+/// export path rejects an invalid resulting key, rather than making every
+/// parameter name globally invalid.
+fn validate_param_exports(names: &[String], prefix: Option<&str>) -> Result<()> {
+    let Some(prefix) = prefix else {
+        return Ok(());
+    };
+    if prefix.is_empty() {
+        return Err(Error::InvalidSpace(
+            "the exported parameter prefix cannot be empty".to_owned(),
+        ));
+    }
+    if prefix.contains('=') || prefix.contains('\0') {
+        return Err(Error::InvalidSpace(format!(
+            "the exported parameter prefix `{prefix}` contains `=` or NUL"
+        )));
+    }
+
+    #[cfg(windows)]
+    let mut seen = BTreeMap::<String, String>::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(Error::InvalidSpace(
+                "an exported parameter name cannot be empty".to_owned(),
+            ));
+        }
+        let key = format!("{prefix}{name}");
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(Error::InvalidSpace(format!(
+                "the exported parameter key `{key}` contains `=` or NUL"
+            )));
+        }
+        #[cfg(windows)]
+        {
+            let folded = key.to_lowercase();
+            if let Some(previous) = seen.insert(folded, key.clone()) {
+                return Err(Error::InvalidSpace(format!(
+                    "exported parameter keys `{previous}` and `{key}` collide on Windows"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The environment variable naming the child's study.
@@ -446,8 +509,9 @@ impl Subprocess {
     /// Also exports each sampled parameter as an environment variable.
     ///
     /// A parameter `lr` becomes `<prefix>lr`. Pass [`DEFAULT_PARAM_PREFIX`] for
-    /// the conventional `ATUNE_PARAM_` prefix. The prefix should be non-empty
-    /// (see the [trust model](self#trust-and-security-model)).
+    /// the conventional `ATUNE_PARAM_` prefix. The prefix must be non-empty and
+    /// cannot contain `=` or NUL (see the [trust model](self#trust-and-security-model));
+    /// invalid exported keys are rejected when the executor runs.
     #[must_use]
     pub fn export_params(mut self, prefix: impl Into<String>) -> Self {
         self.param_prefix = Some(prefix.into());
@@ -543,6 +607,7 @@ impl Subprocess {
     pub fn run(&self, study: &Study) -> Result<()> {
         validate_prune_exit_code(self.prune_exit_code)?;
         validate_capture_limit(self.capture_limit)?;
+        validate_param_exports(&self.names, self.param_prefix.as_deref())?;
         let view = study.view()?;
         let space = view.space();
         for name in &self.names {
@@ -582,6 +647,7 @@ impl Subprocess {
     fn evaluate_trial(&self, study_id: Option<StudyId>, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
         validate_prune_exit_code(self.prune_exit_code)?;
         validate_capture_limit(self.capture_limit)?;
+        validate_param_exports(&self.names, self.param_prefix.as_deref())?;
         let started = Instant::now();
         let meta = *ctx.meta();
         let raw_program = self.template.program();
@@ -787,6 +853,7 @@ impl Subprocess {
         ctx: &TrialCtx<'_>,
         rendered: &BTreeMap<String, String>,
     ) -> Result<Command> {
+        validate_param_exports(&self.names, self.param_prefix.as_deref())?;
         let argv = self.template.substitute(rendered)?;
         let mut command = Command::new(self.template.program());
         command
@@ -809,15 +876,22 @@ impl Subprocess {
             command.process_group(0);
         }
 
+        // The exported-parameter namespace belongs to this invocation, not to
+        // the ambient process. Remove every inherited reserved key first; an
+        // extra environment entry in the same namespace is discarded below.
+        // This also makes export-disabled children independent of stale names.
+        for (key, _) in std::env::vars_os() {
+            if is_reserved_param_env_key(&key) {
+                command.env_remove(key);
+            }
+        }
         // Fixed environment first, so the framework's handshake below wins on
         // the (namespaced, unlikely) chance of a collision.
         for (key, value) in &self.extra_env {
-            command.env(key, value);
+            if !is_reserved_param_env_key(key) {
+                command.env(key, value);
+            }
         }
-        // Mark this worker as belonging to the executor-owned group. A nested
-        // `run_capped` sees the marker and inherits the group, so the outer
-        // timeout remains the one cancellation owner for the whole tree.
-        command.env(INHERIT_PROCESS_GROUP_ENV, "1");
         // Never inherit an ambient operation identity. A live context writes a
         // complete fresh handoff below; a held-out replay intentionally leaves
         // mutation authority absent.
@@ -947,8 +1021,9 @@ pub enum CappedRun {
         /// Captured stderr.
         stderr: Vec<u8>,
     },
-    /// The child overran the `timeout` and its whole process group was killed;
-    /// its captured stderr up to the kill.
+    /// The child overran the `timeout`; owning mode kills its whole process
+    /// group, while explicit parent-group mode kills only the direct child.
+    /// Captured stderr is retained up to the kill.
     TimedOut {
         /// Captured stderr up to the kill.
         stderr: Vec<u8>,
@@ -967,13 +1042,8 @@ pub enum CappedRun {
 /// the same bounded drain, so a wedged process becomes a `TimedOut` result rather
 /// than an unbounded block.
 ///
-/// An executor worker carries a private inherited-group marker.  Nested calls
-/// made by that worker stay in the executor's group so the outer timeout owns
-/// the complete process tree; only the direct nested operation is killed when
-/// its shorter operation budget expires.
-///
 /// The child's stdio is overridden to captured pipes and, on Unix, its process
-/// group is set to itself unless it is an executor worker, regardless of how
+/// group is set to itself regardless of ambient environment variables or how
 /// `command` was configured; everything else about `command` (program, args,
 /// env, working dir) is used as given. Pass
 /// `cap = 0` to keep *all* output, or a byte bound (e.g. 64 KiB) to retain only
@@ -989,8 +1059,30 @@ pub fn run_capped(
     timeout: Option<Duration>,
     cap: usize,
 ) -> io::Result<CappedRun> {
-    let own_process_group = std::env::var_os(INHERIT_PROCESS_GROUP_ENV).is_none();
-    run_capped_inner(command, timeout, cap, own_process_group)
+    run_capped_inner(command, timeout, cap, true)
+}
+
+/// Runs `command` under an already trusted caller-owned Unix process group.
+///
+/// This is the explicit nesting seam for a caller that is itself running
+/// inside an owning launcher. Unlike [`run_capped`], it never creates or kills
+/// a process group; timeout cleanup kills only the direct child. The caller is
+/// responsible for the surrounding group's lifetime and for deciding whether
+/// descendants should be retained or terminated.
+///
+/// The child's stdio is still replaced with bounded captured pipes and all
+/// other command settings are preserved. Pass `cap = 0` to retain all output,
+/// or a positive bound to retain only the most recent bytes of each stream.
+///
+/// # Errors
+///
+/// The same errors and result classification as [`run_capped`] apply.
+pub fn run_capped_in_parent_group(
+    command: Command,
+    timeout: Option<Duration>,
+    cap: usize,
+) -> io::Result<CappedRun> {
+    run_capped_inner(command, timeout, cap, false)
 }
 
 fn run_capped_inner(
@@ -1018,10 +1110,10 @@ fn run_capped_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // A top-level invocation owns a fresh process group so a timeout kills the
-    // whole tree.  Nested workers deliberately inherit their owner's group;
-    // creating a second group here would let descendants escape the outer
-    // timeout.
+    // Ordinary invocations own a fresh process group so a timeout kills the
+    // whole tree. The explicit parent-group entry point passes `false` here;
+    // that path is reserved for a caller whose owning launcher controls the
+    // surrounding group.
     if own_process_group {
         #[cfg(unix)]
         {
@@ -1066,8 +1158,9 @@ enum Wait {
 ///
 /// stdout and stderr are drained on their own threads so a full pipe can never
 /// deadlock the wait, and each is capped at `cap` bytes (keeping the tail). A
-/// `timeout` that elapses kills the child's whole process group (so a
-/// descendant it spawned dies too), then reaps it.
+/// `timeout` that elapses kills the child's whole process group in ordinary
+/// owning mode, or only the direct child in explicit parent-group mode, then
+/// reaps it.
 ///
 /// Crucially, the reader threads are given a bounded
 /// [`READER_DRAIN_GRACE`]. If a reader has not reached end-of-file, its Unix
@@ -1217,17 +1310,20 @@ where
     })
 }
 
-/// Ends ownership of a child and every process in its owned group.
+/// Ends ownership of a child and, in owning mode, every process in its group.
 ///
-/// On Unix the child is its own process-group leader (set in `build_command`),
-/// so signalling its process group with `SIGKILL` reaches a grandchild that
-/// inherited the pipes — the documented
+/// On Unix the child is its own process-group leader in owning mode (set in
+/// `build_command` for [`Subprocess`] and in [`run_capped_inner`] for the public
+/// runner), so signalling its process group with `SIGKILL` reaches a grandchild
+/// that inherited the pipes — the documented
 /// `train.sh -> python` case — which a one-pid [`Child::kill`] would leave
-/// running. This cleanup runs after normal direct-child exit as well as after a
-/// timeout: a background descendant is not part of the caller's surviving
-/// process tree. `rustix::process::kill_process_group` is a **safe** wrapper, so
-/// no `unsafe` is needed. The direct child is killed too, as a fallback for the
-/// (unreachable) case where the group id cannot be formed.
+/// running. In explicit parent-group mode, only the direct child is killed and
+/// the trusted caller retains ownership of descendants. This cleanup runs after
+/// normal direct-child exit as well as after a timeout in owning mode: a
+/// background descendant is not part of the caller's surviving process tree.
+/// `rustix::process::kill_process_group` is a **safe** wrapper, so no `unsafe` is
+/// needed. The direct child is killed too, as a fallback for the (unreachable)
+/// case where the group id cannot be formed.
 ///
 /// Off Unix, process groups work differently and only the child is killed —
 /// the behaviour this path always had.
@@ -1586,6 +1682,8 @@ fn tail_message(bytes: &[u8], limit: usize) -> String {
 #[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Subprocess, tail_message};
+    #[cfg(unix)]
+    use super::{run_capped, run_capped_in_parent_group};
     use crate::error::Error;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
 
@@ -1616,6 +1714,96 @@ mod tests {
     fn schema() -> SpaceSchema {
         SpaceSchema::new([ParamSpec::new("lr", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn fresh_process_group_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir();
+        for _ in 0..1024 {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = root.join(format!("atune-exec-{tag}-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create test directory {}: {error}", dir.display()),
+            }
+        }
+        panic!("could not create an exclusive test directory for {tag}");
+    }
+
+    #[cfg(unix)]
+    struct TestProcessGroup {
+        child: Option<std::process::Child>,
+    }
+
+    #[cfg(unix)]
+    impl TestProcessGroup {
+        fn new(child: std::process::Child) -> Self {
+            Self { child: Some(child) }
+        }
+
+        fn kill_group_id(group_id: u32) {
+            if let Ok(raw) = i32::try_from(group_id)
+                && let Some(pid) = rustix::process::Pid::from_raw(raw)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+
+        fn kill_group(&mut self) {
+            let Some(child) = self.child.as_mut() else {
+                return;
+            };
+            Self::kill_group_id(child.id());
+            let _ = child.kill();
+        }
+
+        fn wait_without_reaping(child: &mut std::process::Child) -> std::io::Result<()> {
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+            let Ok(raw) = i32::try_from(child.id()) else {
+                child.wait()?;
+                return Ok(());
+            };
+            let Some(pid) = Pid::from_raw(raw) else {
+                child.wait()?;
+                return Ok(());
+            };
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            loop {
+                if waitid(WaitId::Pid(pid), options)?.is_some() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn wait_and_cleanup(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            let child = self
+                .child
+                .as_mut()
+                .expect("test process group was already reaped");
+            let group_id = child.id();
+            Self::wait_without_reaping(child)?;
+            Self::kill_group_id(group_id);
+            self.child
+                .take()
+                .expect("test process group was already reaped")
+                .wait()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestProcessGroup {
+        fn drop(&mut self) {
+            self.kill_group();
+            if let Some(mut child) = self.child.take() {
+                let _ = child.wait();
+            }
+        }
     }
 
     /// The waits that precede a process-group kill must leave the child
@@ -1805,6 +1993,181 @@ mod tests {
                 super::validate_capture_limit(bytes).is_ok(),
                 "{bytes} must be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_export_keys_are_rejected_only_when_exports_are_enabled() {
+        assert!(
+            super::validate_param_exports(
+                &["good".to_owned(), "bad=key".to_owned()],
+                Some("ATUNE_PARAM_")
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_param_exports(&["bad\0key".to_owned()], Some("ATUNE_PARAM_")).is_err()
+        );
+        assert!(super::validate_param_exports(&[String::new()], Some("ATUNE_PARAM_")).is_err());
+        assert!(super::validate_param_exports(&["good".to_owned()], Some("")).is_err());
+        assert!(super::validate_param_exports(&["bad=key".to_owned()], None).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_colliding_export_keys_are_rejected_on_windows() {
+        assert!(
+            super::validate_param_exports(&["x".to_owned(), "X".to_owned()], Some("ATUNE_PARAM_"))
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_capped_runs_ignore_a_stale_parent_group_marker() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+        use std::time::Duration;
+
+        const TEST_NAME: &str =
+            "exec::tests::ordinary_capped_runs_ignore_a_stale_parent_group_marker";
+        if std::env::var_os("ATUNE_EXEC_STALE_PARENT_GROUP_PROBE").is_none() {
+            let mut probe = Command::new(std::env::current_exe().unwrap());
+            probe
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env("ATUNE_EXEC_STALE_PARENT_GROUP_PROBE", "1")
+                .env("ATUNE_EXEC_PARENT_GROUP", "1");
+            probe.process_group(0);
+            let mut probe = TestProcessGroup::new(probe.spawn().unwrap());
+            let status = probe.wait_and_cleanup().unwrap();
+            assert!(
+                status.success(),
+                "isolated stale-marker probe failed: {status}"
+            );
+            return;
+        }
+
+        assert_eq!(
+            std::env::var("ATUNE_EXEC_PARENT_GROUP").ok().as_deref(),
+            Some("1")
+        );
+        let dir = fresh_process_group_test_dir("stale-parent-group");
+        let marker = dir.join("descendant-survived");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"(sleep 1; : > "$1") & sleep 30"#,
+                "atune-stale-parent-group",
+            ])
+            .arg(&marker);
+
+        let result = run_capped(command, Some(Duration::from_millis(100)), 16).unwrap();
+        assert!(matches!(result, super::CappedRun::TimedOut { .. }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !marker.exists(),
+            "stale marker must not disable group cleanup"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_parent_group_mode_leaves_group_cleanup_to_its_owner() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let mut args = std::env::args();
+        while let Some(arg) = args.next() {
+            if arg == "atune-parent-group-owner" {
+                let dir = std::path::PathBuf::from(args.next().unwrap());
+                parent_group_owner_child(&dir);
+                return;
+            }
+        }
+
+        let dir = fresh_process_group_test_dir("parent-group-mode");
+        let marker = dir.join("descendant-finished");
+        let late_marker = dir.join("descendant-survived-owner-cleanup");
+        let ready = dir.join("owner-ready");
+        let release = dir.join("owner-release");
+
+        let mut owner = Command::new(std::env::current_exe().unwrap());
+        owner
+            .args([
+                "explicit_parent_group_mode_leaves_group_cleanup_to_its_owner",
+                "--nocapture",
+                "--",
+                "atune-parent-group-owner",
+            ])
+            .arg(&dir);
+        owner.process_group(0);
+        let mut owner = TestProcessGroup::new(owner.spawn().unwrap());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let owner_observed_descendant = marker.exists();
+
+        // The owner is still live and its pid is still reserved by the unreaped
+        // child handle, so this group id cannot be recycled before cleanup.
+        owner.kill_group();
+        let _ = std::fs::write(&release, b"");
+        let _ = owner.wait_and_cleanup();
+        std::thread::sleep(Duration::from_secs(5));
+        let descendant_was_cleaned = !late_marker.exists();
+        let owner_ready = ready.exists();
+        let _ = std::fs::remove_dir_all(dir);
+
+        assert!(owner_ready, "the nested timeout owner never became ready");
+        assert!(
+            owner_observed_descendant,
+            "the parent-group path must retain its descendant until the owner cleans up"
+        );
+        assert!(
+            descendant_was_cleaned,
+            "the trusted owner must clean up the surviving descendant group"
+        );
+    }
+
+    #[cfg(unix)]
+    fn parent_group_owner_child(dir: &std::path::Path) {
+        use std::process::Command;
+        use std::time::Duration;
+
+        let marker = dir.join("descendant-finished");
+        let late_marker = dir.join("descendant-survived-owner-cleanup");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"(sleep 1; : > "$1") & (sleep 5; : > "$2") & sleep 30"#,
+                "atune-parent-group-descendants",
+            ])
+            .arg(&marker)
+            .arg(&late_marker);
+
+        let result =
+            run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16).unwrap();
+        assert!(matches!(result, super::CappedRun::TimedOut { .. }));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            marker.exists(),
+            "the nested descendant did not outlive its shell"
+        );
+        std::fs::write(dir.join("owner-ready"), b"").unwrap();
+        while !dir.join("owner-release").exists() {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

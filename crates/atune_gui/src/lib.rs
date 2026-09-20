@@ -12,7 +12,7 @@
 //! - **Wasm** (`start`, compiled only for `wasm32-unknown-unknown`): the same
 //!   app mounted in the browser on glow → WebGL2, reading the embedded
 //!   deterministic demo. It depends on `atune_core` plus the facade's
-//!   wasm-clean `importance` feature only — no `system`, no `faer`, no
+//!   wasm-clean `importance` and `diagnose` features only — no `system`, no `faer`, no
 //!   `rusqlite` — so it needs (and CI runs) its own wasm gate.
 //!
 //! Every chart's data→geometry is a **pure function** in the `geometry` module, unit
@@ -181,6 +181,21 @@ mod native_readiness_tests {
 fn studies_for_spec(spec: Option<&str>) -> atune::Result<Vec<data::StudyData>> {
     match spec {
         Some(spec) => Ok(vec![data::StudyData::load(spec)?]),
+        None if visual_capture_requested() => {
+            if let Some(fixture) = std::env::var_os("ATUNE_GUI_VISUAL_FIXTURE") {
+                let fixture = fixture.to_str().ok_or_else(|| {
+                    atune_core::error::Error::Unsupported(
+                        "ATUNE_GUI_VISUAL_FIXTURE is not valid UTF-8".to_owned(),
+                    )
+                })?;
+                return demo::visual_edge_studies(fixture).ok_or_else(|| {
+                    atune_core::error::Error::Unsupported(format!(
+                        "unknown ATUNE_GUI_VISUAL_FIXTURE `{fixture}`"
+                    ))
+                });
+            }
+            Ok(demo::demo_studies())
+        }
         None => Ok(demo::demo_studies()),
     }
 }
@@ -257,8 +272,14 @@ pub fn start() {
         let selection = match selection::Selection::from_map(&location.query_map, &studies) {
             Ok(selection) => selection.unwrap_or_default(),
             Err(error) => {
-                web_sys::console::error_1(&format!("invalid atune_gui selection: {error}").into());
-                selection::Selection::default()
+                let message = format!("invalid atune_gui selection: {error}");
+                web_sys::console::error_1(&message.clone().into());
+                // A malformed view/study/argument route is a rejected browser
+                // input. Do not start a different (history) view and make the
+                // requested URL look successful; leave a machine-readable
+                // diagnostic on the canvas for the harness and browser tools.
+                let _ = canvas.set_attribute("data-atune-selection-error", &message);
+                return;
             }
         };
         let view_slug = selection.view.slug().to_owned();

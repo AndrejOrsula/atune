@@ -113,7 +113,7 @@ use crate::rust_source::{self, SourceFile};
 use clap::{Command, CommandFactory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use syn::{Item, ItemUse, UseTree};
+use syn::{Attribute, Item, ItemUse, Meta, UseTree};
 
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "api-links";
@@ -459,13 +459,32 @@ impl Kind {
     }
 }
 
-/// One re-exported leaf: the name, and the path it was re-exported from.
+/// One re-exported leaf: the public name and the source it was re-exported from.
 #[derive(Debug, Clone)]
 struct Leaf {
     /// The name as the re-exporting module spells it.
     name: String,
     /// The path it came from — `atune_core::sampler`, `crate::gp`, `atune_derive`.
     from: String,
+    /// The name in the source module; differs from [`name`](Self::name) for `as`.
+    source_name: String,
+    /// Whether this re-export is hidden from rustdoc.
+    hidden: bool,
+    /// Whether this re-export explicitly asks rustdoc to inline its source.
+    inline: bool,
+}
+
+/// One source re-export, retained so a later re-export can be followed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Reexport {
+    /// The source module path.
+    from: String,
+    /// The source name, which may differ from the exported name after `as`.
+    source_name: String,
+    /// Whether this intermediate re-export carries `#[doc(hidden)]`.
+    hidden: bool,
+    /// Whether this intermediate re-export explicitly asks rustdoc to inline it.
+    inline: bool,
 }
 
 /// The workspace's own sources, indexed for kind resolution.
@@ -477,9 +496,14 @@ struct Sources {
     /// `Cursor` is a storage cursor *and* a study cursor, and the two have
     /// different pages.
     declared: BTreeMap<(String, String), BTreeSet<Kind>>,
+    /// Public declarations that rustdoc hides with `#[doc(hidden)]`.
+    ///
+    /// Hidden declarations stay indexed for resolving an explicitly inlined
+    /// public re-export, but never become map entries on their own.
+    hidden_declarations: BTreeSet<(String, String)>,
     /// Every `pub use` leaf, as `(file, name) → source path`, for following a
     /// re-export of a re-export.
-    reexported: BTreeMap<(String, String), BTreeSet<String>>,
+    reexported: BTreeMap<(String, String), BTreeSet<Reexport>>,
     /// Every workspace crate name, so a path's first segment can be classified as
     /// a crate rather than a module.
     crates: BTreeSet<String>,
@@ -608,6 +632,9 @@ impl Walk<'_> {
     /// symbol prefix and documented directory.
     fn module(&mut self, reference: &str, key: &str, doc_dir: &str, items: &[Item]) {
         for item in items {
+            if is_doc_hidden_item(item) {
+                continue;
+            }
             match item {
                 Item::Mod(module) => self.submodule(reference, key, doc_dir, module),
                 Item::Use(use_item) => {
@@ -627,7 +654,10 @@ impl Walk<'_> {
         // Items a `macro_rules!` expansion declares, which no parse of the source
         // can see as items: `crates/atune_core/src/id.rs`'s four `define_id!`
         // invocations are the case.
-        let borrowed: Vec<&Item> = items.iter().collect();
+        let borrowed: Vec<&Item> = items
+            .iter()
+            .filter(|item| !is_doc_hidden_item(item))
+            .collect();
         for (name, kind) in macro_declared(&borrowed) {
             self.declaration(reference, key, doc_dir, &name, kind);
         }
@@ -664,7 +694,10 @@ impl Walk<'_> {
 
     /// Records a `pub mod`, then walks it — inline bodies here, files via the queue.
     fn submodule(&mut self, reference: &str, key: &str, doc_dir: &str, module: &syn::ItemMod) {
-        if !is_public(&module.vis) || rust_source::is_test_gated(&module.attrs) {
+        if !is_public(&module.vis)
+            || rust_source::is_test_gated(&module.attrs)
+            || is_doc_hidden(&module.attrs)
+        {
             return;
         }
         let name = module.ident.to_string();
@@ -697,14 +730,35 @@ impl Walk<'_> {
 
     /// Resolves one re-exported leaf and files it, or records why it could not be.
     fn leaf(&mut self, reference: &str, key: &str, doc_dir: &str, leaf: &Leaf) {
+        if leaf.hidden {
+            return;
+        }
         let key = format!("{key}::{}", leaf.name);
+        // Rustdoc omits a re-export of a hidden declaration unless the
+        // re-export explicitly asks for inline documentation. Keep hidden
+        // declarations in `Sources` so that this decision can be made without
+        // inventing a page for them.
+        if !(leaf.inline || leaf.from.is_empty() && self.sources.crates.contains(&leaf.source_name))
+        {
+            match self
+                .sources
+                .is_hidden(reference, &leaf.from, &leaf.source_name, MAX_HOPS)
+            {
+                Ok(true) => return,
+                Err(detail) => {
+                    self.unresolved.push(format!("`{key}` — {detail}"));
+                    return;
+                }
+                Ok(false) => {}
+            }
+        }
         match self.resolve(reference, doc_dir, leaf) {
-            Ok((directory, kind)) => {
+            Ok((directory, kind, page_name)) => {
                 insert(
                     &mut self.collected,
                     key.clone(),
                     kind,
-                    join(&directory, &kind.page(&leaf.name)),
+                    join(&directory, &kind.page(&page_name)),
                 );
                 // A re-exported *module* carries members of its own, and they belong
                 // under the directory the module was resolved to rather than under
@@ -714,8 +768,8 @@ impl Walk<'_> {
                 {
                     self.enqueue(
                         key,
-                        join(&directory, &leaf.name),
-                        format!("{scope}/{}", leaf.name),
+                        join(&directory, &page_name),
+                        format!("{scope}/{}", leaf.source_name),
                     );
                 }
             }
@@ -749,7 +803,8 @@ impl Walk<'_> {
         self.module(&path, &pending.key, &pending.doc_dir, &items);
     }
 
-    /// Where a re-exported leaf's rustdoc page lives, and what kind of item it is.
+    /// Where a re-exported leaf's rustdoc page lives, what kind of item it is,
+    /// and which name rustdoc gave the page.
     ///
     /// # Errors
     ///
@@ -762,12 +817,12 @@ impl Walk<'_> {
         reference: &str,
         here: &str,
         leaf: &Leaf,
-    ) -> core::result::Result<(String, Kind), String> {
+    ) -> core::result::Result<(String, Kind, String), String> {
         // A bare `pub use atune_core;` re-exports a whole crate: its pages are the
         // crate's own tree, not the re-exporting one's.
         if leaf.from.is_empty() {
             return if self.sources.crates.contains(&leaf.name) {
-                Ok((String::new(), Kind::Module))
+                Ok((String::new(), Kind::Module, leaf.name.clone()))
             } else {
                 Err(format!(
                     "`{}` is re-exported with no path, so it should be a crate, and no workspace \
@@ -779,16 +834,22 @@ impl Walk<'_> {
 
         let kind = self
             .sources
-            .kind(reference, &leaf.from, &leaf.name, MAX_HOPS)?;
+            .kind(reference, &leaf.from, &leaf.source_name, MAX_HOPS)?;
         // Rustdoc leaves the page at the declaration site when the original path is
         // publicly reachable, and inlines it at the re-export when it is not. Every
         // cross-crate re-export is inlined; a same-crate one depends on whether
         // *every* module on the way to it is `pub`.
-        let directory = match self.sources.same_crate_scope(reference, &leaf.from) {
-            Some(scope) if self.sources.public_scopes.contains(&scope) => doc_dir_of(&scope),
-            _ => here.to_owned(),
+        let (directory, page_name) = if leaf.inline {
+            (here.to_owned(), leaf.name.clone())
+        } else {
+            match self.sources.same_crate_scope(reference, &leaf.from) {
+                Some(scope) if self.sources.public_scopes.contains(&scope) => self
+                    .sources
+                    .page_target(reference, &leaf.from, &leaf.source_name, MAX_HOPS)?,
+                _ => (here.to_owned(), leaf.name.clone()),
+            }
         };
-        Ok((directory, kind))
+        Ok((directory, kind, page_name))
     }
 }
 
@@ -858,7 +919,10 @@ fn public_module_names(items: &[Item], scope: &str) -> Vec<String> {
         let Item::Mod(module) = item else {
             continue;
         };
-        if !is_public(&module.vis) || rust_source::is_test_gated(&module.attrs) {
+        if !is_public(&module.vis)
+            || rust_source::is_test_gated(&module.attrs)
+            || is_doc_hidden(&module.attrs)
+        {
             continue;
         }
         let child = format!("{scope}/{}", module.ident);
@@ -953,11 +1017,13 @@ fn collect_leaves(use_item: &ItemUse, into: &mut Vec<Leaf>) {
     if !is_public(&use_item.vis) {
         return;
     }
-    walk_use_tree(&use_item.tree, String::new(), into);
+    let hidden = is_doc_hidden(&use_item.attrs);
+    let inline = is_doc_inline(&use_item.attrs);
+    walk_use_tree(&use_item.tree, String::new(), hidden, inline, into);
 }
 
 /// Walks a `use` tree, accumulating the module path as it descends.
-fn walk_use_tree(tree: &UseTree, prefix: String, into: &mut Vec<Leaf>) {
+fn walk_use_tree(tree: &UseTree, prefix: String, hidden: bool, inline: bool, into: &mut Vec<Leaf>) {
     match tree {
         UseTree::Path(path) => {
             let next = if prefix.is_empty() {
@@ -965,20 +1031,26 @@ fn walk_use_tree(tree: &UseTree, prefix: String, into: &mut Vec<Leaf>) {
             } else {
                 format!("{prefix}::{}", path.ident)
             };
-            walk_use_tree(&path.tree, next, into);
+            walk_use_tree(&path.tree, next, hidden, inline, into);
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                walk_use_tree(item, prefix.clone(), into);
+                walk_use_tree(item, prefix.clone(), hidden, inline, into);
             }
         }
         UseTree::Name(name) => into.push(Leaf {
             name: name.ident.to_string(),
+            source_name: name.ident.to_string(),
             from: prefix,
+            hidden,
+            inline,
         }),
         UseTree::Rename(rename) => into.push(Leaf {
             name: rename.rename.to_string(),
+            source_name: rename.ident.to_string(),
             from: prefix,
+            hidden,
+            inline,
         }),
         // A glob re-exports an unknown set, so nothing can be mapped from it. The
         // facade has none; if one appears, the names it brings in are simply
@@ -991,11 +1063,16 @@ impl Sources {
     /// Indexes every declaration and every `pub use` in the given crates.
     fn index(groups: &[&Vec<SourceFile>], crates: BTreeSet<String>) -> Self {
         let mut declared: BTreeMap<(String, String), BTreeSet<Kind>> = BTreeMap::new();
-        let mut reexported: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut hidden_declarations: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut reexported: BTreeMap<(String, String), BTreeSet<Reexport>> = BTreeMap::new();
         for file in groups.iter().copied().flatten() {
             let items = rust_source::items(&file.file);
             for item in &items {
+                let hidden = is_doc_hidden_item(item);
                 for (name, kind) in item_kinds(item) {
+                    if hidden {
+                        hidden_declarations.insert((file.path.clone(), name.clone()));
+                    }
                     declared
                         .entry((file.path.clone(), name))
                         .or_default()
@@ -1011,7 +1088,12 @@ impl Sources {
                         reexported
                             .entry((file.path.clone(), leaf.name))
                             .or_default()
-                            .insert(leaf.from);
+                            .insert(Reexport {
+                                from: leaf.from,
+                                source_name: leaf.source_name,
+                                hidden: leaf.hidden,
+                                inline: leaf.inline,
+                            });
                     }
                 }
             }
@@ -1031,6 +1113,7 @@ impl Sources {
         let public_scopes = public_scopes(groups);
         Self {
             declared,
+            hidden_declarations,
             reexported,
             crates,
             public_scopes,
@@ -1103,14 +1186,14 @@ impl Sources {
         if found.is_empty() {
             // Not declared here, so it is re-exported from somewhere else —
             // `atune_core::study::Cursor` is `crate::storage::Cursor`.
-            let onward: Vec<(&String, &String)> = self
+            let onward: Vec<(&String, &Reexport)> = self
                 .reexported
                 .iter()
                 .filter(|((path, exported), _)| exported == name && in_scope(path, &scope))
                 .flat_map(|((path, _), sources)| sources.iter().map(move |source| (path, source)))
                 .collect();
             for (path, source) in onward {
-                found.insert(self.kind(path, source, name, hops - 1)?);
+                found.insert(self.kind(path, &source.from, &source.source_name, hops - 1)?);
             }
         }
 
@@ -1130,6 +1213,135 @@ impl Sources {
             ));
         }
         Ok(kind)
+    }
+
+    /// The directory and name of a non-inlined re-export's rustdoc page.
+    ///
+    /// A same-crate re-export whose source path is public links to the original
+    /// declaration. If the source path is private, rustdoc creates a page under
+    /// the re-export's spelling, and a later re-export must keep pointing at that
+    /// page. An explicitly inlined intermediate in the same module is itself the
+    /// target rustdoc exposes to a forwarding re-export; an inline in another
+    /// public module remains transparent to that forwarding path.
+    fn page_target(
+        &self,
+        reference: &str,
+        from: &str,
+        name: &str,
+        hops: usize,
+    ) -> core::result::Result<(String, String), String> {
+        if hops == 0 {
+            return Err(format!(
+                "the re-export chain reaching `{from}::{name}` is longer than {MAX_HOPS} hops, or \
+                 it is a cycle"
+            ));
+        }
+        let scope = self.scope_of(reference, from).ok_or_else(|| {
+            format!(
+                "`{from}::{name}` is declared in a crate outside this workspace, whose rustdoc \
+                 tree this site does not publish"
+            )
+        })?;
+        let declarations: Vec<&(String, String)> = self
+            .declared
+            .keys()
+            .filter(|(path, declared)| declared == name && in_scope(path, &scope))
+            .collect();
+        if !declarations.is_empty() {
+            return Ok((doc_dir_of(&scope), name.to_owned()));
+        }
+
+        let onward: Vec<(&String, &Reexport)> = self
+            .reexported
+            .iter()
+            .filter(|((path, exported), _)| exported == name && in_scope(path, &scope))
+            .flat_map(|((path, _), sources)| sources.iter().map(move |source| (path, source)))
+            .collect();
+        if onward.is_empty() {
+            return Err(format!(
+                "no `pub` item named `{name}` is declared or re-exported under `{scope}`, so its \
+                 rustdoc page could be `struct.{name}.html`, `trait.{name}.html` or something else"
+            ));
+        }
+
+        let mut targets = BTreeSet::new();
+        for (path, source) in onward {
+            let source_module = module_dir_of(path);
+            let source_public = self
+                .same_crate_scope(path, &source.from)
+                .is_some_and(|scope| self.public_scopes.contains(&scope));
+            let same_module_inline =
+                source.inline && source_module == module_dir_of(reference) && source_public;
+            let target = if !source_public || same_module_inline {
+                (doc_dir_of(&source_module), name.to_owned())
+            } else {
+                self.page_target(path, &source.from, &source.source_name, hops - 1)?
+            };
+            targets.insert(target);
+        }
+        let mut targets = targets.into_iter();
+        let Some(target) = targets.next() else {
+            return Err(format!(
+                "no rustdoc page target found for `{name}` under `{scope}`"
+            ));
+        };
+        if targets.next().is_some() {
+            return Err(format!(
+                "`{name}` resolves to multiple rustdoc page targets under `{scope}`"
+            ));
+        }
+        Ok(target)
+    }
+
+    /// Whether the source item carries #[doc(hidden)], following re-exports.
+    ///
+    /// Hidden declarations remain in the index because an explicitly inlined
+    /// public re-export can still produce a rustdoc page for them. This query is
+    /// used only for a non-inlined re-export, which rustdoc omits when any source
+    /// declaration or intermediate re-export is hidden.
+    fn is_hidden(
+        &self,
+        reference: &str,
+        from: &str,
+        name: &str,
+        hops: usize,
+    ) -> core::result::Result<bool, String> {
+        if hops == 0 {
+            return Err(format!(
+                "the re-export chain reaching `{from}::{name}` is longer than {MAX_HOPS} hops, or \
+                 it is a cycle"
+            ));
+        }
+        let scope = self.scope_of(reference, from).ok_or_else(|| {
+            format!(
+                "`{from}::{name}` is declared in a crate outside this workspace, whose rustdoc \
+                 tree this site does not publish"
+            )
+        })?;
+        let declarations: Vec<&(String, String)> = self
+            .declared
+            .keys()
+            .filter(|(path, declared)| declared == name && in_scope(path, &scope))
+            .collect();
+        if !declarations.is_empty() {
+            return Ok(declarations.iter().any(|(path, declared)| {
+                self.hidden_declarations
+                    .contains(&((*path).clone(), (*declared).clone()))
+            }));
+        }
+
+        let onward: Vec<(&String, &Reexport)> = self
+            .reexported
+            .iter()
+            .filter(|((path, exported), _)| exported == name && in_scope(path, &scope))
+            .flat_map(|((path, _), sources)| sources.iter().map(move |source| (path, source)))
+            .collect();
+        for (path, source) in onward {
+            if source.hidden || self.is_hidden(path, &source.from, &source.source_name, hops - 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The source directory a re-export path names, relative to the file that
@@ -1185,6 +1397,44 @@ fn in_scope(path: &str, scope: &str) -> bool {
 fn crate_root_of(path: &str) -> &str {
     path.find("/src/")
         .map_or(path, |at| &path[..at + "/src".len()])
+}
+
+fn is_doc_hidden(attrs: &[Attribute]) -> bool {
+    has_doc_attribute(attrs, "hidden")
+}
+
+fn is_doc_inline(attrs: &[Attribute]) -> bool {
+    has_doc_attribute(attrs, "inline")
+}
+
+fn has_doc_attribute(attrs: &[Attribute], name: &str) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("doc")
+            && attr
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|metas| metas.iter().any(|meta| meta.path().is_ident(name)))
+    })
+}
+
+fn is_doc_hidden_item(item: &Item) -> bool {
+    let attrs = match item {
+        Item::Const(item) => &item.attrs,
+        Item::Enum(item) => &item.attrs,
+        Item::Fn(item) => &item.attrs,
+        Item::Macro(item) => &item.attrs,
+        Item::Mod(item) => &item.attrs,
+        Item::Static(item) => &item.attrs,
+        Item::Struct(item) => &item.attrs,
+        Item::Trait(item) => &item.attrs,
+        Item::TraitAlias(item) => &item.attrs,
+        Item::Type(item) => &item.attrs,
+        Item::Union(item) => &item.attrs,
+        Item::Use(item) => &item.attrs,
+        _ => return false,
+    };
+    is_doc_hidden(attrs)
 }
 
 /// The public names one item declares, with their kinds.
@@ -1244,14 +1494,14 @@ fn item_kinds(item: &Item) -> Vec<(String, Kind)> {
 /// the two need not share a name: `#[proc_macro_derive(Space, attributes(space))]
 /// pub fn derive_space` declares `Space`. Reading the attribute is the only way to
 /// learn the exported name.
-fn proc_macro_kind(attrs: &[syn::Attribute], own: &str) -> Option<(String, Kind)> {
+fn proc_macro_kind(attrs: &[Attribute], own: &str) -> Option<(String, Kind)> {
     for attr in attrs {
         if attr.path().is_ident("proc_macro_derive") {
             // The argument list is `Space, attributes(space)`, and the first entry
             // is the derive's name. Parsed whole so that the trailing
             // `attributes(…)` does not make the parse fail.
             let parsed = attr.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
             );
             let name = parsed
                 .ok()
@@ -1275,7 +1525,7 @@ fn proc_macro_kind(attrs: &[syn::Attribute], own: &str) -> Option<(String, Kind)
 }
 
 /// Does this item carry `#[<name>]`?
-fn has_attribute(attrs: &[syn::Attribute], name: &str) -> bool {
+fn has_attribute(attrs: &[Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident(name))
 }
 
@@ -1837,8 +2087,8 @@ fn unclassifiable(detail: String) -> Error {
 )]
 mod tests {
     use super::{
-        ApiLinks, CORE, DERIVE, FACADE, Kind, Sources, cli_symbols, crate_root_of, disambiguate,
-        module_dir_of, python_symbols, rust_symbols, site_base, workspace_crates,
+        ApiLinks, CORE, DERIVE, FACADE, Kind, MAX_HOPS, Sources, Walk, cli_symbols, crate_root_of,
+        disambiguate, module_dir_of, python_symbols, rust_symbols, site_base, workspace_crates,
     };
     use crate::generated_doc::{Framing, GeneratedDoc};
     use crate::rust_source::{self, SourceFile};
@@ -1857,6 +2107,237 @@ mod tests {
             .collect();
         let borrowed: Vec<&Vec<SourceFile>> = groups.iter().collect();
         Sources::index(&borrowed, workspace_crates().unwrap().into_keys().collect())
+    }
+
+    fn synthetic_rust(root: &str, extra_files: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut files = vec![SourceFile {
+            path: "crates/fake/src/lib.rs".to_owned(),
+            file: syn::parse_file(root).unwrap(),
+        }];
+        files.extend(extra_files.iter().map(|(path, source)| SourceFile {
+            path: (*path).to_owned(),
+            file: syn::parse_file(source).unwrap(),
+        }));
+
+        let groups = [files];
+        let borrowed: Vec<&Vec<SourceFile>> = groups.iter().collect();
+        let sources = Sources::index(&borrowed, ["fake".to_owned()].into_iter().collect());
+        let files = groups[0]
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        let mut walk = Walk {
+            sources: &sources,
+            files,
+            collected: BTreeMap::new(),
+            unresolved: Vec::new(),
+            queue: Vec::new(),
+            walked: BTreeSet::new(),
+        };
+
+        let root = &groups[0][0];
+        walk.module("crates/fake/src/lib.rs", "fake", "fake", &root.file.items);
+        while let Some(pending) = walk.queue.pop() {
+            walk.pending(&pending);
+        }
+        assert!(walk.unresolved.is_empty(), "{:#?}", walk.unresolved);
+        disambiguate(walk.collected)
+    }
+
+    #[test]
+    fn hidden_declarations_and_reexports_follow_the_documented_boundary() {
+        let rust = synthetic_rust(
+            r"
+                #[doc(hidden)]
+                pub struct Hidden;
+
+                pub struct Visible;
+
+                #[doc(hidden)]
+                pub use crate::Visible as HiddenReexport;
+
+                #[doc(hidden, inline)]
+                pub use crate::Visible as CombinedHiddenInline;
+
+                pub use crate::Hidden as HiddenNoInline;
+
+                #[doc(inline)]
+                pub use crate::Hidden as HiddenInline;
+
+                #[doc(inline)]
+                pub use crate::Hidden as InlineIntermediate;
+
+                pub use crate::InlineIntermediate as ForwardThroughInline;
+
+                pub use crate::HiddenReexport as ForwardNoInline;
+
+                #[doc(inline)]
+                pub use crate::HiddenReexport as ForwardInline;
+
+            ",
+            &[],
+        );
+
+        for hidden in [
+            "fake::Hidden",
+            "fake::HiddenReexport",
+            "fake::CombinedHiddenInline",
+            "fake::HiddenNoInline",
+            "fake::ForwardThroughInline",
+            "fake::ForwardNoInline",
+        ] {
+            assert!(!rust.contains_key(hidden), "{hidden}");
+        }
+        for visible in [
+            ("fake::Visible", "fake/struct.Visible.html"),
+            ("fake::HiddenInline", "fake/struct.HiddenInline.html"),
+            ("fake::ForwardInline", "fake/struct.ForwardInline.html"),
+        ] {
+            assert_eq!(
+                rust.get(visible.0).map(String::as_str),
+                Some(visible.1),
+                "{}",
+                visible.0
+            );
+        }
+    }
+
+    #[test]
+    fn an_inline_intermediate_reexport_keeps_the_canonical_forward_target() {
+        let rust = synthetic_rust(
+            r"
+                pub mod source;
+
+                #[doc(inline)]
+                pub use crate::source::Visible as Intermediate;
+
+                pub use crate::Intermediate as Forward;
+            ",
+            &[("crates/fake/src/source.rs", "pub struct Visible;")],
+        );
+
+        assert_eq!(
+            rust.get("fake::Intermediate").map(String::as_str),
+            Some("fake/struct.Intermediate.html")
+        );
+        assert_eq!(
+            rust.get("fake::Forward").map(String::as_str),
+            Some("fake/struct.Intermediate.html")
+        );
+    }
+
+    #[test]
+    fn an_inline_alias_in_a_public_module_remains_transparent_to_root_reexports() {
+        let rust = synthetic_rust(
+            r"
+                pub mod source;
+
+                pub use crate::source::Intermediate as Intermediate;
+                pub use crate::Intermediate as Forward;
+            ",
+            &[(
+                "crates/fake/src/source.rs",
+                r"
+                    pub struct Visible;
+
+                    #[doc(inline)]
+                    pub use crate::source::Visible as Intermediate;
+                ",
+            )],
+        );
+
+        for symbol in ["fake::Intermediate", "fake::Forward"] {
+            assert_eq!(
+                rust.get(symbol).map(String::as_str),
+                Some("fake/source/struct.Visible.html"),
+                "{symbol}"
+            );
+        }
+        assert_eq!(
+            rust.get("fake::source::Intermediate").map(String::as_str),
+            Some("fake/source/struct.Intermediate.html")
+        );
+    }
+
+    #[test]
+    fn hidden_modules_stay_hidden_but_their_public_reexports_survive() {
+        let rust = synthetic_rust(
+            r"
+                #[doc(hidden)]
+                pub mod hidden;
+
+                pub mod public;
+
+                pub mod visible {
+                    pub struct Item;
+                }
+
+                pub use crate::hidden::Nested as NestedAlias;
+                pub use crate::hidden as HiddenModuleNoInline;
+
+                #[doc(inline)]
+                pub use crate::hidden as HiddenModuleInline;
+
+                #[doc(inline)]
+                pub use crate::public::Secret as PublicModuleInline;
+            ",
+            &[
+                ("crates/fake/src/hidden.rs", "pub struct Nested;"),
+                (
+                    "crates/fake/src/public.rs",
+                    "#[doc(hidden)] pub struct Secret;",
+                ),
+            ],
+        );
+
+        for hidden in ["fake::hidden", "fake::HiddenModuleNoInline"] {
+            assert!(!rust.contains_key(hidden), "{hidden}");
+        }
+        for visible in [
+            ("fake::visible", "fake/visible/index.html"),
+            ("fake::visible::Item", "fake/visible/struct.Item.html"),
+            ("fake::NestedAlias", "fake/struct.NestedAlias.html"),
+            (
+                "fake::HiddenModuleInline",
+                "fake/HiddenModuleInline/index.html",
+            ),
+            (
+                "fake::HiddenModuleInline::Nested",
+                "fake/HiddenModuleInline/struct.Nested.html",
+            ),
+            (
+                "fake::PublicModuleInline",
+                "fake/struct.PublicModuleInline.html",
+            ),
+        ] {
+            assert_eq!(
+                rust.get(visible.0).map(String::as_str),
+                Some(visible.1),
+                "{}",
+                visible.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_chain_cycle_is_reported_instead_of_treated_as_hidden() {
+        let files = vec![SourceFile {
+            path: "crates/fake/src/lib.rs".to_owned(),
+            file: syn::parse_file(
+                r"
+                    pub use crate::LoopB as LoopA;
+                    pub use crate::LoopA as LoopB;
+                ",
+            )
+            .unwrap(),
+        }];
+        let groups = [files];
+        let borrowed: Vec<&Vec<SourceFile>> = groups.iter().collect();
+        let sources = Sources::index(&borrowed, ["fake".to_owned()].into_iter().collect());
+        let error = sources
+            .is_hidden("crates/fake/src/lib.rs", "crate", "LoopA", MAX_HOPS)
+            .expect_err("the cycle must remain an unresolved chain");
+        assert!(error.contains("longer than"), "{error}");
     }
 
     #[test]

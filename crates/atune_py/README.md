@@ -65,13 +65,21 @@ limits.
   variance-aware variant), `Asha`, `Hyperband`, the `Wilcoxon` signed-rank
   pruner, the `Patient` decorator (which wraps another scheduler), and `Pbt`.
 - **Multi-objective**: `create_study(direction=[...])`, `metric_names`,
-  `Study.best_trials`/`pareto_front`.
+  `Study.best_trials`/`pareto_front`. `FrozenTrial.constraints` is a read-only
+  view of canonical constraint values when a producer recorded them; `None`
+  means no declaration. Python's live `Trial` does not yet expose
+  `record_constraints`, so a Python objective cannot declare post-evaluation
+  constraints through that side-channel. Use a search-space restriction, fail a
+  hard-violating trial, or model the violation as another objective (which is
+  not equivalent to canonical feasibility-first ranking).
 - **Durable studies**: `create_study(storage=...)` takes a spec string —
   `":memory:"` (the default), a `*.atj` journal file, or a `*.db` SQLite
   database. One storage spec holds exactly one study: `create_study` refuses to
   create a second one in a non-empty storage, `atune.load_study(spec)` reopens the
   one that is there, and `create_study(..., load_if_exists=True)` does either as
   needed — so rerunning the same script against the same file is a resume.
+  The Rust read-only `StudyReader` observer is not exposed as a Python API;
+  `load_study(...)` returns the regular, potentially mutating `Study` handle.
 - **Multi-seed**: `create_study(n_seeds=..., n_test_seeds=..., aggregate=..., pairing=...)` and `Study.reevaluate`, the
   held-out-seed re-evaluation stage that exposes overfitting.
 - **Warm start**: `Study.enqueue({...})` fixes a configuration for the next

@@ -130,6 +130,7 @@
 //! renaming that ticket over the journal. A stale writer paused after its final
 //! identity/epoch check cannot recreate its removed ticket, so its attempted
 //! publication fails after takeover instead of poisoning replay.
+mod admission;
 mod durable_dir;
 mod lock;
 mod log;
@@ -141,6 +142,11 @@ mod state;
 mod tests;
 
 pub use log::Durability;
+
+use self::admission::{
+    DEFAULT_MAX_JOURNAL_BYTES, DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_RECORD_ENTRIES,
+    DEFAULT_MAX_RECORDS, DEFAULT_MAX_SNAPSHOT_BYTES, JournalLimits,
+};
 
 use self::lock::FileLock;
 use self::log::Log;
@@ -156,13 +162,17 @@ use crate::storage::lifecycle::{
     RenewRequest, ReservationOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::storage::{
-    Cursor, FailoverPolicy, FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest,
-    OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase, ReplacementOutcome, Scope,
-    StateBlob, Storage, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
+    AtomicImportStorage, Cursor, FailoverPolicy, FinalizationAcquireRequest, FinalizationIntent,
+    FinalizationObservation, FinalizationToken, FinalizedStateRequest, ImportBatch,
+    ImportBatchResult, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey, OutboxKey,
+    OutboxPhase, ReplacementOutcome, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
+    StudyLoadOutcome, StudySummary, apply_import_batch,
 };
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use crate::storage::FailedOver;
@@ -180,6 +190,9 @@ const DEFAULT_LOCK_GRACE_MILLIS: u64 = 60_000;
 
 /// The interval a worker is assumed to heartbeat at.
 const DEFAULT_HEARTBEAT_INTERVAL_MILLIS: u64 = 30_000;
+
+/// Process-local suffix source for private whole-import shadow journals.
+static NEXT_IMPORT_SHADOW: AtomicU64 = AtomicU64::new(1);
 
 /// Everything a [`JournalStorage`] can be tuned with.
 ///
@@ -220,6 +233,16 @@ pub struct JournalOptions {
     stale_after_millis: Option<u64>,
     /// Whether fail-over re-enqueues the trial it failed.
     requeue_on_failover: bool,
+    /// Maximum encoded bytes in one JSONL header or operation line.
+    max_record_bytes: usize,
+    /// Maximum encoded bytes in the complete canonical journal image.
+    max_journal_bytes: usize,
+    /// Maximum encoded bytes in the snapshot side file.
+    max_snapshot_bytes: usize,
+    /// Maximum decoded operation records and snapshot collection entries.
+    max_records: usize,
+    /// Maximum decoded JSON array/map entries in one header or operation line.
+    max_record_entries: usize,
 }
 
 impl Default for JournalOptions {
@@ -246,6 +269,11 @@ impl JournalOptions {
             heartbeat_interval_millis: DEFAULT_HEARTBEAT_INTERVAL_MILLIS,
             stale_after_millis: None,
             requeue_on_failover: false,
+            max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
+            max_journal_bytes: DEFAULT_MAX_JOURNAL_BYTES,
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+            max_records: DEFAULT_MAX_RECORDS,
+            max_record_entries: DEFAULT_MAX_RECORD_ENTRIES,
         }
     }
 
@@ -333,6 +361,96 @@ impl JournalOptions {
     pub const fn requeue_on_failover(mut self, requeue: bool) -> Self {
         self.requeue_on_failover = requeue;
         self
+    }
+
+    /// Caps one encoded JSONL header or operation line, including its newline.
+    ///
+    /// The value must be positive and finite when the options are used to open
+    /// a journal; `usize::MAX` is not an unlimited sentinel.
+    #[must_use]
+    pub const fn max_record_bytes(mut self, bytes: usize) -> Self {
+        self.max_record_bytes = bytes;
+        self
+    }
+
+    /// Alias for [`Self::max_record_bytes`].
+    #[must_use]
+    pub const fn with_max_record_bytes(self, bytes: usize) -> Self {
+        self.max_record_bytes(bytes)
+    }
+
+    /// Caps decoded JSON array/map entries in one JSONL header or operation
+    /// line, including fixed envelope fields.
+    #[must_use]
+    pub const fn max_record_entries(mut self, entries: usize) -> Self {
+        self.max_record_entries = entries;
+        self
+    }
+
+    /// Alias for [`Self::max_record_entries`].
+    #[must_use]
+    pub const fn with_max_record_entries(self, entries: usize) -> Self {
+        self.max_record_entries(entries)
+    }
+
+    /// Caps the complete canonical JSONL image after one publication.
+    #[must_use]
+    pub const fn max_journal_bytes(mut self, bytes: usize) -> Self {
+        self.max_journal_bytes = bytes;
+        self
+    }
+
+    /// Alias for [`Self::max_journal_bytes`].
+    #[must_use]
+    pub const fn with_max_journal_bytes(self, bytes: usize) -> Self {
+        self.max_journal_bytes(bytes)
+    }
+
+    /// Caps the encoded snapshot side file.
+    #[must_use]
+    pub const fn max_snapshot_bytes(mut self, bytes: usize) -> Self {
+        self.max_snapshot_bytes = bytes;
+        self
+    }
+
+    /// Alias for [`Self::max_snapshot_bytes`].
+    #[must_use]
+    pub const fn with_max_snapshot_bytes(self, bytes: usize) -> Self {
+        self.max_snapshot_bytes(bytes)
+    }
+
+    /// Caps decoded Journal operation records and snapshot collection entries.
+    #[must_use]
+    pub const fn max_records(mut self, records: usize) -> Self {
+        self.max_records = records;
+        self
+    }
+
+    /// Alias for [`Self::max_records`].
+    #[must_use]
+    pub const fn with_max_records(self, records: usize) -> Self {
+        self.max_records(records)
+    }
+
+    /// Returns this handle's finite admission limits.
+    fn limits(&self) -> JournalLimits {
+        JournalLimits {
+            record_bytes: self.max_record_bytes,
+            journal_bytes: self.max_journal_bytes,
+            snapshot_bytes: self.max_snapshot_bytes,
+            records: self.max_records,
+            record_entries: self.max_record_entries,
+        }
+    }
+
+    /// Validates all finite input and image limits before touching the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ResourceLimit`](crate::error::Error::ResourceLimit)
+    /// when a limit is zero or cannot be incremented for bounded admission.
+    pub fn validate(&self) -> Result<()> {
+        self.limits().validate()
     }
 
     /// How long a trial's heartbeat may be silent before it is stale.
@@ -454,6 +572,8 @@ struct Inner {
 /// ```
 #[derive(Debug)]
 pub struct JournalStorage {
+    /// Absolute source and sidecar provenance captured before opening.
+    backing_paths: Vec<PathBuf>,
     /// The log path.
     path: PathBuf,
     /// `<path>.lock`.
@@ -479,7 +599,9 @@ impl JournalStorage {
     /// a journal, if its format version is newer than this build understands,
     /// or if it is corrupt in a way replay cannot explain (a gap in the record
     /// sequence, an identity that does not match the one replay derives). A
-    /// *torn final record* is none of those: it is discarded.
+    /// *torn final record* is none of those: it is discarded. [`Error::ResourceLimit`]
+    /// is returned when the finite byte, operation, snapshot, or record-entry
+    /// limits are exceeded.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::with_options(path, JournalOptions::new())
     }
@@ -490,7 +612,9 @@ impl JournalStorage {
     ///
     /// As [`open`](Self::open).
     pub fn with_options(path: impl AsRef<Path>, options: JournalOptions) -> Result<Self> {
+        options.validate()?;
         let path = path.as_ref().to_path_buf();
+        let backing_paths = journal_backing_paths(&path)?;
         let lock_path = sibling(&path, ".lock");
         let snapshot_path = sibling(&path, ".snapshot");
         let now = options.clock.now_millis();
@@ -511,6 +635,7 @@ impl JournalStorage {
         let failover_policy = FailoverPolicy::new(options.grace_millis(), options.worker)
             .with_requeue(options.requeue_on_failover);
         Ok(Self {
+            backing_paths,
             path,
             lock_path,
             snapshot_path,
@@ -541,22 +666,40 @@ impl JournalStorage {
     ///
     /// [`Error::Storage`] if the file does not exist or cannot be read, if it is
     /// not a journal, or if its format version is newer than this build
-    /// understands. A missing file is reported rather than created — the caller
-    /// distinguishes "no study yet" by checking existence first if it wants a
-    /// friendlier message.
+    /// understands. [`Error::ResourceLimit`] is returned when the finite byte,
+    /// operation, snapshot, or record-entry limits are exceeded. A missing file
+    /// is reported rather than created — the caller distinguishes "no study
+    /// yet" by checking existence first if it wants a friendlier message.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_read_only_with(path, JournalOptions::new())
+    }
+
+    /// Opens the journal read-only with explicit finite admission options.
+    ///
+    /// Unlike [`with_options`](Self::with_options), this never creates the
+    /// journal or takes its append lock. The options still govern every
+    /// bounded read and snapshot admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] when the path or its journal image cannot be
+    /// opened, read, or validated under the supplied options, or
+    /// [`Error::ResourceLimit`] when a finite option cap is exceeded.
+    pub fn open_read_only_with(path: impl AsRef<Path>, options: JournalOptions) -> Result<Self> {
+        options.validate()?;
         let path = path.as_ref().to_path_buf();
+        let backing_paths = journal_backing_paths(&path)?;
         let lock_path = sibling(&path, ".lock");
         let snapshot_path = sibling(&path, ".snapshot");
         // No lock is acquired: reads never take it (see the `Concurrency`
         // section), and the whole point of this constructor is to work without
         // write access to the directory.
-        let inner = Self::replay_read_only(&path, &snapshot_path)?;
+        let inner = Self::replay_read_only(&path, &snapshot_path, &options)?;
 
-        let options = JournalOptions::new();
         let failover_policy = FailoverPolicy::new(options.grace_millis(), options.worker)
             .with_requeue(options.requeue_on_failover);
         Ok(Self {
+            backing_paths,
             path,
             lock_path,
             snapshot_path,
@@ -567,28 +710,51 @@ impl JournalStorage {
         })
     }
 
+    /// Alias for [`open_read_only_with`](Self::open_read_only_with).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`open_read_only_with`](Self::open_read_only_with).
+    pub fn open_read_only_with_options(
+        path: impl AsRef<Path>,
+        options: JournalOptions,
+    ) -> Result<Self> {
+        Self::open_read_only_with(path, options)
+    }
+
     /// Replays the journal read-only, from a snapshot if there is a usable one.
     ///
     /// The read-only twin of [`replay`](Self::replay): it opens the log with
-    /// [`Log::open_read_only`] (no create, no `O_APPEND`) and otherwise folds the
+    /// [`Log::open_read_only_with_limits`] (no create, no `O_APPEND`) and otherwise folds the
     /// records identically. An unreadable or metadata-invalid snapshot still
     /// falls back to a full replay, because the log is the truth. A parsed
     /// snapshot whose state violates replay invariants is reported as journal
     /// corruption instead of being allowed to seed an invalid state.
-    fn replay_read_only(path: &Path, snapshot_path: &Path) -> Result<Inner> {
-        let mut log = Log::open_read_only(path)?;
+    fn replay_read_only(
+        path: &Path,
+        snapshot_path: &Path,
+        options: &JournalOptions,
+    ) -> Result<Inner> {
+        let limits = options.limits();
+        let mut log = Log::open_read_only_with_limits(path, limits)?;
         let mut state = JournalState::default();
         let mut snapshot_ops = 0;
 
-        if let Some(snapshot) = snapshot::load(snapshot_path, log.header_line())
+        if let Some(snapshot) =
+            snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
             && log.resume_at(snapshot.ops, snapshot.byte_offset)?
         {
             snapshot_ops = snapshot.ops;
-            state = JournalState::from_repr(snapshot.state)?;
+            state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
         }
 
-        if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
-            log = Log::open_read_only(path)?;
+        if snapshot_ops > 0
+            && let Err(error) = log.catch_up(&mut state)
+        {
+            if matches!(error, Error::ResourceLimit { .. }) {
+                return Err(error);
+            }
+            log = Log::open_read_only_with_limits(path, limits)?;
             state = JournalState::default();
             snapshot_ops = 0;
         }
@@ -617,19 +783,28 @@ impl JournalStorage {
         now: u64,
         lock: &FileLock,
     ) -> Result<Inner> {
-        let mut log = Log::open(path, options.worker, now, lock, options.durability)?;
+        let limits = options.limits();
+        let mut log =
+            Log::open_with_limits(path, options.worker, now, lock, options.durability, limits)?;
         let mut state = JournalState::default();
         let mut snapshot_ops = 0;
 
-        if let Some(snapshot) = snapshot::load(snapshot_path, log.header_line())
+        if let Some(snapshot) =
+            snapshot::load_with_limits(snapshot_path, log.header_line(), limits)?
             && log.resume_at(snapshot.ops, snapshot.byte_offset)?
         {
             snapshot_ops = snapshot.ops;
-            state = JournalState::from_repr(snapshot.state)?;
+            state = JournalState::from_repr_with_limits(snapshot.state, limits)?;
         }
 
-        if snapshot_ops > 0 && log.catch_up(&mut state).is_err() {
-            log = Log::open(path, options.worker, now, lock, options.durability)?;
+        if snapshot_ops > 0
+            && let Err(error) = log.catch_up(&mut state)
+        {
+            if matches!(error, Error::ResourceLimit { .. }) {
+                return Err(error);
+            }
+            log =
+                Log::open_with_limits(path, options.worker, now, lock, options.durability, limits)?;
             state = JournalState::default();
             snapshot_ops = 0;
         }
@@ -692,7 +867,8 @@ impl JournalStorage {
     /// # Errors
     ///
     /// [`Error::Storage`] if the tail cannot be read or the snapshot cannot be
-    /// written, synced or published.
+    /// written, synced or published. [`Error::ResourceLimit`] is returned when
+    /// the finite snapshot byte or collection-entry cap is exceeded.
     pub fn snapshot(&self) -> Result<()> {
         self.ensure_writable()?;
         let mut guard = self.lock_inner()?;
@@ -882,7 +1058,7 @@ impl JournalStorage {
             written_by: self.options.worker,
             state: inner.state.to_repr(),
         };
-        snapshot::store(&self.snapshot_path, &snapshot)?;
+        snapshot::store_with_limits(&self.snapshot_path, &snapshot, self.options.limits())?;
         inner.snapshot_ops = snapshot.ops;
         Ok(())
     }
@@ -899,7 +1075,160 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Protect both the opening spelling and the resolved source's fixed sidecars.
+fn journal_backing_paths(path: &Path) -> Result<Vec<PathBuf>> {
+    let absolute = std::path::absolute(path)
+        .map_err(|error| Error::Storage(format!("journal source path: {error}")))?;
+    let mut roots = vec![absolute];
+    if let Ok(canonical) = path.canonicalize()
+        && !roots.contains(&canonical)
+    {
+        roots.push(canonical);
+    }
+    let mut paths = Vec::new();
+    for root in roots {
+        paths.push(sibling(&root, ".lock"));
+        paths.push(sibling(&root, ".snapshot"));
+        paths.push(root);
+    }
+    Ok(paths)
+}
+
+/// Creates one private directory and journal file for a whole-import image.
+fn create_import_shadow(path: &Path) -> Result<(PathBuf, PathBuf, std::fs::File)> {
+    loop {
+        let nonce = NEXT_IMPORT_SHADOW.fetch_add(1, AtomicOrdering::Relaxed);
+        let directory = sibling(path, &format!(".import-{nonce}"));
+        match create_private_import_directory(&directory) {
+            Ok(()) => {
+                let shadow = directory.join("journal.jsonl");
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&shadow)
+                {
+                    Ok(file) => return Ok((directory, shadow, file)),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir(&directory);
+                        return Err(Error::Storage(format!(
+                            "journal {}: creating import shadow: {error}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(Error::Storage(format!(
+                    "journal {}: creating import shadow: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Creates an exclusive import directory with no group/other mode bits.
+#[cfg(unix)]
+fn create_private_import_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700).create(path)
+}
+
+/// Creates an exclusive import directory on platforms without Unix mode APIs.
+/// Platform ACL privacy is not established by this helper.
+#[cfg(not(unix))]
+fn create_private_import_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// Removes only known files from a private import directory, then removes that
+/// directory only when no unfamiliar sidecars remain.
+fn cleanup_import_shadow(directory: &Path, path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(sibling(path, ".snapshot"));
+    let _ = std::fs::remove_dir(sibling(path, ".lock"));
+    let _ = std::fs::remove_dir(directory);
+}
+
+/// Applies one import in a shadow journal while the source generation lease is
+/// held, then publishes the shadow's complete image exactly once.
+impl AtomicImportStorage for JournalStorage {
+    fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
+        self.ensure_writable()?;
+        let mut guard = self.lock_inner()?;
+        let lock = FileLock::acquire(
+            &self.lock_path,
+            self.options.worker,
+            &self.options.clock,
+            self.options.lock_grace_millis,
+            self.options.lock_timeout_millis,
+        )?;
+        lock.assert_current()?;
+        Self::catch_up(&mut guard)?;
+        lock.assert_current()?;
+
+        let (shadow_dir, shadow_path, mut shadow_file) = create_import_shadow(&self.path)?;
+        let staged = guard
+            .log
+            .copy_committed_prefix_to(&mut shadow_file)
+            .map(|_| ());
+        drop(shadow_file);
+        if let Err(error) = staged {
+            cleanup_import_shadow(&shadow_dir, &shadow_path);
+            return Err(error);
+        }
+
+        let shadow_options = self.options.clone().snapshot_every(None);
+        let shadow = match JournalStorage::with_options(&shadow_path, shadow_options) {
+            Ok(shadow) => shadow,
+            Err(error) => {
+                cleanup_import_shadow(&shadow_dir, &shadow_path);
+                return Err(error);
+            }
+        };
+        let result = match apply_import_batch(&shadow, batch) {
+            Ok(result) => result,
+            Err(error) => {
+                drop(shadow);
+                cleanup_import_shadow(&shadow_dir, &shadow_path);
+                return Err(error);
+            }
+        };
+        let Ok(shadow_inner) = shadow.inner.into_inner() else {
+            cleanup_import_shadow(&shadow_dir, &shadow_path);
+            return Err(Error::Storage(
+                "journal import shadow mutex is poisoned".into(),
+            ));
+        };
+        let Inner {
+            log: shadow_log,
+            state: shadow_state,
+            snapshot_ops: _,
+        } = shadow_inner;
+
+        let publication = lock.assert_current().and_then(|()| {
+            guard
+                .log
+                .publish_image_from(&shadow_log, &lock, self.options.durability)
+        });
+        drop(shadow_log);
+        cleanup_import_shadow(&shadow_dir, &shadow_path);
+        publication?;
+
+        guard.state = shadow_state;
+        Ok(result)
+    }
+}
+
 impl Storage for JournalStorage {
+    fn backing_paths(&self) -> Option<Vec<PathBuf>> {
+        Some(self.backing_paths.clone())
+    }
+
     fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
         self.mutate(|state, _now| {
             let (op, study) = state.plan_create_study(cfg)?;
@@ -984,6 +1313,10 @@ impl Storage for JournalStorage {
         Some(self)
     }
 
+    fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
+        Some(self)
+    }
+
     fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
         Some(self)
     }
@@ -1023,6 +1356,34 @@ impl StudyCatalog for JournalStorage {
 }
 
 impl TrialLifecycleStorage for JournalStorage {
+    fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+        self.read(|state| state.finalization_observation(study))
+    }
+
+    fn acquire_finalization(
+        &self,
+        request: FinalizationAcquireRequest,
+    ) -> Result<FinalizationToken> {
+        self.mutate(|state, _now| {
+            let (op, token) = state.plan_finalization_acquire(request)?;
+            Ok((Some(op), token))
+        })
+    }
+
+    fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
+        self.mutate(|state, _now| {
+            let (op, observation) = state.plan_finalization_renew(token)?;
+            Ok((Some(op), observation))
+        })
+    }
+
+    fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
+        self.mutate(|state, _now| {
+            let (op, result) = state.plan_finalization_release(token)?;
+            Ok((Some(op), result))
+        })
+    }
+
     fn reserve_and_create_if_budget(
         &self,
         request: crate::storage::lifecycle::ReserveAndCreateRequest,
@@ -1060,6 +1421,12 @@ impl TrialLifecycleStorage for JournalStorage {
         self.mutate(|state, _now| Ok((Some(state.plan_lifecycle_fenced(request)?), ())))
     }
 
+    fn mutate_owned(&self, owner: FinalizationToken, request: FencedMutationRequest) -> Result<()> {
+        self.mutate(|state, _now| {
+            Ok((Some(state.plan_lifecycle_fenced_owned(owner, request)?), ()))
+        })
+    }
+
     fn terminal(&self, request: TerminalRequest) -> Result<()> {
         self.terminal_with_intent(request, FinalizationIntent::default())
             .map(|_| ())
@@ -1076,8 +1443,30 @@ impl TrialLifecycleStorage for JournalStorage {
         })
     }
 
+    fn terminal_with_intent_owned(
+        &self,
+        owner: FinalizationToken,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        self.mutate(|state, _now| {
+            let (op, key) =
+                state.plan_lifecycle_terminal_with_intent_owned(owner, request, intent)?;
+            Ok((Some(op), key))
+        })
+    }
+
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
         self.mutate(|state, _now| state.plan_outbox_advance(request))
+    }
+
+    fn advance_outbox_owned(
+        &self,
+        owner: FinalizationToken,
+        request: OutboxAdvanceRequest,
+        _operation: crate::telemetry::OperationId,
+    ) -> Result<OutboxPhase> {
+        self.mutate(|state, _now| state.plan_outbox_advance_owned(owner, request))
     }
 
     fn get_outbox(&self, key: OutboxKey) -> Result<Option<crate::storage::OutboxRecord>> {
@@ -1086,6 +1475,23 @@ impl TrialLifecycleStorage for JournalStorage {
 
     fn list_outbox(&self) -> Result<Vec<crate::storage::OutboxRecord>> {
         self.read(|state| Ok(state.list_outboxes()))
+    }
+
+    fn list_outbox_page(
+        &self,
+        request: crate::storage::OutboxPageRequest,
+    ) -> Result<crate::storage::OutboxPage> {
+        self.read(|state| {
+            let horizon = state.outbox_page_horizon(&request)?;
+            let candidates = state.outbox_page_candidates(
+                request.study(),
+                request
+                    .after()
+                    .map(|cursor| (cursor.position(), cursor.key())),
+                horizon,
+            );
+            crate::storage::outbox_page::collect_bounded(&request, horizon, candidates)
+        })
     }
 
     fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {

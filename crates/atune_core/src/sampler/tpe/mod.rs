@@ -96,7 +96,7 @@
 mod math;
 mod parzen;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::sampler::Random;
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -213,7 +213,8 @@ impl Tpe {
 
     /// Sets the split quantile factor `gamma` in `n_good = ceil(gamma·√n)`.
     ///
-    /// Larger `gamma` widens the "good" set. Clamped into `(0, 1]`.
+    /// Larger `gamma` widens the "good" set. The raw value is retained by this
+    /// infallible builder; it must be finite and in `(0, 1]` when sampling.
     #[must_use]
     pub const fn with_gamma(mut self, gamma: f64) -> Self {
         self.gamma = gamma;
@@ -236,6 +237,34 @@ impl Tpe {
     pub const fn with_constant_liar(mut self, on: bool) -> Self {
         self.constant_liar = on;
         self
+    }
+
+    /// Checks the configuration at the fallible sampler boundary.
+    ///
+    /// The public builders remain infallible for compatibility, so malformed
+    /// floating-point knobs are rejected when a decision would use them. The
+    /// candidate count has no arbitrary upper bound: a caller may deliberately
+    /// select a large search budget, and TPE does not allocate a candidate
+    /// vector proportional to that count.
+    fn validate(&self) -> Result<()> {
+        if self.ei_candidates == 0 {
+            return Err(Error::InvalidSpace(
+                "TPE EI candidate count must be at least 1".into(),
+            ));
+        }
+        if !(self.gamma.is_finite() && self.gamma > 0.0 && self.gamma <= 1.0) {
+            return Err(Error::InvalidSpace(format!(
+                "TPE gamma must be finite and in (0, 1], got {}",
+                self.gamma
+            )));
+        }
+        if !self.prior_weight.is_finite() || self.prior_weight <= 0.0 {
+            return Err(Error::InvalidSpace(format!(
+                "TPE prior weight must be finite and positive, got {}",
+                self.prior_weight
+            )));
+        }
+        Ok(())
     }
 
     /// The single objective direction, or `None` if the study is not
@@ -494,8 +523,10 @@ impl super::Sampler for Tpe {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a recorded
-    /// parameter name is empty, which no writer of this crate produces.
+    /// parameter name is empty, which no writer of this crate produces, or if
+    /// one of the sampler's configuration knobs is invalid.
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+        self.validate()?;
         match study.space() {
             Some(declared) => Ok(declared.clone()),
             None => intersection_space(study),
@@ -513,13 +544,15 @@ impl super::Sampler for Tpe {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a declared
-    /// distribution is malformed.
+    /// distribution is malformed or one of the sampler's configuration knobs
+    /// is invalid.
     fn sample_relative(
         &self,
         study: &StudyView,
         trial: &TrialMeta,
         space: &SpaceSchema,
     ) -> Result<Assignment> {
+        self.validate()?;
         let mut assignment = Assignment::new();
         if space.is_empty() {
             return Ok(assignment);
@@ -579,7 +612,7 @@ impl super::Sampler for Tpe {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if `dist` is
-    /// malformed.
+    /// malformed or one of the sampler's configuration knobs is invalid.
     fn sample_independent(
         &self,
         study: &StudyView,
@@ -587,6 +620,7 @@ impl super::Sampler for Tpe {
         name: &str,
         dist: &Distribution,
     ) -> Result<ParamValue> {
+        self.validate()?;
         let Some(direction) = Self::single_direction(study) else {
             return Self::uniform(trial, name, dist);
         };

@@ -17,6 +17,7 @@
 //! and never one read per suggest. The
 //! decision points are `ask` and each terminal `tell`.
 
+pub(crate) mod finalization;
 pub(crate) mod runtime;
 pub(crate) mod space_policy;
 

@@ -6,7 +6,6 @@
 //! stack) opens it with zero atune GUI code. The heavy lifting — the exact
 //! distribution/state/intermediate/attr mapping — lives in
 //! [`atune::optuna_compat`]; this module is the CLI shell around it.
-use std::fs::File;
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
@@ -27,9 +26,10 @@ use crate::summary;
 ///   stdout dump);
 /// - the Optuna **RDB-sqlite** database to the `--optuna-rdb` path, when given.
 ///
-/// The two outputs are independent; giving both writes both. Best-effort
-/// snapshot reads and pending finalizations are reported on stderr, never
-/// mixed into the Optuna journal stream or file schema.
+/// The two outputs are independent; the RDB artifact is published before the
+/// journal. A subsequent journal failure explicitly reports the already
+/// published RDB. Best-effort snapshot reads and pending finalizations are
+/// reported on stderr, never mixed into the Optuna journal stream or file schema.
 ///
 /// # Errors
 ///
@@ -42,28 +42,59 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
     }
     let reader = common::load_study_read_only(&args.study)?;
 
+    // Resolve the complete output set before either artifact is published.
+    let journal_path = args
+        .optuna
+        .as_deref()
+        .filter(|path| *path != Path::new("-"));
+    let destinations: Vec<&Path> = journal_path
+        .into_iter()
+        .chain(args.optuna_rdb.as_deref())
+        .collect();
+    let plan = atune::output::OutputPlan::new(reader.backing_paths(), &destinations)?;
+    let mut journal = if let Some(path) = journal_path {
+        let mut staged = plan.stage(path)?;
+        optuna_compat::export_reader(&reader, staged.file_mut())?;
+        Some(staged)
+    } else {
+        None
+    };
+
     // The RDB-sqlite database (a file; never stdout).
     if let Some(path) = args.optuna_rdb.as_deref() {
         optuna_compat::export_reader_rdb(&reader, path)?;
     }
 
     // The journal. Written unless the invocation asked *only* for the database.
-    match (args.optuna.as_deref(), args.optuna_rdb.is_some()) {
-        (Some(path), _) if path != Path::new("-") => {
-            let mut writer = BufWriter::new(File::create(path)?);
-            optuna_compat::export_reader(&reader, &mut writer)?;
-            writer.flush()?;
+    let journal_result = (|| -> CliResult<()> {
+        match (args.optuna.as_deref(), args.optuna_rdb.is_some()) {
+            (Some(path), _) if path != Path::new("-") => {
+                if let Some(staged) = journal.take() {
+                    staged.publish()?;
+                }
+            }
+            // Explicit `-`, or no journal path while no database was requested either:
+            // stream the journal to stdout (the historical default).
+            (Some(_), _) | (None, false) => {
+                let stdout = io::stdout();
+                let mut writer = BufWriter::new(stdout.lock());
+                optuna_compat::export_reader(&reader, &mut writer)?;
+                writer.flush()?;
+            }
+            // Only `--optuna-rdb`: the database is the whole output.
+            (None, true) => {}
         }
-        // Explicit `-`, or no journal path while no database was requested either:
-        // stream the journal to stdout (the historical default).
-        (Some(_), _) | (None, false) => {
-            let stdout = io::stdout();
-            let mut writer = BufWriter::new(stdout.lock());
-            optuna_compat::export_reader(&reader, &mut writer)?;
-            writer.flush()?;
-        }
-        // Only `--optuna-rdb`: the database is the whole output.
-        (None, true) => {}
+        Ok(())
+    })();
+    if let Err(error) = journal_result {
+        return Err(match args.optuna_rdb.as_deref() {
+            Some(path) => atune::Error::Storage(format!(
+                "Optuna RDB output `{}` was already published; journal output failed: {error}",
+                path.display()
+            ))
+            .into(),
+            None => error,
+        });
     }
     summary::emit_observer_status(reader.consistency(), reader.pending_finalizations());
     Ok(())

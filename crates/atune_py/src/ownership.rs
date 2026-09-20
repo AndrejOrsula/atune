@@ -182,6 +182,7 @@ fn error_kind(error: &atune_facade::Error) -> &'static str {
         Error::SpaceExhausted => "space_exhausted",
         Error::LostRace => "lost_race",
         Error::Backpressure(_) => "backpressure",
+        Error::ResourceLimit { .. } => "resource_limit",
         Error::Unsupported(_) => "unsupported",
         Error::LeaseLost => "lease_lost",
         Error::Conflict(_) => "conflict",
@@ -192,6 +193,112 @@ fn error_kind(error: &atune_facade::Error) -> &'static str {
         Error::Objective(_) => "objective",
         _ => "other",
     }
+}
+
+/// The per-wrapper slot for one active mutation run.
+///
+/// The slot owns only a run-local stop flag. It never retains the Python
+/// wrapper, objective, callback or core handle, so a callback scheduler cannot
+/// form a cycle back to its owner.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveRunSlot {
+    active: Mutex<Option<Arc<ActiveRunState>>>,
+}
+
+/// State owned by one [`ActiveRunGuard`].
+#[derive(Debug)]
+struct ActiveRunState {
+    stop: Arc<AtomicBool>,
+}
+
+/// RAII ownership of one active mutation run.
+///
+/// Dropping the guard clears the slot on every return path, including Python
+/// exceptions, storage errors, timeout and panic unwinding.
+#[derive(Debug)]
+pub(crate) struct ActiveRunGuard {
+    slot: Arc<ActiveRunSlot>,
+    state: Arc<ActiveRunState>,
+}
+
+impl ActiveRunSlot {
+    /// Creates an empty run slot.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Claims the slot, or refuses a nested/competing mutation.
+    pub(crate) fn acquire(self: &Arc<Self>) -> PyResult<ActiveRunGuard> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.is_some() {
+            return Err(active_run_error());
+        }
+        let state = Arc::new(ActiveRunState {
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        *active = Some(Arc::clone(&state));
+        Ok(ActiveRunGuard {
+            slot: Arc::clone(self),
+            state,
+        })
+    }
+
+    /// Refuses a mutation while another run owns the slot.
+    pub(crate) fn ensure_idle(&self) -> PyResult<()> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.is_some() {
+            Err(active_run_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Requests stop for the current run, if one exists.
+    pub(crate) fn stop(&self) {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = active.as_ref() {
+            state.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl ActiveRunGuard {
+    /// Clones the run-local stop flag for the core clock.
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.stop)
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .slot
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.state))
+        {
+            active.take();
+        }
+    }
+}
+
+/// Error returned when a Study mutation is already in progress.
+pub(crate) fn active_run_error() -> PyErr {
+    AtuneError::new_err(
+        "a Study mutation is already running: nested optimize(), ask(), tell(), or reevaluate() is not allowed",
+    )
 }
 
 /// A parked, owning ask/tell context.
@@ -536,13 +643,15 @@ mod tests {
     //! either is a visible, deliberate edit rather than a silent break.
 
     use super::{CLEANUP_TARGET, ParkedTrial, wrong_thread};
+    use atune_facade::atune_core::telemetry::OperationId;
     use atune_facade::atune_core::trial::{TrialDelta, TrialRecord, TrialTemplate};
     use atune_facade::id::{StudyId, TrialId};
     use atune_facade::storage::{
         AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
-        FinalizationIntent, FinalizedStateRequest, LeaseObservation, MemStorage,
-        OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPhase,
-        OutboxRecord, RenewRequest, ReplacementOutcome, ReservationOutcome,
+        FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
+        FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
+        OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest,
+        OutboxPhase, OutboxRecord, RenewRequest, ReplacementOutcome, ReservationOutcome,
         ReserveAndCreateRequest, Scope, StateBlob, Storage, StudyCatalog, TerminalRequest,
         TrialLifecycleStorage, TrialOwnerToken,
     };
@@ -780,6 +889,62 @@ mod tests {
     }
 
     impl TrialLifecycleStorage for FailingStorage {
+        fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+            self.inner.observe_finalization(study)
+        }
+
+        fn acquire_finalization(
+            &self,
+            request: FinalizationAcquireRequest,
+        ) -> Result<FinalizationToken> {
+            self.inner.acquire_finalization(request)
+        }
+
+        fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
+            self.inner.renew_finalization(token)
+        }
+
+        fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
+            self.inner.release_finalization(token)
+        }
+
+        fn mutate_owned(
+            &self,
+            owner: FinalizationToken,
+            request: FencedMutationRequest,
+        ) -> Result<()> {
+            self.inner.mutate_owned(owner, request)
+        }
+
+        fn terminal_with_intent_owned(
+            &self,
+            owner: FinalizationToken,
+            request: TerminalRequest,
+            intent: FinalizationIntent,
+        ) -> Result<OutboxKey> {
+            if self.breaks_terminal() {
+                return Err(Self::injected());
+            }
+            self.inner
+                .terminal_with_intent_owned(owner, request, intent)
+        }
+
+        fn advance_outbox_owned(
+            &self,
+            owner: FinalizationToken,
+            request: OutboxAdvanceRequest,
+            operation: OperationId,
+        ) -> Result<OutboxPhase> {
+            self.inner.advance_outbox_owned(owner, request, operation)
+        }
+
+        fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
+            if self.breaks_replay() {
+                return Err(Self::injected());
+            }
+            self.inner.list_outbox_page(request)
+        }
+
         fn reserve_and_create_if_budget(
             &self,
             request: ReserveAndCreateRequest,

@@ -263,6 +263,12 @@ mod open_storage;
 /// ```
 pub use open_storage::{open_storage, open_storage_read_only};
 
+// File exporters use OS-only identity and staged-publication facilities. Keep
+// this module out of browser-clean/no-default builds with the facade's system
+// feature, alongside the file-backed storage seams.
+#[cfg(feature = "system")]
+pub mod output;
+
 // Transfer / warm-start: seed a fresh study from a prior study's
 // completed trials. A pure facade helper over the raw `Storage` seam — plain
 // `//` (not `///`) for the same reason as `cmaes`/`gp` below, since the module
@@ -498,17 +504,22 @@ pub mod storage {
     /// third-party backend is written against.
     #[cfg(feature = "conformance")]
     pub use atune_core::storage::conformance;
+    pub use atune_core::storage::finalization;
     pub use atune_core::storage::{
-        AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FailedOver,
-        FailoverPolicy, FencedMutation, FencedMutationRequest, FinalizationAdvanceRequest,
-        FinalizationIntent, FinalizationPhase, FinalizedStateRequest, LeaseObservation, MemStorage,
-        OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
-        OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
-        ReplacementOutcome, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest,
-        ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
-        StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
-        TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
-        fail_over_stale,
+        AbandonRequest, AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor,
+        DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS, FailStaleRequest,
+        FailedOver, FailoverPolicy, FencedMutation, FencedMutationRequest,
+        FinalizationAcquireRequest, FinalizationAdvanceRequest, FinalizationIntent,
+        FinalizationObservation, FinalizationPhase, FinalizationToken, FinalizedStateRequest,
+        ImportBatch, ImportBatchResult, ImportOutcome, ImportStudy, ImportTrial,
+        ImportTrialOutcome, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxCursor,
+        OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
+        OutboxPage, OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, ParamWrite,
+        RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+        ReserveAndCreateRequest, ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest,
+        StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome,
+        StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+        TrialReservation, apply_import_batch, fail_over_stale,
     };
     /// The flagship single-file, resume-by-replay backend (needs `system`).
     #[cfg(feature = "system")]
@@ -529,7 +540,7 @@ pub mod exec {
     pub use atune_core::exec::{
         CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED, ENV_STUDY,
         ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, PRUNE_EXIT_CODE,
-        Subprocess, SubprocessError, run_capped,
+        Subprocess, SubprocessError, run_capped, run_capped_in_parent_group,
     };
 }
 

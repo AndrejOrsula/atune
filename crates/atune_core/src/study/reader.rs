@@ -41,6 +41,14 @@ impl std::fmt::Debug for StudyReader {
 }
 
 impl StudyReader {
+    /// Local source files protected from export replacement.
+    ///
+    /// See [`Storage::backing_paths`] for the unknown-provenance contract.
+    #[must_use]
+    pub fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.storage.backing_paths()
+    }
+
     /// Reads `study` from `storage` without opening any writable seam.
     ///
     /// # Errors

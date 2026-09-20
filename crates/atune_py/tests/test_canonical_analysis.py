@@ -24,7 +24,7 @@ import atune
 # core, facade, CLI, and GUI tests.
 SHA256_MANIFEST = {
     "manifest.json": "e7a7c9ccb1502ed832d03032ade539a65a16988b8f56b733087e785f94fe2e80",
-    "single.atj": "e54bc74354b17b6745fa20c86da17c95a765fce0267fc47654de796faab9af16",
+    "single.atj": "afe371d5099e723ba2563bd0b2115af64dfcf9af247d02966edc391f3fcbc76e",
     "multi.atj": "93439b7d9f8cf078066cd41d2396cce6ea65546b6a65b6e580551b54de32dd45",
 }
 

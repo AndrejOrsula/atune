@@ -152,6 +152,16 @@ impl Study {
                 )))
             }
         };
+        // A terminal call that raced an in-flight seam callback may have
+        // committed a state-free outbox without becoming its drainer. All
+        // parallel workers have left their callbacks by this point, so one
+        // final recovery pass closes that deferred handoff before optimize
+        // reports success.
+        let recovery = self.recover_finalizations();
+        let result = match (result, recovery) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(error)) | (Err(error), _) => Err(error),
+        };
         self.emit(StudyEvent::OptimizationFinished {
             study: self.id,
             worker: self.worker,
@@ -237,6 +247,12 @@ impl Study {
                 // The budget is spent, or an exhaustive sampler has handed out
                 // every point. Both are how a study ends, not how it fails.
                 Ok(None) | Err(Error::SpaceExhausted) => return Ok(()),
+                // Finalization callbacks reject seam admission immediately so
+                // a callback may join a worker that touches this handle. This
+                // branch retries only the pre-objective ask boundary; any
+                // already-running objective still follows its normal terminal
+                // result path and is never replayed here.
+                Err(Error::Backpressure(_)) => std::thread::yield_now(),
                 Err(err) if err.is_retryable() => {
                     lost += 1;
                     if lost > MAX_CONSECUTIVE_LOST_RACES {

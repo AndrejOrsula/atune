@@ -33,14 +33,14 @@
 //! `params` or `distributions` is the template form; otherwise it is the empty
 //! granular one and is populated by the later `trial_id`-keyed ops.
 //!
-//! # Reconstruction uses the lifecycle capability
+//! # Reconstruction uses the atomic import capability
 //!
 //! Import never assembles a trial from partially successful raw CRUD calls.
-//! It first stages and semantically validates a complete source trial, then
-//! uses [`TrialLifecycleStorage`](atune_core::storage::TrialLifecycleStorage)
-//! to reserve/create, claim with its parameters, write fenced intermediate
-//! reports, and commit the terminal outcome together with its durable outbox
-//! intent. A backend without that capability is rejected as unsupported.
+//! It first stages and semantically validates the complete source model, then
+//! submits one [`ImportBatch`](atune_core::storage::ImportBatch) to
+//! [`AtomicImportStorage`](atune_core::storage::AtomicImportStorage). The
+//! backend owns the one-commit publication boundary; a backend without that
+//! capability is rejected as unsupported.
 //!
 //! # What cannot round-trip losslessly
 //!
@@ -89,17 +89,11 @@ use std::io::BufRead;
 
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
-use atune_core::id::{StudyId, WorkerId};
-use atune_core::pareto::{
-    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
-};
 use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
-    FinalizationIntent, OutboxAdvanceRequest, OutboxPhase, ReservationOutcome,
-    ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome, TerminalRequest,
-    TrialLifecycleStorage,
+    ImportBatch, ImportBatchResult, ImportOutcome as BatchOutcome, ImportStudy, ImportTrial,
+    ImportTrialOutcome, Storage,
 };
 use atune_core::study::{Direction, ResourceUnit, StudyConfig};
 use serde_json::Value;
@@ -127,26 +121,132 @@ const SENTINEL_NAN: &str = "\"@@atune_nonfinite:nan@@\"";
 const SENTINEL_POS_INF: &str = "\"@@atune_nonfinite:+inf@@\"";
 const SENTINEL_NEG_INF: &str = "\"@@atune_nonfinite:-inf@@\"";
 
+/// The default maximum number of source bytes admitted by an Optuna import.
+pub const DEFAULT_IMPORT_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+/// The default maximum content bytes admitted for one JSONL line.
+pub const DEFAULT_IMPORT_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// The default maximum number of decoded JSON operations.
+pub const DEFAULT_IMPORT_MAX_OPERATIONS: usize = 1_048_576;
+/// The default maximum number of entries retained in the pending model.
+pub const DEFAULT_IMPORT_MAX_MODEL_ENTRIES: usize = 1_048_576;
+
+const IMPORT_SOURCE_BYTES_RESOURCE: &str = "Optuna import source bytes";
+const IMPORT_LINE_BYTES_RESOURCE: &str = "Optuna import line bytes";
+const IMPORT_OPERATIONS_RESOURCE: &str = "Optuna import operations";
+const IMPORT_MODEL_ENTRIES_RESOURCE: &str = "Optuna import model entries";
+const IMPORT_MODEL_BYTES_RESOURCE: &str = "Optuna import model bytes";
+
+// serde_json 1.0.151's Deserializer starts with remaining_depth = 128 and
+// accepts 127 nested containers; the container that would decrement it to
+// zero is rejected. Keep the admission walk at that accepted maximum, so
+// malformed deep input cannot grow its own frame stack up to the much larger
+// model-entry limit. The unit test below checks this boundary against the
+// actual dependency as well as checking the import path's error.
+const JSON_MAX_FRAMES: usize = 127;
+
+/// Finite admission limits for an Optuna journal import.
+///
+/// The defaults are deliberately finite. Larger finite values may be selected
+/// for a trusted source, but zero and `usize::MAX` are rejected when the import
+/// starts; there is no unchecked or unlimited sentinel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportOptions {
+    source_bytes: usize,
+    line_bytes: usize,
+    operations: usize,
+    model_entries: usize,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImportOptions {
+    /// Creates options with the finite default admission limits.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            source_bytes: DEFAULT_IMPORT_MAX_SOURCE_BYTES,
+            line_bytes: DEFAULT_IMPORT_MAX_LINE_BYTES,
+            operations: DEFAULT_IMPORT_MAX_OPERATIONS,
+            model_entries: DEFAULT_IMPORT_MAX_MODEL_ENTRIES,
+        }
+    }
+
+    /// Sets the cumulative source-byte limit.
+    #[must_use]
+    pub const fn max_source_bytes(mut self, limit: usize) -> Self {
+        self.source_bytes = limit;
+        self
+    }
+
+    /// Sets the per-line content-byte limit.
+    #[must_use]
+    pub const fn max_line_bytes(mut self, limit: usize) -> Self {
+        self.line_bytes = limit;
+        self
+    }
+
+    /// Sets the decoded-operation limit.
+    #[must_use]
+    pub const fn max_operations(mut self, limit: usize) -> Self {
+        self.operations = limit;
+        self
+    }
+
+    /// Sets the pending-model entry limit.
+    #[must_use]
+    pub const fn max_model_entries(mut self, limit: usize) -> Self {
+        self.model_entries = limit;
+        self
+    }
+
+    /// Validates all limits before the source is read or decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ResourceLimit`] when a limit is zero or unbounded.
+    pub fn validate(&self) -> Result<()> {
+        validate_import_limit(IMPORT_SOURCE_BYTES_RESOURCE, self.source_bytes)?;
+        validate_import_limit(IMPORT_LINE_BYTES_RESOURCE, self.line_bytes)?;
+        validate_import_limit(IMPORT_OPERATIONS_RESOURCE, self.operations)?;
+        validate_import_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.model_entries)
+    }
+}
+
+fn validate_import_limit(resource: &str, limit: usize) -> Result<()> {
+    if limit == 0 || limit == usize::MAX {
+        return Err(Error::ResourceLimit {
+            resource: resource.to_owned(),
+            limit,
+        });
+    }
+    Ok(())
+}
+
 /// The outcome of importing an Optuna journal.
 ///
 /// `parsed` counts source trial records that were decoded. `attempted` counts
-/// compatible staged trials for which destination reconstruction began,
-/// `committed` counts durable lifecycle commits, and `incompatible` counts
-/// only entries skipped because a typed [`Error::Incompatible`] was returned.
-/// `failed` counts a non-incompatible reconstruction failure before import
-/// aborts. Backend and malformed-source failures are returned, never converted
-/// into a successful best-effort report.
+/// compatible staged trials included in the submitted batch, `committed`
+/// counts durable batch outcomes, and `incompatible` counts only entries
+/// skipped because a typed [`Error::Incompatible`] was returned or an atomic
+/// backend reported an explicit incompatible outcome. `failed` is retained for
+/// compatibility and remains zero on a returned error. Backend and
+/// malformed-source failures are returned, never converted into a successful
+/// best-effort report.
 #[derive(Debug, Clone, Default)]
 pub struct ImportReport {
     /// Complete source trial records decoded from the journal.
     pub parsed: usize,
-    /// Compatible source trials for which destination reconstruction began.
+    /// Compatible source trials included in the submitted batch.
     pub attempted: usize,
-    /// Trials durably committed through the lifecycle capability.
+    /// Trials durably committed by the atomic import capability.
     pub committed: usize,
     /// Entries skipped because of a typed semantic incompatibility.
     pub incompatible: usize,
-    /// Non-incompatible reconstruction failures observed before aborting.
+    /// Retained compatibility field; returned import errors are not reports.
     pub failed: usize,
     /// How many studies were created in the destination storage.
     pub studies: usize,
@@ -199,14 +299,14 @@ impl ImportReport {
 
 /// Replays an Optuna journal op log from `reader` into `storage`.
 ///
-/// Each line is one JSON op. The whole log is parsed first (so a study's
-/// user-attr and trial ops are seen regardless of their order relative to
-/// `CREATE_STUDY`), then every study is created and its trials reconstructed in
-/// journal order — which gives each study contiguous, zero-based trial numbers
-/// exactly as a native atune run would.
+/// Each line is one JSON op. The source is decoded and folded into the pending
+/// model first (so a study's user-attr and trial ops are seen regardless of
+/// their order relative to `CREATE_STUDY`), then one complete batch is
+/// published in source order — which gives each study contiguous, zero-based
+/// trial numbers exactly as a native atune run would.
 ///
-/// The `storage` is written through its raw [`Storage`](atune_core::storage::Storage)
-/// seam. Pass any backend: `atune import` opens it from a spec string
+/// The `storage` is written through its additive atomic import capability.
+/// Pass any backend: `atune import` opens it from a spec string
 /// (`:memory:`, a `*.atj` journal, a `*.db` database) with
 /// [`open_storage`](crate::open_storage).
 ///
@@ -215,64 +315,529 @@ impl ImportReport {
 /// [`Error::Storage`] if a line cannot be read or is malformed (including a
 /// ragged non-empty constraint width within one non-deleted source study, even
 /// when a row with that width would otherwise be skipped as incompatible), or
-/// if the destination backend faults while a study or trial is being written;
-/// [`Error::Unsupported`] if the destination lacks the atomic lifecycle
+/// if the destination backend faults while publishing the batch;
+/// [`Error::Unsupported`] if the destination lacks the atomic import
 /// capability. Only typed [`Error::Incompatible`] entries are counted in the
 /// returned [`ImportReport`] and skipped.
 pub fn import_journal<R: BufRead>(reader: R, storage: &dyn Storage) -> Result<ImportReport> {
-    let mut report = ImportReport::default();
-    let ops = parse_ops(reader)?;
+    import_journal_with_options(reader, storage, ImportOptions::default())
+}
 
-    let mut studies: Vec<PendingStudy> = Vec::new();
-    let mut trials: Vec<PendingTrial> = Vec::new();
-    build_model(&ops, &mut studies, &mut trials, &mut report)?;
-    report.parsed = trials.len();
+/// Replays an Optuna journal op log with explicit finite input-admission
+/// limits. Source decoding and model folding finish before destination
+/// reconstruction begins, so a source read/decode failure cannot publish a
+/// partial import. The complete staged model is submitted through one
+/// [`AtomicImportStorage`](atune_core::storage::AtomicImportStorage) call, so
+/// backend publication failures cannot leave a partial import behind.
+///
+/// # Errors
+///
+/// Returns [`Error::ResourceLimit`] for an invalid or exceeded input limit,
+/// [`Error::Storage`] for malformed source or backend failures, and
+/// [`Error::Unsupported`] when the destination lacks atomic import support.
+pub fn import_journal_with_options<R: BufRead>(
+    reader: R,
+    storage: &dyn Storage,
+    options: ImportOptions,
+) -> Result<ImportReport> {
+    options.validate()?;
+    let atomic = storage.atomic_import().ok_or_else(|| {
+        Error::Unsupported("Optuna import requires AtomicImportStorage".to_owned())
+    })?;
+    let mut report = ImportReport::default();
+    let mut model = PendingModel::new(&options);
+    parse_ops(reader, &options, |op| {
+        build_model_op(&op, &mut model, &mut report)
+    })?;
+    report.parsed = model.trials.len();
 
     // Stage and validate every source trial, including each study's
     // constraint-width schema, before creating any destination record. This
     // makes malformed input a source error, not a partially imported study.
-    let staged = stage_trials(&studies, &trials, &mut report)?;
-    let configs = studies
+    let staged = stage_trials(
+        &model.studies,
+        &model.trials,
+        &mut report,
+        options.model_entries,
+    )?;
+    let configs = model
+        .studies
         .iter()
         .map(|study| build_config(study, &mut report))
         .collect::<Vec<_>>();
-    let study_attrs = studies
+    let study_attrs = model
+        .studies
         .iter()
         .map(retained_study_user_attrs)
         .collect::<Vec<_>>();
 
-    reconstruct(
-        storage,
-        &studies,
-        &configs,
-        &study_attrs,
-        &staged,
-        &mut report,
-    )?;
+    let batch = import_batch(&model.studies, &configs, &study_attrs, staged)?;
+    let result = atomic.import_batch(&batch)?;
+    apply_batch_result(result, &batch, &mut report)?;
     Ok(report)
 }
 
-/// Reads every line, sanitizing non-finite tokens and parsing one op per line.
-/// A malformed line aborts before destination creation.
-fn parse_ops<R: BufRead>(reader: R) -> Result<Vec<Value>> {
-    let mut ops = Vec::new();
-    for (line_number, line) in reader.lines().enumerate() {
-        let line = line.map_err(|err| Error::Storage(format!("reading journal: {err}")))?;
+/// Reads bounded lines, sanitizing non-finite tokens and passing one decoded
+/// operation at a time to `consume`. A malformed line or source admission
+/// failure aborts before destination creation.
+fn parse_ops<R, F>(reader: R, options: &ImportOptions, mut consume: F) -> Result<()>
+where
+    R: BufRead,
+    F: FnMut(Value) -> Result<()>,
+{
+    let mut reader = reader;
+    let mut source_bytes = 0usize;
+    let mut line_number = 0usize;
+    let mut operations = 0usize;
+    loop {
+        line_number = line_number
+            .checked_add(1)
+            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+        let Some(raw_line) = read_bounded_line(&mut reader, options, &mut source_bytes)? else {
+            break;
+        };
+        let line = String::from_utf8(raw_line).map_err(|error| {
+            malformed(format!(
+                "journal line {line_number} is not valid UTF-8: {error}"
+            ))
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let value = serde_json::from_str::<Value>(&sanitize_non_finite(trimmed))
-            .map_err(|err| malformed(format!("journal line {}: {err}", line_number + 1)))?;
+        operations = operations
+            .checked_add(1)
+            .ok_or_else(|| resource_limit(IMPORT_OPERATIONS_RESOURCE, options.operations))?;
+        if operations > options.operations {
+            return Err(resource_limit(
+                IMPORT_OPERATIONS_RESOURCE,
+                options.operations,
+            ));
+        }
+        let sanitized = sanitize_non_finite_limited(trimmed, options.line_bytes)?;
+        preflight_json_entries(sanitized.as_ref(), options.model_entries)?;
+        let value = serde_json::from_str::<Value>(&sanitized)
+            .map_err(|err| malformed(format!("journal line {line_number}: {err}")))?;
         if !value.is_object() {
             return Err(malformed(format!(
-                "journal line {} is not an object",
-                line_number + 1
+                "journal line {line_number} is not an object"
             )));
         }
-        ops.push(value);
+        consume(value)?;
     }
-    Ok(ops)
+    Ok(())
+}
+
+/// Reads one JSONL line without letting `BufRead` allocate an unbounded line.
+/// The line limit excludes the newline delimiter; the source limit includes
+/// every consumed byte, including delimiters and blank lines. At most one byte
+/// beyond either limit is consumed to distinguish an exact boundary from an
+/// oversize source.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    options: &ImportOptions,
+    source_bytes: &mut usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let mut line_len = 0usize;
+    loop {
+        let buffer = reader
+            .fill_buf()
+            .map_err(|error| Error::Storage(format!("reading journal: {error}")))?;
+        if buffer.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(line))
+            };
+        }
+
+        let source_remaining = options.source_bytes.saturating_sub(*source_bytes);
+        if source_remaining == 0 {
+            reader.consume(1);
+            *source_bytes = options.source_bytes.checked_add(1).ok_or_else(|| {
+                resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+            })?;
+            return Err(resource_limit(
+                IMPORT_SOURCE_BYTES_RESOURCE,
+                options.source_bytes,
+            ));
+        }
+
+        let line_remaining = options.line_bytes - line_len;
+        let scan_limit = line_remaining
+            .checked_add(1)
+            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?
+            .min(source_remaining)
+            .min(buffer.len());
+        let prefix = &buffer[..scan_limit];
+        let newline = prefix.iter().position(|&byte| byte == b'\n');
+        let payload_len = newline.unwrap_or(scan_limit);
+        if payload_len > line_remaining {
+            let extra = line_remaining
+                .checked_add(1)
+                .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+            if extra > source_remaining {
+                reader.consume(source_remaining);
+                *source_bytes = source_bytes.checked_add(source_remaining).ok_or_else(|| {
+                    resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+                })?;
+                return Err(resource_limit(
+                    IMPORT_SOURCE_BYTES_RESOURCE,
+                    options.source_bytes,
+                ));
+            }
+            reader.consume(extra);
+            *source_bytes = source_bytes.checked_add(extra).ok_or_else(|| {
+                resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+            })?;
+            return Err(resource_limit(
+                IMPORT_LINE_BYTES_RESOURCE,
+                options.line_bytes,
+            ));
+        }
+
+        let take = newline.map_or(scan_limit, |index| index + 1);
+        if payload_len != 0 {
+            line.try_reserve_exact(payload_len)
+                .map_err(|_| Error::Storage("allocating bounded Optuna journal line".to_owned()))?;
+        }
+        line.extend_from_slice(&buffer[..payload_len]);
+        reader.consume(take);
+        *source_bytes = source_bytes
+            .checked_add(take)
+            .ok_or_else(|| resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes))?;
+        line_len = line_len
+            .checked_add(payload_len)
+            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+        if newline.is_some() {
+            return Ok(Some(line));
+        }
+    }
+}
+
+fn resource_limit(resource: &str, limit: usize) -> Error {
+    Error::ResourceLimit {
+        resource: resource.to_owned(),
+        limit,
+    }
+}
+
+/// Counts JSON container entries without materializing a [`Value`]. This
+/// preflight runs before the normal decode, so an otherwise compact line with
+/// millions of ignored fields or array elements cannot first allocate a large
+/// tree and only then be refused by [`ModelAdmission`].
+fn preflight_json_entries(text: &str, limit: usize) -> Result<()> {
+    match JsonEntryScanner::new(text.as_bytes(), limit).scan() {
+        Err(JsonScanError::Limit) => Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, limit)),
+        // Let serde_json produce the authoritative malformed-source error on
+        // the normal decode pass. The scanner only exists for admission.
+        Ok(()) | Err(JsonScanError::Malformed) => Ok(()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonFrame {
+    Array(ArrayState),
+    Object(ObjectState),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayState {
+    ValueOrEnd,
+    ValueRequired,
+    CommaOrEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectState {
+    KeyOrEnd,
+    KeyRequired,
+    Colon,
+    Value,
+    CommaOrEnd,
+}
+
+enum JsonScanError {
+    Malformed,
+    Limit,
+}
+
+/// A bounded lexical JSON walk used solely for collection admission. Syntax
+/// validity remains `serde_json`'s responsibility; this walk only needs to
+/// distinguish a complete value from a malformed one and count entries before
+/// the allocating decode.
+struct JsonEntryScanner<'a> {
+    bytes: &'a [u8],
+    index: usize,
+    limit: usize,
+    entries: usize,
+    frames: Vec<JsonFrame>,
+    root_done: bool,
+}
+
+impl<'a> JsonEntryScanner<'a> {
+    fn new(bytes: &'a [u8], limit: usize) -> Self {
+        Self {
+            bytes,
+            index: 0,
+            limit,
+            entries: 0,
+            frames: Vec::new(),
+            root_done: false,
+        }
+    }
+
+    fn scan(mut self) -> core::result::Result<(), JsonScanError> {
+        loop {
+            self.skip_whitespace();
+            match self.frames.last().copied() {
+                Some(JsonFrame::Array(ArrayState::ValueOrEnd)) => {
+                    if self.take(b']') {
+                        self.frames.pop();
+                        self.complete_value()?;
+                    } else {
+                        self.start_value(true)?;
+                    }
+                }
+                Some(JsonFrame::Array(ArrayState::ValueRequired)) => {
+                    if self.peek() == Some(b']') {
+                        return Err(JsonScanError::Malformed);
+                    }
+                    self.start_value(true)?;
+                }
+                Some(JsonFrame::Array(ArrayState::CommaOrEnd)) => match self.peek() {
+                    Some(b',') => {
+                        self.index += 1;
+                        self.set_array_state(ArrayState::ValueRequired)?;
+                    }
+                    Some(b']') => {
+                        self.index += 1;
+                        self.frames.pop();
+                        self.complete_value()?;
+                    }
+                    _ => return Err(JsonScanError::Malformed),
+                },
+                Some(JsonFrame::Object(ObjectState::KeyOrEnd)) => {
+                    if self.take(b'}') {
+                        self.frames.pop();
+                        self.complete_value()?;
+                    } else {
+                        self.start_object_key()?;
+                    }
+                }
+                Some(JsonFrame::Object(ObjectState::KeyRequired)) => {
+                    if self.peek() != Some(b'"') {
+                        return Err(JsonScanError::Malformed);
+                    }
+                    self.start_object_key()?;
+                }
+                Some(JsonFrame::Object(ObjectState::Colon)) => {
+                    if !self.take(b':') {
+                        return Err(JsonScanError::Malformed);
+                    }
+                    self.set_object_state(ObjectState::Value)?;
+                }
+                Some(JsonFrame::Object(ObjectState::Value)) => {
+                    self.start_value(false)?;
+                }
+                Some(JsonFrame::Object(ObjectState::CommaOrEnd)) => match self.peek() {
+                    Some(b',') => {
+                        self.index += 1;
+                        self.set_object_state(ObjectState::KeyRequired)?;
+                    }
+                    Some(b'}') => {
+                        self.index += 1;
+                        self.frames.pop();
+                        self.complete_value()?;
+                    }
+                    _ => return Err(JsonScanError::Malformed),
+                },
+                None if !self.root_done => self.start_value(false)?,
+                None => {
+                    return if self.index == self.bytes.len() {
+                        Ok(())
+                    } else {
+                        Err(JsonScanError::Malformed)
+                    };
+                }
+            }
+        }
+    }
+
+    fn start_value(&mut self, count_entry: bool) -> core::result::Result<(), JsonScanError> {
+        self.skip_whitespace();
+        let byte = self.peek().ok_or(JsonScanError::Malformed)?;
+        if count_entry {
+            self.bump_entry()?;
+        }
+        match byte {
+            b'{' => {
+                self.index += 1;
+                self.push_frame(JsonFrame::Object(ObjectState::KeyOrEnd))?;
+            }
+            b'[' => {
+                self.index += 1;
+                self.push_frame(JsonFrame::Array(ArrayState::ValueOrEnd))?;
+            }
+            b'"' => {
+                self.scan_string()?;
+                self.complete_value()?;
+            }
+            b't' => {
+                self.scan_literal(b"true")?;
+                self.complete_value()?;
+            }
+            b'f' => {
+                self.scan_literal(b"false")?;
+                self.complete_value()?;
+            }
+            b'n' => {
+                self.scan_literal(b"null")?;
+                self.complete_value()?;
+            }
+            b'-' | b'0'..=b'9' => {
+                self.scan_number();
+                self.complete_value()?;
+            }
+            _ => return Err(JsonScanError::Malformed),
+        }
+        Ok(())
+    }
+
+    fn start_object_key(&mut self) -> core::result::Result<(), JsonScanError> {
+        if self.peek() != Some(b'"') {
+            return Err(JsonScanError::Malformed);
+        }
+        self.scan_string()?;
+        self.bump_entry()?;
+        self.set_object_state(ObjectState::Colon)
+    }
+
+    fn complete_value(&mut self) -> core::result::Result<(), JsonScanError> {
+        match self.frames.last_mut() {
+            None => {
+                if self.root_done {
+                    return Err(JsonScanError::Malformed);
+                }
+                self.root_done = true;
+            }
+            Some(JsonFrame::Array(state)) => {
+                if !matches!(*state, ArrayState::ValueOrEnd | ArrayState::ValueRequired) {
+                    return Err(JsonScanError::Malformed);
+                }
+                *state = ArrayState::CommaOrEnd;
+            }
+            Some(JsonFrame::Object(state)) => {
+                if *state != ObjectState::Value {
+                    return Err(JsonScanError::Malformed);
+                }
+                *state = ObjectState::CommaOrEnd;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_array_state(&mut self, state: ArrayState) -> core::result::Result<(), JsonScanError> {
+        match self.frames.last_mut() {
+            Some(JsonFrame::Array(current)) if *current == ArrayState::CommaOrEnd => {
+                *current = state;
+                Ok(())
+            }
+            _ => Err(JsonScanError::Malformed),
+        }
+    }
+
+    fn set_object_state(&mut self, state: ObjectState) -> core::result::Result<(), JsonScanError> {
+        match self.frames.last_mut() {
+            Some(JsonFrame::Object(current)) => {
+                *current = state;
+                Ok(())
+            }
+            _ => Err(JsonScanError::Malformed),
+        }
+    }
+
+    fn push_frame(&mut self, frame: JsonFrame) -> core::result::Result<(), JsonScanError> {
+        if self.frames.len() >= JSON_MAX_FRAMES {
+            return Err(JsonScanError::Malformed);
+        }
+        self.frames
+            .try_reserve_exact(1)
+            .map_err(|_| JsonScanError::Limit)?;
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    fn bump_entry(&mut self) -> core::result::Result<(), JsonScanError> {
+        let next = self.entries.checked_add(1).ok_or(JsonScanError::Limit)?;
+        if next > self.limit {
+            return Err(JsonScanError::Limit);
+        }
+        self.entries = next;
+        Ok(())
+    }
+
+    fn scan_string(&mut self) -> core::result::Result<(), JsonScanError> {
+        if !self.take(b'"') {
+            return Err(JsonScanError::Malformed);
+        }
+        while let Some(byte) = self.peek() {
+            self.index += 1;
+            match byte {
+                b'"' => return Ok(()),
+                b'\\' => {
+                    if self.peek().is_none() {
+                        return Err(JsonScanError::Malformed);
+                    }
+                    self.index += 1;
+                }
+                0..=0x1f => return Err(JsonScanError::Malformed),
+                _ => {}
+            }
+        }
+        Err(JsonScanError::Malformed)
+    }
+
+    fn scan_literal(&mut self, literal: &[u8]) -> core::result::Result<(), JsonScanError> {
+        let end = self
+            .index
+            .checked_add(literal.len())
+            .ok_or(JsonScanError::Malformed)?;
+        if self.bytes.get(self.index..end) != Some(literal) {
+            return Err(JsonScanError::Malformed);
+        }
+        self.index = end;
+        Ok(())
+    }
+
+    fn scan_number(&mut self) {
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}') {
+                break;
+            }
+            self.index += 1;
+        }
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.index += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.index).copied()
+    }
+
+    fn take(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------- parse model
@@ -318,6 +883,214 @@ impl PendingTrial {
     }
 }
 
+/// The source model folded incrementally while the journal is decoded.
+#[derive(Debug)]
+struct PendingModel {
+    studies: Vec<PendingStudy>,
+    trials: Vec<PendingTrial>,
+    admission: ModelAdmission,
+}
+
+impl PendingModel {
+    fn new(options: &ImportOptions) -> Self {
+        Self {
+            studies: Vec::new(),
+            trials: Vec::new(),
+            admission: ModelAdmission {
+                max_entries: options.model_entries,
+                entries: 0,
+                max_json_bytes: options.source_bytes,
+                json_bytes: 0,
+            },
+        }
+    }
+}
+
+/// Accounts model collection growth and retained JSON values before a clone or
+/// typed collection allocation is performed.
+#[derive(Debug)]
+struct ModelAdmission {
+    max_entries: usize,
+    entries: usize,
+    max_json_bytes: usize,
+    json_bytes: usize,
+}
+
+impl ModelAdmission {
+    fn admit_entries(&mut self, count: usize) -> Result<()> {
+        let next = self
+            .entries
+            .checked_add(count)
+            .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries))?;
+        if next > self.max_entries {
+            return Err(resource_limit(
+                IMPORT_MODEL_ENTRIES_RESOURCE,
+                self.max_entries,
+            ));
+        }
+        self.entries = next;
+        Ok(())
+    }
+
+    fn admit_bytes(&mut self, count: usize) -> Result<()> {
+        let next = self
+            .json_bytes
+            .checked_add(count)
+            .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes))?;
+        if next > self.max_json_bytes {
+            return Err(resource_limit(
+                IMPORT_MODEL_BYTES_RESOURCE,
+                self.max_json_bytes,
+            ));
+        }
+        self.json_bytes = next;
+        Ok(())
+    }
+
+    fn admit_json(&mut self, value: &Value) -> Result<()> {
+        let (bytes, entries) = json_shape(
+            value,
+            self.max_entries.saturating_sub(self.entries),
+            self.max_json_bytes.saturating_sub(self.json_bytes),
+        )?;
+        self.admit_shape(bytes, entries)
+    }
+
+    fn admit_json_array(&mut self, values: &[Value]) -> Result<()> {
+        let mut bytes = 2usize;
+        let mut entries = values.len();
+        if entries > self.max_entries.saturating_sub(self.entries) {
+            return Err(resource_limit(
+                IMPORT_MODEL_ENTRIES_RESOURCE,
+                self.max_entries,
+            ));
+        }
+        for (index, value) in values.iter().enumerate() {
+            let (value_bytes, value_entries) = json_shape(
+                value,
+                self.max_entries
+                    .saturating_sub(self.entries)
+                    .saturating_sub(entries),
+                self.max_json_bytes
+                    .saturating_sub(self.json_bytes)
+                    .saturating_sub(bytes),
+            )?;
+            bytes = bytes
+                .checked_add(value_bytes)
+                .and_then(|bytes| bytes.checked_add(usize::from(index > 0)))
+                .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes))?;
+            entries = entries
+                .checked_add(value_entries)
+                .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries))?;
+        }
+        self.admit_shape(bytes, entries)
+    }
+
+    fn admit_shape(&mut self, bytes: usize, entries: usize) -> Result<()> {
+        let next_entries = self
+            .entries
+            .checked_add(entries)
+            .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries))?;
+        if next_entries > self.max_entries {
+            return Err(resource_limit(
+                IMPORT_MODEL_ENTRIES_RESOURCE,
+                self.max_entries,
+            ));
+        }
+        let next_bytes = self
+            .json_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes))?;
+        if next_bytes > self.max_json_bytes {
+            return Err(resource_limit(
+                IMPORT_MODEL_BYTES_RESOURCE,
+                self.max_json_bytes,
+            ));
+        }
+        self.entries = next_entries;
+        self.json_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+/// Computes a checked upper bound for a JSON value's encoded size and the
+/// number of entries in its arrays/objects. The traversal uses an explicit
+/// stack so deeply nested source JSON cannot consume the Rust call stack. The
+/// supplied limits stop traversal before an oversized collection is expanded.
+fn json_shape(value: &Value, max_entries: usize, max_bytes: usize) -> Result<(usize, usize)> {
+    let mut bytes = 0usize;
+    let mut entries = 0usize;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Null => checked_shape_bytes(&mut bytes, 4, max_bytes)?,
+            Value::Bool(value) => {
+                checked_shape_bytes(&mut bytes, if *value { 4 } else { 5 }, max_bytes)?;
+            }
+            Value::Number(value) => {
+                checked_shape_bytes(&mut bytes, value.to_string().len(), max_bytes)?;
+            }
+            Value::String(value) => {
+                checked_shape_bytes(&mut bytes, json_string_len(value)?, max_bytes)?;
+            }
+            Value::Array(values) => {
+                checked_shape_bytes(&mut bytes, 2, max_bytes)?;
+                let next_entries = entries
+                    .checked_add(values.len())
+                    .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries))?;
+                if next_entries > max_entries {
+                    return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries));
+                }
+                entries = next_entries;
+                checked_shape_bytes(&mut bytes, values.len().saturating_sub(1), max_bytes)?;
+                pending.extend(values.iter());
+            }
+            Value::Object(values) => {
+                checked_shape_bytes(&mut bytes, 2, max_bytes)?;
+                let next_entries = entries
+                    .checked_add(values.len())
+                    .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries))?;
+                if next_entries > max_entries {
+                    return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries));
+                }
+                entries = next_entries;
+                checked_shape_bytes(&mut bytes, values.len().saturating_sub(1), max_bytes)?;
+                for (key, value) in values {
+                    checked_shape_bytes(&mut bytes, json_string_len(key)?, max_bytes)?;
+                    checked_shape_bytes(&mut bytes, 1, max_bytes)?;
+                    pending.push(value);
+                }
+            }
+        }
+    }
+    Ok((bytes, entries))
+}
+
+fn checked_shape_bytes(bytes: &mut usize, added: usize, limit: usize) -> Result<()> {
+    *bytes = bytes
+        .checked_add(added)
+        .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, limit))?;
+    if *bytes > limit {
+        return Err(resource_limit(IMPORT_MODEL_BYTES_RESOURCE, limit));
+    }
+    Ok(())
+}
+
+fn json_string_len(value: &str) -> Result<usize> {
+    let mut length = 2usize;
+    for byte in value.bytes() {
+        let added = match byte {
+            b'"' | b'\\' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        length = length
+            .checked_add(added)
+            .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, usize::MAX))?;
+    }
+    Ok(length)
+}
+
 /// One recorded parameter: its name, its parsed distribution document (the
 /// stringified `distribution` field), and Optuna's float internal value.
 #[derive(Debug)]
@@ -327,7 +1100,7 @@ struct PendingParam {
     internal: Option<f64>,
 }
 
-/// A completely validated trial ready for lifecycle reconstruction.
+/// A completely validated trial ready for atomic batch publication.
 #[derive(Debug)]
 struct StagedTrial {
     study: usize,
@@ -347,11 +1120,6 @@ enum StagedOutcome {
     Unfinished,
 }
 
-/// The short-lived worker identity used by an import lease.
-const IMPORT_WORKER: WorkerId = WorkerId::new(0);
-/// Imports do not execute an objective; zero is a deterministic valid stamp.
-const IMPORT_HEARTBEAT_MILLIS: u64 = 0;
-
 /// A malformed source is a hard import error, never a semantic skip.
 fn malformed(reason: impl Into<String>) -> Error {
     Error::Storage(format!("malformed Optuna journal: {}", reason.into()))
@@ -365,134 +1133,157 @@ fn incompatible(param: impl Into<String>, reason: impl Into<String>) -> Error {
     }
 }
 
-/// Folds the op stream into the study/trial model.
+/// Folds one decoded operation into the pending study/trial model.
 #[allow(
     clippy::too_many_lines,
     reason = "the parser performs one ordered pass over dependent Optuna journal records"
 )]
-fn build_model(
-    ops: &[Value],
-    studies: &mut Vec<PendingStudy>,
-    trials: &mut Vec<PendingTrial>,
-    report: &mut ImportReport,
-) -> Result<()> {
-    for op in ops {
-        match op.get("op_code").and_then(Value::as_i64) {
-            Some(OP_CREATE_STUDY) => {
-                let name = op
-                    .get("study_name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| malformed("CREATE_STUDY has no string study_name"))?
-                    .to_owned();
-                let directions = parse_directions(op.get("directions"))?;
-                studies.push(PendingStudy {
-                    name,
-                    directions,
-                    user_attrs: Vec::new(),
-                    deleted: false,
-                });
-            }
-            Some(OP_DELETE_STUDY) => {
-                let index = study_index(op)
-                    .ok_or_else(|| malformed("DELETE_STUDY has no valid study_id"))?;
-                let study = studies
-                    .get_mut(index)
-                    .ok_or_else(|| malformed("DELETE_STUDY references an unknown study_id"))?;
-                study.deleted = true;
-                report.incompatible(&format!("study {index}"), "deleted study is not imported");
-            }
-            Some(OP_SET_STUDY_USER_ATTR) => {
-                let index = study_index(op)
-                    .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no valid study_id"))?;
-                let study = studies.get_mut(index).ok_or_else(|| {
-                    malformed("SET_STUDY_USER_ATTR references an unknown study_id")
-                })?;
-                let attrs = op
-                    .get("user_attr")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no object user_attr"))?;
-                for (key, value) in attrs {
-                    study.user_attrs.push((key.clone(), value.clone()));
-                }
-            }
-            Some(OP_SET_STUDY_SYSTEM_ATTR) => {
-                let index = study_index(op)
-                    .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no valid study_id"))?;
-                if studies.get(index).is_none() {
-                    return Err(malformed(
-                        "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
-                    ));
-                }
-                op.get("system_attr")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no object system_attr"))?;
-                report.incompatible(
-                    "study system attr",
-                    "Optuna sampler state has no atune representation",
-                );
-            }
-            Some(OP_CREATE_TRIAL) => {
-                let study = study_index(op)
-                    .ok_or_else(|| malformed("CREATE_TRIAL has no valid study_id"))?;
-                let mut trial = PendingTrial::new(study);
-                if is_template_form(op) {
-                    populate_template(&mut trial, op, report)?;
-                }
-                trials.push(trial);
-            }
-            Some(OP_SET_TRIAL_PARAM) => {
-                let trial = trial_of(op, trials)
-                    .ok_or_else(|| malformed("SET_TRIAL_PARAM references an unknown trial_id"))?;
-                trial.params.push(param_from_op(op)?);
-            }
-            Some(OP_SET_TRIAL_STATE_VALUES) => {
-                let trial = trial_of(op, trials).ok_or_else(|| {
-                    malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
-                })?;
-                trial.state = Some(
-                    op.get("state")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| malformed("SET_TRIAL_STATE_VALUES has no integer state"))?,
-                );
-                trial.objective = parse_optional_values(op.get("values"))?;
-            }
-            Some(OP_SET_TRIAL_INTERMEDIATE_VALUE) => apply_intermediate_op(op, trials)?,
-            Some(OP_SET_TRIAL_USER_ATTR) => {
-                let trial = trial_of(op, trials).ok_or_else(|| {
-                    malformed("SET_TRIAL_USER_ATTR references an unknown trial_id")
-                })?;
-                let attrs = op
-                    .get("user_attr")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR has no object user_attr"))?;
-                for (key, value) in attrs {
-                    trial.user_attrs.push((key.clone(), value.clone()));
-                }
-            }
-            Some(OP_SET_TRIAL_SYSTEM_ATTR) => {
-                let _trial = trial_of(op, trials).ok_or_else(|| {
-                    malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id")
-                })?;
-                op.get("system_attr")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR has no object system_attr"))?;
-                report.incompatible(
-                    "trial system attr",
-                    "Optuna sampler state has no atune representation",
-                );
-            }
-            Some(other) => report.incompatible(
-                &format!("op code {other}"),
-                "Optuna operation is not represented by atune",
-            ),
-            None => return Err(malformed("operation has no integer op_code")),
+fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportReport) -> Result<()> {
+    match op.get("op_code").and_then(Value::as_i64) {
+        Some(OP_CREATE_STUDY) => {
+            let name = op
+                .get("study_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| malformed("CREATE_STUDY has no string study_name"))?
+                .to_owned();
+            let directions = parse_directions(op.get("directions"), &mut model.admission)?;
+            model.admission.admit_entries(1)?;
+            model.admission.admit_bytes(name.len())?;
+            model.studies.push(PendingStudy {
+                name,
+                directions,
+                user_attrs: Vec::new(),
+                deleted: false,
+            });
         }
+        Some(OP_DELETE_STUDY) => {
+            let index =
+                study_index(op).ok_or_else(|| malformed("DELETE_STUDY has no valid study_id"))?;
+            let study = model
+                .studies
+                .get_mut(index)
+                .ok_or_else(|| malformed("DELETE_STUDY references an unknown study_id"))?;
+            study.deleted = true;
+            report.incompatible(&format!("study {index}"), "deleted study is not imported");
+        }
+        Some(OP_SET_STUDY_USER_ATTR) => {
+            let index = study_index(op)
+                .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no valid study_id"))?;
+            let study = model
+                .studies
+                .get_mut(index)
+                .ok_or_else(|| malformed("SET_STUDY_USER_ATTR references an unknown study_id"))?;
+            let attrs = op
+                .get("user_attr")
+                .and_then(Value::as_object)
+                .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no object user_attr"))?;
+            for (key, value) in attrs {
+                model.admission.admit_entries(1)?;
+                model.admission.admit_bytes(key.len())?;
+                model.admission.admit_json(value)?;
+                study.user_attrs.push((key.clone(), value.clone()));
+            }
+        }
+        Some(OP_SET_STUDY_SYSTEM_ATTR) => {
+            let index = study_index(op)
+                .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no valid study_id"))?;
+            if model.studies.get(index).is_none() {
+                return Err(malformed(
+                    "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
+                ));
+            }
+            op.get("system_attr")
+                .and_then(Value::as_object)
+                .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no object system_attr"))?;
+            report.incompatible(
+                "study system attr",
+                "Optuna sampler state has no atune representation",
+            );
+        }
+        Some(OP_CREATE_TRIAL) => {
+            let study =
+                study_index(op).ok_or_else(|| malformed("CREATE_TRIAL has no valid study_id"))?;
+            model.admission.admit_entries(1)?;
+            let mut trial = PendingTrial::new(study);
+            if is_template_form(op) {
+                populate_template(&mut trial, op, report, &mut model.admission)?;
+            }
+            model.trials.push(trial);
+        }
+        Some(OP_SET_TRIAL_PARAM) => {
+            let trial_id = trial_index(op)
+                .ok_or_else(|| malformed("SET_TRIAL_PARAM references an unknown trial_id"))?;
+            let param = param_from_op(op, &mut model.admission)?;
+            model.admission.admit_entries(1)?;
+            let trial = model
+                .trials
+                .get_mut(trial_id)
+                .ok_or_else(|| malformed("SET_TRIAL_PARAM references an unknown trial_id"))?;
+            trial.params.push(param);
+        }
+        Some(OP_SET_TRIAL_STATE_VALUES) => {
+            let trial_id = trial_index(op).ok_or_else(|| {
+                malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
+            })?;
+            let state = op
+                .get("state")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| malformed("SET_TRIAL_STATE_VALUES has no integer state"))?;
+            let objective = parse_optional_values(op.get("values"), &mut model.admission)?;
+            let trial = model.trials.get_mut(trial_id).ok_or_else(|| {
+                malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
+            })?;
+            trial.state = Some(state);
+            trial.objective = objective;
+        }
+        Some(OP_SET_TRIAL_INTERMEDIATE_VALUE) => {
+            apply_intermediate_op(op, &mut model.trials, &mut model.admission)?;
+        }
+        Some(OP_SET_TRIAL_USER_ATTR) => {
+            let trial_id = trial_index(op)
+                .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR references an unknown trial_id"))?;
+            let trial = model
+                .trials
+                .get_mut(trial_id)
+                .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR references an unknown trial_id"))?;
+            let attrs = op
+                .get("user_attr")
+                .and_then(Value::as_object)
+                .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR has no object user_attr"))?;
+            for (key, value) in attrs {
+                model.admission.admit_entries(1)?;
+                model.admission.admit_bytes(key.len())?;
+                model.admission.admit_json(value)?;
+                trial.user_attrs.push((key.clone(), value.clone()));
+            }
+        }
+        Some(OP_SET_TRIAL_SYSTEM_ATTR) => {
+            let trial_id = trial_index(op)
+                .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id"))?;
+            if model.trials.get(trial_id).is_none() {
+                return Err(malformed(
+                    "SET_TRIAL_SYSTEM_ATTR references an unknown trial_id",
+                ));
+            }
+            op.get("system_attr")
+                .and_then(Value::as_object)
+                .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR has no object system_attr"))?;
+            report.incompatible(
+                "trial system attr",
+                "Optuna sampler state has no atune representation",
+            );
+        }
+        Some(other) => report.incompatible(
+            &format!("op code {other}"),
+            "Optuna operation is not represented by atune",
+        ),
+        None => return Err(malformed("operation has no integer op_code")),
     }
     Ok(())
 }
 
 /// Builds a [`PendingParam`] from a `SET_TRIAL_PARAM` op's fields.
-fn param_from_op(op: &Value) -> Result<PendingParam> {
+fn param_from_op(op: &Value, admission: &mut ModelAdmission) -> Result<PendingParam> {
     let name = op
         .get("param_name")
         .and_then(Value::as_str)
@@ -502,15 +1293,27 @@ fn param_from_op(op: &Value) -> Result<PendingParam> {
         .get("distribution")
         .and_then(Value::as_str)
         .ok_or_else(|| malformed(format!("param `{name}` has no distribution string")))?;
-    let distribution = parse_distribution_doc(distribution_text).ok_or_else(|| {
+    let distribution = parse_distribution_doc(
+        distribution_text,
+        admission
+            .max_json_bytes
+            .saturating_sub(admission.json_bytes),
+        admission.max_entries.saturating_sub(admission.entries),
+    )?
+    .ok_or_else(|| {
         malformed(format!(
             "param `{name}` has an invalid distribution document"
         ))
     })?;
+    admission.admit_json(&distribution)?;
     let internal = op
         .get("param_value_internal")
         .and_then(tolerant_f64)
         .ok_or_else(|| malformed(format!("param `{name}` has no numeric internal value")))?;
+    admission.admit_bytes(name.len())?;
+    if let Some(internal) = op.get("param_value_internal") {
+        admission.admit_json(internal)?;
+    }
     Ok(PendingParam {
         name: name.to_owned(),
         distribution: Some(distribution),
@@ -519,9 +1322,18 @@ fn param_from_op(op: &Value) -> Result<PendingParam> {
 }
 
 /// Applies a `SET_TRIAL_INTERMEDIATE_VALUE` op and rejects malformed fields.
-fn apply_intermediate_op(op: &Value, trials: &mut [PendingTrial]) -> Result<()> {
-    let trial = trial_of(op, trials)
+fn apply_intermediate_op(
+    op: &Value,
+    trials: &mut [PendingTrial],
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    let trial_id = trial_index(op)
         .ok_or_else(|| malformed("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id"))?;
+    if trials.get(trial_id).is_none() {
+        return Err(malformed(
+            "SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id",
+        ));
+    }
     let step = op
         .get("step")
         .and_then(Value::as_u64)
@@ -530,15 +1342,27 @@ fn apply_intermediate_op(op: &Value, trials: &mut [PendingTrial]) -> Result<()> 
         .get("intermediate_value")
         .and_then(tolerant_f64)
         .ok_or_else(|| malformed("intermediate value is not numeric"))?;
-    trial.intermediates.insert(step, value);
+    let replaces = trials[trial_id].intermediates.contains_key(&step);
+    if !replaces {
+        admission.admit_entries(1)?;
+        if let Some(value) = op.get("intermediate_value") {
+            admission.admit_json(value)?;
+        }
+    }
+    trials[trial_id].intermediates.insert(step, value);
     Ok(())
 }
 
 /// Fills a template-form `CREATE_TRIAL` (the whole trial in one op).
+#[allow(
+    clippy::too_many_lines,
+    reason = "template conversion validates every retained field before publication"
+)]
 fn populate_template(
     trial: &mut PendingTrial,
     op: &Value,
     report: &mut ImportReport,
+    admission: &mut ModelAdmission,
 ) -> Result<()> {
     trial.state = match op.get("state") {
         None | Some(Value::Null) => None,
@@ -553,12 +1377,13 @@ fn populate_template(
         None | Some(Value::Null) => match op.get("value") {
             None | Some(Value::Null) => None,
             Some(value) => {
+                admission.admit_json(value)?;
                 Some(vec![tolerant_f64(value).ok_or_else(|| {
                     malformed("template trial value is not numeric")
                 })?])
             }
         },
-        Some(values) => parse_optional_values(Some(values))?,
+        Some(values) => parse_optional_values(Some(values), admission)?,
     };
 
     let distributions = op
@@ -574,11 +1399,22 @@ fn populate_template(
             .get(name)
             .and_then(Value::as_str)
             .ok_or_else(|| malformed(format!("template param `{name}` has no distribution")))?;
-        let distribution = parse_distribution_doc(distribution_text).ok_or_else(|| {
+        let distribution = parse_distribution_doc(
+            distribution_text,
+            admission
+                .max_json_bytes
+                .saturating_sub(admission.json_bytes),
+            admission.max_entries.saturating_sub(admission.entries),
+        )?
+        .ok_or_else(|| {
             malformed(format!(
                 "template param `{name}` has an invalid distribution document"
             ))
         })?;
+        admission.admit_entries(1)?;
+        admission.admit_bytes(name.len())?;
+        admission.admit_json(&distribution)?;
+        admission.admit_json(internal)?;
         trial.params.push(PendingParam {
             name: name.clone(),
             distribution: Some(distribution),
@@ -600,6 +1436,9 @@ fn populate_template(
             .as_object()
             .ok_or_else(|| malformed("template intermediate_values is not an object"))?;
         for (step, value) in intermediates {
+            admission.admit_entries(1)?;
+            admission.admit_bytes(step.len())?;
+            admission.admit_json(value)?;
             let step = step
                 .parse::<u64>()
                 .map_err(|_| malformed("template intermediate step is not an unsigned integer"))?;
@@ -612,11 +1451,12 @@ fn populate_template(
         let attrs = attrs
             .as_object()
             .ok_or_else(|| malformed("template user_attrs is not an object"))?;
-        trial.user_attrs.extend(
-            attrs
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        for (key, value) in attrs {
+            admission.admit_entries(1)?;
+            admission.admit_bytes(key.len())?;
+            admission.admit_json(value)?;
+            trial.user_attrs.push((key.clone(), value.clone()));
+        }
     }
     if let Some(system) = op.get("system_attrs") {
         let system = system
@@ -642,37 +1482,44 @@ fn study_index(op: &Value) -> Option<usize> {
     usize::try_from(op.get("study_id").and_then(Value::as_i64)?).ok()
 }
 
-/// The `PendingTrial` an op's `trial_id` refers to (the global, 0-based id).
-fn trial_of<'a>(op: &Value, trials: &'a mut [PendingTrial]) -> Option<&'a mut PendingTrial> {
+/// The global, 0-based trial index an op's `trial_id` refers to.
+fn trial_index(op: &Value) -> Option<usize> {
     let id = usize::try_from(op.get("trial_id").and_then(Value::as_i64)?).ok()?;
-    trials.get_mut(id)
+    Some(id)
 }
 
 /// Maps Optuna's `directions` array to atune directions (1 → Minimize,
 /// 2 → Maximize). Missing, empty, or unknown direction data is malformed
 /// source input rather than a silent default.
-fn parse_directions(value: Option<&Value>) -> Result<Vec<Direction>> {
+fn parse_directions(
+    value: Option<&Value>,
+    admission: &mut ModelAdmission,
+) -> Result<Vec<Direction>> {
     let array = value
         .and_then(Value::as_array)
         .ok_or_else(|| malformed("study has no directions array"))?;
     if array.is_empty() {
         return Err(malformed("study has an empty directions array"));
     }
-    array
-        .iter()
-        .map(|entry| match entry.as_i64() {
-            Some(2) => Ok(Direction::Maximize),
-            Some(1) => Ok(Direction::Minimize),
-            Some(other) => Err(incompatible(
-                "study direction",
-                format!("unknown Optuna direction code {other}"),
-            )),
-            None => Err(malformed("study direction is not an integer")),
-        })
-        .collect()
+    admission.admit_json_array(array)?;
+    let mut directions = Vec::with_capacity(array.len());
+    for entry in array {
+        directions.push(match entry.as_i64() {
+            Some(2) => Direction::Maximize,
+            Some(1) => Direction::Minimize,
+            Some(other) => {
+                return Err(incompatible(
+                    "study direction",
+                    format!("unknown Optuna direction code {other}"),
+                ));
+            }
+            None => return Err(malformed("study direction is not an integer")),
+        });
+    }
+    Ok(directions)
 }
 
-// -------------------------------------------------------------- reconstruction
+// -------------------------------------------------------- batch reconstruction
 
 /// Validates every source trial and converts it into lifecycle-ready values.
 ///
@@ -687,11 +1534,12 @@ fn stage_trials(
     studies: &[PendingStudy],
     trials: &[PendingTrial],
     report: &mut ImportReport,
+    max_model_entries: usize,
 ) -> Result<Vec<StagedTrial>> {
     let mut staged = Vec::with_capacity(trials.len());
     let mut constraint_widths = Vec::with_capacity(trials.len());
     for (ordinal, trial) in trials.iter().enumerate() {
-        match stage_trial(studies, ordinal, trial, report) {
+        match stage_trial(studies, ordinal, trial, report, max_model_entries) {
             Ok(trial) => {
                 if let Some(constraints) = &trial.constraints {
                     constraint_widths.push((trial.study, constraints.len()));
@@ -704,7 +1552,7 @@ fn stage_trials(
                 // incompatible source row still participates in the
                 // study-wide constraint schema check.
                 if studies.get(trial.study).is_some_and(|study| !study.deleted)
-                    && let Some(width) = source_constraint_width(trial)?
+                    && let Some(width) = source_constraint_width(trial, max_model_entries)?
                 {
                     constraint_widths.push((trial.study, width));
                 }
@@ -756,11 +1604,15 @@ fn validate_constraint_widths(
 /// incompatibility, so this second pass only retains the width and does not
 /// change report accounting. Repeating the last-write-wins walk keeps duplicate
 /// source attrs consistent with `trial_metadata`.
-fn source_constraint_width(trial: &PendingTrial) -> Result<Option<usize>> {
+fn source_constraint_width(
+    trial: &PendingTrial,
+    max_model_entries: usize,
+) -> Result<Option<usize>> {
     let mut width = None;
     for (key, value) in &trial.user_attrs {
         if key == "atune:constraints" {
-            width = parse_constraints(value)?.map(|constraints| constraints.len());
+            width =
+                parse_constraints(value, max_model_entries)?.map(|constraints| constraints.len());
         }
     }
     Ok(width)
@@ -776,6 +1628,7 @@ fn stage_trial(
     ordinal: usize,
     trial: &PendingTrial,
     report: &mut ImportReport,
+    max_model_entries: usize,
 ) -> Result<StagedTrial> {
     let study = studies
         .get(trial.study)
@@ -815,7 +1668,7 @@ fn stage_trial(
         }
     }
 
-    let (error_text, constraints, user_attrs) = trial_metadata(trial, report)?;
+    let (error_text, constraints, user_attrs) = trial_metadata(trial, report, max_model_entries)?;
     let outcome = match trial.state {
         Some(STATE_COMPLETE) => {
             let values = trial
@@ -903,54 +1756,101 @@ fn stage_trial(
     })
 }
 
-/// Creates every study and reconstructs every trial into `storage`.
-fn reconstruct(
-    storage: &dyn Storage,
+/// Converts the source-indexed staged model into the compact batch accepted by
+/// the atomic storage capability. Deleted source studies stay out of the
+/// destination, so trial study indices must be remapped before submission.
+fn import_batch(
     studies: &[PendingStudy],
     configs: &[StudyConfig],
     study_attrs: &[UserAttrs],
-    trials: &[StagedTrial],
-    report: &mut ImportReport,
-) -> Result<()> {
-    let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
-        Error::Unsupported("Optuna import requires TrialLifecycleStorage".to_owned())
-    })?;
-    let mut ids: Vec<Option<StudyId>> = Vec::with_capacity(studies.len());
-    for ((study, config), user_attrs) in studies.iter().zip(configs).zip(study_attrs) {
-        if study.deleted {
-            ids.push(None);
-            continue;
-        }
-        let id = storage.create_study(config.clone())?;
-        for (key, value) in user_attrs {
-            storage.set_study_user_attr(id, key, value.clone())?;
-        }
-        ids.push(Some(id));
-        report.studies += 1;
+    staged: Vec<StagedTrial>,
+) -> Result<ImportBatch> {
+    if configs.len() != studies.len() || study_attrs.len() != studies.len() {
+        return Err(Error::Storage(
+            "Optuna import staging produced mismatched study metadata".to_owned(),
+        ));
     }
 
-    for trial in trials {
-        let Some(&Some(study)) = ids.get(trial.study) else {
-            return Err(malformed(format!(
-                "staged trial references an unknown or deleted study {}",
-                trial.study
-            )));
-        };
+    let mut source_to_batch = vec![None; studies.len()];
+    let mut batch_studies = Vec::with_capacity(studies.len());
+    for (source_index, study) in studies.iter().enumerate() {
+        if study.deleted {
+            continue;
+        }
+        let batch_index = batch_studies.len();
+        source_to_batch[source_index] = Some(batch_index);
+        batch_studies.push(ImportStudy {
+            config: configs[source_index].clone(),
+            user_attrs: study_attrs[source_index].clone(),
+        });
+    }
+
+    let mut batch_trials = Vec::with_capacity(staged.len());
+    for trial in staged {
+        let study = source_to_batch
+            .get(trial.study)
+            .and_then(|index| *index)
+            .ok_or_else(|| {
+                malformed(format!(
+                    "staged trial references an unknown or deleted study {}",
+                    trial.study
+                ))
+            })?;
+        batch_trials.push(ImportTrial {
+            study,
+            params: trial.params,
+            intermediates: trial.intermediates,
+            user_attrs: trial.user_attrs,
+            constraints: trial.constraints,
+            outcome: match trial.outcome {
+                StagedOutcome::Complete(values) => BatchOutcome::Complete(values),
+                StagedOutcome::Pruned => BatchOutcome::Pruned,
+                StagedOutcome::Failed(reason) => BatchOutcome::Failed(reason),
+                StagedOutcome::Unfinished => BatchOutcome::Unfinished,
+            },
+        });
+    }
+
+    Ok(ImportBatch {
+        studies: batch_studies,
+        trials: batch_trials,
+    })
+}
+
+/// Applies one backend publication result to the importer report. A malformed
+/// result is rejected rather than silently producing counts that disagree with
+/// the submitted batch.
+fn apply_batch_result(
+    result: ImportBatchResult,
+    batch: &ImportBatch,
+    report: &mut ImportReport,
+) -> Result<()> {
+    if result.study_ids.len() != batch.studies.len() {
+        return Err(Error::Storage(format!(
+            "atomic Optuna import returned {} study ids for {} staged studies",
+            result.study_ids.len(),
+            batch.studies.len()
+        )));
+    }
+    if result.outcomes.len() != batch.trials.len() {
+        return Err(Error::Storage(format!(
+            "atomic Optuna import returned {} trial outcomes for {} staged trials",
+            result.outcomes.len(),
+            batch.trials.len()
+        )));
+    }
+
+    report.studies = result.study_ids.len();
+    for outcome in result.outcomes {
         report.attempted += 1;
-        match reconstruct_trial(lifecycle, study, trial) {
-            Ok(TrialImportOutcome::Committed) => {
-                report.committed += 1;
-                report.trials = report.committed;
-            }
-            Ok(TrialImportOutcome::Incompatible { param, reason }) => {
+        match outcome {
+            ImportTrialOutcome::Committed => report.committed += 1,
+            ImportTrialOutcome::Incompatible { param, reason } => {
                 report.incompatible(&param, &reason);
-            }
-            Err(error) => {
-                report.failed += 1;
-                return Err(error);
             }
         }
     }
+    report.trials = report.committed;
     Ok(())
 }
 
@@ -1088,231 +1988,12 @@ fn parse_aggregate(label: &str) -> Option<Aggregate> {
     }
 }
 
-/// The result of one destination reconstruction attempt.
-enum TrialImportOutcome {
-    Committed,
-    /// The trial was skipped for a reason the report names.
-    ///
-    /// Carries the two parts of an `Error::Incompatible` rather than the error
-    /// itself. The variant then *is* the classification: there is no second
-    /// place — a `was_incompatible` bool, a `matches!` at the boundary — that
-    /// can disagree with it, and the report cannot be handed a variant it has
-    /// no rule for.
-    Incompatible {
-        /// What could not be imported.
-        param: String,
-        /// Why, in the words the report prints.
-        reason: String,
-    },
-}
-
-/// Reconstructs one staged trial through the atomic lifecycle capability.
-fn reconstruct_trial(
-    lifecycle: &dyn TrialLifecycleStorage,
-    study: StudyId,
-    trial: &StagedTrial,
-) -> Result<TrialImportOutcome> {
-    let reservation =
-        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None)) {
-            Ok(ReservationOutcome::Created(reservation)) => reservation,
-            Ok(ReservationOutcome::Exhausted) => {
-                return Err(Error::Conflict(
-                    "unbounded Optuna import reservation was exhausted".to_owned(),
-                ));
-            }
-            Err(Error::Incompatible { param, reason }) => {
-                return Ok(TrialImportOutcome::Incompatible { param, reason });
-            }
-            Err(error) => return Err(error),
-        };
-
-    let claim = ClaimRequest::new(
-        ClaimTarget::Reservation(reservation),
-        IMPORT_WORKER,
-        IMPORT_HEARTBEAT_MILLIS,
-    )
-    .with_params(trial.params.clone());
-    let token = match lifecycle.claim(claim) {
-        Ok(token) => token,
-        Err(error) => return after_reservation_failure(lifecycle, reservation, error),
-    };
-
-    if let Some(values) = &trial.constraints {
-        let Ok(arity) = u32::try_from(values.len()) else {
-            return after_claim_failure(
-                lifecycle,
-                token,
-                Error::OutOfRange {
-                    param: "constraints".to_owned(),
-                    detail: "constraint vector has more than u32::MAX dimensions".to_owned(),
-                },
-            );
-        };
-        let blob = match StateBlob::encode(
-            CONSTRAINT_BLOB_KIND,
-            CONSTRAINT_BLOB_VERSION,
-            &TrialConstraints::new(values.clone()),
-        ) {
-            Ok(blob) => blob,
-            Err(error) => return after_claim_failure(lifecycle, token, error),
-        };
-        let request = FencedMutationRequest::new(
-            token,
-            FencedMutation::PutConstraints {
-                scope: constraint_scope(study, token.trial_id()),
-                blob,
-                arity,
-            },
-        );
-        if let Err(error) = lifecycle.fenced_mutate(request) {
-            return after_claim_failure(lifecycle, token, error);
-        }
-    }
-
-    for (key, value) in &trial.user_attrs {
-        let request = FencedMutationRequest::new(
-            token,
-            FencedMutation::SetUserAttr {
-                key: key.clone(),
-                value: value.clone(),
-            },
-        );
-        if let Err(error) = lifecycle.fenced_mutate(request) {
-            return after_claim_failure(lifecycle, token, error);
-        }
-    }
-
-    for (step, values) in &trial.intermediates {
-        let request = FencedMutationRequest::new(
-            token,
-            FencedMutation::Report {
-                step: *step,
-                values: values.clone(),
-            },
-        );
-        if let Err(error) = lifecycle.fenced_mutate(request) {
-            return after_claim_failure(lifecycle, token, error);
-        }
-    }
-
-    // One match over the outcome, not two. The pair this replaced decided
-    // "pause or finalize" in the first and then re-read the same field in the
-    // second, where the paused case had already returned — so the second match
-    // needed an arm for a value that could not arrive, and said so with a panic.
-    // Returning from inside the arm that handles it leaves nothing to assert.
-    let outcome = match &trial.outcome {
-        StagedOutcome::Unfinished => {
-            let pause = FencedMutationRequest::new(token, FencedMutation::Pause);
-            if let Err(error) = lifecycle.fenced_mutate(pause) {
-                return after_claim_failure(lifecycle, token, error);
-            }
-            return Ok(TrialImportOutcome::Committed);
-        }
-        StagedOutcome::Complete(values) => TerminalOutcome::Complete(values.clone()),
-        StagedOutcome::Pruned => TerminalOutcome::Pruned,
-        StagedOutcome::Failed(reason) => TerminalOutcome::Failed(reason.clone()),
-    };
-    let request = TerminalRequest::new(token, outcome);
-    let key = match lifecycle.terminal_with_intent(request, FinalizationIntent::default()) {
-        Ok(key) => key,
-        Err(error) => return after_claim_failure(lifecycle, token, error),
-    };
-    finish_empty_outbox(lifecycle, key)?;
-    Ok(TrialImportOutcome::Committed)
-}
-
-/// Import has no sampler/scheduler callbacks or external effects. Advance its
-/// empty atomic outbox to `Done` so a later read-only study load does not try to
-/// recover an importer-owned callback against a read-only backend.
-fn finish_empty_outbox(
-    lifecycle: &dyn TrialLifecycleStorage,
-    key: atune_core::storage::OutboxKey,
-) -> Result<()> {
-    for phase in [
-        OutboxPhase::Initial,
-        OutboxPhase::Sampler,
-        OutboxPhase::Scheduler,
-        OutboxPhase::Resume,
-        OutboxPhase::Effects,
-    ] {
-        lifecycle.advance_outbox(OutboxAdvanceRequest::new(key, phase))?;
-    }
-    Ok(())
-}
-
-/// Abandons a reservation after a claim attempt failed. `Ok(false)` is a lost
-/// race and therefore a failure, never a successful skip.
-fn after_reservation_failure(
-    lifecycle: &dyn TrialLifecycleStorage,
-    reservation: atune_core::storage::TrialReservation,
-    error: Error,
-) -> Result<TrialImportOutcome> {
-    let cleanup_result = lifecycle.abandon(AbandonRequest::new(
-        reservation,
-        format!("Optuna import claim failed: {error}"),
-    ));
-    match cleanup_result {
-        Ok(true) => {}
-        Ok(false) => return Err(Error::LostRace),
-        Err(cleanup) => return Err(cleanup_failure(&error, &cleanup)),
-    }
-    classify(error)
-}
-
-/// Converts a post-claim failure into a terminal cleanup, so an injected fault
-/// cannot strand the destination in `Running`. Cleanup itself must succeed.
-///
-/// The built-in fresh-destination path preflights source semantics and the
-/// study-wide constraint schema before creating any destination record, so a
-/// post-claim `Error::Incompatible` is not expected there. An injected or
-/// custom backend can still return one; after successful cleanup it is
-/// classified as a skipped incompatibility, with an explicit `Failed`
-/// tombstone left in the destination.
-fn after_claim_failure(
-    lifecycle: &dyn TrialLifecycleStorage,
-    token: atune_core::storage::TrialOwnerToken,
-    error: Error,
-) -> Result<TrialImportOutcome> {
-    let cleanup = TerminalRequest::new(
-        token,
-        TerminalOutcome::Failed(format!("Optuna import aborted: {error}")),
-    );
-    if let Err(cleanup_error) =
-        lifecycle.terminal_with_intent(cleanup, FinalizationIntent::default())
-    {
-        return Err(cleanup_failure(&error, &cleanup_error));
-    }
-    classify(error)
-}
-
-/// Preserves both the original operation error and a cleanup failure.
-fn cleanup_failure(original: &Error, cleanup: &Error) -> Error {
-    Error::Storage(format!(
-        "Optuna import failed ({original}); cleanup failed ({cleanup})"
-    ))
-}
-
-/// Decides whether a failure is a skip or the end of the import.
-///
-/// Only `Error::Incompatible` becomes a skip; every other error stops the run.
-/// The two cleanup helpers both end here, so the decision is written once and
-/// they cannot drift — which is what the pair of `was_incompatible` booleans it
-/// replaced could do, each classifying an error before its own cleanup and
-/// rebuilding the outcome afterwards.
-fn classify(error: Error) -> Result<TrialImportOutcome> {
-    match error {
-        Error::Incompatible { param, reason } => {
-            Ok(TrialImportOutcome::Incompatible { param, reason })
-        }
-        other => Err(other),
-    }
-}
-
 /// Extracts a trial's `atune:error` and typed constraints, and counts the rest
 /// of its user attrs that atune cannot store as typed incompatibilities.
 fn trial_metadata(
     trial: &PendingTrial,
     report: &mut ImportReport,
+    max_model_entries: usize,
 ) -> Result<(Option<String>, Option<Vec<f64>>, UserAttrs)> {
     let mut error = None;
     let mut constraints = None;
@@ -1328,7 +2009,7 @@ fn trial_metadata(
                 );
             }
             "atune:constraints" => {
-                constraints = parse_constraints(value)?;
+                constraints = parse_constraints(value, max_model_entries)?;
             }
             // Provenance the round trip re-derives; dropped silently.
             "atune:trial_id" | "atune:aggregate" | "atune:exported_by" => {}
@@ -1364,10 +2045,16 @@ fn trial_metadata(
 /// not create a typed state blob. Non-finite values are rejected: atune's
 /// objective API never emits them, and accepting one here would make a
 /// malformed source look feasible after a lossy conversion.
-fn parse_constraints(value: &Value) -> Result<Option<Vec<f64>>> {
+fn parse_constraints(value: &Value, max_model_entries: usize) -> Result<Option<Vec<f64>>> {
     let values = value
         .as_array()
         .ok_or_else(|| malformed("atune:constraints is not an array"))?;
+    if values.len() > max_model_entries {
+        return Err(resource_limit(
+            IMPORT_MODEL_ENTRIES_RESOURCE,
+            max_model_entries,
+        ));
+    }
     let mut constraints = Vec::with_capacity(values.len());
     for value in values {
         let constraint = tolerant_f64(value)
@@ -1553,29 +2240,40 @@ fn tolerant_i64(value: &Value) -> Option<i64> {
 
 /// Parses an optional JSON array of numbers, distinguishing a missing/null
 /// objective from a malformed non-array or non-numeric objective.
-fn parse_optional_values(value: Option<&Value>) -> Result<Option<Vec<f64>>> {
+fn parse_optional_values(
+    value: Option<&Value>,
+    admission: &mut ModelAdmission,
+) -> Result<Option<Vec<f64>>> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(value) => {
             let values = value
                 .as_array()
                 .ok_or_else(|| malformed("objective values are not an array"))?;
-            let values = values
-                .iter()
-                .map(|value| {
+            admission.admit_json_array(values)?;
+            let mut parsed = Vec::with_capacity(values.len());
+            for value in values {
+                parsed.push(
                     tolerant_f64(value)
-                        .ok_or_else(|| malformed("objective values contain a non-number"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Some(values))
+                        .ok_or_else(|| malformed("objective values contain a non-number"))?,
+                );
+            }
+            Ok(Some(parsed))
         }
     }
 }
 
-/// Parses a stringified distribution document (the `distribution` field), itself
-/// sanitized for non-finite tokens for robustness.
-fn parse_distribution_doc(text: &str) -> Option<Value> {
-    serde_json::from_str(&sanitize_non_finite(text)).ok()
+/// Parses a stringified distribution document (the `distribution` field),
+/// itself sanitized for non-finite tokens for robustness. The replacement is
+/// bounded before the sanitizer can allocate an expanded copy.
+fn parse_distribution_doc(
+    text: &str,
+    max_bytes: usize,
+    max_entries: usize,
+) -> Result<Option<Value>> {
+    let sanitized = sanitize_non_finite_limited(text, max_bytes)?;
+    preflight_json_entries(sanitized.as_ref(), max_entries)?;
+    Ok(serde_json::from_str(&sanitized).ok())
 }
 
 /// Converts an Optuna integer internal value without clamping malformed data.
@@ -1624,7 +2322,7 @@ fn sanitize_non_finite(line: &str) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     }
     let bytes = line.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_string = false;
     let mut escaped = false;
@@ -1662,6 +2360,56 @@ fn sanitize_non_finite(line: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| line.to_owned()))
 }
 
+/// Sanitizes one already bounded line without first allocating an unchecked
+/// replacement buffer. Non-finite replacements count toward the line budget,
+/// because they expand the JSON document before decoding.
+fn sanitize_non_finite_limited(line: &str, limit: usize) -> Result<Cow<'_, str>> {
+    let length = sanitized_non_finite_len(line)?;
+    if length > limit {
+        return Err(resource_limit(IMPORT_LINE_BYTES_RESOURCE, limit));
+    }
+    Ok(sanitize_non_finite(line))
+}
+
+/// Computes the sanitized byte length while preserving the sanitizer's
+/// string-aware token matching rules.
+fn sanitized_non_finite_len(line: &str) -> Result<usize> {
+    let bytes = line.as_bytes();
+    let mut length = bytes.len();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if let Some((token_len, sentinel)) = match_non_finite(&bytes[i..]) {
+            length = length
+                .checked_sub(token_len)
+                .and_then(|length| length.checked_add(sentinel.len()))
+                .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, usize::MAX))?;
+            i += token_len;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(length)
+}
+
 /// If `rest` begins with a bare non-finite token, the token's byte length and
 /// the quoted sentinel that replaces it.
 fn match_non_finite(rest: &[u8]) -> Option<(usize, &'static str)> {
@@ -1684,20 +2432,27 @@ fn match_non_finite(rest: &[u8]) -> Option<(usize, &'static str)> {
     reason = "tests may panic and compare exact constants"
 )]
 mod tests {
-    use super::{import_journal, sanitize_non_finite};
+    use super::{
+        DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES,
+        DEFAULT_IMPORT_MAX_OPERATIONS, DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions,
+        JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError, import_journal,
+        import_journal_with_options, sanitize_non_finite,
+    };
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId};
     use atune_core::objective::{Outcome, TrialCtx};
     use atune_core::space::{Distribution, ParamValue};
     use atune_core::storage::{
-        AbandonRequest, ClaimRequest, Cursor as StorageCursor, FailStaleRequest, FencedMutation,
-        FencedMutationRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxKey,
-        OutboxPhase, ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope,
-        StateBlob, Storage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+        AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor as StorageCursor,
+        FailStaleRequest, FencedMutation, FencedMutationRequest, ImportBatch, ImportBatchResult,
+        ImportOutcome as BatchOutcome, ImportStudy, ImportTrial, ImportTrialOutcome,
+        LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase, ParamWrite,
+        RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage,
+        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, apply_import_batch,
     };
     use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
     use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
-    use std::io::Cursor;
+    use std::io::{self, BufRead, Cursor, Read};
     use std::sync::{Arc, Mutex};
 
     /// Imports a journal string into a fresh `MemStorage`, returning it plus the
@@ -1706,6 +2461,314 @@ mod tests {
         let storage = MemStorage::new();
         let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
         (storage, report)
+    }
+
+    fn bounded_options(
+        source_bytes: usize,
+        line_bytes: usize,
+        operations: usize,
+        model_entries: usize,
+    ) -> ImportOptions {
+        ImportOptions::new()
+            .max_source_bytes(source_bytes)
+            .max_line_bytes(line_bytes)
+            .max_operations(operations)
+            .max_model_entries(model_entries)
+    }
+
+    fn nested_arrays(depth: usize) -> String {
+        format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    fn interpreter_batch(trials: Vec<ImportTrial>) -> ImportBatch {
+        ImportBatch {
+            studies: vec![ImportStudy {
+                config: StudyConfig::new("interpreter-cleanup"),
+                user_attrs: atune_core::UserAttrs::new(),
+            }],
+            trials,
+        }
+    }
+
+    fn interpreter_trial(
+        params: Vec<ParamWrite>,
+        intermediates: Vec<(u64, Vec<f64>)>,
+        constraints: Option<Vec<f64>>,
+        outcome: BatchOutcome,
+    ) -> ImportTrial {
+        ImportTrial {
+            study: 0,
+            params,
+            intermediates,
+            user_attrs: atune_core::UserAttrs::new(),
+            constraints,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn import_defaults_are_finite_and_documented() {
+        let options = ImportOptions::default();
+        assert_eq!(DEFAULT_IMPORT_MAX_SOURCE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(DEFAULT_IMPORT_MAX_LINE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(DEFAULT_IMPORT_MAX_OPERATIONS, 1_048_576);
+        assert_eq!(DEFAULT_IMPORT_MAX_MODEL_ENTRIES, 1_048_576);
+        assert!(options.validate().is_ok());
+        assert!(ImportOptions::new().max_source_bytes(0).validate().is_err());
+        assert!(
+            ImportOptions::new()
+                .max_line_bytes(usize::MAX)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exact_line_and_source_boundaries_import() {
+        let line = r#"{"op_code":0,"study_name":"exact","directions":[1]}"#;
+        let text = format!("{line}\n");
+        let storage = MemStorage::new();
+        let report = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line.len(), 1, 8),
+        )
+        .unwrap();
+        assert_eq!(report.studies, 1);
+        assert_eq!(storage.study_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn over_line_and_source_are_typed_limits_before_destination_mutation() {
+        let line = r#"{"op_code":0,"study_name":"over","directions":[1]}"#;
+        let text = format!("{line}\n");
+        let storage = MemStorage::new();
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line.len() - 1, 1, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+        assert_eq!(storage.study_count().unwrap(), 0);
+
+        let extra = format!("{line}\n\n");
+        let error = import_journal_with_options(
+            Cursor::new(extra.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line.len(), 2, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn operation_and_model_entry_limits_reject_many_small_records() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"many","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":0,"study_name":"second","directions":[1]}"#,
+            "\n",
+        );
+        let storage = MemStorage::new();
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), 256, 1, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+        assert_eq!(storage.study_count().unwrap(), 0);
+
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), 256, 2, 2),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn ignored_json_entries_are_admitted_before_value_decode() {
+        let ignored = (0..32)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            r#"{{"op_code":0,"study_name":"preflight","directions":[1],"ignored":[{ignored}]}}"#
+        );
+        let text = format!("{line}\n");
+        let storage = MemStorage::new();
+
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line.len(), 1, 8),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn nested_distribution_entries_are_admitted_before_value_decode() {
+        let ignored = (0..64)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let distribution = format!(
+            r#"{{"name":"FloatDistribution","attributes":{{"low":0.0,"high":2.0,"log":false,"step":null,"ignored":[{ignored}]}}}}"#
+        );
+        let text = complete_template_journal(&distribution, "1.0");
+        let line_bytes = text.lines().map(str::len).max().unwrap();
+        let storage = MemStorage::new();
+
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line_bytes, 2, 64),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn lexical_depth_matches_the_current_serde_json_boundary() {
+        let accepted = nested_arrays(JSON_MAX_FRAMES);
+        assert!(serde_json::from_str::<serde_json::Value>(&accepted).is_ok());
+        assert!(
+            JsonEntryScanner::new(accepted.as_bytes(), JSON_MAX_FRAMES + 16)
+                .scan()
+                .is_ok()
+        );
+
+        for depth in [JSON_MAX_FRAMES + 1, JSON_MAX_FRAMES + 2] {
+            let rejected = nested_arrays(depth);
+            assert!(matches!(
+                JsonEntryScanner::new(rejected.as_bytes(), JSON_MAX_FRAMES + 16).scan(),
+                Err(JsonScanError::Malformed)
+            ));
+            let error = serde_json::from_str::<serde_json::Value>(&rejected).unwrap_err();
+            assert!(error.to_string().contains("recursion limit exceeded"));
+        }
+    }
+
+    #[test]
+    fn deep_json_uses_serde_recursion_error_without_growing_admission_stack() {
+        let depth = JSON_MAX_FRAMES + 2;
+        let nested = nested_arrays(depth);
+        let line =
+            format!(r#"{{"op_code":0,"study_name":"deep","directions":[1],"ignored":{nested}}}"#);
+        let text = format!("{line}\n");
+        let storage = MemStorage::new();
+
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line.len(), 1, depth + 16),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("recursion")));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn invalid_json_and_utf8_are_source_errors_before_destination_mutation() {
+        let storage = MemStorage::new();
+        let error = import_journal_with_options(
+            Cursor::new(br#"{"op_code":0,"study_name":"bad"}"#),
+            &storage,
+            bounded_options(128, 128, 4, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Storage(_)));
+        assert_eq!(storage.study_count().unwrap(), 0);
+
+        let invalid_utf8 = b"{\xff}\n";
+        let error = import_journal_with_options(
+            Cursor::new(invalid_utf8.as_slice()),
+            &storage,
+            bounded_options(128, 128, 4, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("UTF-8")));
+        assert_eq!(storage.study_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn explicit_larger_finite_limits_accept_a_larger_line() {
+        let line = format!(
+            r#"{{"op_code":0,"study_name":"{}","directions":[1]}}"#,
+            "x".repeat(96),
+        );
+        let text = format!("{line}\n");
+        let storage = MemStorage::new();
+        let error = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), 32, 1, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::ResourceLimit { .. }));
+
+        let report = import_journal_with_options(
+            Cursor::new(text.as_bytes()),
+            &storage,
+            bounded_options(text.len(), line.len(), 1, 8),
+        )
+        .unwrap();
+        assert_eq!(report.studies, 1);
+    }
+
+    struct ErrorAfterBytes {
+        bytes: Vec<u8>,
+        position: usize,
+    }
+
+    impl Read for ErrorAfterBytes {
+        fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+            if self.position == self.bytes.len() {
+                return Err(io::Error::other("injected source read failure"));
+            }
+            let count = target.len().min(self.bytes.len() - self.position);
+            target[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    impl BufRead for ErrorAfterBytes {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.position == self.bytes.len() {
+                return Err(io::Error::other("injected source read failure"));
+            }
+            Ok(&self.bytes[self.position..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.position = self.position.saturating_add(amount).min(self.bytes.len());
+        }
+    }
+
+    #[test]
+    fn source_read_failure_leaves_destination_unchanged() {
+        let line = br#"{"op_code":0,"study_name":"read-error","directions":[1]}"#;
+        let reader = ErrorAfterBytes {
+            bytes: [line.as_slice(), b"\n"].concat(),
+            position: 0,
+        };
+        let storage = MemStorage::new();
+        let error = import_journal_with_options(reader, &storage, bounded_options(256, 256, 4, 8))
+            .unwrap_err();
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("injected source")));
+        assert_eq!(storage.study_count().unwrap(), 0);
     }
 
     #[test]
@@ -2145,13 +3208,18 @@ mod tests {
         point: FaultPoint,
         fired: bool,
         raw_trial_calls: usize,
+        atomic_calls: usize,
+        study_create_calls: usize,
     }
 
-    /// A lifecycle-capable `MemStorage` whose one-shot failures exercise the
-    /// importer cleanup boundary without changing production backends.
+    /// A `MemStorage` wrapper used to exercise capability selection and batch
+    /// publication without changing production backends.
     struct FaultStorage {
         inner: Arc<MemStorage>,
         lifecycle: FaultLifecycle,
+        atomic: bool,
+        late_failure: bool,
+        study_failure: Option<usize>,
     }
 
     struct FaultLifecycle {
@@ -2161,16 +3229,37 @@ mod tests {
 
     impl FaultStorage {
         fn new(point: FaultPoint) -> Self {
+            Self::with_atomic(point, false)
+        }
+
+        fn with_atomic(point: FaultPoint, atomic: bool) -> Self {
             let inner = Arc::new(MemStorage::new());
             let state = Arc::new(Mutex::new(FaultState {
                 point,
                 fired: false,
                 raw_trial_calls: 0,
+                atomic_calls: 0,
+                study_create_calls: 0,
             }));
             Self {
                 inner: Arc::clone(&inner),
                 lifecycle: FaultLifecycle { inner, state },
+                atomic,
+                late_failure: false,
+                study_failure: None,
             }
+        }
+
+        fn with_late_failure(point: FaultPoint) -> Self {
+            let mut storage = Self::with_atomic(point, true);
+            storage.late_failure = true;
+            storage
+        }
+
+        fn with_study_failure(fail_at: usize) -> Self {
+            let mut storage = Self::with_atomic(FaultPoint::Terminal, true);
+            storage.study_failure = Some(fail_at);
+            storage
         }
 
         fn raw_trial_calls(&self) -> usize {
@@ -2179,6 +3268,10 @@ mod tests {
 
         fn mark_raw_trial_call(&self) {
             self.lifecycle.state.lock().unwrap().raw_trial_calls += 1;
+        }
+
+        fn atomic_calls(&self) -> usize {
+            self.lifecycle.state.lock().unwrap().atomic_calls
         }
     }
 
@@ -2200,6 +3293,16 @@ mod tests {
 
     impl Storage for FaultStorage {
         fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            let mut state = self.lifecycle.state.lock().unwrap();
+            let index = state.study_create_calls;
+            state.study_create_calls += 1;
+            let should_fail = self.study_failure == Some(index);
+            drop(state);
+            if should_fail {
+                return Err(Error::Storage(format!(
+                    "injected study creation failure at index {index}"
+                )));
+            }
             self.inner.create_study(cfg)
         }
 
@@ -2256,6 +3359,10 @@ mod tests {
 
         fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
             Some(&self.lifecycle)
+        }
+
+        fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
+            self.atomic.then_some(self)
         }
 
         fn sync(
@@ -2339,6 +3446,35 @@ mod tests {
         }
     }
 
+    impl AtomicImportStorage for FaultStorage {
+        fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
+            self.lifecycle.state.lock().unwrap().atomic_calls += 1;
+            if let Some(fail_at) = self.study_failure {
+                // Forward a failure from an isolated faulting shadow. This
+                // wrapper probe does not prove a real backend rollback.
+                let mut shadow = Self::with_atomic(FaultPoint::Terminal, false);
+                shadow.study_failure = Some(fail_at);
+                return apply_import_batch(&shadow, batch);
+            }
+            if !self.late_failure {
+                return self.inner.import_batch(batch);
+            }
+
+            // Force a backend-only late constraint conflict after the importer
+            // has submitted one complete batch. MemStorage must roll back its
+            // private shadow, including the newly allocated study/trials.
+            let mut late = batch.clone();
+            if late.trials.len() < 2 {
+                return Err(Error::Storage(
+                    "late-failure probe requires two staged trials".to_owned(),
+                ));
+            }
+            late.trials[0].constraints = Some(vec![0.5]);
+            late.trials[1].constraints = Some(vec![0.25, 0.75]);
+            self.inner.import_batch(&late)
+        }
+    }
+
     fn complete_template_journal(distribution: &str, internal: &str) -> String {
         let distribution = serde_json::to_string(distribution).unwrap();
         format!(
@@ -2419,9 +3555,9 @@ mod tests {
     }
 
     #[test]
-    fn fenced_report_fault_aborts_and_cleans_up_the_claim() {
+    fn importer_calls_atomic_capability_once_without_raw_trial_writes() {
         let text = concat!(
-            r#"{"op_code":0,"study_name":"fault-report","directions":[1]}"#,
+            r#"{"op_code":0,"study_name":"atomic-probe","directions":[1]}"#,
             "\n",
             r#"{"op_code":4,"study_id":0}"#,
             "\n",
@@ -2430,24 +3566,105 @@ mod tests {
             r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.0]}"#,
             "\n",
         );
-        let storage = FaultStorage::new(FaultPoint::Report);
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
-        assert!(matches!(error, Error::Storage(_)));
-        assert_eq!(
-            storage.get_trial(TrialId::new(0)).unwrap().state,
-            TrialState::Failed
-        );
+        let storage = FaultStorage::with_atomic(FaultPoint::Report, true);
+        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(storage.atomic_calls(), 1);
         assert_eq!(storage.raw_trial_calls(), 0);
     }
 
     #[test]
-    fn terminal_fault_aborts_and_cleans_up_the_claim() {
+    fn unsupported_storage_is_rejected_before_any_writes() {
         let text = complete_template_journal(
             r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
             "1.0",
         );
         let storage = FaultStorage::new(FaultPoint::Terminal);
         let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported(reason) if reason.contains("AtomicImportStorage"))
+        );
+        assert_eq!(storage.inner.study_count().unwrap(), 0);
+        assert_eq!(storage.inner.trial_count().unwrap(), 0);
+        assert_eq!(storage.raw_trial_calls(), 0);
+    }
+
+    #[test]
+    fn atomic_publication_failure_rolls_back_the_complete_import() {
+        let first = complete_template_journal(
+            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+            "1.0",
+        );
+        let second = complete_template_journal(
+            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
+            "1.5",
+        );
+        let second_trial = second.split_once('\n').unwrap().1;
+        let text = format!("{first}{second_trial}");
+        let storage = FaultStorage::with_late_failure(FaultPoint::Constraints);
+
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(matches!(error, Error::Conflict(_)));
+        assert_eq!(storage.atomic_calls(), 1);
+        assert_eq!(storage.inner.study_count().unwrap(), 0);
+        assert_eq!(storage.inner.trial_count().unwrap(), 0);
+        assert_eq!(storage.raw_trial_calls(), 0);
+    }
+
+    #[test]
+    fn atomic_first_study_failure_forwards_isolated_shadow_error() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"first-failure","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = FaultStorage::with_study_failure(0);
+
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("index 0")));
+        assert_eq!(storage.atomic_calls(), 1);
+        assert_eq!(storage.inner.study_count().unwrap(), 0);
+        assert_eq!(storage.inner.trial_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn atomic_later_study_failure_forwards_isolated_shadow_error() {
+        let text = concat!(
+            r#"{"op_code":0,"study_name":"first","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":0,"study_name":"later-failure","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#,
+            "\n",
+        );
+        let storage = FaultStorage::with_study_failure(1);
+
+        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        assert!(matches!(error, Error::Storage(reason) if reason.contains("index 1")));
+        assert_eq!(storage.atomic_calls(), 1);
+        assert_eq!(storage.inner.study_count().unwrap(), 0);
+        assert_eq!(storage.inner.trial_count().unwrap(), 0);
+    }
+
+    // These tests exercise the doc-hidden core interpreter directly against an
+    // isolated fault backend. They prove per-trial lifecycle cleanup, not the
+    // all-or-none publication boundary proved by the atomic importer tests.
+    #[test]
+    fn interpreter_fenced_report_fault_aborts_and_cleans_up_claim() {
+        let batch = interpreter_batch(vec![interpreter_trial(
+            Vec::new(),
+            vec![(0, vec![0.5])],
+            None,
+            BatchOutcome::Complete(vec![1.0]),
+        )]);
+        let storage = FaultStorage::new(FaultPoint::Report);
+
+        let error = apply_import_batch(&storage, &batch).unwrap_err();
+
         assert!(matches!(error, Error::Storage(_)));
         assert_eq!(
             storage.get_trial(TrialId::new(0)).unwrap().state,
@@ -2457,22 +3674,46 @@ mod tests {
     }
 
     #[test]
-    fn post_claim_incompatibility_leaves_a_failed_tombstone_after_cleanup() {
-        let text = concat!(
-            r#"{"op_code":0,"study_name":"fault-constraints","directions":[1]}"#,
-            "\n",
-            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"values":null,"distributions":{},"params":{},"user_attrs":{"atune:constraints":[0.5]},"system_attrs":{},"intermediate_values":{}}"#,
-            "\n",
-        );
-        let storage = FaultStorage::new(FaultPoint::Constraints);
-        let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    fn interpreter_terminal_fault_aborts_and_cleans_up_claim() {
+        let batch = interpreter_batch(vec![interpreter_trial(
+            vec![(
+                "x".to_owned(),
+                Distribution::float(0.0, 2.0).unwrap(),
+                ParamValue::F64(1.0),
+            )],
+            Vec::new(),
+            None,
+            BatchOutcome::Complete(vec![1.0]),
+        )]);
+        let storage = FaultStorage::new(FaultPoint::Terminal);
 
-        assert_eq!(report.studies, 1);
-        assert_eq!(report.attempted, 1);
-        assert_eq!(report.trials, 0);
-        assert_eq!(report.committed, 0);
-        assert_eq!(report.incompatible, 1);
-        assert_eq!(report.failed, 0);
+        let error = apply_import_batch(&storage, &batch).unwrap_err();
+
+        assert!(matches!(error, Error::Storage(_)));
+        assert_eq!(
+            storage.get_trial(TrialId::new(0)).unwrap().state,
+            TrialState::Failed
+        );
+        assert_eq!(storage.raw_trial_calls(), 0);
+    }
+
+    #[test]
+    fn interpreter_post_claim_incompatibility_leaves_failed_tombstone() {
+        let batch = interpreter_batch(vec![interpreter_trial(
+            Vec::new(),
+            Vec::new(),
+            Some(vec![0.5]),
+            BatchOutcome::Complete(vec![1.0]),
+        )]);
+        let storage = FaultStorage::new(FaultPoint::Constraints);
+
+        let result = apply_import_batch(&storage, &batch).unwrap();
+
+        assert!(matches!(
+            result.outcomes.as_slice(),
+            [ImportTrialOutcome::Incompatible { param, reason }]
+                if param == "constraints" && reason.contains("injected post-claim incompatibility")
+        ));
         let trial = storage.get_trial(TrialId::new(0)).unwrap();
         assert_eq!(trial.state, TrialState::Failed);
         assert!(
@@ -2481,22 +3722,37 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("injected post-claim incompatibility"))
         );
+        assert_eq!(storage.raw_trial_calls(), 0);
     }
 
     #[test]
-    fn lost_abandon_race_is_a_failure_not_an_incompatible_skip() {
-        let first = complete_template_journal(
-            r#"{"name":"FloatDistribution","attributes":{"low":0.0,"high":2.0,"log":false,"step":null}}"#,
-            "1.0",
-        );
-        let second = complete_template_journal(
-            r#"{"name":"IntDistribution","attributes":{"low":0,"high":2,"log":false,"step":1}}"#,
-            "1",
-        );
-        let second_trial = second.split_once('\n').unwrap().1;
-        let text = format!("{first}{second_trial}");
+    fn interpreter_lost_abandon_race_is_a_failure_not_an_incompatible_skip() {
+        let batch = interpreter_batch(vec![
+            interpreter_trial(
+                vec![(
+                    "x".to_owned(),
+                    Distribution::float(0.0, 2.0).unwrap(),
+                    ParamValue::F64(1.0),
+                )],
+                Vec::new(),
+                None,
+                BatchOutcome::Complete(vec![1.0]),
+            ),
+            interpreter_trial(
+                vec![(
+                    "x".to_owned(),
+                    Distribution::int(0, 2).unwrap(),
+                    ParamValue::I64(1),
+                )],
+                Vec::new(),
+                None,
+                BatchOutcome::Complete(vec![1.0]),
+            ),
+        ]);
         let storage = FaultStorage::new(FaultPoint::AbandonRace);
-        let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+
+        let error = apply_import_batch(&storage, &batch).unwrap_err();
+
         assert!(matches!(error, Error::LostRace));
         assert_eq!(
             storage.get_trial(TrialId::new(0)).unwrap().state,
@@ -2506,6 +3762,7 @@ mod tests {
             storage.get_trial(TrialId::new(1)).unwrap().state,
             TrialState::Waiting
         );
+        assert_eq!(storage.raw_trial_calls(), 0);
     }
 
     #[test]

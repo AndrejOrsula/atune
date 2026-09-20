@@ -22,7 +22,7 @@ use atune_core::id::StudyId;
 use atune_core::objective::TrialCtx;
 use atune_core::space::{Distribution, Open, ParamSpec, SpacePolicy, SpaceSchema};
 #[cfg(feature = "system")]
-use atune_core::storage::JournalStorage;
+use atune_core::storage::{JournalStorage, OutboxPhase};
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Study, StudyConfig};
 
@@ -215,13 +215,39 @@ fn two_workers_registering_different_parameters_lose_neither() {
                         .unwrap();
                     }
                 }
-                worker.tell(ctx, 0.0.into()).unwrap();
+                // The terminal transition is committed before a competing
+                // handle's finalization claim can be recovered. That handle
+                // may therefore report typed backpressure even though this
+                // worker's terminal result is durable; never retry the
+                // terminal call, and reject any other error.
+                match worker.tell(ctx, 0.0.into()) {
+                    Ok(()) | Err(Error::Backpressure(_)) => {}
+                    Err(error) => panic!("unexpected terminal error: {error}"),
+                }
             });
         }
     });
 
+    // The two terminal records and any deferred outbox work are recoverable
+    // after the contending workers have joined.
+    let reader = Study::builder()
+        .storage(Arc::clone(&storage))
+        .load(id)
+        .unwrap();
+    reader.recover_finalizations().unwrap();
+    let recovered = reader.view().unwrap();
+    assert_eq!(recovered.completed().count(), 2);
+    assert!(
+        storage
+            .trial_lifecycle()
+            .unwrap()
+            .list_outbox()
+            .unwrap()
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done)
+    );
+
     // Both slots survived: a third worker's suggests agree with both.
-    let reader = Study::builder().storage(storage).load(id).unwrap();
     let mut ctx = reader.ask().unwrap().unwrap();
     ctx.suggest_open_f64("lr", lr_policy()).unwrap();
     ctx.suggest_open_int("width", Open::new(Distribution::int(64, 512).unwrap()).up())

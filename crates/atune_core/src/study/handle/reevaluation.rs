@@ -181,6 +181,7 @@ impl Study {
             TrialRuntime {
                 study: self.id,
                 storage: &*self.storage,
+                finalization: &self.finalization,
                 operation,
                 lease: None,
                 sampler: &*self.sampler,

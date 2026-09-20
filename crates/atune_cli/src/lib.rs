@@ -73,7 +73,7 @@ pub fn run() {
     init_tracing();
     let cli = Cli::parse();
     if let Err(err) = dispatch(&cli) {
-        eprintln!("atune: {err}");
+        eprintln!("atune: {}", common::escape_plain_text(&err.to_string()));
         std::process::exit(err.exit_code());
     }
 }

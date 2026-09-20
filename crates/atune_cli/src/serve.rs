@@ -9,7 +9,7 @@
 use std::net::TcpListener;
 
 use crate::cli::ServeArgs;
-use crate::common::{CliError, CliResult};
+use crate::common::{CliError, CliResult, escape_plain_text};
 
 /// Runs the server until the process is stopped.
 ///
@@ -30,18 +30,17 @@ pub(crate) fn serve(args: &ServeArgs) -> CliResult<()> {
     // should be readable in the same place.
     let config = atune::remote::ServeConfig::new().with_max_connections(args.max_connections);
     let limit = config.max_connections();
+    let display_storage = escape_plain_text(&args.storage);
 
     if local.ip().is_loopback() {
         println!(
-            "atune serve: listening on {local} (loopback), serving `{}`, up to {limit} \
-             concurrent workers",
-            args.storage
+            "atune serve: listening on {local} (loopback), serving `{display_storage}`, up to \
+             {limit} concurrent workers"
         );
     } else {
         println!(
-            "atune serve: listening on {local} (NON-LOOPBACK), serving `{}`, up to {limit} \
-             concurrent workers",
-            args.storage
+            "atune serve: listening on {local} (NON-LOOPBACK), serving `{display_storage}`, up to \
+             {limit} concurrent workers"
         );
         eprintln!(
             "atune serve: WARNING — non-loopback bind {local}. This store has no authentication \

@@ -113,6 +113,40 @@ fn no_gamma_a_caller_can_pass_collapses_the_split() {
     }
 }
 
+/// Infallible builders retain their public shape, but invalid configuration is
+/// refused at every fallible sampler entry point before any model or draw work.
+#[test]
+fn invalid_tpe_configuration_is_rejected_at_use() {
+    let space = sphere_space();
+    let view = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
+    let trial = meta(0, 42);
+    let dist = Distribution::float(-5.0, 5.0).unwrap();
+
+    for sampler in [
+        Tpe::new().with_gamma(f64::NAN),
+        Tpe::new().with_gamma(0.0),
+        Tpe::new().with_gamma(1.5),
+        Tpe::new().with_prior_weight(f64::INFINITY),
+        Tpe::new().with_prior_weight(0.0),
+    ] {
+        assert!(sampler.infer_relative_space(&view).is_err());
+        assert!(sampler.sample_relative(&view, &trial, &space).is_err());
+        assert!(
+            sampler
+                .sample_independent(&view, &trial, "x", &dist)
+                .is_err()
+        );
+    }
+
+    // Zero is normalized by the existing infallible candidate builder, and a
+    // deliberately huge count remains accepted because startup sampling does
+    // not allocate or iterate over candidates.
+    let normalized = Tpe::new().with_ei_candidates(0);
+    assert!(normalized.sample_relative(&view, &trial, &space).is_ok());
+    let intentional = Tpe::new().with_ei_candidates(usize::MAX);
+    assert!(intentional.sample_relative(&view, &trial, &space).is_ok());
+}
+
 /// The direction normalization: minimize keeps the value, maximize flips it, so
 /// "smaller loss is better" holds for both.
 #[test]

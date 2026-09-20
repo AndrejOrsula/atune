@@ -25,8 +25,10 @@
 //! `timeout` and a cooperative `stop()` — are carried by [`RunClock`] against
 //! core's own `Budget::deadline_millis`, checked at the top of `ask`; the
 //! `callbacks` are carried by [`CallbackScheduler`] on the scheduler seam's
-//! trial-end hook. Neither needed a change in `atune_core`, and a wall clock in
-//! core would have broken its no-time rule anyway.
+//! trial-end hook. The loaded handle shares the wrapper's core template queue,
+//! so enqueue calls made before or during a run are consumed in one FIFO stream.
+//! The loaded handle also shares finalization admission and poisoning because
+//! both handles retain the same mutable sampler and scheduler objects.
 //!
 //! The GIL is released around the whole core run (`py.detach`), and
 //! [`PyObjective::evaluate`] re-attaches for each objective call — so under
@@ -44,7 +46,6 @@
 //! either); use `optimize` for the fan.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
@@ -64,7 +65,9 @@ use crate::objective::{
     CallbackScheduler, ErrSlot, PyObjective, RunClock, deadline_millis, validated_callbacks,
     validated_catch,
 };
-use crate::ownership::{ParkedTrial, Term, parse_term, wrong_thread};
+use crate::ownership::{
+    ActiveRunGuard, ActiveRunSlot, ParkedTrial, Term, parse_term, wrong_thread,
+};
 use crate::report::{LineageNode, ReevalReport};
 use crate::trial::Trial;
 
@@ -80,14 +83,9 @@ pub(crate) struct Study {
     parked: Mutex<Option<Arc<ParkedTrial>>>,
     /// The core study; ask/tell and every read coordinate through it.
     inner: Arc<atune_facade::Study>,
-    /// Configurations [`enqueue`](Study::enqueue) has accepted and no handle has
-    /// been given yet, in call order. See `enqueue` for why they wait here.
-    pending: Mutex<Vec<Assignment>>,
-    /// The cooperative stop flag [`stop`](Study::stop) raises, shared with the
-    /// [`RunClock`] of the run in flight — which is the whole of how a stop
-    /// reaches core's loop. An `Arc<AtomicBool>` rather than a `Cell`, because
-    /// the clock is read from every worker thread.
-    stop: Arc<AtomicBool>,
+    /// Owns one run-local stop flag and rejects nested/competing mutations.
+    /// The slot itself retains no callback or handle graph.
+    active_run: Arc<ActiveRunSlot>,
     /// The backend, sampler and scheduler `inner` was built from, retained so
     /// `optimize` can [`load`](atune_facade::study::StudyBuilder::load) a
     /// bounded, parallel handle that resumes the *same* study with the *same*
@@ -122,33 +120,12 @@ impl Study {
         Self {
             owner_thread: thread::current().id(),
             parked: Mutex::new(None),
-            pending: Mutex::new(Vec::new()),
-            stop: Arc::new(AtomicBool::new(false)),
+            active_run: ActiveRunSlot::new(),
             inner: Arc::new(inner),
             storage,
             sampler,
             scheduler,
         }
-    }
-
-    /// Hands every buffered [`enqueue`](Study::enqueue)d configuration to
-    /// `handle`, in call order, and clears the buffer.
-    ///
-    /// Called by whichever entry point is about to create trials, because the
-    /// template queue is a property of the handle rather than of the study (see
-    /// `enqueue`). Draining rather than copying is what keeps a configuration from
-    /// being evaluated twice when `optimize` is called more than once.
-    fn drain_pending(&self, handle: &atune_facade::Study) -> PyResult<()> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for fixed in pending.drain(..) {
-            handle
-                .enqueue(atune_facade::trial::TrialTemplate::fixed(fixed))
-                .map_err(err_to_py)?;
-        }
-        Ok(())
     }
 
     /// One enqueued dict entry as a core [`ParamValue`].
@@ -258,6 +235,22 @@ impl Study {
             Ok(())
         } else {
             Err(wrong_thread("Study"))
+        }
+    }
+
+    /// Refuses a new optimize/re-evaluation run while manual ask/tell owns a
+    /// live trial on this wrapper.
+    fn ensure_no_parked_trial(&self) -> PyResult<()> {
+        let parked = self
+            .parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if parked.as_ref().is_some_and(|owner| owner.is_active()) {
+            Err(AtuneError::new_err(
+                "a previous trial is still outstanding: call tell() before starting another Study mutation",
+            ))
+        } else {
+            Ok(())
         }
     }
 }
@@ -399,6 +392,15 @@ impl Study {
     ) -> PyResult<()> {
         let py = slf.py();
         let workers = n_jobs.max(1);
+        let me = slf.borrow();
+        me.ensure_owner()?;
+        me.ensure_no_parked_trial()?;
+        // One guard owns the whole run, including all setup that can perform
+        // recovery or retain callbacks. Re-entry therefore fails before the
+        // outer run's stop flag is touched.
+        let run: ActiveRunGuard = me.active_run.acquire()?;
+        let stop = run.stop_flag();
+        stop.store(false, std::sync::atomic::Ordering::SeqCst);
         // Validate every argument before a single trial runs, so a bad `catch`
         // element or a non-callable callback costs no evaluations.
         let catch = validated_catch(catch)?;
@@ -412,11 +414,6 @@ impl Study {
             )));
         }
         let deadline = deadline_millis(timeout)?;
-        let me = slf.borrow();
-        me.ensure_owner()?;
-        // A `stop()` armed outside a run — or left over from the previous one —
-        // must not end this run before its first trial. See `stop`.
-        me.stop.store(false, Ordering::SeqCst);
         // `deadline_millis` is always set, because it is also how `stop()`
         // reaches core's loop (see `RunClock`); with no `timeout` it is
         // `u64::MAX`, which no real clock reaches.
@@ -447,14 +444,13 @@ impl Study {
             .storage(Arc::clone(&me.storage))
             .sampler(Arc::clone(&me.sampler))
             .scheduler(scheduler)
-            .clock(Arc::new(RunClock::new(deadline, Arc::clone(&me.stop))))
+            .clock(Arc::new(RunClock::new(deadline, Arc::clone(&stop))))
             .budget(budget)
             .parallelism(workers)
+            .share_queue_from(&me.inner)
+            .share_finalization_runtime_from(&me.inner)
             .load(me.inner.id())
             .map_err(err_to_py)?;
-        // The template queue belongs to this fresh handle, so anything `enqueue`
-        // accepted has to be handed to it before the run starts.
-        me.drain_pending(&handle)?;
         // Released before the run: an objective or a callback that calls back
         // into this `Study` takes its own borrow, and holding one across the run
         // would make a future `&mut self` binding fail there instead of here.
@@ -497,10 +493,10 @@ impl Study {
     /// study.optimize(objective, n_trials=None)   # ends at the first good trial
     /// ```
     ///
-    /// Calling it **outside** a run is harmless and does nothing: `optimize`
-    /// clears the flag before its first trial, so a stray `stop()` cannot make
+    /// Calling it **outside** a run is harmless and does nothing: each
+    /// `optimize` owns a fresh run-local flag, so a stray `stop()` cannot make
     /// the next run end before it starts. (Optuna raises there instead. A
-    /// no-op is this binding's answer because the flag has no run to act on, and
+    /// no-op is this binding's answer because no active session exists, and
     /// nothing about the study is left changed by the call.)
     ///
     /// It is a request about *new* trials, not a cancellation: the objective in
@@ -509,7 +505,7 @@ impl Study {
     /// whatever it returns.
     fn stop(&self) -> PyResult<()> {
         self.ensure_owner()?;
-        self.stop.store(true, Ordering::SeqCst);
+        self.active_run.stop();
         Ok(())
     }
 
@@ -524,6 +520,7 @@ impl Study {
     /// Errors if a previous trial has not been told yet.
     fn ask(&self, py: Python<'_>) -> PyResult<Py<Trial>> {
         self.ensure_owner()?;
+        self.active_run.ensure_idle()?;
         {
             let mut parked = self
                 .parked
@@ -540,9 +537,6 @@ impl Study {
             parked.take();
         }
         self.inner.recover_finalizations().map_err(err_to_py)?;
-        // As in `optimize`: the queue is the handle's, and here the handle is
-        // `inner` itself.
-        self.drain_pending(&self.inner)?;
         let Some(ctx) = self.inner.ask().map_err(err_to_py)? else {
             return Err(AtuneError::new_err(
                 "no trial is available (the study budget is exhausted)",
@@ -587,6 +581,7 @@ impl Study {
         state: Option<&str>,
     ) -> PyResult<()> {
         self.ensure_owner()?;
+        self.active_run.ensure_idle()?;
         // Decide (and parse) the terminal action first, so a bad argument leaves
         // the trial parked and recoverable rather than dropped mid-flight.
         let action = parse_term(values, state, self.inner.config().directions().len())?;
@@ -681,10 +676,10 @@ impl Study {
     /// outside the distribution the objective declares raises then, faithfully.
     ///
     /// On determinism: an enqueued study is **replayable, not pre-determined**.
-    /// Which trial number
-    /// a template lands on depends on which `ask` claims it, and under `n_jobs > 1`
-    /// that is thread scheduling. The values are of course exactly what was
-    /// enqueued.
+    /// Which trial number a template lands on depends on which `ask` claims it,
+    /// and under `n_jobs > 1` that is thread scheduling. The values are of
+    /// course exactly what was enqueued. Unconsumed templates remain in the
+    /// in-process core queue after a stopped or failed run.
     fn enqueue(&self, params: &Bound<'_, PyDict>) -> PyResult<()> {
         self.ensure_owner()?;
         let mut fixed = Assignment::new();
@@ -696,18 +691,9 @@ impl Study {
             })?;
             fixed.insert(name.clone(), self.enqueued_value(&name, &value)?);
         }
-        // Held here rather than pushed onto `inner`'s queue, because the template
-        // queue belongs to the *handle*: `optimize` runs on a freshly
-        // `load`ed handle (that is how it sets a budget and a worker count per
-        // call), which has a queue of its own and would never see a template
-        // enqueued on `inner`. Both entry points drain this buffer into the handle
-        // they are about to drive, so `enqueue` before `optimize` and `enqueue`
-        // before `ask` both work and both keep FIFO order.
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(fixed);
-        Ok(())
+        self.inner
+            .enqueue(atune_facade::trial::TrialTemplate::fixed(fixed))
+            .map_err(err_to_py)
     }
 
     /// User-owned JSON metadata attached to this study.
@@ -1003,6 +989,8 @@ impl Study {
         top_k: usize,
     ) -> PyResult<ReevalReport> {
         self.ensure_owner()?;
+        self.ensure_no_parked_trial()?;
+        let _run: ActiveRunGuard = self.active_run.acquire()?;
         let py_objective = PyObjective::new(objective, Arc::clone(&self.inner));
         let inner = &self.inner;
         // Release the GIL around the Rust re-evaluation loop; `PyObjective::evaluate`

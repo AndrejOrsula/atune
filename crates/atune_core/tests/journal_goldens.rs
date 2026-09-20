@@ -4,8 +4,10 @@
 #![cfg(feature = "system")]
 //! Journal byte goldens for a representative full study.
 //!
-//! A study run with a fixed seed, a single worker and a [`ManualClock`] must
-//! produce a **byte-identical** journal every time. This is the golden-trace
+//! Fixed public Storage/lifecycle operations with a [`ManualClock`] produce a
+//! **byte-identical** journal every time. Background runtime renewal is not
+//! part of this fixed schedule; it is covered by runtime integration tests.
+//! This is the golden-trace
 //! discipline used across the `shared Rust` ecosystem (
 //! *"golden tests replay full studies byte-for-byte"*), and it is what makes an
 //! accidental change to the on-disk format impossible to land: any drift in the
@@ -25,8 +27,9 @@
 //!
 //! The current golden lives at `tests/goldens/journal_full_study_v5.jsonl`
 //! (format v5, including portable user attributes). When a **deliberate** format change
-//! lands (which is a breaking change requiring a `FORMAT_VERSION` bump),
-//! regenerate it with:
+//! lands (which requires a `FORMAT_VERSION` bump), or a
+//! deliberate change alters the valid operation schedule without
+//! changing the format, regenerate it with:
 //!
 //! ```text
 //! ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens
@@ -519,9 +522,16 @@ fn policy_golden_path() -> PathBuf {
 
 /// Drives a fixed two-parameter open study through the **public** surface:
 /// `StudyBuilder::policy` at create (the slot writes), then one deterministic
-/// ask/tell so the golden also carries an ordinary trial beside the blobs.
+/// lifecycle schedule so the golden also carries a managed trial beside the
+/// blobs without depending on the runtime's background renewal timing.
 fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
+    use atune_core::OperationId;
     use atune_core::space::{Open, ParamSpec, SpacePolicy, Spread};
+    use atune_core::storage::finalization::FinalizationAcquireRequest;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FinalizationIntent, OutboxAdvanceRequest, OutboxPhase,
+        ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+    };
     use atune_core::study::Study;
 
     let options = JournalOptions::new()
@@ -548,21 +558,81 @@ fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
         .unwrap();
 
     let study = Study::builder()
-        .storage(storage)
+        .storage(Arc::clone(&storage))
         .clock(Arc::clone(clock) as Arc<dyn Clock>)
         .policy(policy)
         .create(
             StudyConfig::new("policy-golden")
                 .with_seed(7)
-                .with_space(schema),
+                .with_space(schema.clone()),
         )
         .expect("create writes the policy blobs");
 
+    drop(study);
     clock.advance(10);
-    let mut ctx = study.ask().unwrap().unwrap();
-    ctx.suggest_declared("lr").unwrap();
-    ctx.suggest_declared("width").unwrap();
-    study.tell(ctx, 0.25.into()).unwrap();
+    let study = StudyId::new(0);
+    let lifecycle = storage.trial_lifecycle().expect("fixture lifecycle");
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded fixture exhausted"),
+    };
+    let token = lifecycle
+        .claim(
+            ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(0),
+                1_000_010,
+            )
+            .with_params(vec![
+                (
+                    "lr".to_owned(),
+                    schema.distribution("lr").unwrap().clone(),
+                    ParamValue::F64(0.000_036_641_366_160_700_356),
+                ),
+                (
+                    "width".to_owned(),
+                    schema.distribution("width").unwrap().clone(),
+                    ParamValue::I64(495),
+                ),
+            ]),
+        )
+        .unwrap();
+    let owner = lifecycle
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
+        .unwrap();
+    let key = lifecycle
+        .terminal_with_intent_owned(
+            owner,
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.25])),
+            FinalizationIntent::default(),
+        )
+        .unwrap();
+    for phase in [
+        OutboxPhase::Initial,
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+        OutboxPhase::Effects,
+    ] {
+        lifecycle
+            .advance_outbox_owned(
+                owner,
+                OutboxAdvanceRequest::new(key, phase),
+                OperationId::NONE,
+            )
+            .unwrap();
+    }
+    lifecycle.release_finalization(owner).unwrap();
+    assert!(
+        lifecycle
+            .list_outbox()
+            .unwrap()
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done)
+    );
 }
 
 #[test]
@@ -573,6 +643,14 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
     build_policy_study(&path, &clock);
 
     let produced = normalise(&std::fs::read(&path).unwrap());
+
+    let repeated_path = dir.join("policy-repeated.jsonl");
+    build_policy_study(&repeated_path, &Arc::new(ManualClock::new(1_000_000)));
+    assert_eq!(
+        produced,
+        normalise(&std::fs::read(repeated_path).unwrap()),
+        "the policy lifecycle schedule must be byte-identical before blessing"
+    );
 
     if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
         std::fs::write(policy_golden_path(), produced.as_bytes()).unwrap();

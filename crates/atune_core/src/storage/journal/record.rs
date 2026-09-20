@@ -29,6 +29,8 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
+use super::admission::{self, JournalLimits};
+
 /// The journal format version this build writes.
 ///
 /// Bumping it is a breaking change to the on-disk format; a journal whose
@@ -688,16 +690,24 @@ pub(super) enum Op {
     },
 }
 
-/// Serializes one line, newline included.
-///
-/// # Errors
-///
-/// [`Error::Storage`] if the record cannot be serialized, which for the types
-/// above means a `StudyConfig` or `StateBlob` that serde rejects.
-pub(super) fn encode(line: &Line) -> Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(line)
-        .map_err(|err| Error::Storage(format!("journal: cannot serialize a record: {err}")))?;
+/// Serializes one line after admitting its encoded size, including the JSONL
+/// newline. The byte-counting pass bounds the encoded allocation; collection
+/// admission then checks those bytes before the caller can publish the line.
+pub(super) fn encode_limited(line: &Line, limits: JournalLimits) -> Result<Vec<u8>> {
+    limits.validate()?;
+    let body_limit = limits
+        .record_bytes
+        .checked_sub(1)
+        .ok_or_else(|| admission::limit_error(admission::RECORD_BYTES_RESOURCE, 0))?;
+    let body_len = admission::encoded_json_len(line, body_limit, admission::RECORD_BYTES_RESOURCE)?;
+    let encoded_len = body_len.checked_add(1).ok_or_else(|| {
+        admission::limit_error(admission::RECORD_BYTES_RESOURCE, limits.record_bytes)
+    })?;
+    limits.check_record_bytes(encoded_len)?;
+    let mut bytes =
+        admission::encode_json(line, body_len, admission::RECORD_BYTES_RESOURCE, body_limit)?;
     bytes.push(b'\n');
+    limits.check_record_entries(&bytes)?;
     Ok(bytes)
 }
 
@@ -722,6 +732,17 @@ pub(super) fn decode(bytes: &[u8], at_byte: u64) -> Result<Line> {
             Error::Storage(format!("journal: bad record at byte {at_byte}: {detail}"))
         }
     })
+}
+
+/// Decodes one already-framed line after checking its byte and entry limits.
+pub(super) fn decode_limited(bytes: &[u8], at_byte: u64, limits: JournalLimits) -> Result<Line> {
+    limits.check_record_bytes(bytes.len())?;
+    match limits.check_record_entries(bytes) {
+        Ok(()) => {}
+        Err(error @ Error::ResourceLimit { .. }) => return Err(error),
+        Err(_) => return decode(bytes, at_byte),
+    }
+    decode(bytes, at_byte)
 }
 
 #[cfg(test)]

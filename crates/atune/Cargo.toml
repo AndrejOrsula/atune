@@ -16,7 +16,14 @@ default = ["system"]
 
 # Forwards `atune_core`'s OS-facility gate (system clock, thread-parallel
 # `optimize`). Turning it off keeps the facade `wasm32`-compatible.
-system = ["atune_core/system"]
+system = [
+    "atune_core/system",
+    "dep:same-file",
+    "dep:tempfile",
+    "dep:rustix",
+    "dep:exacl",
+    "dep:windows-permissions",
+]
 # Exports the storage conformance suite (see `atune_core`).
 conformance = ["atune_core/conformance"]
 
@@ -128,6 +135,11 @@ atune_core.workspace = true
 # crate a `#[derive(Space)]` user depends on.
 atune_derive.workspace = true
 tracing.workspace = true
+# Safe staged publication and cross-platform file identity. Both edges are
+# facade/system-only; browser-clean and no-default builds do not compile them.
+same-file = { version = "1.0.6", optional = true }
+tempfile = { version = "3.27.0", optional = true }
+
 # The linear-algebra floor: pure Rust, no BLAS, no system deps, no GPU
 # ever. `default-features = false` deliberately drops `rayon` (a parallel
 # reduction would make the eigendecomposition's rounding thread-count
@@ -168,6 +180,20 @@ serde_json = { workspace = true, optional = true }
 rusqlite = { version = "0.39.0", optional = true, default-features = false, features = [
     "bundled",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# Safe descriptor-based mode/ownership and Linux/macOS xattr operations for
+# staged publication. Optional so `--no-default-features` remains browser-clean.
+rustix = { workspace = true, optional = true, features = ["fs", "std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Safe macOS ACL capture and application. Kept target-specific: Linux uses the
+# descriptor xattr API above and other Unix targets retain mode/ownership only.
+exacl = { version = "0.13.0", optional = true, default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Safe wrappers over Windows security descriptors and SetSecurityInfo.
+windows-permissions = { version = "0.2.4", optional = true }
 
 [dev-dependencies]
 # Tests only: the CMA-ES state tests round-trip a `StateBlob` through JSON

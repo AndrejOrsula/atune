@@ -182,19 +182,29 @@ established:
   `sigopt` Sphere(dim=2, int=\[0,1\]) completes, where it previously ended the
   whole recipe with `Error: Other (cause; search space exhausted)`.
 
-**Not covered live**, and honest about it:
+**Not covered by that July 25 live run**:
 
 - **`CATEGORICAL`.** No kurobako *built-in* problem offers a categorical domain
   without a multi-gigabyte dataset (`nasbench`, `hpobench`), so this row of the
-  translation table rests on the in-tree protocol tests alone.
+  translation table then rested on the in-tree protocol tests alone.
 - **`DISCRETE` + `LOG_UNIFORM`.** No built-in emits the pair either. The `ln`
   wrapper looks like the way to get one, but it converts only *continuous*
   variables: `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0 --int=1 --int=2 sphere)"` still transmits `DISCRETE` + `UNIFORM`. The row is
   implemented because the wire format allows a third-party problem to pair them,
-  not because we have seen it arrive.
+  not because that live run exercised it.
 - **Concurrency** (the adapter does not advertise `CONCURRENT`), **conditionals**
   (`CONDITIONAL`), and **multi-step / pruning problems** — the solver always asks
   for evaluation to the last step.
+
+On 2026-09-19, bounded live checks with real kurobako 0.2.10 and the `an earlier source revision`
+TPE solver exercised both missing domain combinations through temporary external
+problems: three categorical choices and discrete `[1,9)` with `LOG_UNIFORM`.
+Each completed ten evaluations, one repeat and concurrency one, with in-domain
+integer parameters and no protocol errors; the run recorded its commands, retained
+study inputs, wire logs and result hashes. These twenty evaluations establish
+the named protocol coverage, not comparative performance or full benchmark
+certification. Concurrency, conditionals and multi-step/pruning remain outside
+the live acceptance scope above; no published measurements changed.
 
 The ordinary atune_bench test gate has no kurobako binary; the scheduled
 benchmark job installs one separately. What the live run proved is held in

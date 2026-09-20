@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 from pathlib import Path
 
@@ -10,12 +11,72 @@ MIN_COLOR_COUNT = 16
 ERROR_WORDS = re.compile(r"\b(?:error|panic|failed|exception|fatal)\b", re.IGNORECASE)
 NON_FATAL_LINES: tuple[str, ...] = ()
 SCAN_SUFFIXES = frozenset({".log", ".stdout", ".stderr"})
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def contentful_color_count(color_count: int) -> bool:
     """Return whether an image has enough distinct colors to be rendered UI."""
 
     return color_count >= MIN_COLOR_COUNT
+
+
+def renderer_identity_from_native_logs(*documents: str) -> dict[str, str]:
+    """Extract the actual Glow context identity emitted by ``egui_glow``.
+
+    The eframe backend logs these values while constructing its painter. A
+    declared ``native_backend`` label is not evidence that this application
+    used that renderer, so every native capture must carry all three values.
+    """
+
+    text = ANSI_ESCAPE.sub("", "\n".join(documents))
+    fields: dict[str, str] = {}
+    for field in ("version", "renderer", "vendor"):
+        matches = [
+            match.strip()
+            for match in re.findall(rf"(?im)\bopengl {field}:\s*(.+?)\s*$", text)
+            if match.strip()
+        ]
+        if not matches:
+            raise ValueError(f"native renderer diagnostics missing opengl {field}")
+        if len(set(matches)) != 1:
+            raise ValueError(f"native renderer diagnostics disagree on opengl {field}")
+        fields[field] = matches[0]
+    return {
+        "backend": "native-glow",
+        "source": "egui_glow::Painter::new",
+        **fields,
+    }
+
+
+def renderer_identity_from_browser_state(state: object) -> dict[str, str]:
+    """Validate identity values queried from the app's WebGL2 canvas."""
+
+    if not isinstance(state, dict):
+        raise ValueError("browser renderer probe did not return an object")
+    values: dict[str, str] = {}
+    for key in ("renderer", "vendor", "version", "renderer_source"):
+        value = state.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"browser renderer probe missing {key}")
+        values[key] = value.strip()
+    return {
+        "backend": "wasm-webgl2",
+        "source": values.pop("renderer_source"),
+        **values,
+    }
+
+
+def renderer_identity_from_browser_log(document: str) -> dict[str, str]:
+    """Read the final identity object printed by the CDP capture helper."""
+
+    for line in reversed(document.splitlines()):
+        try:
+            state = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(state, dict) and "renderer" in state:
+            return renderer_identity_from_browser_state(state)
+    raise ValueError("browser capture log has no renderer probe result")
 
 
 def scan_text(path: Path, root: Path) -> dict[str, object]:

@@ -41,7 +41,9 @@ pub enum Perturb {
     /// seeded RNG (Jaderberg et al.: `0.8` or `1.2`). Integer parameters are
     /// scaled, rounded to the nearest integer, and — like floats — clamped back
     /// into the parameter's recorded bounds so a fork never leaves the search
-    /// space.
+    /// space. `down` must be finite and in `(0, 1)` and `up` finite and greater
+    /// than `1`; malformed public enum values are rejected when a report uses
+    /// the scheduler.
     Factors {
         /// The downward factor (`< 1` narrows/shrinks).
         down: f64,
@@ -67,6 +69,23 @@ impl Perturb {
         Self::Factors { down, up }
     }
 
+    /// Checks the multiplicative explore factors at the fallible scheduler
+    /// boundary. `down` must genuinely shrink and `up` must genuinely widen;
+    /// accepting either direction as a zero/identity factor would silently
+    /// change the PBT explore contract.
+    fn validate(self) -> Result<()> {
+        match self {
+            Self::Factors { down, up }
+                if down.is_finite() && down > 0.0 && down < 1.0 && up.is_finite() && up > 1.0 =>
+            {
+                Ok(())
+            }
+            Self::Factors { down, up } => Err(Error::InvalidSpace(format!(
+                "PBT perturb factors must be finite with 0 < down < 1 < up, got down={down}, up={up}"
+            ))),
+        }
+    }
+
     /// Builds the fork **mutation**: the perturbed **scalar** parameters of
     /// `parent`, minus anything `frozen` names.
     ///
@@ -81,23 +100,29 @@ impl Perturb {
     /// A name in `frozen` ([`Pbt::with_frozen`]) is skipped **before** its
     /// perturbation draw, so it is likewise absent from the mutation and the
     /// child inherits the parent's value verbatim.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] when a selected scalar perturbation overflows its
+    /// numeric representation.
     fn mutate(
         self,
         parent: &FrozenTrial,
         frozen: &BTreeSet<String>,
         rng: &mut ChaCha8Rng,
-    ) -> Assignment {
+    ) -> Result<Assignment> {
         let mut mutation = Assignment::new();
         for (name, value) in &parent.params {
             if frozen.contains(name) {
                 continue;
             }
-            if let Some(perturbed) = self.perturb_one(*value, parent.distributions.get(name), rng) {
+            if let Some(perturbed) =
+                self.perturb_one(*value, parent.distributions.get(name), rng)?
+            {
                 mutation.insert(name.clone(), perturbed);
             }
         }
-        mutation
+        Ok(mutation)
     }
 
     /// Perturbs one parameter, or `None` for a shape parameter left untouched.
@@ -106,17 +131,26 @@ impl Perturb {
         value: ParamValue,
         dist: Option<&Distribution>,
         rng: &mut ChaCha8Rng,
-    ) -> Option<ParamValue> {
+    ) -> Result<Option<ParamValue>> {
         match self {
             Self::Factors { down, up } => {
                 let factor = if rng.random::<bool>() { up } else { down };
                 match value {
-                    ParamValue::F64(x) => Some(ParamValue::F64(clamp_f64(x * factor, dist))),
-                    ParamValue::I64(x) => {
-                        Some(ParamValue::I64(clamp_i64(scale_int(x, factor), dist)))
+                    ParamValue::F64(x) => {
+                        let scaled = x * factor;
+                        if !scaled.is_finite() {
+                            return Err(Error::InvalidSpace(format!(
+                                "PBT perturb overflow for float value {x} and factor {factor}"
+                            )));
+                        }
+                        Ok(Some(ParamValue::F64(clamp_f64(scaled, dist))))
                     }
+                    ParamValue::I64(x) => Ok(Some(ParamValue::I64(clamp_i64(
+                        scale_int(x, factor)?,
+                        dist,
+                    )))),
                     // Shape parameters are never perturbed (resume-blocked).
-                    ParamValue::Cat(_) | ParamValue::Bool(_) => None,
+                    ParamValue::Cat(_) | ParamValue::Bool(_) => Ok(None),
                 }
             }
         }
@@ -125,16 +159,33 @@ impl Perturb {
 
 /// Scales an integer hyperparameter by `factor`, rounding to the nearest integer.
 ///
-/// The float→int conversion is saturating (Rust's `as`), so a runaway factor
-/// cannot overflow; the caller clamps the result to the parameter's bounds
-/// anyway.
+/// The conversion is checked before narrowing, so a runaway factor cannot be
+/// silently saturated into a different integer; the caller then clamps the
+/// representable result to the parameter's bounds.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "a hyperparameter integer is tiny (well inside f64's exact range); the float→int cast is saturating and the result is clamped to the distribution bounds"
+    reason = "the hyperparameter integer is converted through f64 for factor arithmetic; range checks run before the final narrowing cast"
 )]
-fn scale_int(value: i64, factor: f64) -> i64 {
-    (value as f64 * factor).round() as i64
+fn scale_int(value: i64, factor: f64) -> Result<i64> {
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+    let scaled = value as f64 * factor;
+    if !scaled.is_finite() {
+        return Err(Error::InvalidSpace(format!(
+            "PBT perturb overflow for integer value {value} and factor {factor}"
+        )));
+    }
+    let rounded = scaled.round();
+    // `i64::MAX as f64` rounds to 2^63, which is not representable as an i64;
+    // use a strict upper bound so the saturating `as` conversion cannot silently
+    // turn an unrepresentable mutation into a different requested value.
+    if !(I64_MIN_F64..I64_MAX_EXCLUSIVE_F64).contains(&rounded) {
+        return Err(Error::InvalidSpace(format!(
+            "PBT perturb result {rounded} is outside the i64 range"
+        )));
+    }
+    Ok(rounded as i64)
 }
 
 /// Clamps a perturbed float to its `Float` distribution bounds, if known.
@@ -336,18 +387,30 @@ impl Pbt {
     }
 
     /// Sets the **exploit** quantile — the worst `fraction` of the population
-    /// exploit (clamped to `[0, 1]`; `0` disables exploiting).
+    /// exploit (finite values clamped to `[0, 1]`; `0` disables exploiting).
+    /// A non-finite value is retained and rejected when a report uses the
+    /// scheduler.
     #[must_use]
     pub fn with_bottom_fraction(mut self, fraction: f64) -> Self {
-        self.bottom_fraction = fraction.clamp(0.0, 1.0);
+        self.bottom_fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            fraction
+        };
         self
     }
 
     /// Sets the **top** quantile — an exploit copies a random member of the best
-    /// `fraction` (clamped to `[0, 1]`; `0` disables exploiting).
+    /// `fraction` (finite values clamped to `[0, 1]`; `0` disables exploiting).
+    /// A non-finite value is retained and rejected when a report uses the
+    /// scheduler.
     #[must_use]
     pub fn with_top_fraction(mut self, fraction: f64) -> Self {
-        self.top_fraction = fraction.clamp(0.0, 1.0);
+        self.top_fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            fraction
+        };
         self
     }
 
@@ -400,6 +463,33 @@ impl Pbt {
         self
     }
 
+    /// Checks configuration at the fallible scheduler boundary.
+    ///
+    /// The public builders stay infallible for compatibility: finite fractions
+    /// are clamped, while non-finite values are retained and rejected when a
+    /// report would use this scheduler. Zero fractions are valid and disable
+    /// the corresponding exploit quantile.
+    fn validate(&self) -> Result<()> {
+        if self.interval == 0 {
+            return Err(Error::InvalidSpace(
+                "a PBT interval must be at least 1".into(),
+            ));
+        }
+        if !self.bottom_fraction.is_finite() || !(0.0..=1.0).contains(&self.bottom_fraction) {
+            return Err(Error::InvalidSpace(format!(
+                "PBT bottom fraction must be finite and in [0, 1], got {}",
+                self.bottom_fraction
+            )));
+        }
+        if !self.top_fraction.is_finite() || !(0.0..=1.0).contains(&self.top_fraction) {
+            return Err(Error::InvalidSpace(format!(
+                "PBT top fraction must be finite and in [0, 1], got {}",
+                self.top_fraction
+            )));
+        }
+        self.perturb.validate()
+    }
+
     /// The interval, in the study's resource unit, at which PBT decides.
     #[must_use]
     pub const fn interval(&self) -> u64 {
@@ -426,11 +516,17 @@ impl Pbt {
     /// an interval-boundary underperformer with a top performer to copy, in which
     /// case it returns a [`Fork`](Decision::Fork) of that top performer with the
     /// explore mutation applied.
-    fn decide(&self, view: &StudyView, reporter: &TrialMeta, step: u64, value: f64) -> Decision {
+    fn decide(
+        &self,
+        view: &StudyView,
+        reporter: &TrialMeta,
+        step: u64,
+        value: f64,
+    ) -> Result<Decision> {
         let [direction] = view.directions() else {
             // Successive-halving-style single-objective ranking; a multi-objective
             // study is never forked rather than gate on one dimension.
-            return Decision::Continue;
+            return Ok(Decision::Continue);
         };
         let direction = *direction;
 
@@ -439,7 +535,7 @@ impl Pbt {
         // that resource*, the same resource every competitor is judged at —
         // exactly ASHA's rung discipline.
         if step == 0 || !step.is_multiple_of(self.interval) {
-            return Decision::Continue;
+            return Ok(Decision::Continue);
         }
 
         // The population that reached this interval: every occupant with a value
@@ -459,7 +555,7 @@ impl Pbt {
         if n_bottom == 0 || n_top == 0 {
             // Population too small for a quantile to name anyone — optimistic, so
             // a baseline can form (the degenerate one-trial case lands here too).
-            return Decision::Continue;
+            return Ok(Decision::Continue);
         }
 
         // The reporter underperforms when at least `n - n_bottom` members are
@@ -472,7 +568,7 @@ impl Pbt {
             .count();
         let is_underperformer = value.is_nan() || strictly_better >= n - n_bottom;
         if !is_underperformer {
-            return Decision::Continue;
+            return Ok(Decision::Continue);
         }
 
         // The top set: the best `n_top` members (fewer than `n_top` peers are
@@ -493,7 +589,7 @@ impl Pbt {
         if top.is_empty() {
             // No top performer to exploit (e.g. everyone else diverged) — clean,
             // not a panic.
-            return Decision::Continue;
+            return Ok(Decision::Continue);
         }
 
         // Exploit: choose a top performer, and explore: perturb it. Both draw
@@ -502,11 +598,11 @@ impl Pbt {
         // entropy.
         let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
         let parent = top[rng.random_range(0..top.len())];
-        let mutation = self.perturb.mutate(parent, &self.frozen, &mut rng);
-        Decision::Fork {
+        let mutation = self.perturb.mutate(parent, &self.frozen, &mut rng)?;
+        Ok(Decision::Fork {
             parent: parent.id,
             mutation,
-        }
+        })
     }
 }
 
@@ -519,7 +615,9 @@ impl Scheduler for Pbt {
     ///
     /// # Errors
     ///
-    /// Never — the decision is total.
+    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a
+    /// configuration knob or selected objective is invalid, or if an explored
+    /// scalar cannot represent its requested perturbation.
     fn on_report(
         &self,
         study: &StudyView,
@@ -527,10 +625,18 @@ impl Scheduler for Pbt {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
+        self.validate()?;
+        if self.obj >= study.directions().len() {
+            return Err(Error::InvalidSpace(format!(
+                "PBT objective index {} is outside the study's {} objective(s)",
+                self.obj,
+                study.directions().len()
+            )));
+        }
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };
-        Ok(self.decide(study, trial, step, value))
+        self.decide(study, trial, step, value)
     }
 
     /// `None`: PBT's genealogy lives in storage (parent links + checkpoints), so
@@ -751,7 +857,9 @@ mod tests {
         parent.params.insert("use_gae", ParamValue::Bool(true));
 
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
-        let mutation = Perturb::default().mutate(&parent, &BTreeSet::new(), &mut rng);
+        let mutation = Perturb::default()
+            .mutate(&parent, &BTreeSet::new(), &mut rng)
+            .unwrap();
 
         // Only the three scalars are perturbed; the two shape params are absent.
         assert_eq!(mutation.len(), 3, "shape parameters are not perturbed");
@@ -781,6 +889,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unrepresentable_perturbation_is_an_explicit_error() {
+        use rand::{RngExt, SeedableRng};
+
+        let mut parent = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
+        parent.params.insert("lr", ParamValue::F64(f64::MAX));
+
+        // Keep the factor draw identical to ordinary mutation, while selecting
+        // the upward factor that overflows this deliberately extreme value.
+        let seed = (0_u64..1_000)
+            .find(|&seed| {
+                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                rng.random::<bool>()
+            })
+            .expect("a seed with an upward first draw");
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let result = Perturb::factors(0.8, 2.0).mutate(&parent, &BTreeSet::new(), &mut rng);
+        assert!(
+            result.is_err(),
+            "overflow must not silently omit the scalar"
+        );
+
+        let mut integer_parent = FrozenTrial::new(TrialId::new(2), TrialNumber::new(1), STUDY, 0);
+        integer_parent
+            .params
+            .insert("steps", ParamValue::I64(i64::MAX));
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        assert!(
+            Perturb::factors(0.8, 2.0)
+                .mutate(&integer_parent, &BTreeSet::new(), &mut rng)
+                .is_err(),
+            "integer overflow must not silently saturate the scalar"
+        );
+    }
+
     /// A **scalar** shape parameter — the case the `Cat`/`Bool` skip rule cannot
     /// see — is perturbed by default and left alone once frozen.
     ///
@@ -804,7 +947,9 @@ mod tests {
 
         // Unfrozen: an integer width IS perturbed — the trap.
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
-        let unfrozen = Perturb::default().mutate(&parent, &BTreeSet::new(), &mut rng);
+        let unfrozen = Perturb::default()
+            .mutate(&parent, &BTreeSet::new(), &mut rng)
+            .unwrap();
         let hidden = unfrozen.get("sac.hidden").unwrap().as_i64().unwrap();
         assert_ne!(
             hidden, 256,
@@ -815,7 +960,9 @@ mod tests {
         // the parent's width verbatim and the checkpoint still loads.
         let frozen: BTreeSet<String> = ["sac.hidden".to_owned()].into_iter().collect();
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
-        let mutated = Perturb::default().mutate(&parent, &frozen, &mut rng);
+        let mutated = Perturb::default()
+            .mutate(&parent, &frozen, &mut rng)
+            .unwrap();
         assert!(mutated.get("sac.hidden").is_none());
         assert!(
             mutated.get("lr").is_some(),
@@ -869,7 +1016,9 @@ mod tests {
 
         let frozen: BTreeSet<String> = ["a_lr".to_owned()].into_iter().collect();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let mutation = Perturb::default().mutate(&parent, &frozen, &mut rng);
+        let mutation = Perturb::default()
+            .mutate(&parent, &frozen, &mut rng)
+            .unwrap();
 
         assert!(mutation.get("a_lr").is_none(), "the frozen name is skipped");
         assert_eq!(
@@ -1031,6 +1180,40 @@ mod tests {
         assert!(
             pbt.state().unwrap().is_none(),
             "PBT recomputes from the view"
+        );
+    }
+
+    #[test]
+    fn invalid_pbt_configuration_is_rejected_at_report() {
+        let view = view(Direction::Minimize);
+        for pbt in [
+            Pbt::new(5).unwrap().with_bottom_fraction(f64::NAN),
+            Pbt::new(5).unwrap().with_top_fraction(f64::INFINITY),
+            Pbt::new(5)
+                .unwrap()
+                .with_perturb(Perturb::factors(0.0, 1.2)),
+            Pbt::new(5)
+                .unwrap()
+                .with_perturb(Perturb::factors(0.8, 1.0)),
+            Pbt::new(5)
+                .unwrap()
+                .with_perturb(Perturb::factors(0.8, f64::NAN)),
+            Pbt::new(5).unwrap().with_objective(1),
+        ] {
+            assert!(pbt.on_report(&view, &reporter(0), 5, &[0.5]).is_err());
+        }
+
+        // Finite out-of-range fractions retain the documented clamping behavior.
+        assert_eq!(
+            Pbt::new(5)
+                .unwrap()
+                .with_bottom_fraction(2.0)
+                .bottom_fraction(),
+            1.0
+        );
+        assert_eq!(
+            Pbt::new(5).unwrap().with_top_fraction(-1.0).top_fraction(),
+            0.0
         );
     }
 

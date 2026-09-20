@@ -41,7 +41,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 crate_dir=$(cd "$script_dir/.." && pwd)
 repo_root=$(cd "$crate_dir/../.." && pwd)
 cd "$repo_root"
-unset NO_COLOR LD_PRELOAD
+unset NO_COLOR LD_PRELOAD ATUNE_GUI_VISUAL_FIXTURE
 
 failure_reason=
 fail() {
@@ -187,6 +187,8 @@ recheck_source_hashes() {
 }
 captures_tsv="$evidence_dir/captures.tsv"
 printf 'backend\tslug\tstudy\ttrial\tparam\tpng\tcolors\tstdout\tstderr\tcdp_log\tdom\n' >"$captures_tsv"
+edge_captures_tsv="$evidence_dir/edge-captures.tsv"
+printf 'fixture\tview\tstudy\ttrial\tparam\tpng\tcolors\tstdout\tstderr\n' >"$edge_captures_tsv"
 
 rustc_version=$(rustc --version)
 cargo_version=$(cargo --version)
@@ -665,6 +667,11 @@ slugs=(history bands parallel importance pareto lineage slice growth findings)
 studies=(0 0 0 0 1 0 0 2 0)
 trials=(- 0 - - - - - - -)
 params=(- - - - - - lr x -)
+edge_fixtures=(running-only running-only policy-only policy-only)
+edge_views=(slice growth slice growth)
+edge_studies=(0 0 0 0)
+edge_trials=(- - - -)
+edge_params=(running running policy_only policy_only)
 
 for index in "${!slugs[@]}"; do
     slug="${slugs[$index]}"
@@ -679,7 +686,10 @@ for index in "${!slugs[@]}"; do
     verify_xvfb_ready "$xvfb_display" || fail "Xvfb ownership changed before native $slug"
     (
         export EFRAME_SCREENSHOT_TO="$png"
-        export RUST_LOG=error
+        # egui_glow emits version/vendor/renderer from the context it actually
+        # paints with. The manifest consumes that diagnostic; a declared
+        # backend label or an external display probe is not sufficient.
+        export RUST_LOG=error,egui_glow=debug
         export ATUNE_GUI_VIEW="$slug"
         export ATUNE_GUI_STUDY="$study"
         if [[ "$trial" == - ]]; then unset ATUNE_GUI_TRIAL; else export ATUNE_GUI_TRIAL="$trial"; fi
@@ -703,6 +713,52 @@ for index in "${!slugs[@]}"; do
     check_png "$png"
     printf 'native\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t-\n' \
         "$slug" "$study" "$trial" "$param" "$png" "$png_colors" "$stdout" "$stderr" >>"$captures_tsv"
+done
+
+# Native-only edge fixtures. The browser build intentionally remains the
+# embedded-demo surface; these two in-memory studies are selected only by the
+# visual capture environment and prove Slice/Growth's explicit no-data states
+# for a running-only study and a policy-only study without changing normal
+# startup or the nine-route browser matrix.
+for index in "${!edge_views[@]}"; do
+    fixture="${edge_fixtures[$index]}"
+    slug="${edge_views[$index]}"
+    study="${edge_studies[$index]}"
+    trial="${edge_trials[$index]}"
+    param="${edge_params[$index]}"
+    edge_slug="edge-$fixture-$slug"
+    png="$native_dir/$edge_slug.png"
+    stdout="$native_dir/$edge_slug.stdout"
+    stderr="$native_dir/$edge_slug.stderr"
+    verify_xvfb_ready "$xvfb_display" || fail "Xvfb ownership changed before native $fixture/$slug"
+    (
+        export EFRAME_SCREENSHOT_TO="$png"
+        export RUST_LOG=error,egui_glow=debug
+        export ATUNE_GUI_VISUAL_FIXTURE="$fixture"
+        export ATUNE_GUI_VIEW="$slug"
+        export ATUNE_GUI_STUDY="$study"
+        if [[ "$trial" == - ]]; then unset ATUNE_GUI_TRIAL; else export ATUNE_GUI_TRIAL="$trial"; fi
+        if [[ "$param" == - ]]; then unset ATUNE_GUI_PARAM; else export ATUNE_GUI_PARAM="$param"; fi
+        exec setsid --wait timeout --preserve-status --kill-after=5s 45s "$native_bin"
+    ) >"$stdout" 2>"$stderr" &
+    native_pid=$!
+    assert_owned_group "$native_pid" "native $fixture/$slug" \
+        || fail "native $fixture/$slug process group was not isolated"
+    native_pgid="$owned_pgid"
+    native_start="$owned_start"
+    if ! wait "$native_pid"; then
+        fail "native $fixture/$slug failed or timed out; see $stdout and $stderr"
+    fi
+    terminate_owned "$native_pid" "$native_pgid" "$native_start" "native $fixture/$slug" 5 \
+        || fail "native $fixture/$slug process group survived cleanup"
+    native_pid=
+    native_pgid=
+    native_start=
+    rg -q "^ATUNE_GUI_READY view=$slug study=$study trial=$trial param=$param frame=1$" "$stdout" "$stderr" \
+        || fail "native $fixture/$slug did not report a painted ready state; see $stdout and $stderr"
+    check_png "$png"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$fixture" "$slug" "$study" "$trial" "$param" "$png" "$png_colors" \
+        "$stdout" "$stderr" >>"$edge_captures_tsv"
 done
 
 terminate_owned "$xvfb_pid" "$xvfb_pgid" "$xvfb_start" Xvfb 5 || fail "Xvfb process group survived cleanup"
@@ -872,7 +928,7 @@ ATUNE_VISUAL_XVFB_ATTEMPT="$xvfb_attempt" \
 ATUNE_VISUAL_XVFB_STDOUT="${xvfb_stdout#"$evidence_dir"/}" \
 ATUNE_VISUAL_XVFB_STDERR="${xvfb_stderr#"$evidence_dir"/}" \
 ATUNE_VISUAL_BROWSER_PORT="$browser_port" \
-python3 -B - "$head_commit" "$iteration" "$captures_tsv" "$evidence_dir/manifest.json" <<'PY'
+python3 -B - "$head_commit" "$iteration" "$captures_tsv" "$edge_captures_tsv" "$evidence_dir/manifest.json" <<'PY'
 import hashlib
 import json
 import os
@@ -880,7 +936,7 @@ import re
 import sys
 from pathlib import Path
 
-head, iteration, captures_path, manifest_path = sys.argv[1:]
+head, iteration, captures_path, edge_captures_path, manifest_path = sys.argv[1:]
 root = Path(manifest_path).parent
 script_dir = Path(os.environ["ATUNE_VISUAL_SCRIPT_DIR"])
 sys.path.insert(0, str(script_dir))
@@ -890,7 +946,12 @@ from cdp_capture import (
     publish_json_manifest,
     validate_capture_png_path,
 )
-from visual_checks import contentful_color_count, scan_evidence
+from visual_checks import (
+    contentful_color_count,
+    renderer_identity_from_browser_log,
+    renderer_identity_from_native_logs,
+    scan_evidence,
+)
 
 def relative(path):
     return str(Path(path).relative_to(root))
@@ -916,6 +977,7 @@ if scan["render_errors"] or scan["console_errors"] or not scan["stderr_clean"]:
 captures = []
 seen_routes = set()
 seen_png_paths = set()
+renderer_identities = {"native": [], "wasm": []}
 with open(captures_path, encoding="utf-8") as source:
     next(source)
     for row in source:
@@ -961,6 +1023,21 @@ with open(captures_path, encoding="utf-8") as source:
             and contentful_color_count(strict_color_count)
         if not ready:
             raise SystemExit(f"capture did not prove painted readiness: {backend}/{slug}")
+        try:
+            if backend == "native":
+                renderer_identity = renderer_identity_from_native_logs(
+                    Path(stdout).read_text(encoding="utf-8"),
+                    Path(stderr).read_text(encoding="utf-8"),
+                )
+            else:
+                renderer_identity = renderer_identity_from_browser_log(
+                    Path(cdp_log).read_text(encoding="utf-8")
+                )
+        except (OSError, ValueError) as error:
+            raise SystemExit(
+                f"{backend} {slug} did not prove its application renderer identity: {error}"
+            ) from error
+        renderer_identities[backend].append(renderer_identity)
         capture_paths = [stdout, stderr]
         if cdp_log != "-":
             capture_paths.append(cdp_log)
@@ -995,6 +1072,7 @@ with open(captures_path, encoding="utf-8") as source:
             },
             "color_count": color_count,
             "ready": ready,
+            "renderer_identity": renderer_identity,
             "console_errors": capture_console_errors,
             "render_errors": capture_render_errors,
             "stderr_clean": not stderr_scan["errors"],
@@ -1005,9 +1083,108 @@ with open(captures_path, encoding="utf-8") as source:
             **({"dom": relative(dom)} if dom != "-" else {}),
         })
 
+edge_captures = []
+edge_routes = set()
+with open(edge_captures_path, encoding="utf-8") as source:
+    next(source)
+    for row in source:
+        (fixture, slug, study, trial, param, png, colors, stdout, stderr) = \
+            row.rstrip("\n").split("\t")
+        route = (
+            fixture,
+            slug,
+            int(study),
+            None if trial == "-" else int(trial),
+            None if param == "-" else param,
+        )
+        if route in edge_routes:
+            raise SystemExit(f"duplicate edge capture route: {route}")
+        edge_routes.add(route)
+        png_path = Path(png)
+        expected_png = root / "native" / f"edge-{fixture}-{slug}.png"
+        if png_path.resolve(strict=False) != expected_png.resolve(strict=False):
+            raise SystemExit(
+                f"PNG path does not match edge route {fixture}/{slug}: "
+                f"got {png_path.resolve(strict=False)}, expected {expected_png.resolve(strict=False)}"
+            )
+        if png_path.resolve(strict=False) in seen_png_paths:
+            raise SystemExit(f"duplicate PNG path: {png_path.resolve(strict=False)}")
+        seen_png_paths.add(png_path.resolve(strict=False))
+        try:
+            strict_dimensions, strict_color_count = inspect_png(png_path.read_bytes())
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"strict PNG validation failed for {png_path}: {error}") from error
+        if strict_dimensions != EXPECTED_SCREENSHOT_SIZE:
+            raise SystemExit(
+                f"unexpected dimensions for {png_path}: "
+                f"{strict_dimensions[0]}x{strict_dimensions[1]}"
+            )
+        reported_color_count = int(colors)
+        if reported_color_count != strict_color_count:
+            raise SystemExit(
+                f"TSV color count disagrees with strict decoder for {png_path}: "
+                f"reported {reported_color_count}, decoded {strict_color_count}"
+            )
+        if not contentful_color_count(strict_color_count):
+            raise SystemExit(f"blank or unpainted screenshot: {png_path}")
+        ready = ready_for_capture(
+            "native", slug, int(study), trial, param, stdout, stderr, "-"
+        ) and contentful_color_count(strict_color_count)
+        if not ready:
+            raise SystemExit(f"edge capture did not prove painted readiness: {fixture}/{slug}")
+        try:
+            renderer_identity = renderer_identity_from_native_logs(
+                Path(stdout).read_text(encoding="utf-8"),
+                Path(stderr).read_text(encoding="utf-8"),
+            )
+        except (OSError, ValueError) as error:
+            raise SystemExit(
+                f"native edge {fixture}/{slug} did not prove its application renderer identity: {error}"
+            ) from error
+        renderer_identities["native"].append(renderer_identity)
+        capture_paths = [stdout, stderr]
+        capture_scans = [
+            scan_entry for scan_entry in scan["log_scans"]
+            if scan_entry["path"] in {relative(path) for path in capture_paths}
+        ]
+        capture_render_errors = [
+            {"path": entry["path"], **error}
+            for entry in capture_scans
+            for error in entry["errors"]
+        ]
+        stderr_scan = next(
+            (entry for entry in capture_scans if entry["path"] == relative(stderr)),
+            {"errors": []},
+        )
+        edge_captures.append({
+            "fixture": fixture,
+            "backend": "native",
+            "slug": slug,
+            "study": int(study),
+            "trial": None if trial == "-" else int(trial),
+            "parameter": None if param == "-" else param,
+            "path": relative(png_path),
+            "sha256": hashlib.sha256(png_path.read_bytes()).hexdigest(),
+            "dimensions": {
+                "width": strict_dimensions[0],
+                "height": strict_dimensions[1],
+            },
+            "color_count": strict_color_count,
+            "ready": ready,
+            "renderer_identity": renderer_identity,
+            "console_errors": [],
+            "render_errors": capture_render_errors,
+            "stderr_clean": not stderr_scan["errors"],
+            "stdout": relative(stdout),
+            "stderr": relative(stderr),
+        })
+
 captures.sort(key=lambda item: (item["backend"], item["slug"]))
+edge_captures.sort(key=lambda item: (item["fixture"], item["slug"]))
 if len(captures) != 18:
     raise SystemExit(f"expected 18 captures, got {len(captures)}")
+if len(edge_captures) != 4:
+    raise SystemExit(f"expected 4 edge captures, got {len(edge_captures)}")
 expected = {
     ("native", "history", 0, None, None),
     ("native", "bands", 0, 0, None),
@@ -1027,6 +1204,30 @@ actual = {(item["backend"], item["slug"], item["study"], item["trial"], item["pa
          for item in captures}
 if actual != expected:
     raise SystemExit(f"unexpected capture routes: {sorted(actual ^ expected)}")
+expected_edges = {
+    ("running-only", "slice", 0, None, "running"),
+    ("running-only", "growth", 0, None, "running"),
+    ("policy-only", "slice", 0, None, "policy_only"),
+    ("policy-only", "growth", 0, None, "policy_only"),
+}
+actual_edges = {
+    (item["fixture"], item["slug"], item["study"], item["trial"], item["parameter"])
+    for item in edge_captures
+}
+if actual_edges != expected_edges:
+    raise SystemExit(f"unexpected edge capture routes: {sorted(actual_edges ^ expected_edges)}")
+
+def one_renderer_identity(backend):
+    identities = renderer_identities[backend]
+    if not identities:
+        raise SystemExit(f"no {backend} application renderer identity was captured")
+    serialized = {json.dumps(identity, sort_keys=True) for identity in identities}
+    if len(serialized) != 1:
+        raise SystemExit(f"{backend} application renderer identity changed between captures")
+    return identities[0]
+
+native_renderer_identity = one_renderer_identity("native")
+wasm_renderer_identity = one_renderer_identity("wasm")
 
 manifest = {
     "status": "passed",
@@ -1071,7 +1272,10 @@ manifest = {
     "dithering": "disabled",
     "native_backend": "eframe Glow/OpenGL",
     "wasm_backend": "eframe Glow/WebGL2",
+    "native_renderer_identity": native_renderer_identity,
+    "wasm_renderer_identity": wasm_renderer_identity,
     "captures": captures,
+    "edge_captures": edge_captures,
     "tool_versions": {
         "rustc": os.environ["ATUNE_VISUAL_RUSTC"],
         "cargo": os.environ["ATUNE_VISUAL_CARGO"],
@@ -1090,5 +1294,7 @@ publish_json_manifest(Path(manifest_path), manifest)
 PY
 
 png_count=$(find "$native_dir" "$wasm_dir" -type f -name '*.png' | wc -l)
-[[ "$png_count" -eq 18 ]] || fail "expected 18 PNGs, found $png_count"
+expected_png_count=$((18 + ${#edge_views[@]}))
+[[ "$png_count" -eq "$expected_png_count" ]] ||
+    fail "expected $expected_png_count PNGs, found $png_count"
 printf 'visual evidence passed: %s\n' "$evidence_dir"

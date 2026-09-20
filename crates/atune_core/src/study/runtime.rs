@@ -11,10 +11,13 @@ use crate::id::{StudyId, TrialId};
 use crate::sampler::Sampler;
 use crate::scheduler::Scheduler;
 use crate::space::{Assignment, Distribution, Open, ParamValue, SpaceSchema};
-use crate::storage::{FencedMutation, FencedMutationRequest, Storage, TrialOwnerToken};
+use crate::storage::{
+    FencedMutation, FencedMutationRequest, FinalizationToken, Storage, TrialOwnerToken,
+};
 #[cfg(feature = "system")]
 use crate::storage::{LeaseObservation, RenewRequest};
 use crate::study::StudyView;
+use crate::study::finalization::FinalizationRuntime;
 #[cfg(feature = "system")]
 use crate::telemetry::duration_micros;
 use crate::telemetry::{ActiveTrialLeaseGauge, OperationId, active_trial_lease_gauge};
@@ -45,6 +48,16 @@ use std::time::{Duration, Instant};
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(all(feature = "system", test))]
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Maximum time a live seam call waits while user callback code owns the
+/// finalization coordinator. The bounded escape preserves ordinary parallel
+/// progress while preventing a callback that joins the waiting worker from
+/// deadlocking the study forever.
+#[cfg(feature = "system")]
+#[cfg(not(test))]
+const CALLBACK_SEAM_WAIT: Duration = Duration::from_secs(1);
+#[cfg(all(feature = "system", test))]
+const CALLBACK_SEAM_WAIT: Duration = Duration::from_millis(100);
 
 /// Keeps one owner token fresh for the lifetime of a live [`TrialCtx`].
 ///
@@ -347,6 +360,8 @@ pub(crate) struct TrialRuntime<'a> {
     pub(crate) study: StudyId,
     /// The backend every write goes to.
     pub(crate) storage: &'a dyn Storage,
+    /// Local admission for sampler and scheduler seam calls.
+    pub(crate) finalization: &'a FinalizationRuntime,
     /// The caller operation that owns this live trial. Every objective-side
     /// fenced mutation carries this context across the storage boundary;
     /// finished/recovery contexts use [`OperationId::NONE`].
@@ -466,6 +481,58 @@ pub(crate) enum WriteScope {
 }
 
 impl TrialRuntime<'_> {
+    /// Runs one sampler/scheduler call under local finalization admission.
+    ///
+    /// A live objective may overlap another worker's non-callback finalization
+    /// bookkeeping. Retry admission there instead of turning a transient
+    /// overlap into an objective failure. While user callback code is running,
+    /// retain that retry behavior for the bounded callback wait: a short
+    /// callback releases the coordinator and the objective proceeds, while a
+    /// long callback or one synchronously joining this worker gets backpressure
+    /// instead of deadlocking the study forever. Callback-spawned workers are
+    /// rejected earlier by [`Study::ask`](crate::study::Study::ask) for the
+    /// same reason.
+    #[cfg(feature = "system")]
+    pub(crate) fn seam_call<T>(&self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut callback_deadline = None;
+        loop {
+            match self.finalization.enter_seam_wait() {
+                Ok(_guard) => return callback(),
+                Err(error @ Error::Backpressure(_)) => {
+                    if self.finalization.callback_active_on_current_thread()? {
+                        return Err(error);
+                    }
+                    if self.finalization.finalization_active_on_current_thread()? {
+                        return Err(error);
+                    }
+                    if self.finalization.callback_active()? {
+                        let deadline = callback_deadline
+                            .get_or_insert_with(|| Instant::now() + CALLBACK_SEAM_WAIT);
+                        if Instant::now() >= *deadline {
+                            return Err(error);
+                        }
+                    } else {
+                        callback_deadline = None;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Runs one seam call without a callback timing/retry loop.
+    ///
+    /// Built-in parallel optimization requires `system`, and
+    /// `std::time::Instant` is unavailable on `wasm32-unknown-unknown`.
+    /// Callback reentry therefore receives the coordinator's typed
+    /// backpressure directly.
+    #[cfg(not(feature = "system"))]
+    pub(crate) fn seam_call<T>(&self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.finalization.enter_seam_wait()?;
+        callback()
+    }
+
     /// The exact live owner token, or a typed error for a read-only replay.
     pub(crate) fn owner_token(&self) -> Result<TrialOwnerToken> {
         let lease = self.lease.as_ref().ok_or_else(|| {
@@ -491,6 +558,22 @@ impl TrialRuntime<'_> {
             Error::Unsupported("trial mutation requires TrialLifecycleStorage".into())
         })?;
         lifecycle.fenced_mutate(
+            FencedMutationRequest::new(token, mutation).with_operation(self.operation),
+        )
+    }
+
+    /// Applies a mutation while a study-wide finalization claim is held.
+    pub(crate) fn fenced_mutate_owned(
+        &self,
+        finalization: FinalizationToken,
+        mutation: FencedMutation,
+    ) -> Result<()> {
+        let token = self.owner_token()?;
+        let lifecycle = self.storage.trial_lifecycle().ok_or_else(|| {
+            Error::Unsupported("trial mutation requires TrialLifecycleStorage".into())
+        })?;
+        lifecycle.mutate_owned(
+            finalization,
             FencedMutationRequest::new(token, mutation).with_operation(self.operation),
         )
     }

@@ -18,7 +18,13 @@ from cdp_capture import (
     validate_manifest_metadata,
     validate_websocket_url,
 )
-from visual_checks import contentful_color_count, scan_evidence
+from visual_checks import (
+    contentful_color_count,
+    renderer_identity_from_browser_log,
+    renderer_identity_from_browser_state,
+    renderer_identity_from_native_logs,
+    scan_evidence,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 GUI_ROOT = SCRIPT_DIR.parent
@@ -294,6 +300,59 @@ class VisualChecksTests(unittest.TestCase):
         self.assertIn(
             "let _ = eframe::WebLogger::init", source[logger - 20 : logger + 80]
         )
+
+    def test_renderer_identity_comes_from_each_application_context(self) -> None:
+        native = renderer_identity_from_native_logs(
+            "DEBUG egui_glow::painter:\n"
+            "opengl version: 4.6 Mesa 24.0\n"
+            "opengl renderer: llvmpipe (LLVM 18.1.8, 256 bits)\n"
+            "opengl vendor: Mesa\n"
+        )
+        self.assertEqual(native["backend"], "native-glow")
+        self.assertEqual(native["source"], "egui_glow::Painter::new")
+        self.assertEqual(native["renderer"], "llvmpipe (LLVM 18.1.8, 256 bits)")
+        with self.assertRaises(ValueError):
+            renderer_identity_from_native_logs("opengl renderer: unknown")
+
+        browser = renderer_identity_from_browser_state(
+            {
+                "renderer": "ANGLE (SwiftShaderDevice)",
+                "vendor": "Google Inc.",
+                "version": "WebGL 2.0",
+                "renderer_source": "WEBGL_debug_renderer_info",
+            }
+        )
+        self.assertEqual(browser["backend"], "wasm-webgl2")
+        self.assertEqual(browser["renderer"], "ANGLE (SwiftShaderDevice)")
+        self.assertEqual(
+            renderer_identity_from_browser_log(
+                '{"renderer":"ANGLE (SwiftShaderDevice)",'
+                '"vendor":"Google Inc.","version":"WebGL 2.0",'
+                '"renderer_source":"WEBGL_debug_renderer_info"}'
+            ),
+            browser,
+        )
+
+        harness = (SCRIPT_DIR / "visual_evidence.sh").read_text(encoding="utf-8")
+        cdp = (SCRIPT_DIR / "cdp_capture.py").read_text(encoding="utf-8")
+        self.assertIn("renderer_identity_from_native_logs", harness)
+        self.assertIn("native_renderer_identity", harness)
+        self.assertIn("wasm_renderer_identity", harness)
+        self.assertIn("canvas.getContext('webgl2')", cdp)
+        self.assertIn("gl.getParameter(rendererParameter)", cdp)
+        self.assertIn("gl.getParameter(vendorParameter)", cdp)
+        self.assertIn("gl.getParameter(gl.VERSION)", cdp)
+        self.assertNotIn("glxinfo", harness)
+
+    def test_browser_rejects_invalid_routes_without_history_fallback(self) -> None:
+        source = (GUI_ROOT / "src" / "lib.rs").read_text(encoding="utf-8")
+        start = source.index("let selection = match selection::Selection::from_map")
+        end = source.index("let view_slug", start)
+        selection = source[start:end]
+        self.assertIn("web_sys::console::error_1", selection)
+        self.assertIn("data-atune-selection-error", selection)
+        self.assertIn("return;", selection)
+        self.assertNotIn("selection::Selection::default()", selection)
 
     def test_cleanup_uses_validated_launch_process_groups(self) -> None:
         source = (SCRIPT_DIR / "visual_evidence.sh").read_text(encoding="utf-8")

@@ -77,6 +77,11 @@ impl Study {
         if self.budget.deadline_millis.is_some_and(|at| now >= at) {
             return Ok(None);
         }
+        // Keep finalization from starting between a durable reservation and
+        // the sampler seam. Callback-spawned workers are rejected here while
+        // ordinary optimize workers wait through non-callback bookkeeping;
+        // this retry is therefore still before any objective has run.
+        let _seam_scope = self.enter_seam_scope()?;
         // ---- 1a′. a paused trial already queued to resume outranks new work -
         // A resume wakes an *existing* trial from its checkpoint, so it neither
         // claims a fresh `max_trials` slot nor is blocked by a spent one: the
@@ -307,7 +312,7 @@ impl Study {
 
         // ---- 5. infer and sample the relative space ------------------------
         let fixed = template.map(|t| t.fixed).unwrap_or_default();
-        let space = match self.sampler.infer_relative_space(&view) {
+        let space = match self.seam_call(|| self.sampler.infer_relative_space(&view)) {
             Ok(space) => space,
             Err(error) => {
                 return Err(self.reservation_failure(
@@ -336,7 +341,7 @@ impl Study {
                 ));
             }
         };
-        let drawn = match self.sampler.sample_relative(&view, &meta, &space) {
+        let drawn = match self.seam_call(|| self.sampler.sample_relative(&view, &meta, &space)) {
             Ok(assignment) => assignment,
             Err(error) => {
                 return Err(self.reservation_failure(
@@ -473,6 +478,7 @@ impl Study {
             TrialRuntime {
                 study: self.id,
                 storage: &*self.storage,
+                finalization: &self.finalization,
                 operation,
                 lease: Some(lease),
                 sampler: &*self.sampler,
@@ -545,7 +551,7 @@ impl Study {
     /// the resumed trial's context, or `Ok(None)` when the scheduler offers
     /// nothing (the default and the common case) or every offer lost its wake.
     fn try_scheduler_resume(&self, view: &StudyView, now: u64) -> Result<Option<TrialCtx<'_>>> {
-        for command in self.scheduler.resume_candidates(view)? {
+        for command in self.seam_call(|| self.scheduler.resume_candidates(view))? {
             match command {
                 Command::ResumeTrial(target) => self.enqueue_resume_if_paused(target)?,
             }
@@ -798,6 +804,7 @@ impl Study {
             TrialRuntime {
                 study: self.id,
                 storage: &*self.storage,
+                finalization: &self.finalization,
                 operation,
                 lease: Some(lease),
                 sampler: &*self.sampler,

@@ -23,12 +23,13 @@ use crate::space::{Assignment, Distribution, GrowthReplay, ParamValue, SpacePoli
 use crate::storage::outbox::REPLACEMENT_STATE;
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{
-    AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FinalizationIntent,
-    FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion,
-    OutboxEffectIntent, OutboxKey, OutboxPhase, ReplacementOutcome, ReplacementSpec,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, Storage, TerminalOutcome, TerminalRequest,
-    TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+    AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FinalizationAcquireRequest,
+    FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffect,
+    OutboxEffectCompletion, OutboxEffectIntent, OutboxKey, OutboxPhase, ReplacementOutcome,
+    ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope, Storage, TerminalOutcome,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
+use crate::study::finalization::{FinalizationLease, FinalizationRuntime};
 use crate::study::observer::{StudyEvent, StudyObserver, emit as emit_event};
 use crate::study::runtime::{LeaseGuard, TrialRuntime, WriteScope, sole_value};
 use crate::study::space_policy;
@@ -317,7 +318,7 @@ pub struct Study {
     /// decision-point discipline.
     growth: Mutex<GrowthCache>,
     /// Trials waiting to be created, with the attempt number each carries.
-    queue: Mutex<VecDeque<Queued>>,
+    queue: Arc<Mutex<VecDeque<Queued>>>,
     /// Retry/fork records already durably created by an outbox effect and
     /// waiting for this handle to claim them.
     replacements: Mutex<VecDeque<PendingReplacement>>,
@@ -343,6 +344,8 @@ pub struct Study {
     /// handle itself is dropped, which is the same leak the abandoned lease
     /// already represents.
     operations: Mutex<BTreeMap<TrialId, OperationId>>,
+    /// Local admission for shared sampler/scheduler seams and finalization.
+    finalization: Arc<FinalizationRuntime>,
 }
 
 impl core::fmt::Debug for Study {
@@ -361,6 +364,14 @@ impl core::fmt::Debug for Study {
 }
 
 impl Study {
+    /// Local source files protected from export replacement.
+    ///
+    /// See [`Storage::backing_paths`] for the unknown-provenance contract.
+    #[must_use]
+    pub fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.storage.backing_paths()
+    }
+
     /// Starts building a study.
     ///
     /// Storage is [in-memory by default](StudyBuilder::storage); call
@@ -432,7 +443,8 @@ impl Study {
     /// Emits one committed lifecycle event to tracing and the injected
     /// observer, if any.
     fn emit(&self, event: StudyEvent) {
-        emit_event(self.observer.as_deref(), event);
+        self.finalization
+            .with_user_callback(|| emit_event(self.observer.as_deref(), event));
     }
 
     /// Remembers the operation a trial entered `Running` under, so that the
@@ -483,6 +495,67 @@ impl Study {
                 "Study ask/tell requires a storage TrialLifecycleStorage capability".into(),
             )
         })
+    }
+
+    /// Runs one sampler/scheduler seam call under local finalization admission.
+    ///
+    /// Admission waits through non-callback finalization bookkeeping and
+    /// returns typed backpressure while a finalization callback is running.
+    /// The coordinator mutex is released before the seam callback starts, so
+    /// callback-triggered reentry and callback-joined workers cannot deadlock.
+    pub(super) fn seam_call<T>(&self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.finalization.enter_seam_wait()?;
+        callback()
+    }
+
+    /// Holds seam admission across the storage and sampler portions of
+    /// [`ask`](Self::ask). This prevents a finalizer from starting between an
+    /// ask's reservation and its sampler callback; callback-spawned workers
+    /// still receive immediate typed backpressure before reserving work.
+    pub(super) fn enter_seam_scope(&self) -> Result<crate::study::finalization::SeamCall<'_>> {
+        self.finalization.enter_seam_wait()
+    }
+
+    /// Starts exclusive local finalization admission.
+    pub(super) fn enter_finalization(&self) -> Result<FinalizationLease<'_>> {
+        let local = self.finalization.enter_finalization()?;
+        let lifecycle = self.lifecycle()?;
+        let token = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(self.id))?;
+        FinalizationLease::start(local, Arc::clone(&self.storage), token)
+    }
+
+    /// Tries to start recovery after a state-free terminal commit. Local
+    /// contention is a normal handoff to another same-handle drainer and is
+    /// reported as `None`; durable ownership contention remains a typed error
+    /// so another handle or process cannot be mistaken for a successful drain.
+    pub(super) fn try_enter_finalization_for_recovery(
+        &self,
+    ) -> Result<Option<FinalizationLease<'_>>> {
+        let local = match self.finalization.enter_finalization() {
+            Ok(local) => local,
+            Err(Error::Backpressure(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let lifecycle = self.lifecycle()?;
+        let token = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(self.id))?;
+        Ok(Some(FinalizationLease::start(
+            local,
+            Arc::clone(&self.storage),
+            token,
+        )?))
+    }
+
+    /// Requests that the currently active finalization drainer rescan durable
+    /// outboxes before it releases local admission. Returns `true` when the
+    /// request was accepted by an active drainer; callers must recover
+    /// independently when it already released local admission.
+    pub(super) fn request_finalization_rescan(&self) -> Result<bool> {
+        self.finalization.request_rescan_if_active()
+    }
+
+    /// Whether an ordinary sampler or scheduler callback is in flight.
+    pub(super) fn seam_calls_in_flight(&self) -> Result<bool> {
+        self.finalization.has_seam_calls()
     }
 
     /// Recovers a claim whose commit may have succeeded before its response
@@ -629,7 +702,7 @@ impl Study {
                     .into(),
             ));
         }
-        if self.sampler.state()?.is_some() {
+        if self.seam_call(|| self.sampler.state())?.is_some() {
             return Err(Error::Unsupported(
                 "this study declares an open search space, and the configured sampler persists \
                  bound-relative state that a moved bound would silently reinterpret; use a \
@@ -1187,6 +1260,32 @@ pub struct StudyBuilder {
     /// and is consulted only by [`create`](StudyBuilder::create);
     /// [`load`](StudyBuilder::load) reads slots on demand, never this field.
     policy: SpacePolicy,
+    /// A queue borrowed from an existing study for a compatible load.
+    shared_queue: Option<SharedQueue>,
+    /// Finalization admission borrowed from an existing study for a compatible
+    /// load. This is separate from [`shared_queue`](Self::shared_queue): queue
+    /// sharing alone must not imply that opaque sampler/scheduler state is
+    /// shared safely.
+    shared_finalization: Option<SharedFinalization>,
+}
+
+/// The narrow state a builder needs to share template ownership with a study.
+///
+/// Keeping the queue and its compatibility identity together means a loaded
+/// handle can borrow the queue without retaining the source handle (or any
+/// callbacks attached to it).
+struct SharedQueue {
+    queue: Arc<Mutex<VecDeque<Queued>>>,
+    source_id: StudyId,
+    storage: Arc<dyn Storage>,
+}
+
+/// The narrow state a builder needs to share finalization admission with a
+/// study whose sampler and scheduler `Arc`s are also reused by the caller.
+struct SharedFinalization {
+    runtime: Arc<FinalizationRuntime>,
+    source_id: StudyId,
+    storage: Arc<dyn Storage>,
 }
 
 impl core::fmt::Debug for StudyBuilder {
@@ -1226,6 +1325,8 @@ impl StudyBuilder {
             retry: RetryPolicy::none(),
             protocol: None,
             policy: SpacePolicy::new(),
+            shared_queue: None,
+            shared_finalization: None,
         }
     }
 
@@ -1245,6 +1346,47 @@ impl StudyBuilder {
     #[must_use]
     pub fn storage(mut self, storage: Arc<dyn Storage>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Shares template-queue ownership with `source` for a compatible load.
+    ///
+    /// The queue is the only source state retained. A subsequent
+    /// [`load`](Self::load) must name the same study and use the exact same
+    /// storage `Arc`; otherwise it fails before reading or recovering the
+    /// backend. This method is intentionally incompatible with
+    /// [`create`](Self::create), which rejects it before creating anything.
+    #[must_use]
+    pub fn share_queue_from(mut self, source: &Study) -> Self {
+        self.storage = Some(Arc::clone(&source.storage));
+        self.shared_queue = Some(SharedQueue {
+            queue: Arc::clone(&source.queue),
+            source_id: source.id,
+            storage: Arc::clone(&source.storage),
+        });
+        self
+    }
+
+    /// Shares finalization admission with `source` for a compatible load.
+    ///
+    /// This is an explicit companion to [`share_queue_from`](Self::share_queue_from)
+    /// for adapters that rebuild a handle while reusing the same underlying
+    /// mutable sampler and scheduler state. Transparent wrappers may delegate
+    /// to those seams; this method does not select or verify the seam objects.
+    /// It shares only the local finalization runtime, and queue ownership
+    /// remains independent unless [`share_queue_from`](Self::share_queue_from)
+    /// is also used. A subsequent [`load`](Self::load) must name the same study
+    /// and use the exact same storage `Arc`; otherwise it fails before reading
+    /// or recovering the backend. This method is intentionally incompatible
+    /// with [`create`](Self::create), which rejects it before creating anything.
+    #[must_use]
+    pub fn share_finalization_runtime_from(mut self, source: &Study) -> Self {
+        self.storage = Some(Arc::clone(&source.storage));
+        self.shared_finalization = Some(SharedFinalization {
+            runtime: Arc::clone(&source.finalization),
+            source_id: source.id,
+            storage: Arc::clone(&source.storage),
+        });
         self
     }
 
@@ -1383,6 +1525,18 @@ impl StudyBuilder {
     /// [`Error::Conflict`] if the backend enforces unique names and the name
     /// is taken; [`Error::Storage`] on a backend fault.
     pub fn create(mut self, cfg: StudyConfig) -> Result<Study> {
+        if self.shared_queue.is_some() {
+            return Err(Error::Conflict(
+                "share_queue_from is only valid with load; a shared queue cannot create a new study"
+                    .into(),
+            ));
+        }
+        if self.shared_finalization.is_some() {
+            return Err(Error::Conflict(
+                "share_finalization_runtime_from is only valid with load; shared finalization cannot create a new study"
+                    .into(),
+            ));
+        }
         // The protocol is a persisted property of the study: fold a builder-set
         // protocol into the config *before* it is stored, so it is written to
         // the backend and restored on every later resume. If none was set here,
@@ -1403,10 +1557,6 @@ impl StudyBuilder {
         let view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
         let study = self.assemble(id, cfg, view, 0);
         study.register_policy(&policy)?;
-        // A fresh study has no persisted seam state, so this is a no-op — but it
-        // is the same call the resume path makes, so the two are symmetric and a
-        // stateful sampler/scheduler is restored the moment it exists.
-        study.restore_seam_state()?;
         study.emit(StudyEvent::StudyCreated {
             study: study.id,
             worker: study.worker,
@@ -1432,6 +1582,32 @@ impl StudyBuilder {
     /// a backend fault.
     pub fn load(mut self, id: StudyId) -> Result<Study> {
         let storage = self.backend();
+        if let Some(shared) = self.shared_queue.as_ref() {
+            if shared.source_id != id {
+                return Err(Error::Conflict(format!(
+                    "shared template queue belongs to study {}, but load requested study {}",
+                    shared.source_id, id
+                )));
+            }
+            if !Arc::ptr_eq(&shared.storage, &storage) {
+                return Err(Error::Conflict(
+                    "shared template queue requires the exact source storage Arc".into(),
+                ));
+            }
+        }
+        if let Some(shared) = self.shared_finalization.as_ref() {
+            if shared.source_id != id {
+                return Err(Error::Conflict(format!(
+                    "shared finalization runtime belongs to study {}, but load requested study {}",
+                    shared.source_id, id
+                )));
+            }
+            if !Arc::ptr_eq(&shared.storage, &storage) {
+                return Err(Error::Conflict(
+                    "shared finalization runtime requires the exact source storage Arc".into(),
+                ));
+            }
+        }
         let cfg = storage.study_config(id)?;
         self.validate_fan_scheduler(&cfg)?;
         let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
@@ -1442,10 +1618,6 @@ impl StudyBuilder {
         view.apply(deltas, cursor)?;
         let existing = u64::try_from(view.len()).unwrap_or(u64::MAX);
         let study = self.assemble(id, cfg, view, existing);
-        // The resume path: read the persisted sampler and scheduler state back
-        // and hand it to the seams, so a stateful sampler (CMA-ES) or scheduler
-        // (PBT) continues from exactly where the previous handle left off.
-        study.restore_seam_state()?;
         study.recover_finalizations()?;
         study.emit(StudyEvent::StudyLoaded {
             study: study.id,
@@ -1515,12 +1687,19 @@ impl StudyBuilder {
             protocol: cfg.seed_protocol(),
             config: cfg,
             view: Mutex::new(view),
-            queue: Mutex::new(VecDeque::new()),
+            queue: self.shared_queue.take().map_or_else(
+                || Arc::new(Mutex::new(VecDeque::new())),
+                |shared| shared.queue,
+            ),
             replacements: Mutex::new(VecDeque::new()),
             resume_queue: Mutex::new(VecDeque::new()),
             reserved: AtomicU64::new(existing_trials),
             operations: Mutex::new(BTreeMap::new()),
             growth: Mutex::new(GrowthCache::default()),
+            finalization: self.shared_finalization.take().map_or_else(
+                || Arc::new(FinalizationRuntime::new()),
+                |shared| shared.runtime,
+            ),
         }
     }
 }
@@ -1730,6 +1909,31 @@ mod carryover_tests {
             TrialLifecycleStorage::observe(&self.inner, trial)
         }
 
+        fn observe_finalization(
+            &self,
+            study: StudyId,
+        ) -> Result<crate::storage::FinalizationObservation> {
+            TrialLifecycleStorage::observe_finalization(&self.inner, study)
+        }
+
+        fn acquire_finalization(
+            &self,
+            request: crate::storage::FinalizationAcquireRequest,
+        ) -> Result<crate::storage::FinalizationToken> {
+            TrialLifecycleStorage::acquire_finalization(&self.inner, request)
+        }
+
+        fn renew_finalization(
+            &self,
+            token: crate::storage::FinalizationToken,
+        ) -> Result<crate::storage::FinalizationObservation> {
+            TrialLifecycleStorage::renew_finalization(&self.inner, token)
+        }
+
+        fn release_finalization(&self, token: crate::storage::FinalizationToken) -> Result<()> {
+            TrialLifecycleStorage::release_finalization(&self.inner, token)
+        }
+
         fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
             TrialLifecycleStorage::claim(&self.inner, request)
         }
@@ -1758,11 +1962,37 @@ mod carryover_tests {
             TrialLifecycleStorage::terminal_with_intent(&self.inner, request, intent)
         }
 
+        fn terminal_with_intent_owned(
+            &self,
+            owner: crate::storage::FinalizationToken,
+            request: TerminalRequest,
+            intent: crate::storage::FinalizationIntent,
+        ) -> Result<crate::storage::OutboxKey> {
+            TrialLifecycleStorage::terminal_with_intent_owned(&self.inner, owner, request, intent)
+        }
+
         fn advance_outbox(
             &self,
             request: crate::storage::OutboxAdvanceRequest,
         ) -> Result<crate::storage::OutboxPhase> {
             TrialLifecycleStorage::advance_outbox(&self.inner, request)
+        }
+
+        fn mutate_owned(
+            &self,
+            owner: crate::storage::FinalizationToken,
+            request: FencedMutationRequest,
+        ) -> Result<()> {
+            TrialLifecycleStorage::mutate_owned(&self.inner, owner, request)
+        }
+
+        fn advance_outbox_owned(
+            &self,
+            owner: crate::storage::FinalizationToken,
+            request: crate::storage::OutboxAdvanceRequest,
+            operation: crate::OperationId,
+        ) -> Result<crate::storage::OutboxPhase> {
+            TrialLifecycleStorage::advance_outbox_owned(&self.inner, owner, request, operation)
         }
 
         fn get_outbox(
@@ -2393,5 +2623,115 @@ mod telemetry_tests {
             dark, lit,
             "telemetry is observation only: the same seed produces the same study either way"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "the queue-sharing tests use infallible setup"
+)]
+mod shared_queue_tests {
+    use super::Study;
+    use crate::clock::ManualClock;
+    use crate::space::{Assignment, Distribution, ParamValue};
+    use crate::storage::MemStorage;
+    use crate::study::StudyConfig;
+    use crate::trial::TrialTemplate;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_loaded_handle_shares_the_source_queue_in_fifo_order() {
+        let storage: Arc<dyn crate::storage::Storage> = Arc::new(MemStorage::new());
+        let source = Study::builder()
+            .storage(Arc::clone(&storage))
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(StudyConfig::new("shared-queue"))
+            .unwrap();
+
+        for value in [0.125, 0.875] {
+            let mut fixed = Assignment::new();
+            fixed.insert("x".to_owned(), ParamValue::F64(value));
+            source.enqueue(TrialTemplate::fixed(fixed)).unwrap();
+        }
+
+        let loaded = Study::builder()
+            .storage(Arc::clone(&storage))
+            .share_queue_from(&source)
+            .load(source.id())
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&source.queue, &loaded.queue),
+            "compatible loaded handles must share one queue"
+        );
+
+        let mut values = Vec::new();
+        while let Some(mut ctx) = loaded.ask().unwrap() {
+            let value = ctx
+                .suggest("x", &Distribution::float(0.0, 1.0).unwrap())
+                .unwrap()
+                .as_f64()
+                .unwrap();
+            loaded.tell(ctx, 0.0.into()).unwrap();
+            values.push(value);
+            if values.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(values, [0.125, 0.875]);
+    }
+
+    #[test]
+    fn sharing_rejects_create_and_incompatible_load_before_use() {
+        let source_storage: Arc<dyn crate::storage::Storage> = Arc::new(MemStorage::new());
+        let source = Study::builder()
+            .storage(Arc::clone(&source_storage))
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(StudyConfig::new("shared-queue-reject"))
+            .unwrap();
+
+        assert!(matches!(
+            Study::builder()
+                .share_queue_from(&source)
+                .create(StudyConfig::new("must-not-create")),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Study::builder()
+                .share_finalization_runtime_from(&source)
+                .create(StudyConfig::new("must-not-create-runtime")),
+            Err(crate::error::Error::Conflict(_))
+        ));
+
+        let other = Study::builder()
+            .storage(Arc::clone(&source_storage))
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(StudyConfig::new("other"))
+            .unwrap();
+        assert!(matches!(
+            Study::builder().share_queue_from(&source).load(other.id()),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Study::builder()
+                .share_finalization_runtime_from(&source)
+                .load(other.id()),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Study::builder()
+                .share_queue_from(&source)
+                .storage(Arc::new(MemStorage::new()))
+                .load(source.id()),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Study::builder()
+                .share_finalization_runtime_from(&source)
+                .storage(Arc::new(MemStorage::new()))
+                .load(source.id()),
+            Err(crate::error::Error::Conflict(_))
+        ));
     }
 }

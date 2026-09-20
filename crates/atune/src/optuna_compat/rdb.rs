@@ -110,6 +110,8 @@ use atune_core::study::{Direction, Study, StudyConfig, StudyReader};
 use atune_core::trial::{FrozenTrial, TrialState};
 use rusqlite::{Connection, params};
 
+use crate::output::OutputPlan;
+
 use super::datetime::millis_to_iso8601;
 use super::json::Json;
 use super::mapping::{direction_code, distribution_json, internal_repr, state_code};
@@ -280,7 +282,7 @@ pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
         .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
         .collect();
 
-    write_rdb(path, config, &user_attrs, &exports)
+    write_rdb_with_provenance(path, study.backing_paths(), config, &user_attrs, &exports)
 }
 
 /// Reads a non-recovering [`StudyReader`] and writes the observer snapshot to
@@ -306,7 +308,7 @@ pub fn export_reader_rdb(reader: &StudyReader, path: &Path) -> Result<()> {
         .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
         .collect();
 
-    write_rdb(path, config, &user_attrs, &exports)
+    write_rdb_with_provenance(path, reader.backing_paths(), config, &user_attrs, &exports)
 }
 
 /// Writes the whole database for a study's `config` and prepared `trials`.
@@ -315,23 +317,31 @@ pub fn export_reader_rdb(reader: &StudyReader, path: &Path) -> Result<()> {
 /// caller assembling them from elsewhere — uses it directly). Everything runs in
 /// **one transaction**: either the file is a complete Optuna study or it is not
 /// written at all.
+#[cfg(test)]
 fn write_rdb(
     path: &Path,
     config: &StudyConfig,
     user_attrs: &UserAttrs,
     trials: &[ExportTrial<'_>],
 ) -> Result<()> {
-    validate_export_attrs(user_attrs, trials)?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|err| {
-            Error::Storage(format!(
-                "optuna rdb export: could not replace existing file `{}`: {err}",
-                path.display()
-            ))
-        })?;
-    }
+    write_rdb_with_provenance(path, None, config, user_attrs, trials)
+}
 
-    let mut conn = Connection::open(path).map_err(|err| sql("opening the database", &err))?;
+/// Validates and stages an RDB export before opening `SQLite` on the temporary
+/// path. The connection is closed before the staged artifact is published.
+fn write_rdb_with_provenance(
+    path: &Path,
+    protected: Option<Vec<std::path::PathBuf>>,
+    config: &StudyConfig,
+    user_attrs: &UserAttrs,
+    trials: &[ExportTrial<'_>],
+) -> Result<()> {
+    validate_export_attrs(user_attrs, trials)?;
+    let plan = OutputPlan::new(protected, &[path])?;
+    let staged = plan.stage(path)?;
+
+    let mut conn =
+        Connection::open(staged.path()).map_err(|err| sql("opening the database", &err))?;
     let tx = conn
         .transaction()
         .map_err(|err| sql("beginning the transaction", &err))?;
@@ -364,7 +374,11 @@ fn write_rdb(
     write_trials(&tx, config, trials)?;
 
     tx.commit()
-        .map_err(|err| sql("committing the export", &err))
+        .map_err(|err| sql("committing the export", &err))?;
+    // SQLite must release its path and file handles before the staged file is
+    // atomically renamed to the requested destination.
+    drop(conn);
+    staged.publish()
 }
 
 /// One `study_directions` row per objective, direction stored as its enum name.
@@ -1123,6 +1137,34 @@ mod tests {
             !path.exists(),
             "validation must happen before destination creation"
         );
+    }
+
+    #[test]
+    fn invalid_attrs_leave_existing_rdb_output_intact() {
+        let path = temp_db("attrs-existing");
+        let original = b"keep this database";
+        std::fs::write(&path, original).unwrap();
+
+        let mut forged = FrozenTrial::new(
+            atune_core::id::TrialId::new(1),
+            atune_core::id::TrialNumber::new(0),
+            atune_core::id::StudyId::new(0),
+            0,
+        );
+        forged
+            .user_attrs
+            .insert("atune:invalid".into(), serde_json::json!(true));
+        let config = StudyConfig::new("collision-existing");
+        let error = write_rdb(
+            &path,
+            &config,
+            &UserAttrs::new(),
+            &[ExportTrial::new(&forged, None)],
+        )
+        .unwrap_err();
+        assert!(matches!(error, atune_core::Error::Conflict(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

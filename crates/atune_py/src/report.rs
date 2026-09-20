@@ -59,7 +59,6 @@ pub(crate) struct ReevalReport {
     #[pyo3(get)]
     best: Option<u64>,
     /// One [`ReevalEntry`] per re-evaluated configuration, in tune-ranked order.
-    #[pyo3(get)]
     entries: Py<pyo3::types::PyList>,
 }
 
@@ -82,6 +81,12 @@ impl ReevalReport {
 
 #[pymethods]
 impl ReevalReport {
+    /// One [`ReevalEntry`] per re-evaluated configuration, in tune-ranked order.
+    #[getter]
+    fn entries<'py>(&self, py: Python<'py>) -> Bound<'py, pyo3::types::PyList> {
+        self.entries.bind(py).clone()
+    }
+
     /// A short repr naming the direction and test-ranked best.
     fn __repr__(&self) -> String {
         match self.best {

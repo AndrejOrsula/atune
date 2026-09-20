@@ -28,6 +28,8 @@
 #[cfg(any(feature = "conformance", test))]
 pub mod conformance;
 pub mod failover;
+pub mod finalization;
+mod import_batch;
 #[cfg(feature = "system")]
 mod journal;
 pub mod lifecycle;
@@ -35,9 +37,15 @@ pub mod lifecycle;
 pub mod lifecycle_conformance;
 mod mem;
 pub mod outbox;
+pub mod outbox_page;
 pub(crate) mod trial_state;
 
 pub use failover::{FailedOver, FailoverPolicy, fail_over_stale};
+pub use finalization::{FinalizationAcquireRequest, FinalizationObservation, FinalizationToken};
+pub use import_batch::{
+    AtomicImportStorage, ImportBatch, ImportBatchResult, ImportOutcome, ImportStudy, ImportTrial,
+    ImportTrialOutcome, apply_import_batch,
+};
 #[cfg(feature = "system")]
 pub use journal::{Durability, JournalOptions, JournalStorage};
 pub use lifecycle::{
@@ -52,6 +60,10 @@ pub use outbox::{
     OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
     OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, REPLACEMENT_BLOB_KIND,
     REPLACEMENT_BLOB_VERSION, ReplacementOutcome, ReplacementSpec, replacement_scope,
+};
+pub use outbox_page::{
+    DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS, OutboxCursor, OutboxPage,
+    OutboxPageItem, OutboxPageRequest,
 };
 
 use crate::attrs::UserAttrs;
@@ -490,6 +502,132 @@ impl StorageSnapshot {
     }
 }
 
+fn read_outbox_pages<S: Storage + ?Sized>(
+    storage: &S,
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+) -> Result<Vec<OutboxRecord>> {
+    let mut page_request = OutboxPageRequest::defaults(study);
+    let mut expected_horizon = None;
+    let mut previous = None;
+    let mut seen_keys = BTreeSet::new();
+    let mut outboxes = Vec::new();
+
+    loop {
+        let page = lifecycle.list_outbox_page(page_request.clone())?;
+        let page_horizon = page.horizon;
+        let page_more = page.more;
+        let page_next = page.next;
+        let (page_last, page_outboxes) = read_outbox_page_items(
+            storage,
+            study,
+            page_horizon,
+            page.items,
+            &mut expected_horizon,
+            &mut previous,
+            &mut seen_keys,
+        )?;
+        outboxes.extend(page_outboxes);
+
+        match (page_more, page_next, page_last) {
+            (false, None, _) => break,
+            (false, Some(_), _) => {
+                return Err(crate::error::Error::Conflict(
+                    "outbox page supplied a continuation after the final page".into(),
+                ));
+            }
+            (true, None, _) => {
+                return Err(crate::error::Error::Conflict(
+                    "outbox page marked more data without a continuation".into(),
+                ));
+            }
+            (true, Some(_), None) => {
+                return Err(crate::error::Error::Conflict(
+                    "outbox page marked more data without an item".into(),
+                ));
+            }
+            (true, Some(next), Some(last)) => {
+                if next != last || next.study() != study || next.horizon() != page_horizon {
+                    return Err(crate::error::Error::Conflict(
+                        "outbox page continuation does not follow its final item".into(),
+                    ));
+                }
+                let next_position = (next.position(), next.key());
+                if page_request
+                    .after()
+                    .is_some_and(|after| next_position <= (after.position(), after.key()))
+                {
+                    return Err(crate::error::Error::Conflict(
+                        "outbox page continuation did not advance".into(),
+                    ));
+                }
+                page_request = OutboxPageRequest::defaults(study).with_after(next);
+            }
+        }
+    }
+
+    outboxes.sort_unstable_by_key(|record| record.key);
+    Ok(outboxes)
+}
+
+fn read_outbox_page_items<S: Storage + ?Sized>(
+    storage: &S,
+    study: StudyId,
+    page_horizon: u64,
+    items: impl IntoIterator<Item = OutboxPageItem>,
+    expected_horizon: &mut Option<u64>,
+    previous: &mut Option<(u64, OutboxKey)>,
+    seen_keys: &mut BTreeSet<OutboxKey>,
+) -> Result<(Option<OutboxCursor>, Vec<OutboxRecord>)> {
+    if let Some(horizon) = *expected_horizon {
+        if page_horizon != horizon {
+            return Err(crate::error::Error::Conflict(
+                "outbox page horizon changed during snapshot traversal".into(),
+            ));
+        }
+    } else {
+        *expected_horizon = Some(page_horizon);
+    }
+
+    let mut page_last = None;
+    let mut outboxes = Vec::new();
+    for item in items {
+        let cursor = item.cursor;
+        if cursor.study() != study {
+            return Err(crate::error::Error::Conflict(
+                "outbox page returned a cursor for another study".into(),
+            ));
+        }
+        if cursor.horizon() != page_horizon {
+            return Err(crate::error::Error::Conflict(
+                "outbox page item cursor has an incompatible horizon".into(),
+            ));
+        }
+        if cursor.key() != item.record.key {
+            return Err(crate::error::Error::Conflict(
+                "outbox page item cursor does not match its record key".into(),
+            ));
+        }
+        if !seen_keys.insert(item.record.key) {
+            return Err(crate::error::Error::Conflict(
+                "outbox page traversal returned a duplicate record".into(),
+            ));
+        }
+        let position = (cursor.position(), cursor.key());
+        if previous.is_some_and(|previous| position <= previous) {
+            return Err(crate::error::Error::Conflict(
+                "outbox page traversal did not advance in terminal order".into(),
+            ));
+        }
+        *previous = Some(position);
+        page_last = Some(cursor);
+        if storage.get_trial(item.record.key.trial_id())?.study == study {
+            outboxes.push(item.record);
+        }
+    }
+    Ok((page_last, outboxes))
+}
+
 /// The stable identity data exposed by the optional study catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudySummary {
@@ -605,6 +743,17 @@ pub trait StudyCatalog: Send + Sync {
 /// are not suggestions — samplers, schedulers and the determinism contract all
 /// rest on them, and the conformance suite asserts them.
 pub trait Storage: Send + Sync {
+    /// Local files that an exporter must never replace, including fixed sidecars.
+    ///
+    /// `None` means provenance is unknown; callers must not infer that replacing
+    /// an existing output is safe. `Some(Vec::new())` explicitly identifies a
+    /// backend with no local backing files. Paths must be absolute and captured
+    /// at opening, not resolved against a later working directory. This
+    /// additive capability performs no filesystem operations in the model layer.
+    fn backing_paths(&self) -> Option<Vec<std::path::PathBuf>> {
+        None
+    }
+
     /// Creates a study and returns its identity.
     ///
     /// # Invariants
@@ -950,14 +1099,18 @@ pub trait Storage: Send + Sync {
     /// [`SnapshotConsistency::BestEffort`]: for each pass it makes one
     /// [`sync`](Self::sync) trial-list read, one [`get_state`](Self::get_state)
     /// call per concrete scope, and, when the request includes an outbox and
-    /// the lifecycle capability is present, one
-    /// [`TrialLifecycleStorage::list_outbox`] call followed by one
-    /// [`get_trial`](Self::get_trial) call per listed record. Concrete scopes
-    /// are the explicit scopes plus the per-returned-trial selectors; named
-    /// prefixes cannot be enumerated by this fallback. This keeps third-party
-    /// storage implementations source-compatible, but concurrent writes can
-    /// appear between those calls. Built-in backends override this method and
-    /// perform every component under one lock or transaction.
+    /// the lifecycle capability is present, finite
+    /// [`TrialLifecycleStorage::list_outbox_page`] pages followed by one
+    /// [`get_trial`](Self::get_trial) call per listed record. If the page
+    /// capability is unsupported or a record exceeds its finite page budget,
+    /// the source-compatible [`TrialLifecycleStorage::list_outbox`] fallback
+    /// is used. The full snapshot remains potentially unbounded and retains
+    /// [`SnapshotConsistency::BestEffort`]. Concrete scopes are the explicit
+    /// scopes plus the per-returned-trial selectors; named prefixes cannot be
+    /// enumerated by this fallback. This keeps third-party storage
+    /// implementations source-compatible, but concurrent writes can appear
+    /// between those calls. Built-in backends override this method and perform
+    /// every component under one lock or transaction.
     ///
     /// [`crate::study::StudySnapshot`] may make one second fallback pass when
     /// returned trial parameters reveal policy names absent from the immutable
@@ -982,10 +1135,23 @@ pub trait Storage: Send + Sync {
         if request.include_outbox
             && let Some(lifecycle) = self.trial_lifecycle()
         {
-            for record in lifecycle.list_outbox()? {
-                if self.get_trial(record.key.trial_id())?.study == request.study {
-                    outboxes.push(record);
+            match read_outbox_pages(self, lifecycle, request.study) {
+                Ok(page_outboxes) => outboxes = page_outboxes,
+                Err(
+                    crate::error::Error::Unsupported(_) | crate::error::Error::ResourceLimit { .. },
+                ) => {
+                    // A full snapshot is an explicitly unbounded public
+                    // result. Preserve the old source-compatible behavior
+                    // when a backend has no page capability or one record is
+                    // larger than the finite page budget.
+                    for record in lifecycle.list_outbox()? {
+                        if self.get_trial(record.key.trial_id())?.study == request.study {
+                            outboxes.push(record);
+                        }
+                    }
+                    outboxes.sort_unstable_by_key(|record| record.key);
                 }
+                Err(error) => return Err(error),
             }
         }
 
@@ -1005,6 +1171,17 @@ pub trait Storage: Send + Sync {
     /// `None` as [`Error::Unsupported`](crate::error::Error::Unsupported), not
     /// reconstruct the operations from the raw CRUD methods.
     fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        None
+    }
+
+    /// Returns the backend's whole-import atomic-publication capability, if
+    /// available.
+    ///
+    /// This additive default keeps existing storage implementations source
+    /// compatible. Import callers must treat `None` as
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported), not emulate
+    /// atomic publication with a sequence of ordinary CRUD calls.
+    fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
         None
     }
 

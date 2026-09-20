@@ -26,7 +26,7 @@ use std::sync::Arc;
 use atune::optuna_compat;
 use atune::space::{Distribution, ParamValue, Scale};
 use atune::storage::JournalStorage;
-use atune::study::{Direction, Study, StudyConfig};
+use atune::study::{Direction, Study, StudyConfig, StudyReader};
 use atune::trial::{FrozenTrial, TrialState};
 use serde_json::Value;
 
@@ -98,15 +98,15 @@ fn populate_multi_objective(path: &Path) {
 }
 
 /// Loads the study in `path` read-only, as the CLI does.
-fn load(path: &Path) -> Study {
+fn load(path: &Path) -> StudyReader {
     let storage = Arc::new(JournalStorage::open_read_only(path).unwrap());
-    Study::builder().storage(storage).load(STUDY_ID).unwrap()
+    StudyReader::load(storage, STUDY_ID).unwrap()
 }
 
 /// Exports a study to an in-memory op log, parsed one op per line.
-fn export_ops(study: &Study) -> Vec<Value> {
+fn export_ops(study: &StudyReader) -> Vec<Value> {
     let mut buf = Vec::new();
-    optuna_compat::export_study(study, &mut buf).unwrap();
+    optuna_compat::export_reader(study, &mut buf).unwrap();
     let text = String::from_utf8(buf).unwrap();
     text.lines()
         .map(|line| serde_json::from_str(line).expect("each op is one JSON object"))
@@ -325,7 +325,7 @@ fn optuna_4_9_loads_and_matches_single_objective() {
 
     let study = load(&atj);
     let mut file = std::fs::File::create(&optuna_log).unwrap();
-    optuna_compat::export_study(&study, &mut file).unwrap();
+    optuna_compat::export_reader(&study, &mut file).unwrap();
     drop(file);
 
     let dump = optuna_dump(&optuna_log, SINGLE_NAME);
@@ -337,7 +337,7 @@ fn optuna_4_9_loads_and_matches_single_objective() {
     );
     assert_eq!(dump["directions"], serde_json::json!(["MINIMIZE"]));
 
-    let view = study.view().unwrap();
+    let view = study.snapshot().view();
     let mut atune_trials: Vec<FrozenTrial> = view.all().cloned().collect();
     atune_trials.sort_by_key(|trial| trial.number.get());
     let optuna_trials = dump["trials"].as_array().unwrap();
@@ -411,7 +411,7 @@ fn optuna_4_9_loads_and_matches_multi_objective() {
 
     let study = load(&atj);
     let mut file = std::fs::File::create(&optuna_log).unwrap();
-    optuna_compat::export_study(&study, &mut file).unwrap();
+    optuna_compat::export_reader(&study, &mut file).unwrap();
     drop(file);
 
     let dump = optuna_dump(&optuna_log, MULTI_NAME);
@@ -420,7 +420,7 @@ fn optuna_4_9_loads_and_matches_multi_objective() {
         serde_json::json!(["MINIMIZE", "MAXIMIZE"])
     );
 
-    let view = study.view().unwrap();
+    let view = study.snapshot().view();
     let mut atune_trials: Vec<FrozenTrial> = view.all().cloned().collect();
     atune_trials.sort_by_key(|trial| trial.number.get());
     let optuna_trials = dump["trials"].as_array().unwrap();

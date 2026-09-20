@@ -150,27 +150,56 @@ impl Drop for RawTerminal {
     }
 }
 
-/// The refresh loop: summarize, draw, wait for input or the timer.
+/// The refresh loop: draw the existing snapshot first, then refresh between
+/// frames while waiting for input or the timer.
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     reader: &mut StudyReader,
     interval: Duration,
 ) -> CliResult<()> {
     let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+    run_loop_with_events(reader, interval, event::poll, event::read, |summary| {
+        terminal.draw(|frame| draw(frame, summary, interval_ms))?;
+        Ok(())
+    })
+}
+
+/// Runs the observation part of [`run_loop`] with injectable terminal events.
+///
+/// Keeping event polling and frame drawing as callbacks makes the ordering
+/// independently testable: the reader's existing snapshot is drawn first,
+/// then a timer event refreshes it before the next frame. Production supplies
+/// crossterm's event functions and the real terminal draw callback.
+fn run_loop_with_events<Poll, Read, Draw>(
+    reader: &mut StudyReader,
+    interval: Duration,
+    mut poll: Poll,
+    mut read: Read,
+    mut draw_frame: Draw,
+) -> CliResult<()>
+where
+    Poll: FnMut(Duration) -> io::Result<bool>,
+    Read: FnMut() -> io::Result<Event>,
+    Draw: FnMut(&StudySummary) -> CliResult<()>,
+{
+    // `StudyReader::new` already performed the initial read. Render that
+    // snapshot as the first frame; refreshing here would immediately read the
+    // same state a second time before anything could change.
+    let mut summary = StudySummary::from_reader(reader)?;
     loop {
-        reader.refresh()?;
-        let summary = StudySummary::from_reader(reader)?;
-        terminal.draw(|frame| draw(frame, &summary, interval_ms))?;
+        draw_frame(&summary)?;
         // Block for at most `interval`: a keypress redraws immediately, the
         // timeout redraws with a fresh snapshot. A resize event just falls
         // through and the next `draw` uses the new terminal size.
-        if event::poll(interval)?
-            && let Event::Key(key) = event::read()?
+        if poll(interval)?
+            && let Event::Key(key) = read()?
             && key.kind != KeyEventKind::Release
             && is_quit(&key)
         {
             return Ok(());
         }
+        reader.refresh()?;
+        summary = StudySummary::from_reader(reader)?;
     }
 }
 
@@ -551,16 +580,20 @@ fn spark_bars(history: &[(u64, f64)], direction: Option<Direction>) -> Vec<u64> 
     reason = "tests may panic and compare exact values"
 )]
 mod tests {
-    use super::{TerminalSetupRollback, draw, render_into, spark_bars};
+    use super::{
+        Event, KeyCode, KeyEvent, KeyModifiers, TerminalSetupRollback, draw, render_into,
+        run_loop_with_events, spark_bars,
+    };
     use crate::summary::StudySummary;
     use atune::id::{StudyId, TrialId, TrialNumber};
     use atune::space::{Distribution, ParamValue};
     use atune::storage::{
-        FinalizationIntent, JournalStorage, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord,
-        SnapshotConsistency, Storage, TerminalOutcome,
+        Cursor, FinalizationIntent, JournalStorage, MemStorage, OutboxEffectKey, OutboxKey,
+        OutboxPhase, OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
+        StorageSnapshot, TerminalOutcome,
     };
     use atune::study::{Direction, StudyConfig, StudyReader, StudyView};
-    use atune::trial::{FrozenTrial, TrialState};
+    use atune::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -568,8 +601,105 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     const STUDY: StudyId = StudyId::new(0);
+
+    /// A real in-memory backend with a counter around its hydrated read seam.
+    struct CountingStorage {
+        inner: Arc<MemStorage>,
+        snapshot_reads: AtomicUsize,
+    }
+
+    impl CountingStorage {
+        fn new(inner: Arc<MemStorage>) -> Self {
+            Self {
+                inner,
+                snapshot_reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn snapshot_reads(&self) -> usize {
+            self.snapshot_reads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Storage for CountingStorage {
+        fn create_study(&self, config: StudyConfig) -> atune::Result<StudyId> {
+            self.inner.create_study(config)
+        }
+
+        fn study_config(&self, study: StudyId) -> atune::Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> atune::Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(
+            &self,
+            trial: TrialId,
+            from: TrialState,
+            to: TrialState,
+        ) -> atune::Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(
+            &self,
+            trial: TrialId,
+            batch: &[(String, Distribution, ParamValue)],
+        ) -> atune::Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> atune::Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> atune::Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> atune::Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> atune::Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> atune::Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: Scope) -> atune::Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn read_snapshot(&self, request: &SnapshotRequest) -> atune::Result<StorageSnapshot> {
+            self.snapshot_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_snapshot(request)
+        }
+
+        fn sync(
+            &self,
+            study: StudyId,
+            cursor: Cursor,
+        ) -> atune::Result<(Vec<atune::trial::TrialDelta>, Cursor)> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> atune::Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
 
     /// A trial with a state, an objective value, and one `lr` parameter.
     fn trial(number: u64, state: TrialState, value: Option<f64>, lr: f64) -> FrozenTrial {
@@ -709,6 +839,59 @@ mod tests {
         assert!(text.contains("best trial #2"));
         assert!(text.contains("3 complete"));
         assert!(text.contains("refresh 500ms"));
+    }
+
+    #[test]
+    fn first_frame_uses_initial_hydration_and_first_timer_refreshes_once() {
+        let config = StudyConfig::new("counted")
+            .with_directions([Direction::Minimize])
+            .unwrap();
+        let inner = Arc::new(MemStorage::new());
+        let study = inner.create_study(config).unwrap();
+        let storage = Arc::new(CountingStorage::new(Arc::clone(&inner)));
+        let mut reader = StudyReader::new(storage.clone(), study).unwrap();
+        assert_eq!(
+            storage.snapshot_reads(),
+            1,
+            "reader construction performs the one intended initial hydration"
+        );
+
+        let mut poll_calls = 0;
+        let mut read_calls = 0;
+        let mut frames = Vec::new();
+        run_loop_with_events(
+            &mut reader,
+            Duration::from_millis(1),
+            |duration| {
+                assert_eq!(duration, Duration::from_millis(1));
+                poll_calls += 1;
+                Ok(poll_calls == 2)
+            },
+            || {
+                read_calls += 1;
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE,
+                )))
+            },
+            |summary| {
+                frames.push((storage.snapshot_reads(), summary.counts.total));
+                if frames.len() == 1 {
+                    inner.create_trial(study, None).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(frames, [(1, 0), (2, 1)]);
+        assert_eq!(poll_calls, 2, "one timeout then one quit event");
+        assert_eq!(read_calls, 1, "only the quit poll reads a key event");
+        assert_eq!(
+            storage.snapshot_reads(),
+            2,
+            "the first timer causes exactly one refresh; quit causes none"
+        );
     }
 
     #[test]

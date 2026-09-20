@@ -18,7 +18,9 @@
 
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::seed_protocol::ReplicateResult;
-use atune_core::space::{Distribution, ParamValue};
+#[cfg(not(target_arch = "wasm32"))]
+use atune_core::space::Open;
+use atune_core::space::{Distribution, ParamValue, SpacePolicy};
 use atune_core::storage::SnapshotConsistency;
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
@@ -32,6 +34,74 @@ use crate::data::StudyData;
 /// determinism test both rely on.
 pub(crate) fn demo_studies() -> Vec<StudyData> {
     vec![pbt_demo(), pareto_demo(), growth_demo()]
+}
+
+/// The small native-only fixtures used by the deterministic visual harness to
+/// exercise no-data states that the bundled demos intentionally populate.
+///
+/// These are selected only when the native capture path has explicitly set
+/// `ATUNE_GUI_VISUAL_FIXTURE`; they never enter [`demo_studies`] or the browser
+/// build's ordinary startup path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn visual_edge_studies(fixture: &str) -> Option<Vec<StudyData>> {
+    match fixture {
+        "running-only" => Some(vec![running_only_visual_fixture()]),
+        "policy-only" => Some(vec![policy_only_visual_fixture()?]),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn running_only_visual_fixture() -> StudyData {
+    let study = StudyId::new(7);
+    let mut view = StudyView::new(study, vec![Direction::Minimize], None);
+    let mut trial = base_trial(study, 0, None);
+    trial.state = TrialState::Running;
+    trial.params.insert("running", ParamValue::F64(0.5));
+    trial.distributions.insert(
+        "running".to_owned(),
+        Distribution::Float {
+            low: 0.0,
+            high: 1.0,
+            log: false,
+            step: None,
+        },
+    );
+    trial.intermediates = [(1, vec![1.0]), (2, vec![0.5]), (3, vec![0.2])]
+        .into_iter()
+        .collect();
+    view.upsert(trial);
+    let findings = crate::findings::finding_lines(&view);
+    StudyData {
+        name: "visual edge · running only".to_owned(),
+        source: "native visual fixture".to_owned(),
+        consistency: SnapshotConsistency::Atomic,
+        pending_finalizations: Vec::new(),
+        view,
+        policies: SpacePolicy::new(),
+        importances: Vec::new(),
+        findings,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn policy_only_visual_fixture() -> Option<StudyData> {
+    let study = StudyId::new(8);
+    let view = StudyView::new(study, vec![Direction::Minimize], None);
+    let policies = SpacePolicy::new()
+        .insert("policy_only", Open::linear(0.0..=1.0))
+        .ok()?;
+    let findings = crate::findings::finding_lines(&view);
+    Some(StudyData {
+        name: "visual edge · policy only".to_owned(),
+        source: "native visual fixture".to_owned(),
+        consistency: SnapshotConsistency::Atomic,
+        pending_finalizations: Vec::new(),
+        view,
+        policies,
+        importances: Vec::new(),
+        findings,
+    })
 }
 
 // --------------------------------------------------------------------- PBT ---
@@ -114,6 +184,7 @@ fn pbt_demo() -> StudyData {
         consistency: SnapshotConsistency::Atomic,
         pending_finalizations: Vec::new(),
         view,
+        policies: SpacePolicy::new(),
         importances,
         findings,
     }
@@ -222,6 +293,7 @@ fn pareto_demo() -> StudyData {
         consistency: SnapshotConsistency::Atomic,
         pending_finalizations: Vec::new(),
         view,
+        policies: SpacePolicy::new(),
         importances: Vec::new(),
         findings,
     }
@@ -285,6 +357,7 @@ fn growth_demo() -> StudyData {
         consistency: SnapshotConsistency::Atomic,
         pending_finalizations: Vec::new(),
         view,
+        policies: SpacePolicy::new(),
         importances: Vec::new(),
         findings,
     }

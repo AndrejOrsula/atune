@@ -490,6 +490,33 @@ fn a_zero_interval_is_rejected_and_config_is_exposed() {
 }
 
 #[test]
+fn invalid_pb2_configuration_is_rejected_at_report() {
+    let view = view(Direction::Minimize);
+    let trial = reporter(0);
+    for pb2 in [
+        Pb2::new(5).unwrap().with_bottom_fraction(f64::NAN),
+        Pb2::new(5).unwrap().with_top_fraction(f64::INFINITY),
+        Pb2::new(5).unwrap().with_beta(f64::NAN),
+        Pb2::new(5).unwrap().with_beta(f64::INFINITY),
+        Pb2::new(5).unwrap().with_beta(-1.0),
+        Pb2::new(5).unwrap().with_objective(1),
+    ] {
+        assert!(
+            pb2.on_report(&view, &trial, 5, &[0.5]).is_err(),
+            "invalid PB2 configuration must fail before scheduling"
+        );
+    }
+
+    let intentional = Pb2::new(5)
+        .unwrap()
+        .with_candidates(0)
+        .with_refinement_rounds(usize::MAX);
+    assert_eq!(intentional.candidates(), 1);
+    assert_eq!(intentional.refinement_rounds, usize::MAX);
+    assert!(intentional.on_report(&view, &trial, 5, &[0.5]).is_ok());
+}
+
+#[test]
 fn pb2_executes_the_real_aligned_two_seed_report_path() {
     let study = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))

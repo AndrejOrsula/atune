@@ -4,6 +4,18 @@ on:
   push:
     branches:
       - main
+      # `dev` is this repository's default branch and carries every commit of
+      # substance; `main` trails it. Triggering on `main` alone meant this
+      # workflow had not run over 68 commits of `dev`, which is how a clippy
+      # drift of one lint accumulated in a single file without anyone seeing
+      # it: the workflow was not failing, it was not running. Added only after
+      # all 22 steps below were run over this tree by hand, all rc 0, so that
+      # enabling it reports a result rather than discovers one.
+      #
+      # `docs.yml` is deliberately NOT given the same trigger. It carries a
+      # deploy job, so widening its trigger changes what gets published rather
+      # than what gets verified, and that is a decision with an owner.
+      - dev
   pull_request:
   workflow_dispatch:
     inputs:
@@ -42,19 +54,87 @@ env:
 
 jobs:
   release_gate:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
+    # a GitHub-hosted runner even when a self-hosted one carries that label, so
+    # naming `self-hosted` is what routes here. No job here needs the
+    # docker-build label.
+    runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
     timeout-minutes: 60
 
     steps:
+      # This job exhausted the runner's disk on 2026-09-06: the log carried
+      # "Free space left: 47 MB" and nine doctests then failed to link with
+      # `collect2: fatal error: ld terminated with signal 7 [Bus error]`. That
+      # is what ENOSPC looks like from `lld`, which writes its output through a
+      # memory mapping, so the failure names the linker and never the disk.
+      # None of the nine was a real defect.
+      #
+      # This workspace is genuinely large -- `faer`, `gemm`, `egui` and a
+      # `maturin` build of `atune_py`, all in debug with `--all-targets` -- so
+      # the fix is to reclaim space rather than to build less. These four trees
+      # are preinstalled on the image and nothing here uses them.
+      - name: Reclaim runner disk
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -eu
+          df -h /
+          # Only the GitHub-hosted image carries these trees, and only it is
+          # tight enough on disk to need them gone. A self-hosted runner has
+          # neither the trees nor necessarily a passwordless sudo — on
+          # one runner this step failed the whole job with "sudo: a password is
+          # required" while `df` reported 269 GB free on a 1.9 TB disk, so the
+          # reclaim was impossible and pointless at the same time. Attempt it
+          # only where it can work, and never fail the job over it: this step
+          # frees space, it does not assert anything.
+          if sudo -n true 2>/dev/null; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          else
+            echo "no non-interactive sudo; leaving the disk alone (see free space above)"
+          fi
+          df -h /
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
+
+      # The pinned action only updates GITHUB_PATH on its fresh-install branch.
+      # A self-hosted runner can therefore leave an older cargo/rustc earlier on
+      # PATH when the requested toolchain is already installed. Make the
+      # rustup proxies authoritative before cache keys or any build command are
+      # evaluated, and refuse to continue if they do not select the requested
+      # toolchain (including a nightly selector in a job that uses one).
+      - name: enforce the selected Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
+          rustup_path="$(command -v rustup)"
+          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
+          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
+          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
+          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
+          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
+          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+          hash -r
+          test "$(command -v rustup)" = "${rustup_path}"
+          test "$(command -v rustc)" = "${rustc_path}"
+          test "$(command -v cargo)" = "${cargo_path}"
+          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
+          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
+          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -79,6 +159,51 @@ jobs:
           python -m pip install --disable-pip-version-check --require-hashes
           --only-binary=:all:
           -r .github/release/python-runtime-requirements.txt
+
+      # The CLI-documentation test below exercises this same program through
+      # atune, but a child failure there is reported only as a failed trial.
+      # Probe the two tools the example actually needs, then run the example
+      # directly so a missing or unusable runner prerequisite names itself.
+      - name: CLI example runtime preflight
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Match the example's dot-decimal machine-number contract.
+          export LC_ALL=C
+          test -x /bin/sh
+          if ! awk_path="$(command -v awk)"; then
+            echo "::error::awk is unavailable on PATH" >&2
+            exit 1
+          fi
+          printf 'awk=%s\n' "${awk_path}"
+          if ! test -x "${awk_path}"; then
+            echo "::error::awk is not executable: ${awk_path}" >&2
+            exit 1
+          fi
+          if ! awk 'BEGIN {
+            expression = 0.18 + 0.0064
+            if (expression <= 0) exit 1
+            printf "awk_expression=%.4f\n", expression
+          }'; then
+            echo "::error::awk expression failed: ${awk_path}" >&2
+            exit 1
+          fi
+          set +e
+          output="$(./examples/cli/tune_a_script.in/thermostat.sh --kp=0.18 --ki=0.0064 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "${output}"
+          test "${status}" -eq 0
+          printf '%s\n' "${output}" | awk '
+            NF { last = $0 }
+            END {
+              if (last !~ /^[0-9]+[.][0-9]+$/) exit 1
+              value = last + 0
+              if (value != value) exit 1
+              printf "thermostat_objective=%s\n", last
+            }
+          '
 
       # `cargo fmt` has no dependency resolution and its CLI does not accept
       # Cargo's `--locked` flag.
@@ -253,7 +378,7 @@ jobs:
       # gate on the push that causes it rather than waiting for the docs job.
       # The cross-language comparison itself needs both arms and lives in
       # `docs.yml`. The goldens carry float bits from the platform libm, so they
-      # are pinned to `ubuntu-latest`; each file's header names the **libm**, not
+      # are pinned to the Linux/X64 runner; each file's header names the **libm**, not
       # just `linux/x86_64` — a developer blesses on whatever glibc they have and
       # the runner has another, and glibc selects `__cos_fma`/`__exp_fma` by CPU
       # ifunc, so even one version can differ by a ULP across machines.
@@ -343,9 +468,14 @@ jobs:
         run: git diff --check
 
   wasm:
-    # `atune_core` must stay `wasm32-unknown-unknown`-green from onward
-    # no `std::time`, no fs, no threads in core.
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # `atune_core` must stay `wasm32-unknown-unknown`-green: no `std::time`,
+    # no fs, no threads in core.
+    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
+    # a GitHub-hosted runner even when a self-hosted one carries that label, so
+    # naming `self-hosted` is what routes here. No job here needs the
+    # docker-build label.
+    runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
@@ -358,6 +488,32 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
+
+      - name: enforce the selected Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
+          rustup_path="$(command -v rustup)"
+          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
+          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
+          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
+          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
+          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
+          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+          hash -r
+          test "$(command -v rustup)" = "${rustup_path}"
+          test "$(command -v rustc)" = "${rustc_path}"
+          test "$(command -v cargo)" = "${cargo_path}"
+          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
+          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
+          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -382,7 +538,11 @@ jobs:
   # nothing in this tier depends on a machine outside the runner.
   slow:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
+    # a GitHub-hosted runner even when a self-hosted one carries that label, so
+    # naming `self-hosted` is what routes here. No job here needs the
+    # docker-build label.
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 90
 
     steps:
@@ -391,6 +551,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
+
+      - name: enforce the selected Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
+          rustup_path="$(command -v rustup)"
+          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
+          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
+          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
+          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
+          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
+          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+          hash -r
+          test "$(command -v rustup)" = "${rustup_path}"
+          test "$(command -v rustc)" = "${rustc_path}"
+          test "$(command -v cargo)" = "${cargo_path}"
+          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
+          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
+          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -418,7 +604,7 @@ jobs:
   # unavailable prerequisite means the claim stays open — never a silent pass.
   live:
     if: github.event_name == 'workflow_dispatch' && inputs.live_tier
-    runs-on: ${{ inputs.live_runner }}
+    runs-on: [self-hosted, Linux, X64, "${{ inputs.live_runner }}"]
     timeout-minutes: 180
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -429,6 +615,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
+
+      - name: enforce the selected Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
+          rustup_path="$(command -v rustup)"
+          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
+          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
+          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
+          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
+          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
+          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+          hash -r
+          test "$(command -v rustup)" = "${rustup_path}"
+          test "$(command -v rustc)" = "${rustc_path}"
+          test "$(command -v cargo)" = "${cargo_path}"
+          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
+          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
+          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
+          rustc --version
+          cargo --version
 
       - name: refuse to pretend — both prerequisites must be real and pinned
         id: live_preflight
@@ -494,7 +706,12 @@ jobs:
           retention-days: 90
 
   deny:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
+    # a GitHub-hosted runner even when a self-hosted one carries that label, so
+    # naming `self-hosted` is what routes here. No job here needs the
+    # docker-build label.
+    runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # the other bounds because this job now builds its own pinned tool.
@@ -506,6 +723,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
+
+      - name: enforce the selected Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
+        run: |
+          set -euo pipefail
+          : "${EXPECTED_TOOLCHAIN:?}"
+          : "${GITHUB_PATH:?}"
+          : "${GITHUB_ENV:?}"
+          rustup_proxy_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+          for tool in rustup rustc cargo; do
+            test -x "${rustup_proxy_bin}/${tool}"
+          done
+          printf '%s\n' "${rustup_proxy_bin}" >> "${GITHUB_PATH}"
+          export PATH="${rustup_proxy_bin}:${PATH}"
+          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+          hash -r
+          for tool in rustup rustc cargo; do
+            test "$(command -v "${tool}")" = "${rustup_proxy_bin}/${tool}"
+          done
+          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
+          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -540,7 +783,12 @@ jobs:
 
   secret_scan:
     name: full-history and worktree secret scan
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
+    # a GitHub-hosted runner even when a self-hosted one carries that label, so
+    # naming `self-hosted` is what routes here. No job here needs the
+    # docker-build label.
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
 
     steps:

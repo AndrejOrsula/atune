@@ -24,6 +24,7 @@
 //! and replay checks it — a mismatch means the file was edited or interleaved
 //! by something that was not holding the lock, and is reported rather than
 //! papered over.
+use super::admission::{self, JournalLimits};
 use super::record::{
     AssignmentRepr, FencedMutationOp, JsonF64, LifecycleStateWrite, Op, OutboxEffectKeyRepr,
     OutboxKeyRepr, ParamEntry, ParamValueRepr, TerminalOutcomeOp, TrialTemplateRepr,
@@ -34,17 +35,24 @@ use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::seed_protocol::ReplicateResult;
 use crate::space::{Distribution, ParamValue};
+use crate::storage::finalization::{
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, FinalizationWriteKind,
+    finalization_scope, is_reserved_finalization_scope, plan_finalization_acquire,
+    plan_finalization_release, plan_finalization_renew, read_finalization_observation,
+    validate_guarded_access,
+};
 use crate::storage::lifecycle::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
     FencedMutationRequest, LeaseObservation, LifecycleEffectTarget, LifecycleFacts, LifecyclePlan,
     LifecycleRequest, LifecycleTrialFacts, ParamWrite, RenewRequest, ReservationOutcome,
     TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation, plan_lifecycle,
 };
+use crate::storage::outbox_page::BorrowedOutboxRecord;
 use crate::storage::{
     Cursor, FinalizationIntent, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion,
-    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ReplacementOutcome,
-    Scope, SnapshotConsistency, SnapshotRequest, StateBlob, StorageSnapshot, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary,
+    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPageRequest, OutboxPhase, OutboxRecord,
+    ReplacementOutcome, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, StorageSnapshot,
+    StudyCreateOutcome, StudyLoadOutcome, StudySummary,
 };
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
@@ -135,6 +143,90 @@ fn corrupt(detail: &str) -> Error {
 
 fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("{what} requires the trial lifecycle capability"))
+}
+
+/// Returns the durable study-wide finalization claim, if it has been
+/// activated.
+fn finalization_blob(state: &JournalState, study: StudyId) -> Option<&StateBlob> {
+    state.states.get(&finalization_scope(study))
+}
+
+/// Validates an optional study-wide finalization owner against the durable
+/// claim in this replayed image.
+fn validate_finalization_access(
+    state: &JournalState,
+    study: StudyId,
+    owner: Option<FinalizationToken>,
+    kind: FinalizationWriteKind,
+) -> Result<()> {
+    validate_guarded_access(finalization_blob(state, study), study, owner, kind)
+}
+
+fn canonical_state_scope(scope: &Scope) -> Option<StudyId> {
+    match scope {
+        Scope::Sampler(study) | Scope::Scheduler(study) => Some(*study),
+        Scope::Study(_) | Scope::Trial(_) | Scope::Named(_, _) => None,
+    }
+}
+
+fn mutation_replaces_canonical_state(mutation: &FencedMutation) -> bool {
+    match mutation {
+        FencedMutation::PutState { scope, .. } => canonical_state_scope(scope).is_some(),
+        FencedMutation::PauseWithState {
+            sampler_state,
+            scheduler_state,
+        } => sampler_state.is_some() || scheduler_state.is_some(),
+        FencedMutation::WriteParams(_)
+        | FencedMutation::Report { .. }
+        | FencedMutation::SetUserAttr { .. }
+        | FencedMutation::PutConstraints { .. }
+        | FencedMutation::Pause => false,
+    }
+}
+
+fn outbox_write_kind(request: &OutboxAdvanceRequest) -> FinalizationWriteKind {
+    if request.sampler_state.is_some() || request.scheduler_state.is_some() {
+        FinalizationWriteKind::CanonicalStateReplacement
+    } else if matches!(request.phase, OutboxPhase::Initial | OutboxPhase::Sampler) {
+        FinalizationWriteKind::InitialSamplerAdvance
+    } else {
+        // Once the initial sampler boundary has passed, effect-only outbox
+        // progress is recoverable by any worker. A no-op and a later effect
+        // acknowledgement must not be blocked by a finalization claim.
+        FinalizationWriteKind::Other
+    }
+}
+
+/// Checks that one outbox record still agrees with its terminal trial.
+///
+/// Outboxes are derived from terminal operations, but keeping this check at
+/// the page boundary makes forged or otherwise inconsistent in-memory state
+/// fail closed instead of producing a cursor that cannot be resumed.
+fn validate_outbox_terminal(
+    expected_key: OutboxKey,
+    record: &OutboxRecord,
+    state: TrialState,
+) -> Result<()> {
+    if record.key != expected_key {
+        return Err(Error::Conflict(format!(
+            "outbox map key does not match record key for {}:{}",
+            expected_key.trial_id(),
+            expected_key.epoch()
+        )));
+    }
+    let outcome_state = match &record.terminal {
+        TerminalOutcome::Complete(_) => TrialState::Complete,
+        TerminalOutcome::Pruned => TrialState::Pruned,
+        TerminalOutcome::Failed(_) => TrialState::Failed,
+    };
+    if outcome_state != state {
+        return Err(Error::Conflict(format!(
+            "outbox {}:{} terminal outcome disagrees with trial state",
+            record.key.trial_id(),
+            record.key.epoch()
+        )));
+    }
+    Ok(())
 }
 
 const CHECKPOINT_SCOPE_PREFIX: &str = "atune.checkpoint.";
@@ -327,6 +419,67 @@ impl JournalState {
         self.states.get(scope).cloned()
     }
 
+    /// Reads the study-wide finalization ownership observation without
+    /// activating the reserved claim scope.
+    pub(super) fn finalization_observation(
+        &self,
+        study: StudyId,
+    ) -> Result<FinalizationObservation> {
+        if !self.studies.contains_key(&study) {
+            return Err(no_study(study));
+        }
+        read_finalization_observation(study, finalization_blob(self, study))
+    }
+
+    /// Plans a durable finalization claim acquisition as an ordinary state
+    /// record. The public raw state planner rejects this reserved scope; only
+    /// this backend-owned path may emit it.
+    pub(super) fn plan_finalization_acquire(
+        &self,
+        request: FinalizationAcquireRequest,
+    ) -> Result<(Op, FinalizationToken)> {
+        if !self.studies.contains_key(&request.study) {
+            return Err(no_study(request.study));
+        }
+        let scope = finalization_scope(request.study);
+        let (blob, token) = {
+            let current = self.states.get(&scope);
+            plan_finalization_acquire(current, request)?
+        };
+        Ok((Op::PutState { scope, blob }, token))
+    }
+
+    /// Plans a durable finalization claim renewal as an ordinary state
+    /// record.
+    pub(super) fn plan_finalization_renew(
+        &self,
+        token: FinalizationToken,
+    ) -> Result<(Op, FinalizationObservation)> {
+        if !self.studies.contains_key(&token.study()) {
+            return Err(no_study(token.study()));
+        }
+        let scope = finalization_scope(token.study());
+        let (blob, observation) = {
+            let current = self.states.get(&scope);
+            plan_finalization_renew(current, token)?
+        };
+        Ok((Op::PutState { scope, blob }, observation))
+    }
+
+    /// Plans a durable finalization claim release as an ordinary state
+    /// record. The activation fence remains in the replacement blob.
+    pub(super) fn plan_finalization_release(&self, token: FinalizationToken) -> Result<(Op, ())> {
+        if !self.studies.contains_key(&token.study()) {
+            return Err(no_study(token.study()));
+        }
+        let scope = finalization_scope(token.study());
+        let (blob, result) = {
+            let current = self.states.get(&scope);
+            plan_finalization_release(current, token)?
+        };
+        Ok((Op::PutState { scope, blob }, result))
+    }
+
     /// Reads one durable outbox record.
     pub(super) fn get_outbox(&self, key: OutboxKey) -> Option<OutboxRecord> {
         self.outboxes.get(&key).cloned()
@@ -335,6 +488,93 @@ impl JournalState {
     /// Lists durable outboxes in their stable key order.
     pub(super) fn list_outboxes(&self) -> Vec<OutboxRecord> {
         self.outboxes.values().cloned().collect()
+    }
+
+    /// Validates a page request and fixes the history horizon it may read.
+    ///
+    /// A first page captures the current study sequence. A continuation keeps
+    /// the horizon carried by its cursor, while its anchor is checked against
+    /// the current replayed image so forged, foreign, or stale cursors fail
+    /// explicitly.
+    pub(super) fn outbox_page_horizon(&self, request: &OutboxPageRequest) -> Result<u64> {
+        request.validate()?;
+        let study_id = request.study();
+        let study = self
+            .studies
+            .get(&study_id)
+            .ok_or_else(|| no_study(study_id))?;
+        let study_seq = study.seq;
+        let Some(cursor) = request.after() else {
+            return Ok(study_seq);
+        };
+
+        if cursor.study() != study_id {
+            return Err(Error::Conflict(
+                "outbox page cursor belongs to another study".into(),
+            ));
+        }
+        if cursor.horizon() > study_seq {
+            return Err(Error::Conflict(
+                "outbox page cursor is beyond the current study history".into(),
+            ));
+        }
+        let record = self.outboxes.get(&cursor.key()).ok_or_else(|| {
+            Error::Conflict("outbox page cursor anchor is no longer present".into())
+        })?;
+        let trial = self.trials.get(&cursor.key().trial_id()).ok_or_else(|| {
+            Error::Conflict("outbox page cursor anchor trial is no longer present".into())
+        })?;
+        if trial.study != study_id {
+            return Err(Error::Conflict(
+                "outbox page cursor anchor belongs to another study".into(),
+            ));
+        }
+        if trial.seq != cursor.position() || trial.seq > cursor.horizon() {
+            return Err(Error::Conflict(
+                "outbox page cursor anchor has an incompatible terminal sequence".into(),
+            ));
+        }
+        if !trial.trial.state.is_finished() {
+            return Err(Error::Conflict(
+                "outbox page cursor anchor trial is not terminal".into(),
+            ));
+        }
+        validate_outbox_terminal(cursor.key(), record, trial.trial.state)?;
+        Ok(cursor.horizon())
+    }
+
+    /// Selects one page's borrowed outbox candidates in one metadata pass.
+    ///
+    /// The core page assembler retains only the smallest bounded subset and
+    /// measures each selected payload before cloning it. This iterator thus
+    /// never materializes the journal's complete outbox history.
+    pub(super) fn outbox_page_candidates(
+        &self,
+        study_id: StudyId,
+        after: Option<(u64, OutboxKey)>,
+        horizon: u64,
+    ) -> impl Iterator<Item = Result<BorrowedOutboxRecord<'_>>> + '_ {
+        self.outboxes.iter().filter_map(move |(key, record)| {
+            let Some(trial) = self.trials.get(&key.trial_id()) else {
+                return Some(Err(no_trial(key.trial_id())));
+            };
+            if trial.study != study_id || trial.seq > horizon {
+                return None;
+            }
+            let position = (trial.seq, *key);
+            if after.is_some_and(|after| position <= after) {
+                return None;
+            }
+            Some(
+                validate_outbox_terminal(*key, record, trial.trial.state).map(|()| {
+                    BorrowedOutboxRecord {
+                        terminal_seq: trial.seq,
+                        key: *key,
+                        record,
+                    }
+                }),
+            )
+        })
     }
 
     /// Everything that happened in `study` after `cursor`.
@@ -636,6 +876,19 @@ impl JournalState {
             | Scope::Named(study, _) => {
                 if !self.studies.contains_key(study) {
                     return Err(no_study(*study));
+                }
+                if is_reserved_finalization_scope(&scope, *study) {
+                    return Err(Error::Unsupported(
+                        "finalization ownership state is reserved".into(),
+                    ));
+                }
+                if canonical_state_scope(&scope).is_some() {
+                    validate_finalization_access(
+                        self,
+                        *study,
+                        None,
+                        FinalizationWriteKind::CanonicalStateReplacement,
+                    )?;
                 }
             }
             Scope::Trial(trial) => {
@@ -1026,8 +1279,41 @@ impl JournalState {
 
     /// Plans one owner/epoch-fenced mutation.
     pub(super) fn plan_lifecycle_fenced(&self, request: FencedMutationRequest) -> Result<Op> {
+        self.plan_lifecycle_fenced_with_owner(request, None)
+    }
+
+    /// Plans one owner/epoch-fenced mutation under a study-wide finalization
+    /// owner when supplied.
+    pub(super) fn plan_lifecycle_fenced_owned(
+        &self,
+        owner: FinalizationToken,
+        request: FencedMutationRequest,
+    ) -> Result<Op> {
+        self.plan_lifecycle_fenced_with_owner(request, Some(owner))
+    }
+
+    fn plan_lifecycle_fenced_with_owner(
+        &self,
+        request: FencedMutationRequest,
+        finalization_owner: Option<FinalizationToken>,
+    ) -> Result<Op> {
         let trial = request.token.trial_id();
         let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        if finalization_owner.is_some() {
+            validate_finalization_access(
+                self,
+                current.study,
+                finalization_owner,
+                FinalizationWriteKind::Owned,
+            )?;
+        } else if mutation_replaces_canonical_state(&request.mutation) {
+            validate_finalization_access(
+                self,
+                current.study,
+                None,
+                FinalizationWriteKind::CanonicalStateReplacement,
+            )?;
+        }
         let scopes = match &request.mutation {
             FencedMutation::PutState { scope, .. }
             | FencedMutation::PutConstraints { scope, .. } => vec![scope.clone()],
@@ -1097,8 +1383,43 @@ impl JournalState {
         request: TerminalRequest,
         intent: FinalizationIntent,
     ) -> Result<(Op, OutboxKey)> {
+        self.plan_lifecycle_terminal_with_owner(request, intent, None)
+    }
+
+    /// Plans a terminal result and its initial outbox under a study-wide
+    /// finalization owner when supplied.
+    pub(super) fn plan_lifecycle_terminal_with_intent_owned(
+        &self,
+        owner: FinalizationToken,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<(Op, OutboxKey)> {
+        self.plan_lifecycle_terminal_with_owner(request, intent, Some(owner))
+    }
+
+    fn plan_lifecycle_terminal_with_owner(
+        &self,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+        finalization_owner: Option<FinalizationToken>,
+    ) -> Result<(Op, OutboxKey)> {
         let trial = request.token.trial_id();
         let current = self.trials.get(&trial).ok_or_else(|| no_trial(trial))?;
+        if finalization_owner.is_some() {
+            validate_finalization_access(
+                self,
+                current.study,
+                finalization_owner,
+                FinalizationWriteKind::Owned,
+            )?;
+        } else if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
+            validate_finalization_access(
+                self,
+                current.study,
+                None,
+                FinalizationWriteKind::CanonicalStateReplacement,
+            )?;
+        }
         let expected_key = OutboxKey::from_token(request.token);
         let existing_outbox = self.outboxes.get(&expected_key).cloned();
         let targets = self.lifecycle_effect_targets(&intent.effects);
@@ -1154,6 +1475,24 @@ impl JournalState {
         &self,
         request: OutboxAdvanceRequest,
     ) -> Result<(Option<Op>, OutboxPhase)> {
+        self.plan_outbox_advance_with_owner(request, None)
+    }
+
+    /// Plans one outbox phase advance under a study-wide finalization owner
+    /// when supplied.
+    pub(super) fn plan_outbox_advance_owned(
+        &self,
+        owner: FinalizationToken,
+        request: OutboxAdvanceRequest,
+    ) -> Result<(Option<Op>, OutboxPhase)> {
+        self.plan_outbox_advance_with_owner(request, Some(owner))
+    }
+
+    fn plan_outbox_advance_with_owner(
+        &self,
+        request: OutboxAdvanceRequest,
+        finalization_owner: Option<FinalizationToken>,
+    ) -> Result<(Option<Op>, OutboxPhase)> {
         let record = self.outboxes.get(&request.key).cloned().ok_or_else(|| {
             Error::NotFound(format!(
                 "outbox {}:{}",
@@ -1165,6 +1504,14 @@ impl JournalState {
             .trials
             .get(&request.key.trial_id())
             .ok_or_else(|| no_trial(request.key.trial_id()))?;
+        if finalization_owner.is_some() {
+            validate_finalization_access(
+                self,
+                trial.study,
+                finalization_owner,
+                FinalizationWriteKind::Owned,
+            )?;
+        }
         let mut scopes = Vec::new();
         if request.sampler_state.is_some() {
             scopes.push(Scope::Sampler(trial.study));
@@ -1184,6 +1531,9 @@ impl JournalState {
         };
         if !changed {
             return Ok((None, phase));
+        }
+        if finalization_owner.is_none() {
+            validate_finalization_access(self, trial.study, None, outbox_write_kind(&request))?;
         }
         Ok((
             Some(Op::OutboxAdvance {
@@ -1468,6 +1818,12 @@ impl JournalState {
                     )));
                 }
                 validate_state_owner(self, scope)?;
+                if let Scope::Named(study, _) = scope
+                    && is_reserved_finalization_scope(scope, *study)
+                {
+                    read_finalization_observation(*study, Some(blob))
+                        .map_err(|error| corrupt(&format!("finalization claim state: {error}")))?;
+                }
                 self.states.insert(scope.clone(), blob.clone());
                 Ok(())
             }
@@ -2794,7 +3150,7 @@ impl JournalState {
             }
         }
 
-        for (scope, _) in &repr.states {
+        for (scope, blob) in &repr.states {
             match scope {
                 Scope::Study(study)
                 | Scope::Sampler(study)
@@ -2804,6 +3160,11 @@ impl JournalState {
                         return Err(corrupt(&format!(
                             "snapshot state scope {scope:?} references unknown study {study}"
                         )));
+                    }
+                    if is_reserved_finalization_scope(scope, *study) {
+                        read_finalization_observation(*study, Some(blob)).map_err(|error| {
+                            corrupt(&format!("snapshot finalization claim state: {error}"))
+                        })?;
                     }
                 }
                 Scope::Trial(trial) => {
@@ -3035,7 +3396,11 @@ impl JournalState {
         clippy::too_many_lines,
         reason = "snapshot conversion mirrors the complete persisted state shape"
     )]
-    pub(super) fn from_repr(repr: StateRepr) -> Result<Self> {
+    /// Rebuilds a state from a snapshot after admitting its decoded
+    /// collection cardinalities.
+    pub(super) fn from_repr_with_limits(repr: StateRepr, limits: JournalLimits) -> Result<Self> {
+        limits.validate()?;
+        validate_snapshot_admission(&repr, limits)?;
         Self::validate_snapshot_repr(&repr)?;
         let trial_workers = repr
             .trials
@@ -3138,6 +3503,57 @@ impl JournalState {
             next_trial: repr.next_trial,
         })
     }
+}
+
+/// Admits the collection sizes in a decoded snapshot before replay turns them
+/// into the backend's nested maps and vectors.  The byte cap protects the
+/// encoded image; this count cap protects compact forged arrays and the
+/// accumulation of many individually small collections.
+fn validate_snapshot_admission(repr: &StateRepr, limits: JournalLimits) -> Result<()> {
+    let mut total = 0_usize;
+    let mut add = |count: usize| -> Result<()> {
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| admission::limit_error(admission::RECORDS_RESOURCE, limits.records))?;
+        limits.check_records(total)
+    };
+
+    limits.check_u64_records(repr.next_study)?;
+    limits.check_u64_records(repr.next_trial)?;
+    add(repr.studies.len())?;
+    add(repr.trials.len())?;
+    add(repr.states.len())?;
+    add(repr.lifecycle.len())?;
+    add(repr.outboxes.len())?;
+    add(repr.replacement_effects.len())?;
+
+    for study in &repr.studies {
+        limits.check_u64_records(study.next_number)?;
+        add(study.trials.len())?;
+        add(study.seen.len())?;
+        add(study.user_attrs.len())?;
+    }
+    for entry in &repr.trials {
+        add(entry.trial.params.len())?;
+        add(entry.trial.distributions.len())?;
+        if let Some(values) = &entry.trial.values {
+            add(values.len())?;
+        }
+        add(entry.trial.intermediates.len())?;
+        for (_, values) in &entry.trial.intermediates {
+            add(values.len())?;
+        }
+        add(entry.trial.replicates.len())?;
+        add(entry.trial.user_attrs.len())?;
+    }
+    for outbox in &repr.outboxes {
+        add(outbox.intent.effects.len())?;
+        add(outbox.completed_effects.len())?;
+        if let TerminalOutcome::Complete(values) = &outbox.terminal {
+            add(values.len())?;
+        }
+    }
+    Ok(())
 }
 
 /// Restores the worker omitted by a pre-worker outbox snapshot.

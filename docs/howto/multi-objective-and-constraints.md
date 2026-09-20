@@ -56,6 +56,15 @@ A constraint is different from an objective: you do not want to trade it off, yo
 want it respected. Two ways, and the choice depends on whether a violation is
 knowable up front.
 
+In a Rust objective, a post-evaluation constraint belongs in the canonical
+constraint side-channel: call `TrialCtx::record_constraints(&[...])`. Values
+`≤ 0` are satisfied and values `> 0` are violated. These values are typed trial
+state, not another objective column, so constrained dominance puts declared
+feasible trials first, ranks declared infeasible trials by total violation, and
+does not treat an undeclared trial as proof of feasibility. A multi-seed fan
+records one vector per replicate and carries the componentwise worst vector, so
+feasibility must hold for every seed.
+
 **If it is knowable from the parameters alone**, express it in the search space so
 infeasible configurations are never proposed. A width that must be a multiple of
 eight is a stepped distribution, not a penalty.
@@ -69,6 +78,15 @@ Resist the third option — a large penalty added to another objective. It makes
 objective discontinuous exactly where the sampler most needs to model it, and it
 turns "infeasible" into "very slightly worse than feasible" at whatever scale you
 picked for the penalty.
+
+The Python binding currently has no `Trial.record_constraints` declaration
+method. It can read canonical values produced by another producer through
+`FrozenTrial.constraints` (`None` means no declaration), but a Python objective
+cannot currently write this side-channel. For Python, use a search-space
+restriction, fail a trial for a hard post-evaluation limit, or model the
+violation as another objective with the understanding that this is not the
+canonical feasibility-first constraint semantics. Python declaration parity is a
+separate product follow-up.
 
 ## What the parity gate does and does not cover here
 

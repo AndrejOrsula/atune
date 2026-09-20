@@ -2,9 +2,10 @@
 # See https://pre-commit.com/hooks.html for more hooks
 
 exclude: Cargo.lock
+# Hook refs are immutable commit pins; comments retain the approved release.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.6.0
+    rev: 2c9f875913ee60ca25ce70243dc24d5b6415598c # v4.6.0
     hooks:
       - id: check-ast
       - id: check-builtin-literals
@@ -40,7 +41,7 @@ repos:
       - id: trailing-whitespace
 
   - repo: https://github.com/lovesegfault/beautysh
-    rev: v6.2.1
+    rev: 386e46cf6e6e68e26e90a6c0e8c3d0f0d30c101c # v6.2.1
     hooks:
       - id: beautysh
         # beautysh 6.2.1 misparses the harness's multiline Bash `[[ ... ]]`
@@ -51,7 +52,7 @@ repos:
         additional_dependencies: ["setuptools<82"]
 
   - repo: https://github.com/psf/black
-    rev: 24.4.2
+    rev: 3702ba224ecffbcec30af640c149f231d90aebdb # 24.4.2
     hooks:
       - id: black
         # These outputs belong to `cargo dev generate-all`; a generic formatter
@@ -59,7 +60,7 @@ repos:
         exclude: ^crates/atune_py/python/atune/(?:__init__|samplers|schedulers)\.pyi$
 
   - repo: https://github.com/codespell-project/codespell
-    rev: v2.2.6
+    rev: 6e41aba91fb32e9feb741a6258eefeb9c6e4a482 # v2.2.6
     hooks:
       - id: codespell
         # unittest's assertIn method and PNG's Paeth filter are identifiers,
@@ -73,14 +74,14 @@ repos:
         exclude: Cargo.lock
 
   - repo: https://github.com/pycqa/isort
-    rev: 5.13.2
+    rev: c655831799765e9593989ee12faba13b6ca391a5 # 5.13.2
     hooks:
       - id: isort
         args: ["--profile", "black"]
         exclude: ^crates/atune_py/python/atune/(?:__init__|samplers|schedulers)\.pyi$
 
   - repo: https://github.com/executablebooks/mdformat
-    rev: 0.7.17
+    rev: 6c1288142f351100fb24babd44aedd20e1599e99 # 0.7.17
     hooks:
       - id: mdformat
         # The published corpus is not CommonMark, and mdformat has already been
@@ -101,11 +102,14 @@ repos:
         # Only (1) has a plugin, so the exclusion is the load-bearing half; the
         # plugin below is defence for a README that grows an admonition, and for
         # whoever narrows this exclusion later.
-        exclude: ^docs/
+        # `RESULTS.md` is rendered by `bench/summarize.py`; mdformat escapes
+        # literal problem-domain brackets in its headings and creates generator
+        # drift after the benchmark output check passes.
+        exclude: ^(?:docs/|crates/atune_bench/bench/RESULTS\.md$)
         additional_dependencies: ["mdformat-admon==2.0.6"]
 
   - repo: https://github.com/AndrejOrsula/pre-commit-cargo
-    rev: 0.3.0
+    rev: 67040d6a664d4431d07bea87683a1f916f8a8437 # 0.3.0
     hooks:
       - id: cargo-fmt
       - id: cargo-update

@@ -114,6 +114,19 @@ pub enum Error {
     #[error("backpressure: {0}")]
     Backpressure(String),
 
+    /// A bounded resource cannot fit the requested operation.
+    ///
+    /// This is distinct from [`Backpressure`](Error::Backpressure): the
+    /// operation is too large for its configured bound even when no other
+    /// caller is contending for capacity.
+    #[error("resource limit for {resource}: {limit}")]
+    ResourceLimit {
+        /// The bounded resource that rejected the operation.
+        resource: String,
+        /// The configured finite limit.
+        limit: usize,
+    },
+
     /// The selected backend does not provide the requested atomic capability.
     #[error("unsupported: {0}")]
     Unsupported(String),

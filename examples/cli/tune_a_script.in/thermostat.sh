@@ -10,6 +10,9 @@
 
 set -eu
 
+# The objective is a machine-readable number, regardless of the caller's locale.
+export LC_ALL=C
+
 kp=1.0
 ki=0.0
 for arg in "$@"; do

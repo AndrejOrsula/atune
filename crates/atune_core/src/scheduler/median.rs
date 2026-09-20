@@ -19,7 +19,7 @@
 //! averages many episodes.
 use super::rung::value_at_step;
 use super::{Decision, Scheduler, SchedulerState};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::study::{Direction, StudyView};
 use crate::trial::TrialMeta;
 
@@ -137,9 +137,9 @@ impl MedianPruner {
     /// is not strictly inside `(0, 100)` — `0` or `100` would prune everything or
     /// nothing.
     pub fn percentile(percentile: f64) -> Result<Self> {
-        if !(percentile > 0.0 && percentile < 100.0) {
-            return Err(crate::error::Error::InvalidSpace(format!(
-                "percentile must be in (0, 100), got {percentile}"
+        if !(percentile.is_finite() && percentile > 0.0 && percentile < 100.0) {
+            return Err(Error::InvalidSpace(format!(
+                "percentile must be finite and in (0, 100), got {percentile}"
             )));
         }
         Ok(Self {
@@ -201,6 +201,32 @@ impl MedianPruner {
     pub const fn with_objective(mut self, obj: usize) -> Self {
         self.obj = obj;
         self
+    }
+
+    /// Checks configuration at the fallible scheduler boundary.
+    ///
+    /// The public builders remain infallible for compatibility. `min_trials =
+    /// 0` is not meaningful: percentile calculation requires a non-empty
+    /// competitor set and would otherwise index an empty slice.
+    fn validate(&self) -> Result<()> {
+        if !(self.percentile.is_finite() && self.percentile > 0.0 && self.percentile < 100.0) {
+            return Err(Error::InvalidSpace(format!(
+                "percentile must be finite and in (0, 100), got {}",
+                self.percentile
+            )));
+        }
+        if !self.kappa.is_finite() || self.kappa < 0.0 {
+            return Err(Error::InvalidSpace(format!(
+                "median kappa must be finite and non-negative, got {}",
+                self.kappa
+            )));
+        }
+        if self.min_trials == 0 {
+            return Err(Error::InvalidSpace(
+                "median minimum trials must be at least 1".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The pruning decision for `value` at `step`, given the study snapshot.
@@ -279,7 +305,9 @@ impl Scheduler for MedianPruner {
     ///
     /// # Errors
     ///
-    /// Never — the decision is total.
+    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a
+    /// configuration knob is invalid or the selected objective is not present
+    /// in the study.
     fn on_report(
         &self,
         study: &StudyView,
@@ -287,6 +315,14 @@ impl Scheduler for MedianPruner {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
+        self.validate()?;
+        if self.obj >= study.directions().len() {
+            return Err(Error::InvalidSpace(format!(
+                "median objective index {} is outside the study's {} objective(s)",
+                self.obj,
+                study.directions().len()
+            )));
+        }
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };
@@ -560,8 +596,33 @@ mod tests {
     fn percentile_constructor_rejects_out_of_range() {
         assert!(MedianPruner::percentile(0.0).is_err());
         assert!(MedianPruner::percentile(100.0).is_err());
+        assert!(MedianPruner::percentile(f64::NAN).is_err());
+        assert!(MedianPruner::percentile(f64::INFINITY).is_err());
         assert!(MedianPruner::percentile(25.0).is_ok());
         assert!(MedianPruner::new().state().unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_median_configuration_is_rejected_at_report() {
+        let view = view(Direction::Minimize);
+        for pruner in [
+            MedianPruner::new().with_kappa(f64::NAN),
+            MedianPruner::new().with_kappa(-1.0),
+            MedianPruner::new().with_kappa(f64::INFINITY),
+            MedianPruner::new().with_min_trials(0),
+            MedianPruner::new().with_objective(1),
+        ] {
+            assert!(pruner.on_report(&view, &meta(), 1, &[0.5]).is_err());
+        }
+
+        // Zero startup and warmup steps remain intentional, valid settings.
+        assert!(
+            MedianPruner::new()
+                .with_startup_trials(0)
+                .with_warmup_steps(0)
+                .on_report(&view, &meta(), 1, &[0.5])
+                .is_ok()
+        );
     }
 
     /// End to end: median pruning flows through the loop, a pruned trial adopts

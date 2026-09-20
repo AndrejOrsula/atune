@@ -18,6 +18,7 @@ use super::lock::FileLock;
 use super::log::Log;
 use super::record::{Op, OpRecord};
 use super::{Durability, FailedOver, JournalOptions, JournalStorage};
+use crate::attrs::UserAttrs;
 use crate::clock::{Clock, ManualClock};
 use crate::id::{TrialId, TrialNumber, WorkerId};
 use crate::space::{Assignment, Distribution, ParamValue};
@@ -26,9 +27,11 @@ use crate::storage::lifecycle::{
     ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
 };
 use crate::storage::{
-    Cursor, FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffect,
-    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPhase, ReplacementSpec,
-    Scope, StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary,
+    Cursor, DEFAULT_OUTBOX_PAGE_MAX_BYTES, FinalizationIntent, FinalizedStateRequest, ImportBatch,
+    ImportOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, OutboxAdvanceRequest,
+    OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxPageRequest,
+    OutboxPhase, ReplacementSpec, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
+    StudyLoadOutcome, StudySummary,
 };
 use crate::study::runtime::LeaseGuard;
 use crate::study::{Direction, StudyConfig};
@@ -690,6 +693,254 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
 }
 
 #[test]
+fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
+    let dir = temp_dir("atomic-import");
+    let path = dir.join("study.jsonl");
+    let options = JournalOptions::new()
+        .snapshot_every(None)
+        .max_record_bytes(512);
+    let storage = JournalStorage::with_options(&path, options.clone()).unwrap();
+    let existing = storage.create_study(StudyConfig::new("existing")).unwrap();
+    let existing_trial = storage.create_trial(existing, None).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let too_large = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("rejected"),
+            user_attrs: UserAttrs::from([(
+                String::from("large"),
+                serde_json::json!("x".repeat(1_024)),
+            )]),
+        }],
+        trials: Vec::new(),
+    };
+    let error = storage
+        .atomic_import()
+        .unwrap()
+        .import_batch(&too_large)
+        .unwrap_err();
+    assert!(matches!(error, crate::error::Error::ResourceLimit { .. }));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(storage.list_studies().unwrap().len(), 1);
+    assert_eq!(storage.study_config(existing).unwrap().name(), "existing");
+    assert!(
+        !std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".import-"))
+    );
+
+    let batch = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("imported"),
+            user_attrs: UserAttrs::from([(String::from("source"), serde_json::json!(true))]),
+        }],
+        trials: vec![ImportTrial {
+            study: 0,
+            params: Vec::new(),
+            intermediates: Vec::new(),
+            user_attrs: UserAttrs::new(),
+            constraints: None,
+            outcome: ImportOutcome::Complete(vec![1.0]),
+        }],
+    };
+    let result = storage
+        .atomic_import()
+        .unwrap()
+        .import_batch(&batch)
+        .unwrap();
+    assert_eq!(result.study_ids, vec![crate::id::StudyId::new(1)]);
+    assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
+    assert_eq!(
+        storage.get_trial(existing_trial.id).unwrap().study,
+        existing
+    );
+    assert_eq!(
+        storage.get_trial(TrialId::new(1)).unwrap().state,
+        TrialState::Complete
+    );
+
+    drop(storage);
+    let reopened = JournalStorage::with_options(&path, options).unwrap();
+    assert_eq!(reopened.list_studies().unwrap().len(), 2);
+    assert_eq!(
+        reopened.get_trial(TrialId::new(1)).unwrap().values,
+        Some(vec![1.0])
+    );
+    assert_eq!(
+        reopened
+            .study_user_attrs(crate::id::StudyId::new(1))
+            .unwrap()["source"],
+        true
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn import_shadow_is_private_before_journal_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("import-shadow-permissions");
+    let source = dir.join("study.jsonl");
+    std::fs::write(&source, b"secret journal").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (shadow_dir, shadow, file) = super::create_import_shadow(&source).unwrap();
+    std::fs::write(&shadow, b"secret journal").unwrap();
+    let mode = std::fs::metadata(&shadow_dir).unwrap().permissions().mode() & 0o777;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let lock_path = super::sibling(&shadow, ".lock");
+    let lock = FileLock::acquire(
+        &lock_path,
+        WorkerId::new(1),
+        &(Arc::clone(&clock) as Arc<dyn Clock>),
+        0,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(
+        lock.append_ticket_path().parent(),
+        Some(shadow_dir.as_path()),
+        "successor append ticket must stay inside the private shadow directory"
+    );
+    drop(lock);
+    let foreign = shadow_dir.join(".unfamiliar-sidecar");
+    std::fs::write(&foreign, b"preserve me").unwrap();
+    drop(file);
+    super::cleanup_import_shadow(&shadow_dir, &shadow);
+    assert_eq!(
+        mode, 0o700,
+        "shadow directory must not expose copied journal data"
+    );
+    assert!(foreign.exists(), "unfamiliar sidecars must be preserved");
+    std::fs::remove_file(foreign).unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end finalization scenario pins replay and fencing"
+)]
+fn finalization_claim_replays_and_fences_canonical_writes() {
+    let dir = temp_dir("finalization-claim");
+    let options = JournalOptions::new().snapshot_every(Some(1));
+    let storage = JournalStorage::with_options(dir.join("study.jsonl"), options.clone()).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("finalization-claim"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("reservation should fit"),
+    };
+    let trial_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(4),
+            1,
+        ))
+        .unwrap();
+
+    let owner = lifecycle
+        .acquire_finalization(crate::storage::FinalizationAcquireRequest::new(study))
+        .unwrap();
+    assert!(lifecycle.observe_finalization(study).unwrap().held());
+    let reopened_held =
+        JournalStorage::with_options(dir.join("study.jsonl"), options.clone()).unwrap();
+    assert!(
+        reopened_held
+            .trial_lifecycle()
+            .unwrap()
+            .observe_finalization(study)
+            .unwrap()
+            .held()
+    );
+    assert!(matches!(
+        reopened_held.put_state(
+            Scope::Sampler(study),
+            StateBlob::new("sampler", 1, serde_json::json!({}))
+        ),
+        Err(crate::error::Error::LeaseLost)
+    ));
+    drop(reopened_held);
+    assert!(matches!(
+        storage.put_state(
+            Scope::Sampler(study),
+            StateBlob::new("sampler", 1, serde_json::json!({}))
+        ),
+        Err(crate::error::Error::LeaseLost)
+    ));
+
+    let intent = FinalizationIntent::new()
+        .with_sampler_state(StateBlob::new("sampler", 1, serde_json::json!({"n": 1})))
+        .with_scheduler_state(StateBlob::new("scheduler", 1, serde_json::json!({"n": 1})));
+    let key = lifecycle
+        .terminal_with_intent_owned(
+            owner,
+            TerminalRequest::new(trial_token, TerminalOutcome::Complete(vec![1.0])),
+            intent,
+        )
+        .unwrap();
+    assert!(matches!(
+        lifecycle.advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial)),
+        Err(crate::error::Error::LeaseLost)
+    ));
+    assert_eq!(
+        lifecycle
+            .advance_outbox_owned(
+                owner,
+                OutboxAdvanceRequest::new(key, OutboxPhase::Initial),
+                OperationId::NONE,
+            )
+            .unwrap(),
+        OutboxPhase::Sampler
+    );
+    for phase in [
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+        OutboxPhase::Effects,
+    ] {
+        lifecycle
+            .advance_outbox_owned(
+                owner,
+                OutboxAdvanceRequest::new(key, phase),
+                OperationId::NONE,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Done))
+            .unwrap(),
+        OutboxPhase::Done
+    );
+    lifecycle.release_finalization(owner).unwrap();
+
+    drop(storage);
+    let reopened = JournalStorage::open(dir.join("study.jsonl")).unwrap();
+    assert!(
+        !reopened
+            .trial_lifecycle()
+            .unwrap()
+            .observe_finalization(study)
+            .unwrap()
+            .held()
+    );
+    assert_eq!(
+        reopened
+            .get_state(Scope::Sampler(study))
+            .unwrap()
+            .unwrap()
+            .data,
+        serde_json::json!({"n": 1})
+    );
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "one end-to-end replay scenario pins every ordered outbox phase"
@@ -819,6 +1070,184 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
     lifecycle
         .complete_outbox_effect(OutboxEffectCompletion::new(OutboxEffectKey::new(key, 9)))
         .unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end paging scenario pins horizon and reopen behavior"
+)]
+fn bounded_outbox_pages_keep_terminal_order_horizon_and_reopen_cursor() {
+    let dir = temp_dir("outbox-page");
+    let path = dir.join("study.jsonl");
+    let options = JournalOptions::new().snapshot_every(Some(1));
+    let storage = JournalStorage::with_options(&path, options.clone()).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("outbox-page"))
+        .unwrap();
+    let other_study = storage
+        .create_study(StudyConfig::new("outbox-page-other"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservations = (0..3)
+        .map(|_| {
+            match lifecycle
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+                .unwrap()
+            {
+                ReservationOutcome::Created(reservation) => reservation,
+                ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+            }
+        })
+        .collect::<Vec<_>>();
+    let tokens = reservations
+        .into_iter()
+        .enumerate()
+        .map(|(worker, reservation)| {
+            lifecycle
+                .claim(ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new(worker as u64),
+                    worker as u64,
+                ))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let expected = tokens
+        .iter()
+        .rev()
+        .map(|token| {
+            lifecycle
+                .terminal_with_intent(
+                    TerminalRequest::new(
+                        *token,
+                        TerminalOutcome::Complete(vec![f64::from(
+                            u32::try_from(token.trial_id().get())
+                                .expect("test trial id fits in u32"),
+                        )]),
+                    ),
+                    FinalizationIntent::default(),
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    let first = lifecycle
+        .list_outbox_page(OutboxPageRequest::new(
+            study,
+            1,
+            DEFAULT_OUTBOX_PAGE_MAX_BYTES,
+        ))
+        .unwrap();
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| item.record.key)
+            .collect::<Vec<_>>(),
+        vec![expected[0]]
+    );
+    assert!(first.more);
+    assert_eq!(first.next, Some(first.items[0].cursor));
+    assert_eq!(first.items[0].cursor.horizon(), first.horizon);
+
+    // A terminal record created after the first read belongs to a later
+    // traversal, even though the continuation is read from the live handle.
+    let late_reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let late_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(late_reservation),
+            WorkerId::new(99),
+            99,
+        ))
+        .unwrap();
+    let late_key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(late_token, TerminalOutcome::Complete(vec![99.0])),
+            FinalizationIntent::default(),
+        )
+        .unwrap();
+
+    let cursor = first.next.unwrap();
+    let resumed = JournalStorage::with_options(&path, options).unwrap();
+    let continuation = resumed
+        .trial_lifecycle()
+        .unwrap()
+        .list_outbox_page(
+            OutboxPageRequest::new(study, 8, DEFAULT_OUTBOX_PAGE_MAX_BYTES).with_after(cursor),
+        )
+        .unwrap();
+    assert_eq!(
+        continuation
+            .items
+            .iter()
+            .map(|item| item.record.key)
+            .collect::<Vec<_>>(),
+        expected[1..].to_vec()
+    );
+    assert!(!continuation.more);
+    assert!(
+        !continuation
+            .items
+            .iter()
+            .any(|item| item.record.key == late_key)
+    );
+    assert!(matches!(
+        resumed.trial_lifecycle().unwrap().list_outbox_page(
+            OutboxPageRequest::new(other_study, 1, DEFAULT_OUTBOX_PAGE_MAX_BYTES,)
+                .with_after(cursor)
+        ),
+        Err(crate::error::Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn bounded_outbox_page_counts_encoded_bytes_before_clone() {
+    let (storage, _dir) = journal_with("outbox-page-bytes", |options| options.snapshot_every(None));
+    let study = storage
+        .create_study(StudyConfig::new("outbox-page-bytes"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(1),
+            1,
+        ))
+        .unwrap();
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed("bounded".into())),
+            FinalizationIntent::default(),
+        )
+        .unwrap();
+    let record = lifecycle.get_outbox(key).unwrap().unwrap();
+    let encoded = serde_json::to_vec(&record).unwrap().len();
+    assert!(encoded > 0);
+    assert!(matches!(
+        lifecycle.list_outbox_page(OutboxPageRequest::new(study, 1, encoded - 1)),
+        Err(crate::error::Error::ResourceLimit { resource, limit })
+            if resource == "outbox record bytes" && limit == encoded - 1
+    ));
+    let page = lifecycle
+        .list_outbox_page(OutboxPageRequest::new(study, 1, encoded))
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].record.key, key);
+    assert!(!page.more);
 }
 
 #[test]

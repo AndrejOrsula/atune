@@ -1739,7 +1739,9 @@ impl Storage for LineageStorageSpy {
     }
 
     fn trial_lifecycle(&self) -> Option<&dyn atune_core::storage::TrialLifecycleStorage> {
-        self.inner.trial_lifecycle()
+        // Writable load needs the current lifecycle capabilities. Snapshot
+        // reads still exercise DefaultOnlyStorage's counted fallback above.
+        self.inner.inner.trial_lifecycle()
     }
 }
 

@@ -21,6 +21,7 @@ use super::encode::{
 };
 use super::schema::SCHEMA_VERSION;
 use super::{MAX_BUSY_TIMEOUT_MILLIS, SqliteOptions, SqliteStorage};
+use atune_core::OperationId;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::pareto::{
@@ -31,13 +32,17 @@ use atune_core::seed_protocol::{
     fan_scope,
 };
 use atune_core::space::{Open, ParamSpec, ParamValue, SpacePolicy, SpaceSchema};
+use atune_core::storage::finalization::{
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, finalization_scope,
+};
 use atune_core::storage::{
-    ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation, FencedMutationRequest,
-    FinalizationIntent, FinalizedStateRequest, OutboxAdvanceRequest, OutboxEffectIntent,
-    OutboxEffectKey, OutboxKey, OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest,
-    StateBlob, Storage, StudyCreateOutcome, StudyLoadOutcome, StudySummary, TerminalOutcome,
-    TerminalRequest, TrialReservation, replacement_scope,
+    AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutation,
+    FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, ImportBatch, ImportOutcome,
+    ImportStudy, ImportTrial, OutboxAdvanceRequest, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
+    OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest, StateBlob, Storage,
+    StudyCreateOutcome, StudyLoadOutcome, StudySummary, TerminalOutcome, TerminalRequest,
+    TrialReservation, replacement_scope,
 };
 use atune_core::study::{StudyBuilder, StudyConfig, StudyReader};
 use atune_core::trial::{TrialState, TrialTemplate};
@@ -2571,7 +2576,7 @@ fn sqlite_snapshot_emits_structural_counts_once_per_read() {
             atune_core::telemetry::Metric::SnapshotTrials,
             atune_core::telemetry::Outcome::Ok,
             0,
-            atune_core::telemetry::OperationId::NONE,
+            OperationId::NONE,
         );
     });
     events.lock().expect("metric capture lock").clear();
@@ -2959,6 +2964,345 @@ fn sqlite_reader_reports_corrupt_outbox_without_rewriting_database() {
         drop(writer);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+}
+
+#[test]
+fn sqlite_atomic_import_rolls_back_a_late_failure() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let existing = storage.create_study(StudyConfig::new("retained")).unwrap();
+    storage
+        .set_study_user_attr(existing, "retained", serde_json::json!(true))
+        .unwrap();
+    let retained_trial = storage.create_trial(existing, None).unwrap();
+    storage
+        .set_trial_user_attr(retained_trial.id, "retained-trial", serde_json::json!(true))
+        .unwrap();
+
+    let distribution = atune_core::space::Distribution::float(0.0, 1.0).unwrap();
+    let batch = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("atomic-import"),
+            user_attrs: atune_core::attrs::UserAttrs::from([(
+                String::from("source"),
+                serde_json::json!(true),
+            )]),
+        }],
+        trials: vec![
+            ImportTrial {
+                study: 0,
+                params: vec![(
+                    String::from("x"),
+                    distribution.clone(),
+                    ParamValue::F64(0.25),
+                )],
+                intermediates: vec![(1, vec![0.5])],
+                user_attrs: atune_core::attrs::UserAttrs::new(),
+                constraints: Some(vec![-1.0]),
+                outcome: ImportOutcome::Complete(vec![0.25]),
+            },
+            ImportTrial {
+                study: 0,
+                params: Vec::new(),
+                intermediates: Vec::new(),
+                user_attrs: atune_core::attrs::UserAttrs::new(),
+                constraints: Some(vec![-1.0, 0.0]),
+                outcome: ImportOutcome::Complete(vec![0.75]),
+            },
+        ],
+    };
+
+    assert!(matches!(
+        storage.import_batch(&batch),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(storage.study_config(existing).unwrap().name(), "retained");
+    assert_eq!(
+        storage.study_user_attrs(existing).unwrap()["retained"],
+        serde_json::json!(true)
+    );
+    assert!(storage.study_config(StudyId::new(2)).is_err());
+    assert_eq!(
+        storage.get_trial(retained_trial.id).unwrap().user_attrs["retained-trial"],
+        serde_json::json!(true)
+    );
+
+    let committed = ImportBatch {
+        studies: vec![ImportStudy {
+            config: StudyConfig::new("after-rollback"),
+            user_attrs: atune_core::attrs::UserAttrs::new(),
+        }],
+        trials: vec![ImportTrial {
+            study: 0,
+            params: vec![(String::from("x"), distribution, ParamValue::F64(0.5))],
+            intermediates: vec![(2, vec![0.75])],
+            user_attrs: atune_core::attrs::UserAttrs::from([(
+                String::from("note"),
+                serde_json::json!("kept"),
+            )]),
+            constraints: Some(vec![-1.0]),
+            outcome: ImportOutcome::Complete(vec![0.5]),
+        }],
+    };
+    let result = storage.import_batch(&committed).unwrap();
+    assert_eq!(result.study_ids, vec![StudyId::new(2)]);
+    let imported = storage.get_trial(TrialId::new(2)).unwrap();
+    assert_eq!(imported.study, StudyId::new(2));
+    assert_eq!(imported.state, TrialState::Complete);
+    assert_eq!(imported.values, Some(vec![0.5]));
+    assert_eq!(imported.intermediates, vec![(2, vec![0.75])]);
+    assert_eq!(imported.user_attrs["note"], serde_json::json!("kept"));
+}
+
+#[test]
+fn sqlite_finalization_claim_fences_legacy_and_stale_writes() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("sqlite-finalization"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+
+    assert_eq!(
+        lifecycle.observe_finalization(study).unwrap(),
+        FinalizationObservation::new(study, 0, 0, false)
+    );
+    assert!(
+        storage
+            .get_state(finalization_scope(study))
+            .unwrap()
+            .is_none()
+    );
+    storage
+        .put_state(
+            Scope::Sampler(study),
+            StateBlob::new("sampler", 1, serde_json::json!({"legacy": true})),
+        )
+        .unwrap();
+
+    let first = lifecycle
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
+        .unwrap();
+    assert_eq!(first, FinalizationToken::new(study, 1));
+    assert!(matches!(
+        lifecycle.acquire_finalization(FinalizationAcquireRequest::new(study)),
+        Err(Error::Backpressure(_))
+    ));
+    assert!(matches!(
+        storage.put_state(
+            finalization_scope(study),
+            StateBlob::new("forged", 1, serde_json::json!({}))
+        ),
+        Err(Error::Unsupported(_))
+    ));
+
+    let observation = lifecycle.observe_finalization(study).unwrap();
+    let second = lifecycle
+        .acquire_finalization(
+            FinalizationAcquireRequest::new(study).with_stale_observation(observation),
+        )
+        .unwrap();
+    assert!(matches!(
+        storage.put_state(
+            Scope::Sampler(study),
+            StateBlob::new("sampler", 1, serde_json::json!({}))
+        ),
+        Err(Error::LeaseLost)
+    ));
+
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let trial_token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(7),
+            7,
+        ))
+        .unwrap();
+    let intent = FinalizationIntent::new().with_sampler_state(StateBlob::new(
+        "sampler",
+        1,
+        serde_json::json!({"count": 1}),
+    ));
+    assert!(matches!(
+        lifecycle.terminal_with_intent(
+            TerminalRequest::new(trial_token, TerminalOutcome::Complete(vec![1.0])),
+            intent.clone(),
+        ),
+        Err(Error::LeaseLost)
+    ));
+    assert!(matches!(
+        lifecycle.mutate_owned(
+            first,
+            FencedMutationRequest::new(
+                trial_token,
+                FencedMutation::PauseWithState {
+                    sampler_state: Some(StateBlob::new(
+                        "sampler",
+                        1,
+                        serde_json::json!({"count": 2}),
+                    )),
+                    scheduler_state: None,
+                },
+            ),
+        ),
+        Err(Error::LeaseLost)
+    ));
+
+    let key = lifecycle
+        .terminal_with_intent_owned(
+            second,
+            TerminalRequest::new(trial_token, TerminalOutcome::Complete(vec![1.0])),
+            intent,
+        )
+        .unwrap();
+    let advance = OutboxAdvanceRequest::new(key, OutboxPhase::Initial);
+    assert!(matches!(
+        lifecycle.advance_outbox(advance.clone()),
+        Err(Error::LeaseLost)
+    ));
+    assert_eq!(
+        lifecycle
+            .advance_outbox_owned(second, advance, OperationId::NONE)
+            .unwrap(),
+        OutboxPhase::Sampler
+    );
+    assert_eq!(
+        lifecycle
+            .advance_outbox_owned(
+                second,
+                OutboxAdvanceRequest::new(key, OutboxPhase::Sampler),
+                OperationId::NONE,
+            )
+            .unwrap(),
+        OutboxPhase::Scheduler
+    );
+    lifecycle.release_finalization(second).unwrap();
+    assert_eq!(
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Scheduler))
+            .unwrap(),
+        OutboxPhase::Resume
+    );
+
+    assert!(matches!(
+        lifecycle.release_finalization(first),
+        Err(Error::LeaseLost)
+    ));
+}
+
+#[test]
+fn sqlite_finalization_noop_replays_survive_activation() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("sqlite-finalization-noop"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(3),
+            3,
+        ))
+        .unwrap();
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![1.0])),
+            FinalizationIntent::default(),
+        )
+        .unwrap();
+    lifecycle
+        .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial))
+        .unwrap();
+    for phase in [
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+        OutboxPhase::Effects,
+    ] {
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, phase))
+            .unwrap();
+    }
+    lifecycle
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
+        .unwrap();
+
+    assert_eq!(
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial))
+            .unwrap(),
+        OutboxPhase::Done
+    );
+    assert_eq!(
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Done))
+            .unwrap(),
+        OutboxPhase::Done
+    );
+}
+
+#[test]
+fn sqlite_finalization_claim_survives_reopen_and_takeover() {
+    let path = lifecycle_temp_path("finalization-reopen");
+    let (study, first, observed) = {
+        let storage = SqliteStorage::open(&path).unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("sqlite-finalization-reopen"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let first = lifecycle
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .unwrap();
+        let observed = lifecycle.renew_finalization(first).unwrap();
+        (study, first, observed)
+    };
+
+    let reopened = SqliteStorage::open(&path).unwrap();
+    let lifecycle = reopened.trial_lifecycle().unwrap();
+    assert_eq!(lifecycle.observe_finalization(study).unwrap(), observed);
+    assert!(matches!(
+        lifecycle.acquire_finalization(FinalizationAcquireRequest::new(study)),
+        Err(Error::Backpressure(_))
+    ));
+    let takeover = lifecycle
+        .acquire_finalization(
+            FinalizationAcquireRequest::new(study).with_stale_observation(observed),
+        )
+        .unwrap();
+    assert_eq!(takeover, FinalizationToken::new(study, first.fence() + 1));
+    assert!(matches!(
+        lifecycle.renew_finalization(first),
+        Err(Error::LeaseLost)
+    ));
+    assert_eq!(
+        lifecycle.observe_finalization(study).unwrap(),
+        FinalizationObservation::new(study, takeover.fence(), observed.heartbeat_seq(), true)
+    );
+    lifecycle.release_finalization(takeover).unwrap();
+    assert_eq!(
+        lifecycle.observe_finalization(study).unwrap(),
+        FinalizationObservation::new(study, takeover.fence(), observed.heartbeat_seq(), false)
+    );
+    assert!(matches!(
+        reopened.put_state(
+            Scope::Sampler(study),
+            StateBlob::new("sampler", 1, serde_json::json!({"stale": true}))
+        ),
+        Err(Error::LeaseLost)
+    ));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[cfg(feature = "importance")]

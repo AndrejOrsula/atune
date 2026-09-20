@@ -7,8 +7,10 @@
 //! the bundled demo, or, natively, from a study file through the facade) and
 //! then only *read*; the GUI never writes a study.
 
+use atune_core::space::SpacePolicy;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
 use atune_core::study::StudyView;
+use std::collections::BTreeSet;
 
 /// One study, ready to render.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +25,8 @@ pub(crate) struct StudyData {
     pub pending_finalizations: Vec<OutboxRecord>,
     /// The trials, with replicate fans attached where the study has them.
     pub view: StudyView,
+    /// Persisted open-space policies, including names not yet used by a trial.
+    pub policies: SpacePolicy,
     /// Normalized PED-ANOVA importances for objective 0, most important first;
     /// empty for a multi-objective study.
     pub importances: Vec<(String, f64)>,
@@ -33,6 +37,26 @@ pub(crate) struct StudyData {
 }
 
 impl StudyData {
+    /// Returns the one stable parameter catalog shared by the GUI controls.
+    ///
+    /// Names come from the declared schema, every trial state (including
+    /// running, paused, failed and pruned trials), and recorded distributions.
+    /// A name may therefore be selectable before it has an observation; the
+    /// corresponding view renders an explicit no-data state instead of guessing
+    /// another parameter.
+    pub(crate) fn parameter_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        if let Some(space) = self.view.space() {
+            names.extend(space.names().map(str::to_owned));
+        }
+        names.extend(self.policies.iter().map(|(name, _)| name.to_owned()));
+        for trial in self.view.all() {
+            names.extend(trial.params.names().cloned());
+            names.extend(trial.distributions.keys().cloned());
+        }
+        names.into_iter().collect()
+    }
+
     /// Loads a study from a storage spec through the facade's
     /// `open_storage_read_only` (journal, `SQLite`, or remote observer backend as
     /// supported by this build), attaching each trial's replicate fan and
@@ -79,6 +103,7 @@ impl StudyData {
         let view = snapshot.view().clone();
         let consistency = snapshot.consistency();
         let pending_finalizations = snapshot.pending_finalizations().to_vec();
+        let policies = snapshot.policies().clone();
 
         let importances = if view.directions().len() == 1 {
             let raw = atune::importance::param_importances_snapshot(snapshot, 0)?;
@@ -94,6 +119,7 @@ impl StudyData {
             consistency,
             pending_finalizations,
             view,
+            policies,
             importances,
             findings,
         })
@@ -253,7 +279,7 @@ fn display_source(spec: &str) -> String {
 )]
 mod tests {
     use super::{StudyData, display_source};
-    use atune::space::Scale;
+    use atune::space::{Open, Scale, SpacePolicy};
     use atune::storage::JournalStorage;
     use atune::study::{Direction, Study, StudyConfig};
     use std::path::PathBuf;
@@ -343,6 +369,41 @@ mod tests {
             display_source("experiments/run.atj"),
             "storage `experiments/run.atj`"
         );
+    }
+
+    #[test]
+    fn native_loader_retains_policy_only_parameter_names() {
+        let path = std::env::temp_dir().join(format!(
+            "atune-gui-policy-only-{}-{}.atj",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let cleanup = Cleanup(path.clone());
+        let storage = Arc::new(JournalStorage::open(&path).unwrap());
+        let policy = SpacePolicy::new()
+            .insert("policy_only", Open::linear(0.0..=1.0))
+            .unwrap();
+        let study = Study::builder()
+            .storage(storage.clone())
+            .policy(policy)
+            .create(StudyConfig::new("gui-policy-only"))
+            .unwrap();
+        drop(study);
+        drop(storage);
+
+        let spec = path.to_str().expect("temp path is UTF-8");
+        let data = StudyData::load(spec).expect("load policy-only study");
+        assert_eq!(
+            data.parameter_names(),
+            vec![String::from("policy_only")],
+            "a persisted growth policy is a selectable parameter even before a trial"
+        );
+        assert!(data.view.space().is_none(), "raw view schema is unchanged");
+        assert!(data.policies.get("policy_only").is_some());
+        drop(cleanup);
     }
 
     #[test]

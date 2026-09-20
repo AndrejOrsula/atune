@@ -229,13 +229,13 @@ fn a_hostile_sampler_blob_is_a_typed_error_on_reopen() {
         })
     }
 
-    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
-    let id = {
-        let study = build(Arc::clone(&storage), 1, Arc::new(Cmaes::new()));
-        study.id()
-    };
-
     let reopen = |data: serde_json::Value| {
+        // Each case supplies independently persisted input before the first
+        // writable load activates finalization fencing. Reusing the previous
+        // case's backend would test rejection of an unowned canonical write,
+        // not the hostile blob's restore validation.
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let id = build(Arc::clone(&storage), 1, Arc::new(Cmaes::new())).id();
         storage
             .put_state(Scope::Sampler(id), StateBlob::new("cmaes", 1, data))
             .unwrap();

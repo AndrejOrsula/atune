@@ -11,10 +11,13 @@ use crate::attrs::validate_user_attr_key;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::space::{Distribution, ParamValue};
+use crate::storage::finalization::{
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken,
+};
 use crate::storage::{
     FinalizationIntent, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion,
-    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, ReplacementOutcome,
-    Scope, StateBlob,
+    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase,
+    OutboxRecord, ReplacementOutcome, Scope, StateBlob,
 };
 use crate::telemetry::OperationId;
 use crate::trial::{TrialState, TrialTemplate};
@@ -878,6 +881,70 @@ pub trait TrialLifecycleStorage: Send + Sync {
     /// trial does not exist.
     fn observe(&self, trial: TrialId) -> Result<LeaseObservation>;
 
+    /// Reads the study-wide finalization ownership observation.
+    ///
+    /// Observation is read-only: it neither creates the reserved claim state
+    /// nor activates the ownership protocol.  A missing claim is returned as
+    /// the vacant `(fence=0, heartbeat_seq=0, held=false)` observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default, or a backend error when the
+    /// reserved claim state cannot be read or decoded.
+    fn observe_finalization(&self, _study: StudyId) -> Result<FinalizationObservation> {
+        Err(Error::Unsupported(
+            "study finalization ownership observation capability".into(),
+        ))
+    }
+
+    /// Atomically acquires or reclaims the study-wide finalization claim.
+    ///
+    /// A held claim can be reclaimed only with an exact observation whose
+    /// unchanged-grace proof was made by the caller.  Backends must compare the
+    /// observation and publish the replacement [`StateBlob`] in one lock or
+    /// transaction; this API intentionally has no TTL or wall-clock expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default, typed backpressure for an
+    /// ordinary contention, or a validation/storage error without changing the
+    /// durable claim.
+    fn acquire_finalization(
+        &self,
+        _request: FinalizationAcquireRequest,
+    ) -> Result<FinalizationToken> {
+        Err(Error::Unsupported(
+            "study finalization ownership acquisition capability".into(),
+        ))
+    }
+
+    /// Atomically renews a held study-wide finalization claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default or [`Error::LeaseLost`] for a
+    /// stale/released token.
+    fn renew_finalization(&self, _token: FinalizationToken) -> Result<FinalizationObservation> {
+        Err(Error::Unsupported(
+            "study finalization ownership renewal capability".into(),
+        ))
+    }
+
+    /// Atomically releases a held study-wide finalization claim.
+    ///
+    /// Release preserves the fence and permanent protocol activation.  It does
+    /// not make legacy canonical state writes safe again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default or [`Error::LeaseLost`] for a
+    /// stale/released token.
+    fn release_finalization(&self, _token: FinalizationToken) -> Result<()> {
+        Err(Error::Unsupported(
+            "study finalization ownership release capability".into(),
+        ))
+    }
+
     /// Atomically claims a reservation or paused trial, writes its initial
     /// parameters/state, and starts a new owner epoch.
     ///
@@ -957,6 +1024,36 @@ pub trait TrialLifecycleStorage: Send + Sync {
         ))
     }
 
+    /// Commits a terminal result and initial outbox intent under a
+    /// study-wide finalization owner.
+    ///
+    /// The owner check, terminal transition, seam-state replacement, and
+    /// outbox insertion must use one backend lock or transaction.  A terminal
+    /// intent with no seam-state replacement may still be admitted by a
+    /// backend while another finalizer owns the study; stateful finalization
+    /// must use the exact active owner token.
+    ///
+    /// The default is unsupported so older implementations remain source
+    /// compatible while callers fail closed rather than emulating ownership
+    /// with raw CRUD.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default. Implementations also return
+    /// [`Error::LeaseLost`] for a stale owner or a validation/storage error.
+    /// Ownership and validation rejection publish no mutation; a transport
+    /// failure can leave the commit outcome unknown.
+    fn terminal_with_intent_owned(
+        &self,
+        _owner: FinalizationToken,
+        _request: TerminalRequest,
+        _intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        Err(Error::Unsupported(
+            "owned terminal finalization outbox capability".into(),
+        ))
+    }
+
     /// Atomically persists callback state and discovered intents while moving
     /// one outbox record through its explicit phases.
     ///
@@ -997,6 +1094,50 @@ pub trait TrialLifecycleStorage: Send + Sync {
         self.advance_outbox(request)
     }
 
+    /// Applies one lifecycle mutation under a study-wide finalization owner.
+    ///
+    /// This is the finalization counterpart to [`Self::fenced_mutate`].  It
+    /// returns the same unit result and requires the backend to validate the
+    /// owner and apply the existing mutation plan atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default. Implementations also return
+    /// [`Error::LeaseLost`] for a stale owner or a validation/storage error.
+    /// Ownership and validation rejection publish no mutation; a transport
+    /// failure can leave the commit outcome unknown.
+    fn mutate_owned(
+        &self,
+        _owner: FinalizationToken,
+        _request: FencedMutationRequest,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "owned finalization mutation capability".into(),
+        ))
+    }
+
+    /// Advances one outbox phase under a study-wide finalization owner.
+    ///
+    /// The owner check and phase/state write share the backend's existing
+    /// lifecycle lock or transaction.  The operation id is correlation
+    /// context only and does not change outbox identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] by default. Implementations also return
+    /// [`Error::LeaseLost`] for a stale owner or the same not-found, conflict,
+    /// and storage errors as [`Self::advance_outbox`].
+    fn advance_outbox_owned(
+        &self,
+        _owner: FinalizationToken,
+        _request: OutboxAdvanceRequest,
+        _operation: OperationId,
+    ) -> Result<OutboxPhase> {
+        Err(Error::Unsupported(
+            "owned finalization outbox advancement capability".into(),
+        ))
+    }
+
     /// Reads one durable outbox record, including its replay cursor and
     /// completed effect keys.
     ///
@@ -1014,6 +1155,26 @@ pub trait TrialLifecycleStorage: Send + Sync {
     /// Returns the unsupported error by default or a backend storage error.
     fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
         Err(Error::Unsupported("outbox listing capability".into()))
+    }
+
+    /// Reads one bounded page of study-scoped durable outbox records.
+    ///
+    /// The default is deliberately unsupported. A backend that only
+    /// implements [`Self::list_outbox`] must not claim bounded traversal by
+    /// materializing the complete history and trimming it afterwards.
+    /// Implementations return records in immutable terminal-sequence and
+    /// [`OutboxKey`] order, include done records, and preserve an explicit
+    /// stateless continuation when the limits stop before the request's
+    /// history horizon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ResourceLimit`] for a zero or unrepresentable limit,
+    /// or a record that cannot fit the byte budget, [`Error::Conflict`] for a foreign,
+    /// missing, or inconsistent cursor, and [`Error::Unsupported`] when the
+    /// backend has no bounded-page capability.
+    fn list_outbox_page(&self, _request: OutboxPageRequest) -> Result<OutboxPage> {
+        Err(Error::Unsupported("bounded outbox page capability".into()))
     }
 
     /// Idempotently acknowledges an externally executed effect.

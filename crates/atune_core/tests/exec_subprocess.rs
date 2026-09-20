@@ -19,6 +19,8 @@
 //! timeout, parallelism, and journal resume.
 
 use atune_core::clock::ManualClock;
+#[cfg(unix)]
+use atune_core::exec::run_capped_in_parent_group;
 use atune_core::exec::{
     CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_SEED, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH,
     ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, Subprocess,
@@ -26,11 +28,11 @@ use atune_core::exec::{
 use atune_core::id::TrialId;
 use atune_core::seed::{Stream, seed_for};
 use atune_core::seed_protocol::SeedProtocol;
-use atune_core::space::{ParamValue, dsl};
+use atune_core::space::{Distribution, ParamSpec, ParamValue, SpaceSchema, dsl};
 use atune_core::storage::JournalStorage;
 use atune_core::study::{Budget, Study, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -201,11 +203,101 @@ fn sweep_dead_children(tmp: &Path, self_pid: u32) {
 /// A unique, freshly created directory under the test's temp dir.
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("exec-{tag}-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create the test directory");
-    dir
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    for _ in 0..1024 {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = root.join(format!("exec-{tag}-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("create test directory {}: {error}", dir.display()),
+        }
+    }
+    panic!("could not create an exclusive test directory for {tag}");
+}
+
+#[cfg(unix)]
+struct TestProcessGroup {
+    child: Option<std::process::Child>,
+}
+
+#[cfg(unix)]
+impl TestProcessGroup {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn kill_group_id(group_id: u32) {
+        if let Ok(raw) = i32::try_from(group_id)
+            && let Some(pid) = rustix::process::Pid::from_raw(raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn kill_group(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        Self::kill_group_id(child.id());
+        let _ = child.kill();
+    }
+
+    fn wait_without_reaping(child: &mut std::process::Child) -> std::io::Result<()> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let Ok(raw) = i32::try_from(child.id()) else {
+            child.wait()?;
+            return Ok(());
+        };
+        let Some(pid) = Pid::from_raw(raw) else {
+            child.wait()?;
+            return Ok(());
+        };
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        loop {
+            if waitid(WaitId::Pid(pid), options)?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_and_cleanup(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let child = self
+            .child
+            .as_mut()
+            .expect("test process group was already reaped");
+        let group_id = child.id();
+        Self::wait_without_reaping(child)?;
+        Self::kill_group_id(group_id);
+        self.child
+            .take()
+            .expect("test process group was already reaped")
+            .wait()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestProcessGroup {
+    fn drop(&mut self) {
+        self.kill_group();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+fn is_reserved_param_env_key(key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.get(..DEFAULT_PARAM_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DEFAULT_PARAM_PREFIX))
+    }
+    #[cfg(not(windows))]
+    {
+        key.starts_with(DEFAULT_PARAM_PREFIX)
+    }
 }
 
 /// A path as a UTF-8 string, for passing as an environment value.
@@ -361,6 +453,223 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
         record.env.get(&format!("{DEFAULT_PARAM_PREFIX}lr")),
         Some(&sampled)
     );
+}
+
+/// The environment probe runs in a fresh process so it can supply inherited
+/// reserved names without mutating this test process's global environment.
+/// That matters because integration tests run in parallel.
+#[test]
+fn parameter_environment_is_rebuilt_and_process_marker_is_not_injected() {
+    const TEST_NAME: &str = "parameter_environment_is_rebuilt_and_process_marker_is_not_injected";
+    const PROCESS_GROUP_MARKER: &str = "ATUNE_EXEC_PARENT_GROUP";
+    if std::env::var_os("ATUNE_EXEC_ENV_PROBE").is_none() {
+        let mut probe = Command::new(std::env::current_exe().unwrap());
+        probe.args(["--exact", TEST_NAME, "--nocapture"]);
+        probe
+            .env("ATUNE_EXEC_ENV_PROBE", "1")
+            .env("ATUNE_PARAM_inherited", "stale")
+            .env("ATUNE_PARAM_", "empty-name")
+            .env("ATUNE_PARAM_unplanned", "777")
+            .env("ATUNE_PARAM_empty", "");
+        #[cfg(windows)]
+        probe.env("atune_param_case", "stale-case");
+        let status = probe.status().unwrap();
+        assert!(
+            status.success(),
+            "isolated environment probe failed: {status}"
+        );
+        return;
+    }
+
+    let schema = dsl::parse_schema([("x", "uniform(0.0, 1.0)")]).unwrap();
+    let run = |tag: &str, export: bool| {
+        let dir = fresh_dir(tag);
+        let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
+        let mut exec = Subprocess::new(schema.clone(), template)
+            .unwrap()
+            .env("ATUNE_PARAM_extra", "extra-from-executor")
+            .env("ATUNE_PARAM_unplanned", "executor-stale")
+            .env("ATUNE_PARAM_x", "executor-stale-declared")
+            .env("KEEP_ME", "0.75")
+            .env("CHILD_ECHO_ENV", "KEEP_ME")
+            .env("CHILD_RECORD_DIR", as_str(&dir));
+        #[cfg(windows)]
+        {
+            exec = exec.env("AtUnE_pArAm_x", "executor-stale-case");
+        }
+        if export {
+            exec = exec.export_params(DEFAULT_PARAM_PREFIX);
+        }
+
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(1))
+            .create(
+                StudyConfig::new(format!("env-rebuild-{tag}"))
+                    .with_seed(7)
+                    .with_space(schema.clone()),
+            )
+            .unwrap();
+        exec.run(&study).unwrap();
+        let trial = &sorted_trials(&study)[0];
+        assert_eq!(trial.state, TrialState::Complete);
+        let record = read_record(&dir, trial.id);
+        assert_eq!(trial.single_objective_value(), Some(0.75));
+        record
+    };
+
+    let exported = run("env-rebuild-on", true);
+    let exported_param_keys: BTreeSet<_> = exported
+        .env
+        .keys()
+        .filter(|key| is_reserved_param_env_key(key))
+        .cloned()
+        .collect();
+    assert_eq!(
+        exported_param_keys,
+        BTreeSet::from(["ATUNE_PARAM_x".to_owned()]),
+        "only the declared parameter export may remain: {:?}",
+        exported.env
+    );
+    assert_eq!(exported.env.get("ATUNE_PARAM_inherited"), None);
+    assert_eq!(exported.env.get("ATUNE_PARAM_"), None);
+    assert_eq!(exported.env.get("ATUNE_PARAM_unplanned"), None);
+    assert_eq!(exported.env.get("ATUNE_PARAM_empty"), None);
+    assert_eq!(exported.env.get(PROCESS_GROUP_MARKER), None);
+    assert_ne!(
+        exported.env.get("ATUNE_PARAM_x").map(String::as_str),
+        Some("executor-stale-declared")
+    );
+
+    let disabled = run("env-rebuild-off", false);
+    assert!(
+        disabled
+            .env
+            .keys()
+            .all(|key| !is_reserved_param_env_key(key)),
+        "reserved parameter names leaked with export disabled: {:?}",
+        disabled.env
+    );
+    assert_eq!(disabled.env.get(PROCESS_GROUP_MARKER), None);
+}
+
+#[test]
+fn invalid_export_key_is_rejected_before_the_study_claims_a_trial() {
+    for name in ["bad=key", "bad\0key"] {
+        let schema =
+            SpaceSchema::new([
+                ParamSpec::new(name, Distribution::float(0.0, 1.0).unwrap()).unwrap()
+            ])
+            .unwrap();
+        let exec = Subprocess::new(
+            schema.clone(),
+            CommandTemplate::new(child_bin(), NO_ARGS).unwrap(),
+        )
+        .unwrap()
+        .export_params(DEFAULT_PARAM_PREFIX);
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(1))
+            .create(StudyConfig::new(format!("invalid-export-{name:?}")).with_space(schema))
+            .unwrap();
+
+        assert!(
+            matches!(exec.run(&study), Err(atune_core::Error::InvalidSpace(message)) if message.contains("exported parameter")),
+            "invalid key {name:?} was admitted"
+        );
+        assert_eq!(study.trial_count().unwrap(), 0, "nothing was claimed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner() {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg == "atune-parent-group-owner" {
+            let dir = PathBuf::from(args.next().unwrap());
+            parent_group_owner_child(&dir);
+            return;
+        }
+    }
+
+    let dir = fresh_dir("parent-group-mode");
+    let marker = dir.join("descendant-finished");
+    let late_marker = dir.join("descendant-survived-owner-cleanup");
+    let ready = dir.join("owner-ready");
+    let release = dir.join("owner-release");
+
+    let mut owner = Command::new(std::env::current_exe().unwrap());
+    owner
+        .args([
+            "explicit_parent_group_timeout_leaves_descendants_to_the_trusted_owner",
+            "--nocapture",
+            "--",
+            "atune-parent-group-owner",
+        ])
+        .arg(&dir);
+    owner.process_group(0);
+    let mut owner = TestProcessGroup::new(owner.spawn().unwrap());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let owner_observed_descendant = marker.exists();
+
+    owner.kill_group();
+    let _ = std::fs::write(&release, b"");
+    let _ = owner.wait_and_cleanup();
+    std::thread::sleep(Duration::from_secs(5));
+    let descendant_was_cleaned = !late_marker.exists();
+    let owner_ready = ready.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(owner_ready, "the nested timeout owner never became ready");
+    assert!(
+        owner_observed_descendant,
+        "the parent-group path must retain its descendant until the owner cleans up"
+    );
+    assert!(
+        descendant_was_cleaned,
+        "the trusted owner must clean up the surviving descendant group"
+    );
+}
+
+#[cfg(unix)]
+fn parent_group_owner_child(dir: &Path) {
+    let marker = dir.join("descendant-finished");
+    let late_marker = dir.join("descendant-survived-owner-cleanup");
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"(sleep 1; : > "$1") & (sleep 5; : > "$2") & sleep 30"#,
+            "atune-parent-group-descendants",
+        ])
+        .arg(&marker)
+        .arg(&late_marker);
+
+    let result = run_capped_in_parent_group(command, Some(Duration::from_millis(100)), 16).unwrap();
+    assert!(matches!(
+        result,
+        atune_core::exec::CappedRun::TimedOut { .. }
+    ));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        marker.exists(),
+        "the nested descendant did not outlive its shell"
+    );
+    std::fs::write(dir.join("owner-ready"), b"").unwrap();
+    while !dir.join("owner-release").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Held-out reevaluation is a read-only objective replay, not a live owner

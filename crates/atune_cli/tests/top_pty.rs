@@ -398,14 +398,39 @@ fn write_evidence_manifest(
         .expect("write PTY evidence manifest");
 }
 
+/// Drops `script(1)`'s opening header line, if it wrote one.
+///
+/// util-linux `script` begins a typescript with `Script started on ...` and
+/// quotes the command it was handed inside it -- it does so even under `-q`,
+/// measured on util-linux 2.39.3. The command this test runs carries all three
+/// `__ATUNE_TOP_*` literals in its `printf` format, so each marker lands in the
+/// transcript **twice**: once echoed in that header, before the program has run
+/// at all, and once where the shell actually printed it after cleanup.
+///
+/// Forward searches therefore found the wrong copy. `assert_terminal_cleanup`
+/// read the status marker at byte 326 against an alternate-screen enter at 473
+/// and concluded the terminal had reported status before it ever entered the
+/// alternate screen; `marker` would likewise have returned `%s` from the format
+/// string rather than a value. The ordering it checks was correct all along.
+///
+/// Removing the header leaves exactly one occurrence of each marker, so every
+/// lookup below means what it reads as. A transcript without the header is
+/// returned unchanged, so this stays correct if a `script` build omits it.
+fn strip_script_header(transcript: &[u8]) -> &[u8] {
+    if !transcript.starts_with(b"Script started on") {
+        return transcript;
+    }
+    match transcript.iter().position(|&byte| byte == b'\n') {
+        Some(end) => &transcript[end + 1..],
+        None => transcript,
+    }
+}
+
 fn marker<'a>(transcript: &'a str, prefix: &str) -> &'a str {
-    let start = transcript
-        .find(prefix)
+    transcript
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
         .unwrap_or_else(|| panic!("missing marker {prefix:?} in PTY transcript"))
-        + prefix.len();
-    let tail = &transcript[start..];
-    let end = tail.find(['\r', '\n']).unwrap_or(tail.len());
-    &tail[..end]
 }
 
 /// Removes crossterm CSI cursor/style controls while retaining pane text.
@@ -504,6 +529,32 @@ fn wait_for_top(mut child: Child, input: &mut impl Write, capture: &Path) -> io:
     }
 }
 
+#[test]
+fn cleanup_status_ignores_script_command_header() {
+    // util-linux 2.39 includes the command in its log header, unlike 2.37.
+    // Its quoted printf source is metadata, not the child's status output.
+    let transcript = b"Script started [COMMAND=\"printf '\\n__ATUNE_TOP_STATUS__%s'\"]\n\
+        \x1b[?1049h\x1b[?1049l\x1b[?25h\n\
+        __ATUNE_TOP_STATUS__0\n__ATUNE_TOP_BEFORE__mode\n__ATUNE_TOP_AFTER__mode\n";
+    assert_terminal_cleanup(transcript, &visible_text(transcript));
+}
+
+#[test]
+#[should_panic(expected = "status marker")]
+fn cleanup_requires_status_output_not_only_command_header() {
+    let transcript = b"Script started [COMMAND=\"printf '\\n__ATUNE_TOP_STATUS__%s'\"]\n\
+        \x1b[?1049h\x1b[?1049l\x1b[?25h\n";
+    assert_terminal_cleanup(transcript, &visible_text(transcript));
+}
+
+#[test]
+#[should_panic(expected = "terminal cleanup must leave alternate screen")]
+fn cleanup_rejects_status_before_cursor_restoration() {
+    let transcript = b"\x1b[?1049h\x1b[?1049l\n__ATUNE_TOP_STATUS__0\n\
+        \x1b[?25h\n__ATUNE_TOP_BEFORE__mode\n__ATUNE_TOP_AFTER__mode\n";
+    assert_terminal_cleanup(transcript, &visible_text(transcript));
+}
+
 fn assert_terminal_cleanup(transcript: &[u8], transcript_text: &str) {
     let enter = transcript
         .windows(b"\x1b[?1049h".len())
@@ -518,8 +569,8 @@ fn assert_terminal_cleanup(transcript: &[u8], transcript_text: &str) {
         .position(|window| window == b"\x1b[?25h")
         .expect("cursor-show cleanup sequence");
     let status_marker = transcript
-        .windows(b"__ATUNE_TOP_STATUS__".len())
-        .position(|window| window == b"__ATUNE_TOP_STATUS__")
+        .windows(b"\n__ATUNE_TOP_STATUS__".len())
+        .position(|window| window == b"\n__ATUNE_TOP_STATUS__")
         .expect("status marker");
     assert!(
         enter < leave && leave < cursor_show && cursor_show < status_marker,
@@ -592,9 +643,10 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
         .spawn()
         .expect("spawn script PTY");
     let mut input = child.stdin.take().expect("script PTY stdin");
-    let transcript = wait_for_top(child, &mut input, &capture).expect("read PTY transcript");
+    let raw_transcript = wait_for_top(child, &mut input, &capture).expect("read PTY transcript");
     drop(input);
-    let transcript_text = visible_text(&transcript);
+    let transcript = strip_script_header(&raw_transcript);
+    let transcript_text = visible_text(transcript);
 
     assert_in_order(
         &transcript_text,
@@ -615,7 +667,7 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
         ],
     );
 
-    assert_terminal_cleanup(&transcript, &transcript_text);
+    assert_terminal_cleanup(transcript, &transcript_text);
     assert_eq!(
         std::fs::read(&journal).expect("read fixture journal after top"),
         before_bytes

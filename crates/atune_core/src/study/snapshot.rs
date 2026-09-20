@@ -3,8 +3,9 @@
 use super::space_policy::{self, SPACE_POLICY_SCOPE_PREFIX};
 use super::{StudyConfig, StudyView};
 use crate::error::{Error, Result};
-use crate::id::{StudyId, TrialId};
+use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, TrialConstraints};
+use crate::pareto::{Point, quality_cmp};
 use crate::seed_protocol::{FAN_BLOB_KIND, FAN_STATE, ReplicateFan};
 use crate::space::{Open, SpacePolicy};
 use crate::storage::{
@@ -12,6 +13,7 @@ use crate::storage::{
 };
 use crate::telemetry::{Metric, OperationId, Outcome, record};
 use crate::trial::FrozenTrial;
+use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One immutable, presentation-neutral study observation.
@@ -111,18 +113,7 @@ impl StudySnapshot {
                 continue;
             };
             let values = CONSTRAINT_STATE.decode::<TrialConstraints>(blob)?.values;
-            if !values.is_empty() {
-                if let Some(expected) = constraint_arity
-                    && values.len() != expected
-                {
-                    return Err(Error::Conflict(format!(
-                        "canonical constraint arity mismatch at {}: expected {expected}, got {}",
-                        trial.number,
-                        values.len()
-                    )));
-                }
-                constraint_arity = Some(values.len());
-            }
+            validate_constraint_arity(&mut constraint_arity, trial.number, &values)?;
             constraint_values.insert(trial.id, values);
         }
 
@@ -131,6 +122,12 @@ impl StudySnapshot {
             if let Some(values) = constraint_values.remove(&trial.id) {
                 trial.constraints = values;
             }
+
+            // Canonical state is authoritative when present; validate the
+            // resulting effective row as well as the decoded state rows above
+            // so inline legacy/custom snapshots cannot leave ragged widths in
+            // the hydrated view.
+            validate_constraint_arity(&mut constraint_arity, trial.number, &trial.constraints)?;
 
             if let Some(fan) = decode_fan(&states, study, trial.id, config.directions().len())? {
                 trial.replicates.clone_from(&fan.tune);
@@ -202,9 +199,24 @@ impl StudySnapshot {
     }
 
     /// The canonical constrained Pareto front in trial-number order.
+    ///
+    /// Single-objective snapshots use the scalar form of the canonical
+    /// relation: one ordered scan retains every trial tied with the best
+    /// comparable quality. The raw [`StudyView`] keeps its generic
+    /// multi-objective implementation unchanged.
     #[must_use]
     pub fn pareto_front(&self) -> Vec<&FrozenTrial> {
-        self.view.pareto_front()
+        let directions = self.view.directions();
+        if directions.len() != 1 {
+            return self.view.pareto_front();
+        }
+
+        scalar_pareto_front(&self.view, |candidate, incumbent| {
+            // Use equal tie-break inputs: the front is a set of all trials
+            // tied under the canonical relation, not the total trial-number
+            // order used when selecting one best trial.
+            quality_cmp(candidate, 0, incumbent, 0, directions)
+        })
     }
 
     /// The canonical nadir point of comparable trials.
@@ -257,6 +269,68 @@ impl StudySnapshot {
     pub const fn consistency(&self) -> SnapshotConsistency {
         self.consistency
     }
+}
+
+fn validate_constraint_arity(
+    constraint_arity: &mut Option<usize>,
+    number: TrialNumber,
+    values: &[f64],
+) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    if let Some(expected) = *constraint_arity
+        && values.len() != expected
+    {
+        return Err(Error::Conflict(format!(
+            "canonical constraint arity mismatch at {number}: expected {expected}, got {}",
+            values.len()
+        )));
+    }
+    *constraint_arity = Some(values.len());
+    Ok(())
+}
+
+/// The linear single-objective front scan used by hydrated snapshots.
+///
+/// `compare` is passed points without a trial-number tie-break. The callback
+/// keeps this traversal testable without changing the production comparator or
+/// adding a work counter to the public API.
+fn scalar_pareto_front<'a, Compare>(
+    view: &'a StudyView,
+    mut compare: Compare,
+) -> Vec<&'a FrozenTrial>
+where
+    Compare: FnMut(Point<'a>, Point<'a>) -> Ordering,
+{
+    let directions = view.directions();
+    let mut best = None;
+    let mut front = Vec::new();
+    for trial in view.visible() {
+        let Some(values) = trial.objective_value() else {
+            continue;
+        };
+        if values.len() != directions.len() || values.iter().any(|value| value.is_nan()) {
+            continue;
+        }
+
+        let candidate = Point::new(values, trial.constraints.as_slice());
+        let Some(incumbent) = best else {
+            best = Some(candidate);
+            front.push(trial);
+            continue;
+        };
+        match compare(candidate, incumbent) {
+            Ordering::Less => {
+                best = Some(candidate);
+                front.clear();
+                front.push(trial);
+            }
+            Ordering::Equal => front.push(trial),
+            Ordering::Greater => {}
+        }
+    }
+    front
 }
 
 fn scope_belongs_to_study(scope: &Scope, study: StudyId, trial_ids: &BTreeSet<TrialId>) -> bool {
@@ -318,11 +392,12 @@ fn decode_fan(
     reason = "snapshot tests use exact assertions"
 )]
 mod tests {
-    use super::StudySnapshot;
+    use super::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, StudySnapshot, scalar_pareto_front};
     use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::pareto::quality_cmp;
     use crate::storage::{Cursor, Scope, SnapshotConsistency, StateBlob, StorageSnapshot};
-    use crate::study::StudyConfig;
-    use crate::trial::{FrozenTrial, TrialDelta};
+    use crate::study::{Direction, StudyConfig, StudyView};
+    use crate::trial::{FrozenTrial, TrialDelta, TrialState};
     use std::collections::BTreeMap;
 
     #[test]
@@ -354,7 +429,7 @@ mod tests {
     fn typed_snapshot_keeps_malformed_objective_width_in_view_but_out_of_ranking() {
         let study = StudyId::new(1);
         let mut trial = FrozenTrial::new(TrialId::new(7), TrialNumber::new(0), study, 0);
-        trial.state = crate::trial::TrialState::Complete;
+        trial.state = TrialState::Complete;
         trial.values = Some(vec![1.0, 2.0]);
         let snapshot = StorageSnapshot::new(
             vec![TrialDelta::new(1, trial.clone())],
@@ -369,5 +444,401 @@ mod tests {
         assert_eq!(hydrated.view().all().next(), Some(&trial));
         assert!(hydrated.best_trial().is_none());
         assert!(hydrated.pareto_front().is_empty());
+    }
+
+    fn trial(
+        number: u64,
+        state: TrialState,
+        values: Option<Vec<f64>>,
+        constraints: Vec<f64>,
+    ) -> FrozenTrial {
+        let mut trial = FrozenTrial::new(
+            TrialId::new(number + 1),
+            TrialNumber::new(number),
+            StudyId::new(1),
+            0,
+        );
+        trial.state = state;
+        trial.values = values;
+        trial.constraints = constraints;
+        trial
+    }
+
+    fn hydrated(config: &StudyConfig, trials: Vec<FrozenTrial>) -> StudySnapshot {
+        let deltas = trials
+            .into_iter()
+            .enumerate()
+            .map(|(index, trial)| {
+                TrialDelta::new(u64::try_from(index).expect("fixture index") + 1, trial)
+            })
+            .collect();
+        StudySnapshot::from_storage(
+            StudyId::new(1),
+            config,
+            StorageSnapshot::new(
+                deltas,
+                Cursor::new(64),
+                BTreeMap::new(),
+                Vec::new(),
+                SnapshotConsistency::Atomic,
+            ),
+        )
+        .expect("hydrate fixture")
+    }
+
+    fn numbers(front: Vec<&FrozenTrial>) -> Vec<u64> {
+        front.into_iter().map(|trial| trial.number.get()).collect()
+    }
+
+    #[test]
+    fn scalar_snapshot_front_matches_generic_front_and_keeps_canonical_ties() {
+        let config = StudyConfig::new("scalar")
+            .with_directions([Direction::Minimize])
+            .expect("one direction");
+
+        let unconstrained = hydrated(
+            &config,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![3.0]), Vec::new()),
+                trial(1, TrialState::Complete, Some(vec![2.0]), Vec::new()),
+                trial(2, TrialState::Complete, Some(vec![2.0]), Vec::new()),
+                trial(3, TrialState::Complete, Some(vec![4.0]), Vec::new()),
+            ],
+        );
+        assert_eq!(numbers(unconstrained.pareto_front()), [1, 2]);
+        assert_eq!(
+            numbers(unconstrained.pareto_front()),
+            numbers(unconstrained.view().pareto_front()),
+            "scalar specialization must equal the generic oracle"
+        );
+
+        let constrained = hydrated(
+            &config,
+            vec![
+                // Declared constraints outrank an undeclared objective, even
+                // when the undeclared objective is more attractive.
+                trial(0, TrialState::Complete, Some(vec![-100.0]), Vec::new()),
+                // Feasible declared trials tie on objective and both survive.
+                trial(1, TrialState::Complete, Some(vec![5.0]), vec![-1.0]),
+                trial(2, TrialState::Complete, Some(vec![5.0]), vec![-1.0]),
+                // Infeasible declared trials lose to feasible trials regardless
+                // of objective, including equal least-violation ties.
+                trial(3, TrialState::Complete, Some(vec![-200.0]), vec![1.0]),
+                trial(4, TrialState::Complete, Some(vec![200.0]), vec![1.0]),
+            ],
+        );
+        assert_eq!(numbers(constrained.pareto_front()), [1, 2]);
+        assert_eq!(
+            numbers(constrained.pareto_front()),
+            numbers(constrained.view().pareto_front()),
+            "constraint ordering must equal the generic oracle"
+        );
+
+        let least_violating = hydrated(
+            &config,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![-100.0]), vec![2.0]),
+                trial(1, TrialState::Complete, Some(vec![100.0]), vec![1.0]),
+                trial(2, TrialState::Complete, Some(vec![-200.0]), vec![1.0]),
+            ],
+        );
+        assert_eq!(numbers(least_violating.pareto_front()), [1, 2]);
+        assert_eq!(
+            numbers(least_violating.pareto_front()),
+            numbers(least_violating.view().pareto_front()),
+            "equal least violations stay tied regardless of objective"
+        );
+    }
+
+    #[test]
+    fn scalar_snapshot_front_keeps_pruned_and_float_edge_semantics() {
+        let config = StudyConfig::new("scalar-edges")
+            .with_directions([Direction::Minimize])
+            .expect("one direction");
+
+        let mut pruned = trial(1, TrialState::Pruned, None, Vec::new());
+        pruned.intermediates.push((7, vec![1.0]));
+        let snapshot = hydrated(
+            &config,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![2.0]), Vec::new()),
+                pruned,
+            ],
+        );
+        assert_eq!(numbers(snapshot.pareto_front()), [1]);
+
+        let signed_zero = hydrated(
+            &config,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![-0.0]), Vec::new()),
+                trial(1, TrialState::Complete, Some(vec![0.0]), Vec::new()),
+            ],
+        );
+        assert_eq!(numbers(signed_zero.pareto_front()), [0, 1]);
+
+        let infinities = hydrated(
+            &config,
+            vec![
+                trial(
+                    0,
+                    TrialState::Complete,
+                    Some(vec![f64::INFINITY]),
+                    Vec::new(),
+                ),
+                trial(
+                    1,
+                    TrialState::Complete,
+                    Some(vec![f64::NEG_INFINITY]),
+                    Vec::new(),
+                ),
+            ],
+        );
+        assert_eq!(numbers(infinities.pareto_front()), [1]);
+
+        let invalid = hydrated(
+            &config,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![f64::NAN]), Vec::new()),
+                trial(1, TrialState::Complete, Some(vec![1.0, 2.0]), Vec::new()),
+            ],
+        );
+        assert!(invalid.pareto_front().is_empty());
+    }
+
+    #[test]
+    fn hydrated_snapshot_rejects_ragged_effective_inline_constraints() {
+        let config = StudyConfig::new("inline-ragged")
+            .with_directions([Direction::Minimize])
+            .expect("one direction");
+        let first = trial(0, TrialState::Complete, Some(vec![10.0]), vec![-1.0]);
+        let second = trial(1, TrialState::Complete, Some(vec![1.0]), vec![-1.0, -1.0]);
+        let third = trial(2, TrialState::Complete, Some(vec![5.0]), vec![-1.0]);
+        let deltas = vec![first, second, third]
+            .into_iter()
+            .enumerate()
+            .map(|(index, trial)| {
+                TrialDelta::new(u64::try_from(index).expect("fixture index") + 1, trial)
+            })
+            .collect();
+        let error = StudySnapshot::from_storage(
+            StudyId::new(1),
+            &config,
+            StorageSnapshot::new(
+                deltas,
+                Cursor::new(3),
+                BTreeMap::new(),
+                Vec::new(),
+                SnapshotConsistency::Atomic,
+            ),
+        )
+        .expect_err("ragged effective inline constraints must be rejected");
+        assert!(
+            matches!(error, crate::error::Error::Conflict(message) if message.contains("arity mismatch"))
+        );
+    }
+
+    #[test]
+    fn canonical_constraint_state_overrides_inline_width_before_validation() {
+        let config = StudyConfig::new("inline-override")
+            .with_directions([Direction::Minimize])
+            .expect("one direction");
+        let first = trial(0, TrialState::Complete, Some(vec![0.0]), vec![-1.0]);
+        let second = trial(1, TrialState::Complete, Some(vec![-1.0]), vec![-1.0, -1.0]);
+        let states = BTreeMap::from([(
+            CONSTRAINT_STATE.scope(StudyId::new(1), second.id),
+            StateBlob::encode(
+                CONSTRAINT_BLOB_KIND,
+                1,
+                &crate::pareto::TrialConstraints::new(vec![-1.0]),
+            )
+            .expect("encode canonical override"),
+        )]);
+        let hydrated = StudySnapshot::from_storage(
+            StudyId::new(1),
+            &config,
+            StorageSnapshot::new(
+                vec![TrialDelta::new(1, first), TrialDelta::new(2, second)],
+                Cursor::new(2),
+                states,
+                Vec::new(),
+                SnapshotConsistency::Atomic,
+            ),
+        )
+        .expect("canonical state width replaces inline legacy width");
+        assert_eq!(
+            hydrated
+                .view()
+                .get(TrialNumber::new(1))
+                .expect("overridden trial")
+                .constraints,
+            vec![-1.0]
+        );
+        assert_eq!(numbers(hydrated.pareto_front()), [1]);
+    }
+
+    #[test]
+    fn scalar_snapshot_front_matches_generic_maximize_and_nonfinite_constraints() {
+        let maximize = StudyConfig::new("maximize-edges")
+            .with_directions([Direction::Maximize])
+            .expect("one direction");
+        let best = hydrated(
+            &maximize,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![1.0]), vec![-1.0]),
+                trial(
+                    1,
+                    TrialState::Complete,
+                    Some(vec![f64::INFINITY]),
+                    vec![-1.0],
+                ),
+                // A malformed objective remains out of both fronts.
+                trial(2, TrialState::Complete, Some(vec![f64::NAN]), vec![-1.0]),
+                trial(3, TrialState::Complete, Some(vec![100.0]), vec![1.0]),
+            ],
+        );
+        assert_eq!(numbers(best.pareto_front()), [1]);
+        assert_eq!(
+            numbers(best.pareto_front()),
+            numbers(best.view().pareto_front()),
+            "maximization and nonfinite objectives follow the generic oracle"
+        );
+
+        let negative_infinity_is_feasible = hydrated(
+            &maximize,
+            vec![
+                // Negative infinity is deep inside the feasible region and
+                // still outranks a better-looking but violated objective.
+                trial(
+                    0,
+                    TrialState::Complete,
+                    Some(vec![-100.0]),
+                    vec![f64::NEG_INFINITY],
+                ),
+                trial(1, TrialState::Complete, Some(vec![100.0]), vec![1.0]),
+            ],
+        );
+        assert_eq!(numbers(negative_infinity_is_feasible.pareto_front()), [0]);
+
+        let all_infinite_violation_ties = hydrated(
+            &maximize,
+            vec![
+                trial(
+                    0,
+                    TrialState::Complete,
+                    Some(vec![f64::NEG_INFINITY]),
+                    vec![f64::NAN],
+                ),
+                trial(
+                    1,
+                    TrialState::Complete,
+                    Some(vec![f64::INFINITY]),
+                    vec![f64::INFINITY],
+                ),
+                trial(
+                    2,
+                    TrialState::Complete,
+                    Some(vec![0.0]),
+                    vec![f64::INFINITY],
+                ),
+            ],
+        );
+        assert_eq!(
+            numbers(all_infinite_violation_ties.pareto_front()),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            numbers(all_infinite_violation_ties.pareto_front()),
+            numbers(all_infinite_violation_ties.view().pareto_front()),
+            "all infinite violations remain tied with the generic oracle"
+        );
+
+        let nonfinite_constraints = hydrated(
+            &maximize,
+            vec![
+                trial(0, TrialState::Complete, Some(vec![1.0]), vec![f64::NAN]),
+                trial(
+                    1,
+                    TrialState::Complete,
+                    Some(vec![2.0]),
+                    vec![f64::INFINITY],
+                ),
+                trial(2, TrialState::Complete, Some(vec![3.0]), vec![1.0]),
+                trial(3, TrialState::Complete, Some(vec![4.0]), vec![1.0]),
+            ],
+        );
+        // NaN and +∞ constraints both carry infinite violation; equal finite
+        // violation ties remain a front tie, and objective is not consulted.
+        assert_eq!(numbers(nonfinite_constraints.pareto_front()), [2, 3]);
+        assert_eq!(
+            numbers(nonfinite_constraints.pareto_front()),
+            numbers(nonfinite_constraints.view().pareto_front()),
+            "nonfinite violation ordering follows the generic oracle"
+        );
+    }
+
+    #[test]
+    fn scalar_front_comparison_count_is_linear_in_comparable_trials() {
+        let directions = [Direction::Minimize];
+        let mut view = StudyView::new(StudyId::new(1), directions.to_vec(), None);
+        for number in 0_u32..64 {
+            view.upsert(trial(
+                u64::from(number),
+                TrialState::Complete,
+                Some(vec![f64::from(64 - number)]),
+                Vec::new(),
+            ));
+        }
+
+        let mut comparisons = 0;
+        let front = scalar_pareto_front(&view, |candidate, incumbent| {
+            comparisons += 1;
+            quality_cmp(candidate, 0, incumbent, 0, &directions)
+        });
+        assert_eq!(comparisons, 63, "one canonical comparison per later trial");
+        assert_eq!(numbers(front), [63]);
+    }
+
+    #[test]
+    fn hydrated_snapshot_rejects_ragged_constraint_widths() {
+        let config = StudyConfig::new("ragged")
+            .with_directions([Direction::Minimize])
+            .expect("one direction");
+        let first = trial(0, TrialState::Complete, Some(vec![1.0]), Vec::new());
+        let second = trial(1, TrialState::Complete, Some(vec![2.0]), Vec::new());
+        let states = BTreeMap::from([
+            (
+                CONSTRAINT_STATE.scope(StudyId::new(1), first.id),
+                StateBlob::encode(
+                    CONSTRAINT_BLOB_KIND,
+                    1,
+                    &crate::pareto::TrialConstraints::new(vec![1.0]),
+                )
+                .expect("encode first constraints"),
+            ),
+            (
+                CONSTRAINT_STATE.scope(StudyId::new(1), second.id),
+                StateBlob::encode(
+                    CONSTRAINT_BLOB_KIND,
+                    1,
+                    &crate::pareto::TrialConstraints::new(vec![1.0, 2.0]),
+                )
+                .expect("encode second constraints"),
+            ),
+        ]);
+        let error = StudySnapshot::from_storage(
+            StudyId::new(1),
+            &config,
+            StorageSnapshot::new(
+                vec![TrialDelta::new(1, first), TrialDelta::new(2, second)],
+                Cursor::new(2),
+                states,
+                Vec::new(),
+                SnapshotConsistency::Atomic,
+            ),
+        )
+        .expect_err("ragged hydrated constraints must be rejected");
+        assert!(
+            matches!(error, crate::error::Error::Conflict(message) if message.contains("arity mismatch"))
+        );
     }
 }

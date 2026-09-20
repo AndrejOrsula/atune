@@ -34,6 +34,7 @@
 //! same worker id and the same millisecond. Deleting a journal means deleting
 //! its snapshot too; that is documented on [`JournalStorage`](super::JournalStorage).
 
+use super::admission::{self, JournalLimits};
 use super::state::StateRepr;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
@@ -74,13 +75,52 @@ pub(super) struct Snapshot {
 /// A missing, unreadable or unparsable snapshot is `None`, not an error: the
 /// log is the truth, and refusing to open a study because an *optimization*
 /// went bad would be the wrong trade.
-pub(super) fn load(path: &Path, journal_header: &str) -> Option<Snapshot> {
-    let bytes = std::fs::read(path).ok()?;
-    let snapshot: Snapshot = serde_json::from_slice(&bytes).ok()?;
-    (snapshot.format >= MIN_SNAPSHOT_VERSION
+/// Reads the snapshot with finite byte and decoded-collection admission.
+///
+/// Small corrupt or unreadable cache files retain the historical fallback to
+/// full journal replay.  A file that exceeds the configured snapshot budget is
+/// different: it is a typed refusal, so a forged or unexpectedly large cache
+/// cannot be silently hidden by replay.
+pub(super) fn load_with_limits(
+    path: &Path,
+    journal_header: &str,
+    limits: JournalLimits,
+) -> Result<Option<Snapshot>> {
+    limits.validate()?;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let bytes = match admission::read_bytes_limited(
+        &mut file,
+        limits.snapshot_bytes,
+        admission::SNAPSHOT_BYTES_RESOURCE,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if !is_resource_limit(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if let Err(error) =
+        admission::check_json_collection_budget(&bytes, limits.records, admission::RECORDS_RESOURCE)
+    {
+        if is_resource_limit(&error) {
+            return Err(error);
+        }
+        return Ok(None);
+    }
+    let snapshot: Snapshot = match serde_json::from_slice(&bytes) {
+        Ok(snapshot) => snapshot,
+        Err(_) => return Ok(None),
+    };
+    if snapshot.ops > u64::try_from(limits.records).unwrap_or(u64::MAX) {
+        return Err(admission::limit_error(
+            admission::RECORDS_RESOURCE,
+            limits.records,
+        ));
+    }
+    Ok((snapshot.format >= MIN_SNAPSHOT_VERSION
         && snapshot.format <= SNAPSHOT_VERSION
         && snapshot.journal_header == journal_header)
-        .then_some(snapshot)
+        .then_some(snapshot))
 }
 
 /// Writes `snapshot` atomically to `path`.
@@ -90,10 +130,27 @@ pub(super) fn load(path: &Path, journal_header: &str) -> Option<Snapshot> {
 /// [`Error::Storage`] if the temporary file cannot be written, synced or
 /// renamed. The caller decides how loud that is; the log is unaffected either
 /// way.
-pub(super) fn store(path: &Path, snapshot: &Snapshot) -> Result<()> {
+/// Writes a snapshot after bounded serialization admission.
+pub(super) fn store_with_limits(
+    path: &Path,
+    snapshot: &Snapshot,
+    limits: JournalLimits,
+) -> Result<()> {
+    limits.validate()?;
     let temp = temp_path(path, snapshot);
-    let bytes = serde_json::to_vec(snapshot)
-        .map_err(|err| Error::Storage(format!("journal snapshot: cannot serialize: {err}")))?;
+    let encoded_len = admission::encoded_json_len(
+        snapshot,
+        limits.snapshot_bytes,
+        admission::SNAPSHOT_BYTES_RESOURCE,
+    )?;
+    limits.check_snapshot_bytes(encoded_len)?;
+    let bytes = admission::encode_json(
+        snapshot,
+        encoded_len,
+        admission::SNAPSHOT_BYTES_RESOURCE,
+        limits.snapshot_bytes,
+    )?;
+    admission::check_json_collection_budget(&bytes, limits.records, admission::RECORDS_RESOURCE)?;
 
     let write = || -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
@@ -123,6 +180,10 @@ pub(super) fn store(path: &Path, snapshot: &Snapshot) -> Result<()> {
     // slow cache would be the worse trade. See `super::durable_dir`.
     let _ = super::durable_dir::sync_containing_dir(path);
     Ok(())
+}
+
+fn is_resource_limit(error: &Error) -> bool {
+    matches!(error, Error::ResourceLimit { .. })
 }
 
 /// The temporary file a snapshot is staged in.

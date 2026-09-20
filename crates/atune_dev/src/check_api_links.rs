@@ -51,6 +51,7 @@ use crate::generated_doc::repo_root;
 use crate::generators::api_links;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 /// This command's name, for fail-closed error messages.
 const CHECKER: &str = "check-api-links";
@@ -93,6 +94,12 @@ const ITEM_PREFIXES: [&str; 13] = [
     "derive.",
     "primitive.",
 ];
+
+/// The one Cargo metadata field needed to find rustdoc output.
+#[derive(Debug, PartialEq, Eq)]
+struct CargoMetadata {
+    target_directory: PathBuf,
+}
 
 /// Pages in the facade's tree that no map key can claim, and why.
 ///
@@ -164,28 +171,74 @@ fn rustdoc_tree() -> Result<PathBuf> {
         .output()
         .map_err(|io| Error::io("cargo metadata", io))?;
     if !output.status.success() {
-        return Err(unclassifiable(format!(
-            "`cargo metadata` failed with {}, so the rustdoc tree's location is unknown; pass \
-             --doc-dir to say where it is",
-            output.status
-        )));
+        return Err(cargo_metadata_failed(&output));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    // One field out of a large document, and pulling in a JSON parser for it would
-    // add a dependency to a `publish = false` tool to read one string. The key is
-    // emitted by cargo, so its spelling is fixed.
-    let target = text
-        .split("\"target_directory\":\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .ok_or_else(|| {
-            unclassifiable(
-                "`cargo metadata` printed no `target_directory`, so the rustdoc tree's location is \
-                 unknown; pass --doc-dir to say where it is"
-                    .to_owned(),
-            )
-        })?;
-    Ok(PathBuf::from(target).join("doc"))
+    Ok(parse_cargo_metadata(&output.stdout)?
+        .target_directory
+        .join("doc"))
+}
+
+/// Decodes the metadata shape this checker consumes.
+///
+/// Cargo emits a large document, but the target directory is the only field
+/// whose value this command needs. Parsing the complete JSON value first is
+/// important: a target path can contain quotes, backslashes, spaces and Unicode,
+/// all of which must be decoded according to JSON's rules rather than by string
+/// splitting.
+fn parse_cargo_metadata(bytes: &[u8]) -> Result<CargoMetadata> {
+    let document: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+        unclassifiable(format!(
+            "`cargo metadata` returned invalid JSON: {error}; pass --doc-dir to say where the \
+             rustdoc tree is"
+        ))
+    })?;
+    let object = document.as_object().ok_or_else(|| {
+        unclassifiable(
+            "`cargo metadata` returned JSON that is not an object; pass --doc-dir to say where \
+             the rustdoc tree is"
+                .to_owned(),
+        )
+    })?;
+    let target = object.get("target_directory").ok_or_else(|| {
+        unclassifiable(
+            "`cargo metadata` returned no `target_directory`; pass --doc-dir to say where the \
+             rustdoc tree is"
+                .to_owned(),
+        )
+    })?;
+    let target_directory = target.as_str().ok_or_else(|| {
+        unclassifiable(
+            "`cargo metadata` field `target_directory` is not a string; pass --doc-dir to say \
+             where the rustdoc tree is"
+                .to_owned(),
+        )
+    })?;
+    if target_directory.is_empty() {
+        return Err(unclassifiable(
+            "`cargo metadata` field `target_directory` is empty; pass --doc-dir to say where \
+             the rustdoc tree is"
+                .to_owned(),
+        ));
+    }
+    Ok(CargoMetadata {
+        target_directory: PathBuf::from(target_directory),
+    })
+}
+
+/// Reports a failed metadata command without discarding Cargo's diagnostics.
+fn cargo_metadata_failed(output: &Output) -> Error {
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    let diagnostics = diagnostics.trim();
+    let diagnostics = if diagnostics.is_empty() {
+        "no diagnostics on stderr".to_owned()
+    } else {
+        format!("stderr: {diagnostics}")
+    };
+    unclassifiable(format!(
+        "`cargo metadata` failed with {} ({diagnostics}), so the rustdoc tree's location is \
+         unknown; pass --doc-dir to say where it is",
+        output.status
+    ))
 }
 
 /// The cargo that invoked this tool, so a non-default toolchain stays consistent.
@@ -363,18 +416,123 @@ fn unclassifiable(detail: String) -> Error {
     clippy::expect_used,
     clippy::unwrap_used,
     clippy::panic,
+    clippy::too_many_lines,
     reason = "tests may panic"
 )]
 mod tests {
-    use super::{ITEM_PREFIXES, UNCLAIMABLE, collect_pages, rustdoc_tree};
-    use std::path::Path;
+    use super::{
+        ITEM_PREFIXES, UNCLAIMABLE, check, check_anchors, collect_pages, parse_cargo_metadata,
+        rustdoc_tree,
+    };
+    use crate::generators::api_links;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const CHILD_MODE: &str = "ATUNE_DEV_CHECK_API_LINKS_CHILD_MODE";
+    const PROBE_PREFIX: &str = "ATUNE_DEV_CHECK_API_LINKS_PROBE:";
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            for _ in 0..1_000 {
+                let path = std::env::temp_dir().join(format!(
+                    "atune-dev-check-api-links-{label}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("failed to create {}: {error}", path.display()),
+                }
+            }
+            panic!("could not allocate a unique temporary directory")
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(path: &Path, contents: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn write_complete_fixture(map: &api_links::ApiMap, doc: &Path, site: &Path) {
+        for path in map.rust.values() {
+            write_file(&doc.join(path), b"synthetic rustdoc page");
+        }
+        write_file(&doc.join("atune/all.html"), b"rustdoc machinery");
+        write_file(&doc.join("atune/sidebar-items.js"), b"rustdoc machinery");
+        write_file(
+            &doc.join("atune/static.files/theme.css"),
+            b"rustdoc machinery",
+        );
+        write_file(
+            &doc.join("atune/private/struct.Hidden.html"),
+            b"private declaration page",
+        );
+
+        let mut identifiers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for target in map.python.values().chain(map.cli.values()) {
+            let Some((page, anchor)) = target.split_once('#') else {
+                continue;
+            };
+            identifiers
+                .entry(page.to_owned())
+                .or_default()
+                .insert(anchor.to_owned());
+        }
+        for (page, anchors) in identifiers {
+            let built = site.join(page.trim_end_matches(".md")).join("index.html");
+            let mut html = String::new();
+            for anchor in anchors {
+                writeln!(html, "<div id=\"{anchor}\"></div>").unwrap();
+            }
+            write_file(&built, html.as_bytes());
+        }
+    }
 
     #[test]
-    fn the_rustdoc_tree_is_read_from_cargo_not_assumed() {
-        // `target/doc` is wrong on this workspace, which is the whole point.
-        let tree = rustdoc_tree().unwrap();
-        assert!(tree.ends_with("doc"), "{}", tree.display());
-        assert!(tree.is_absolute(), "{}", tree.display());
+    fn cargo_metadata_json_decodes_escaped_target_path() {
+        // The parser must preserve JSON-escaped path components exactly.
+        let expected = PathBuf::from(r#"C:\workspace\atune "quoted" with spaces/Δ"#);
+        let encoded = serde_json::to_string(expected.to_str().unwrap()).unwrap();
+        let json = format!(r#"{{"packages":[],"target_directory":{encoded},"version":1}}"#);
+        let metadata = parse_cargo_metadata(json.as_bytes()).unwrap();
+        assert_eq!(metadata.target_directory, expected);
+    }
+
+    #[test]
+    fn cargo_metadata_json_rejects_malformed_or_missing_target_fields() {
+        for (json, expected) in [
+            ("[]", "not an object"),
+            ("{}", "returned no"),
+            (r#"{"target_directory":null}"#, "not a string"),
+            (r#"{"target_directory":7}"#, "not a string"),
+            (r#"{"target_directory":""}"#, "is empty"),
+            (r#"{"target_directory":"unterminated}"#, "invalid JSON"),
+        ] {
+            let error = parse_cargo_metadata(json.as_bytes()).expect_err(json);
+            let message = error.to_string();
+            assert!(message.contains(expected), "{json}: {message}");
+        }
     }
 
     #[test]
@@ -387,27 +545,32 @@ mod tests {
     }
 
     #[test]
-    fn a_page_walk_finds_items_and_modules_and_skips_machinery() {
-        let doc = match rustdoc_tree() {
-            Ok(doc) if doc.join("atune").is_dir() => doc,
-            // The tree is a build artefact; this test is about the walk, and the
-            // command itself refuses to run without it (`require_dir`).
-            _ => return,
-        };
+    fn a_synthetic_page_walk_finds_items_and_modules_and_skips_machinery() {
+        let fixture = TempDir::new("walk");
+        let doc = fixture.path().join("doc");
+        write_file(&doc.join("atune/index.html"), b"module");
+        write_file(&doc.join("atune/struct.Study.html"), b"item");
+        write_file(&doc.join("atune/module/index.html"), b"module");
+        write_file(&doc.join("atune/module/enum.Kind.html"), b"item");
+        write_file(&doc.join("atune/module/all.html"), b"machinery");
+        write_file(&doc.join("atune/module/sidebar-items.js"), b"machinery");
+        write_file(&doc.join("atune/module/struct.NotAnItem.txt"), b"malformed");
+        write_file(
+            &doc.join("atune/private/struct.Hidden.html"),
+            b"private declaration page",
+        );
+
         let mut pages = Vec::new();
         collect_pages(&doc.join("atune"), &doc, &mut pages);
-        assert!(pages.iter().any(|page| page == "atune/index.html"));
-        assert!(
-            pages
-                .iter()
-                .any(|page| page == "atune/struct.Study.html" || page == "atune/trait.Sampler.html")
-        );
-        // Rustdoc's own machinery is not a symbol's page. `/all.html` exactly:
-        // `fn.run_all.html` is a real page of the conformance suite and *ends*
-        // with the same six characters, which a looser assertion mistakes for it.
-        assert!(
-            !pages.iter().any(|page| page.ends_with("/all.html")),
-            "{pages:?}"
+        pages.sort_unstable();
+        assert_eq!(
+            pages,
+            [
+                "atune/index.html",
+                "atune/module/enum.Kind.html",
+                "atune/module/index.html",
+                "atune/struct.Study.html",
+            ]
         );
         for page in &pages {
             let name = Path::new(page).file_name().unwrap().to_str().unwrap();
@@ -416,5 +579,211 @@ mod tests {
                 "{page}"
             );
         }
+    }
+
+    #[test]
+    fn synthetic_anchor_gate_reports_missing_page_anchor_and_malformed_html() {
+        let fixture = TempDir::new("anchors");
+        let site = fixture.path().join("site");
+        write_file(
+            &site.join("api/python/index.html"),
+            br#"<h1 id="good">valid</h1>"#,
+        );
+        // A missing closing quote is malformed HTML and must not be mistaken
+        // for the double-quoted attribute it searches for.
+        write_file(
+            &site.join("api/malformed/index.html"),
+            br#"<h1 id="bad>malformed</h1>"#,
+        );
+        write_file(
+            &site.join("reference/cli/index.html"),
+            br#"<h1 id="atune-run">valid</h1>"#,
+        );
+
+        let mut python = BTreeMap::new();
+        python.insert("python.good".to_owned(), "api/python.md#good".to_owned());
+        python.insert(
+            "python.missing".to_owned(),
+            "api/python.md#missing".to_owned(),
+        );
+        python.insert(
+            "python.malformed".to_owned(),
+            "api/malformed.md#bad".to_owned(),
+        );
+        python.insert("python.absent".to_owned(), "api/absent.md#bad".to_owned());
+        python.insert("python.no_anchor".to_owned(), "api/python.md".to_owned());
+        let mut cli = BTreeMap::new();
+        cli.insert(
+            "atune run".to_owned(),
+            "reference/cli.md#atune-run".to_owned(),
+        );
+        let map = api_links::ApiMap {
+            crates: BTreeMap::new(),
+            rust: BTreeMap::new(),
+            python,
+            cli,
+        };
+
+        let failures = check_anchors(&map, &site);
+        assert_eq!(failures.len(), 4, "{failures:?}");
+        let report = failures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(report.contains("python.missing"), "{report}");
+        assert!(report.contains("python.malformed"), "{report}");
+        assert!(report.contains("api/absent.md"), "{report}");
+        assert!(report.contains("python.no_anchor"), "{report}");
+    }
+
+    #[test]
+    fn complete_synthetic_artifacts_pass_the_integration_gate() {
+        let fixture = TempDir::new("complete");
+        let doc = fixture.path().join("doc");
+        let site = fixture.path().join("site");
+        let map = api_links::map().unwrap();
+        write_complete_fixture(&map, &doc, &site);
+
+        assert!(check(Some(doc), Some(site)).is_ok());
+    }
+
+    #[test]
+    fn absent_and_partial_artifacts_fail_closed_at_the_integration_boundary() {
+        let fixture = TempDir::new("missing");
+        let absent_doc = fixture.path().join("absent-doc");
+        let absent_site = fixture.path().join("absent-site");
+        let failures = check(Some(absent_doc.clone()), Some(absent_site.clone()))
+            .expect_err("absent rendered artifacts must be an integration failure");
+        let report = failures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            report.contains(&absent_doc.display().to_string()),
+            "{report}"
+        );
+        assert!(
+            report.contains(&absent_site.display().to_string()),
+            "{report}"
+        );
+        assert!(report.contains("missing input is an error"), "{report}");
+
+        let partial_doc = fixture.path().join("partial-doc");
+        let partial_site = fixture.path().join("partial-site");
+        std::fs::create_dir_all(partial_doc.join("atune")).unwrap();
+        std::fs::create_dir_all(&partial_site).unwrap();
+        let failures = check(Some(partial_doc), Some(partial_site))
+            .expect_err("partial rendered artifacts must be an integration failure");
+        let report = failures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(report.contains("atune/index.html"), "{report}");
+        assert!(report.contains("built from docs/"), "{report}");
+    }
+
+    #[test]
+    fn metadata_environment_cases_run_in_child() {
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            match mode.as_str() {
+                "target" => {
+                    let tree = rustdoc_tree().unwrap();
+                    println!("{PROBE_PREFIX}target={}", tree.display());
+                }
+                "failure" => {
+                    let error = rustdoc_tree().expect_err("fake Cargo must fail");
+                    println!("{PROBE_PREFIX}failure={error}");
+                }
+                other => panic!("unknown metadata child mode: {other}"),
+            }
+            return;
+        }
+
+        let fixture = TempDir::new("metadata-child");
+        let mut targets = vec![fixture.path().join("target with spaces-Δ")];
+        #[cfg(unix)]
+        targets.push(fixture.path().join(r#"target "quoted" \backslash-Δ"#));
+        for target in &targets {
+            let output = run_child("target", target, None);
+            assert!(
+                output.status.success(),
+                "metadata child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let observed = probe_line(&output, "target=");
+            assert_eq!(PathBuf::from(observed), target.join("doc"));
+        }
+
+        #[cfg(unix)]
+        {
+            let cargo = write_failing_cargo(fixture.path());
+            let output = run_child(
+                "failure",
+                &fixture.path().join("target failure"),
+                Some(&cargo),
+            );
+            assert!(
+                output.status.success(),
+                "failure child did not complete:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                report.contains("synthetic cargo metadata failure"),
+                "{report}"
+            );
+            assert!(report.contains("failed with"), "{report}");
+        }
+    }
+
+    fn run_child(mode: &str, target: &Path, cargo_path: Option<&Path>) -> Output {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "check_api_links::tests::metadata_environment_cases_run_in_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_MODE, mode)
+            .env("CARGO_TARGET_DIR", target)
+            .env("CARGO_NET_OFFLINE", "true");
+        if let Some(cargo_path) = cargo_path {
+            command.env("CARGO", cargo_path);
+        }
+        command.output().unwrap()
+    }
+
+    fn probe_line(output: &Output, suffix: &str) -> String {
+        let marker = format!("{PROBE_PREFIX}{suffix}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix(&marker).map(str::to_owned))
+            .unwrap_or_else(|| {
+                panic!(
+                    "child did not print {marker}:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+    }
+
+    #[cfg(unix)]
+    fn write_failing_cargo(root: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = root.join("fake-cargo");
+        write_file(
+            &path,
+            b"#!/bin/sh\nprintf '%s\\n' 'synthetic cargo metadata failure' >&2\nexit 23\n",
+        );
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
     }
 }

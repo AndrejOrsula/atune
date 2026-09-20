@@ -1,14 +1,15 @@
 //! The JSONL file itself: opening, replaying and generation-bound publishing.
 
+use super::admission::{self, JournalLimits};
 use super::durable_dir;
 use super::lock::FileLock;
-use super::record::{FORMAT_VERSION, Header, Line, OpRecord, decode, encode};
+use super::record::{FORMAT_VERSION, Header, Line, OpRecord, decode_limited, encode_limited};
 use super::state::JournalState;
 use crate::error::{Error, Result};
 use crate::id::WorkerId;
 use crate::telemetry::{Metric, OperationId, Outcome, record};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Widens a byte count. Infallible on every target `atune` builds for; the
@@ -69,6 +70,8 @@ pub(super) struct Log {
     header_line: String,
     /// Whether this handle may reopen the journal for append.
     writable: bool,
+    /// Finite local-input and image admission policy.
+    limits: JournalLimits,
 }
 
 impl Log {
@@ -83,6 +86,7 @@ impl Log {
     /// [`Error::Storage`] if the file cannot be opened or created, if its
     /// first line is not a journal header, or if that header declares a format
     /// version this build does not understand.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn open(
         path: &Path,
         worker: WorkerId,
@@ -90,6 +94,26 @@ impl Log {
         lock: &FileLock,
         durability: Durability,
     ) -> Result<Self> {
+        Self::open_with_limits(
+            path,
+            worker,
+            now_millis,
+            lock,
+            durability,
+            JournalLimits::default(),
+        )
+    }
+
+    /// Opens (creating if necessary) the journal with finite admission limits.
+    pub(super) fn open_with_limits(
+        path: &Path,
+        worker: WorkerId,
+        now_millis: u64,
+        lock: &FileLock,
+        durability: Durability,
+        limits: JournalLimits,
+    ) -> Result<Self> {
+        limits.validate()?;
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -101,6 +125,7 @@ impl Log {
             .metadata()
             .map_err(|err| Error::Storage(format!("journal {}: {err}", path.display())))?
             .len();
+        limits.check_u64_journal_bytes(len)?;
         let mut log = Self {
             path: path.to_path_buf(),
             file,
@@ -109,12 +134,13 @@ impl Log {
             partial: 0,
             header_line: String::new(),
             writable: true,
+            limits,
         };
         if len == 0 {
             // Brand new, or created-but-never-written by a worker that died
             // between `create` and the first `write`. Publish the header
             // through the same generation-bound ticket as ordinary records.
-            let line = encode(&Line::Header(Header::current(now_millis, worker)))?;
+            let line = encode_limited(&Line::Header(Header::current(now_millis, worker)), limits)?;
             log.stage_bytes(&line, lock, durability)?;
             lock.assert_current()?;
             log.publish_staged(lock, durability)?;
@@ -137,7 +163,9 @@ impl Log {
     /// [`Error::Storage`] if the file does not exist or cannot be read, if its
     /// first line is not a journal header, or if that header declares a format
     /// version this build does not understand.
-    pub(super) fn open_read_only(path: &Path) -> Result<Self> {
+    /// Opens a journal read-only with finite admission limits.
+    pub(super) fn open_read_only_with_limits(path: &Path, limits: JournalLimits) -> Result<Self> {
+        limits.validate()?;
         let file = OpenOptions::new()
             .read(true)
             .open(path)
@@ -151,7 +179,10 @@ impl Log {
             partial: 0,
             header_line: String::new(),
             writable: false,
+            limits,
         };
+        let len = log.len()?;
+        limits.check_u64_journal_bytes(len)?;
         log.read_header()?;
         Ok(log)
     }
@@ -159,17 +190,18 @@ impl Log {
     /// Reads and validates the first line, leaving `applied` just past it.
     fn read_header(&mut self) -> Result<()> {
         let mut reader = self.reader_from(0)?;
-        let mut bytes = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|err| self.io("reading the header", &err))?;
-        if read == 0 || !bytes.ends_with(b"\n") {
+        let (bytes, complete) = admission::read_line_limited(
+            &mut reader,
+            self.limits.record_bytes,
+            admission::RECORD_BYTES_RESOURCE,
+        )?;
+        if bytes.is_empty() || !complete {
             return Err(Error::Storage(format!(
                 "journal {}: the header record is missing or incomplete",
                 self.path.display()
             )));
         }
-        match decode(&bytes, 0)? {
+        match decode_limited(&bytes, 0, self.limits)? {
             Line::Header(header) => {
                 if header.format > FORMAT_VERSION {
                     return Err(Error::Storage(format!(
@@ -180,7 +212,7 @@ impl Log {
                         header.atune
                     )));
                 }
-                self.applied = as_u64(read);
+                self.applied = as_u64(bytes.len());
                 self.header_line = String::from_utf8_lossy(&bytes).into_owned();
                 Ok(())
             }
@@ -216,8 +248,11 @@ impl Log {
     /// has confirmed both its framing and op sequence, because a newline
     /// boundary alone does not establish the snapshot's op count.
     pub(super) fn resume_at(&mut self, ops: u64, byte_offset: u64) -> Result<bool> {
+        self.limits.check_u64_records(ops)?;
+        self.limits.check_u64_journal_bytes(byte_offset)?;
         self.refresh()?;
         let len = self.len()?;
+        self.limits.check_u64_journal_bytes(len)?;
         if byte_offset > len || byte_offset < self.applied {
             return Ok(false);
         }
@@ -245,14 +280,18 @@ impl Log {
         let mut ops = 0_u64;
 
         while applied < offset {
-            let mut bytes = Vec::new();
-            let read = reader
-                .read_until(b'\n', &mut bytes)
-                .map_err(|err| self.io("reading the snapshot prefix", &err))?;
-            if read == 0 {
+            let (bytes, complete) = admission::read_line_limited(
+                &mut reader,
+                self.limits.record_bytes,
+                admission::RECORD_BYTES_RESOURCE,
+            )?;
+            if bytes.is_empty() {
                 return Ok(None);
             }
-            let read = as_u64(read);
+            if !complete {
+                return Ok(None);
+            }
+            let read = as_u64(bytes.len());
             let Some(next) = applied.checked_add(read) else {
                 return Err(Error::Storage(
                     "journal: snapshot prefix offset overflowed".to_owned(),
@@ -266,7 +305,7 @@ impl Log {
                 continue;
             }
 
-            let Ok(line) = decode(&bytes, applied) else {
+            let Ok(line) = decode_limited(&bytes, applied, self.limits) else {
                 return Ok(None);
             };
             match line {
@@ -277,6 +316,7 @@ impl Log {
                     if record.seq != expected {
                         return Ok(None);
                     }
+                    self.limits.check_u64_records(expected)?;
                     ops = expected;
                 }
                 Line::Header(_) => return Ok(None),
@@ -315,6 +355,7 @@ impl Log {
         // canonical path rather than retaining an old file descriptor.
         self.refresh()?;
         let len = self.len()?;
+        self.limits.check_u64_journal_bytes(len)?;
         if len == self.applied {
             self.partial = 0;
             return Ok(0);
@@ -334,27 +375,30 @@ impl Log {
         let mut partial = 0;
         let mut count = 0_u64;
         loop {
-            let mut bytes = Vec::new();
-            let read = reader
-                .read_until(b'\n', &mut bytes)
-                .map_err(|err| self.io("reading the tail", &err))?;
-            if read == 0 {
+            let (bytes, complete) = admission::read_line_limited(
+                &mut reader,
+                self.limits.record_bytes,
+                admission::RECORD_BYTES_RESOURCE,
+            )?;
+            if bytes.is_empty() {
                 break;
             }
-            if !bytes.ends_with(b"\n") {
+            if !complete {
                 // The tail of a record that is still being written, or the
                 // stump of a worker that died mid-write. Either way: not ours
                 // to apply.
-                partial = as_u64(read);
+                partial = as_u64(bytes.len());
                 break;
             }
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 // A blank line costs nothing to skip and makes a hand-edited
                 // file forgiving.
-                applied += as_u64(read);
+                applied = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
+                    Error::Storage("journal: applied byte offset overflowed".to_owned())
+                })?;
                 continue;
             }
-            match decode(&bytes, applied)? {
+            match decode_limited(&bytes, applied, self.limits)? {
                 Line::Op(record) => {
                     let expected = ops.checked_add(1).ok_or_else(|| {
                         Error::Storage("journal: record sequence overflowed".to_owned())
@@ -368,9 +412,12 @@ impl Log {
                             expected
                         )));
                     }
+                    self.limits.check_u64_records(expected)?;
                     state.apply(&record.op, record.at_millis, record.worker)?;
                     ops = expected;
-                    count += 1;
+                    count = count.checked_add(1).ok_or_else(|| {
+                        Error::Storage("journal: record count overflowed".to_owned())
+                    })?;
                 }
                 Line::Header(_) => {
                     return Err(Error::Storage(format!(
@@ -379,7 +426,9 @@ impl Log {
                     )));
                 }
             }
-            applied += as_u64(read);
+            applied = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
+                Error::Storage("journal: applied byte offset overflowed".to_owned())
+            })?;
         }
 
         self.applied = applied;
@@ -409,14 +458,18 @@ impl Log {
         durability: Durability,
         lock: &FileLock,
     ) -> Result<()> {
-        let bytes = encode(&Line::Op(record.clone()))?;
+        self.limits.check_u64_records(record.seq)?;
+        let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
         self.stage_bytes(&bytes, lock, durability)?;
         // The ticket was created before the lease was published. If takeover
         // wins after this check, the breaker unlinks that ticket and the
         // rename below fails; it cannot fall through to a successor ticket.
         lock.assert_current()?;
         self.publish_staged(lock, durability)?;
-        self.applied += as_u64(bytes.len());
+        self.applied = self
+            .applied
+            .checked_add(as_u64(bytes.len()))
+            .ok_or_else(|| Error::Storage("journal: applied byte offset overflowed".to_owned()))?;
         self.ops = record.seq;
         self.partial = 0;
         Ok(())
@@ -430,7 +483,8 @@ impl Log {
         durability: Durability,
         lock: &FileLock,
     ) -> Result<()> {
-        let bytes = encode(&Line::Op(record.clone()))?;
+        self.limits.check_u64_records(record.seq)?;
+        let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
         self.stage_bytes(&bytes, lock, durability)
     }
 
@@ -481,6 +535,14 @@ impl Log {
     /// `partial` is intentionally excluded, so torn-tail repair and record
     /// publication happen in one generation-bound rename.
     fn stage_bytes(&self, suffix: &[u8], lock: &FileLock, durability: Durability) -> Result<()> {
+        self.limits.check_record_bytes(suffix.len())?;
+        let projected = self
+            .applied
+            .checked_add(as_u64(suffix.len()))
+            .ok_or_else(|| {
+                admission::limit_error(admission::JOURNAL_BYTES_RESOURCE, self.limits.journal_bytes)
+            })?;
+        self.limits.check_u64_journal_bytes(projected)?;
         let mut ticket = OpenOptions::new()
             .read(true)
             .write(true)
@@ -533,6 +595,91 @@ impl Log {
             Self::reconcile,
             Self::len,
         )
+    }
+
+    /// Publishes a complete image produced by a private shadow journal.
+    ///
+    /// The image is copied into this lease's already-created append ticket;
+    /// the ticket is never created or replaced here.  This keeps the final
+    /// lease check and canonical rename on the source generation while still
+    /// allowing an importer to build and validate its whole result elsewhere.
+    pub(super) fn publish_image_from(
+        &mut self,
+        image: &Self,
+        lock: &FileLock,
+        durability: Durability,
+    ) -> Result<()> {
+        if image.header_line != self.header_line {
+            return Err(Error::Conflict(
+                "shadow journal header does not match the source journal".into(),
+            ));
+        }
+        if image.partial != 0 {
+            return Err(Error::Storage(
+                "shadow journal has an incomplete trailing record".into(),
+            ));
+        }
+        let image_bytes = image.applied;
+        let image_ops = image.ops;
+        self.limits.check_u64_records(image_ops)?;
+        self.limits.check_u64_journal_bytes(image_bytes)?;
+        if image_bytes < self.applied || image_ops < self.ops {
+            return Err(Error::Conflict(
+                "shadow journal does not extend the source journal".into(),
+            ));
+        }
+        let image_len = image.len()?;
+        if image_len != image_bytes {
+            return Err(Error::Storage(
+                "shadow journal image is not a complete committed prefix".into(),
+            ));
+        }
+
+        lock.assert_current()?;
+        let mut ticket = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(lock.append_ticket_path())
+            .map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
+                    Error::LeaseLost
+                } else {
+                    self.io("opening the append ticket", &err)
+                }
+            })?;
+        let mut source = image.reader_from(0)?.take(image_bytes);
+        let copied = std::io::copy(&mut source, &mut ticket)
+            .map_err(|err| self.io("staging the shadow journal image", &err))?;
+        if copied != image_bytes {
+            return Err(Error::Storage(format!(
+                "journal {}: shadow image stopped at {copied} of {image_bytes} bytes",
+                self.path.display()
+            )));
+        }
+        // The shadow has no writer once its state is handed to this method;
+        // rechecking its length catches an unexpected external replacement
+        // before the source ticket is made publishable.
+        if image.len()? != image_bytes {
+            return Err(Error::Storage(
+                "shadow journal changed while it was being staged".into(),
+            ));
+        }
+        ticket
+            .sync_data()
+            .map_err(|err| self.io("syncing a staged shadow image", &err))?;
+        lock.assert_current()?;
+        record(
+            Metric::JournalBytesStaged,
+            Outcome::Ok,
+            image_bytes,
+            OperationId::NONE,
+        );
+        self.publish_staged(lock, durability)?;
+        self.applied = image_bytes;
+        self.ops = image_ops;
+        self.partial = 0;
+        Ok(())
     }
 
     /// Atomically replaces the canonical journal and measures its new size.
@@ -630,6 +777,36 @@ impl Log {
     /// mutation whose rename already committed.
     pub(super) fn reconcile(&mut self) -> Result<()> {
         self.refresh()
+    }
+
+    /// Copies the complete committed prefix into an exclusively-created
+    /// destination image.
+    ///
+    /// A torn tail is intentionally excluded: `applied` advances only past
+    /// complete records. The caller holds the source generation lease while
+    /// copying, so the prefix remains the image that will be published if the
+    /// shadow import succeeds.
+    pub(super) fn copy_committed_prefix_to(&self, destination: &mut File) -> Result<u64> {
+        let committed = self.applied;
+        if self.len()? < committed {
+            return Err(Error::Storage(format!(
+                "journal {}: committed prefix disappeared while staging import",
+                self.path.display()
+            )));
+        }
+        let mut source = self.reader_from(0)?.take(committed);
+        let copied = std::io::copy(&mut source, destination)
+            .map_err(|err| self.io("staging the committed import prefix", &err))?;
+        if copied != committed {
+            return Err(Error::Storage(format!(
+                "journal {}: import prefix stopped at {copied} of {committed} bytes",
+                self.path.display()
+            )));
+        }
+        destination
+            .sync_data()
+            .map_err(|err| self.io("syncing the committed import prefix", &err))?;
+        Ok(committed)
     }
 
     /// Reopens the canonical path, following an atomic replacement by another

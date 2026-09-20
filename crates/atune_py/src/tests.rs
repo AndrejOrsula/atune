@@ -23,6 +23,91 @@ fn run<'py>(py: Python<'py>, name: &std::ffi::CStr, code: &std::ffi::CStr) -> Bo
         .unwrap_or_else(|error| panic!("python raised:\n{error}"))
 }
 
+/// Rebuilding an optimization handle must not erase absent-baseline poisoning
+/// while the Python wrapper retains the same sampler object.
+#[test]
+fn optimize_reuses_the_poisoned_seam_runtime() {
+    use atune_facade::sampler::Sampler;
+    use atune_facade::scheduler::{NopScheduler, Scheduler};
+    use atune_facade::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+    use atune_facade::storage::{MemStorage, StateBlob, Storage};
+    use atune_facade::trial::{FrozenTrial, TrialMeta};
+    use atune_facade::{Error, Result, StudyConfig, StudyView};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailsOnceAfterTrial(AtomicBool);
+
+    impl Sampler for FailsOnceAfterTrial {
+        fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+            atune_facade::Random::new().infer_relative_space(study)
+        }
+
+        fn sample_relative(
+            &self,
+            study: &StudyView,
+            trial: &TrialMeta,
+            space: &SpaceSchema,
+        ) -> Result<Assignment> {
+            atune_facade::Random::new().sample_relative(study, trial, space)
+        }
+
+        fn sample_independent(
+            &self,
+            study: &StudyView,
+            trial: &TrialMeta,
+            name: &str,
+            distribution: &Distribution,
+        ) -> Result<ParamValue> {
+            atune_facade::Random::new().sample_independent(study, trial, name, distribution)
+        }
+
+        fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                return Err(Error::Sampler("injected absent-baseline failure".into()));
+            }
+            Ok(())
+        }
+
+        fn state(&self) -> Result<Option<StateBlob>> {
+            Ok(None)
+        }
+
+        fn reseed(&self, _seed: u64) {}
+    }
+
+    crate::init_python();
+    Python::attach(|py| {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let sampler: Arc<dyn Sampler> = Arc::new(FailsOnceAfterTrial(AtomicBool::new(false)));
+        let scheduler: Arc<dyn Scheduler> = Arc::new(NopScheduler::new());
+        let inner = atune_facade::Study::builder()
+            .storage(Arc::clone(&storage))
+            .sampler(Arc::clone(&sampler))
+            .scheduler(Arc::clone(&scheduler))
+            .create(StudyConfig::new("python-poisoned-seams"))
+            .unwrap();
+        let study = Bound::new(
+            py,
+            crate::study::Study::new(inner, storage, sampler, scheduler),
+        )
+        .unwrap();
+        let objective = py.eval(c"lambda trial: 0.0", None, None).unwrap();
+        let first = study
+            .call_method1("optimize", (&objective, 1_usize))
+            .expect_err("the initial sampler failure must reach Python");
+        assert!(
+            first
+                .to_string()
+                .contains("injected absent-baseline failure")
+        );
+        let second = study
+            .call_method1("optimize", (&objective, 1_usize))
+            .expect_err("a rebuilt handle must not reuse a poisoned sampler");
+        assert!(second.to_string().contains("seam runtime is poisoned"));
+    });
+}
+
 /// 1. `optimize` reaches the optimum of a 1-D bowl with TPE.
 #[test]
 fn optimize_reaches_the_optimum() {
@@ -610,15 +695,51 @@ n_test_calls = calls["test"]
 gap0 = report.entries[0].overfit_gap
 tune0 = report.entries[0].tune_value
 test0 = report.entries[0].test_value
+entries = report.entries
+entries_type = type(entries).__name__
+entry_numbers = [entry.number for entry in entries]
+same_entries = entries is report.entries
+entries.append("marker")
+mutation_visible = report.entries[-1] == "marker"
+entries.pop()
+assignment_error = None
+try:
+    report.entries = []
+except Exception as error:
+    assignment_error = type(error).__name__
 "#,
         );
         let direction: String = module.getattr("direction").unwrap().extract().unwrap();
         let n_entries: usize = module.getattr("n_entries").unwrap().extract().unwrap();
+        let tune_best_number: u64 = module
+            .getattr("tune_best_number")
+            .unwrap()
+            .extract()
+            .unwrap();
         let reranked: bool = module.getattr("reranked").unwrap().extract().unwrap();
         let n_test_calls: usize = module.getattr("n_test_calls").unwrap().extract().unwrap();
+        let entries_type: String = module.getattr("entries_type").unwrap().extract().unwrap();
+        let entry_numbers: Vec<u64> = module.getattr("entry_numbers").unwrap().extract().unwrap();
+        let same_entries: bool = module.getattr("same_entries").unwrap().extract().unwrap();
+        let mutation_visible: bool = module
+            .getattr("mutation_visible")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let assignment_error: String = module
+            .getattr("assignment_error")
+            .unwrap()
+            .extract()
+            .unwrap();
         assert_eq!(direction, "minimize");
         assert_eq!(n_entries, 5, "top_k entries");
         assert_eq!(n_test_calls, 10, "top_k * n_test_seeds objective calls");
+        assert_eq!(entries_type, "list");
+        assert_eq!(entry_numbers.len(), n_entries);
+        assert_eq!(entry_numbers[0], tune_best_number);
+        assert!(same_entries, "entries returns the same Python list object");
+        assert!(mutation_visible, "entries list mutations remain visible");
+        assert_eq!(assignment_error, "AttributeError");
         assert!(
             reranked,
             "held-out test seeds must re-rank a different best than the tune aggregate"
@@ -2610,6 +2731,225 @@ not_a_choice = outcome(lambda: cat_study.enqueue({"opt": "rmsprop"}))
         assert!(
             not_a_choice.starts_with("atune-error:") && not_a_choice.contains("recorded choices"),
             "a label outside the choice set must name the choices, got {not_a_choice:?}"
+        );
+    });
+}
+
+/// Callback enqueue is visible to the next ask of the same optimize run and
+/// keeps FIFO order with the template that was already waiting.
+#[test]
+fn callback_enqueue_reaches_the_next_trial_of_the_active_run() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"callback_enqueue_active_run",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+seen = []
+
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    seen.append((trial.number, x))
+    return x
+
+def callback(current, trial):
+    if trial.number == 0:
+        current.enqueue({"x": 0.123})
+
+study.optimize(objective, n_trials=2, callbacks=[callback])
+active_values = seen[:]
+"#,
+        );
+        let active_values: Vec<(u64, f64)> =
+            module.getattr("active_values").unwrap().extract().unwrap();
+        assert_eq!(
+            active_values.len(),
+            2,
+            "the requested run must make two asks"
+        );
+        assert_eq!(active_values[0].0, 0, "the first trial keeps its number");
+        assert_eq!(active_values[1], (1, 0.123));
+    });
+}
+
+/// A nested optimize is rejected without resetting the outer run's stop flag;
+/// the slot is released so a later optimize starts normally.
+#[test]
+fn nested_optimize_is_rejected_without_clearing_outer_stop() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"nested_optimize_guard",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+outer = []
+inner = []
+nested_error = ""
+
+def inner_objective(trial):
+    inner.append(trial.number)
+    return trial.suggest_float("x", 0.0, 1.0)
+
+def outer_objective(trial):
+    outer.append(trial.number)
+    global nested_error
+    if len(outer) == 1:
+        study.stop()
+        try:
+            study.optimize(inner_objective, n_trials=1)
+        except atune.AtuneError as error:
+            nested_error = str(error)
+    return trial.suggest_float("x", 0.0, 1.0)
+
+study.optimize(outer_objective, n_trials=3)
+after_outer = len(study.trials)
+study.optimize(lambda trial: trial.suggest_float("x", 0.0, 1.0), n_trials=1)
+after_followup = len(study.trials)
+"#,
+        );
+        let outer: Vec<u64> = module.getattr("outer").unwrap().extract().unwrap();
+        let inner: Vec<u64> = module.getattr("inner").unwrap().extract().unwrap();
+        let nested_error: String = module.getattr("nested_error").unwrap().extract().unwrap();
+        assert_eq!(outer, [0]);
+        assert!(inner.is_empty(), "the nested run must not start a trial");
+        assert!(
+            nested_error.contains("already running"),
+            "nested optimize must report the active-run error: {nested_error:?}"
+        );
+        assert_eq!(
+            module
+                .getattr("after_outer")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            module
+                .getattr("after_followup")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            2,
+            "a later optimize must acquire a fresh run slot"
+        );
+    });
+}
+
+/// Stopping or failing a run consumes only the issued template; later entry
+/// points retain the rest of the shared in-process FIFO queue.
+#[test]
+fn queue_retains_unconsumed_templates_after_stop_and_error() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"queue_retention",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", seed=0)
+seen = []
+study.enqueue({"x": 0.11})
+study.enqueue({"x": 0.22})
+
+def stop_objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    seen.append(x)
+    study.stop()
+    return x
+
+study.optimize(stop_objective, n_trials=10)
+
+def normal_objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    seen.append(x)
+    return x
+
+study.optimize(normal_objective, n_trials=1)
+study.enqueue({"x": 0.33})
+study.enqueue({"x": 0.44})
+
+def failing_objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    seen.append(x)
+    raise ValueError("expected failure")
+
+try:
+    study.optimize(failing_objective, n_trials=1)
+except ValueError:
+    pass
+study.optimize(normal_objective, n_trials=1)
+
+study.enqueue({"x": 0.55})
+trial = study.ask()
+manual_value = trial.suggest_float("x", 0.0, 1.0)
+study.tell(trial, manual_value)
+"#,
+        );
+        let seen: Vec<f64> = module.getattr("seen").unwrap().extract().unwrap();
+        assert_eq!(seen[0], 0.11);
+        assert_eq!(seen[1], 0.22);
+        assert_eq!(seen[2], 0.33);
+        assert_eq!(seen[3], 0.44);
+        assert_eq!(
+            module
+                .getattr("manual_value")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            0.55
+        );
+    });
+}
+
+/// Re-evaluation owns the same active-run slot: it cannot start inside an
+/// optimize objective, then releases it for a later legitimate call.
+#[test]
+fn reevaluate_reentry_is_rejected_and_the_slot_is_released() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"reevaluate_guard",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize", n_test_seeds=1, seed=0)
+nested_error = ""
+
+def inner_objective(trial):
+    return trial.suggest_float("x", 0.0, 1.0)
+
+def outer_objective(trial):
+    global nested_error
+    try:
+        study.reevaluate(inner_objective, top_k=1)
+    except atune.AtuneError as error:
+        nested_error = str(error)
+    return trial.suggest_float("x", 0.0, 1.0)
+
+study.optimize(outer_objective, n_trials=1)
+report = study.reevaluate(inner_objective, top_k=1)
+"#,
+        );
+        let nested_error: String = module.getattr("nested_error").unwrap().extract().unwrap();
+        assert!(nested_error.contains("already running"), "{nested_error:?}");
+        assert_eq!(
+            module
+                .getattr("report")
+                .unwrap()
+                .getattr("best")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            0
         );
     });
 }

@@ -1,0 +1,2611 @@
+//! Deterministic probes for overlapping terminal-finalization recovery.
+//!
+//! These tests deliberately keep the existing callback-before-phase-advance
+//! pipeline intact. They make the overlap observable with separate writable
+//! handles, so the overlap can be characterized from evidence rather
+//! than from source inspection alone.
+
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "the test is a deterministic lifecycle probe"
+)]
+
+use atune_core::error::{Error, Result};
+use atune_core::id::{StudyId, TrialId, WorkerId};
+use atune_core::objective::{Outcome, TrialCtx};
+use atune_core::sampler::Sampler;
+use atune_core::scheduler::{Command, Decision, NopScheduler, Scheduler};
+use atune_core::space::{Assignment, Distribution, ParamValue, Scale, SpaceSchema};
+use atune_core::storage::{
+    AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutationRequest,
+    FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
+    FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
+    OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage,
+    OutboxPageRequest, OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+};
+use atune_core::study::{Budget, RetryPolicy, Study, StudyConfig, StudyEvent, StudyView};
+use atune_core::trial::{
+    FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate,
+};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SAMPLER_KIND: &str = "finalization-overlap.sampler";
+const SCHEDULER_KIND: &str = "finalization-overlap.scheduler";
+const STATE_VERSION: u32 = 1;
+const GATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    SamplerCallback(TrialId),
+    SamplerState,
+    SchedulerCallback(TrialId),
+    SchedulerState,
+    Advance { key: OutboxKey, phase: OutboxPhase },
+}
+
+#[derive(Debug)]
+struct GateState {
+    arrivals: usize,
+    released: bool,
+    timed_out: bool,
+}
+
+/// A two-party barrier which releases itself when its peer is absent.
+///
+/// A regression test must fail cleanly when a future repair serializes the
+/// callbacks; it must not strand a test thread forever waiting for overlap.
+struct BoundedGate {
+    expected: usize,
+    state: Mutex<GateState>,
+    wake: Condvar,
+}
+
+impl BoundedGate {
+    fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            state: Mutex::new(GateState {
+                arrivals: 0,
+                released: expected <= 1,
+                timed_out: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn arrive(&self) {
+        if self.expected <= 1 {
+            return;
+        }
+
+        let mut state = self.state.lock().expect("gate lock");
+        state.arrivals += 1;
+        if state.arrivals >= self.expected {
+            state.released = true;
+            self.wake.notify_all();
+            return;
+        }
+
+        let deadline = Instant::now() + GATE_TIMEOUT;
+        while !state.released {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                state.timed_out = true;
+                state.released = true;
+                self.wake.notify_all();
+                return;
+            };
+            let (next, result) = self.wake.wait_timeout(state, remaining).expect("gate wait");
+            state = next;
+            if result.timed_out() && !state.released {
+                state.timed_out = true;
+                state.released = true;
+                self.wake.notify_all();
+                return;
+            }
+        }
+    }
+
+    fn timed_out(&self) -> bool {
+        self.state.lock().expect("gate lock").timed_out
+    }
+}
+
+struct Probe {
+    events: Mutex<Vec<Event>>,
+    finalization_acquires: Option<BoundedGate>,
+    sampler_callbacks: BoundedGate,
+    sampler_states: BoundedGate,
+    scheduler_callbacks: BoundedGate,
+    scheduler_states: BoundedGate,
+    initial_advances: BoundedGate,
+    sampler_advances: BoundedGate,
+}
+
+struct PageSpy {
+    pages: AtomicUsize,
+    unbounded_lists: AtomicUsize,
+}
+
+impl PageSpy {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pages: AtomicUsize::new(0),
+            unbounded_lists: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Probe {
+    /// `sync_recovery` makes the sampler callback/state and Initial phase
+    /// boundaries require two recoverers. `sync_scheduler` does the same for
+    /// scheduler callback/state and the Sampler phase boundary.
+    fn new(sync_recovery: bool, sync_scheduler: bool) -> Self {
+        let recovery_expected = if sync_recovery { 2 } else { 1 };
+        let scheduler_expected = if sync_scheduler { 2 } else { 1 };
+        Self {
+            events: Mutex::new(Vec::new()),
+            finalization_acquires: None,
+            sampler_callbacks: BoundedGate::new(recovery_expected),
+            sampler_states: BoundedGate::new(recovery_expected),
+            scheduler_callbacks: BoundedGate::new(scheduler_expected),
+            scheduler_states: BoundedGate::new(scheduler_expected),
+            initial_advances: BoundedGate::new(recovery_expected),
+            sampler_advances: BoundedGate::new(scheduler_expected),
+        }
+    }
+
+    fn with_acquire_barrier(sync_recovery: bool, sync_scheduler: bool) -> Self {
+        let mut probe = Self::new(sync_recovery, sync_scheduler);
+        probe.finalization_acquires = Some(BoundedGate::new(2));
+        probe
+    }
+
+    fn event(&self, event: Event) {
+        self.events.lock().expect("event lock").push(event);
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().expect("event lock").clone()
+    }
+
+    fn timed_out(&self) -> bool {
+        self.finalization_acquires
+            .as_ref()
+            .is_some_and(BoundedGate::timed_out)
+            || self.sampler_callbacks.timed_out()
+            || self.sampler_states.timed_out()
+            || self.scheduler_callbacks.timed_out()
+            || self.scheduler_states.timed_out()
+            || self.initial_advances.timed_out()
+            || self.sampler_advances.timed_out()
+    }
+}
+
+struct Reentry {
+    owner: OnceLock<Arc<Study>>,
+    attempted: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+#[derive(Debug)]
+enum ChildOutcome {
+    Finished,
+    Backpressure,
+    Failed(String),
+}
+
+struct CrossThreadJoin {
+    owner: OnceLock<Arc<Study>>,
+    attempted: AtomicBool,
+    timed_out: AtomicBool,
+    child: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+}
+
+impl CrossThreadJoin {
+    fn new() -> Self {
+        Self {
+            owner: OnceLock::new(),
+            attempted: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            child: Mutex::new(None),
+        }
+    }
+}
+
+struct PreAdmittedJoin {
+    trigger: std::sync::mpsc::SyncSender<()>,
+    result: Mutex<std::sync::mpsc::Receiver<Result<()>>>,
+    report_calls: AtomicBool,
+    timed_out: AtomicBool,
+}
+
+struct PreAdmittedJoinScheduler {
+    join: Arc<PreAdmittedJoin>,
+}
+
+impl Scheduler for PreAdmittedJoinScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        self.join.report_calls.store(true, Ordering::SeqCst);
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<Vec<Command>> {
+        self.join.trigger.send(()).map_err(|error| {
+            Error::Scheduler(format!("pre-admitted worker trigger failed: {error}"))
+        })?;
+        match self
+            .join
+            .result
+            .lock()
+            .expect("pre-admitted result lock")
+            .recv_timeout(GATE_TIMEOUT)
+        {
+            Ok(Ok(())) => Ok(Vec::new()),
+            Ok(Err(error)) => Err(Error::Scheduler(format!(
+                "pre-admitted worker failed: {error}"
+            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.join.timed_out.store(true, Ordering::SeqCst);
+                Err(Error::Scheduler(
+                    "pre-admitted worker did not return before timeout".into(),
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::Scheduler(
+                "pre-admitted worker dropped its result".into(),
+            )),
+        }
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        Ok(None)
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Reentry {
+    fn new() -> Self {
+        Self {
+            owner: OnceLock::new(),
+            attempted: AtomicBool::new(false),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn run_once(&self) {
+        if self.attempted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let owner = self.owner.get().expect("reentrant owner handle");
+        if let Err(error) = owner.recover_finalizations() {
+            *self.error.lock().expect("reentry result lock") = Some(error.to_string());
+        }
+    }
+}
+
+struct ProbeSampler {
+    probe: Arc<Probe>,
+    count: Mutex<u64>,
+    reentry: Option<Arc<Reentry>>,
+}
+
+impl ProbeSampler {
+    fn new(probe: Arc<Probe>, reentry: Option<Arc<Reentry>>) -> Self {
+        Self {
+            probe,
+            count: Mutex::new(0),
+            reentry,
+        }
+    }
+
+    fn state_blob(&self) -> StateBlob {
+        let count = *self.count.lock().expect("sampler state lock");
+        StateBlob::new(
+            SAMPLER_KIND,
+            STATE_VERSION,
+            serde_json::json!({ "count": count }),
+        )
+    }
+
+    fn restore(&self, blob: &StateBlob) -> Result<()> {
+        if !blob.is(SAMPLER_KIND, STATE_VERSION) {
+            return Err(Error::Sampler(format!(
+                "unexpected sampler state {}/v{}",
+                blob.kind, blob.version
+            )));
+        }
+        let count = blob
+            .data
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| Error::Sampler("sampler state has no count".into()))?;
+        *self.count.lock().expect("sampler state lock") = count;
+        Ok(())
+    }
+}
+
+impl Sampler for ProbeSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        Ok(SpaceSchema::empty())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _name: &str,
+        _dist: &Distribution,
+    ) -> Result<ParamValue> {
+        Ok(ParamValue::F64(0.0))
+    }
+
+    fn after_trial(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<()> {
+        self.probe.event(Event::SamplerCallback(trial.id));
+        self.probe.sampler_callbacks.arrive();
+        *self.count.lock().expect("sampler state lock") += 1;
+        if let Some(reentry) = &self.reentry {
+            reentry.run_once();
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        self.probe.event(Event::SamplerState);
+        self.probe.sampler_states.arrive();
+        Ok(Some(self.state_blob()))
+    }
+
+    fn restore_state(&self, blob: &StateBlob) -> Result<()> {
+        self.restore(blob)
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+/// A state seam which mutates its object and then fails once while no durable
+/// baseline exists. The runtime must carry that poison to a fresh handle when
+/// the caller deliberately reuses the same seam `Arc`.
+struct FailsOnceSampler {
+    failed: AtomicBool,
+    pause_gate: Option<Arc<RescanRaceGate>>,
+    after_trials: AtomicUsize,
+}
+
+impl FailsOnceSampler {
+    fn new() -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            pause_gate: None,
+            after_trials: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_pause_gate(gate: Arc<RescanRaceGate>) -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            pause_gate: Some(gate),
+            after_trials: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Sampler for FailsOnceSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        Ok(SpaceSchema::empty())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _name: &str,
+        _dist: &Distribution,
+    ) -> Result<ParamValue> {
+        Ok(ParamValue::F64(0.0))
+    }
+
+    fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+        self.after_trials.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            if let Some(gate) = &self.pause_gate {
+                gate.block_pause_state();
+            }
+            return Err(Error::Sampler(
+                "state seam failed after mutating an absent baseline".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+struct RescanSampler {
+    gate: Arc<RescanRaceGate>,
+}
+
+impl Sampler for RescanSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        Ok(SpaceSchema::empty())
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _name: &str,
+        _dist: &Distribution,
+    ) -> Result<ParamValue> {
+        Ok(ParamValue::F64(0.0))
+    }
+
+    fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+        self.gate.block_first_callback();
+        Ok(())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        self.gate.block_pause_state();
+        Ok(None)
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+struct ProbeScheduler {
+    probe: Arc<Probe>,
+    count: Mutex<u64>,
+    reentry: Option<Arc<Reentry>>,
+}
+
+struct CrossThreadJoinScheduler {
+    join: Arc<CrossThreadJoin>,
+}
+
+impl Scheduler for CrossThreadJoinScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<Vec<Command>> {
+        if self.join.attempted.swap(true, Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let owner = Arc::clone(self.join.owner.get().expect("callback owner handle"));
+        let (done, received) = std::sync::mpsc::sync_channel(1);
+        let child = thread::spawn(move || {
+            let result = match owner.ask() {
+                Ok(Some(mut ctx)) => {
+                    ctx.report(0, &[0.0])?;
+                    owner.tell(ctx, Outcome::from(0.0))
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let outcome = match &result {
+                Ok(()) => ChildOutcome::Finished,
+                Err(Error::Backpressure(_)) => ChildOutcome::Backpressure,
+                Err(error) => ChildOutcome::Failed(error.to_string()),
+            };
+            let _ = done.send(outcome);
+            result
+        });
+        *self.join.child.lock().expect("child handle lock") = Some(child);
+
+        let outcome = match received.recv_timeout(GATE_TIMEOUT) {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.join.timed_out.store(true, Ordering::SeqCst);
+                return Err(Error::Scheduler(
+                    "cross-thread callback child did not return before timeout".into(),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::Scheduler(
+                    "cross-thread callback child dropped its result".into(),
+                ));
+            }
+        };
+        let child = self
+            .join
+            .child
+            .lock()
+            .expect("child handle lock")
+            .take()
+            .expect("callback child handle");
+        let result = child.join().expect("callback child thread");
+        match (outcome, result) {
+            (ChildOutcome::Backpressure, Err(Error::Backpressure(_))) => Ok(Vec::new()),
+            (ChildOutcome::Finished, Ok(())) => Err(Error::Scheduler(
+                "cross-thread callback child unexpectedly completed the ask/report seam".into(),
+            )),
+            (ChildOutcome::Failed(message), Err(error)) => Err(Error::Scheduler(format!(
+                "cross-thread callback child failed: {message}; join: {error}"
+            ))),
+            (outcome, result) => Err(Error::Scheduler(format!(
+                "cross-thread callback child outcome mismatch: {outcome:?}, {result:?}"
+            ))),
+        }
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        Ok(None)
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ProbeScheduler {
+    fn new(probe: Arc<Probe>, reentry: Option<Arc<Reentry>>) -> Self {
+        Self {
+            probe,
+            count: Mutex::new(0),
+            reentry,
+        }
+    }
+
+    fn state_blob(&self) -> StateBlob {
+        let count = *self.count.lock().expect("scheduler state lock");
+        StateBlob::new(
+            SCHEDULER_KIND,
+            STATE_VERSION,
+            serde_json::json!({ "count": count }),
+        )
+    }
+
+    fn restore(&self, blob: &StateBlob) -> Result<()> {
+        if !blob.is(SCHEDULER_KIND, STATE_VERSION) {
+            return Err(Error::Scheduler(format!(
+                "unexpected scheduler state {}/v{}",
+                blob.kind, blob.version
+            )));
+        }
+        let count = blob
+            .data
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| Error::Scheduler("scheduler state has no count".into()))?;
+        *self.count.lock().expect("scheduler state lock") = count;
+        Ok(())
+    }
+}
+
+impl Scheduler for ProbeScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        Ok(Decision::Continue)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        self.probe.event(Event::SchedulerCallback(trial.id));
+        self.probe.scheduler_callbacks.arrive();
+        *self.count.lock().expect("scheduler state lock") += 1;
+        if let Some(reentry) = &self.reentry {
+            reentry.run_once();
+        }
+        Ok(Vec::new())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        self.probe.event(Event::SchedulerState);
+        self.probe.scheduler_states.arrive();
+        Ok(Some(self.state_blob()))
+    }
+
+    fn restore_state(&self, blob: &StateBlob) -> Result<()> {
+        self.restore(blob)
+    }
+}
+
+struct InvalidForkOnSecondReport {
+    reports: AtomicUsize,
+}
+
+impl Scheduler for InvalidForkOnSecondReport {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        if self.reports.fetch_add(1, Ordering::SeqCst) == 1 {
+            let mut mutation = Assignment::new();
+            mutation.insert("shape", ParamValue::Cat(1));
+            return Ok(Decision::Fork {
+                parent: trial.id,
+                mutation,
+            });
+        }
+        Ok(Decision::Continue)
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        Ok(None)
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct RescanRaceGate {
+    callback_started: std::sync::mpsc::SyncSender<()>,
+    callback_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    callback_release: std::sync::mpsc::SyncSender<()>,
+    callback_release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    callback_armed: AtomicBool,
+    terminal_started: std::sync::mpsc::SyncSender<()>,
+    terminal_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    release_started: std::sync::mpsc::SyncSender<()>,
+    release_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    terminal_done: std::sync::mpsc::SyncSender<()>,
+    terminal_done_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    release_armed: AtomicBool,
+    release_before_delegate: AtomicBool,
+    terminal_armed: AtomicBool,
+    pause_state_started: std::sync::mpsc::SyncSender<()>,
+    pause_state_started_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    pause_state_release: std::sync::mpsc::SyncSender<()>,
+    pause_state_release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    pause_state_armed: AtomicBool,
+}
+
+impl RescanRaceGate {
+    fn new() -> Arc<Self> {
+        let (callback_started, callback_started_result) = std::sync::mpsc::sync_channel(1);
+        let (callback_release, callback_release_result) = std::sync::mpsc::sync_channel(1);
+        let (terminal_started, terminal_started_result) = std::sync::mpsc::sync_channel(1);
+        let (release_started, release_started_result) = std::sync::mpsc::sync_channel(1);
+        let (terminal_done, terminal_done_result) = std::sync::mpsc::sync_channel(1);
+        let (pause_state_started, pause_state_started_result) = std::sync::mpsc::sync_channel(1);
+        let (pause_state_release, pause_state_release_result) = std::sync::mpsc::sync_channel(1);
+        Arc::new(Self {
+            callback_started,
+            callback_started_result: Mutex::new(callback_started_result),
+            callback_release,
+            callback_release_result: Mutex::new(callback_release_result),
+            callback_armed: AtomicBool::new(true),
+            terminal_started,
+            terminal_started_result: Mutex::new(terminal_started_result),
+            release_started,
+            release_started_result: Mutex::new(release_started_result),
+            terminal_done,
+            terminal_done_result: Mutex::new(terminal_done_result),
+            release_armed: AtomicBool::new(false),
+            release_before_delegate: AtomicBool::new(false),
+            terminal_armed: AtomicBool::new(false),
+            pause_state_started,
+            pause_state_started_result: Mutex::new(pause_state_started_result),
+            pause_state_release,
+            pause_state_release_result: Mutex::new(pause_state_release_result),
+            pause_state_armed: AtomicBool::new(false),
+        })
+    }
+
+    fn arm(&self) {
+        self.release_armed.store(true, Ordering::SeqCst);
+        self.terminal_armed.store(true, Ordering::SeqCst);
+    }
+
+    fn arm_release_before_delegate(&self) {
+        self.release_before_delegate.store(true, Ordering::SeqCst);
+        self.release_armed.store(true, Ordering::SeqCst);
+        self.terminal_armed.store(true, Ordering::SeqCst);
+    }
+
+    fn arm_pause_state(&self) {
+        self.pause_state_armed.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_for_pause_state(&self) {
+        self.pause_state_started_result
+            .lock()
+            .expect("pause state started lock")
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("pause state capture started");
+    }
+
+    fn release_pause_state(&self) {
+        self.pause_state_release
+            .send(())
+            .expect("release pause state capture");
+    }
+
+    fn block_pause_state(&self) {
+        if !self.pause_state_armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.pause_state_started
+            .send(())
+            .expect("signal pause state capture");
+        self.pause_state_release_result
+            .lock()
+            .expect("pause state release lock")
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("release pause state capture");
+    }
+
+    fn wait_for_callback(&self) {
+        self.callback_started_result
+            .lock()
+            .expect("callback started lock")
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("finalizer callback started");
+    }
+
+    fn release_callback(&self) {
+        self.callback_release
+            .send(())
+            .expect("release finalizer callback");
+    }
+
+    fn block_first_callback(&self) {
+        if !self.callback_armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.callback_started
+            .send(())
+            .expect("signal finalizer callback");
+        self.callback_release_result
+            .lock()
+            .expect("callback release lock")
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("release finalizer callback");
+    }
+
+    fn wait_for_terminal(&self) {
+        self.terminal_started_result
+            .lock()
+            .expect("terminal started lock")
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("state-free terminal started");
+    }
+
+    fn block_terminal(&self) -> Result<()> {
+        self.terminal_started
+            .send(())
+            .map_err(|error| Error::Storage(format!("signal terminal start: {error}")))?;
+        self.release_started_result
+            .lock()
+            .map_err(|_| Error::Storage("release-started lock poisoned".into()))?
+            .recv_timeout(GATE_TIMEOUT)
+            .map_err(|error| Error::Storage(format!("wait for finalizer release: {error}")))?;
+        Ok(())
+    }
+
+    fn signal_release(&self) -> Result<()> {
+        self.release_started
+            .send(())
+            .map_err(|error| Error::Storage(format!("signal finalizer release: {error}")))
+    }
+
+    fn signal_terminal_done(&self) {
+        let _ = self.terminal_done.send(());
+    }
+
+    fn wait_for_terminal_done(&self) -> Result<()> {
+        self.terminal_done_result
+            .lock()
+            .map_err(|_| Error::Storage("terminal-done lock poisoned".into()))?
+            .recv_timeout(GATE_TIMEOUT)
+            .map_err(|error| Error::Storage(format!("wait for terminal completion: {error}")))?;
+        Ok(())
+    }
+}
+
+/// Storage view exposing exactly one outbox to one recoverer.
+///
+/// `StudyBuilder::load` normally enumerates every outbox. Filtering the listing
+/// lets the different-outbox case assign one record to each writable handle;
+/// all actual lifecycle writes still delegate to one shared `MemStorage`.
+struct ScopedStorage {
+    inner: Arc<MemStorage>,
+    lifecycle: ScopedLifecycle,
+}
+
+impl ScopedStorage {
+    fn new(inner: Arc<MemStorage>, key: OutboxKey, probe: Arc<Probe>) -> Self {
+        Self {
+            lifecycle: ScopedLifecycle {
+                inner: Arc::clone(&inner),
+                key,
+                probe,
+                all_outboxes: false,
+                rescan_gate: None,
+                page_spy: None,
+            },
+            inner,
+        }
+    }
+
+    fn new_rescan(inner: Arc<MemStorage>, gate: Arc<RescanRaceGate>) -> Self {
+        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
+        Self {
+            lifecycle: ScopedLifecycle {
+                inner: Arc::clone(&inner),
+                key,
+                probe: Arc::new(Probe::new(false, false)),
+                all_outboxes: true,
+                rescan_gate: Some(gate),
+                page_spy: None,
+            },
+            inner,
+        }
+    }
+
+    fn new_paged(inner: Arc<MemStorage>, page_spy: Arc<PageSpy>) -> Self {
+        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
+        Self {
+            lifecycle: ScopedLifecycle {
+                inner: Arc::clone(&inner),
+                key,
+                probe: Arc::new(Probe::new(false, false)),
+                all_outboxes: true,
+                rescan_gate: None,
+                page_spy: Some(page_spy),
+            },
+            inner,
+        }
+    }
+}
+
+impl Storage for ScopedStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        self.inner.try_transition(trial, from, to)
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.inner.write_params(trial, batch)
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        self.inner.get_state(scope)
+    }
+
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        Some(&self.lifecycle)
+    }
+
+    fn sync(
+        &self,
+        study: StudyId,
+        cursor: atune_core::storage::Cursor,
+    ) -> Result<(Vec<TrialDelta>, atune_core::storage::Cursor)> {
+        self.inner.sync(study, cursor)
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}
+
+struct ScopedLifecycle {
+    inner: Arc<MemStorage>,
+    key: OutboxKey,
+    probe: Arc<Probe>,
+    all_outboxes: bool,
+    rescan_gate: Option<Arc<RescanRaceGate>>,
+    page_spy: Option<Arc<PageSpy>>,
+}
+
+impl ScopedLifecycle {
+    fn delegate(&self) -> &dyn TrialLifecycleStorage {
+        self.inner
+            .trial_lifecycle()
+            .expect("memory lifecycle capability")
+    }
+
+    fn advance_outbox_probe(&self, request: &OutboxAdvanceRequest) {
+        if self.all_outboxes || request.key == self.key {
+            match request.phase {
+                OutboxPhase::Initial => self.probe.initial_advances.arrive(),
+                OutboxPhase::Sampler => self.probe.sampler_advances.arrive(),
+                OutboxPhase::Scheduler
+                | OutboxPhase::Resume
+                | OutboxPhase::Effects
+                | OutboxPhase::Done => {}
+            }
+            self.probe.event(Event::Advance {
+                key: request.key,
+                phase: request.phase,
+            });
+        }
+    }
+}
+
+impl TrialLifecycleStorage for ScopedLifecycle {
+    fn reserve_and_create_if_budget(
+        &self,
+        request: ReserveAndCreateRequest,
+    ) -> Result<ReservationOutcome> {
+        self.delegate().reserve_and_create_if_budget(request)
+    }
+
+    fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+        self.delegate().abandon(request)
+    }
+
+    fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+        self.delegate().observe(trial)
+    }
+
+    fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+        self.delegate().observe_finalization(study)
+    }
+
+    fn acquire_finalization(
+        &self,
+        request: FinalizationAcquireRequest,
+    ) -> Result<FinalizationToken> {
+        let result = self.delegate().acquire_finalization(request);
+        if let Some(gate) = &self.probe.finalization_acquires {
+            // Hold a successful owner before returning it until the competing
+            // call has observed the durable claim. This makes the expected
+            // backpressure assertion deterministic without holding a backend
+            // lock around user callbacks.
+            gate.arrive();
+        }
+        result
+    }
+
+    fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
+        self.delegate().renew_finalization(token)
+    }
+
+    fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
+        let Some(gate) = &self.rescan_gate else {
+            return self.delegate().release_finalization(token);
+        };
+        if !gate.release_armed.swap(false, Ordering::SeqCst) {
+            return self.delegate().release_finalization(token);
+        }
+        gate.signal_release()?;
+        let (released, completed) = if gate.release_before_delegate.load(Ordering::SeqCst) {
+            let completed = gate.wait_for_terminal_done();
+            let released = self.delegate().release_finalization(token);
+            (released, completed)
+        } else {
+            let released = self.delegate().release_finalization(token);
+            let completed = gate.wait_for_terminal_done();
+            (released, completed)
+        };
+        match (released, completed) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(released), Err(completed)) => Err(Error::Storage(format!(
+                "finalizer release synchronization failed: {released}; {completed}"
+            ))),
+        }
+    }
+
+    fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+        self.delegate().claim(request)
+    }
+
+    fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+        self.delegate().renew(request)
+    }
+
+    fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+        self.delegate().fail_stale(request)
+    }
+
+    fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+        self.delegate().fenced_mutate(request)
+    }
+
+    fn terminal(&self, request: TerminalRequest) -> Result<()> {
+        self.delegate().terminal(request)
+    }
+
+    fn terminal_with_intent(
+        &self,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        if let Some(gate) = &self.rescan_gate
+            && gate.terminal_armed.load(Ordering::SeqCst)
+        {
+            gate.block_terminal()?;
+            let result = self.delegate().terminal_with_intent(request, intent);
+            gate.terminal_armed.store(false, Ordering::SeqCst);
+            gate.signal_terminal_done();
+            return result;
+        }
+        self.delegate().terminal_with_intent(request, intent)
+    }
+
+    fn terminal_with_intent_owned(
+        &self,
+        owner: FinalizationToken,
+        request: TerminalRequest,
+        intent: FinalizationIntent,
+    ) -> Result<OutboxKey> {
+        self.delegate()
+            .terminal_with_intent_owned(owner, request, intent)
+    }
+
+    fn mutate_owned(&self, owner: FinalizationToken, request: FencedMutationRequest) -> Result<()> {
+        self.delegate().mutate_owned(owner, request)
+    }
+
+    fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
+        self.advance_outbox_probe(&request);
+        self.delegate().advance_outbox(request)
+    }
+
+    fn advance_outbox_owned(
+        &self,
+        owner: FinalizationToken,
+        request: OutboxAdvanceRequest,
+        operation: atune_core::OperationId,
+    ) -> Result<OutboxPhase> {
+        self.advance_outbox_probe(&request);
+        self.delegate()
+            .advance_outbox_owned(owner, request, operation)
+    }
+
+    fn get_outbox(&self, key: OutboxKey) -> Result<Option<atune_core::storage::OutboxRecord>> {
+        if self.all_outboxes || key == self.key {
+            self.delegate().get_outbox(key)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn list_outbox(&self) -> Result<Vec<atune_core::storage::OutboxRecord>> {
+        if let Some(spy) = &self.page_spy {
+            spy.unbounded_lists.fetch_add(1, Ordering::SeqCst);
+            return Err(Error::Storage(
+                "bounded recovery unexpectedly requested an unbounded outbox list".into(),
+            ));
+        }
+        let records = self.delegate().list_outbox()?;
+        if self.all_outboxes {
+            Ok(records)
+        } else {
+            Ok(records
+                .into_iter()
+                .filter(|record| record.key == self.key)
+                .collect())
+        }
+    }
+
+    fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
+        let Some(spy) = &self.page_spy else {
+            return Err(Error::Unsupported("bounded outbox page capability".into()));
+        };
+        spy.pages.fetch_add(1, Ordering::SeqCst);
+        self.delegate().list_outbox_page(request)
+    }
+
+    fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
+        self.delegate().complete_outbox_effect(request)
+    }
+
+    fn create_replacement(&self, effect: OutboxEffectKey) -> Result<ReplacementOutcome> {
+        self.delegate().create_replacement(effect)
+    }
+
+    fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
+        self.delegate().put_finalized_state(request)
+    }
+}
+
+fn initial_state(kind: &str) -> StateBlob {
+    StateBlob::new(kind, STATE_VERSION, serde_json::json!({ "count": 0 }))
+}
+
+fn new_study() -> (Arc<MemStorage>, StudyId) {
+    let storage = Arc::new(MemStorage::new());
+    let study = storage
+        .create_study(StudyConfig::new("finalization-overlap"))
+        .expect("create study");
+    (storage, study)
+}
+
+fn add_outboxes(storage: &Arc<MemStorage>, study: StudyId, count: usize) -> Vec<OutboxKey> {
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability");
+    (0..count)
+        .map(|index| {
+            let reservation = match lifecycle
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+                .expect("reserve trial")
+            {
+                ReservationOutcome::Created(reservation) => reservation,
+                ReservationOutcome::Exhausted => panic!("unbounded study exhausted"),
+            };
+            let token = lifecycle
+                .claim(ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new((index + 1) as u64),
+                    1,
+                ))
+                .expect("claim trial");
+            lifecycle
+                .terminal_with_intent(
+                    TerminalRequest::new(
+                        token,
+                        TerminalOutcome::Complete(vec![f64::from(
+                            u32::try_from(index).expect("fixture index fits u32"),
+                        )]),
+                    ),
+                    FinalizationIntent::new()
+                        .with_sampler_state(initial_state(SAMPLER_KIND))
+                        .with_scheduler_state(initial_state(SCHEDULER_KIND)),
+                )
+                .expect("commit terminal outbox")
+        })
+        .collect()
+}
+
+fn add_state_free_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKey {
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability");
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .expect("reserve trial")
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded study exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(501),
+            1,
+        ))
+        .expect("claim trial");
+    lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.0])),
+            FinalizationIntent::new(),
+        )
+        .expect("commit terminal outbox")
+}
+
+fn add_done_effect_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKey {
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability");
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .expect("reserve effect trial")
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded study exhausted"),
+    };
+    let source = reservation.trial_id();
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(777),
+            1,
+        ))
+        .expect("claim effect trial");
+    let spec = ReplacementSpec::new(TrialTemplate::default(), 1, Some(source));
+    let key = lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.0])),
+            FinalizationIntent::new().with_effect(OutboxEffectIntent::replacement(7, spec.clone())),
+        )
+        .expect("commit effect outbox");
+    let effect = OutboxEffectIntent::replacement(7, spec).key(key);
+    lifecycle
+        .create_replacement(effect)
+        .expect("create completed replacement effect");
+    for phase in [
+        OutboxPhase::Initial,
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+        OutboxPhase::Effects,
+    ] {
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, phase))
+            .expect("advance effect outbox");
+    }
+    key
+}
+
+fn load_recoverers(
+    storage: &Arc<MemStorage>,
+    study: StudyId,
+    keys: &[OutboxKey],
+    probe: &Arc<Probe>,
+) -> Vec<Result<Study>> {
+    let mut handles = Vec::new();
+    for (index, key) in keys.iter().copied().enumerate() {
+        let scoped = Arc::new(ScopedStorage::new(
+            Arc::clone(storage),
+            key,
+            Arc::clone(probe),
+        ));
+        let sampler = Arc::new(ProbeSampler::new(Arc::clone(probe), None));
+        let scheduler = Arc::new(ProbeScheduler::new(Arc::clone(probe), None));
+        handles.push(thread::spawn(move || {
+            Study::builder()
+                .storage(scoped)
+                .sampler(sampler)
+                .scheduler(scheduler)
+                .worker(WorkerId::new((100 + index) as u64))
+                .load(study)
+        }));
+    }
+    handles
+        .into_iter()
+        .map(|handle| handle.join().expect("recoverer thread"))
+        .collect()
+}
+
+fn load_one_recoverer(
+    storage: &Arc<MemStorage>,
+    study: StudyId,
+    key: OutboxKey,
+    probe: &Arc<Probe>,
+    worker: u64,
+) -> Result<Study> {
+    let scoped = Arc::new(ScopedStorage::new(
+        Arc::clone(storage),
+        key,
+        Arc::clone(probe),
+    ));
+    let sampler = Arc::new(ProbeSampler::new(Arc::clone(probe), None));
+    let scheduler = Arc::new(ProbeScheduler::new(Arc::clone(probe), None));
+    Study::builder()
+        .storage(scoped)
+        .sampler(sampler)
+        .scheduler(scheduler)
+        .worker(WorkerId::new(worker))
+        .load(study)
+}
+
+fn state_count(storage: &MemStorage, scope: Scope, kind: &str) -> u64 {
+    let blob = storage
+        .get_state(scope)
+        .expect("read persisted seam state")
+        .expect("persisted seam state");
+    assert!(blob.is(kind, STATE_VERSION), "unexpected persisted state");
+    blob.data["count"].as_u64().expect("state count")
+}
+
+fn assert_serialized_order(probe: &Probe, keys: &[OutboxKey]) {
+    assert!(
+        !probe.timed_out(),
+        "a bounded synchronization gate timed out"
+    );
+    let events = probe.events();
+    let sampler_trials: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SamplerCallback(trial) => Some(*trial),
+            _ => None,
+        })
+        .collect();
+    let scheduler_trials: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SchedulerCallback(trial) => Some(*trial),
+            _ => None,
+        })
+        .collect();
+    let expected_trials: BTreeSet<_> = keys.iter().map(|key| key.trial_id()).collect();
+    assert_eq!(
+        sampler_trials.len(),
+        expected_trials.len(),
+        "sampler callback count"
+    );
+    assert_eq!(
+        scheduler_trials.len(),
+        expected_trials.len(),
+        "scheduler callback count"
+    );
+    let sampler_unique: BTreeSet<_> = sampler_trials.iter().copied().collect();
+    let scheduler_unique: BTreeSet<_> = scheduler_trials.iter().copied().collect();
+    assert_eq!(
+        sampler_unique, expected_trials,
+        "sampler callback trial set"
+    );
+    assert_eq!(
+        scheduler_unique, expected_trials,
+        "scheduler callback trial set"
+    );
+
+    let initial = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                Event::Advance {
+                    phase: OutboxPhase::Initial,
+                    ..
+                }
+            )
+        })
+        .expect("Initial phase advance");
+    assert_eq!(
+        events[..initial]
+            .iter()
+            .filter(|event| matches!(event, Event::SamplerCallback(_)))
+            .count(),
+        1,
+        "one sampler callback precedes Initial phase advance"
+    );
+
+    let sampler_phase = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                Event::Advance {
+                    phase: OutboxPhase::Sampler,
+                    ..
+                }
+            )
+        })
+        .expect("Sampler phase advance");
+    assert_eq!(
+        events[..sampler_phase]
+            .iter()
+            .filter(|event| matches!(event, Event::SchedulerCallback(_)))
+            .count(),
+        1,
+        "one scheduler callback precedes Sampler phase advance"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::SamplerState))
+            .count(),
+        expected_trials.len(),
+        "sampler state snapshots are serialized"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::SchedulerState))
+            .count(),
+        expected_trials.len(),
+        "scheduler state snapshots are serialized"
+    );
+}
+
+fn assert_done(storage: &MemStorage, expected: usize) {
+    let records = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability")
+        .list_outbox()
+        .expect("list finalization outboxes");
+    assert_eq!(records.len(), expected, "outbox count");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done),
+        "all recovered outboxes reach Done"
+    );
+}
+
+#[test]
+fn same_study_different_outboxes_serialize_stateful_callbacks() {
+    let (storage, study) = new_study();
+    let keys = add_outboxes(&storage, study, 2);
+    let probe = Arc::new(Probe::with_acquire_barrier(false, false));
+
+    let results = load_recoverers(&storage, study, &keys, &probe);
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "one recoverer owns the study finalization claim"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(Error::Backpressure(_))))
+            .count(),
+        1,
+        "the competing recoverer gets typed backpressure"
+    );
+    let failed_index = results
+        .iter()
+        .position(|result| matches!(result, Err(Error::Backpressure(_))))
+        .expect("one recoverer contended");
+    drop(results);
+
+    // The contending outbox remains durable and is recovered after the first
+    // owner releases its study-wide claim.
+    load_one_recoverer(&storage, study, keys[failed_index], &probe, 300)
+        .expect("retry the contended outbox after release");
+
+    assert_serialized_order(&probe, &keys);
+    assert_done(&storage, 2);
+    assert_eq!(
+        state_count(&storage, Scope::Sampler(study), SAMPLER_KIND),
+        2,
+        "distinct outboxes preserve serialized sampler state"
+    );
+    assert_eq!(
+        state_count(&storage, Scope::Scheduler(study), SCHEDULER_KIND),
+        2,
+        "distinct outboxes preserve serialized scheduler state"
+    );
+}
+
+#[test]
+fn same_study_same_outbox_serializes_callbacks_and_replays_idempotently() {
+    let (storage, study) = new_study();
+    let keys = add_outboxes(&storage, study, 1);
+    let probe = Arc::new(Probe::with_acquire_barrier(false, false));
+
+    let results = load_recoverers(&storage, study, &[keys[0], keys[0]], &probe);
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "one recoverer owns the study finalization claim"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(Error::Backpressure(_))))
+            .count(),
+        1,
+        "the competing recoverer gets typed backpressure"
+    );
+    drop(results);
+
+    assert_serialized_order(&probe, &keys);
+    assert_done(&storage, 1);
+    assert_eq!(
+        state_count(&storage, Scope::Sampler(study), SAMPLER_KIND),
+        1,
+        "same-outbox replay leaves one callback state snapshot"
+    );
+    assert_eq!(
+        state_count(&storage, Scope::Scheduler(study), SCHEDULER_KIND),
+        1,
+        "same-outbox replay leaves one scheduler state snapshot"
+    );
+
+    // Reopening after completion must not replay callbacks merely because a
+    // second recoverer had previously contended for the same key.
+    load_one_recoverer(&storage, study, keys[0], &probe, 301).expect("reopen the completed outbox");
+    assert_serialized_order(&probe, &keys);
+}
+
+#[test]
+fn recovery_pages_large_history_without_unbounded_listing() {
+    let storage = Arc::new(MemStorage::new());
+    let study = storage
+        .create_study(StudyConfig::new("paged-recovery"))
+        .expect("create paged recovery study");
+    let foreign = storage
+        .create_study(StudyConfig::new("paged-recovery-foreign"))
+        .expect("create foreign study");
+    let keys = add_outboxes(&storage, study, 513);
+    let done_key = add_done_effect_outbox(&storage, study);
+    let foreign_key = add_state_free_outbox(&storage, foreign);
+    let spy = PageSpy::new();
+    let paged_storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_paged(
+        Arc::clone(&storage),
+        Arc::clone(&spy),
+    ));
+    let probe = Arc::new(Probe::new(false, false));
+
+    Study::builder()
+        .storage(paged_storage)
+        .sampler(Arc::new(ProbeSampler::new(Arc::clone(&probe), None)))
+        .scheduler(Arc::new(ProbeScheduler::new(Arc::clone(&probe), None)))
+        .worker(WorkerId::new(778))
+        .load(study)
+        .expect("recover paged history");
+
+    assert_eq!(
+        spy.unbounded_lists.load(Ordering::SeqCst),
+        0,
+        "page-capable recovery never requests the unbounded listing"
+    );
+    assert!(
+        spy.pages.load(Ordering::SeqCst) >= 2,
+        "more than one bounded page is required for 514 target outboxes"
+    );
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability");
+    let target_records: Vec<_> = lifecycle
+        .list_outbox()
+        .expect("list target records")
+        .into_iter()
+        .filter(|record| {
+            storage
+                .get_trial(record.key.trial_id())
+                .expect("read target record trial")
+                .study
+                == study
+        })
+        .collect();
+    assert_eq!(target_records.len(), keys.len() + 1);
+    assert!(
+        target_records
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done),
+        "every target outbox reaches Done"
+    );
+    let done = target_records
+        .iter()
+        .find(|record| record.key == done_key)
+        .expect("retain done effect record");
+    assert_eq!(done.phase, OutboxPhase::Done);
+    assert_eq!(done.completed_effects.len(), 1);
+    assert_eq!(
+        lifecycle
+            .get_outbox(foreign_key)
+            .expect("read foreign outbox")
+            .expect("foreign outbox remains durable")
+            .phase,
+        OutboxPhase::Initial,
+        "foreign-study history is excluded from target recovery"
+    );
+}
+
+#[test]
+fn callback_triggered_reentry_gets_typed_backpressure() {
+    let (storage, study) = new_study();
+    let probe = Arc::new(Probe::new(false, false));
+    let reentry = Arc::new(Reentry::new());
+    let owner_storage: Arc<dyn Storage> = storage.clone();
+
+    let owner = Arc::new(
+        Study::builder()
+            .storage(owner_storage)
+            .sampler(Arc::new(ProbeSampler::new(
+                Arc::clone(&probe),
+                Some(Arc::clone(&reentry)),
+            )))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::clone(&probe),
+                Some(Arc::clone(&reentry)),
+            )))
+            .worker(WorkerId::new(200))
+            .load(study)
+            .expect("load owner before outbox exists"),
+    );
+    assert!(
+        reentry.owner.set(Arc::clone(&owner)).is_ok(),
+        "install reentrant owner"
+    );
+
+    let ctx = owner
+        .ask()
+        .expect("ask reentry trial")
+        .expect("reentry trial available");
+    owner
+        .tell(ctx, Outcome::from(0.0))
+        .expect("terminal callback survives typed reentry rejection");
+
+    assert!(
+        reentry.attempted.load(Ordering::SeqCst),
+        "callback attempted reentrant recovery"
+    );
+    assert!(
+        reentry
+            .error
+            .lock()
+            .expect("reentry result lock")
+            .as_deref()
+            .is_some_and(|message| message.contains("finalization is already active")),
+        "reentrant recovery gets typed backpressure"
+    );
+    let events = probe.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::SamplerCallback(_)))
+            .count(),
+        1,
+        "reentry does not duplicate the sampler callback"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::SchedulerCallback(_)))
+            .count(),
+        1,
+        "reentry does not duplicate the scheduler callback"
+    );
+    assert_done(&storage, 1);
+    assert_eq!(
+        state_count(&storage, Scope::Sampler(study), SAMPLER_KIND),
+        1,
+        "reentrant recovery leaves one durable sampler snapshot"
+    );
+    assert_eq!(
+        state_count(&storage, Scope::Scheduler(study), SCHEDULER_KIND),
+        1,
+        "reentrant recovery leaves one durable scheduler snapshot"
+    );
+}
+
+#[test]
+fn callback_cross_thread_join_gets_typed_backpressure_without_deadlock() {
+    let join = Arc::new(CrossThreadJoin::new());
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let owner = Arc::new(
+        Study::builder()
+            .storage(storage_trait)
+            .sampler(Arc::new(ProbeSampler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .scheduler(Arc::new(CrossThreadJoinScheduler {
+                join: Arc::clone(&join),
+            }))
+            .worker(WorkerId::new(600))
+            .create(StudyConfig::new("cross-thread-join"))
+            .expect("create callback-join study"),
+    );
+    assert!(
+        join.owner.set(Arc::clone(&owner)).is_ok(),
+        "install callback owner handle"
+    );
+
+    let ctx = owner
+        .ask()
+        .expect("ask callback-join trial")
+        .expect("callback-join trial available");
+    let result = owner.tell(ctx, Outcome::from(0.0));
+
+    // A timed-out probe must release the finalizer before the test joins its
+    // child, so even a regressed waiting implementation cannot strand a test
+    // thread. The assertion below remains red for that implementation.
+    if let Some(child) = join.child.lock().expect("child handle lock").take() {
+        let _ = child.join().expect("callback child cleanup");
+    }
+    if join.timed_out.load(Ordering::SeqCst) {
+        let _ = owner.recover_finalizations();
+    }
+    assert!(
+        !join.timed_out.load(Ordering::SeqCst),
+        "callback child waited for the finalizer that was joining it"
+    );
+    result.expect("callback-join finalization");
+}
+
+#[test]
+fn callback_pre_admitted_context_gets_bounded_backpressure_without_deadlock() {
+    let (trigger_tx, trigger_rx) = std::sync::mpsc::sync_channel(1);
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let join = Arc::new(PreAdmittedJoin {
+        trigger: trigger_tx,
+        result: Mutex::new(result_rx),
+        report_calls: AtomicBool::new(false),
+        timed_out: AtomicBool::new(false),
+    });
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let owner = Arc::new(
+        Study::builder()
+            .storage(storage_trait)
+            .sampler(Arc::new(ProbeSampler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .scheduler(Arc::new(PreAdmittedJoinScheduler {
+                join: Arc::clone(&join),
+            }))
+            .worker(WorkerId::new(601))
+            .parallelism(2)
+            .create(StudyConfig::new("pre-admitted-context"))
+            .expect("create pre-admitted study"),
+    );
+
+    let child_owner = Arc::clone(&owner);
+    let child = thread::spawn(move || {
+        let mut ctx = child_owner
+            .ask()
+            .expect("ask pre-admitted trial")
+            .expect("pre-admitted trial available");
+        ready_tx.send(()).expect("signal pre-admitted context");
+        trigger_rx.recv().expect("wait for callback");
+        let outcome = match ctx.report(0, &[0.0]) {
+            Ok(()) => child_owner.tell(ctx, Outcome::from(0.0)),
+            Err(error) => Err(error),
+        };
+        let _ = result_tx.send(outcome);
+    });
+
+    ready_rx
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("pre-admitted context was created");
+    let ctx = owner
+        .ask()
+        .expect("ask callback owner trial")
+        .expect("callback owner trial available");
+    let _ = owner.tell(ctx, Outcome::from(1.0));
+    child.join().expect("pre-admitted worker thread");
+
+    assert!(
+        !join.timed_out.load(Ordering::SeqCst),
+        "a pre-admitted context waited for the finalizer that was joining it"
+    );
+    assert!(
+        !join.report_calls.load(Ordering::SeqCst),
+        "a pre-admitted context entered the scheduler seam during finalization"
+    );
+    let completed = owner
+        .view()
+        .expect("read completed trials")
+        .completed()
+        .count();
+    assert_eq!(completed, 2, "both pre-admitted trials finish");
+}
+
+fn run_current_finalizer_reentry_probe() {
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let pre_admitted: Arc<Mutex<Option<TrialCtx<'static>>>> = Arc::new(Mutex::new(None));
+    let reported = Arc::new(AtomicBool::new(false));
+    let observer_context = Arc::clone(&pre_admitted);
+    let observer_reported = Arc::clone(&reported);
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage_trait)
+            .sampler(Arc::new(ProbeSampler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .observer(Arc::new(move |event: &StudyEvent| {
+                if !matches!(
+                    event,
+                    StudyEvent::TrialStateChanged {
+                        to: TrialState::Complete,
+                        ..
+                    }
+                ) {
+                    return;
+                }
+                let Some(mut ctx) = observer_context.lock().expect("context lock").take() else {
+                    return;
+                };
+                ctx.report(0, &[0.0]).expect("same-thread observer report");
+                observer_reported.store(true, Ordering::SeqCst);
+                *observer_context.lock().expect("context lock") = Some(ctx);
+            }))
+            .worker(WorkerId::new(602))
+            .create(StudyConfig::new("current-finalizer-reentry"))
+            .expect("create current-finalizer study"),
+    ));
+
+    let context = owner
+        .ask()
+        .expect("ask pre-admitted observer context")
+        .expect("pre-admitted observer trial available");
+    *pre_admitted.lock().expect("context lock") = Some(context);
+    let context = owner
+        .ask()
+        .expect("ask finalizer context")
+        .expect("finalizer trial available");
+    owner
+        .tell(context, Outcome::from(1.0))
+        .expect("finalizer context terminalizes");
+    assert!(
+        reported.load(Ordering::SeqCst),
+        "observer reached its pre-admitted context"
+    );
+    let context = pre_admitted
+        .lock()
+        .expect("context lock")
+        .take()
+        .expect("retain pre-admitted context");
+    owner
+        .tell(context, Outcome::from(0.0))
+        .expect("pre-admitted observer context terminalizes");
+}
+
+#[test]
+fn observer_cross_thread_reentry_gets_bounded_backpressure() {
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let pre_admitted: Arc<Mutex<Option<TrialCtx<'static>>>> = Arc::new(Mutex::new(None));
+    let child_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let observer_context = Arc::clone(&pre_admitted);
+    let observer_child = Arc::clone(&child_slot);
+    let observer_timed_out = Arc::clone(&timed_out);
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage_trait)
+            .sampler(Arc::new(ProbeSampler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .observer(Arc::new(move |event: &StudyEvent| {
+                if !matches!(
+                    event,
+                    StudyEvent::TrialStateChanged {
+                        to: TrialState::Complete,
+                        ..
+                    }
+                ) {
+                    return;
+                }
+                let Some(mut ctx) = observer_context.lock().expect("context lock").take() else {
+                    return;
+                };
+                let (done, result) = std::sync::mpsc::sync_channel(1);
+                let child = thread::spawn(move || {
+                    let outcome = ctx.report(0, &[0.0]).map_err(|error| error.to_string());
+                    let _ = done.send(outcome);
+                });
+                *observer_child.lock().expect("child slot lock") = Some(child);
+                match result.recv_timeout(GATE_TIMEOUT) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_))
+                    | Err(
+                        std::sync::mpsc::RecvTimeoutError::Timeout
+                        | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                    ) => {
+                        observer_timed_out.store(true, Ordering::SeqCst);
+                    }
+                }
+            }))
+            .worker(WorkerId::new(603))
+            .create(StudyConfig::new("observer-cross-thread-reentry"))
+            .expect("create observer-cross-thread study"),
+    ));
+
+    let context = owner
+        .ask()
+        .expect("ask pre-admitted observer context")
+        .expect("pre-admitted observer trial available");
+    *pre_admitted.lock().expect("context lock") = Some(context);
+    let context = owner
+        .ask()
+        .expect("ask observer finalizer context")
+        .expect("observer finalizer trial available");
+    owner
+        .tell(context, Outcome::from(1.0))
+        .expect("observer finalizer context terminalizes");
+    if let Some(child) = child_slot.lock().expect("child slot lock").take() {
+        child.join().expect("observer child thread");
+    }
+    assert!(
+        !timed_out.load(Ordering::SeqCst),
+        "observer child waited for the finalizer that was joining it"
+    );
+}
+
+#[test]
+fn state_free_terminal_after_drain_scan_is_recovered_before_release() {
+    let gate = RescanRaceGate::new();
+    let inner = Arc::new(MemStorage::new());
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+        Arc::clone(&inner),
+        Arc::clone(&gate),
+    ));
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage)
+            .sampler(Arc::new(RescanSampler {
+                gate: Arc::clone(&gate),
+            }))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .worker(WorkerId::new(604))
+            .parallelism(2)
+            .create(StudyConfig::new("state-free-rescan"))
+            .expect("create state-free rescan study"),
+    ));
+
+    let first = owner
+        .ask()
+        .expect("ask first rescan trial")
+        .expect("first rescan trial available");
+    let second = owner
+        .ask()
+        .expect("ask second rescan trial")
+        .expect("second rescan trial available");
+    gate.arm();
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.tell(first, Outcome::from(0.0));
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_callback();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell(second, Outcome::from(1.0));
+        let _ = second_done.send(result);
+    });
+    gate.wait_for_terminal();
+    gate.release_callback();
+
+    first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("first terminal result")
+        .expect("first terminal succeeds");
+    second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("second terminal result")
+        .expect("state-free terminal recovers its outbox");
+    first_thread.join().expect("first terminal thread");
+    second_thread.join().expect("second terminal thread");
+
+    assert_done(&inner, 2);
+}
+
+#[test]
+fn normal_tell_rescans_state_free_terminal_before_release() {
+    let gate = RescanRaceGate::new();
+    let inner = Arc::new(MemStorage::new());
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+        Arc::clone(&inner),
+        Arc::clone(&gate),
+    ));
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage)
+            .sampler(Arc::new(RescanSampler {
+                gate: Arc::clone(&gate),
+            }))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .worker(WorkerId::new(605))
+            .parallelism(2)
+            .create(StudyConfig::new("normal-tell-rescan"))
+            .expect("create normal-tell rescan study"),
+    ));
+
+    let first = owner
+        .ask()
+        .expect("ask first normal-tell trial")
+        .expect("first normal-tell trial available");
+    let second = owner
+        .ask()
+        .expect("ask second normal-tell trial")
+        .expect("second normal-tell trial available");
+    gate.arm_release_before_delegate();
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.tell(first, Outcome::from(0.0));
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_callback();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell(second, Outcome::from(1.0));
+        let _ = second_done.send(result);
+    });
+    gate.wait_for_terminal();
+    gate.release_callback();
+
+    second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("second normal-tell result")
+        .expect("state-free terminal succeeds after handoff");
+    first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("first normal-tell result")
+        .expect("normal terminal drains the requested rescan");
+    first_thread.join().expect("first normal-tell thread");
+    second_thread.join().expect("second normal-tell thread");
+
+    assert_done(&inner, 2);
+}
+
+#[test]
+fn finalize_owned_rescans_state_free_terminal_before_release() {
+    let gate = RescanRaceGate::new();
+    let inner = Arc::new(MemStorage::new());
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+        Arc::clone(&inner),
+        Arc::clone(&gate),
+    ));
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage)
+            .sampler(Arc::new(RescanSampler {
+                gate: Arc::clone(&gate),
+            }))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .worker(WorkerId::new(606))
+            .parallelism(2)
+            .create(StudyConfig::new("owned-finalize-rescan"))
+            .expect("create owned-finalize rescan study"),
+    ));
+
+    let first = owner
+        .ask()
+        .expect("ask first owned-finalize trial")
+        .expect("first owned-finalize trial available");
+    let token = first.handoff_token().expect("read handoff token");
+    drop(first);
+    let second = owner
+        .ask()
+        .expect("ask second owned-finalize trial")
+        .expect("second owned-finalize trial available");
+    gate.arm_release_before_delegate();
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.finalize_owned(token, TerminalOutcome::Complete(vec![0.0]));
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_callback();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell(second, Outcome::from(1.0));
+        let _ = second_done.send(result);
+    });
+    gate.wait_for_terminal();
+    gate.release_callback();
+
+    second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("second owned-finalize result")
+        .expect("state-free terminal succeeds after handoff");
+    first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("first owned-finalize result")
+        .expect("owned finalizer drains the requested rescan");
+    first_thread.join().expect("first owned-finalize thread");
+    second_thread.join().expect("second owned-finalize thread");
+
+    assert_done(&inner, 2);
+}
+
+#[test]
+fn tell_paused_rescans_state_free_terminal_before_release() {
+    let gate = RescanRaceGate::new();
+    let inner = Arc::new(MemStorage::new());
+    let storage: Arc<dyn Storage> = Arc::new(ScopedStorage::new_rescan(
+        Arc::clone(&inner),
+        Arc::clone(&gate),
+    ));
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage)
+            .sampler(Arc::new(RescanSampler {
+                gate: Arc::clone(&gate),
+            }))
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .worker(WorkerId::new(607))
+            .parallelism(2)
+            .create(StudyConfig::new("paused-rescan"))
+            .expect("create paused rescan study"),
+    ));
+
+    let first = owner
+        .ask()
+        .expect("ask first paused trial")
+        .expect("first paused trial available");
+    let first_id = first.meta().id;
+    let second = owner
+        .ask()
+        .expect("ask second paused trial")
+        .expect("second paused trial available");
+    gate.arm_pause_state();
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.tell_paused(first);
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_pause_state();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell(second, Outcome::from(1.0));
+        let _ = second_done.send(result);
+    });
+    second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("state-free terminal result")
+        .expect("state-free terminal commits while pause owns admission");
+    gate.release_pause_state();
+    gate.wait_for_callback();
+    gate.release_callback();
+
+    first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("first paused result")
+        .expect("pause drains the requested rescan");
+    first_thread.join().expect("first paused thread");
+    second_thread.join().expect("second terminal thread");
+
+    assert_done(&inner, 1);
+    assert_eq!(
+        inner.get_trial(first_id).expect("read paused trial").state,
+        TrialState::Paused,
+        "pause remains non-terminal while the concurrent terminal is recovered"
+    );
+}
+
+#[test]
+fn state_free_invalid_fork_falls_back_to_failed_retry() {
+    let gate = RescanRaceGate::new();
+    let storage = Arc::new(MemStorage::new());
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .sampler(Arc::new(RescanSampler {
+                gate: Arc::clone(&gate),
+            }))
+            .scheduler(Arc::new(InvalidForkOnSecondReport {
+                reports: AtomicUsize::new(0),
+            }))
+            .budget(Budget::trials(3))
+            .retry_policy(RetryPolicy::times(1))
+            .parallelism(2)
+            .worker(WorkerId::new(608))
+            .create(StudyConfig::new("state-free-invalid-fork"))
+            .expect("create state-free invalid-fork study"),
+    ));
+
+    let mut first = owner
+        .ask()
+        .expect("ask first invalid-fork trial")
+        .expect("first invalid-fork trial available");
+    let mut second = owner
+        .ask()
+        .expect("ask second invalid-fork trial")
+        .expect("second invalid-fork trial available");
+    let second_id = second.meta().id;
+    second
+        .suggest_f64("x", 0.0..=1.0, Scale::Linear)
+        .expect("second trial records a retryable parameter");
+    first
+        .report(0, &[0.0])
+        .expect("first report stays on the trial");
+    second
+        .report(0, &[0.0])
+        .expect("second report buffers the invalid fork");
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.tell(first, Outcome::from(0.0));
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_callback();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell_failed(second, "objective failed");
+        let _ = second_done.send(result);
+    });
+    let second_error = second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("state-free invalid-fork result")
+        .expect_err("the original invalid fork error remains visible");
+    assert!(second_error.to_string().contains("not a scalar"));
+
+    gate.release_callback();
+    first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("first finalizer result")
+        .expect("first finalizer drains the rescan");
+    first_thread.join().expect("first finalizer thread");
+    second_thread
+        .join()
+        .expect("state-free invalid-fork thread");
+
+    let view = owner.view().expect("read final state");
+    assert_eq!(
+        view.running().count(),
+        0,
+        "invalid fork cannot strand Running"
+    );
+    let failed = view
+        .all()
+        .find(|trial| trial.id == second_id)
+        .expect("read failed source");
+    assert_eq!(failed.state, TrialState::Failed);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("not a scalar"))
+    );
+    assert!(
+        !failed.params.is_empty(),
+        "failed source keeps its configuration"
+    );
+    let retry = view
+        .all()
+        .find(|trial| trial.state == TrialState::Waiting)
+        .expect("failed source retains its retry intent");
+    assert_eq!(owner.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+    assert_eq!(retry.params, failed.params);
+    assert_eq!(retry.params.get("x"), Some(&ParamValue::F64(0.0)));
+    assert_done(&storage, 2);
+}
+
+#[test]
+fn state_free_terminal_validation_falls_back_to_failed_retry() {
+    let gate = RescanRaceGate::new();
+    let storage = Arc::new(MemStorage::new());
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .sampler(Arc::new(RescanSampler {
+                gate: Arc::clone(&gate),
+            }))
+            .scheduler(Arc::new(NopScheduler::new()))
+            .budget(Budget::trials(3))
+            .retry_policy(RetryPolicy::times(1))
+            .parallelism(2)
+            .worker(WorkerId::new(609))
+            .create(StudyConfig::new("state-free-terminal-validation"))
+            .expect("create state-free terminal-validation study"),
+    ));
+
+    let first = owner
+        .ask()
+        .expect("ask first terminal-validation trial")
+        .expect("first terminal-validation trial available");
+    let mut second = owner
+        .ask()
+        .expect("ask second terminal-validation trial")
+        .expect("second terminal-validation trial available");
+    let second_id = second.meta().id;
+    second
+        .suggest_f64("x", 0.0..=1.0, Scale::Linear)
+        .expect("second trial records a retryable parameter");
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.tell(first, Outcome::from(0.0));
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_callback();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell(second, Outcome::new(vec![0.0, 1.0]));
+        let _ = second_done.send(result);
+    });
+    let second_error = second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("state-free terminal-validation result")
+        .expect_err("the original terminal validation error remains visible");
+    assert!(second_error.to_string().contains("terminal complete"));
+
+    gate.release_callback();
+    first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("first terminalizer result")
+        .expect("first terminalizer drains the rescan");
+    first_thread.join().expect("first terminalizer thread");
+    second_thread
+        .join()
+        .expect("state-free terminal-validation thread");
+
+    let view = owner.view().expect("read final terminal-validation state");
+    assert_eq!(
+        view.running().count(),
+        0,
+        "terminal validation cannot strand Running"
+    );
+    let failed = view
+        .all()
+        .find(|trial| trial.id == second_id)
+        .expect("read failed terminal-validation source");
+    assert_eq!(failed.state, TrialState::Failed);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("objective"))
+    );
+    assert!(
+        !failed.params.is_empty(),
+        "failed terminal-validation source keeps its configuration"
+    );
+    let retry = view
+        .all()
+        .find(|trial| trial.state == TrialState::Waiting)
+        .expect("terminal validation retains its retry intent");
+    assert_eq!(owner.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+    assert_eq!(retry.params, failed.params);
+    assert_eq!(retry.params.get("x"), Some(&ParamValue::F64(0.0)));
+    assert_done(&storage, 2);
+}
+
+#[test]
+fn current_finalizer_reentry_gets_bounded_backpressure() {
+    const CHILD_ENV: &str = "ATUNE_CURRENT_FINALIZER_REENTRY_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        run_current_finalizer_reentry_probe();
+        return;
+    }
+
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "current_finalizer_reentry_gets_bounded_backpressure",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .spawn()
+        .expect("spawn bounded reentry probe");
+    let deadline = Instant::now() + GATE_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll bounded reentry probe") {
+            assert!(status.success(), "bounded reentry probe failed: {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("same-thread finalizer reentry did not return before timeout");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn sequential_fresh_load_with_same_seams_carries_absent_baseline_poison() {
+    let storage = Arc::new(MemStorage::new());
+    let study = storage
+        .create_study(StudyConfig::new("fresh-load-poison"))
+        .expect("create study");
+    let probe = Arc::new(Probe::new(false, false));
+    let sampler = Arc::new(FailsOnceSampler::new());
+    let scheduler = Arc::new(ProbeScheduler::new(Arc::clone(&probe), None));
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let source = Study::builder()
+        .storage(storage_trait)
+        .sampler(Arc::clone(&sampler) as Arc<dyn Sampler>)
+        .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+        .worker(WorkerId::new(500))
+        .load(study)
+        .expect("load source handle");
+    let key = add_state_free_outbox(&storage, study);
+
+    assert!(matches!(
+        source.recover_finalizations(),
+        Err(Error::Sampler(message)) if message.contains("absent baseline")
+    ));
+    assert_eq!(
+        storage
+            .trial_lifecycle()
+            .expect("memory lifecycle capability")
+            .get_outbox(key)
+            .expect("read failed outbox")
+            .expect("failed outbox remains durable")
+            .phase,
+        OutboxPhase::Initial,
+        "a failed state callback must leave its phase for recovery"
+    );
+
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let fresh = Study::builder()
+        .storage(storage_trait)
+        .sampler(Arc::clone(&sampler) as Arc<dyn Sampler>)
+        .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+        .worker(WorkerId::new(502))
+        .share_queue_from(&source)
+        .share_finalization_runtime_from(&source)
+        .load(study);
+    assert!(
+        matches!(fresh, Err(Error::Conflict(message)) if message.contains("seam runtime is poisoned")),
+        "fresh load with reused seam Arcs must not bypass absent-baseline poison"
+    );
+}
+
+#[test]
+fn active_poison_preserves_primary_error_and_pending_outboxes() {
+    let gate = RescanRaceGate::new();
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
+    let sampler = Arc::new(FailsOnceSampler::with_pause_gate(Arc::clone(&gate)));
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(storage_trait)
+            .sampler(Arc::clone(&sampler) as Arc<dyn Sampler>)
+            .scheduler(Arc::new(ProbeScheduler::new(
+                Arc::new(Probe::new(false, false)),
+                None,
+            )))
+            .worker(WorkerId::new(508))
+            .parallelism(2)
+            .create(StudyConfig::new("active-poison"))
+            .expect("create active-poison study"),
+    ));
+
+    let first = owner
+        .ask()
+        .expect("ask poison trial")
+        .expect("poison trial available");
+    let second = owner
+        .ask()
+        .expect("ask concurrent terminal trial")
+        .expect("concurrent terminal trial available");
+    gate.arm_pause_state();
+
+    let (first_done, first_result) = std::sync::mpsc::sync_channel(1);
+    let first_owner = owner;
+    let first_thread = thread::spawn(move || {
+        let result = first_owner.tell(first, Outcome::from(0.0));
+        let _ = first_done.send(result);
+    });
+    gate.wait_for_pause_state();
+
+    let (second_done, second_result) = std::sync::mpsc::sync_channel(1);
+    let second_owner = owner;
+    let second_thread = thread::spawn(move || {
+        let result = second_owner.tell(second, Outcome::from(1.0));
+        let _ = second_done.send(result);
+    });
+    second_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("concurrent terminal result")
+        .expect("state-free terminal commits while poison is being prepared");
+    gate.release_pause_state();
+
+    let first_error = first_result
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("poison terminal result")
+        .expect_err("absent-baseline failure remains visible");
+    first_thread.join().expect("poison terminal thread");
+    second_thread.join().expect("concurrent terminal thread");
+    let message = first_error.to_string();
+    assert!(message.contains("primary error"));
+    assert!(message.contains("absent baseline"));
+    assert_eq!(
+        sampler.after_trials.load(Ordering::SeqCst),
+        0,
+        "poisoned active runtime never invokes another sampler callback"
+    );
+    let records = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability")
+        .list_outbox()
+        .expect("list pending outboxes");
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Initial),
+        "poison leaves durable callback work pending for a fresh seam runtime"
+    );
+}

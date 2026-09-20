@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import os
 import re
 import runpy
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +25,73 @@ RELEASE_WORKFLOW = ROOT / ".github/workflows/release-staging.yml"
 WHEEL_WORKFLOW = ROOT / ".github/workflows/wheels.yml"
 CONSUMER_TOOL = ROOT / ".github/release/stage_crate_consumers.py"
 CONSUMERS = runpy.run_path(CONSUMER_TOOL)
+
+WORKFLOW_FILES = tuple(sorted((ROOT / ".github/workflows").glob("*.yml")))
+SAME_REPOSITORY_PR = (
+    "github.event_name != 'pull_request' || "
+    "github.event.pull_request.head.repo.full_name == github.repository"
+)
+DISPATCH_ONLY_LIVE = "github.event_name == 'workflow_dispatch' && inputs.live_tier"
+RELEASE_OR_DEFAULT_DISPATCH = (
+    "github.event_name == 'release' || (github.event_name == 'workflow_dispatch' "
+    "&& inputs.deploy && github.ref == format('refs/heads/{0}', "
+    "github.event.repository.default_branch))"
+)
+
+EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
+    (
+        ["self-hosted", "Linux", "X64", "docker-build"],
+        "linux",
+        "x86_64",
+        "x86_64-unknown-linux-gnu",
+        "2_17",
+        "3.10.12",
+    ),
+    (
+        ["self-hosted", "Linux", "ARM64", "docker-build"],
+        "linux",
+        "aarch64",
+        "aarch64-unknown-linux-gnu",
+        "2_17",
+        "3.10.12",
+    ),
+    (
+        ["self-hosted", "macOS", "X64"],
+        "macos",
+        "x86_64",
+        "x86_64-apple-darwin",
+        "",
+        "3.10.12",
+    ),
+    (
+        ["self-hosted", "macOS", "ARM64"],
+        "macos",
+        "aarch64",
+        "aarch64-apple-darwin",
+        "",
+        "3.10.11",
+    ),
+    (
+        ["self-hosted", "Windows", "X64"],
+        "windows",
+        "x64",
+        "x86_64-pc-windows-msvc",
+        "",
+        "3.10.11",
+    ),
+]
+EXPECTED_STAGING_PREFLIGHT: list[tuple[Any, str, str]] = [
+    (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.92.0"),
+    (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.98.0"),
+    (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.92.0"),
+    (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.98.0"),
+    (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.92.0"),
+    (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.98.0"),
+    (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.92.0"),
+    (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.98.0"),
+    (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.92.0"),
+    (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.98.0"),
+]
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -102,6 +173,131 @@ def named_step(name: str) -> dict[str, Any]:
     return matches[0]
 
 
+def release_gate_step(name: str) -> dict[str, Any]:
+    """Return one uniquely named release-gate step."""
+
+    parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    matches = [
+        step
+        for step in parsed["jobs"]["release_gate"]["steps"]
+        if step.get("name") == name
+    ]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_runner_disk_reclaim_is_github_hosted_only() -> None:
+    reclaim = release_gate_step("Reclaim runner disk")
+    assert reclaim["if"] == "runner.environment == 'github-hosted'"
+    assert "sudo rm -rf" in reclaim["run"]
+
+
+def test_cli_example_preflight_uses_the_real_script_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = parsed["jobs"]["release_gate"]["steps"]
+    preflight = release_gate_step("CLI example runtime preflight")
+    assert preflight["timeout-minutes"] == 1
+    script = preflight["run"]
+    for required in (
+        "test -x /bin/sh",
+        "command -v awk",
+        "awk 'BEGIN {",
+        "./examples/cli/tune_a_script.in/thermostat.sh --kp=0.18 --ki=0.0064 2>&1",
+        "value != value",
+    ):
+        assert required in script
+    preflight_index = steps.index(preflight)
+    cargo_test_index = next(
+        index for index, step in enumerate(steps) if step.get("name") == "cargo test"
+    )
+    assert preflight_index < cargo_test_index
+
+    def run_preflight(path: str) -> subprocess.CompletedProcess[str]:
+        environment = os.environ.copy()
+        environment["PATH"] = path
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            cwd=ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    success = run_preflight(os.environ.get("PATH", ""))
+    assert success.returncode == 0, success.stdout + success.stderr
+    assert "thermostat_objective=" in success.stdout
+
+    missing_awk = tmp_path / "missing-awk"
+    missing_awk.mkdir()
+    missing = run_preflight(str(missing_awk))
+    assert missing.returncode != 0
+    assert "awk is unavailable on PATH" in missing.stderr
+
+    broken_awk = tmp_path / "broken-awk"
+    broken_awk.mkdir()
+    (broken_awk / "awk").symlink_to("/bin/false")
+    broken = run_preflight(str(broken_awk))
+    assert broken.returncode != 0
+    assert f"awk={broken_awk / 'awk'}" in broken.stdout
+    assert "awk expression failed" in broken.stderr
+
+
+@pytest.mark.parametrize("preflight", [False, True])
+def test_cli_example_machine_numbers_ignore_inherited_locale(
+    tmp_path: Path, preflight: bool
+) -> None:
+    real_awk = shutil.which("awk")
+    assert real_awk is not None, "the executable CLI example requires awk"
+    # Exercise the real script and workflow with an awk boundary that requires
+    # a portable machine-number locale. No host-specific locale installation
+    # is needed to detect missing normalization in either entry point.
+    awk = tmp_path / "awk"
+    awk.write_text(
+        "#!/bin/sh\n"
+        'if [ "${LC_ALL:-}" != C ]; then\n'
+        "  echo 'machine-number locale was not selected' >&2\n"
+        "  exit 91\n"
+        "fi\n"
+        f'exec {shlex.quote(real_awk)} "$@"\n',
+        encoding="utf-8",
+    )
+    awk.chmod(0o755)
+    environment = os.environ.copy()
+    environment.update(
+        PATH=f"{tmp_path}{os.pathsep}{environment.get('PATH', '')}",
+        LC_ALL="C.utf8",
+        POSIXLY_CORRECT="1",
+    )
+    if preflight:
+        command = [
+            "/bin/bash",
+            "-c",
+            release_gate_step("CLI example runtime preflight")["run"],
+        ]
+    else:
+        command = [
+            str(ROOT / "examples/cli/tune_a_script.in/thermostat.sh"),
+            "--kp=0.18",
+            "--ki=0.0064",
+        ]
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = "thermostat_objective=1.285804" if preflight else "1.285804"
+    assert result.stdout.strip().splitlines()[-1] == expected
+
+
 def test_live_test_pipelines_cannot_hide_a_cargo_failure() -> None:
     script = named_step("live tier — the real shared filesystem")["run"]
     assert "cargo test --locked -p atune_core --test journal_nfs" in script
@@ -168,6 +364,87 @@ def test_every_external_action_uses_an_immutable_commit() -> None:
                 assert re.fullmatch(
                     r"[0-9a-f]{40}", reference
                 ), f"{path}:{job_name}:{action} is not commit-pinned"
+
+
+def test_every_workflow_runner_selector_requires_self_hosted() -> None:
+    for path in WORKFLOW_FILES:
+        assert "pull_request_target" not in path.read_text(encoding="utf-8")
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in parsed["jobs"].items():
+            selector = job["runs-on"]
+            if selector == "${{ matrix.platform.runner }}":
+                runners = job["strategy"]["matrix"]["platform"]
+            elif selector == "${{ matrix.runner }}":
+                runners = job["strategy"]["matrix"]["include"]
+            else:
+                runners = None
+            if runners is not None:
+                assert runners
+                for platform in runners:
+                    assert isinstance(
+                        platform["runner"], list
+                    ), f"{path}:{job_name}:{platform} has a scalar matrix runner"
+                    assert (
+                        "self-hosted" in platform["runner"]
+                    ), f"{path}:{job_name}:{platform} can select a hosted runner"
+            else:
+                assert isinstance(selector, list), (
+                    f"{path}:{job_name} has a non-explicit runner selector: "
+                    f"{selector!r}"
+                )
+                assert (
+                    "self-hosted" in selector
+                ), f"{path}:{job_name} does not require self-hosted: {selector!r}"
+    live_selector = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"][
+        "live"
+    ]["runs-on"]
+    assert "self-hosted" in live_selector
+    assert "${{ inputs.live_runner }}" in live_selector
+
+
+def test_linux_wheel_builders_require_docker() -> None:
+    for path, job in (
+        (RELEASE_WORKFLOW, "wheel_stage"),
+        (WHEEL_WORKFLOW, "abi3-wheels"),
+    ):
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        platforms = parsed["jobs"][job]["strategy"]["matrix"]["platform"]
+        assert platforms
+        for platform in platforms:
+            assert isinstance(platform["runner"], list)
+            if platform["os"] == "linux":
+                assert "docker-build" in platform["runner"]
+            else:
+                assert "docker-build" not in platform["runner"]
+        steps = parsed["jobs"][job]["steps"]
+        docker_step = next(
+            step
+            for step in steps
+            if step.get("name") == "verify Docker for Linux manylinux builds"
+        )
+        assert docker_step["if"] == "matrix.platform.os == 'linux'"
+        script = docker_step["run"]
+        assert "timeout" in script
+        assert "docker info" in script
+
+def test_pull_request_jobs_require_same_repository_heads() -> None:
+    allowed_guards = {
+        SAME_REPOSITORY_PR,
+        "github.event_name != 'pull_request'",
+        DISPATCH_ONLY_LIVE,
+        RELEASE_OR_DEFAULT_DISPATCH,
+    }
+    for path in WORKFLOW_FILES:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        triggers = parsed.get("on", parsed.get(True, {}))
+        if not isinstance(triggers, dict) or "pull_request" not in triggers:
+            continue
+        for job_name, job in parsed["jobs"].items():
+            condition = " ".join(str(job.get("if", "")).split())
+            assert condition in allowed_guards, (
+                f"{path}:{job_name} has an unsafe or unbounded PR guard: "
+                f"{condition!r}"
+            )
 
 
 def test_staging_advisory_evidence_names_revision_and_policy_inputs() -> None:
@@ -258,7 +535,7 @@ def test_secret_scan_is_pinned_redacted_and_covers_full_history() -> None:
 
 
 def test_staging_and_release_wheel_matrices_match() -> None:
-    def platforms(path: Path, job: str) -> list[tuple[str, ...]]:
+    def platforms(path: Path, job: str) -> list[tuple[Any, ...]]:
         parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
         return [
             tuple(
@@ -268,50 +545,14 @@ def test_staging_and_release_wheel_matrices_match() -> None:
             for platform in parsed["jobs"][job]["strategy"]["matrix"]["platform"]
         ]
 
-    expected = [
-        (
-            "ubuntu-latest",
-            "linux",
-            "x86_64",
-            "x86_64-unknown-linux-gnu",
-            "2_17",
-            "3.10.12",
-        ),
-        (
-            "ubuntu-24.04-arm",
-            "linux",
-            "aarch64",
-            "aarch64-unknown-linux-gnu",
-            "2_17",
-            "3.10.12",
-        ),
-        (
-            "macos-15-intel",
-            "macos",
-            "x86_64",
-            "x86_64-apple-darwin",
-            "",
-            "3.10.12",
-        ),
-        (
-            "macos-14",
-            "macos",
-            "aarch64",
-            "aarch64-apple-darwin",
-            "",
-            "3.10.11",
-        ),
-        (
-            "windows-latest",
-            "windows",
-            "x64",
-            "x86_64-pc-windows-msvc",
-            "",
-            "3.10.11",
-        ),
-    ]
-    assert platforms(RELEASE_WORKFLOW, "wheel_stage") == expected
-    assert platforms(WHEEL_WORKFLOW, "abi3-wheels") == expected
+    assert platforms(RELEASE_WORKFLOW, "wheel_stage") == EXPECTED_WHEEL_PLATFORMS
+    assert platforms(WHEEL_WORKFLOW, "abi3-wheels") == EXPECTED_WHEEL_PLATFORMS
+
+    parsed = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    preflight = parsed["jobs"]["preflight"]["strategy"]["matrix"]["include"]
+    assert [
+        (row["runner"], row["os"], row["rust"]) for row in preflight
+    ] == EXPECTED_STAGING_PREFLIGHT
 
 
 def test_staging_paths_share_one_checkout_external_root() -> None:

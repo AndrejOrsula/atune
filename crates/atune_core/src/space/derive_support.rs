@@ -53,13 +53,11 @@ use crate::space::{Assignment, SpaceSchema};
 ///
 /// # Why `schema` is fallible
 ///
-/// It returns [`Result`] rather than a bare [`SpaceSchema`] because a schema is
-/// assembled from the fallible [`Distribution`](crate::space::Distribution) and
-/// [`SpaceSchema`] constructors, and a library path must not panic. A
-/// malformed support (`low > high`, a logarithmic range with a non-positive
-/// lower bound, …) surfaces as a clean `Err`, never an `unwrap`. This is the
-/// one shape adjustment from the design's sketch of the trait, taken for
-/// exactly that reason.
+/// It returns [`Result`] rather than a bare [`SpaceSchema`] because schema
+/// construction uses the fallible [`Distribution`](crate::space::Distribution) and
+/// [`SpaceSchema`] constructors. Malformed support (`low > high`, a logarithmic
+/// range with a non-positive lower bound, or a similar invalid constraint) returns
+/// a clean `Err` instead of panicking.
 ///
 /// # Errors
 ///

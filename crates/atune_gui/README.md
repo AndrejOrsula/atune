@@ -122,14 +122,21 @@ same-directory temporary file, `fsync`ed, atomically replaced, and followed by
 a directory `fsync` where supported. An incomplete reservation blocks later
 attempts.
 
-Browser capture explicitly selects ANGLE's full SwiftShader driver; Chrome 150
-headless created WebGL2 but produced only the CSS background with the
+The native pass also records four extra `edge_captures`: Slice and Growth over
+fixed running-only and policy-only studies. They are selected only by the
+harness, while the nine-route browser matrix remains the ordinary embedded demo.
+
+Browser capture requests ANGLE's full SwiftShader driver; an earlier Chrome 150
+headless run created WebGL2 but produced only the CSS background with the
 fallback-only `swiftshader-webgl` mode. Chromium requires an explicit unsafe
-SwiftShader opt-in for this software renderer; the harness therefore loads only
+SwiftShader opt-in for that software renderer; the harness therefore loads only
 the repository-built page from its literal loopback origin, disables proxying
 and background networking, and keeps Chrome's browser, renderer, GPU, and
-network sandboxes enabled. This is real WASM/WebGL2 runtime evidence on a
-software renderer, not hardware-GPU evidence.
+network sandboxes enabled. Requested flags do not establish the selected driver:
+the September 8 capture reported NVIDIA/ANGLE despite these flags, with no
+launcher override or diagnostic explaining the selection. Use the measured
+application-context identity in each manifest, not an assumed SwiftShader or
+hardware backend. This is WASM/WebGL2 runtime evidence, not WebGPU evidence.
 
 Native capture queries the selected Xvfb display and requires its server to be
 alive, owned by the harness, and free of startup errors before launching the
@@ -142,6 +149,15 @@ and trailing-data checks, all row filters, and `IEND`) and counts visible RGB
 after compositing transparency onto the fixed dark background; transparent
 metadata variation cannot satisfy the rendered-content check. The manifest
 re-decodes every PNG and reconciles its result with the capture record.
+
+Renderer identity is measured from the application context: native captures
+consume the version, renderer, and vendor diagnostics emitted by
+`egui_glow::Painter`, while browser captures query the same eframe-owned
+WebGL2 canvas with `getParameter` (using `WEBGL_debug_renderer_info` when
+available). The manifest records these values per capture and rejects a run
+with missing or changing identity; backend labels alone do not satisfy this
+check. `glxinfo` or another unrelated display probe is not application
+renderer evidence.
 
 The route slugs are `history`, `bands`, `parallel`, `importance`, `pareto`,
 `lineage`, `slice`, `growth`, and `findings`. Native capture accepts the

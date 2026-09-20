@@ -2607,6 +2607,49 @@ mod tests {
         assert_eq!(warm, cold, "gap-fill resets and re-lands exactly");
     }
 
+    /// The replay watermark is inclusive, so the largest possible trial number
+    /// cannot overflow. A late gap still rebuilds the prefix, while a duplicate
+    /// terminal update is consumed once because the view is keyed by number.
+    #[test]
+    fn replay_handles_max_number_gaps_duplicates_and_rebuilds() {
+        fn terminal(number: u64, objective: f64, value: f64) -> FrozenTrial {
+            let mut trial =
+                FrozenTrial::new(TrialId::new(number), TrialNumber::new(number), STUDY, 0);
+            trial.state = TrialState::Complete;
+            trial.values = Some(vec![objective]);
+            trial.params.insert("x", ParamValue::F64(value));
+            trial
+        }
+
+        let policy = SpacePolicy::new()
+            .insert("x", Open::linear(0.0..=100.0).up())
+            .unwrap();
+        let mut view = view(vec![Direction::Minimize]);
+        view.upsert(terminal(u64::MAX, 1.0, 50.0));
+        view.upsert(terminal(2, 2.0, 50.0));
+
+        let mut warm = GrowthReplay::new(&policy, view.directions());
+        warm.advance(&view);
+        assert_eq!(warm.watermark, Some(u64::MAX));
+        assert_eq!(warm.completed, 2);
+
+        // Trial 1 arrives below the inclusive watermark after 2 and MAX were
+        // already consumed: this is a genuine sparse-prefix rebuild.
+        view.upsert(terminal(1, 3.0, 50.0));
+        warm.advance(&view);
+        assert_eq!(warm.watermark, Some(u64::MAX));
+        assert_eq!(warm.completed, 3);
+
+        // Replacing an already-consumed terminal record must not count it twice.
+        view.upsert(terminal(2, 2.0, 50.0));
+        warm.advance(&view);
+        assert_eq!(warm.completed, 3);
+
+        let mut cold = GrowthReplay::new(&policy, view.directions());
+        cold.advance(&view);
+        assert_eq!(warm, cold, "a rebuilt warm replay equals a cold replay");
+    }
+
     #[test]
     fn the_no_growth_case_returns_the_input_schema_untouched() {
         // Interior optimum: nothing fires, and widen answers with the very
@@ -2889,8 +2932,9 @@ pub struct GrowthReplay {
     seen_names: BTreeSet<String>,
     /// Completed (Complete-state) trials consumed so far.
     completed: u64,
-    /// The highest finished trial number consumed, plus one — the
-    /// watermark. `None` before the first.
+    /// The highest finished trial number consumed — the inclusive
+    /// watermark. `None` before the first; keeping the maximum itself avoids
+    /// an otherwise unavoidable overflow for trial `u64::MAX`.
     watermark: Option<u64>,
     /// Exactly which finished numbers were consumed — what makes a gap
     /// *detectable*: a finished number below the watermark that is absent
@@ -2990,7 +3034,7 @@ impl GrowthReplay {
 
         if let Some(watermark) = self.watermark {
             let gap_filled = finished.iter().any(|trial| {
-                trial.number.get() < watermark && !self.consumed.contains(&trial.number.get())
+                trial.number.get() <= watermark && !self.consumed.contains(&trial.number.get())
             });
             if gap_filled {
                 let fresh = Self::new_from(self);
@@ -3041,7 +3085,10 @@ impl GrowthReplay {
     /// Folds one finished trial in and evaluates the decision point.
     fn consume(&mut self, trial: &FrozenTrial, view: &StudyView) {
         let number = trial.number.get();
-        self.watermark = Some(self.watermark.unwrap_or(0).max(number + 1));
+        self.watermark = Some(
+            self.watermark
+                .map_or(number, |watermark| watermark.max(number)),
+        );
         self.consumed.insert(number);
         for name in trial.params.iter().map(|(name, _)| name) {
             self.seen_names.insert(name.to_owned());

@@ -275,6 +275,17 @@ impl<'a> TrialCtx<'a> {
         self.run.fenced_mutate(mutation)
     }
 
+    /// Applies a canonical lifecycle mutation while the study-wide
+    /// finalization owner is held. The backend checks both the trial owner and
+    /// the finalization fence in one transaction.
+    pub(crate) fn fenced_mutate_owned(
+        &self,
+        finalization: crate::storage::FinalizationToken,
+        mutation: FencedMutation,
+    ) -> Result<()> {
+        self.run.fenced_mutate_owned(finalization, mutation)
+    }
+
     /// Prepares a replacement for one canonical trial side-resource.
     pub(crate) fn prepare_trial_state<T>(
         &self,
@@ -299,10 +310,10 @@ impl<'a> TrialCtx<'a> {
             step,
             values: values.to_vec(),
         })?;
+        let scheduler = self.run.scheduler;
         let decision = self
             .run
-            .scheduler
-            .on_report(&self.run.view, &self.meta, step, values)
+            .seam_call(|| scheduler.on_report(&self.run.view, &self.meta, step, values))
             .unwrap_or(Decision::Continue);
         self.apply_scheduler_decision(decision)
     }
@@ -1219,10 +1230,10 @@ impl<'a> TrialCtx<'a> {
         }
 
         // 5. Anything the relative space did not cover.
+        let sampler = self.run.sampler;
         let value = self
             .run
-            .sampler
-            .sample_independent(&self.run.view, &self.meta, name, dist)?;
+            .seam_call(|| sampler.sample_independent(&self.run.view, &self.meta, name, dist))?;
         if !dist.contains(&value) {
             return Err(Error::Sampler(format!(
                 "sampled {value:?} for `{name}`, which is outside {dist:?}"
@@ -1301,10 +1312,10 @@ impl<'a> TrialCtx<'a> {
         // A scheduler that cannot reach a decision does not stop the trial:
         // "the study loop treats an error as *no decision*, not as a trial
         // failure" (`Scheduler::on_report`).
+        let scheduler = self.run.scheduler;
         let decision = self
             .run
-            .scheduler
-            .on_report(&self.run.view, &self.meta, step, values)
+            .seam_call(|| scheduler.on_report(&self.run.view, &self.meta, step, values))
             .unwrap_or(Decision::Continue);
 
         self.apply_scheduler_decision(decision)

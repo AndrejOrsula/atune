@@ -1339,8 +1339,13 @@ mod tests {
 
         let mut old = lock(&path, 1, &clock, 10);
         stop_renewer(&mut old);
+        // Model a killed holder so this delayed-drop identity/fencing test does
+        // not depend on scheduler progress through a real-time grace window.
+        std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(1_011);
-        let successor = lock(&path, 2, &clock, 10);
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
+            .expect("zero grace makes stale hand-off deterministic");
 
         // The old lease is delayed until after stale-break/reacquire. Its
         // nonce-specific claim and non-recursive directory release must not
@@ -1360,8 +1365,24 @@ mod tests {
         let mut old = lock(&path, 1, &clock, 10);
         let observed = super::read_owner(&path).unwrap();
         stop_renewer(&mut old);
+        // Model a killed holder the way the `deterministic_c_late_old_writer`
+        // test below already does, and for the reason its comment gives. Left as it was -- heartbeat sidecar still on disk and
+        // a non-zero grace -- the successor's acquisition depends on scheduler
+        // progress through a real-time observation window, while the `lock`
+        // helper allows only a 50 ms acquire budget. That is not a budget a
+        // loaded runner honours. Observed failing in CI on 2026-09-06 with
+        // `journal lock ... is held by worker#1 ... since 2000 ms: timed out
+        // after 50 ms`, on a machine where 40 local repetitions and five full
+        // pinned-to-two-cores runs of this binary had not reproduced it.
+        //
+        // What this test is about is the identity/epoch recheck in
+        // `break_stale`, which the assertions below still make in full. Only
+        // the hand-off that sets them up stops depending on wall-clock timing.
+        std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(2_011);
-        let successor = lock(&path, 2, &clock, 10);
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
+            .expect("zero grace makes stale hand-off deterministic");
 
         // This is a stale breaker that retained an old observation and runs
         // after the successor has been published. The identity/epoch recheck

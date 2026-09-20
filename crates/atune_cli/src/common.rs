@@ -11,6 +11,7 @@ use atune::sampler::{Grid, Qmc, Random, Sampler, Tpe};
 use atune::space::{Distribution, ParamValue, SpacePolicy, SpaceSchema, dsl};
 use atune::storage::{JournalStorage, Storage};
 use atune::study::{Direction, StudyLoadOutcome, StudyLocator, StudyReader};
+use core::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -221,7 +222,10 @@ pub(crate) fn study_name(path: &Path, override_name: Option<&str>) -> String {
     )
 }
 
-/// Renders one sampled value as the exact text a shell or a report shows.
+/// Renders one sampled value as raw text for the shell protocol and renderers.
+/// Plain human-readable fields apply [`escape_plain_text`] at their output
+/// boundary; this helper intentionally does not, because `ask` and machine
+/// consumers require the original value text.
 ///
 /// A categorical renders as its **label** (looked up in `dist`), never its
 /// storage index — matching the subprocess executor's own rendering, so a value
@@ -240,6 +244,23 @@ pub(crate) fn render_value(dist: Option<&Distribution>, value: &ParamValue) -> S
             _ => format!("#{index}"),
         },
     }
+}
+
+/// Escapes a dynamic field before it is emitted as human-readable terminal
+/// text. Renderer-owned separators remain outside this helper, so a newline
+/// added by the caller stays structural while a newline in the field becomes
+/// a visible literal escape.
+pub(crate) fn escape_plain_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => {
+                let _ = write!(escaped, "\\u{{{:x}}}", u32::from(character));
+            }
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 /// The journal path a subcommand should use: the explicit `--study`, else the
@@ -435,6 +456,27 @@ pub(crate) fn canonical_storage_identity(study: &Path) -> CliResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_escape_matrix_keeps_structure_and_unicode() {
+        let controls = "\u{0}\u{1}\u{8}\u{9}\n\r\u{1b}\u{1f}\u{7f}\u{80}\u{9f}\u{2028}\u{2029}";
+        assert_eq!(
+            escape_plain_text(controls),
+            r"\u{0}\u{1}\u{8}\u{9}\u{a}\u{d}\u{1b}\u{1f}\u{7f}\u{80}\u{9f}\u{2028}\u{2029}"
+        );
+        assert_eq!(
+            escape_plain_text("\u{1b}]8;;https://example.invalid\u{7}label\u{1b}\\"),
+            r"\u{1b}]8;;https://example.invalid\u{7}label\u{1b}\"
+        );
+        assert_eq!(
+            escape_plain_text("ordinary λ/é \\backslash"),
+            "ordinary λ/é \\backslash"
+        );
+        assert_eq!(
+            format!("header\n{}\nfooter", escape_plain_text("row\nvalue")),
+            "header\nrow\\u{a}value\nfooter"
+        );
+    }
 
     #[test]
     fn a_bare_session_filename_syncs_the_current_directory() {

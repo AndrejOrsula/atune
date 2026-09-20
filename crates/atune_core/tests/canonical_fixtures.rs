@@ -15,18 +15,24 @@
 //! `Study` seams below.  They are deliberately copied before any writable
 //! consumer opens them; the source bytes are immutable test input.
 
+use atune_core::OperationId;
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::pareto::constraint::{
     CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
 };
-use atune_core::sampler::Grid;
-use atune_core::seed_protocol::{ReplicateFan, ReplicateResult, SeedProtocol};
-use atune_core::space::{Distribution, ParamValue, Scale, SpaceSchema};
-use atune_core::storage::{
-    Durability, JournalOptions, JournalStorage, SnapshotRequest, StateBlob, Storage,
+use atune_core::seed_protocol::{
+    FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, SeedProtocol, fan_scope,
 };
-use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
+use atune_core::space::{Distribution, ParamValue, SpaceSchema};
+use atune_core::storage::finalization::FinalizationAcquireRequest;
+use atune_core::storage::{
+    ClaimRequest, ClaimTarget, Durability, FencedMutation, FencedMutationRequest,
+    FinalizationIntent, JournalOptions, JournalStorage, OutboxAdvanceRequest, OutboxPhase,
+    ReservationOutcome, ReserveAndCreateRequest, SnapshotRequest, StateBlob, Storage,
+    TerminalOutcome, TerminalRequest,
+};
+use atune_core::study::{Direction, Study, StudyConfig, StudyReader};
 use atune_core::trial::TrialState;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -210,27 +216,111 @@ fn build_single(path: &Path) {
         .storage(Arc::clone(&storage) as Arc<dyn Storage>)
         .clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .worker(WorkerId::new(7))
-        .sampler(Arc::new(Grid::new(space).unwrap()))
-        .budget(Budget::trials(2))
         .create(config)
         .expect("create canonical single study");
-    study
-        .optimize(|ctx| {
-            let number = ctx.meta().number.get();
-            let _x = ctx.suggest_int("x", 0..=9, Scale::Linear)?;
-            let _y = ctx.suggest_int("y", 0..=9, Scale::Linear)?;
-            let constraints = if number == 0 { [1.0] } else { [-1.0] };
-            ctx.record_constraints(&constraints)?;
-            let replicate = f64::from(ctx.replicate_index().unwrap_or(0));
-            let value = if number == 0 {
-                -100.0 + replicate
-            } else {
-                replicate
-            };
-            Ok(value.into())
-        })
-        .expect("populate lifecycle-managed fixture trials");
     drop(study);
+
+    // Fixed public lifecycle operations pin the persisted observation, not a
+    // wall-clock-dependent renewal schedule. Runtime optimization and renewal
+    // have their own integration tests; ManualClock alone cannot freeze them.
+    let study = StudyId::new(0);
+    let lifecycle = storage.trial_lifecycle().expect("fixture lifecycle");
+    for number in 0..2 {
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+            .expect("reserve managed fixture trial")
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded fixture exhausted"),
+        };
+        let token = lifecycle
+            .claim(
+                ClaimRequest::new(
+                    ClaimTarget::Reservation(reservation),
+                    WorkerId::new(7),
+                    1_000_000,
+                )
+                .with_params(vec![
+                    ("x".to_owned(), x_dist.clone(), ParamValue::I64(0)),
+                    (
+                        "y".to_owned(),
+                        y_dist.clone(),
+                        ParamValue::I64(i64::try_from(number).unwrap()),
+                    ),
+                ]),
+            )
+            .expect("claim managed fixture trial");
+        assert_eq!(token.trial_id(), TrialId::new(number));
+        let constraints = vec![if number == 0 { 1.0 } else { -1.0 }];
+        lifecycle
+            .fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutConstraints {
+                    scope: constraint_scope(study, token.trial_id()),
+                    blob: constraint_blob(constraints.clone()),
+                    arity: 1,
+                },
+            ))
+            .expect("managed fixture constraints");
+        let base = if number == 0 { -100.0 } else { 0.0 };
+        let fan = ReplicateFan::from_tune(
+            (0..2)
+                .map(|replicate| {
+                    let mut result = ReplicateResult::new(
+                        replicate,
+                        protocol.tune_seed(0xCAFE_0001, number, replicate),
+                        vec![base + f64::from(replicate)],
+                    );
+                    result.constraints.clone_from(&constraints);
+                    result
+                })
+                .collect(),
+        );
+        lifecycle
+            .fenced_mutate(FencedMutationRequest::new(
+                token,
+                FencedMutation::PutState {
+                    scope: fan_scope(study, token.trial_id()),
+                    blob: StateBlob::encode(FAN_BLOB_KIND, FAN_BLOB_VERSION, &fan).unwrap(),
+                },
+            ))
+            .expect("managed fixture fan");
+        let owner = lifecycle
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .expect("fixture finalization owner");
+        let key = lifecycle
+            .terminal_with_intent_owned(
+                owner,
+                TerminalRequest::new(token, TerminalOutcome::Complete(vec![base + 0.5])),
+                FinalizationIntent::default(),
+            )
+            .expect("fixture terminal");
+        for phase in [
+            OutboxPhase::Initial,
+            OutboxPhase::Sampler,
+            OutboxPhase::Scheduler,
+            OutboxPhase::Resume,
+            OutboxPhase::Effects,
+        ] {
+            lifecycle
+                .advance_outbox_owned(
+                    owner,
+                    OutboxAdvanceRequest::new(key, phase),
+                    OperationId::NONE,
+                )
+                .expect("fixture outbox advance");
+        }
+        lifecycle
+            .release_finalization(owner)
+            .expect("release fixture owner");
+    }
+    assert!(
+        lifecycle
+            .list_outbox()
+            .unwrap()
+            .iter()
+            .all(|record| record.phase == OutboxPhase::Done)
+    );
 
     // Raw rows keep the persisted fixture small while exercising the frozen
     // Storage surface's accepted intermediate/objective shapes.  Rows 2..=41
@@ -505,36 +595,40 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
     }
 }
 
+fn assert_same_bytes(actual: &[u8], expected: &[u8], context: &str) {
+    if actual == expected {
+        return;
+    }
+    let first_difference = actual
+        .iter()
+        .zip(expected)
+        .position(|(left, right)| left != right)
+        .unwrap_or(actual.len().min(expected.len()));
+    let line = String::from_utf8_lossy(&actual[..first_difference])
+        .matches('\n')
+        .count();
+    panic!(
+        "{context}: first difference at {first_difference}, lengths {} and {}; line {}:\nactual: {:?}\nexpected: {:?}",
+        actual.len(),
+        expected.len(),
+        line + 1,
+        String::from_utf8_lossy(actual).lines().nth(line),
+        String::from_utf8_lossy(expected).lines().nth(line)
+    );
+}
+
 #[test]
 fn canonical_fixture_bytes_reproduce_from_public_writers() {
     let single = generated("single", build_single);
     let multi = generated("multi", build_multi);
     let single_again = generated("single-again", build_single);
     let multi_again = generated("multi-again", build_multi);
-    if single != single_again {
-        let first_difference = single
-            .iter()
-            .zip(&single_again)
-            .position(|(left, right)| left != right)
-            .unwrap_or(single.len().min(single_again.len()));
-        panic!(
-            "single fixture is not deterministic: first difference at {first_difference}, lengths {} and {}",
-            single.len(),
-            single_again.len()
-        );
-    }
-    if multi != multi_again {
-        let first_difference = multi
-            .iter()
-            .zip(&multi_again)
-            .position(|(left, right)| left != right)
-            .unwrap_or(multi.len().min(multi_again.len()));
-        panic!(
-            "multi fixture is not deterministic: first difference at {first_difference}, lengths {} and {}",
-            multi.len(),
-            multi_again.len()
-        );
-    }
+    assert_same_bytes(
+        &single,
+        &single_again,
+        "single fixture is not deterministic",
+    );
+    assert_same_bytes(&multi, &multi_again, "multi fixture is not deterministic");
 
     if std::env::var_os("ATUNE_BLESS_CANONICAL_FIXTURES").is_some() {
         std::fs::create_dir_all(fixture_dir()).expect("create canonical fixture directory");
@@ -544,15 +638,17 @@ fn canonical_fixture_bytes_reproduce_from_public_writers() {
         return;
     }
 
-    assert_eq!(
-        single,
-        std::fs::read(fixture_path("single.atj"))
-            .expect("single fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1")
+    assert_same_bytes(
+        &single,
+        &std::fs::read(fixture_path("single.atj"))
+            .expect("single fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1"),
+        "single fixture bytes changed",
     );
-    assert_eq!(
-        multi,
-        std::fs::read(fixture_path("multi.atj"))
-            .expect("multi fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1")
+    assert_same_bytes(
+        &multi,
+        &std::fs::read(fixture_path("multi.atj"))
+            .expect("multi fixture missing; regenerate with ATUNE_BLESS_CANONICAL_FIXTURES=1"),
+        "multi fixture bytes changed",
     );
 }
 
@@ -577,12 +673,4 @@ fn canonical_fixture_sources_are_not_mutated_by_reading() {
             "read-only hydration must not mutate the checked-in source"
         );
     }
-}
-
-// Keep the fan constructors in the fixture source's semantic vocabulary: the
-// imports are also compile-time proof that cross-surface consumers can decode
-// the exact public state shape used by the journals.
-#[allow(dead_code)]
-fn fan_shape_example() -> ReplicateFan {
-    ReplicateFan::from_tune(vec![ReplicateResult::new(0, 7, vec![1.0])])
 }

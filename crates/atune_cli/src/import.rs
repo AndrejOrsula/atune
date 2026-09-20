@@ -13,7 +13,7 @@ use std::io::BufReader;
 use atune::optuna_compat;
 
 use crate::cli::ImportArgs;
-use crate::common::{CliError, CliResult};
+use crate::common::{CliError, CliResult, escape_plain_text};
 
 /// Runs `atune import`.
 ///
@@ -46,8 +46,8 @@ pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
         if report.studies == 1 { "y" } else { "ies" },
         report.trials,
         if report.trials == 1 { "" } else { "s" },
-        args.input.display(),
-        args.storage,
+        escape_plain_text(&args.input.display().to_string()),
+        escape_plain_text(&args.storage),
     );
 
     let skipped = report.skipped_total();
@@ -57,7 +57,7 @@ pub(crate) fn import(args: &ImportArgs) -> CliResult<()> {
             if skipped == 1 { "y" } else { "ies" }
         );
         for note in report.skipped_notes() {
-            println!("  - {note}");
+            println!("  - {}", escape_plain_text(&note));
         }
     }
 

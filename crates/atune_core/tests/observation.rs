@@ -58,6 +58,26 @@ fn writer(path: &Path) -> JournalStorage {
         .expect("open journal")
 }
 
+#[test]
+fn observer_retains_absolute_source_and_fixed_sidecar_provenance() {
+    let dir = TempDir::new();
+    let path = dir.path();
+    let storage = Arc::new(writer(&path));
+    let id = storage
+        .create_study(StudyConfig::new("provenance"))
+        .unwrap();
+    let reader = StudyReader::new(storage, id).unwrap();
+    let paths = reader
+        .backing_paths()
+        .expect("Journal has known provenance");
+    assert!(paths.iter().all(|path| path.is_absolute()));
+    assert!(paths.contains(&path));
+    assert!(paths.contains(&dir.path.join("study.atj.lock")));
+    assert!(paths.contains(&dir.path.join("study.atj.snapshot")));
+    assert!(!dir.path.join("study.atj.lock").exists());
+    assert!(!dir.path.join("study.atj.snapshot").exists());
+}
+
 fn terminal_with_intent(
     path: &Path,
     intent: FinalizationIntent,

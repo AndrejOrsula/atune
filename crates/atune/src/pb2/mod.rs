@@ -84,7 +84,7 @@ pub mod kernel;
 pub use gp::TvGp;
 pub use kernel::{MAX_EPSILON, TvKernel, temporal_factor};
 
-use atune_core::error::Result;
+use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
 use atune_core::scheduler::{Decision, FanReportMode, Scheduler, SchedulerState};
 use atune_core::seed::{Stream, rng_from_seed, seed_for};
@@ -261,11 +261,11 @@ impl Pb2 {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidSpace`](atune_core::Error::InvalidSpace) if `interval` is
+    /// [`Error::InvalidSpace`] if `interval` is
     /// `0` — an interval of zero would gate every trial before it has run.
     pub fn new(interval: u64) -> Result<Self> {
         if interval == 0 {
-            return Err(atune_core::Error::InvalidSpace(
+            return Err(Error::InvalidSpace(
                 "a PB2 interval must be >= 1: an interval of 0 would rank every trial before it \
                  has trained"
                     .into(),
@@ -285,19 +285,30 @@ impl Pb2 {
         })
     }
 
-    /// Sets the **exploit** quantile — the worst `fraction` exploit (clamped to
-    /// `[0, 1]`; `0` disables exploiting).
+    /// Sets the **exploit** quantile — the worst `fraction` exploit (finite
+    /// values clamped to `[0, 1]`; `0` disables exploiting). A non-finite value
+    /// is retained and rejected when a report uses the scheduler.
     #[must_use]
     pub fn with_bottom_fraction(mut self, fraction: f64) -> Self {
-        self.bottom_fraction = fraction.clamp(0.0, 1.0);
+        self.bottom_fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            fraction
+        };
         self
     }
 
     /// Sets the **top** quantile — an exploit copies a random member of the best
-    /// `fraction` (clamped to `[0, 1]`; `0` disables exploiting).
+    /// `fraction` (finite values clamped to `[0, 1]`; `0` disables exploiting).
+    /// A non-finite value is retained and rejected when a report uses the
+    /// scheduler.
     #[must_use]
     pub fn with_top_fraction(mut self, fraction: f64) -> Self {
-        self.top_fraction = fraction.clamp(0.0, 1.0);
+        self.top_fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            fraction
+        };
         self
     }
 
@@ -327,7 +338,9 @@ impl Pb2 {
     }
 
     /// Sets a **fixed** UCB exploration weight `β`; the default (unset) uses PB2's
-    /// `β_t = √(c₁·ln(c₂·N))` schedule (larger `β` explores more).
+    /// `β_t = √(c₁·ln(c₂·N))` schedule (larger `β` explores more). The raw
+    /// value is retained by this infallible builder; it must be finite and
+    /// non-negative when a report uses the scheduler.
     #[must_use]
     pub const fn with_beta(mut self, beta: f64) -> Self {
         self.beta = Some(beta);
@@ -417,6 +430,47 @@ impl Pb2 {
     #[must_use]
     pub const fn variance_aware(&self) -> bool {
         self.variance_aware
+    }
+
+    /// Checks configuration at the fallible scheduler boundary.
+    ///
+    /// Finite fractions preserve the existing clamping behavior; non-finite
+    /// values are retained by the infallible builders and rejected before any
+    /// population or GP work. Candidate count retains the established
+    /// `1..=`[`MAX_CANDIDATES`] bound; refinement rounds are an intentional
+    /// caller-selected work count and are not capped here.
+    fn validate(&self) -> Result<()> {
+        if self.interval == 0 {
+            return Err(Error::InvalidSpace(
+                "a PB2 interval must be at least 1".into(),
+            ));
+        }
+        if !self.bottom_fraction.is_finite() || !(0.0..=1.0).contains(&self.bottom_fraction) {
+            return Err(Error::InvalidSpace(format!(
+                "PB2 bottom fraction must be finite and in [0, 1], got {}",
+                self.bottom_fraction
+            )));
+        }
+        if !self.top_fraction.is_finite() || !(0.0..=1.0).contains(&self.top_fraction) {
+            return Err(Error::InvalidSpace(format!(
+                "PB2 top fraction must be finite and in [0, 1], got {}",
+                self.top_fraction
+            )));
+        }
+        if let Some(beta) = self.beta
+            && (!beta.is_finite() || beta < 0.0)
+        {
+            return Err(Error::InvalidSpace(format!(
+                "PB2 beta must be finite and non-negative, got {beta}"
+            )));
+        }
+        if self.candidates == 0 || self.candidates > MAX_CANDIDATES {
+            return Err(Error::InvalidSpace(format!(
+                "PB2 candidate count must be in 1..={MAX_CANDIDATES}, got {}",
+                self.candidates
+            )));
+        }
+        Ok(())
     }
 
     /// The exploit-and-explore decision for `value` reported at `step` by
@@ -648,7 +702,9 @@ impl Scheduler for Pb2 {
     ///
     /// # Errors
     ///
-    /// Never — the decision is total.
+    /// [`Error::InvalidSpace`] if a
+    /// configuration knob is invalid or the selected objective is not present
+    /// in the study.
     fn on_report(
         &self,
         study: &StudyView,
@@ -656,6 +712,14 @@ impl Scheduler for Pb2 {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
+        self.validate()?;
+        if self.obj >= study.directions().len() {
+            return Err(Error::InvalidSpace(format!(
+                "PB2 objective index {} is outside the study's {} objective(s)",
+                self.obj,
+                study.directions().len()
+            )));
+        }
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };

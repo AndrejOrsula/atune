@@ -15,7 +15,6 @@
 //! parameters, a trials table, an optimization-history chart and a per-parameter
 //! scatter — the charts as inline SVG, so the file stands alone.
 use core::fmt::Write as _;
-use std::fs::File;
 use std::io::{BufWriter, Write as _};
 
 use atune::diagnose::Diagnosis;
@@ -45,15 +44,16 @@ pub(crate) fn report(args: &ReportArgs) -> CliResult<()> {
     let summary = StudySummary::from_reader(&study)?;
     let html = render_html(&summary);
 
-    // One writer, chosen by whether `--out` names a file; the stdout lock is
-    // `'static`, so both branches box into the same type.
-    let sink: Box<dyn std::io::Write> = match args.out.as_deref() {
-        Some(path) => Box::new(File::create(path)?),
-        None => Box::new(std::io::stdout().lock()),
-    };
-    let mut writer = BufWriter::new(sink);
-    writer.write_all(html.as_bytes())?;
-    writer.flush()?;
+    if let Some(path) = args.out.as_deref() {
+        let plan = atune::output::OutputPlan::new(study.backing_paths(), &[path])?;
+        let mut staged = plan.stage(path)?;
+        staged.file_mut().write_all(html.as_bytes())?;
+        staged.publish()?;
+    } else {
+        let mut writer = BufWriter::new(std::io::stdout().lock());
+        writer.write_all(html.as_bytes())?;
+        writer.flush()?;
+    }
     Ok(())
 }
 

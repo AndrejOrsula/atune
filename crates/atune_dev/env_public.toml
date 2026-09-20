@@ -42,8 +42,14 @@ internal = [
     "ATUNE_CONC_PATH",
     "ATUNE_CONC_ROLE",
     "ATUNE_CONC_WORKER",
+    "ATUNE_DEV_CHECK_API_LINKS_CHILD_MODE",
+    "ATUNE_EXEC_ENV_PROBE",
+    "ATUNE_EXEC_STALE_PARENT_GROUP_PROBE",
+    # Retired marker: process-group regression tests still inject the old name
+    # to prove ordinary runs ignore ambient opt-in state.
     "ATUNE_EXEC_PARENT_GROUP",
     "ATUNE_EXEC_RESOURCE_PROBE",
+    "ATUNE_GUI_VISUAL_FIXTURE",
     "EFRAME_SCREENSHOT_TO",
     "ATUNE_JOURNAL_KILL9_GRACE",
     "ATUNE_JOURNAL_KILL9_MARKER",
@@ -68,6 +74,8 @@ internal = [
     "ATUNE_HANDOFF_TOKEN_FAIL",
     "ATUNE_SESSION_WRITE_FAIL",
     "CARGO",
+    "CARGO_NET_OFFLINE",
+    "CARGO_TARGET_DIR",
     "CHILD_CONC_DIR",
     "CHILD_ECHO_ENV",
     "CHILD_EXIT",
@@ -75,6 +83,7 @@ internal = [
     "CHILD_SLEEP_MS",
     "CHILD_STDERR",
     "CHILD_STDOUT",
+    "KEEP_ME",
     "PYTHON",
     "RUSTC",
     "SHELL",
@@ -107,6 +116,16 @@ reason = """
 `read_env` receives each key through `names.map(read_env)`; `names` is the fixed \
 array of the five public handshake constants immediately above the call, all of \
 which the scan already classifies by their declarations."""
+
+# The finalization-overlap child probe passes its fixed environment name through a
+# local constant, so the scanner cannot resolve this read statically. It is an
+# internal test-harness switch, not a published process contract.
+[[opaque]]
+path = "crates/atune_core/tests/finalization_overlap.rs"
+reason = """
+The child-process re-entry probe passes its fixed `ATUNE_CURRENT_FINALIZER_REENTRY_CHILD`
+name through a local constant, so the environment scanner cannot resolve the read
+statically. This is an internal test-harness switch, not a published process contract."""
 
 # The published surface. Page order is this file's order.
 #

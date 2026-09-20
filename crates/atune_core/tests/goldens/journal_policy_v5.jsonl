@@ -4,9 +4,11 @@
 {"record":"op","seq":3,"worker":0,"at_millis":1000000,"op":{"kind":"put-state","scope":{"Named":[0,"atune.space_policy.width"]},"blob":{"kind":"atune.space_policy","version":1,"data":{"factor":2.0,"limit":{"high":null,"low":null},"max_expansions":8,"seed":{"Int":{"high":512,"log":true,"low":128,"step":1}},"sides":"Both"}}}}
 {"record":"op","seq":4,"worker":0,"at_millis":1000010,"op":{"kind":"lifecycle-reserve","study":0,"trial":0,"number":0,"managed":true}}
 {"record":"op","seq":5,"worker":0,"at_millis":1000010,"op":{"kind":"lifecycle-claim","trial":0,"from":"Waiting","worker":0,"heartbeat_millis":1000010,"epoch":1,"heartbeat_seq":1,"params":[{"name":"lr","dist":{"Float":{"low":0.00001,"high":0.01,"log":true,"step":null}},"value":{"F64":0.000036641366160700356}},{"name":"width","dist":{"Int":{"low":128,"high":512,"log":true,"step":1}},"value":{"I64":495}}]}}
-{"record":"op","seq":6,"worker":0,"at_millis":1000010,"op":{"kind":"lifecycle-terminal","trial":0,"worker":0,"epoch":1,"outcome":{"kind":"complete","values":[0.25]},"intent":{"sampler_state":null,"scheduler_state":null,"effects":[]}}}
-{"record":"op","seq":7,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Initial"}}
-{"record":"op","seq":8,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Sampler"}}
-{"record":"op","seq":9,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Scheduler"}}
-{"record":"op","seq":10,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Resume"}}
-{"record":"op","seq":11,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Effects"}}
+{"record":"op","seq":6,"worker":0,"at_millis":1000010,"op":{"kind":"put-state","scope":{"Named":[0,"atune.finalization"]},"blob":{"kind":"atune.finalization","version":1,"data":{"fence":1,"heartbeat_seq":0,"held":true}}}}
+{"record":"op","seq":7,"worker":0,"at_millis":1000010,"op":{"kind":"lifecycle-terminal","trial":0,"worker":0,"epoch":1,"outcome":{"kind":"complete","values":[0.25]},"intent":{"sampler_state":null,"scheduler_state":null,"effects":[]}}}
+{"record":"op","seq":8,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Initial"}}
+{"record":"op","seq":9,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Sampler"}}
+{"record":"op","seq":10,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Scheduler"}}
+{"record":"op","seq":11,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Resume"}}
+{"record":"op","seq":12,"worker":0,"at_millis":1000010,"op":{"kind":"outbox-advance","key":{"trial":0,"worker":0,"epoch":1},"phase":"Effects"}}
+{"record":"op","seq":13,"worker":0,"at_millis":1000010,"op":{"kind":"put-state","scope":{"Named":[0,"atune.finalization"]},"blob":{"kind":"atune.finalization","version":1,"data":{"fence":1,"heartbeat_seq":0,"held":false}}}}

@@ -23,9 +23,10 @@ use crate::seed_protocol::{
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
 use crate::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
-    FinalizationIntent, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxEffectIntent,
-    OutboxPhase, RenewRequest, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope,
-    StateBlob, Storage, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    FinalizationAcquireRequest, FinalizationIntent, LeaseObservation, MemStorage,
+    OutboxAdvanceRequest, OutboxEffectIntent, OutboxPhase, RenewRequest, ReplacementSpec,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
+    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use crate::study::{Budget, Direction, RetryPolicy, Study, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialDelta, TrialMeta, TrialRecord, TrialState, TrialTemplate};
@@ -1729,6 +1730,31 @@ macro_rules! lifecycle_proxy {
                 TrialLifecycleStorage::observe(&self.inner, trial)
             }
 
+            fn observe_finalization(
+                &self,
+                study: StudyId,
+            ) -> Result<crate::storage::FinalizationObservation> {
+                TrialLifecycleStorage::observe_finalization(&self.inner, study)
+            }
+
+            fn acquire_finalization(
+                &self,
+                request: crate::storage::FinalizationAcquireRequest,
+            ) -> Result<crate::storage::FinalizationToken> {
+                TrialLifecycleStorage::acquire_finalization(&self.inner, request)
+            }
+
+            fn renew_finalization(
+                &self,
+                token: crate::storage::FinalizationToken,
+            ) -> Result<crate::storage::FinalizationObservation> {
+                TrialLifecycleStorage::renew_finalization(&self.inner, token)
+            }
+
+            fn release_finalization(&self, token: crate::storage::FinalizationToken) -> Result<()> {
+                TrialLifecycleStorage::release_finalization(&self.inner, token)
+            }
+
             fn claim(&self, $claim_request: ClaimRequest) -> Result<TrialOwnerToken> {
                 let $claim_self = self;
                 $claim_body
@@ -1758,11 +1784,42 @@ macro_rules! lifecycle_proxy {
                 TrialLifecycleStorage::terminal_with_intent(&self.inner, request, intent)
             }
 
+            fn terminal_with_intent_owned(
+                &self,
+                owner: crate::storage::FinalizationToken,
+                request: TerminalRequest,
+                intent: crate::storage::FinalizationIntent,
+            ) -> Result<crate::storage::OutboxKey> {
+                TrialLifecycleStorage::terminal_with_intent_owned(
+                    &self.inner,
+                    owner,
+                    request,
+                    intent,
+                )
+            }
+
             fn advance_outbox(
                 &self,
                 request: crate::storage::OutboxAdvanceRequest,
             ) -> Result<crate::storage::OutboxPhase> {
                 TrialLifecycleStorage::advance_outbox(&self.inner, request)
+            }
+
+            fn mutate_owned(
+                &self,
+                owner: crate::storage::FinalizationToken,
+                request: FencedMutationRequest,
+            ) -> Result<()> {
+                TrialLifecycleStorage::mutate_owned(&self.inner, owner, request)
+            }
+
+            fn advance_outbox_owned(
+                &self,
+                owner: crate::storage::FinalizationToken,
+                request: crate::storage::OutboxAdvanceRequest,
+                operation: crate::OperationId,
+            ) -> Result<crate::storage::OutboxPhase> {
+                TrialLifecycleStorage::advance_outbox_owned(&self.inner, owner, request, operation)
             }
 
             fn get_outbox(
@@ -2714,7 +2771,10 @@ fn a_fork_mutation_of_a_shape_parameter_is_refused() {
 
 #[test]
 fn sampler_state_failure_terminalizes_and_keeps_the_full_retry_configuration() {
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
     let study = Study::builder()
+        .storage(storage_trait)
         .sampler(Arc::new(StateFailsOnceSampler::new()))
         .budget(Budget::trials(2))
         .retry_policy(RetryPolicy::times(1))
@@ -2742,20 +2802,47 @@ fn sampler_state_failure_terminalizes_and_keeps_the_full_retry_configuration() {
         "state capture cannot strand Running"
     );
     let failed = view.failed().next().expect("source trial is failed");
+    let failed_params = failed.params.clone();
+    let pending = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability")
+        .list_outbox()
+        .expect("list pending finalizations");
+    assert_eq!(pending.len(), 1, "failed source retains one retry outbox");
+    assert_eq!(pending[0].phase, OutboxPhase::Initial);
+    assert!(
+        matches!(
+            study.recover_finalizations(),
+            Err(Error::Conflict(message)) if message.contains("seam runtime is poisoned")
+        ),
+        "the poisoned runtime cannot retry callbacks"
+    );
+
+    let fresh = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .sampler(Arc::new(Random::new()))
+        .scheduler(Arc::new(NopScheduler::new()))
+        .worker(WorkerId::new(701))
+        .load(study.id())
+        .expect("fresh seams recover the retained retry outbox");
+    let view = fresh.view().unwrap();
     let retry = view
         .all()
         .find(|trial| trial.state == TrialState::Waiting)
-        .expect("the durable retry effect created a replacement");
-    assert_eq!(study.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+        .expect("the fresh runtime applies the retained retry effect");
+    assert_eq!(fresh.retry_record(retry.id).unwrap().unwrap().attempt, 1);
     assert_eq!(
-        retry.params, failed.params,
+        retry.params, failed_params,
         "retry retained the complete configuration"
     );
 }
 
 #[test]
 fn scheduler_pause_state_failure_terminalizes_and_keeps_the_retry_intent() {
+    let storage = Arc::new(MemStorage::new());
+    let storage_trait: Arc<dyn Storage> = Arc::clone(&storage) as Arc<dyn Storage>;
     let study = Study::builder()
+        .storage(storage_trait)
         .scheduler(Arc::new(StateFailsOncePauseScheduler::new()))
         .budget(Budget::trials(2))
         .retry_policy(RetryPolicy::times(1))
@@ -2786,13 +2873,41 @@ fn scheduler_pause_state_failure_terminalizes_and_keeps_the_retry_intent() {
         "pause-state failure cannot strand Running"
     );
     let failed = view.failed().next().expect("paused source is failed");
+    let failed_params = failed.params.clone();
+    let pending = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability")
+        .list_outbox()
+        .expect("list pending finalizations");
+    assert_eq!(
+        pending.len(),
+        1,
+        "failed paused source retains one retry outbox"
+    );
+    assert_eq!(pending[0].phase, OutboxPhase::Initial);
+    assert!(
+        matches!(
+            study.recover_finalizations(),
+            Err(Error::Conflict(message)) if message.contains("seam runtime is poisoned")
+        ),
+        "the poisoned runtime cannot retry callbacks"
+    );
+
+    let fresh = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .sampler(Arc::new(Random::new()))
+        .scheduler(Arc::new(NopScheduler::new()))
+        .worker(WorkerId::new(702))
+        .load(study.id())
+        .expect("fresh seams recover the retained pause retry outbox");
+    let view = fresh.view().unwrap();
     let retry = view
         .all()
         .find(|trial| trial.state == TrialState::Waiting)
-        .expect("the pause fallback retained its retry effect");
-    assert_eq!(study.retry_record(retry.id).unwrap().unwrap().attempt, 1);
+        .expect("the fresh runtime applies the retained pause retry effect");
+    assert_eq!(fresh.retry_record(retry.id).unwrap().unwrap().attempt, 1);
     assert_eq!(
-        retry.params, failed.params,
+        retry.params, failed_params,
         "pause retry retained the full configuration"
     );
 }
@@ -2823,6 +2938,9 @@ fn durable_resume_replay_acknowledges_a_terminal_race_but_direct_resume_does_not
     // Move the durable source outbox through validation while the target is
     // still paused. The target is then terminalized before effect application,
     // reproducing the replay race without timing dependence.
+    let finalization = lifecycle
+        .acquire_finalization(FinalizationAcquireRequest::new(study.id()))
+        .unwrap();
     for phase in [
         OutboxPhase::Initial,
         OutboxPhase::Sampler,
@@ -2830,9 +2948,14 @@ fn durable_resume_replay_acknowledges_a_terminal_race_but_direct_resume_does_not
         OutboxPhase::Resume,
     ] {
         lifecycle
-            .advance_outbox(OutboxAdvanceRequest::new(key, phase))
+            .advance_outbox_owned(
+                finalization,
+                OutboxAdvanceRequest::new(key, phase),
+                crate::OperationId::NONE,
+            )
             .unwrap();
     }
+    lifecycle.release_finalization(finalization).unwrap();
     let target_token = lifecycle
         .claim(ClaimRequest::new(
             ClaimTarget::Paused(target_id),

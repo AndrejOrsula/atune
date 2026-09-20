@@ -52,7 +52,7 @@ jobs:
     # larger budget. Running this too would spend a second build to re-assert what
     # every push already asserts.
     if: github.event.schedule != '17 3 * * 0'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours and this is a nightly
     # schedule: a hung job holds a runner and reports nothing until then, and on a
     # schedule nobody is watching for it. Generous against the observed cost — the
@@ -104,7 +104,7 @@ jobs:
     # `BUDGET=20 REPEATS=2`, and the weekly cron's `page` job drives the same
     # script at the publishing budget.
     if: github.event.schedule != '17 3 * * 0'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     # `cargo install kurobako --locked` from source is the long pole; 90 minutes
     # bounds it and the smoke suite together. Same reason as `regression`'s.
     timeout-minutes: 90
@@ -139,17 +139,31 @@ jobs:
         id: install
         continue-on-error: true
         run: |
+          set -euo pipefail
           echo "Attempting to install kurobako (Optuna's benchmark harness)."
           # Pinned recipe for candidate refreshes: kurobako's scheduling, seeding
           # and problem definitions are part of the measurement, so an unpinned
           # harness is a different experiment. The committed legacy summary does
           # not record its native harness version.
-          if cargo install kurobako --version 0.2.10 --locked; then
+          kurobako_root="$RUNNER_TEMP/atune-kurobako"
+          if cargo install kurobako --version 0.2.10 --locked --root "$kurobako_root"; then
+            # GITHUB_PATH takes effect in subsequent steps. Keep this task-local
+            # path ahead of any stale ambient cargo installation on the runner.
+            printf '%s\n' "$kurobako_root/bin" >> "${GITHUB_PATH:?}"
             echo "installed=true" >> "$GITHUB_OUTPUT"
           else
             echo "installed=false" >> "$GITHUB_OUTPUT"
             echo "::warning::kurobako failed to install; skipping the live benchmark. The in-repo regression job is the authoritative gate."
           fi
+
+      - name: verify kurobako installation
+        if: steps.install.outputs.installed == 'true'
+        run: |
+          set -euo pipefail
+          kurobako_root="$RUNNER_TEMP/atune-kurobako"
+          test -x "$kurobako_root/bin/kurobako"
+          test "$(command -v kurobako)" = "$kurobako_root/bin/kurobako"
+          test "$(kurobako --version)" = "kurobako 0.2.10"
 
       # The Optuna reference arm is the most drift-prone thing in the suite: the
       # bridge neutralizes a *private* Optuna method whose signature already
@@ -234,7 +248,7 @@ jobs:
     # Only the weekly schedule and manual dispatch. The nightly cron above is the
     # protocol check; this is the measurement.
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * 0'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     # The suite is 2840 studies at the publishing budget, and 330 minutes is an
     # estimate rather than a measurement — the only local run of this pipeline was
     # 180 studies. On expiry the job is **cancelled**, not failed, so the two
@@ -267,7 +281,22 @@ jobs:
       # regenerated without the harness it records would be a false provenance
       # line on a published page.
       - name: install kurobako
-        run: cargo install kurobako --version 0.2.10 --locked
+        id: install
+        run: |
+          set -euo pipefail
+          kurobako_root="$RUNNER_TEMP/atune-kurobako"
+          cargo install kurobako --version 0.2.10 --locked --root "$kurobako_root"
+          # GITHUB_PATH takes effect in subsequent steps. Keep this task-local
+          # path ahead of any stale ambient cargo installation on the runner.
+          printf '%s\n' "$kurobako_root/bin" >> "${GITHUB_PATH:?}"
+
+      - name: verify kurobako installation
+        run: |
+          set -euo pipefail
+          kurobako_root="$RUNNER_TEMP/atune-kurobako"
+          test -x "$kurobako_root/bin/kurobako"
+          test "$(command -v kurobako)" = "$kurobako_root/bin/kurobako"
+          test "$(kurobako --version)" = "kurobako 0.2.10"
 
       # The Optuna reference arm is part of the published comparison, so its
       # absence changes what the page says. Also not best-effort: a suite run

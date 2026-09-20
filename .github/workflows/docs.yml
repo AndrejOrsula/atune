@@ -14,9 +14,9 @@ name: Documentation
 # every API link resolves to a page that exists. Generated-page drift is
 # repeated here deliberately — see its step.
 #
-# The one thing the author still has to do by hand: point the repository's Pages
-# setting at the `gh-pages` branch. `mike` creates and pushes that branch, but it
-# cannot turn Pages on.
+# Pages must use workflow publishing. `mike` keeps the version history on
+# `gh-pages`; explicit Pages actions deliver the full immutable tree. A
+# GITHUB_TOKEN push alone cannot trigger a branch Pages build.
 
 on:
   push:
@@ -30,14 +30,22 @@ on:
     inputs:
       deploy:
         description: >-
-          Deploy the built site, not only build it. Republishes `dev` from `main`; it cannot republish a release version, because the artefacts come from this run and would carry `main`'s content under a release number — a cancelled *release* deploy is recovered with "Re-run jobs" on that run, which keeps the release payload and so the right provenance. The reason either is needed: the deploy concurrency group holds one running job and one pending one, and a third arrival cancels the pending one, so a release queued behind two pushes to `main` is *cancelled* rather than failed — and a cancelled run notifies nobody. Before this input the only way to republish at all was to push a commit.
+          Publish the built documentation publicly, even from a private repository.
+          Republishes `dev` from the repository's default branch;
+          it cannot republish a release version, because the artefacts come from
+          this run and would carry development content under a release number — a
+          cancelled *release* deploy is recovered with "Re-run jobs" on that run,
+          which keeps the release payload and so the right provenance. The reason
+          either is needed: the deploy concurrency group holds one running job and
+          one pending one, and a third arrival cancels the pending one. A cancelled
+          release must be rerun with its original release payload.
         type: boolean
         default: false
 
 # Cancel superseded *pull-request* runs; never cancel a run that can reach the
 # deploy. Job-level concurrency serialises `deploy` across runs but does not
 # exempt it from workflow-level cancellation of its own run — so with a blanket
-# `cancel-in-progress: true`, a second push to `main` could kill the first
+# `cancel-in-progress: true`, a second dispatch could kill the first
 # mid-`mike deploy --push`, or between that push and `mike set-default --push`,
 # leaving `gh-pages` with a new version and a stale root redirect. The next
 # deploy repairs it, but the invariant the deploy job
@@ -65,7 +73,8 @@ jobs:
   # is caught before it can be deployed.
   # ---------------------------------------------------------------------------
   build:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
@@ -210,10 +219,49 @@ jobs:
           set -euxo pipefail
           maturin build --release --locked -m crates/atune_py/Cargo.toml --out dist
           uv pip install --reinstall --no-deps dist/*.whl
-          python -c "import atune, atune.samplers, atune.schedulers; print(atune.__file__)"
+          wheel_python="$VIRTUAL_ENV/bin/python"
+          runner_python="$(python -c 'import sys; print(sys.executable)')"
+          runner_prefix="$(python -c 'import sys; print(sys.prefix)')"
+          base_python="$(python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          # Keep the venv's lexical executable path. Its symlink points at the
+          # base interpreter, but resolving that symlink would make isolated
+          # child processes miss the wheel installed in this venv.
+          test "$runner_python" = "$wheel_python"
+          test "$runner_prefix" = "$VIRTUAL_ENV"
+          # Negative control: the dereferenced base interpreter is not this
+          # venv and must never be passed to the installed-wheel tests.
+          test "$base_python" != "$wheel_python"
+          base_prefix="$(PYTHONPATH="" "$base_python" -c 'import sys; print(sys.prefix)')"
+          test "$base_prefix" != "$VIRTUAL_ENV"
+          PYTHONPATH="" python - <<'PY'
+          from pathlib import Path
+
+          import atune
+          import atune.samplers
+          import atune.schedulers
+
+          package = Path(atune.__file__).resolve()
+          source_package = (
+              Path.cwd().resolve() / "crates" / "atune_py" / "python" / "atune"
+          )
+          if package == source_package or source_package in package.parents:
+              raise SystemExit(f"atune resolved from the source tree: {package}")
+          print(package)
+          PY
+
+      # The ownership and canonical-analysis regressions run against the wheel
+      # installed above, not the source checkout. Keep the pytest process and
+      # every child subprocess on this job's one interpreter; the tests also
+      # fail on source-tree imports.
+      - name: installed-wheel Python regressions
+        run: |
+          set -euxo pipefail
+          wheel_python="$VIRTUAL_ENV/bin/python"
+          PYTHONPATH="" ATUNE_TEST_PYTHON="$wheel_python" python -m pytest \
+            crates/atune_py/tests/test_installed_wheel.py crates/atune_py/tests/test_canonical_analysis.py -q
 
       - name: every Python example runs
-        run: pytest examples/python -q
+        run: python -m pytest examples/python -q
 
       # The resolver's and the assembly hook's own tests. Ungated until now
       # — they existed and ran only when someone executed them by hand.
@@ -411,26 +459,47 @@ jobs:
       #
       # Both exclusions and the exit codes were measured against **lychee 0.24.2**
       # run directly over a fully assembled `site/`: 3703 links, 0 errors
-      # with these arguments, 53 without. The action is a wrapper around that
-      # binary, so what is unverified here is the wrapper, not the check.
-      #
-      # The *binary* is pinned, not only the action. A floating major action tag
-      # and `lycheeVersion` is one of its inputs, so the checker this gate runs was
-      # whatever that tag's current default happened to be — while the comment
-      # above says the exclusions and the exit codes were measured against 0.24.2.
-      # A link checker's exit codes and its notion of "offline" are exactly the
-      # kind of thing a minor release changes.
+      # with these arguments, 53 without. The GNU release asset used by the
+      # action cannot start on some self-hosted runners' older glibc, so install the
+      # same release's official static musl asset instead. The URL and archive
+      # digest are fixed here; no version selector or third-party installer is
+      # involved.
+      - name: install checksum-pinned Lychee
+        timeout-minutes: 5
+        env:
+          LYCHEE_URL: https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-musl.tar.gz
+          LYCHEE_SHA256: 73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:-}"
+          test -d "$RUNNER_TEMP"
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/lychee.XXXXXXXX")"
+          case "$tool_dir" in
+            "$RUNNER_TEMP"/*) ;;
+            *)
+              echo "::error::Lychee directory escaped RUNNER_TEMP: $tool_dir" >&2
+              exit 1
+              ;;
+          esac
+          archive="$tool_dir/lychee.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --retry-max-time 120 \
+            --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --output "$archive" "$LYCHEE_URL"
+          printf '%s  %s\n' "$LYCHEE_SHA256" "$archive" | sha256sum --check --strict
+          member="lychee-x86_64-unknown-linux-musl/lychee"
+          tar --extract --gzip --no-same-owner --no-same-permissions \
+            --strip-components=1 --file "$archive" --directory "$tool_dir" "$member"
+          lychee="$tool_dir/lychee"
+          test -x "$lychee"
+          test "$("$lychee" --version)" = "lychee 0.24.2"
+          printf 'ATUNE_LYCHEE=%s\n' "$lychee" >> "$GITHUB_ENV"
+
+      # The explicit input check preserves the action's default `failIfEmpty`.
+      # The helper then invokes the exact binary with the measured offline scope,
+      # and lets its nonzero exit status fail this step.
       - name: no broken internal link
-        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
-        with:
-          lycheeVersion: v0.24.2
-          args: >-
-            --offline
-            --no-progress
-            --exclude-path site/api/rust
-            --exclude-path site/404.html
-            'site/**/*.html'
-          fail: true
+        timeout-minutes: 5
+        run: bash docs/_build/run_lychee.sh "$ATUNE_LYCHEE"
 
       # One directory with a layout the deploy job can rely on. Staged rather
       # than uploaded in place because `upload-artifact` roots the archive at the
@@ -442,7 +511,7 @@ jobs:
         # Same set as the `deploy` job's condition, minus the ref test the job
         # itself makes: staging on a run that will not deploy costs an upload.
         if: >-
-          github.event_name == 'push' || github.event_name == 'release'
+          github.event_name == 'release'
           || (github.event_name == 'workflow_dispatch' && inputs.deploy)
         run: |
           set -euxo pipefail
@@ -455,7 +524,7 @@ jobs:
         # Same set as the `deploy` job's condition, minus the ref test the job
         # itself makes: staging on a run that will not deploy costs an upload.
         if: >-
-          github.event_name == 'push' || github.event_name == 'release'
+          github.event_name == 'release'
           || (github.event_name == 'workflow_dispatch' && inputs.deploy)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -483,13 +552,12 @@ jobs:
   # ---------------------------------------------------------------------------
   deploy:
     needs: build
-    # `main` is required on both the push and the dispatch arm: a manual run on a
-    # branch would publish that branch's documentation as `dev`.
+    # Deployment requires a release or an explicit default-branch dispatch.
+    # Ordinary builds never publish, including pushes to main.
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || github.event_name == 'release'
-      || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
+      github.event_name == 'release'
+      || (github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: [self-hosted, Linux, X64]
     # The deploy is `mike deploy --push` plus `mike set-default --push` over an
     # already-built site; twenty minutes is a hang, not a slow runner.
     timeout-minutes: 20
@@ -497,6 +565,12 @@ jobs:
     permissions:
       # `mike deploy --push` commits the built site to `gh-pages`.
       contents: write
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
 
     # A separate group from the build, and never cancelled: two concurrent
     # `mike deploy --push` runs race on one branch.
@@ -536,6 +610,11 @@ jobs:
           VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --require-hashes --only-binary=:all: \
             -r .github/release/python-docs-build-requirements.txt
           VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --no-deps deploy-inputs/*.whl
+
+      - name: verify Pages identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --with-requirements docs/requirements.txt python docs/_build/pages.py check
 
       # Through `env:` for the reason the build job's copy of this step gives, and
       # here it matters more: this job holds `contents: write`.
@@ -637,11 +716,11 @@ jobs:
           #
           #   release          -> `<version> latest`. `latest` is what a reader
           #                       reaches for and what an unversioned link means.
-          #   main, released   -> `dev` only. `latest` belongs to the newest
-          #                       RELEASE; a push to main must not silently
+          #   dispatch, released -> `dev` only. `latest` belongs to the newest
+          #                       RELEASE; a development deploy must not silently
           #                       redirect it at unreleased documentation.
-          #   main, unreleased -> `dev` AND `latest`. Nothing is released, so the
-          #                       newest documentation that exists IS main — and
+          #   dispatch, unreleased -> `dev` AND `latest`. Nothing is released, so
+          #                       the default branch is the newest documentation;
           #                       `latest` has to resolve, because every
           #                       de-internalised doc comment in the published
           #                       crates links to `/atune/latest/<page>/`
@@ -661,19 +740,19 @@ jobs:
               *"[latest]"*) ;;
               *)
                 echo "::error::Refusing prerelease deploy: no \`latest\` alias exists."
-                echo "::error::Deploy \`main\` first, or publish a stable release."
+                echo "::error::Deploy the default branch first, or publish a stable release."
                 exit 1
                 ;;
             esac
           fi
           if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" = "true" ]; then
-            $mike deploy --push "$version"
+            $mike deploy --alias-type redirect --push "$version"
           elif [ "$EVENT_NAME" = "release" ]; then
-            $mike deploy --push --update-aliases "$version" latest
+            $mike deploy --alias-type redirect --push --update-aliases "$version" latest
           elif [ "$released" = true ]; then
-            $mike deploy --push "$version"
+            $mike deploy --alias-type redirect --push "$version"
           else
-            $mike deploy --push --update-aliases "$version" latest
+            $mike deploy --alias-type redirect --push --update-aliases "$version" latest
           fi
 
           # The redirect at the site root. Pointed at the alias rather than at a
@@ -692,8 +771,25 @@ jobs:
           else
             echo "::warning::No version carries the \`latest\` alias, so the site"
             echo "::warning::root has no redirect and /atune/latest/<page> links"
-            echo "::warning::do not resolve. A push to \`main\` fixes it."
+            echo "::warning::do not resolve. Dispatch a default-branch deployment to repair it."
           fi
 
           echo "----- mike list -----"
           $mike list
+
+      - name: export complete versioned site
+        env:
+          PAGES_EXPORT: ${{ runner.temp }}/atune-pages
+        run: |
+          set -euxo pipefail
+          pages_commit="$(uv run --with-requirements docs/requirements.txt python docs/_build/pages.py export --destination "$PAGES_EXPORT")"
+          echo "Versioned Pages tree: $pages_commit" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload complete versioned site
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: ${{ runner.temp }}/atune-pages
+
+      - name: deploy GitHub Pages
+        id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
