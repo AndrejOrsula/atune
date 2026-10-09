@@ -4,52 +4,52 @@
     clippy::panic,
     reason = "an integration test may panic and compare exact values"
 )]
-//! Benchmark open search space behavior: does widening help at all, and does
-//! automated growth match the manual loop it replaces?
+//! The **benchmark arms** for open search spaces: does widening help at all,
+//! and does *automated* growth match the manual loop it replaces?
 //!
-//! Three strategies at a matched trial budget, on the native harness
-//! (kurobako owns its own domain, so this cannot run through the adapter):
+//! Three strategies at a matched trial budget, on the native harness (kurobako
+//! owns its own domain, so this cannot run through the adapter):
 //!
 //! - **fixed** — spend the whole budget on the seed range;
-//! - **manual loop** — the user loop, automated exactly as a user would
-//!   run it: every `ROUND` trials, hand the history to the real
-//!   [`Diagnosis::compute`], take each boundary finding's paste-ready `Try:`
-//!   line, parse it back through the real DSL, and continue on the widened
-//!   range with the full history retained (the view-level equivalent of
-//!   `transfer::seed_study`, which is what makes it a warm start rather than
-//!   a restart);
-//! - **policy** — slice C's product path: the same seed range declared
-//!   [`Open`] on both sides with every default knob, widened before *every*
-//!   ask by the real [`GrowthReplay`]/[`widen_with`] engine over the same
-//! view — the cache path the study handle itself runs. Nobody checks
-//!   a terminal, nobody pastes a `Try:` line: the strategy's entire point is
-//!   that its intervention count is zero.
+//! - **manual loop** — the diagnose-and-widen user loop, automated exactly
+//!   as a user would run it: every `ROUND` trials, hand the history to the
+//!   real [`Diagnosis::compute`], take each boundary finding's paste-ready
+//!   `Try:` line, parse it back through the real DSL, and continue on the
+//!   widened range with the full history retained (the view-level equivalent
+//!   of `transfer::seed_study`, which is what makes it a warm start rather
+//!   than a restart);
+//! - **policy** — the product path: the same seed range declared [`Open`] on
+//!   both sides with every default knob, widened before *every* ask by the
+//!   real [`GrowthReplay`]/[`widen_with`] engine over the same view — the
+//!   cache path the study handle itself runs. Nobody checks a terminal,
+//!   nobody pastes a `Try:` line: the strategy's entire point is that its
+//!   intervention count is zero.
 //!
 //! All arms report the **gap to the known optimum** (`Problem::optimum`) and
-//! the C-decision's primary metric, **trials to reach `EPS` of the
-//! optimum** (censored at the budget, compared as the cross-seed mean — see
-//! `mean_hit` for why not the median): the manual loop can only react at
-//! its round boundaries, so an automated rule that watches every ask should
-//! get there at least as fast — that, not the final gap, is what the GO
-//! judged.
+//! the automated-growth decision's primary metric, **trials to reach `EPS`
+//! of the optimum** (censored at the budget, compared as the cross-seed mean
+//! — see `mean_hit` for why not the median): the manual loop can only react
+//! at its round boundaries, so an automated rule that watches every ask
+//! should get there at least as fast — that, not the final gap, is what the
+//! go/no-go decision on automated growth judged.
 //!
-//! names the falsifying outcomes in advance, and they are this file's
+//! The falsifying outcomes were named in advance, and they are this file's
 //! assertions: **no win on the misplaced arm, or a loss on the control arm,
 //! is a red test** — the control's expected result is stronger than "small
 //! loss": with no boundary finding (manual) and no crowding pressure
 //! (policy), neither arm widens, so both trajectories are *identical* to the
 //! fixed arm's, decision for decision. Rastrigin rows are printed but not
 //! asserted: a multimodal objective at this budget measures the sampler as
-//! much as the range, and the gate reports trade-offs rather than
-//! passing on one number.
+//! much as the range, and the gate reports trade-offs rather than passing on
+//! one number.
 //!
 //! Samplers are `Tpe` (the `auto_sampler` default for this shape, stateless
 //! by recomputation) and `Random` (if widening helps under `Random` too, the
 //! win is attributable to the range, not to a model adapting to it) — the
-//! own pair; the refused samplers never appear. The B-arm run already
-//! recorded the calibration datum this file re-asserts on every run:
-//! under `Random`, neither the doctor's boundary rule nor the growth rule's
-//! crowding test ever fires (both need the *best* trials concentrated
+//! designated pair; the refused samplers never appear. The first benchmark
+//! run already recorded the calibration datum this file re-asserts on every
+//! run: under `Random`, neither the doctor's boundary rule nor the growth
+//! rule's crowding test ever fires (both need the *best* trials concentrated
 //! against a bound, and uniform sampling does not produce that), so both
 //! `Random` misplaced rows stay identical to fixed — evidence about
 //! detection, not a loss.
@@ -80,11 +80,11 @@ const EPS: f64 = 0.5;
 enum Strategy {
     /// The whole budget on the seed range.
     Fixed,
-    /// The user loop: `atune doctor` every `ROUND` trials, paste every
+    /// The manual user loop: `atune doctor` every `ROUND` trials, paste every
     /// boundary `Try:` line.
     Manual,
-    /// Slice C: the seed declared `Open` (both sides, default knobs), the
-    /// growth rule replayed before every ask.
+    /// The product path: the seed declared `Open` (both sides, default knobs),
+    /// the growth rule replayed before every ask.
     Policy,
 }
 
@@ -437,12 +437,12 @@ fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
                     result.manual.gap,
                     result.fixed.gap,
                 );
-                // The C decision, as assertions. The automated rule
-                // must engage unprompted, solve within the budget, and get
-                // to the threshold at least as fast as the round-gated
-                // manual loop — trials-to-threshold, not final gap, was the
-                // grilled-in metric, and the intervention count that
-                // motivates the whole slice is structural: the policy arm
+                // The automated-growth decision, as assertions. The
+                // automated rule must engage unprompted, solve within the
+                // budget, and get to the threshold at least as fast as the
+                // round-gated manual loop — trials-to-threshold, not final
+                // gap, is the metric, and the intervention count that
+                // motivates automated growth is structural: the policy arm
                 // took zero doctor round-trips by construction.
                 assert!(
                     result.policy.moved > 0,
@@ -474,15 +474,14 @@ fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
             } else {
                 // The `Random` misplaced rows are attribution evidence, not a
                 // win gate — and the first run of this file produced a genuine
-                // calibration finding worth keeping in view: under
-                // `Random` in 2-D neither detector may ever *fire* at all
-                // (the doctor's `pressure >= 0.5` plus best-in-the-band, and
-                // the growth rule's crowding test, both ask for a
-                // concentration uniform sampling does not produce in the
-                // outer 2% of a coupled objective), so the loops simply
-                // never engage and the arms stay identical. That is a
-                // detection-calibration datum, not a loss: neither
-                // arm may end up *worse* than fixed.
+                // calibration finding worth keeping in view: under `Random` in
+                // 2-D neither detector may ever *fire* at all (the doctor's
+                // `pressure >= 0.5` plus best-in-the-band, and the growth
+                // rule's crowding test, both ask for a concentration uniform
+                // sampling does not produce in the outer 2% of a coupled
+                // objective), so the loops simply never engage and the arms
+                // stay identical. That is a detection-calibration datum, not a
+                // loss: neither arm may end up *worse* than fixed.
                 assert!(
                     result.manual.gap <= result.fixed.gap,
                     "{} / {}: the manual loop (median gap {:.4}) ended worse than the \

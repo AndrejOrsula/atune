@@ -15,7 +15,7 @@
 //! **log density** at a point (used to score a candidate by `log l − log g`).
 //! Everything is finite by construction — sigmas are clamped strictly
 //! positive, the truncation mass is floored, and densities are floored before
-//! the logarithm — so no value a TPE decision rests on is ever NaN or `±∞`
+//! the logarithm — so no value a TPE decision rests on is ever NaN or `±∞`.
 
 use crate::sampler::tpe::math::{ln_norm_pdf, norm_cdf, norm_ppf};
 use rand::RngExt;

@@ -8,11 +8,6 @@ proposes values, watches the results, and spends the remaining budget where the
 results are best. It runs as a Rust library, as a Python package, and as a
 command-line tool that can tune a program it knows nothing about.
 
-!!! warning "Nothing is released yet"
-    atune is under construction, no version has been published, and no API is
-    stable. These pages are being written alongside the code; a page marked
-    *not written yet* is a placeholder rather than a gap in the software.
-
 ## What it is
 
 - **A library first.** The objective is a function in your own process — no
@@ -40,10 +35,7 @@ command-line tool that can tune a program it knows nothing about.
 
 ### 1. Install
 
-For Rust, `cargo add atune`. For Python, `pip install atune`. For the
-command-line tool, `cargo install atune_cli`, which installs a binary called
-`atune`. Neither package index has anything to serve yet — see
-[Install](tutorial/install.md) for how to build from a clone in the meantime.
+For Rust, Python, and CLI setup, see [Install](tutorial/install.md).
 
 ### 2. Minimise the Rastrigin function
 
@@ -81,11 +73,13 @@ The site is organised by what you are trying to do, not by module.
 | Look up a flag, a feature or an error | **[Reference](reference/cli.md)** — generated from the code, so it cannot describe something that no longer exists |
 | Know why atune is built the way it is | **[Explanation](explanation/why-atune.md)** — the reasoning, the evidence and the measurements |
 | Read the API, symbol by symbol | **[Python API](api/python.md)** and **[Rust API](api/rust.md)** |
-| Look at a study without installing anything | **<a href="demo/">the study viewer</a>** — the `atune_gui` views compiled to WebAssembly, over a bundled deterministic demo study |
+| Watch a study run without installing anything | **<a href="demo/">the live demo</a>** — every sampler, under every pruner and population scheduler, minimizing one of four test functions or one you type or draw, in your browser, one seeded trial at a time, with your seed, trial count and speed, beside a map of what a Gaussian process fitted to the trials predicts |
+| Look at a study without installing anything | **<a href="demo/gallery/">the study viewer</a>** — the `atune_gui` views compiled to WebAssembly, over bundled deterministic fixture studies |
 | See how the samplers measure up | **<a href="bench/">the benchmark page</a>** — the kurobako suite's own interactive output, and [what it does and does not measure](explanation/benchmarks.md) |
 
-The browser viewer is demo-only: it renders bundled deterministic studies and
-cannot open a caller's storage. The native viewer accepts an explicit storage
+The live demo runs its studies in memory in the page. The browser viewer
+renders bundled deterministic fixture studies; neither can open a caller's
+storage. The native viewer accepts an explicit storage
 spec, reports an explicit load failure instead of silently switching to demo
 data, and remains read-only.
 

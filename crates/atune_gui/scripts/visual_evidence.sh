@@ -552,12 +552,12 @@ from pathlib import Path
 head, iteration, manifest_path = sys.argv[1:]
 script_dir = Path(os.environ["ATUNE_VISUAL_SCRIPT_DIR"])
 sys.path.insert(0, str(script_dir))
-from cdp_capture import publish_json_manifest
+from cdp_capture import publish_json_manifest, with_python_runtime_identity
 from visual_checks import scan_evidence
 
 root = Path(manifest_path).parent
 scan = scan_evidence(root)
-manifest = {
+manifest = with_python_runtime_identity({
     "status": "failed",
     "failure": os.environ["ATUNE_VISUAL_FAILURE"],
     "head": head,
@@ -582,7 +582,7 @@ manifest = {
         "xdpyinfo": os.environ["ATUNE_VISUAL_XDPYINFO"],
         "identify": os.environ["ATUNE_VISUAL_IDENTIFY"],
     },
-}
+})
 if os.environ.get("ATUNE_VISUAL_XVFB_DISPLAY"):
     diagnostic_path = root / os.environ["ATUNE_VISUAL_XVFB_STDERR"]
     manifest["native_display"] = {
@@ -834,11 +834,14 @@ PY
     # SwiftShader lowers renderer security guarantees, so this browser may load
     # only the repository-built page served from the literal loopback origin.
     # Chrome's browser, renderer, GPU, and network sandboxes remain enabled.
+    # Empty disposable profiles need no desktop credential store. Avoid portal
+    # requests to the caller's desktop session; never use a personal profile.
     setsid --wait google-chrome \
         --headless=new \
         --remote-debugging-port="$cdp_port" \
         --remote-debugging-address=127.0.0.1 \
         --user-data-dir="$profile" \
+        --password-store=basic \
         --window-size=1280,800 \
         --force-device-scale-factor=1 \
         --hide-scrollbars \
@@ -928,7 +931,8 @@ ATUNE_VISUAL_XVFB_ATTEMPT="$xvfb_attempt" \
 ATUNE_VISUAL_XVFB_STDOUT="${xvfb_stdout#"$evidence_dir"/}" \
 ATUNE_VISUAL_XVFB_STDERR="${xvfb_stderr#"$evidence_dir"/}" \
 ATUNE_VISUAL_BROWSER_PORT="$browser_port" \
-python3 -B - "$head_commit" "$iteration" "$captures_tsv" "$edge_captures_tsv" "$evidence_dir/manifest.json" <<'PY'
+python3 -B -X faulthandler - "$head_commit" "$iteration" "$captures_tsv" "$edge_captures_tsv" "$evidence_dir/manifest.json" <<'PY' \
+    >"$evidence_dir/manifest.stdout" 2>"$evidence_dir/manifest.stderr"
 import hashlib
 import json
 import os
@@ -945,6 +949,7 @@ from cdp_capture import (
     inspect_png,
     publish_json_manifest,
     validate_capture_png_path,
+    with_python_runtime_identity,
 )
 from visual_checks import (
     contentful_color_count,
@@ -1229,7 +1234,7 @@ def one_renderer_identity(backend):
 native_renderer_identity = one_renderer_identity("native")
 wasm_renderer_identity = one_renderer_identity("wasm")
 
-manifest = {
+manifest = with_python_runtime_identity({
     "status": "passed",
     "head": head,
     "iteration": int(iteration),
@@ -1289,7 +1294,7 @@ manifest = {
     "console_errors": scan["console_errors"],
     "render_errors": scan["render_errors"],
     "stderr_clean": scan["stderr_clean"],
-}
+})
 publish_json_manifest(Path(manifest_path), manifest)
 PY
 

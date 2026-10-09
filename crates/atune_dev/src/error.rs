@@ -1,9 +1,8 @@
 //! The tool's error type.
 //!
 //! Every generator is fail-closed: an input it cannot classify is an `Err`, in
-//! *every* mode, so a page can never degrade to a plausible-looking guess.
-//! The variants below are the
-//! shapes that "cannot classify" actually takes.
+//! *every* mode, so a page can never degrade to a plausible-looking guess. The
+//! variants below are the shapes that "cannot classify" actually takes.
 
 use std::path::PathBuf;
 
@@ -81,12 +80,11 @@ pub enum Error {
 
     /// `examples/parity.toml` does not describe the examples that exist.
     ///
-    /// Every rejection of the grammar
-    /// lands here: a duplicate
-    /// `name`, a file that is named but absent, a `params-only` entry missing its
-    /// `tolerance` or `reason`, an `unpaired` entry with no `reason`, and — the
-    /// rule that makes silent exclusion impossible — an example file that appears
-    /// in no entry at all.
+    /// Every rejection of the grammar lands here: a duplicate `name`, a file that
+    /// is named but absent, a `params-only` entry missing its `tolerance` or
+    /// `reason`, an `unpaired` entry with no `reason`, and — the rule that makes
+    /// silent exclusion impossible — an example file that appears in no entry at
+    /// all.
     #[error("{path}: {detail}")]
     Manifest {
         /// The manifest, relative to the repository root.

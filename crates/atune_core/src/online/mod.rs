@@ -41,11 +41,10 @@
 //!
 //! # Determinism and portability
 //!
-//! Both policies are **deterministic by construction** — the UCB bandit needs no
-//! RNG at all, and PBT-lite's perturbation direction is a pure function of the
-//! reward stream — so a run is reproducible from its inputs alone (the
-//! [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+//! The built-in policies are deterministic by construction. The callback seam
+//! also receives a pinned per-round [`ChaCha8Rng`] derived from the configured
+//! seed, so callback randomness replays from the seed and round ordinal (the
+//! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
 //! The module is `atune_core`, so it inherits the wasm floor and the ground
 //! rules: no `faer`, no `std::time`, no threads, and no allocation on the hot
 //! path.
@@ -58,19 +57,22 @@
 //! ([`snapshot`](OnlineTuner::snapshot)/[`restore`](OnlineTuner::restore),
 //! [`is_flush_boundary`](OnlineTuner::is_flush_boundary)).
 //!
-//! # The oniro seam
+//! # The callback seam
 //!
-//! oniro consumes the tuner through a per-round callback (the integration
-//! shape) — atune stays oniro-agnostic, so
-//! that integration is author-gated. [`drive_round`](OnlineTuner::drive_round) is
-//! the oniro-free shape of that callback: suggest → run one round → observe. The
-//! honest ablation lives in `atune_bench`.
+//! [`drive_round`](OnlineTuner::drive_round) provides a consumer-agnostic
+//! per-round callback shape: it supplies the suggested [`Choice`], passes a
+//! deterministic round-specific [`ChaCha8Rng`], and observes the return value
+//! produced by the callback. Callers can use it to run any round-level work;
+//! it does not define a consumer integration. The honest ablation lives in
+//! `atune_bench` (`online_oracle`).
 mod bandit;
 mod pbt;
 
 use crate::error::{Error, Result};
+use crate::seed::{Stream, rng_from_seed, seed_for};
 use crate::storage::StateBlob;
 use crate::study::Direction;
+use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 /// The default sliding window for [`Mabc::ucb`], in rounds.
@@ -95,6 +97,12 @@ pub const ONLINE_BLOB_KIND: &str = "atune.online";
 /// The schema version of the [`ONLINE_BLOB_KIND`] payload.
 pub const ONLINE_BLOB_VERSION: u32 = 1;
 
+/// Stable namespace for randomness supplied to an online round callback.
+///
+/// This `Stream::Custom` tag belongs to the Oniro online-RNG contract; do not reuse it for a
+/// different consumer.
+const ROUND_CALLBACK_STREAM: u32 = 0x5843_0801;
+
 /// The direction sign applied to a raw return before it enters the bandit: `+1`
 /// to maximize, `−1` to minimize (so the bandit is a pure `argmax`).
 pub(crate) const fn direction_sign(direction: Direction) -> f64 {
@@ -109,7 +117,7 @@ pub(crate) const fn direction_sign(direction: Direction) -> f64 {
 ///
 /// Build one with [`Mabc::ucb`] and hand it to
 /// [`OnlineTunerBuilder::policy`]. The exact selection rule is pinned by the
-/// module's golden.
+/// module's exact golden.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mabc {
     window: u32,
@@ -305,6 +313,7 @@ pub struct OnlineTuner {
     /// every [`suggest`](OnlineTuner::suggest), so the hot path never allocates.
     choice_values: Vec<f64>,
     rounds: u64,
+    seed: u64,
     flush_interval: Option<u64>,
 }
 
@@ -319,6 +328,7 @@ impl OnlineTuner {
             values: Vec::new(),
             policy: None,
             direction: Direction::Maximize,
+            seed: 0,
             flush_interval: None,
         }
     }
@@ -347,20 +357,35 @@ impl OnlineTuner {
         self.rounds = self.rounds.saturating_add(1);
     }
 
+    /// The deterministic RNG of the round about to run — the stream
+    /// [`drive_round`](OnlineTuner::drive_round) hands its callback — for a
+    /// caller that pairs [`suggest`](OnlineTuner::suggest) and
+    /// [`observe`](OnlineTuner::observe) by hand. A pure function of the seed
+    /// and the number of rounds observed so far; allocation-free.
+    #[must_use]
+    pub fn round_rng(&self) -> ChaCha8Rng {
+        rng_from_seed(seed_for(
+            self.seed,
+            self.rounds,
+            Stream::Custom(ROUND_CALLBACK_STREAM),
+        ))
+    }
+
     /// Runs one round through the tuner: suggest, evaluate, observe.
     ///
     /// The oniro-free shape of the per-round callback seam: `run` receives the
-    /// round's
-    /// [`Choice`] and returns the round's return, which is then observed. Exactly
-    /// equivalent to a manual `suggest`/`observe` pair, but it keeps the borrow
-    /// scoping correct for you.
+    /// round's [`Choice`] and a deterministic, round-specific [`ChaCha8Rng`],
+    /// then returns the round's return, which is observed. The RNG is derived
+    /// from this tuner's seed and current round ordinal. It is recreated for
+    /// each round, so snapshot/restore reproduces callback draws exactly.
     pub fn drive_round<F>(&mut self, run: F)
     where
-        F: FnOnce(&Choice<'_>) -> f64,
+        F: FnOnce(&Choice<'_>, &mut ChaCha8Rng) -> f64,
     {
         let round_return = {
+            let mut rng = self.round_rng();
             let choice = self.suggest();
-            run(&choice)
+            run(&choice, &mut rng)
         };
         self.observe(round_return);
     }
@@ -411,6 +436,7 @@ impl OnlineTuner {
         let state = OnlineState {
             direction: self.direction,
             rounds: self.rounds,
+            seed: self.seed,
             flush_interval: self.flush_interval,
             names: self.names.clone(),
             engine: self.engine.clone(),
@@ -449,6 +475,7 @@ impl OnlineTuner {
         }
         self.direction = state.direction;
         self.rounds = state.rounds;
+        self.seed = state.seed;
         self.flush_interval = state.flush_interval;
         self.engine = state.engine;
         Ok(())
@@ -472,6 +499,8 @@ impl OnlineTuner {
 struct OnlineState {
     direction: Direction,
     rounds: u64,
+    #[serde(default)]
+    seed: u64,
     flush_interval: Option<u64>,
     names: Vec<String>,
     engine: Engine,
@@ -484,6 +513,7 @@ pub struct OnlineTunerBuilder {
     values: Vec<Vec<f64>>,
     policy: Option<Policy>,
     direction: Direction,
+    seed: u64,
     flush_interval: Option<u64>,
 }
 
@@ -511,6 +541,15 @@ impl OnlineTunerBuilder {
     #[must_use]
     pub const fn direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
+        self
+    }
+
+    /// Sets the base seed used to derive the callback RNG for each round.
+    /// Defaults to `0`. The same seed and round ordinal always produce the same
+    /// [`ChaCha8Rng`], independently of earlier callback draw counts.
+    #[must_use]
+    pub const fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
         self
     }
 
@@ -627,6 +666,7 @@ impl OnlineTunerBuilder {
             direction: self.direction,
             choice_values,
             rounds: 0,
+            seed: self.seed,
             flush_interval: self.flush_interval,
         })
     }

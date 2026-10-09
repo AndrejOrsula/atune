@@ -4,12 +4,12 @@
     clippy::panic,
     reason = "an integration test may panic and compare exact values"
 )]
-//! End-to-end tests for `atune doctor` — the slice-A exit gate's two
-//! CLI-level requirements made executable:
+//! End-to-end tests for `atune doctor` — its two CLI-level requirements
+//! made executable:
 //!
 //! - **exit status**: `0` when nothing is found, `3` when a finding is
 //!   reported, in both output formats — the contract that lets a nightly
-//! sweep fail on a pressed bound without parsing anything;
+//!   sweep fail on a pressed bound without parsing anything;
 //! - **an imported Optuna journal is a first-class patient** (the adoption
 //!   hook): the pressed study below round-trips through `atune export
 //!   --optuna` and `atune import`, and `atune doctor` reports the *same*

@@ -1,12 +1,12 @@
 //! Forest-fANOVA importance, for cross-checking the in-house PED-ANOVA ranking.
 //!
-//! The / oracle helper. It fits the
-//! [`fanova`] crate's random-forest fANOVA to a study's completed trials and
-//! returns a per-parameter importance ranking — an estimator **independent** of
-//! atune's own PED-ANOVA (a random-forest variance decomposition versus a
-//! closed-form Parzen-density divergence), so agreement on the *ranking* is real
-//! evidence rather than a tautology. The absolute values differ by construction;
-//! only the ordering is meant to line up.
+//! The oracle helper. It fits the [`fanova`] crate's random-forest fANOVA
+//! to a study's completed trials and returns a per-parameter importance ranking
+//! — an estimator **independent** of atune's own PED-ANOVA (a random-forest
+//! variance decomposition versus a closed-form Parzen-density divergence), so
+//! agreement on the *ranking* is real evidence rather than a tautology. The
+//! absolute values differ by construction; only the ordering is meant to line
+//! up.
 //!
 //! The encoding mirrors what PED-ANOVA folds onto its grid, so both estimators
 //! see the same features: a numeric parameter contributes its value, a boolean

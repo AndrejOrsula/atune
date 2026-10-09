@@ -9,7 +9,7 @@
 
 use atune_core::space::SpacePolicy;
 use atune_core::storage::{OutboxRecord, SnapshotConsistency};
-use atune_core::study::StudyView;
+use atune_core::study::{StudySnapshot, StudyView};
 use std::collections::BTreeSet;
 
 /// One study, ready to render.
@@ -95,33 +95,40 @@ impl StudyData {
         };
         let reader = StudyReader::new(storage, study_id)?;
         let name = reader.config().name().to_owned();
+        Self::from_snapshot(name, display_source(spec), reader.snapshot())
+    }
 
-        // `StudyReader` has already hydrated the canonical view with constraint
-        // values and replicate fans. Copy that one observation; do not perform
-        // an N+1 per-trial fan read that could disagree with its epoch.
-        let snapshot = reader.snapshot();
+    /// Builds the display model from one hydrated observation.
+    ///
+    /// `StudyReader` and `Study::snapshot` have already hydrated the canonical
+    /// view with constraint values and replicate fans. Copy that one
+    /// observation; do not perform an N+1 per-trial fan read that could
+    /// disagree with its epoch.
+    ///
+    /// # Errors
+    ///
+    /// An importance computation failure.
+    pub(crate) fn from_snapshot(
+        name: String,
+        source: String,
+        snapshot: &StudySnapshot,
+    ) -> atune::Result<Self> {
         let view = snapshot.view().clone();
-        let consistency = snapshot.consistency();
-        let pending_finalizations = snapshot.pending_finalizations().to_vec();
-        let policies = snapshot.policies().clone();
-
         let importances = if view.directions().len() == 1 {
             let raw = atune::importance::param_importances_snapshot(snapshot, 0)?;
             atune::importance::normalized(&raw)
         } else {
             Vec::new()
         };
-
-        let findings = crate::findings::finding_lines_snapshot(snapshot);
         Ok(Self {
             name,
-            source: display_source(spec),
-            consistency,
-            pending_finalizations,
+            source,
+            consistency: snapshot.consistency(),
+            pending_finalizations: snapshot.pending_finalizations().to_vec(),
             view,
-            policies,
+            policies: snapshot.policies().clone(),
             importances,
-            findings,
+            findings: crate::findings::finding_lines_snapshot(snapshot),
         })
     }
 }
@@ -530,19 +537,19 @@ mod tests {
 
         let fixture = copy_fixture("single.atj");
         let data = StudyData::load(fixture.spec()).expect("load canonical single fixture");
-        assert!(
+        assert_eq!(
             data.view
                 .get(TrialNumber::new(42))
                 .expect("explicit empty")
-                .constraints
-                .is_empty()
+                .constraints,
+            [] as [f64; 0]
         );
-        assert!(
+        assert_eq!(
             data.view
                 .get(TrialNumber::new(43))
                 .expect("absent state")
-                .constraints
-                .is_empty()
+                .constraints,
+            [] as [f64; 0]
         );
 
         let storage = Arc::new(
@@ -601,12 +608,12 @@ mod tests {
                 .any(|trial| trial.number == TrialNumber::new(0))
         );
         for number in [5, 6] {
-            assert!(
+            assert_eq!(
                 data.view
                     .get(TrialNumber::new(number))
                     .expect("undeclared fixture trial")
-                    .constraints
-                    .is_empty()
+                    .constraints,
+                [] as [f64; 0]
             );
         }
         let malformed = data

@@ -9,7 +9,7 @@ members = [
     # Procedural macros (`#[derive(Space)]`)
     "crates/atune_derive",
     # Benchmark harness + kurobako solver adapter (`publish = false`).
-    # The quality gate: a self-contained sampler-quality oracle that runs
+    # The sampler-quality gate: a self-contained sampler-quality oracle that runs
     # in the normal test gate, plus a program that speaks kurobako's solver
     # protocol so kurobako can drive atune as a solver.
     "crates/atune_bench",
@@ -19,6 +19,10 @@ members = [
     "crates/atune_py",
     # The egui/eframe study GUI is a read-only layer over `Study` and `StudyView`; its dependencies stay out of `atune_core`.
     "crates/atune_gui",
+    # The live browser demo (-): a seeded study optimizing a test
+    # function at a chosen pace, drawn with `atune_gui`'s read-only charts.
+    # `publish = false`; the controller is host-tested without a window.
+    "crates/atune_showcase",
     # The documentation generators. `publish = false`: it
     # WRITES the repository's generated reference pages and, under
     # `--mode check`, fails the gate when one has drifted from the code it
@@ -27,9 +31,10 @@ members = [
     # `[features]` tables, the `Error` enum), never a hand-written list.
     "crates/atune_dev",
     # Example sampler implemented against the public core interfaces.
-    # depends on `atune_core` alone with `default-features = false`, so the gate
-    # proves on every run that the seams are implementable from outside the
-    # against a crate written outside the repository and then thrown away.
+    # `publish = false`, and it exists to be COMPILED: it depends on
+    # `atune_core` alone with `default-features = false`, so the gate proves on
+    # every run that the seams are implementable from outside the workspace —
+    # written outside the repository and then thrown away.
     "crates/atune_plugin_example",
     # `atune_macros` is not a workspace member.
     # DSL earns its existence).
@@ -63,7 +68,7 @@ atune_derive = { path = "crates/atune_derive", version = "0.1.0" }
 # `rand` is pulled with `default-features = false`: the default feature set
 # enables `sys_rng`/`thread_rng`, which drag in `getrandom` and break
 # `wasm32-unknown-unknown` (no backend without an explicit cfg). The RNG
-# algorithm is pinned to `rand_chacha::ChaCha8Rng`,
+# algorithm is pinned to `rand_chacha::ChaCha8Rng`
 # so an OS entropy source is never needed inside the model layer.
 rand = { version = "0.10", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.10", default-features = false, features = [
@@ -75,7 +80,7 @@ rand_chacha = { version = "0.10", default-features = false, features = [
 # for diagnostics). Host-only — the derive never compiles for `wasm32`.
 proc-macro2 = "1"
 quote = "1"
-syn = { version = "2", features = ["full", "extra-traits"] }
+syn = { version = "3", features = ["full", "extra-traits"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # `float_roundtrip` makes serde_json's PARSER exact: by default it uses a fast
 # approximate float parser that can land 1 ULP off, so a value written by ryu
@@ -132,7 +137,7 @@ proptest = { version = "1.11", default-features = false, features = [
 # Default policy inherited by workspace members. `atune_py` deliberately
 # overrides this to `deny` for its documented PyO3 lifetime/pointer bridge.
 unsafe_code = "forbid"
-# Public items should include documentation.
+# Every public item is documented.
 missing_docs = "warn"
 missing_debug_implementations = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
@@ -143,14 +148,15 @@ pedantic = { level = "warn", priority = -1 }
 # Midpoint formulas in sampler math deliberately preserve their established
 # floating-point evaluation order; the generic Clippy rewrite is not neutral.
 manual_midpoint = "allow"
-# No panics on library paths. These are `warn` (hence CI errors)
-# rather than `deny`/`forbid` so that test modules and provably-infallible
-# spots can opt out locally with `#[allow(clippy::unwrap_used)]` (+ a comment
-# saying why) instead of the whole workspace becoming unbuildable.
+# No panics on library paths: library paths return `Result`). These are
+# `warn` (hence CI errors) rather than `deny`/`forbid` so that test modules
+# and provably-infallible spots can opt out locally with
+# `#[allow(clippy::unwrap_used)]` (+ a comment saying why) instead of the whole
+# workspace becoming unbuildable.
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
-
+# Flipped back to "warn": the early seam stubs are implemented, so a
 # `todo!` in this workspace is now a real defect rather than a declared gap.
 todo = "warn"
 unimplemented = "warn"
@@ -160,3 +166,13 @@ unimplemented = "warn"
 # branch cannot be taken, which is the point: an unreachable branch is a claim,
 # and a claim belongs next to its reason rather than in a macro name.
 unreachable = "warn"
+
+# The live browser demo's size profile, selected only by the Trunk link
+# in `crates/atune_showcase/index.html`; every other build keeps the default
+# `release` profile.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

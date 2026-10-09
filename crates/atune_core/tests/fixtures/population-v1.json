@@ -1,0 +1,90 @@
+{
+  "request": [
+    {
+      "step": 10,
+      "trial": {
+        "id": 100,
+        "number": 0,
+        "sampler_seed": 10404009062274387821
+      },
+      "values": [
+        10.0
+      ]
+    },
+    {
+      "step": 10,
+      "trial": {
+        "id": 101,
+        "number": 1,
+        "sampler_seed": 6867538208189848560
+      },
+      "values": [
+        20.0
+      ]
+    },
+    {
+      "step": 10,
+      "trial": {
+        "id": 102,
+        "number": 2,
+        "sampler_seed": 3196362193917696316
+      },
+      "values": [
+        30.0
+      ]
+    },
+    {
+      "step": 10,
+      "trial": {
+        "id": 103,
+        "number": 3,
+        "sampler_seed": 17018146963471330016
+      },
+      "values": [
+        40.0
+      ]
+    },
+    {
+      "step": 10,
+      "trial": {
+        "id": 104,
+        "number": 4,
+        "sampler_seed": 6239566046148654396
+      },
+      "values": [
+        99.0
+      ]
+    }
+  ],
+  "response": [
+    {
+      "decision": "Continue",
+      "trial": 100
+    },
+    {
+      "decision": "Continue",
+      "trial": 101
+    },
+    {
+      "decision": "Continue",
+      "trial": 102
+    },
+    {
+      "decision": "Continue",
+      "trial": 103
+    },
+    {
+      "decision": {
+        "Fork": {
+          "mutation": {
+            "lr": {
+              "F64": 0.08000000000000002
+            }
+          },
+          "parent": 100
+        }
+      },
+      "trial": 104
+    }
+  ]
+}

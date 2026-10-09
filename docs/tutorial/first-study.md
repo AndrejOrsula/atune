@@ -6,7 +6,7 @@ read what comes out. It is the same program in Rust and in Python, and the two
 give the same answer.
 
 You need a clone and a working toolchain — [Install](install.md) covers both.
-Nothing here writes a file or opens a socket.
+The study itself writes no file and opens no socket.
 
 ## The problem
 
@@ -18,18 +18,11 @@ work while each evaluation remains a small, self-contained numerical
 calculation. The example uses a fixed budget of 256 evaluations; its wall-clock
 time depends on the machine and build profile.
 
-Here it is, taken unedited from the example file — every code block on this site
-is a region of a program that CI compiles and runs, so a listing here cannot
+Here it is, taken unedited from the example file — every listing on this page is
+a region of an example program that CI compiles and runs, so a listing here cannot
 have drifted from a listing that works:
 
 {{ code_block("rastrigin", section="objective") }}
-
-Two details in that function are not stylistic. The `10n` term is folded in per
-dimension rather than multiplied at the end, and the accumulation is spelled out
-instead of using `+=` — because floating-point addition is not associative, so
-the grouping is part of the answer. `x * x` is written out rather than fused
-into `mul_add` for the same reason. [Determinism](../concepts/determinism.md)
-explains why an example goes to that trouble.
 
 ## The study
 
@@ -104,27 +97,13 @@ parameters off it:
 - Python: `study.best_trial` is a property returning `FrozenTrial | None`, and
   `best.value` / `best.params` are the value and the parameter dictionary.
 
-A `FrozenTrial` is an immutable snapshot: its number, its state, its parameters,
-the distributions they were drawn from, its objective values, and any
-intermediate values it reported along the way. It is what every reporting API in
-atune hands back.
-
 ## The same answer, in both languages
-
-Each program ends by printing a block that a test reads:
 
 {{ code_block("rastrigin", section="parity") }}
 
-`cargo dev check-parity` runs both arms and compares those blocks field by
-field — strings byte-equal, floats **bit**-equal after parsing. For this pair
-that means `best.value: 1.8650553405295156` on both sides, not to six decimals
-but to the last bit of the mantissa.
-
-That is why the printer sorts its keys and formats floats with Rust's `{:?}` and
-Python's `repr` rather than with a fixed precision: both are
-shortest-round-trip, so the printed text recovers the exact bits. The
-human-readable `f = 1.865055` above the block is rounded and is not what the
-test reads.
+`cargo dev check-parity` runs both arms and compares this block field by field,
+floats bit for bit; the [parity gate](../project/parity-gate.md) explains the
+format.
 
 ## What to change next
 

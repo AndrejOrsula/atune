@@ -15,6 +15,7 @@
 //! `JournalStorage`, `SqliteStorage`, and `RemoteStorage`; explicitly enabling
 //! `remote` on `wasm32-unknown-unknown` is compile-only because that target's
 //! `std::net` operations fail at runtime.
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -255,8 +256,8 @@ fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 /// - `sqlite:///x.db` (and the `sqlite+pysqlite://` driver spelling) — the same
 ///   file atune opens, wearing a scheme. The message names the plain path.
 /// - `postgresql://…`, `mysql://…` and their relatives — a server atune has no
-/// backend will not grow one. The message names the
-///   export route instead of leaving the reader to guess there is one.
+///   backend for and will not grow one. The message names the export route
+///   instead of leaving the reader to guess there is one.
 ///
 /// Matched on the scheme **before** the extension check, because
 /// `Path::new("sqlite:///x.db").extension()` is `db` and the `SQLite` arm would

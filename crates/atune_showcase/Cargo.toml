@@ -1,0 +1,75 @@
+[package]
+name = "atune_showcase"
+description = "Live in-browser optimization demo for the atune hyperparameter optimization framework"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# A documentation-site demo, not a library API.
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+# The browser entry, selected by `index.html`'s `data-bin`. Natively it prints
+# the seeded run summary the browser build must replay.
+[[bin]]
+name = "atune_showcase"
+path = "src/main.rs"
+
+[dependencies]
+# The study loop, spaces, and the built-in Random and TPE samplers. The
+# workspace pin keeps `default-features` off, so no `system`: no threads, no
+# filesystem, a frozen clock, and in-memory storage.
+atune_core.workspace = true
+# The heavy samplers and schedulers the demo offers: CMA-ES, GP-EI,
+# CARBS, and PB2. Each pulls `faer` and the seeded RNG crates, all wasm-clean.
+atune = { workspace = true, features = ["cmaes", "gp", "pb2", "carbs"] }
+# The read-only viewer's history chart, fed from `StudySnapshot` through
+# `StudyObservation`. Its `system` default is off so the browser build stays
+# OS-free.
+atune_gui = { path = "../atune_gui", default-features = false }
+egui = { version = "0.35", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.35", default-features = false, features = [
+    "glow",
+    "default_fonts",
+] }
+js-sys = "0.3"
+log = "0.4"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "console",
+    "Document",
+    "DomTokenList",
+    "Clipboard",
+    "Element",
+    "Event",
+    "EventTarget",
+    "History",
+    "HtmlAnchorElement",
+    "HtmlButtonElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlSelectElement",
+    "HtmlTextAreaElement",
+    "KeyboardEvent",
+    "Location",
+    "MediaQueryList",
+    "Navigator",
+    "Node",
+    "UrlSearchParams",
+    "VisibilityState",
+    "Window",
+] }
+console_error_panic_hook = "0.1"
+
+[lints]
+workspace = true

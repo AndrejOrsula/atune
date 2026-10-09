@@ -293,7 +293,7 @@ pub fn check_raw_mutators_reject_lifecycle_records(new_storage: &dyn Fn() -> Box
             .is_none()
     );
     let (deltas, after) = storage.sync(study, cursor).expect("raw sync");
-    assert!(deltas.is_empty());
+    assert_eq!(deltas, [] as [crate::trial::TrialDelta; 0]);
     assert_eq!(after, cursor);
 }
 
@@ -1406,11 +1406,9 @@ fn intent_with_hostile_state(new_storage: &dyn Fn() -> Box<dyn Storage>, stale: 
             .1,
         cursor
     );
-    assert!(
-        lifecycle(&*storage)
-            .list_outbox()
-            .expect("intent outboxes")
-            .is_empty()
+    assert_eq!(
+        lifecycle(&*storage).list_outbox().expect("intent outboxes"),
+        [] as [crate::storage::outbox::OutboxRecord; 0]
     );
 }
 
@@ -2912,7 +2910,10 @@ mod tests {
                 .expect("journal outbox");
             assert_eq!(record.phase, OutboxPhase::Effects);
             assert_eq!(record.intent.effects, vec![effect]);
-            assert!(record.completed_effects.is_empty());
+            assert_eq!(
+                record.completed_effects,
+                [] as [crate::storage::outbox::OutboxEffectKey; 0]
+            );
             drop(storage);
             std::fs::remove_dir_all(root).expect("remove new-effect journal directory");
         }

@@ -123,12 +123,10 @@ def run_report_order() -> str:
     ``(step, value)``, because that is what its own callers already write. Both
     forms are exercised by the paired Rust example next to this one.
 
-    The migration hazard now points the other way, at code written against
-    atune's own older ``report(step, value)``. When both arguments are integral —
-    a reward total, a token count, a number of correct predictions — the old call
-    still type-checks and records the pair swapped. Nothing in the call
-    distinguishes the two, so this is undetectable by the binding: every
-    pre-flip ``report`` call has to be read once by a human.
+    The hazard is a call ported from Rust's ``(step, value)``. When both
+    arguments are integral — a reward total, a token count — it still
+    type-checks and records the pair swapped. Nothing in the call distinguishes
+    the two, so every ported ``report`` call has to be read once by a human.
     """
     study = atune.create_study(direction="maximize", seed=SEED)
 
@@ -141,11 +139,11 @@ def run_report_order() -> str:
         f"report(value, step) is no longer the order: {study.trials[0].intermediates}",
     )
 
-    # A float *step* is the loud case now, and it is the old order's shape.
+    # A float *step* is the loud case: the Rust order with a float value.
     trial = study.ask()
     trial.suggest_float("x", 0.0, 1.0)
     try:
-        trial.report(4, 0.93)  # the pre-flip order, with a float step
+        trial.report(4, 0.93)  # the Rust order, with a float step
     except TypeError as error:
         study.tell(trial, 0.0)
         return f"report(step, value) with a float step raises: {error}"
@@ -475,7 +473,8 @@ def run_read_model() -> str:
     importance = study.param_importance()
     require(set(importance) == {"x"}, f"param_importance returned {importance}")
 
-    # One numpy column per field, which `pandas.DataFrame(...)` takes as it is.
+    # NumPy arrays for numeric columns, lists for state and categorical ones;
+    # `pandas.DataFrame(...)` takes it as it is.
     columns = sorted(study.trials_dataframe())
     require("param_x" in columns, f"trials_dataframe has no param column: {columns}")
 

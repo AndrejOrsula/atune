@@ -1,5 +1,5 @@
-//! The NSGA-II oracle: **a multi-objective sampler is judged on its
-//! front**, not on a best value.
+//! The NSGA-II oracle: **a multi-objective sampler is judged on its front**,
+//! not on a best value.
 //!
 //! Every other oracle in this crate compares one number — the best objective
 //! reached. A multi-objective study has none:
@@ -40,8 +40,9 @@
 //! `33×`, `44×`, `45×` better on ZDT1/ZDT2/CONSTR and `1.29×` on DTLZ2.
 //!
 //! The **per-seed** distributions behind the per-seed assertions, over the same
-//! 256 seeds (the same caution applies to a floor exactly as it does to a rate — a floor
-//! sitting on the population minimum is the same latent failure):
+//! 256 seeds (the seed-sweep rule applies to a floor exactly as it does to a
+//! rate — a floor sitting on the population minimum is the same latent
+//! failure):
 //!
 //! | Quantity | min | median | asserted |
 //! |---|---|---|---|
@@ -66,9 +67,9 @@
 //!    `O(k)`). What NSGA-II does win there, and wins on every fixture, is the
 //!    metric that describes the **searcher** rather than the archive: the last
 //!    quarter of its trials sits `1.29×` closer to the true front. This mirrors
-//!  the finding that full-budget TPE beats DEHB on cheap synthetic
-//!    surfaces (`earlier design notes`): the unflattering result is recorded and the
-//!    gate asserts the property that *is* robust.
+//!    the DEHB oracle's finding that full-budget TPE beats DEHB on cheap
+//!    synthetic surfaces: the unflattering result is recorded and the gate
+//!    asserts the property that *is* robust.
 //! 2. **The spread of an archive front does not separate NSGA-II from random
 //!    search** (0.535 on ZDT1, 0.453 on ZDT2) — uniform random search is
 //!    extremely *diverse*; what it is not is *converged*. Diversity therefore
@@ -116,8 +117,8 @@ use atune_bench::nsga2_bench::{MoProblem, MoReport, MoSearcher, POPULATION, run_
 
 /// The seeds every quality claim is checked over.
 ///
-/// A margin that holds for one seed is not a result (the lesson), and
-/// neither is one that holds for eight (the lesson). Thresholds come from a
+/// A margin that holds for one seed is not a result, and neither is one that
+/// holds for eight. Thresholds come from a
 /// 256-seed sweep; the gate runs an eighth of it.
 const SEEDS: std::ops::Range<u64> = 0..32;
 
@@ -172,12 +173,12 @@ const IGD_RATE: f64 = 0.70;
 /// clear.
 ///
 /// Measured `1.000` on all three two-objective fixtures (256/256, every prefix).
-/// Stated as a rate rather than as "always" precisely because says a
-/// quality claim is a distribution: the two-objective fixtures happen to be
-/// unanimous over the seeds measured, and this is the threshold that stays
-/// honest if a wider sweep finds the seed that is not. It also floors the
-/// front-size win rate, measured `0.996` / `0.992` / `1.000` (worst prefixes
-/// `0.993` / `0.992` / `1.000`).
+/// Stated as a rate rather than as "always" precisely because a quality claim
+/// is a distribution: the two-objective
+/// fixtures happen to be unanimous over the seeds measured, and this is the
+/// threshold that stays honest if a wider sweep finds the seed that is not. It
+/// also floors the front-size win rate, measured `0.996` / `0.992` / `1.000`
+/// (worst prefixes `0.993` / `0.992` / `1.000`).
 const TAIL_RATE: f64 = 0.85;
 
 /// The floor the spread win-rate against the **crowding-blind ablation** must
@@ -217,11 +218,11 @@ const MIN_SPREAD: f64 = 0.4;
 /// [`FRONT_SIZE_RATE`] of seeds.
 ///
 /// A rate rather than a per-seed universal because it *is* one: the front size
-/// over 256 seeds has a long left tail — ZDT1 measures min **5** (seed 144, well
-/// inside the `0..64` range this file's own "Reproducing a row" instructions
-/// point a reader at), 1st percentile 15, median 72 — so the old per-seed
-/// `smallest >= 8` was a gate a wider sweep turns red with no regression
-///, while CONSTR's minimum is 60.
+/// over 256 seeds has a long left tail — ZDT1 measures min **5** (seed 144,
+/// well inside the `0..64` range this file's own "Reproducing a row"
+/// instructions point a reader at), 1st percentile 15, median 72 — so the old
+/// per-seed `smallest >= 8` was a gate a wider sweep turns red with no
+/// regression. CONSTR's minimum is 60.
 const RICH_FRONT: usize = 8;
 
 /// The floor the fraction of seeds reaching [`RICH_FRONT`] trade-offs must
@@ -693,7 +694,7 @@ fn assert_ablation_loses(problem: &MoProblem, budget: u64) {
 /// population that is still converging; covering a 2-D manifold needs a
 /// population that grows quadratically with resolution, and 24 generations of 16
 /// individuals is not that. The honest result is recorded here rather than
-/// replaced with a friendlier fixture (`earlier design notes`, the DEHB precedent).
+/// replaced with a friendlier fixture (the DEHB oracle's precedent).
 #[test]
 fn a_three_objective_front_is_a_surface_and_the_population_converges() {
     let problem = MoProblem::dtlz2(DTLZ2_DIM).unwrap();
@@ -865,16 +866,17 @@ fn constraints_are_feasibility_first() {
 
 /// **Same seed, same front.** NSGA-II is population-based and therefore
 /// history-dependent, so it does not get trial-number-indexed determinism
-/// — but a single-worker run with a fixed study
-/// seed is fully reproducible, and that is what a benchmark result rests on.
+/// — but a single-worker run with a fixed
+/// study seed is fully reproducible, and that is what a benchmark result rests
+/// on.
 ///
 /// Pinned three ways: two runs of the same `(searcher, problem, budget,
 /// population, seed)` are equal *in every trial's objective vector*, a different
 /// seed moves the run, and the hypervolume of seed 0 matches a recorded
 /// constant. The last one is a trip-wire rather than an algorithm golden — the
-/// exact goldens that pin NSGA-II's arithmetic live with the sampler
-///; if it moves, the search trajectory
-/// moved, and that must be a deliberate change rather than a surprise.
+/// exact goldens that pin NSGA-II's arithmetic live with the sampler — so if it
+/// moves, the search trajectory moved, and that must be a deliberate change
+/// rather than a surprise.
 #[test]
 fn a_front_is_reproducible_from_its_seed() {
     let problem = MoProblem::zdt1(ZDT_DIM).unwrap();

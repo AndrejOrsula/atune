@@ -44,12 +44,12 @@
 //!
 //! # Determinism
 //!
-//! Identical to the real sampler's: every draw comes from a `ChaCha8Rng` keyed on
-//! the trial's `sampler_seed`, never ambient entropy, so a single-worker run with
-//! a fixed study seed is fully reproducible
+//! Identical to the real sampler's: every draw comes from a `ChaCha8Rng` keyed
+//! on the trial's `sampler_seed`, never ambient entropy, so a single-worker run
+//! with a fixed study seed is fully reproducible
 //! under the determinism contract. Like every stateful sampler it is
-//! history-dependent, so it gets no trial-number determinism under parallelism — and,
-//! being a bench fixture, it never persists state at all
+//! history-dependent, so it does not get trial-number-indexed determinism under
+//! parallelism — and, being a bench fixture, it never persists state at all
 //! ([`state`](Sampler::state) returns `None`).
 
 use atune::cmaes::box_muller;
@@ -109,7 +109,7 @@ fn norm(v: &[f64]) -> f64 {
 }
 
 /// `(μ/μ_w, λ)`-ES with cumulative step-size adaptation and **no covariance
-/// adaptation** — the CMA-ES ablation the oracle's sentinel runs.
+/// adaptation** — the CMA-ES ablation the CMA-ES oracle's sentinel runs.
 ///
 /// See the [module documentation](self) for exactly which pieces are shared with
 /// the real sampler and which one is missing.
@@ -139,7 +139,7 @@ impl IsotropicEs {
     }
 
     /// Locks the state, mapping a poisoned lock to an error rather than
-    /// panicking (also for bench fixtures.
+    /// panicking (the no-panic rule applies to a bench fixture too).
     fn lock_state(&self) -> Result<MutexGuard<'_, EsState>> {
         self.state
             .lock()

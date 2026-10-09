@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 
-
 _SUBPROCESS_TIMEOUT_SECONDS = 30
 _INSTALLED_WHEEL_PREFLIGHT = """
 import sys as _wheel_sys
@@ -48,7 +47,12 @@ def _test_python() -> str:
     return os.environ.get("ATUNE_TEST_PYTHON", sys.executable)
 
 
-def _run_installed(script: str, tmp_path: Path) -> dict[str, Any]:
+def _run_installed(
+    script: str,
+    tmp_path: Path,
+    *,
+    timeout_seconds: int = _SUBPROCESS_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     """Run one public-API scenario in an isolated installed-wheel process."""
 
     env = {
@@ -69,14 +73,11 @@ def _run_installed(script: str, tmp_path: Path) -> dict[str, Any]:
             env=env,
             capture_output=True,
             text=True,
-            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            timeout=timeout_seconds,
             check=False,
         )
     except subprocess.TimeoutExpired as error:
-        pytest.fail(
-            f"installed-wheel subprocess exceeded {_SUBPROCESS_TIMEOUT_SECONDS}s: "
-            f"{error}"
-        )
+        pytest.fail(f"installed-wheel subprocess exceeded {timeout_seconds}s: {error}")
 
     assert completed.returncode == 0, (
         f"installed-wheel subprocess failed with exit {completed.returncode}\n"
@@ -288,6 +289,351 @@ print(json.dumps({"states": [trial.state for trial in study.trials]}))
         tmp_path,
     )
     assert result["states"] == ["failed", "complete"]
+
+
+def test_installed_wheel_gc_callback_close_observes_runtime_timing_and_terminalizes(
+    tmp_path: Path,
+) -> None:
+    result = _run_installed(
+        r"""
+import gc
+import json
+from pathlib import Path
+import sys
+import sysconfig
+
+import atune
+
+gil_disabled = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+is_cpython = sys.implementation.name == "cpython"
+is_pinned_normal = (
+    is_cpython and sys.version_info[:3] == (3, 10, 12) and not gil_disabled
+)
+is_pinned_free = (
+    is_cpython
+    and sys.version_info[:3] == (3, 14, 0)
+    and sys.version_info.releaselevel == "candidate"
+    and sys.version_info.serial == 3
+    and gil_disabled
+)
+needs_safe_point = not is_pinned_normal
+runtime = {"version": sys.version, "gil_disabled": gil_disabled}
+
+storage = str((Path.cwd() / "gc-callback.db").resolve())
+study = atune.create_study(direction="minimize", seed=7, storage=storage)
+trial = study.ask()
+assert trial is not None
+trial.suggest_float("x", -1.0, 1.0)
+
+original_threshold = gc.get_threshold()
+was_enabled = gc.isenabled()
+gc.disable()
+slots = [None] * 4096
+gc.collect(2)
+state = {
+    "armed": False,
+    "fired": False,
+    "nested": None,
+    "callback_errors": [],
+}
+holder = [study]
+del study
+
+def python_noop():
+    return None
+
+def on_gc(phase, info):
+    if phase == "start" and state["armed"] and not state["fired"]:
+        state["fired"] = True
+        try:
+            trial.suggest_float("nested_reentry_probe", -1.0, 1.0)
+        except atune.AtuneError as error:
+            state["nested"] = {"kind": "atune_error", "message": str(error)}
+        except BaseException as error:
+            state["callback_errors"].append(
+                f"nested {type(error).__name__}: {error}"
+            )
+        else:
+            state["nested"] = {"kind": "success"}
+        try:
+            holder.clear()
+        except BaseException as error:
+            state["callback_errors"].append(
+                f"owner clear {type(error).__name__}: {error}"
+            )
+
+gc.callbacks.append(on_gc)
+expired = None
+try:
+    gc.enable()
+    for index in range(len(slots)):
+        gc.set_threshold(1, 1 if is_pinned_normal else 0, 1)
+        state["armed"] = True
+        try:
+            slots[index] = trial.params
+            if needs_safe_point:
+                # Free-threaded CPython services pending GC at a bytecode safe
+                # point after the Rust parked frame has returned.
+                python_noop()
+        except atune.AtuneError as error:
+            expired = str(error)
+            break
+        finally:
+            state["armed"] = False
+            gc.set_threshold(1_000_000, 1_000_000, 1_000_000)
+    if expired is None:
+        try:
+            trial.params
+        except atune.AtuneError as error:
+            expired = str(error)
+finally:
+    state["armed"] = False
+    gc.callbacks.remove(on_gc)
+    gc.set_threshold(*original_threshold)
+    if was_enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+assert state["fired"], "GC callback did not run in the bounded Trial.params probe"
+assert state["callback_errors"] == [], state["callback_errors"]
+if is_pinned_normal:
+    assert state["nested"] is not None, "nested Trial operation was not observed"
+    assert state["nested"]["kind"] == "atune_error", state["nested"]
+    assert state["nested"]["message"] == (
+        "this trial is already in use on this thread: a Trial method was "
+        "re-entered from inside another one (usually a `__del__` run by the "
+        "garbage collector during a Trial call). Move the work out of the "
+        "finalizer, or call `gc.disable()` around the objective."
+    )
+    observed_timing = "during_parked_frame"
+elif is_pinned_free:
+    assert state["nested"] == {"kind": "success"}, state["nested"]
+    observed_timing = "post_getter_safe_point"
+else:
+    assert state["nested"] is not None, "nested Trial operation was not observed"
+    assert (
+        state["nested"]["kind"] == "success"
+        or (
+            state["nested"]["kind"] == "atune_error"
+            and "already in use on this thread" in state["nested"]["message"]
+        )
+    ), state["nested"]
+    observed_timing = (
+        "observed_reentrant_error"
+        if state["nested"]["kind"] == "atune_error"
+        else "observed_post_getter_success"
+    )
+assert expired is not None and "no longer active" in expired, expired
+reopened = atune.load_study(storage)
+assert [item.state for item in reopened.trials] == ["failed"]
+print(json.dumps({
+    "callback_fired": state["fired"],
+    "nested": state["nested"],
+    "observed_timing": observed_timing,
+    "runtime": runtime,
+    "expired": expired,
+    "states": [item.state for item in reopened.trials],
+}))
+""",
+        tmp_path,
+        timeout_seconds=8,
+    )
+    assert result["callback_fired"] is True
+    assert "no longer active" in result["expired"]
+    assert result["states"] == ["failed"]
+
+
+def test_installed_wheel_unreachable_cycle_gc_observes_runtime_timing_and_terminalizes(
+    tmp_path: Path,
+) -> None:
+    result = _run_installed(
+        r"""
+import gc
+import json
+from pathlib import Path
+import sys
+import sysconfig
+
+import atune
+
+gil_disabled = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+is_cpython = sys.implementation.name == "cpython"
+is_pinned_normal = (
+    is_cpython and sys.version_info[:3] == (3, 10, 12) and not gil_disabled
+)
+is_pinned_free = (
+    is_cpython
+    and sys.version_info[:3] == (3, 14, 0)
+    and sys.version_info.releaselevel == "candidate"
+    and sys.version_info.serial == 3
+    and gil_disabled
+)
+needs_safe_point = not is_pinned_normal
+runtime = {"version": sys.version, "gil_disabled": gil_disabled}
+
+storage = str((Path.cwd() / "gc-cycle.db").resolve())
+study = atune.create_study(direction="minimize", seed=7, storage=storage)
+trial = study.ask()
+assert trial is not None
+trial.suggest_float("x", -1.0, 1.0)
+
+original_threshold = gc.get_threshold()
+was_enabled = gc.isenabled()
+destroyed = []
+callback_errors = []
+finalizer_nested = None
+state = {"armed": False}
+
+def python_noop():
+    return None
+
+class CycleMarker:
+    def __del__(self):
+        global finalizer_nested
+        try:
+            trial.suggest_float("nested_finalizer_probe", -1.0, 1.0)
+        except atune.AtuneError as error:
+            finalizer_nested = {
+                "kind": "atune_error",
+                "message": str(error),
+                "window_armed": state["armed"],
+            }
+        except BaseException as error:
+            callback_errors.append(f"nested {type(error).__name__}: {error}")
+        else:
+            finalizer_nested = {
+                "kind": "success",
+                "window_armed": state["armed"],
+            }
+        destroyed.append("collected")
+
+gc.disable()
+slots = [None] * 4096
+gc.collect(2)
+unreachable = [study, CycleMarker()]
+unreachable.append(unreachable)
+del study, unreachable
+
+expired = None
+gc.enable()
+try:
+    for index in range(len(slots)):
+        gc.set_threshold(1, 1 if is_pinned_normal else 0, 1)
+        state["armed"] = True
+        try:
+            slots[index] = trial.params
+            if needs_safe_point:
+                # Process free-threaded pending GC after the getter returned.
+                python_noop()
+        except atune.AtuneError as error:
+            expired = str(error)
+            break
+        finally:
+            state["armed"] = False
+            gc.set_threshold(1_000_000, 1_000_000, 1_000_000)
+        if destroyed:
+            try:
+                trial.params
+            except atune.AtuneError as error:
+                expired = str(error)
+                break
+finally:
+    state["armed"] = False
+    gc.set_threshold(*original_threshold)
+    if was_enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+assert destroyed == ["collected"], "unreachable cycle was not collected"
+assert callback_errors == [], callback_errors
+assert finalizer_nested is not None, "finalizer nested Trial operation was not observed"
+if is_pinned_normal:
+    assert finalizer_nested["kind"] == "atune_error", finalizer_nested
+    assert finalizer_nested["message"] == (
+        "this trial is already in use on this thread: a Trial method was "
+        "re-entered from inside another one (usually a `__del__` run by the "
+        "garbage collector during a Trial call). Move the work out of the "
+        "finalizer, or call `gc.disable()` around the objective."
+    )
+    assert finalizer_nested["window_armed"] is True
+    observed_timing = "during_parked_frame"
+elif is_pinned_free:
+    assert finalizer_nested["kind"] == "success", finalizer_nested
+    assert finalizer_nested["window_armed"] is True
+    observed_timing = "post_getter_safe_point"
+else:
+    assert (
+        finalizer_nested["kind"] == "success"
+        or (
+            finalizer_nested["kind"] == "atune_error"
+            and "already in use on this thread" in finalizer_nested["message"]
+        )
+    ), finalizer_nested
+    observed_timing = (
+        "observed_reentrant_error"
+        if finalizer_nested["kind"] == "atune_error"
+        else "observed_post_getter_success"
+    )
+assert expired is not None and "no longer active" in expired, expired
+reopened = atune.load_study(storage)
+assert [item.state for item in reopened.trials] == ["failed"]
+print(json.dumps({
+    "cycle_collected": bool(destroyed),
+    "finalizer_nested": finalizer_nested,
+    "observed_timing": observed_timing,
+    "runtime": runtime,
+    "expired": expired,
+    "states": [item.state for item in reopened.trials],
+}))
+""",
+        tmp_path,
+        timeout_seconds=8,
+    )
+    assert result["cycle_collected"] is True
+    assert "no longer active" in result["expired"]
+    assert result["states"] == ["failed"]
+
+
+def test_installed_wheel_reachable_study_survives_repeated_params_and_tell(
+    tmp_path: Path,
+) -> None:
+    result = _run_installed(
+        r"""
+import gc
+import json
+from pathlib import Path
+
+import atune
+
+storage = str((Path.cwd() / "gc-reachable.db").resolve())
+study = atune.create_study(direction="minimize", seed=7, storage=storage)
+trial = study.ask()
+assert trial is not None
+trial.suggest_float("x", -1.0, 1.0)
+gc.disable()
+slots = [None] * 1024
+gc.collect(2)
+try:
+    gc.enable()
+    for index in range(len(slots)):
+        gc.set_threshold(1, 1, 1)
+        slots[index] = trial.params
+        gc.set_threshold(1_000_000, 1_000_000, 1_000_000)
+finally:
+    gc.set_threshold(700, 10, 10)
+    gc.enable()
+assert all(isinstance(item, dict) and item["x"] is not None for item in slots)
+study.tell(trial, 1.0)
+assert [item.state for item in study.trials] == ["complete"]
+print(json.dumps({"retained": len(slots),
+                  "states": [item.state for item in study.trials]}))
+""",
+        tmp_path,
+        timeout_seconds=8,
+    )
+    assert result == {"retained": 1024, "states": ["complete"]}
 
 
 def test_installed_wheel_releases_objective_and_callback_cycles_between_runs(

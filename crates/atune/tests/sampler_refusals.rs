@@ -4,8 +4,8 @@
     clippy::panic,
     reason = "an integration test may panic"
 )]
-//! Open search spaces are asserted mechanically over the built-in
-//! samplers: a study with an open search space
+//! The open-search-space sampler refusal, asserted mechanically over the
+//! built-in samplers (a registry sweep): a study with an open search space
 //! refuses every bound-coupled sampler at `create`, and the refusal
 //! criterion is a checkable predicate rather than a hand-kept list — so a
 //! future sampler with persisted state cannot join the allowed set by
@@ -24,7 +24,7 @@ fn grid_space() -> SpaceSchema {
     SpaceSchema::new([ParamSpec::new("k", Distribution::int(0, 4).unwrap()).unwrap()]).unwrap()
 }
 
-/// the refusal criterion, exactly as production applies it: clause 1 is
+/// The refusal criterion, exactly as production applies it: clause 1 is
 /// the sampler's own declaration, clause 2 is `state()` being `Some`.
 fn refused(sampler: &dyn Sampler) -> bool {
     sampler.snapshots_space() || sampler.state().unwrap().is_some()
@@ -72,14 +72,14 @@ fn the_refusal_criterion_partitions_the_built_ins() {
         if sampler.state().unwrap().is_some() {
             assert!(
                 expected_refused.contains(&name),
-                "`{name}` persists state but is missing from the refusal set",
+                "`{name}` persists state but is missing from the open-space refusal set",
             );
         }
     }
 }
 
 /// The refusal fires at `create`, before a single trial runs, and names the
-/// conflict (: `Unsupported`, not `InvalidSpace` — the space is
+/// conflict (`Unsupported`, not `InvalidSpace` — the space is
 /// well-formed, the sampler cannot honour a growing one).
 #[test]
 fn a_bound_coupled_sampler_is_refused_at_create() {

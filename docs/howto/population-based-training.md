@@ -28,8 +28,8 @@ whose parameters and checkpoint come from another one.
 
 ## The objective has to be resumable
 
-This is the requirement that makes PBT different to configure, and it is not
-optional. Exploit copies a trial's **state**, not just its numbers. If your
+This is the requirement that makes PBT different to configure. The scheduler
+forks with or without a checkpoint, so nothing enforces it. Exploit copies a trial's **state**, not just its numbers. If your
 objective cannot start from another trial's checkpoint, exploiting a winner gives
 you its learning rate and none of its progress — which is strictly worse than
 leaving the trial alone, because you have discarded the work it had already done.

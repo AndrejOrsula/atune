@@ -12,26 +12,29 @@ categories.workspace = true
 # The GUI is a demo / visualization surface, not a published library API — like
 
 publish = false
+# Two binaries (the native viewer and the browser gallery); `cargo run -p
+# atune_gui` means the native viewer.
+default-run = "atune_gui"
 
-# Two entry points from one crate: a `cdylib` the browser mounts (wasm) and an
-# `rlib` the native binary (and the headless geometry tests) link against.
+# Entry points are explicit binaries: the library is an `rlib` with no
+# start hook, so `atune_showcase` can link the viewer's charts without a second
+# app starting.
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
-# The native desktop viewer. `required-features = ["system"]` is what makes the
-# browser build possible at all: the bin and the `cdylib` are both named
-# `atune_gui`, so both emit `atune_gui.wasm` and `trunk` cannot tell which is the
-# entry point — `error: found more than one target artifact: ["atune_gui",
-# "atune_gui"]`. Gating the bin on `system`, which it genuinely needs (it loads
-# studies through the facade's system-gated `open_storage_read_only`), removes it from the
-# `--no-default-features` build the browser uses and leaves exactly one artefact.
-# The wasm `main` stub in `src/main.rs` is therefore no longer load-bearing for
-# `cargo check --target wasm32 --no-default-features`, which now skips this target
-# rather than compiling a stub.
+# The native desktop viewer. It loads studies through the facade's system-gated
+# `open_storage_read_only`, so it needs `system` and is absent from the
+# `--no-default-features` browser build.
 [[bin]]
 name = "atune_gui"
 path = "src/main.rs"
 required-features = ["system"]
+
+# The browser fixture gallery, selected by `index.html`'s `data-bin`. Natively it
+# is a stub that explains where the real entry lives.
+[[bin]]
+name = "atune_gui_gallery"
+path = "src/bin/atune_gui_gallery.rs"
 
 [features]
 default = ["system"]

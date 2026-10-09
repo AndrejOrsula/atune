@@ -2,7 +2,7 @@
 // whole file compiles away; keep the empty crate documentation-clean.
 #![allow(missing_docs)]
 #![cfg(feature = "system")]
-//! NFS and shared-filesystem testing.
+//! The NFS / shared-filesystem profile.
 //!
 //! The journal's flagship deployment is a SLURM array of workers against one
 //! file on a shared filesystem, and shared

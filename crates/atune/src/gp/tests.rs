@@ -17,7 +17,7 @@
     reason = "tests may panic, compare exact constants, and cast small counts"
 )]
 
-use super::{Gp, GpEi};
+use super::{Gp, GpEi, Kernel};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
@@ -145,6 +145,100 @@ fn fit_standardizes_and_posterior_and_acquisition_share_the_frame() {
             &format!("fit log_ei({x})"),
         );
     }
+}
+
+/// Finite targets with an unrepresentable squared spread must not produce an
+/// accepted GP whose posterior is poisoned. Both fit paths share normalization.
+#[test]
+fn extreme_target_spread_is_finite_or_refused_by_both_fit_paths() {
+    let inputs = [vec![0.5], vec![0.5]];
+    let targets = [-1e308, 1e308];
+
+    for fit in [
+        Gp::fit(&inputs, &targets),
+        Gp::fit_mle(&inputs, &targets, 17),
+    ] {
+        match fit {
+            Ok(gp) => {
+                assert!(gp.alpha.iter().all(|value| value.is_finite()));
+                let (mean, variance) = gp.posterior(&[0.5]);
+                assert!(mean.is_finite(), "accepted GP has finite mean: {mean}");
+                assert!(
+                    variance.is_finite(),
+                    "accepted GP has finite variance: {variance}"
+                );
+            }
+            Err(super::Error::Sampler(_)) => {}
+            Err(error) => panic!("unexpected GP fit error: {error}"),
+        }
+    }
+}
+
+/// Large finite constants have representable zero variance and must retain their
+/// objective scale instead of overflowing while computing the mean.
+#[test]
+fn large_constant_targets_remain_finite_in_both_fit_paths() {
+    let inputs = [vec![0.25], vec![0.75]];
+    let targets = [1e308, 1e308];
+
+    for fit in [
+        Gp::fit(&inputs, &targets),
+        Gp::fit_mle(&inputs, &targets, 17),
+    ] {
+        let gp = fit.expect("a finite constant target has representable variance");
+        let (mean, variance) = gp.posterior(&[0.5]);
+        assert!(mean.is_finite(), "accepted GP has finite mean: {mean}");
+        assert!(
+            variance.is_finite(),
+            "accepted GP has finite variance: {variance}"
+        );
+        assert_eq!(mean, 1e308, "constant objective scale is preserved");
+    }
+}
+
+/// The internal model boundary must account for signal amplitude when it checks
+/// whether inverse scaling can produce a finite posterior variance. This is a
+/// model-boundary case, not evidence that public MLE fitting selects this
+/// amplitude for any particular dataset.
+#[test]
+fn inverse_variance_bound_includes_signal_amplitude() {
+    let inputs = vec![vec![0.0], vec![1.0]];
+    let targets = vec![-0.5, 0.5];
+    let build = |target_std| {
+        Gp::build(
+            inputs.clone(),
+            targets.clone(),
+            Kernel::new(0.5, 1e3),
+            0.1,
+            0.0,
+            target_std,
+        )
+    };
+
+    match build(1e154) {
+        Err(super::Error::Sampler(_)) => {}
+        Ok(gp) => {
+            let (mean, variance) = gp.posterior(&[0.5]);
+            assert!(mean.is_finite(), "accepted model has finite mean: {mean}");
+            assert!(
+                variance.is_finite(),
+                "accepted model has finite unit-midpoint variance: {variance}"
+            );
+        }
+        Err(error) => panic!("unexpected build error: {error}"),
+    }
+
+    let gp = build(1e150).expect("nearby inverse variance remains representable");
+    let (mean, variance) = gp.posterior(&[0.5]);
+    assert!(mean.is_finite(), "control model has finite mean: {mean}");
+    assert!(
+        variance.is_finite(),
+        "control model has finite unit-midpoint variance: {variance}"
+    );
+    assert!(
+        !(variance * 1e8).is_finite(),
+        "the same unit-space query would overflow at the refused target scale"
+    );
 }
 
 /// The posterior interpolates the training data (small noise ⇒ near-exact),

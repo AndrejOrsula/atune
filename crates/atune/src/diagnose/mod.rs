@@ -1,4 +1,4 @@
-//! `atune doctor`'s advisory engine — of [open search
+//! `atune doctor`'s advisory engine for [open search
 //! spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/).
 //!
 //! [`Diagnosis::compute`] reads a finished or in-progress study and reports
@@ -85,7 +85,7 @@ pub struct Fix {
 ///
 /// Embedding the measurement (not just the rule's name) is what makes the
 /// `--format json` output a machine-checkable contract rather than prose a
-/// script would have to parse (: a CI sweep wants `pressure >= 0.5` on a
+/// script would have to parse (a CI sweep wants `pressure >= 0.5` on a
 /// named side, not a sentence to grep).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind")]
@@ -100,13 +100,13 @@ pub enum Rule {
     ///
     /// # Freeze suppression
     ///
-    /// requires this rule to stay silent on a frozen or rolled-back
+    /// This rule must stay silent on a frozen or rolled-back
     /// side, so it does not contradict `GrowthStopped`. The policy-aware
     /// replay supplies that state; an empty policy has no braked sides.
     BoundaryPressure {
         /// Which bound is crowded.
         side: Side,
-        /// The measured crowding fraction, in `[0, 1]`.
+        /// The measured crowding fraction (`pressure`), in `[0, 1]`.
         pressure: f64,
     },
     /// A policy-open side stopped growing — which brake fired.
@@ -275,7 +275,7 @@ impl Diagnosis {
 
 /// A trial count, from a slice/iterator length. Saturates rather than
 /// panicking on a `usize` wider than `u64` (unreachable on any real platform,
-/// but the unchecked cast is avoided regardless.
+/// but an unchecked cast is forbidden regardless).
 fn trial_count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }

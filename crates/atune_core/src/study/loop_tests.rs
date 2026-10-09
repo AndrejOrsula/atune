@@ -1,8 +1,9 @@
 //! Behavioural tests for the study loop.
 //!
-//! Each test pins one invariant of the study loop; the doc comment on each
+//! Each test pins one invariant the study loop is judged on
 //! the doc comment on each says
 //! which.
+
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -36,7 +37,7 @@ use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------- fixtures
 
-/// Two Rastrigin dimensions — the exit example.
+/// Two Rastrigin dimensions — the quickstart example.
 fn rastrigin_space() -> SpaceSchema {
     SpaceSchema::new([
         ParamSpec::new("x0", Distribution::float(-5.12, 5.12).unwrap()).unwrap(),
@@ -206,7 +207,7 @@ fn the_same_seed_replays_the_same_assignments() {
 
 /// The same promise for a **define-by-run** study whose bounds widen mid-run.
 ///
-/// Regression test for the sharpest determinism hole had. With no declared
+/// Regression test for the sharpest determinism hole the early loop had. With no declared
 /// space the relative space is
 /// [`intersection_space`](crate::sampler::Random) over the *completed* trials,
 /// so under `parallelism(4)` it is empty for the first four trials and
@@ -973,10 +974,11 @@ fn the_fidelity_budget_counts_reported_steps() {
 /// `max_fidelity_units` is a cooperative stop signal, and the overshoot it
 /// permits is bounded rather than unknown.
 ///
-/// It remains an open question whether a hard, atomic, cross-process
-/// fidelity reservation is required. Nothing in the supported deployments needs
-/// one — the budget stops a search, it does not meter a paid resource — so the
-/// cooperative contract stands, and what it owes the caller instead is a
+/// The fidelity budget is a cooperative ask-time stop rather than
+/// a hard, atomic, cross-process reservation. Nothing in the supported
+/// deployments needs one — the budget stops a search, it does not meter a paid
+/// resource — so the cooperative contract stands, and what it owes the caller
+/// instead is a
 /// *number*: with `P` handles running concurrently and a per-trial charge of at
 /// most `F`, admission stops the moment the durable total reaches the limit, so
 /// the total can exceed the limit by at most the work already in flight,
@@ -1408,7 +1410,7 @@ fn ask_reports_a_spent_budget_as_none() {
 /// A closure objective needs **no type annotation**, and the trait-object form
 /// reaches the same implementation.
 ///
-/// The public behavior criterion is a three-line quickstart, and
+/// The quickstart is three lines, and
 /// `study.optimize(|ctx| { .. })` used to fail with `error[E0282]: type
 /// annotations needed`: a bound of `impl Objective` gives the compiler nothing
 /// to deduce a closure's argument type from. [`Study::optimize`] is therefore
@@ -1833,6 +1835,13 @@ macro_rules! lifecycle_proxy {
                 TrialLifecycleStorage::list_outbox(&self.inner)
             }
 
+            fn list_outbox_page(
+                &self,
+                request: crate::storage::OutboxPageRequest,
+            ) -> Result<crate::storage::OutboxPage> {
+                TrialLifecycleStorage::list_outbox_page(&self.inner, request)
+            }
+
             fn complete_outbox_effect(
                 &self,
                 request: crate::storage::OutboxEffectCompletion,
@@ -2245,15 +2254,15 @@ lifecycle_proxy!(
 );
 
 // =========================================================================
-// Sampler and scheduler state persistence
+// Sampler/scheduler STATE PERSISTENCE
 //
-// The acceptance oracle CMA-ES relies on: a study torn down and resumed
-// must reproduce, bit for bit, what a never-closed study would sample next
-//, as demonstrated with a deliberately *stateful*
-// sampler whose next draw is a pure function of internal state that cannot be
-// recomputed from the StudyView — over both MemStorage and (behind `system`) a
-// JournalStorage reopened from disk, so the journal float-exactness path is exercised
-// through a state blob carrying floats.
+// The acceptance oracle stateful samplers such as CMA-ES rely on: a study torn
+// down and resumed must reproduce, bit for bit, what a never-closed study would
+// sample next. Proven with a deliberately
+// *stateful* sampler whose next draw is a pure function of internal state that
+// cannot be recomputed from the StudyView — over both MemStorage and (behind
+// `system`) a JournalStorage reopened from disk, so the journal's
+// float-exactness path is exercised through a state blob carrying floats.
 // =========================================================================
 
 /// How many trials each half of the resume test runs.
@@ -2511,7 +2520,7 @@ fn a_stateful_sampler_resumes_over_a_journal_with_float_exact_state() {
 }
 
 // =========================================================================
-// Checkpoint contract: pause, fork, and resume execution
+// The CHECKPOINT CONTRACT + Pause/Fork/Resume EXECUTION
 // =========================================================================
 
 /// Pauses the first trial to report (once), then resumes it when a *different*
@@ -2983,7 +2992,7 @@ fn durable_resume_replay_acknowledges_a_terminal_race_but_direct_resume_does_not
 }
 
 // =========================================================================
-// Scheduler fan visibility
+// Scheduler FAN VISIBILITY
 //
 // A scheduler at trial end can read the finishing trial's per-seed fan through
 // FrozenTrial::replicates (populated by the loop for a fanned study).

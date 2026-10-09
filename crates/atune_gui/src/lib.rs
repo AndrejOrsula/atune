@@ -9,11 +9,14 @@
 //!   ([`eframe::run_native`] on the glow/OpenGL backend) that opens the bundled
 //!   demo, or a study loaded from a storage spec through the facade's
 //!   [`open_storage_read_only`](atune::open_storage_read_only).
-//! - **Wasm** (`start`, compiled only for `wasm32-unknown-unknown`): the same
-//!   app mounted in the browser on glow → WebGL2, reading the embedded
-//!   deterministic demo. It depends on `atune_core` plus the facade's
-//!   wasm-clean `importance` and `diagnose` features only — no `system`, no `faer`, no
-//!   `rusqlite` — so it needs (and CI runs) its own wasm gate.
+//! - **Wasm** (`start_gallery`, compiled only for `wasm32-unknown-unknown`
+//!   and called by the `atune_gui_gallery` browser binary): the same app
+//!   mounted in the browser on glow → WebGL2, reading the embedded
+//!   deterministic fixture gallery. The library itself registers no start
+//!  hook, so linking it never starts a second app. It depends on
+//!   `atune_core` plus the facade's wasm-clean `importance` and `diagnose`
+//!   features only — no `system`, no `faer`, no `rusqlite` — so it needs (and
+//!   CI runs) its own wasm gate.
 //!
 //! Every chart's data→geometry is a **pure function** in the `geometry` module, unit
 //! tested with no window and no GPU (the `atune report` inline-SVG and
@@ -21,7 +24,7 @@
 //! onto the screen. `egui`/`eframe` are confined entirely to this crate and
 //! never reach `atune_core`.
 //!
-//! The views, in the ` priority order: optimization history +
+//! The views, in priority order: optimization history +
 //! running trials; per-seed band curves (the unique multi-seed view); parallel
 //! coordinates; PED-ANOVA parameter importance; the Pareto front; the PBT
 //! lineage tree (the unique fork-genealogy view); slice plots;
@@ -34,6 +37,54 @@ mod demo;
 mod findings;
 mod geometry;
 mod selection;
+
+/// A read-only observation of one study in the viewer's display model.
+///
+/// The seam other crates use to show a study they own without handing the
+/// viewer any mutable optimizer state: build it from a hydrated
+/// [`StudySnapshot`](atune_core::study::StudySnapshot), rebuild it whenever the
+/// owner takes a new snapshot, and paint it with the viewer's own charts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudyObservation {
+    data: data::StudyData,
+}
+
+impl StudyObservation {
+    /// Builds the display model from one snapshot. `name` labels the study and
+    /// `source` describes where the observation came from.
+    ///
+    /// # Errors
+    ///
+    /// An importance computation failure.
+    pub fn from_snapshot(
+        name: impl Into<String>,
+        source: impl Into<String>,
+        snapshot: &atune_core::study::StudySnapshot,
+    ) -> atune::Result<Self> {
+        Ok(Self {
+            data: data::StudyData::from_snapshot(name.into(), source.into(), snapshot)?,
+        })
+    }
+
+    /// The observed trials.
+    #[must_use]
+    pub fn view(&self) -> &atune_core::study::StudyView {
+        &self.data.view
+    }
+
+    /// Paints the optimization-history chart (objective values and the
+    /// best-so-far curve against trial number) into `rect`.
+    pub fn paint_history(&self, ui: &egui::Ui, rect: egui::Rect) {
+        app::paint_history(ui, rect, &self.data);
+    }
+
+    /// Paints the Pareto chart (every trial's two objective values, with the
+    /// non-dominated front highlighted) into `rect`. A study without exactly
+    /// two objectives shows a note instead.
+    pub fn paint_pareto(&self, ui: &egui::Ui, rect: egui::Rect) {
+        app::paint_pareto(ui, rect, &self.data);
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn visual_capture_requested() -> bool {
@@ -233,16 +284,23 @@ mod tests {
     }
 }
 
-/// The browser entry point: mounts the eframe app on the `#egui_canvas` element
-/// and renders the embedded demo study. Trunk (or any loader) calls it on page
-/// load.
+/// The fixture gallery's browser entry: mounts the eframe app on the
+/// `#egui_canvas` element and renders the embedded deterministic studies.
+///
+/// Explicit, never a `#[wasm_bindgen(start)]` hook: the `atune_gui_gallery`
+/// binary calls it from `main`, and any other crate linking this library keeps
+/// its own single entry point.
+///
+/// # Panics
+///
+/// When the page has no `#egui_canvas` canvas or the renderer cannot start;
+/// both are unrecoverable bring-up failures reported in the browser console.
 #[cfg(target_arch = "wasm32")]
 #[allow(
     clippy::expect_used,
     reason = "browser bring-up: a missing canvas or a failed GL start is unrecoverable and must surface loudly in the console"
 )]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn start() {
+pub fn start_gallery() {
     use eframe::wasm_bindgen::JsCast as _;
     use eframe::wasm_bindgen::closure::Closure;
 

@@ -21,7 +21,8 @@ best trial #11: f = 1.277267
 `best` answers the only question most runs are asked: what should I set? For a
 minimising study it is the smallest objective among the *completed* trials —
 failed and pruned trials are not candidates, and a study with no completed trial
-says so instead of inventing one.
+says so instead of inventing one. A completed trial without an objective also
+cannot be ranked.
 
 ### Every trial, not just the winner
 
@@ -46,8 +47,8 @@ $ atune trials --study thermostat.atj
 The `#` column is the trial *number*, which is the study's own counter and the
 thing determinism is stated in terms of: trial 7 of a study is trial 7 whatever
 ran it. `state` is one of `waiting`, `running`, `paused`, `complete`, `pruned` or
-`failed`, and a trial with no objective yet prints `—` in that column rather than
-a misleading `0`.
+`failed`, and a trial with no objective prints `—` in that column rather than a
+misleading `0`.
 
 Read across the table and the shape of this particular search shows up: the ten
 random trials at the top cover the space, `ki` above `0.02` is uniformly bad

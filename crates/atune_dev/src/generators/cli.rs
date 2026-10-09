@@ -4,14 +4,14 @@
 //! `clap::CommandFactory` — the same type the shipped binary parses with, so a
 //! new subcommand, flag, default or possible value appears on the page because
 //! clap knows about it, never because someone remembered to add a row.
-//!
-//! A library target avoids scraping recursive `--help` text.
+//! This is what the library target bought: the alternative was scraping
+//! recursive `--help` text.
 //!
 //! Two deliberate omissions, both to keep the page about *atune*:
 //!
 //! - the `help` subcommand clap synthesises (`atune help <cmd>`) is not a
-//!   subcommand of atune's, and the subcommand count (twelve since
-//!   `doctor`) excludes it;
+//!   subcommand of atune's, and the subcommand count (twelve since `doctor`)
+//!   excludes it;
 //! - a `hide`-flagged command or argument is absent from `--help` and is absent
 //!   here for the same reason.
 //!

@@ -163,7 +163,7 @@ fn loss_normalization_respects_direction() {
 /// pinned at full weight — Optuna's `default_weights`.
 #[test]
 fn recency_weights_ramp_up_towards_the_present() {
-    assert!(recency_weights(0).is_empty());
+    assert_eq!(recency_weights(0), [] as [f64; 0]);
     assert_eq!(recency_weights(5), vec![1.0; 5]);
     assert_eq!(recency_weights(24), vec![1.0; 24]);
 
@@ -572,8 +572,7 @@ fn a_resumed_study_continues_identically_through_memstorage() {
 /// because the `float_roundtrip` feature is not enabled), so a history-dependent
 /// sampler resumed from disk can diverge by that ULP from a never-closed run.
 /// The exact-storage version of this proof is
-/// [`a_resumed_study_continues_identically_through_memstorage`]. See the report
-/// accompanying this slice.
+/// [`a_resumed_study_continues_identically_through_memstorage`].
 #[cfg(feature = "system")]
 #[test]
 fn a_journal_reopen_reconstructs_tpe_deterministically() {

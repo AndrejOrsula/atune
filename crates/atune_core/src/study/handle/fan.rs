@@ -38,7 +38,7 @@ impl Study {
     /// [`FrozenTrial::replicates`](crate::trial::FrozenTrial::replicates) empty —
     /// storage is fan-agnostic and the sampler never needs it — so this reader
     /// fills it from the trial's fan blob for a caller that *does* want the
-    /// per-seed sub-results (a report, a dashboard, a Wilcoxon pruner). It
+    /// per-seed sub-results (a report, a dashboard, the Wilcoxon pruner). It
     /// carries the **tune** replicates; the test replicates stay in
     /// [`trial_fan`](Study::trial_fan).
     ///
@@ -358,7 +358,7 @@ impl Study {
         // adds its highest reported step the moment its capture is taken, so
         // this is correct on *every* exit path — success, and the fail/prune
         // early-returns that a fan can take mid-way (a diverged RL replicate is
-        // normal, A.4).
+        // normal).
         let mut consumed: u64 = 0;
         let mut replicates = Vec::with_capacity(k);
         for replicate in 0..k {

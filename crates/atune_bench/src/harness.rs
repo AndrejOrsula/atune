@@ -1,11 +1,11 @@
 //! The sampler-driving engine, at the seam and nothing above it.
 //!
-//! Both deliverables of the gate reduce to the same loop: hand a
-//! [`Sampler`] a growing history and ask it for
-//! the next point. This module is that loop, expressed as three primitives —
-//! [`suggest`] (one sampler decision), [`record`] (fold one observation into the
-//! history), and [`optimize`] (the sequential oracle that composes them into a
-//! best-value curve).
+//! Both deliverables of the sampler-quality gate reduce to the same loop: hand
+//! a [`Sampler`] a growing history and ask it for the next point. This module
+//! is that loop, expressed as three primitives — [`suggest`] (one sampler
+//! decision), [`record`] (fold one observation into the history), and
+//! [`optimize`] (the sequential oracle that composes them into a best-value
+//! curve).
 //!
 //! # Why drive the sampler seam directly, not the `Study` loop
 //!
@@ -26,10 +26,9 @@
 //! ([`TrialMeta::derive`](atune_core::trial::TrialMeta::derive)), the problem
 //! objectives are pure, and the history is folded in trial-number order. Run it
 //! twice and the curve is byte-identical (a property the regression test
-//! asserts). The stateless samplers ([`Random`](atune_core::sampler::Random),
-//! [`Qmc`](atune_core::sampler::Qmc)) carry that further to
-//! platform-independence; [`Tpe`](atune_core::sampler::Tpe) uses `f64`
-//! transcendentals, so its curve is pinned with a tolerance rather than
+//! asserts). That identity is per platform:
+//! samplers such as [`Tpe`](atune_core::sampler::Tpe) use `f64`
+//! transcendentals, so a committed curve is pinned with a tolerance rather than
 //! bit-for-bit.
 
 use crate::problem::{Curve, Problem};

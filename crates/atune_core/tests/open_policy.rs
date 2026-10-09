@@ -5,13 +5,14 @@
     clippy::float_cmp,
     reason = "an integration test may panic and compare exact values"
 )]
-//! The declaration surface, end to end: the
-//! per-parameter policy slots, the write-once rule across surfaces, the
-//! closed-suggest refusal, and the settled-replay exemption.
+//! The open-space declaration surface, end to end: the per-parameter policy
+//! slots, the write-once rule across surfaces, the closed-suggest refusal,
+//! and the settled-replay exemption.
 //!
-//! Growth is off in this slice, so every suggestion here still draws from
-//! the seed range — what is under test is the *declaration* machinery the
-//! active half will read.
+//! Most studies here are too short for growth to fire, so their suggestions
+//! still draw from the seed range — what is under test is the *declaration*
+//! machinery the active half reads. The growth tests at the end of the file
+//! drive the active half itself.
 
 #[cfg(feature = "system")]
 use std::path::PathBuf;
@@ -66,7 +67,7 @@ impl Drop for TempDir {
 /// A declared-space study whose `lr` is open: the builder writes the slot at
 /// create, `suggest_declared` resolves the parameter (the sanctioned
 /// schema-walking spelling), and a closed caller-owned suggest is refused
-/// with the error specifies.
+/// with an `Incompatible` error.
 #[test]
 fn builder_policy_persists_and_the_closed_suggest_is_refused() {
     let schema =
@@ -85,8 +86,8 @@ fn builder_policy_persists_and_the_closed_suggest_is_refused() {
     assert!(value.as_f64().is_some());
     study.tell(ctx, 0.5.into()).unwrap();
 
-    // A caller-owned range on the open parameter is the contradiction
-    // refuses, and the message names the fix.
+    // A caller-owned range on the open parameter is a contradiction the
+    // closed suggest refuses, and the message names the fix.
     let mut ctx = study.ask().unwrap().unwrap();
     let refused = ctx.suggest_f64("lr", 1e-5..=1e-2, atune_core::space::Scale::Log);
     match refused {
@@ -119,8 +120,8 @@ fn builder_refuses_a_policy_disagreeing_with_the_declared_space() {
     );
 }
 
-/// Define-by-run: the first `suggest_open_f64` IS the declaration —
-/// it registers the slot — and a later trial passing a *different* policy is
+/// Define-by-run: the first `suggest_open_f64` IS the declaration — it
+/// registers the slot — and a later trial passing a *different* policy is
 /// the write-once refusal, while an equal one resolves.
 #[test]
 fn first_suggest_open_registers_and_a_disagreeing_later_one_is_refused() {
@@ -180,7 +181,7 @@ fn suggest_open_kinds_must_match_their_seed() {
     study.tell_failed(ctx, "kind mismatches").unwrap();
 }
 
-/// the structural race removal, exercised for real: two workers register
+/// Structural race removal, exercised for real: two workers register
 /// *different* parameters concurrently on one journal-backed study, and
 /// neither write is lost — `Scope`s are independent keys.
 #[cfg(feature = "system")]
@@ -303,7 +304,7 @@ fn a_held_out_replay_answers_from_the_record_and_registers_nothing() {
     study.tell(ctx, 0.0.into()).unwrap();
 }
 
-/// Slice C, end to end through the real loop: a pressed open bound **grows
+/// Growth, end to end through the real loop: a pressed open bound **grows
 /// mid-study** — later trials draw and record ranges wider than the seed —
 /// the growth decision is emitted as a [`StudyEvent`], and a study whose
 /// optimum is interior never moves at all.
@@ -336,9 +337,8 @@ fn an_open_bound_grows_through_the_real_study_loop() {
         .unwrap();
 
     // Sixteen enqueued configurations press the upper band (uniform draws
-    // alone cannot reach 50% pressure — the B-time benchmark's own
-    // `Random`-detection finding), and the objective ranks the pressed ones
-    // best.
+    // alone cannot reach 50% pressure), and the objective ranks the pressed
+    // ones best.
     for i in 0..24_i32 {
         let x = if i < 12 {
             99.0 + f64::from(i) * 0.05

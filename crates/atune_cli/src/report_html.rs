@@ -1,12 +1,11 @@
 //! `atune report` — a self-contained static HTML report of a study.
 //!
-//! The other half of the visualization on-ramp:
-//! a single
-//! HTML file — no external assets, no CDN, no JavaScript — that a user opens in a
-//! browser to see a finished (or in-progress) study. It reads the journal
-//! **read-only** (no create, no lock, exactly as `best`/`trials`/`export`/`top`
-//! do) and reduces it through the same [`StudySummary`] the live `top` view uses,
-//! so the two agree on every number.
+//! The other half of the visualization on-ramp: a single HTML file — no
+//! external assets, no CDN, no JavaScript — that a user opens in a browser to
+//! see a finished (or in-progress) study. It reads the journal **read-only**
+//! (no create, no lock, exactly as `best`/`trials`/`export`/`top` do) and
+//! reduces it through the same [`StudySummary`] the live `top` view uses, so the
+//! two agree on every number.
 //!
 //! The output is a **pure, deterministic function** of the study
 //! ([`render_html`]): the same study always produces byte-identical HTML (stable
@@ -14,6 +13,7 @@
 //! golden-tested. It contains the study summary, the best trial and its
 //! parameters, a trials table, an optimization-history chart and a per-parameter
 //! scatter — the charts as inline SVG, so the file stands alone.
+
 use core::fmt::Write as _;
 use std::io::{BufWriter, Write as _};
 
@@ -483,8 +483,8 @@ fn importance_of(summary: &StudySummary) -> atune::Result<Vec<(String, f64)>> {
     Ok(atune::normalized(&raw))
 }
 
-/// The `atune doctor` findings, rendered into the report. This view
-/// needs only the advisory engine.
+/// The `atune doctor` findings, rendered into the report (the findings need
+/// only the advisory engine).
 ///
 /// Like [`push_importance`], a pure function of the [`StudySummary`]: the
 /// [`StudyView`] is rebuilt from the summary's trials and handed, with its

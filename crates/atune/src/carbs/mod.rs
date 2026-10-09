@@ -23,7 +23,7 @@
 //!   the study **minimizes**: wall-clock seconds, FLOPs, dollars — whatever the
 //!   objective reports. It is a *value the user returns*, exactly as CARBS's
 //!   `ObservationInParam.cost` is, and deliberately **not** measured from the
-//! trial's own wall-clock: a clock-derived cost would break the determinism
+//!   trial's own wall-clock: a clock-derived cost would break the determinism
 //!   contract and be meaningless under
 //!   [`ManualClock`](atune_core::clock::ManualClock).
 //!

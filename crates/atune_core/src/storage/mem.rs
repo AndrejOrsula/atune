@@ -1,4 +1,5 @@
 //! The reference in-memory [`Storage`] backend — see [`MemStorage`].
+
 use crate::attrs::{UserAttrs, validate_user_attr_key};
 use crate::clock::{Clock, ManualClock};
 use crate::error::{Error, Result};
@@ -94,9 +95,9 @@ struct Inner {
 ///
 /// This is the default backend, the one tests use, the one a `wasm32` build
 /// uses, and — because it is the simplest thing that can uphold every
-/// invariant the seam states — the **oracle** the journal
-/// sqlite and remote backends are compared against through the
-/// shared conformance suite (`atune_core`'s `conformance` feature).
+/// invariant the seam states — the **oracle** the journal, sqlite and remote
+/// backends are compared against through the shared conformance suite
+/// (`atune_core`'s `conformance` feature).
 ///
 /// `Send + Sync` and usable from any number of threads (and from `wasm32`,
 /// where there is only one). Nothing is persisted: dropping the value drops
@@ -743,9 +744,9 @@ impl Storage for MemStorage {
             // recorded here and do not participate in the compatibility gate
             // until a `write_params` supplies them.
             trial.params = template.fixed;
-            // The fork reference is recorded verbatim and not resolved:
-            // produces no forks, and validating a link nothing follows would
-            // only invent a failure mode.
+            // The fork reference is recorded verbatim and not resolved: storage
+            // never follows the link, and validating it would only invent a
+            // failure mode.
             trial.parent = template.parent;
         }
 
@@ -2145,8 +2146,8 @@ mod tests {
         assert_eq!(child.parent, Some(record.id));
         assert_eq!(child.params.get("lr"), Some(&ParamValue::F64(0.25)));
 
-        // An unresolvable parent is recorded rather than validated: nothing
-        // follows the link.
+        // An unresolvable parent is recorded rather than validated: storage
+        // never follows the link.
         let orphan = storage
             .create_trial(
                 study,
@@ -2500,7 +2501,7 @@ mod tests {
             )
             .unwrap();
         let (deltas, after) = storage.sync(study, cursor).unwrap();
-        assert!(deltas.is_empty());
+        assert_eq!(deltas, [] as [crate::trial::TrialDelta; 0]);
         assert_eq!(after, cursor);
     }
 

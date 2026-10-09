@@ -14,7 +14,7 @@
 //! `parallelism(1)`, each `optimize` call **resumes** that same study through
 //! [`builder().load(id)`](atune_facade::study::StudyBuilder::load) with a
 //! bounded, parallel handle — which also restores sampler/scheduler state from
-//! storage (the state seam), so DEHB/CMA-ES/PBT resume correctly. The
+//! storage (the sampler/scheduler state seam), so DEHB/CMA-ES/PBT resume correctly. The
 //! bound is `base + n_trials` trials, where `base` is the study's current trial
 //! count; a fanned trial is **one** trial (its `k` replicates are sub-results,
 //! not separate trials), so exactly `n_trials` new trials run regardless of fan width. With
@@ -1040,7 +1040,7 @@ impl Study {
         // numpy's `from_vec` `.expect()`s the C-API capsule, so a missing numpy
         // would panic *across the FFI* (a `BaseException` that escapes
         // `except atune.AtuneError`). Probe first and surface a clean
-        // `AtuneError` instead — safety rule (no panics on library paths.
+        // `AtuneError` instead — library paths never panic
         // numpy is a declared wheel dependency (`pyproject.toml`), so this only
         // bites in a hand-assembled environment without it.
         py.import("numpy").map_err(|_| {

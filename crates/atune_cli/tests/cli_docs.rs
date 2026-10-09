@@ -2,8 +2,8 @@
     clippy::panic,
     reason = "an integration test refuses a hostile environment by panicking"
 )]
-//! Every command in the CLI documentation runs, and prints what the
-//! documentation says it prints.
+//! The CLI documentation gate: every command in the CLI documentation
+//! runs, and prints what the documentation says it prints.
 //!
 //! The cases are the Markdown files in `examples/cli/`, and they are not test
 //! fixtures with sentences attached — they *are* the CLI how-to prose. Each one
@@ -73,17 +73,17 @@ const CASES_DIR: &str = "../../examples/cli";
 /// Neither is decoration. `trycmd` reacts to a glob that matches nothing by
 /// printing `There are no trycmd tests enabled yet` on stderr and **passing**
 /// (`runner.rs`: `if self.cases.is_empty()`), so a moved or renamed directory
-/// would turn into a gate that cannot go red —
-/// exactly the failure mode to avoid. And a case
-/// without its `.out/` sibling runs in the repository instead of in a sandbox
-/// (see above), which is a silent one-shot pass rather than a visible failure.
-/// Both are cheap to check and impossible to notice.
+/// would turn this test into a gate that cannot go red — exactly the
+/// vacuous-pass failure mode. And a case without its `.out/` sibling runs in
+/// the repository instead of in a sandbox (see above), which is a silent
+/// one-shot pass rather than a visible failure. Both are cheap to check and impossible to notice.
 fn documented_cases() -> Vec<std::path::PathBuf> {
     let entries = std::fs::read_dir(CASES_DIR).unwrap_or_else(|error| {
         panic!(
             "cannot read {CASES_DIR}: {error}. The CLI documentation cases live \
-             there and this test is the gate that runs them; if they moved, update the \
-             test to point to their new location."
+             there and this test is the gate that runs them; if they moved, this \
+             file and gate 12 in `docs/project/contributing.md` move with \
+             them."
         )
     });
     let mut cases: Vec<std::path::PathBuf> = entries
@@ -128,7 +128,7 @@ fn refuse_a_leaking_environment() {
     }
 }
 
-/// Every `console` block of every `examples/cli/*.md`, run and compared.
+/// The gate. Every `console` block of every `examples/cli/*.md`, run and compared.
 ///
 /// `atune` resolves to the binary this package builds, through `trycmd`'s
 /// cargo-bin lookup, so the documentation is tested against the CLI in the tree

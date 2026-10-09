@@ -31,7 +31,8 @@ lie the type system can prevent. Use the front instead: `pareto_front()` in
 Rust, the `best_trials` property in Python.
 
 The front is what you present. Its *size* is also the first diagnostic: a front
-holding every trial in the study means your objectives do not actually conflict.
+holding every trial in the study means no configuration is simply worse than
+another, so the study cannot tell waste from trade-off.
 
 ## Make sure your objectives conflict
 
@@ -39,69 +40,39 @@ This is the trap, and it is easy to walk into with a plausible-looking objective
 
 If one objective is a strictly monotone function of the other, then no
 configuration can dominate any other — every trial is non-dominated and the
-"front" is the whole study. Measured on an earlier version of the example above,
-where error was `1 / (1 + capacity)` against a cost equal to capacity: **48 of 48**
-trials sat on the front, and the page would have shown a beautifully useless
-result.
-
-The fix is a dimension along which a configuration can be simply *worse* — wasteful
-rather than merely expensive. Adding a learning rate, which affects error and costs
-nothing, made waste dominable: the front is now 9 of 48. Before trusting a
-multi-objective study, check that its front is a fraction of the trials rather than
-all of them.
+front is the whole study. Check that the front is a fraction of the trials before
+trusting the trade-offs.
 
 ## Constraints
 
 A constraint is different from an objective: you do not want to trade it off, you
-want it respected. Two ways, and the choice depends on whether a violation is
-knowable up front.
-
-In a Rust objective, a post-evaluation constraint belongs in the canonical
-constraint side-channel: call `TrialCtx::record_constraints(&[...])`. Values
-`≤ 0` are satisfied and values `> 0` are violated. These values are typed trial
-state, not another objective column, so constrained dominance puts declared
-feasible trials first, ranks declared infeasible trials by total violation, and
-does not treat an undeclared trial as proof of feasibility. A multi-seed fan
-records one vector per replicate and carries the componentwise worst vector, so
-feasibility must hold for every seed.
+want it respected. The choice depends on whether a violation is knowable up front.
 
 **If it is knowable from the parameters alone**, express it in the search space so
 infeasible configurations are never proposed. A width that must be a multiple of
 eight is a stepped distribution, not a penalty.
 
-**If it is only knowable after evaluating**, report the violation as an objective
-to be minimised toward zero, or fail the trial. A failed trial is recorded as
-`Failed` and excluded from the front, which is usually what you want: a
-configuration that violated a hard limit is not a trade-off, it is out.
+**If it is only knowable after evaluating**, a Rust objective records it in the
+canonical constraint side-channel: call `TrialCtx::record_constraints(&[...])`.
+Values `≤ 0` are satisfied and values `> 0` are violated. These values are typed
+trial state, not another objective column, so constrained dominance puts declared
+feasible trials first, ranks declared infeasible trials by total violation, and
+does not treat an undeclared trial as proof of feasibility. A multi-seed fan
+records one vector per replicate and carries the componentwise worst vector, so
+feasibility must hold for every seed.
+
+The Python binding has no `Trial.record_constraints`; it can only read canonical
+values another producer wrote, through `FrozenTrial.constraints` (`None` means no
+declaration). Without it, fail the trial for a hard limit or report the violation
+as an objective to be minimised toward zero — not the canonical feasibility-first
+semantics. A failed trial is recorded as `Failed` and excluded from the front,
+which is usually what you want: a configuration that violated a hard limit is not
+a trade-off, it is out.
 
 Resist the third option — a large penalty added to another objective. It makes the
 objective discontinuous exactly where the sampler most needs to model it, and it
 turns "infeasible" into "very slightly worse than feasible" at whatever scale you
 picked for the penalty.
-
-The Python binding currently has no `Trial.record_constraints` declaration
-method. It can read canonical values produced by another producer through
-`FrozenTrial.constraints` (`None` means no declaration), but a Python objective
-cannot currently write this side-channel. For Python, use a search-space
-restriction, fail a trial for a hard post-evaluation limit, or model the
-violation as another objective with the understanding that this is not the
-canonical feasibility-first constraint semantics. Python declaration parity is a
-separate product follow-up.
-
-## What the parity gate does and does not cover here
-
-{{ code_block("multiobjective", section="parity") }}
-
-A multi-objective parity block prints `best.value.<metric>` per objective, sorted
-by metric name, so this pair compares ten fields — more than any other. But it
-compares them for **one** trial: the front's lowest-error member, ties broken by
-trial number.
-
-That is an honest limitation rather than a hidden one. The front's *shape* is not
-compared, so a change that added or removed members while leaving the lowest-error
-one alone would pass the gate. The trial it does compare is downstream of the
-non-dominated sort and the crowding distance, so it is not a weak check — but if
-you are changing NSGA-II's selection, this gate is not what will catch you.
 
 ## Python and Rust differ here
 

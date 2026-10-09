@@ -54,7 +54,7 @@
 //!
 //! [`Dehb`] is the first genuinely **stateful** sampler: it carries DE
 //! populations, one per multi-fidelity budget, that cannot be recomputed from
-//! history — so it is the first real consumer of the state seam
+//! history — so it is the first real consumer of the sampler-state seam
 //! ([`state`](Sampler::state)/[`restore_state`](Sampler::restore_state)), and a
 //! study reopened from storage continues with the exact populations it left.
 //! Like [`Tpe`] it is single-worker deterministic and parallel-replayable.
@@ -65,12 +65,6 @@
 //! [`StudyView::best`](crate::study::StudyView::best) deliberately refuses for a
 //! multi-objective study. Like [`Dehb`] it is stateful, single-worker
 //! deterministic and parallel-replayable.
-//!
-//! # Status
-//!
-//! The trait is frozen. Besides `Random` and `Grid`, this module provides the
-//! history-dependent [`Tpe`], the quasi-random [`Qmc`] and the
-//! stateful [`Dehb`], plus the multi-objective [`Nsga2`].
 
 pub mod dehb;
 mod grid;
@@ -197,13 +191,12 @@ pub trait Sampler: Send + Sync {
     /// Whether this sampler enumerates a snapshot of the space it was
     /// constructed with, rather than the space each ask presents.
     ///
-    /// The sampler states this refusal rule itself because it is not
-    /// observable from the outside: a snapshotting
-    /// sampler has `state() == None` yet still cannot honour a growing
-    /// bound — the snapshot's cardinality would change underneath the
-    /// enumeration. A study that declares an open search space refuses such
-    /// a sampler at `create`. The default is `false`, which is correct for
-    /// every sampler that asks the space it is handed.
+    /// The sampler states this itself because it is not observable from the
+    /// outside: a snapshotting sampler has `state() == None` yet still cannot
+    /// honour a growing bound — the snapshot's cardinality would change
+    /// underneath the enumeration. A study that declares an open search space
+    /// refuses such a sampler at `create`. The default is `false`, which is
+    /// correct for every sampler that asks the space it is handed.
     fn snapshots_space(&self) -> bool {
         false
     }

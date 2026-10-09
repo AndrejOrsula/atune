@@ -1,7 +1,8 @@
-//! The public behavior property, asserted end to end through the facade.
+//! The trial-number-indexed determinism property, asserted end to end through
+//! the facade.
 //!
-//! The determinism contract guarantees that under a stateless
-//! sampler the parameters of trial number *n* are a pure function of
+//! Trial-number-indexed determinism: under
+//! a stateless sampler the parameters of trial number *n* are a pure function of
 //! `(study seed, n, space)` — independent of wall clock, thread interleaving,
 //! completion order and worker count. What that buys a user is the claim the
 //! quickstart makes: **a fixed seed evaluates the same configurations whether
@@ -76,7 +77,7 @@ fn a_fixed_seed_reproduces_itself() {
     assert_eq!(run(1), run(1));
 }
 
-/// The exit criterion: the same seed, run on four threads and on one, produces
+/// The headline property: the same seed, run on four threads and on one, produces
 /// the *same* trial-number-to-assignment map.
 ///
 /// Completion order and the best value at any instant may differ; the set of

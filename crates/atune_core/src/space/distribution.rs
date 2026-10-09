@@ -13,16 +13,14 @@
 //! a schema entry. Errors raised here use the placeholder name `<unnamed>`;
 //! callers that know the name (the suggest API, the schema) are expected to
 //! re-map them.
+
 use crate::error::{Error, Result};
 use crate::space::value::{CatChoices, ParamValue, ValueKind};
 use serde::{Deserialize, Serialize};
 
-/// Relative tolerance used when checking that a value sits on a step grid.
-///
-/// The constructors use the *same* number when deciding whether a declared
-/// `high` already lies on the step grid (see [`Distribution::new_float`]), so
-/// that "the constructor kept my `high`" and "`contains(high)`" are the same
-/// question.
+/// Maximum float rounding allowance for a value reconstructed from its grid
+/// cell. The effective allowance is also bounded by a few ULPs and one quarter
+/// of a cell, so it cannot admit a resolvable half-cell.
 const GRID_TOLERANCE: f64 = 1e-9;
 
 /// The largest grid [`Distribution::grid_values`] will materialize.
@@ -65,10 +63,11 @@ fn cells_between(hi: f64, lo: f64, step: f64) -> f64 {
 
 /// The cell count `n` and the exact last grid point of a stepped float range.
 ///
-/// The `high` bound is treated as on-grid when the cell count is within
-/// [`GRID_TOLERANCE`] of an integer — in which case `high` itself is returned
-/// verbatim as the last grid point, so no arithmetic can make it drift.
-/// Otherwise the count is floored and the last grid point is `low + n * step`.
+/// The `high` bound is treated as on-grid when it matches the reconstructed
+/// nearest grid point within [`float_grid_match`] — in which case `high` itself
+/// is returned verbatim as the last grid point, so no arithmetic can make it
+/// drift. Otherwise the count is floored and the last grid point is
+/// `low + n * step`.
 ///
 /// Returns `None` when the cell count is not finite: the grid is then finer
 /// than `f64` can index, and callers saturate rather than collapse. A span too
@@ -80,12 +79,36 @@ fn float_grid(low: f64, high: f64, step: f64) -> Option<(f64, f64)> {
         return None;
     }
     let rounded = cells.round();
-    if rounded >= 0.0 && (cells - rounded).abs() <= GRID_TOLERANCE * cells.abs().max(1.0) {
+    let reconstructed = rounded.mul_add(step, low);
+    if rounded >= 0.0 && float_grid_match(high, reconstructed, step) {
         Some((rounded, high))
     } else {
         let n = cells.floor().max(0.0);
         Some((n, n.mul_add(step, low)))
     }
+}
+
+/// Whether `value` is a representational rounding of the grid point.
+///
+/// Comparing the quotient to an integer with a relative tolerance grows the
+/// tolerance in proportion to the cell index, eventually treating a true
+/// half-cell as aligned. Reconstructing the candidate and allowing only a few
+/// value ULPs avoids that growth. The quarter-cell cap keeps this test strict
+/// even when the value's ULP is larger than the grid step.
+fn float_grid_match(value: f64, reconstructed: f64, step: f64) -> bool {
+    if !value.is_finite() || !reconstructed.is_finite() {
+        return false;
+    }
+    let magnitude = value.abs().max(reconstructed.abs());
+    let ulp = if magnitude == 0.0 {
+        f64::from_bits(1)
+    } else {
+        f64::from_bits(magnitude.to_bits() + 1) - magnitude
+    };
+    let allowance = (ulp * 4.0)
+        .min(step * 0.25)
+        .min(GRID_TOLERANCE * step.max(1.0));
+    (value - reconstructed).abs() <= allowance
 }
 
 /// Whether a finite cell coordinate identifies an integer cell.
@@ -156,9 +179,10 @@ impl Scale {
 /// `grid_values` and `from_unit` would each have to guess. So
 /// `Distribution::float_step(0.0, 11.0, 3.0)` stores `high == 9.0`, and the
 /// *effective* bounds are always the ones the distribution reports. A `high`
-/// that is already on the grid (within a relative `1e-9`) is kept
-/// bit-for-bit: `Distribution::float_step(0.0, 0.7, 0.1)` keeps `0.7` and has
-/// eight grid points, even though `0.7 / 0.1` is not exact in binary.
+/// that reconstructs to the nearest grid point within the bounded
+/// float-rounding allowance is kept bit-for-bit:
+/// `Distribution::float_step(0.0, 0.7, 0.1)` keeps `0.7` and has eight grid
+/// points, even though `0.7 / 0.1` is not exact in binary.
 ///
 /// A hand-built variant skips that normalization, so its `high` may sit off
 /// the grid. The methods stay consistent regardless — they derive the grid
@@ -237,7 +261,7 @@ impl Distribution {
     /// assert!(matches!(d, Distribution::Float { high, .. } if high == 9.0));
     /// assert_eq!(d.cardinality(), Some(4)); // 0, 3, 6, 9
     ///
-    /// // 0.7 is on the grid (to within the grid tolerance), so it is kept.
+    /// // 0.7 reconstructs to the nearest grid point, so it is kept.
     /// let e = Distribution::float_step(0.0, 0.7, 0.1).unwrap();
     /// assert!(matches!(e, Distribution::Float { high, .. } if high == 0.7));
     /// assert_eq!(e.cardinality(), Some(8));
@@ -255,11 +279,11 @@ impl Distribution {
     /// # Normalization
     ///
     /// With a `step`, the *stored* `high` is the last grid point rather than
-    /// the declared bound. `(high - low) / step` is computed; if it is within
-    /// the grid tolerance (relative, `1e-9` — the same one
-    /// [`contains`](Distribution::contains) uses) of an integer `n`, the declared
-    /// `high` is kept verbatim, otherwise `n` is floored and `high` is
-    /// rewritten to `low + n * step`. This matches Optuna, which likewise
+    /// the declared bound. `(high - low) / step` is computed; if the declared
+    /// `high` matches the reconstructed nearest grid point within the bounded
+    /// float-rounding allowance used by [`contains`](Distribution::contains),
+    /// `high` is kept verbatim. Otherwise the cell count is floored and `high`
+    /// is rewritten to `low + n * step`. This matches Optuna, which likewise
     /// adjusts `high` for stepped distributions, and it is what makes
     /// [`contains`](Distribution::contains),
     /// [`cardinality`](Distribution::cardinality),
@@ -433,9 +457,8 @@ impl Distribution {
     /// superset, and (for a stepped support) a grid still anchored so that
     /// every point `seed` supported remains supported.
     ///
-    /// A *predicate*, deliberately not on the suggest hot path (
-    /// deleted it from there): the monotonicity property test and `atune
-    /// doctor` are its consumers.
+    /// A *predicate*, deliberately kept off the suggest hot path: the
+    /// monotonicity property test and `atune doctor` are its consumers.
     #[must_use]
     #[allow(
         clippy::similar_names,
@@ -610,7 +633,7 @@ impl Distribution {
     /// `true` if `value` lies in this distribution's support.
     ///
     /// For a stepped distribution the value must also sit **on the grid**
-    /// (within a relative tolerance of `1e-9` for floats). An invalid
+    /// (within the bounded reconstructed float-rounding allowance). An invalid
     /// distribution contains nothing.
     ///
     /// One float grid cannot be indexed at all: when `(v - low) / step`
@@ -635,6 +658,12 @@ impl Distribution {
                     return false;
                 }
                 step.is_none_or(|step| {
+                    // `from_unit` deliberately leaves this range unsnapped:
+                    // its full cell count cannot be represented, so every
+                    // in-range f64 belongs to the effective support.
+                    if float_grid(*low, *high, step).is_none() {
+                        return true;
+                    }
                     let cells = cells_between(*v, *low, step);
                     if !cells.is_finite() {
                         // The grid is finer than `f64` can index (a subnormal
@@ -646,7 +675,7 @@ impl Distribution {
                         // in-range value is on such a grid.
                         return true;
                     }
-                    (cells - cells.round()).abs() <= GRID_TOLERANCE * cells.abs().max(1.0)
+                    float_grid_match(*v, cells.round().mul_add(step, *low), step)
                 })
             }
             (
@@ -845,14 +874,31 @@ impl Distribution {
                         "expected an integer in [{low}, {high}], got {v}"
                     )));
                 }
-                if *log {
-                    ratio(
-                        int_to_f64(*v).ln(),
-                        int_to_f64(*low).ln(),
-                        int_to_f64(*high).ln(),
-                    )
-                } else {
+                if v == low {
+                    0.0
+                } else if v == high {
+                    1.0
+                } else if *log {
+                    if int_exactly_f64(*low)
+                        && int_exactly_f64(*high)
+                        && int_to_f64(*low).ln().to_bits() != int_to_f64(*high).ln().to_bits()
+                    {
+                        ratio(
+                            int_to_f64(*v).ln(),
+                            int_to_f64(*low).ln(),
+                            int_to_f64(*high).ln(),
+                        )
+                    } else {
+                        ratio(
+                            int_relative_log(*v, *low),
+                            0.0,
+                            int_relative_log(*high, *low),
+                        )
+                    }
+                } else if int_exactly_f64(*low) && int_exactly_f64(*high) && int_exactly_f64(*v) {
                     ratio(int_to_f64(*v), int_to_f64(*low), int_to_f64(*high))
+                } else {
+                    int_relative_ratio(*v, *low, *high)
                 }
             }
             (Self::Cat { choices }, ParamValue::Cat(index)) => {
@@ -946,18 +992,45 @@ impl Distribution {
                 log,
                 step,
             } => {
-                let raw = if *log {
-                    lerp(int_to_f64(*low).ln(), int_to_f64(*high).ln(), u).exp()
+                if u <= 0.0 {
+                    ParamValue::I64(*low)
+                } else if u >= 1.0 {
+                    let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
+                    let last = i128::from(*low) + max_cells * i128::from(*step);
+                    ParamValue::I64(i128_to_i64_clamped(last, *low, *high))
+                } else if *log
+                    && (!int_exactly_f64(*low)
+                        || !int_exactly_f64(*high)
+                        || int_to_f64(*low).ln().to_bits() == int_to_f64(*high).ln().to_bits())
+                {
+                    let relative_span = int_relative_log(*high, *low);
+                    let offset = int_to_f64(*low) * (u * relative_span).exp_m1();
+                    let cells = f64_to_i128_saturating((offset / int_to_f64(*step)).round()).clamp(
+                        0,
+                        (i128::from(*high) - i128::from(*low)) / i128::from(*step),
+                    );
+                    let snapped = i128::from(*low) + cells * i128::from(*step);
+                    ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
+                } else if !*log && (!int_exactly_f64(*low) || !int_exactly_f64(*high)) {
+                    let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
+                    let cells = f64_to_i128_saturating((int_to_f64_i128(max_cells) * u).round())
+                        .clamp(0, max_cells);
+                    let snapped = i128::from(*low) + cells * i128::from(*step);
+                    ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
                 } else {
-                    lerp(int_to_f64(*low), int_to_f64(*high), u)
-                };
-                let cells = ((raw - int_to_f64(*low)) / int_to_f64(*step))
-                    .round()
-                    .max(0.0);
-                let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
-                let cells = f64_to_i128_saturating(cells).clamp(0, max_cells);
-                let snapped = i128::from(*low) + cells * i128::from(*step);
-                ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
+                    let raw = if *log {
+                        lerp(int_to_f64(*low).ln(), int_to_f64(*high).ln(), u).exp()
+                    } else {
+                        lerp(int_to_f64(*low), int_to_f64(*high), u)
+                    };
+                    let cells = ((raw - int_to_f64(*low)) / int_to_f64(*step))
+                        .round()
+                        .max(0.0);
+                    let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
+                    let cells = f64_to_i128_saturating(cells).clamp(0, max_cells);
+                    let snapped = i128::from(*low) + cells * i128::from(*step);
+                    ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
+                }
             }
             Self::Cat { choices } => ParamValue::Cat(cell_index(u, choices.count())),
             Self::Bool => ParamValue::Bool(cell_index(u, 2) == 1),
@@ -1033,6 +1106,32 @@ fn cell_index(u: f64, count: u32) -> u32 {
     reason = "transforms are defined in f64; ranges beyond 2^53 lose resolution by design"
 )]
 fn int_to_f64(v: i64) -> f64 {
+    v as f64
+}
+
+/// Whether converting `v` to `f64` preserves every integer bit.
+fn int_exactly_f64(v: i64) -> bool {
+    v.unsigned_abs() <= (1_u64 << 53)
+}
+
+/// Linear unit coordinate from exact integer-relative differences.
+fn int_relative_ratio(value: i64, low: i64, high: i64) -> f64 {
+    let offset = i128::from(value) - i128::from(low);
+    let span = i128::from(high) - i128::from(low);
+    (int_to_f64_i128(offset) / int_to_f64_i128(span)).clamp(0.0, 1.0)
+}
+
+/// Stable `ln(value / base)` for positive integers, preserving small offsets.
+fn int_relative_log(value: i64, base: i64) -> f64 {
+    let offset = i128::from(value) - i128::from(base);
+    (int_to_f64_i128(offset) / int_to_f64(base)).ln_1p()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "unit coordinates are f64; exact i128 differences preserve endpoints and nearby integer offsets"
+)]
+fn int_to_f64_i128(v: i128) -> f64 {
     v as f64
 }
 
@@ -1533,6 +1632,120 @@ mod tests {
         );
     }
 
+    /// Integer transforms must preserve adjacent support values beyond the
+    /// exact-integer range of `f64`, as well as both endpoints of the full
+    /// `i64` range. Log transforms need the same endpoint guarantee when the
+    /// bounds are too close for their logarithms to differ in `f64`.
+    #[test]
+    fn integer_transforms_preserve_exact_support_above_two_to_the_53() {
+        let two_to_53 = 9_007_199_254_740_992_i64;
+        for d in [
+            Distribution::int(two_to_53, two_to_53 + 1).unwrap(),
+            Distribution::int(-two_to_53 - 1, -two_to_53).unwrap(),
+        ] {
+            let Distribution::Int { low, high, .. } = &d else {
+                panic!("expected an integer distribution, got {d:?}");
+            };
+            assert_eq!(d.from_unit(0.0).unwrap(), i(*low));
+            assert_eq!(d.from_unit(1.0).unwrap(), i(*high));
+            assert_eq!(d.to_unit(&i(*low)).unwrap(), 0.0);
+            assert_eq!(d.to_unit(&i(*high)).unwrap(), 1.0);
+        }
+
+        // Integer step normalization is exact even when neighboring values
+        // collapse to the same `f64`.
+        let stepped = Distribution::int_step(two_to_53, two_to_53 + 5, 2).unwrap();
+        assert!(matches!(
+            stepped,
+            Distribution::Int { low, high, step: 2, .. }
+                if low == two_to_53 && high == two_to_53 + 4
+        ));
+        assert_eq!(stepped.from_unit(0.0).unwrap(), i(two_to_53));
+        assert_eq!(stepped.from_unit(1.0).unwrap(), i(two_to_53 + 4));
+        assert_eq!(stepped.to_unit(&i(two_to_53 + 4)).unwrap(), 1.0);
+
+        let full = Distribution::int(i64::MIN, i64::MAX).unwrap();
+        assert_eq!(full.to_unit(&i(i64::MIN)).unwrap(), 0.0);
+        assert_eq!(full.to_unit(&i(i64::MAX)).unwrap(), 1.0);
+        assert_eq!(full.from_unit(0.0).unwrap(), i(i64::MIN));
+        assert_eq!(full.from_unit(1.0).unwrap(), i(i64::MAX));
+
+        let log = Distribution::int_log(two_to_53, two_to_53 + 1).unwrap();
+        assert_eq!(log.to_unit(&i(two_to_53)).unwrap(), 0.0);
+        assert_eq!(log.to_unit(&i(two_to_53 + 1)).unwrap(), 1.0);
+        assert_eq!(log.from_unit(0.0).unwrap(), i(two_to_53));
+        assert_eq!(log.from_unit(1.0).unwrap(), i(two_to_53 + 1));
+
+        // Positive log interiors stay distinguishable when absolute integer
+        // logs collapse or lose precision. The narrow case's endpoints are
+        // adjacent at a magnitude where both convert to the same `f64`.
+        let narrow_log = Distribution::int_log(two_to_53, two_to_53 + 8).unwrap();
+        let narrow_mid = two_to_53 + 4;
+        assert!((narrow_log.to_unit(&i(narrow_mid)).unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(narrow_log.from_unit(0.5).unwrap(), i(narrow_mid));
+
+        let broad_log = Distribution::int_log(1, i64::MAX).unwrap();
+        let broad_interior = 1_000_000_000;
+        let broad_unit = broad_log.to_unit(&i(broad_interior)).unwrap();
+        assert!(broad_unit.is_finite() && (0.0..1.0).contains(&broad_unit));
+        let broad_round_trip = broad_log.from_unit(broad_unit).unwrap();
+        assert!(broad_log.contains(&broad_round_trip));
+        assert!((broad_log.to_unit(&broad_round_trip).unwrap() - broad_unit).abs() < 1e-8);
+
+        // Ordinary ranges retain their familiar transform values.
+        let ordinary = Distribution::int(-10, 10).unwrap();
+        assert_eq!(ordinary.from_unit(0.0).unwrap(), i(-10));
+        assert_eq!(ordinary.from_unit(0.5).unwrap(), i(0));
+        assert_eq!(ordinary.from_unit(1.0).unwrap(), i(10));
+        assert_eq!(ordinary.to_unit(&i(0)).unwrap(), 0.5);
+    }
+
+    /// `from_unit(1)` must return the last reachable cell, even when a
+    /// hand-built stepped integer distribution retains an off-grid `high`.
+    #[test]
+    fn stepped_integer_from_unit_endpoint_stays_on_support() {
+        let two_to_53 = 9_007_199_254_740_992_i64;
+        let cases = [
+            Distribution::Int {
+                low: 0,
+                high: 11,
+                log: false,
+                step: 3,
+            },
+            Distribution::Int {
+                low: two_to_53,
+                high: two_to_53 + 11,
+                log: false,
+                step: 3,
+            },
+            Distribution::Int {
+                low: -10,
+                high: 1,
+                log: false,
+                step: 4,
+            },
+        ];
+
+        for (distribution, expected) in cases.into_iter().zip([9, two_to_53 + 9, -2]) {
+            assert!(distribution.validate().is_ok(), "{distribution:?}");
+            let Distribution::Int { high, .. } = &distribution else {
+                panic!("expected an integer distribution, got {distribution:?}");
+            };
+            assert!(!distribution.contains(&i(*high)));
+            for u in [1.0, 2.0, f64::INFINITY] {
+                let value = distribution.from_unit(u).unwrap();
+                assert_eq!(value, i(expected), "u={u}, {distribution:?}");
+                assert!(distribution.contains(&value), "{distribution:?}: {value:?}");
+            }
+            for u in [-1.0, f64::NEG_INFINITY] {
+                let Distribution::Int { low, .. } = &distribution else {
+                    panic!("expected an integer distribution, got {distribution:?}");
+                };
+                assert_eq!(distribution.from_unit(u).unwrap(), i(*low));
+            }
+        }
+    }
+
     /// The [`MAX_GRID_POINTS`] ceiling is exact, and does not touch counting.
     #[test]
     fn grid_values_declines_beyond_the_ceiling_but_cardinality_does_not() {
@@ -1627,7 +1840,7 @@ mod tests {
     }
 
     /// The constructors move `high` onto the grid — or keep it, when it is
-    /// already there to within the grid tolerance.
+    /// already there within the bounded float-rounding allowance.
     #[test]
     fn stepped_constructors_snap_high_onto_the_grid() {
         // Span is not a whole number of steps: `high` moves down.
@@ -1638,7 +1851,8 @@ mod tests {
         );
         assert_eq!(d.cardinality(), Some(4));
 
-        // Span *is* a whole number of steps, but only within tolerance
+        // Span *is* a whole number of steps, but reconstruction differs by
+        // one float ULP
         // (0.7 / 0.1 == 6.999999999999999 in binary): `high` is kept verbatim.
         let e = Distribution::float_step(0.0, 0.7, 0.1).unwrap();
         assert!(
@@ -1669,6 +1883,55 @@ mod tests {
         let raw_int = r#"{"Int":{"low":0,"high":10,"log":false,"step":3}}"#;
         let parsed_int: Distribution = serde_json::from_str(raw_int).unwrap();
         assert_eq!(parsed_int, Distribution::int_step(0, 10, 3).unwrap());
+    }
+
+    /// Float grid tolerance must not grow with the cell index until it accepts
+    /// a genuine half-cell or preserves an off-grid effective upper bound.
+    /// The small decimal grid is a compatibility control: its reconstructed
+    /// point differs by one float ULP and remains within the bounded allowance.
+    #[test]
+    fn large_float_grid_indices_reject_half_cells_and_normalize_high() {
+        let grid = Distribution::float_step(0.0, 1_000_000_000.0, 1.0).unwrap();
+        assert!(!grid.contains(&f(999_999_999.5)));
+        assert_eq!(grid.cardinality(), Some(1_000_000_001));
+        for u in [0.0, 0.5, 0.999_999_999_5, 1.0] {
+            let value = grid.from_unit(u).unwrap();
+            assert!(grid.contains(&value), "u={u} produced {value:?}");
+        }
+
+        let normalized = Distribution::float_step(0.0, 1_000_000_000.5, 1.0).unwrap();
+        assert!(matches!(
+            normalized,
+            Distribution::Float { high, .. } if high == 1_000_000_000.0
+        ));
+        assert_eq!(normalized.cardinality(), Some(1_000_000_001));
+        assert_eq!(normalized.from_unit(1.0).unwrap(), f(1_000_000_000.0));
+
+        let decimal = Distribution::float_step(0.0, 0.7, 0.1).unwrap();
+        assert!(matches!(
+            decimal,
+            Distribution::Float { high, .. } if high == 0.7
+        ));
+        assert_eq!(decimal.cardinality(), Some(8));
+        assert!(decimal.contains(&f(0.7)));
+
+        // Preserve ordinary linear grid values and their unit mapping.
+        let ordinary = Distribution::float_step(0.0, 1.0, 0.25).unwrap();
+        assert_eq!(ordinary.from_unit(0.0).unwrap(), f(0.0));
+        assert_eq!(ordinary.from_unit(0.5).unwrap(), f(0.5));
+        assert_eq!(ordinary.from_unit(1.0).unwrap(), f(1.0));
+        assert_eq!(ordinary.to_unit(&f(0.5)).unwrap(), 0.5);
+
+        // At this origin, one float ULP is half a step. The midpoint is
+        // representable and must remain off-grid rather than being admitted
+        // by an allowance that grows with the cell index or value magnitude.
+        let origin = 9_007_199_254_740_992.0; // 2^53
+        let large_origin = Distribution::float_step(origin, origin + 40.0, 4.0).unwrap();
+        assert!(!large_origin.contains(&f(origin + 2.0)));
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let value = large_origin.from_unit(u).unwrap();
+            assert!(large_origin.contains(&value), "u={u} produced {value:?}");
+        }
     }
 
     /// The load-bearing property of a stepped range: `contains`, `cardinality`,

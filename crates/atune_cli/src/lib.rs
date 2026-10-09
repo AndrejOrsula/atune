@@ -24,7 +24,7 @@
 //!   a crowded bound, an inert parameter, a scale that hides the optimum, a
 //!   sampler that no longer fits;
 //! - `serve` — expose a study over TCP so remote workers share it through
-//!  `RemoteStorage`; the one subcommand that *is* a server, and the only
+//!   `RemoteStorage`; the one subcommand that *is* a server, and the only
 //!   one whose default (loopback) and non-loopback-opt-in warning are a security
 //!   posture ([add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)).
 //!

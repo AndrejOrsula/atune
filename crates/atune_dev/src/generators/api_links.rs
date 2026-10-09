@@ -1,4 +1,4 @@
-//! `api-links` — `docs/api_links.yml`, the checked API-link map of point 3.
+//! `api-links` — `docs/api_links.yml`, the checked API-link map.
 //!
 //! # What the map is for
 //!
@@ -39,13 +39,12 @@
 //! - **CLI**: `atune_cli::Cli::command()`, the same clap tree the `cli` generator
 //!   walks, so a command appears in the map because clap knows about it.
 //!
-//! the *Needs* column says this generator needs a **built wheel**, which is why
-//! it alone was to wait for `docs.yml`. Measured: it does not. The Python half of
-//! the map is the module's `__all__` and its classes' members, which
-//! `append_to_inittab!` + `Python::initialize()` deliver in-process exactly as
-//! they do for `pystub`. That is the third wrong entry in that column
-//! and it leaves the full **eleven-generator**
-//! registry checkable in the fast per-push gate.
+//! This generator was once recorded as needing a **built wheel**, which is why it
+//! alone was to wait for `docs.yml`. Measured: it does not. The Python half of the
+//! map is the module's `__all__` and its classes' members, which
+//! `append_to_inittab!` + `Python::initialize()` deliver in-process exactly as they
+//! do for `pystub`. That leaves the full **eleven-generator** registry checkable in
+//! the fast per-push gate.
 //!
 //! # Where a Rust re-export's page actually lives
 //!
@@ -76,10 +75,10 @@
 //! - **A macro is documented at its crate's root**, however deep the file it is
 //!   written in. `#[macro_export] macro_rules! storage_conformance_tests` lives in
 //!   `atune_core::storage::conformance` and its only path is
-//! `atune_core::storage_conformance_tests`. Same for every proc macro.
+//!   `atune_core::storage_conformance_tests`. Same for every proc macro.
 //! - **A crate's tree is named after its lib target, not its package.**
 //!   `atune_py` is `[lib] name = "atune"`, so `cargo doc` writes it into the
-//! *facade's* directory and it has no tree of its own.
+//!   *facade's* directory and it has no tree of its own.
 //!
 //! # What the map carries, and what it deliberately does not
 //!
@@ -93,8 +92,8 @@
 //! **Rust members of an item.** `atune::Study` is in the map; `Study::optimize` is
 //! not. rustdoc's member anchors differ by kind (`#method.x`, `#tymethod.x`,
 //! `#associatedconstant.X`) and none of them is derivable from a re-export list, so
-//! a member key would be a guessed anchor — exactly the invention constraint 3
-//! forbids. Python members *are* carried, because `mkdocstrings` mints one anchor
+//! a member key would be a guessed anchor — and a generator never invents structure
+//! the code does not have. Python members *are* carried, because `mkdocstrings` mints one anchor
 //! per member and the site build validates it.
 //!
 //! **The prelude's members.** `atune::prelude::Study` is `atune::Study` by
@@ -159,7 +158,7 @@ const MAX_HOPS: usize = 8;
 /// and the section heading each one's symbols are pointed at instead.
 ///
 /// `mkdocstrings` resolves `::: atune.samplers` by looking for a file, and a
-/// `#[pymodule]` submodule of a compiled package has none — measured
+/// `#[pymodule]` submodule of a compiled package has none — measured, not assumed.
 /// `docs/api/python.md` therefore documents the two by hand under
 /// ``## `atune.samplers` `` / ``## `atune.schedulers` ``, and those headings are
 /// the honest target for a submodule symbol: the section that describes it. The
@@ -242,15 +241,15 @@ pub fn map() -> Result<ApiMap> {
 }
 
 // ---------------------------------------------------------------------------
-// The crate lists: which half of the rule a symbol falls on
+// The crate lists: which category a symbol falls into
 // ---------------------------------------------------------------------------
 
 /// Every workspace crate, and whether it is published to crates.io.
 ///
 /// Read from each manifest's own `publish` key, so the two lists in the map are
-/// the tree's answer rather than a copy of the prose — which was already wrong
-/// when this generator was written: it names four `publish = false` crates, and
-/// there are six.
+/// the tree's answer rather than a copy of a prose list — which was already wrong
+/// when this generator was written: it named four `publish = false` crates, and
+/// there were six.
 fn workspace_crates() -> Result<BTreeMap<String, bool>> {
     let directory = repo_root().join(CRATES_DIR);
     let mut directories: Vec<String> = Vec::new();
@@ -376,9 +375,9 @@ fn check_crates_cover_rust(
         let crate_name = path.split('/').next().unwrap_or_default();
         if !crates.contains_key(crate_name) {
             return Err(unclassifiable(format!(
-                "The target `{symbol}` resolves to `{path}`, whose first segment `{crate_name}` is not a \
-                 workspace crate, so the generator cannot determine whether it targets docs.rs or \
-                 the site's Rust API reference."
+                "`{symbol}` resolves to `{path}`, whose first segment `{crate_name}` is not a \
+                 workspace crate; the resolver reads the crate from there to decide between \
+                 docs.rs and /api/rust/ and cannot classify it"
             )));
         }
     }
@@ -598,7 +597,7 @@ fn rust_symbols(crates: &BTreeMap<String, bool>) -> Result<BTreeMap<String, Stri
     // Every crate's own root page. `/api/rust/` publishes every tree it builds
     // so `atune_gui`'s root is as linkable as the facade's — and until these
     // existed, `docs/api/rust.md` had to spell four `https://docs.rs/<crate>` URLs
-    // by hand, which is the rule broken on the one page about.
+    // by hand, which breaks the crate-linking rule on the one page about the Rust reference.
     for name in crates_with_own_tree(crates)? {
         insert(
             &mut walk.collected,
@@ -672,10 +671,10 @@ impl Walk<'_> {
     /// `atune_core::storage_conformance_tests`, with its page at
     /// `atune_core/macro.storage_conformance_tests.html`. The same holds for a proc
     /// macro, whose crate exports every macro at its root. Found by
-    /// `check-api-links`, which is exactly the class of mistake it exists to catch
-    /// — the facade has the same issue: its
-    /// `conformance` feature doc promises `atune::storage_conformance_tests!` and
-    /// that path does not resolve either.
+    /// `check-api-links`, which is exactly the class of mistake it exists to catch —
+    /// and it is the other half of an earlier defect, where the facade's
+    /// `conformance` feature doc promised `atune::storage_conformance_tests!` and
+    /// that path did not resolve either.
     fn declaration(&mut self, reference: &str, key: &str, doc_dir: &str, name: &str, kind: Kind) {
         let (key, doc_dir) = match kind {
             Kind::Macro | Kind::Attr | Kind::Derive => {
@@ -938,7 +937,7 @@ fn public_module_names(items: &[Item], scope: &str) -> Vec<String> {
 ///
 /// `crates/atune/src/gp` → `atune/gp`, `crates/atune/src` → `atune`. The crate's
 /// own name is the first path segment of every page in its tree, which is what
-/// [`check_crates_cover_rust`] reads to apply the rule.
+/// [`check_crates_cover_rust`] reads to validate Rustdoc coverage.
 fn doc_dir_of(scope: &str) -> String {
     let trimmed = scope.trim_start_matches(&format!("{CRATES_DIR}/"));
     match trimmed.split_once("/src") {
@@ -951,7 +950,7 @@ fn doc_dir_of(scope: &str) -> String {
 ///
 /// `lib.rs` and `mod.rs` are their containing directory; `foo.rs` is `foo/`. This
 /// is what a **relative** `pub use` path is resolved against, and getting it wrong
-/// is the latent bug recorded: `pub use gp::TvGp;` inside
+/// was a latent bug: `pub use gp::TvGp;` inside
 /// `crates/atune/src/pb2/mod.rs` means `crate::pb2::gp::TvGp`, not `crate::gp`.
 fn module_dir_of(path: &str) -> String {
     match path.rsplit_once('/') {
@@ -1347,14 +1346,13 @@ impl Sources {
     /// The source directory a re-export path names, relative to the file that
     /// spells it.
     ///
-    /// Three forms, and the third is the one that was wrong for six slices
-    /// `crate::a::b` is absolute from the referencing file's crate
-    /// root. A first segment naming a workspace crate is that crate's root. Anything
-    /// else is **relative to the referencing file's own module directory** — not to
-    /// its crate root, which is only the same thing in a crate-root file. So
-    /// `pub use gp::TvGp;` in `crates/atune/src/pb2/mod.rs` is
-    /// `crates/atune/src/pb2/gp`, and reading it as `crates/atune/src/gp` finds a
-    /// different module that happens to exist.
+    /// Three forms, and the third is the one that was once wrong. `crate::a::b` is
+    /// absolute from the referencing file's crate root. A first segment naming a
+    /// workspace crate is that crate's root. Anything else is **relative to the
+    /// referencing file's own module directory** — not to its crate root, which is
+    /// only the same thing in a crate-root file. So `pub use gp::TvGp;` in
+    /// `crates/atune/src/pb2/mod.rs` is `crates/atune/src/pb2/gp`, and reading it as
+    /// `crates/atune/src/gp` finds a different module that happens to exist.
     ///
     /// `None` when the path's first segment is a crate outside the workspace —
     /// `std::sync::Arc` — whose pages this site does not publish.
@@ -1667,7 +1665,7 @@ fn top_level_public_kinds(tokens: proc_macro2::TokenStream) -> BTreeSet<Kind> {
 /// The top-level module's members carry a `mkdocstrings` anchor each — one per
 /// class, function and member, minted from the live object's canonical path — and
 /// `mkdocs build --strict` validates every one of them. The two `#[pymodule]`
-/// submodules have no `:::` block to mint anchors, so their symbols
+/// submodules have no `:::` block to mint anchors from, so their symbols
 /// point at the section that documents them.
 ///
 /// A submodule is reached **twice**: once as a member of the top-level surface and
@@ -1757,7 +1755,7 @@ fn python_symbols() -> Result<BTreeMap<String, String>> {
 /// That cannot happen while both names come from the same introspection pass, and
 /// it is an error rather than a skip precisely because the alternative — leaving
 /// the alias pointing at an anchor minted from its own name — is the dead link
-/// `check-api-links` found in the map.
+/// `check-api-links` found in the map (`atune.TrialPruned`).
 fn resolve_aliases(
     symbols: &mut BTreeMap<String, String>,
     aliases: &[(String, String)],
@@ -1963,10 +1961,9 @@ fn render_yaml(
         "# @generated by `cargo dev generate-all --mode write` — do not edit by hand.\n\
          #\n\
          # The checked API-link map. A documentation page never spells a\n\
-         # A documentation page never spells a reference URL: it names a\n\
-         # symbol, `docs/_build/macros.py` resolves it here, and `cargo dev\n\
-         # generate-all --mode check` fails on an identifier the API no longer\n\
-         # carries.\n\
+         # reference URL: it names a symbol, `docs/_build/macros.py` resolves it\n\
+         # here, and `cargo dev generate-all --mode check` fails on an identifier\n\
+         # the API no longer carries.\n\
          #\n\
          # `rust:` values are paths inside a rustdoc tree, resolved through `policy`\n\
          # below. `python:` and `cli:` values are `<page>#<anchor>` pairs inside this\n\
@@ -2346,8 +2343,8 @@ mod tests {
         for published in ["atune", "atune_core", "atune_cli", "atune_derive"] {
             assert_eq!(crates.get(published), Some(&true), "{published}");
         }
-        // names four `publish = false` crates. There are six, which is why the
-        // map reads the manifests instead of the prose.
+        // A prose list once named four `publish = false` crates. There are seven,
+        // which is why the map reads the manifests instead of the prose.
         let unpublished: Vec<&str> = crates
             .iter()
             .filter(|(_, published)| !**published)
@@ -2361,6 +2358,7 @@ mod tests {
                 "atune_gui",
                 "atune_plugin_example",
                 "atune_py",
+                "atune_showcase",
             ]
         );
     }
@@ -2516,7 +2514,7 @@ mod tests {
             cli.get("atune run").map(String::as_str),
             Some("reference/cli.md#atune-run")
         );
-        // Twelve subcommands plus the root,
+        // Twelve subcommands plus the root (since grown by `doctor`),
         // and no synthesised `help`.
         assert_eq!(cli.len(), 13, "{:?}", cli.keys().collect::<Vec<_>>());
         assert!(!cli.contains_key("atune help"));
@@ -2524,7 +2522,7 @@ mod tests {
 
     #[test]
     fn a_relative_path_resolves_against_the_module_that_spells_it() {
-        // the latent bug: `pub use gp::TvGp;` inside `pub mod pb2` means
+        // The latent bug: `pub use gp::TvGp;` inside `pub mod pb2` means
         // `crate::pb2::gp`, and the earlier reading resolved it against the crate
         // root, where a *different* `gp` module happens to exist. Unreachable while
         // the walk stopped at the crate root; reachable the moment it did not.
@@ -2595,7 +2593,7 @@ mod tests {
 
     #[test]
     fn a_submodule_resolves_to_its_section_by_either_route() {
-        // a submodule is met twice — as a member of the top-level
+        // The fail-open bug: a submodule is met twice — as a member of the top-level
         // surface and as a surface of its own — and the first route wrote a
         // `mkdocstrings` anchor that `docs/api/python.md` mints for nothing.
         let python = python_symbols().unwrap();
@@ -2615,7 +2613,7 @@ mod tests {
     #[test]
     fn a_submodule_symbol_with_a_mkdocstrings_anchor_is_rejected() {
         // The invariant, checked rather than merely restored: the anchor that
-        // caused must fail the whole generator, not just be absent.
+        // caused the fail-open bug must fail the whole generator, not just be absent.
         let symbols = [(
             "atune.samplers.Tpe".to_owned(),
             "api/python.md#atune.samplers.Tpe".to_owned(),
@@ -2677,7 +2675,7 @@ mod tests {
 
     #[test]
     fn the_python_half_needs_no_wheel_and_carries_members() {
-        // the *Needs* column says this generator needs a built wheel. It does
+        // This generator was once recorded as needing a built wheel. It does
         // not: the module is imported in-process, exactly as `pystub` does it.
         let rendered = ApiLinks.render().unwrap();
         for expected in [
@@ -2717,7 +2715,7 @@ mod tests {
 
     #[test]
     fn the_map_carries_the_base_rather_than_naming_the_live_config() {
-        // The regression records: the resolver read `site_url` live, `mike`
+        // The regression: the resolver read `site_url` live, `mike`
         // rewrites that value to include the version before building, and the
         // version was then emitted twice. Whatever else changes about the policy
         // block, `site_url` must not come back as a template variable.

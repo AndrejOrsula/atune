@@ -178,8 +178,8 @@ impl Trial {
     }
 
     /// Suggests a float whose range **may exceed the seed you pass** — the
-    /// define-by-run declaration of an open parameter.
-    /// Exactly one seed form must be given:
+    /// define-by-run declaration of an open parameter. Exactly one seed form
+    /// must be given:
     ///
     /// - `(low, high)`, with `log=True` for a logarithmic seed; or
     /// - `around=` with exactly one of `times=` (multiplicative, log-scaled)
@@ -191,12 +191,12 @@ impl Trial {
     ///
     /// The first call for `name` registers the policy write-once; a later
     /// call must pass an equal one. On a replay the recorded value is
-    /// returned unchanged. Growth itself activates with the study loop's
-    /// active slice; until then every draw stays inside the seed.
+    /// returned unchanged. The value is drawn from the live range: the seed
+    /// on first use, then the widened range once growth has moved it.
     #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
     #[allow(
         clippy::too_many_arguments,
-        reason = "the keyword-argument union needs this allowance"
+        reason = "one keyword-argument union mirroring the Python signature"
     )]
     fn suggest_open_float(
         &self,
@@ -237,7 +237,7 @@ impl Trial {
     #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
     #[allow(
         clippy::too_many_arguments,
-        reason = "the keyword-argument union needs this allowance"
+        reason = "one keyword-argument union mirroring the Python signature"
     )]
     fn suggest_open_int(
         &self,

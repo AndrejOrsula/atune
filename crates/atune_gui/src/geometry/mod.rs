@@ -8,11 +8,10 @@
 //! `atune report` uses for its inline-SVG geometry and `atune top` uses for its
 //! `render_into`.
 //!
-//! The submodules are one per view, in the priority order of `:
-//! [`history`], [`bands`] (the unique multi-seed view), [`parallel`],
-//! [`importance`], [`pareto`], [`lineage`] (the unique PBT tree) and
-//! [`slice`] — plus [`growth`], the growth bounds-over-time
-//! strip.
+//! The submodules are one per view, in priority order: [`history`], [`bands`]
+//! (the unique multi-seed view), [`parallel`], [`importance`], [`pareto`],
+//! [`lineage`] (the unique PBT tree) and [`slice`] — plus [`growth`], the
+//! open-search-space bounds-over-time strip.
 
 pub(crate) mod bands;
 pub(crate) mod growth;

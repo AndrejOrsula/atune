@@ -1,5 +1,5 @@
 //! The online-tuner ablation's driver: a synthetic **non-stationary** in-loop
-//! tuning problem, and the three strategies compared on it (
+//! tuning problem, and the three strategies compared on it.
 //!
 //! The whole point of an in-loop tuner is a reward whose optimum **moves during
 //! training** — a single fixed hyperparameter cannot be right the whole way. So
@@ -23,8 +23,8 @@
 //!
 //! Everything is a pure function of `(seed, noise)`; on the noise-free instance
 //! it is a pure function of nothing, so the mechanical claims are seed-free
-//!; the `online_oracle` integration test turns
-//! these reports into the ablation.
+//!; the `online_oracle` integration test
+//! turns these reports into the seed-sweep ablation.
 
 use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 use atune_core::study::Direction;

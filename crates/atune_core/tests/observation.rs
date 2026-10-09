@@ -186,11 +186,13 @@ fn reader_exposes_pending_finalization_without_recovery_or_file_mutation() {
         reader.pending_finalizations()[0].phase,
         OutboxPhase::Initial
     );
-    assert!(reader.pending_finalizations()[0].intent.effects.is_empty());
-    assert!(
-        reader.pending_finalizations()[0]
-            .completed_effects
-            .is_empty()
+    assert_eq!(
+        reader.pending_finalizations()[0].intent.effects,
+        [] as [OutboxEffectIntent; 0]
+    );
+    assert_eq!(
+        reader.pending_finalizations()[0].completed_effects,
+        [] as [OutboxEffectKey; 0]
     );
     assert_eq!(key.trial_id(), token.trial_id());
     assert_eq!(
@@ -284,7 +286,7 @@ fn reader_has_no_pending_finalizations_after_done_phase() {
 
     let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
     let reader = StudyReader::new(read_only, study).expect("load observer");
-    assert!(reader.pending_finalizations().is_empty());
+    assert_eq!(reader.pending_finalizations(), []);
 }
 
 #[test]

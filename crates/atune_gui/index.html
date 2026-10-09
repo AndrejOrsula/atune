@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>atune study viewer</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0e0f13;
+      }
+      /* eframe drives this canvas (glow → WebGL2). */
+      canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- The harness reads this node with the DOM after a contentful compositor screenshot. -->
+    <pre id="atune-console-errors" hidden aria-hidden="true"></pre>
+    <script>
+      (() => {
+        const errors = [];
+        const node = document.getElementById("atune-console-errors");
+        const render = () => {
+          node.dataset.count = String(errors.length);
+          node.textContent = errors.join("\n");
+        };
+        const record = (level, values) => {
+          const text = values.map((value) => {
+            if (value && value.stack) return value.stack;
+            if (value && value.message) return value.message;
+            return String(value);
+          }).join(" ");
+          errors.push(`[${level}] ${text}`);
+          render();
+        };
+        for (const level of ["error", "warn"]) {
+          const original = console[level].bind(console);
+          console[level] = (...values) => {
+            record(level, values);
+            original(...values);
+          };
+        }
+        window.addEventListener("error", (event) => {
+          record("window.error", [event.message || event.error || event.type]);
+        });
+        window.addEventListener("unhandledrejection", (event) => {
+          record("unhandledrejection", [event.reason || event.type]);
+        });
+        render();
+        window.__atune_console_errors = errors;
+      })();
+    </script>
+    <!-- The `atune_gui_gallery` binary's `main` mounts the viewer here. -->
+    <canvas id="egui_canvas"></canvas>
+    <!--
+      The browser build is `--no-default-features`: `system` pulls the facade's
+      filesystem-backed openers, including `open_storage_read_only`, and the OS
+      code behind them. The demo reads only the bundled deterministic
+      `MemStorage` study. Stating it here rather than in the CI command means
+      `trunk build` and `trunk serve` agree with the deploy. It is also
+      what removes the native `atune_gui` binary, which needs `system`;
+      `data-bin` selects the browser entry explicitly.
+    -->
+    <link data-trunk rel="rust" data-bin="atune_gui_gallery" data-cargo-no-default-features data-wasm-opt="0" />
+  </body>
+</html>

@@ -77,10 +77,12 @@
 //! zero, so it is mapped directly — the only faithful choice given closed atune
 //! ranges, and documented here rather than hidden.
 //!
-//! Three of the five rows have been observed on real kurobako wire traffic (see
+//! Three of the five rows are pinned by captured kurobako wire traffic (see
 //! *Verified against kurobako 0.2.10* below): `CONTINUOUS`+`UNIFORM`,
-//! `CONTINUOUS`+`LOG_UNIFORM` and `DISCRETE`+`UNIFORM`. The other two are
-//! covered by the in-tree tests only, and for different reasons:
+//! `CONTINUOUS`+`LOG_UNIFORM` and `DISCRETE`+`UNIFORM`. The other two have no
+//! fixture, because no built-in problem reaches them; each passed one bounded
+//! live check through a temporary external problem, and is otherwise held by
+//! the in-tree tests:
 //!
 //! - `CATEGORICAL` — no kurobako **built-in** problem offers a categorical
 //!   domain without a multi-gigabyte dataset (`nasbench`, `hpobench`).
@@ -88,10 +90,10 @@
 //!   candidate is the `ln` wrapper, but it only converts *continuous* variables:
 //!   `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0 --int=1
 //!   --int=2 sphere)"` still transmits `DISCRETE`+`UNIFORM` (checked against
-//!   kurobako 0.2.10). The row is implemented because the wire format allows it
-//!   — `Range::Discrete` and `LOG_UNIFORM` are independent fields, so a
+//!   kurobako 0.2.10). The row exists because the wire format allows it —
+//!   `Range::Discrete` and `LOG_UNIFORM` are independent fields, so a
 //!   third-party problem can pair them and would otherwise hit an unreachable
-//!   translation — not because we have seen it arrive.
+//!   translation.
 //!
 //! # Fidelity is not modelled
 //!
@@ -164,9 +166,15 @@
 //!   completes, with one stderr line naming the switch at trial 49 (see *A
 //!   search space that runs out*).
 //!
+//! - **`CATEGORICAL` and `DISCRETE`+`LOG_UNIFORM` translate live.** On
+//!   2026-09-19 kurobako 0.2.10 drove the TPE solver through two temporary
+//!   external problems (a three-choice categorical domain and a discrete
+//!   `[1, 9)` log-uniform one), ten evaluations each: every parameter was in
+//!   domain and no `ERROR_REPLY` was sent. That is protocol coverage, not a
+//!   performance claim, and no fixture captures it (see *Domain translation*).
+//!
 //! Concurrency, conditionals and multi-step (pruning) problems remain
-//! unexercised live, as do `CATEGORICAL` and `DISCRETE`+`LOG_UNIFORM` (see
-//! *Domain translation* for why neither is reachable from a built-in problem).
+//! unexercised live.
 //!
 //! # A search space that runs out
 //!
@@ -986,7 +994,7 @@ mod tests {
     }
 
     /// The advertised capability set is **exactly** the five that have been
-    /// implemented and (all but `CATEGORICAL`) verified live — no more.
+    /// implemented and verified live — no more.
     ///
     /// An exact set, not a "does not contain" spot check: kurobako's own
     /// capability check is what stands between us and garbage numbers. It
@@ -1189,8 +1197,8 @@ mod tests {
     /// The real study loop reaches `after_trial` from `tell_complete`,
     /// `tell_pruned` **and** `tell_failed` alike, so a driver that ran the
     /// callback only for successes would leave a stateful sampler holding the
-    /// in-flight entry it registered at ask time — the pending-map leak the
-    /// review found in DEHB, reintroduced one layer up. This drives a CMA-ES
+    /// in-flight entry it registered at ask time — the pending-map leak a review
+    /// found in DEHB, reintroduced one layer up. This drives a CMA-ES
     /// session (the sampler that actually keeps that map) with every other trial
     /// reported unevaluable — kurobako's empty `values`, and its `null` encoding
     /// of a non-finite objective — and asserts every `tell` is acknowledged

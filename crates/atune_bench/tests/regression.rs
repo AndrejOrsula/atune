@@ -1,5 +1,5 @@
-//! The sampler-quality gate — a normal `cargo test`, so it runs in the
-//! release gate as well as the nightly benchmark job.
+//! The sampler-quality gate — a normal `cargo test`, so it runs in the release
+//! gate as well as the nightly benchmark job.
 //!
 //! Three things are asserted, from most to least robust:
 //!

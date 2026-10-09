@@ -30,7 +30,9 @@
 //! # Each task opens the same file, derives its own worker id, and appends.
 //! # Whichever task first finds the file missing creates the study; the rest
 //! # replay it and join in. No task is special, and none is a server.
-//! srun atune worker --journal "${ATUNE_JOURNAL}" --worker "${ATUNE_WORKER_ID}"
+//! # `tune-worker` is your program: it opens ${ATUNE_JOURNAL} with
+//! # ${ATUNE_WORKER_ID} as its `JournalOptions::worker` id, and runs the study.
+//! srun ./tune-worker
 //! ```
 //!
 //! There is no ordering requirement between tasks and no separate "create the
@@ -130,6 +132,7 @@
 //! renaming that ticket over the journal. A stale writer paused after its final
 //! identity/epoch check cannot recreate its removed ticket, so its attempted
 //! publication fails after takeover instead of poisoning replay.
+
 mod admission;
 mod durable_dir;
 mod lock;

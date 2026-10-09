@@ -129,7 +129,7 @@ fn extremes(values: &[(ParamValue, f64)]) -> Option<((ParamValue, f64), (ParamVa
 
 /// `true` if every value is strictly positive and the whole set fits inside
 /// one factor-of-2 window (`max / min <= 2.0`) — the window
-/// [`scale_mismatch`]'s log-to-linear direction and [`interior`] both use
+/// [`scale_mismatch`]'s log-to-linear direction and [`interior`] both use.
 fn fits_factor_of_two_window(values: &[(ParamValue, f64)]) -> bool {
     let Some((low, high)) = extremes(values) else {
         return false;
@@ -269,7 +269,7 @@ fn boundary_pressure(
             continue;
         }
         for side in [Side::Low, Side::High] {
-            // a braked side stands down — `GrowthStopped` speaks for
+            // A braked side stands down — `GrowthStopped` speaks for
             // it instead of this finding advising a widen the study already
             // proved it cannot or must not take.
             if replay.braked(name, side).is_some() {
@@ -495,7 +495,7 @@ fn exact_i64(v: f64) -> Option<i64> {
 
 // -------------------------------------------------------------- GrowthStopped
 
-/// any [`GrowthReason`] other than `Crowding` reached for a side of a
+/// Any [`GrowthReason`] other than `Crowding` reached for a side of a
 /// policy-open parameter — which brake, reconstructed by **replay** (the
 /// growth rule re-run over the trials in number order), never read from an
 /// event stream.
@@ -541,7 +541,7 @@ const fn side_word(side: Side) -> &'static str {
 
 // ------------------------------------------------------------------ Interior
 
-/// /: fires only when neither `boundary_pressure` nor
+/// Fires only when neither `boundary_pressure` nor
 /// `scale_mismatch` already named this parameter (`flagged`, built in
 /// [`run`] from both), at least half the top set recorded it
 /// ([`enough_evidence`]), and its top-set values are concentrated inside one
@@ -630,14 +630,14 @@ fn narrow_to(dist: &Distribution, low: ParamValue, high: ParamValue) -> Option<D
 
 // -------------------------------------------------------------- ScaleMismatch
 
-/// linear-to-log when the top set spans at least 2 decades; log-to-
+/// Linear-to-log when the top set spans at least 2 decades; log-to-
 /// linear when the declared range spans at least 3 decades but the top set
 /// fits inside one factor-of-2 window. Both directions need a strictly
 /// positive top set and at least half the top set to have recorded the
 /// parameter ([`enough_evidence`]) — without that, two recorded values are
 /// enough to "span decades" and one is enough to "fit a window", earning a
 /// scale-flip advice from a sample the top set mostly never took a position
-/// on. the stepped-support guard suppresses linear-to-log when flipping
+/// on. The stepped-support guard suppresses linear-to-log when flipping
 /// would silently change the distribution's step.
 ///
 /// Iterates [`variable_params`] like the other value-level rules, though
@@ -677,7 +677,7 @@ fn scale_mismatch_for(
     }
 
     let linear_to_log = match dist {
-        // the stepped-support guard: a logarithmic float cannot be
+        // The stepped-support guard: a logarithmic float cannot be
         // stepped (`validate` rejects it), and a logarithmic int is forced to
         // step 1, silently discarding a real one — both are suppressed.
         Distribution::Float {
@@ -787,7 +787,7 @@ fn flip_scale(dist: &Distribution, to_log: bool) -> Option<Distribution> {
 
 // ------------------------------------------------------------------- Inert
 
-/// /: PED-ANOVA importance below [`INERT_THRESHOLD`] on **every**
+/// PED-ANOVA importance below [`INERT_THRESHOLD`] on **every**
 /// objective, over at least [`MIN_TRIALS_FOR_INERT`] completed trials.
 ///
 /// Absence is never zero: a parameter `param_importances`
@@ -885,7 +885,7 @@ fn render_fixed(dist: &Distribution, value: ParamValue) -> Option<String> {
 
 // ------------------------------------------------------------ SamplerMismatch
 
-/// /: `auto_sampler_choice` on the realised shape and budget,
+/// `auto_sampler_choice` on the realised shape and budget,
 /// compared against the study's configured sampler. `None` when the caller
 /// does not know the configured sampler (see [`super::Diagnosis::compute`]).
 fn sampler_mismatch(
@@ -896,7 +896,7 @@ fn sampler_mismatch(
 ) -> Option<Finding> {
     let configured = configured?;
     let budget = realised_budget(view);
-    // +: the policy rides along, so this finding can never
+    // The policy rides along, so this finding can never
     // advise a sampler `create` would refuse. The one fallible arm —
     // multi-objective under a policy — cannot arise on a study that exists
     // (create refuses it), so an error here reads as "no suggestion".
@@ -932,7 +932,7 @@ fn realised_budget(view: &StudyView) -> Budget {
 
 // -------------------------------------------------------------- BudgetStarved
 
-/// completed trials below what the configured sampler wants, reusing
+/// Completed trials below what the configured sampler wants, reusing
 /// `auto_sampler`'s own constants rather than inventing a parallel notion of
 /// "enough". `None` when the caller does not know the configured sampler.
 fn budget_starved(

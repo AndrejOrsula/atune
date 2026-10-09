@@ -1,5 +1,9 @@
 """Runs every Python example, so none of them can rot silently.
 
+The Python examples used to appear in no workflow and no test: they are the
+first thing a ``pip install atune`` user reads, and nothing checked that they
+still ran. This module is the gate — ``pytest examples/python`` after ``maturin
+develop``.
 
 Each example is imported and its ``main()`` called, rather than run as a
 subprocess, for two reasons: an import failure names the offending line, and a
@@ -35,7 +39,7 @@ def test_examples_were_discovered() -> None:
     """Guards against a glob that silently matches nothing.
 
     A parametrised test over an empty list is a green test that ran nothing —
-    exactly the shape the coverage guidance warns about.
+    exactly a gate that cannot go red.
     """
     assert EXAMPLES, f"no examples found under {HERE}"
 
@@ -67,6 +71,8 @@ def test_example_runs(name: str) -> None:
 def test_atune_is_the_built_module() -> None:
     """Fails clearly when the wheel is missing, rather than obscurely later.
 
+    Without ``maturin develop`` the examples fail on ``import atune`` with a
+    ``ModuleNotFoundError`` that says nothing about what to do.
     """
     try:
         module = importlib.import_module("atune")
@@ -76,9 +82,8 @@ def test_atune_is_the_built_module() -> None:
             "    maturin develop -m crates/atune_py/Cargo.toml"
         )
     assert hasattr(module, "create_study")
-    # The submodules must be importable, not merely reachable as attributes
-    # `import atune.samplers` used to raise while
-    # `atune.samplers.Tpe` worked.
+    # The submodules must be importable, not merely reachable as attributes:
+    # `import atune.samplers` used to raise while `atune.samplers.Tpe` worked.
     assert importlib.import_module("atune.samplers") is sys.modules["atune.samplers"]
     assert (
         importlib.import_module("atune.schedulers") is sys.modules["atune.schedulers"]

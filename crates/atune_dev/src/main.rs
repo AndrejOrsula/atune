@@ -2,9 +2,8 @@
 //! `atune_dev` — the repository's own developer tool, reached as `cargo dev`.
 //!
 //! It writes the generated reference pages and, in `--mode check`, fails when one
-//! has drifted from the code it describes.
-//! Drift is a red build, not a stale
-//! page:
+//! has drifted from the code it describes. Drift is a red build, not a
+//! stale page:
 //!
 //! ```console
 //! cargo dev generate-all --mode write     # regenerate (developer)
@@ -104,7 +103,7 @@ enum Task {
     },
     /// Assert that every citation of the guide names a page that exists.
     ///
-    /// and the other half of `check-api-links`: that command resolves the
+    /// The other half of `check-api-links`: that command resolves the
     /// links a *page* makes through `docs/api_links.yml`, this one resolves the
     /// links *prose* makes to the guide itself — a doc comment, a README, a
     /// runtime message. Three checks: no `blob/main` repository link survives

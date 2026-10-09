@@ -29,9 +29,8 @@ the capability was not located in that version's source under any name looked
 for. A tool may provide it through a plugin, an example, or a name the search
 missed; if you know of one, the page's edit link is at the top right.
 
-One row was added later: *declared bounds that grow during the study* was
-checked on **2026-08-25**, against the same four checkouts, when the
-capability landed in atune. The nearest thing found anywhere was a
+The *declared bounds that grow during the study* row was checked on
+**2026-08-25**, against the same four checkouts. The nearest thing found anywhere was a
 commented-out trust-region experiment in SMAC3's `smac/main/old/` — a local
 *subspace* that moves inside the declared box, never a declared bound that
 moves outward.
@@ -61,10 +60,6 @@ a different purpose.
 | Tuning inside a single training run | none found | none found | none found | none found | `OnlineTuner` |
 | Declared bounds that grow during the study | none found | none found | none found | none found | `Open`, `suggest_open_f64` |
 | Core builds for a browser target | none found | none found | none found | none found | `wasm32-unknown-unknown`, gated on every change |
-
-Some rows have exactly one filled cell. That is not a claim of superiority — it
-is the same statement as every other row: the capability was found in one
-checkout and not in the others.
 
 ## What is not in the table, and why
 

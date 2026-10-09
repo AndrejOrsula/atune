@@ -2,7 +2,7 @@
 // whole file compiles away; keep the empty crate documentation-clean.
 #![allow(missing_docs)]
 #![cfg(feature = "system")]
-//! Journal crash recovery.
+//! Crash recovery.
 //!
 //! A journal is crash-tolerant *by construction* (
 //! a worker killed mid-write leaves an unterminated final line, which is

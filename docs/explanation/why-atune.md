@@ -12,10 +12,8 @@ comparison**. It makes no claim that atune is better than anything; where a
 comparison exists it is a measurement or a citation, and it lives on
 [Benchmarks](benchmarks.md) and [Prior art](prior-art.md) instead.
 
-!!! warning "Nothing is released yet"
-    Every capability below is in the tree and gated by a test. None of it is on
-    crates.io or PyPI — see [Install](../tutorial/install.md) for how to build
-    from a clone.
+Every capability below is in the tree and gated by a test; nothing is released
+yet ([Install](../tutorial/install.md)).
 
 ## The unusual things
 
@@ -66,47 +64,20 @@ correlated across processes.
 
 ### A wrong range can fix itself while the study runs
 
-Every declaration above accepts one more word: `open`. A range declared open
-starts at its seed exactly as a closed one would, and **grows during the
-study** whenever the best trials crowd one of its edges — bounded by an
-explicit `limit`, an expansion cap, a failure veto that rolls a bad expansion
-back, and the zero line for a range that must keep its sign. The wrong guess
-that normally costs an overnight run gets corrected at the trial where the
-evidence appears, not the morning after.
-
-What makes this shippable rather than a heuristic: every trial's record keeps
-the range it was *actually* drawn from, every decision is a study event
-(`atune run` prints one line per move, `atune top` logs each bound movement,
-and the GUI charts the bounds over time), a single worker with a fixed seed
-replays the growth decisions identically, and the configurations that cannot
-follow a moving bound are refused at `create` rather than silently degraded —
-`Grid` and the population/covariance samplers, and a multi-objective study
-under any open policy. For a study you would rather only diagnose,
-[`atune doctor`](../reference/cli.md#atune-doctor) reports the same evidence
-as advice instead. The concept page has the
-[full contract](../concepts/search-spaces.md#open-search-spaces).
+An `open` declaration lets a range grow during the study when its best trials
+crowd an edge. The [search-space guide](../concepts/search-spaces.md#open-search-spaces)
+documents its limits, replay behavior and sampler compatibility.
 
 ### The reinforcement-learning protocol is part of the study
 
-RL breaks the assumption that evaluating a configuration tells you how good it
-is: the same configuration under a different seed is a different answer. atune
-makes the remedy a property of the study rather than something built around it —
-several tune seeds per trial with paired common random numbers, per-seed results
-kept rather than averaged away, a choice of aggregate including the interquartile
-mean, and a **disjoint set of test seeds** used by nothing until a final
-re-evaluation stage. The tune-versus-test gap it produces is the output that
-tells you whether the search overfit its seeds. [Multi-seed RL
-protocol](../howto/multi-seed-rl-protocol.md) is the recipe, and
-[RL evidence](rl-evidence.md) is why.
+The study can own a multi-seed evaluation protocol. The
+[protocol](../howto/multi-seed-rl-protocol.md) is the recipe;
+[RL evidence](rl-evidence.md) explains why.
 
 ### Schedulers pause, fork and mutate — they do not only prune
 
-A pruner can stop a trial. A scheduler can also suspend one, resume it later,
-and fork a copy with perturbed parameters, which is what population-based
-training needs and what turns "tune a constant" into "learn a schedule". Both
-kinds live behind one seam; the catalogue of what ships is on the
-[reference](../reference/catalog.md), and
-[Prune and schedule](../howto/prune-and-schedule.md) covers the choice.
+The [catalog](../reference/catalog.md) lists the schedulers;
+[Prune and schedule](../howto/prune-and-schedule.md) covers when to use them.
 
 ### A tuner small enough to live inside the training loop
 
@@ -120,9 +91,8 @@ objective and deployment, not on an unmeasured promise here.
 The Rust library, the Python package and the `atune` binary are three front ends
 over the same core, and none of them is the "real" one. The CLI tunes a program
 that reads environment variables and prints a number, in any language, with no
-bindings at all. Studies can be **exported to and imported from Optuna's
-journal format**, so an existing Optuna dashboard keeps working and adopting
-atune is not a one-way door.
+bindings at all. The [Optuna interop guide](../howto/optuna-interop.md) covers
+moving studies between atune and Optuna.
 
 ## What atune is not
 

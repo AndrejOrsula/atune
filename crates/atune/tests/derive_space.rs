@@ -60,6 +60,12 @@ struct Mixed {
     run_id: u64,
 }
 
+#[derive(Space)]
+struct WhitespaceChoices {
+    #[space(choices = ["a b", "ab"])]
+    choice: &'static str,
+}
+
 /// A minimal derived space for the end-to-end optimization test.
 #[derive(Space)]
 struct Rastrigin2 {
@@ -140,6 +146,15 @@ fn mixed_kinds_lower_correctly() {
             &Distribution::cat_labels(["Optimizer::Adam", "Optimizer::Sgd", "Optimizer::RmsProp"])
                 .unwrap()
         )
+    );
+}
+
+#[test]
+fn schema_preserves_whitespace_inside_derived_choice_labels() {
+    let schema = WhitespaceChoices::schema().unwrap();
+    assert_eq!(
+        schema.distribution("choice"),
+        Some(&Distribution::cat_labels(["\"a b\"", "\"ab\""]).unwrap())
     );
 }
 
@@ -406,11 +421,11 @@ fn f32_fields_round_trip_exactly_one_way_and_to_precision_the_other() {
     );
 }
 
-/// The derive's open search spaces surface: `open`/`around`/`limit`
+/// The derive's open-search-space surface: `open`/`around`/`limit`
 /// lower to the same `Open` values every other surface produces, `policy()`
 /// reports them, `schema()` seeds an `around` field from its own computed
 /// seed, and the whole thing drives a study end to end through
-/// `StudyBuilder::policy` — with the refusal proving the policy is
+/// `StudyBuilder::policy` — with the closed-suggest refusal proving the policy is
 /// live, not decorative.
 #[test]
 fn the_derive_declares_open_parameters_and_the_study_enforces_them() {

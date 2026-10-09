@@ -1,4 +1,4 @@
-//! View 9 — doctor findings in the GUI.
+//! View 9 — doctor findings (the GUI half of `atune doctor`).
 //!
 //! The same advisory engine as `atune doctor` and the report's *Findings*
 //! section runs here as text lines. Native study loading uses
@@ -17,7 +17,6 @@
 //! immediate-mode redraw.
 
 use atune::diagnose::{Diagnosis, MIN_TRIALS_TO_DIAGNOSE};
-#[cfg(not(target_arch = "wasm32"))]
 use atune_core::study::StudySnapshot;
 use atune_core::study::StudyView;
 
@@ -31,7 +30,6 @@ pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
 /// Renders findings from one canonical hydrated observer snapshot. The policy,
 /// constraints, and trial population therefore come from the same observation
 /// as the GUI's best, history, Pareto, and importance views.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
     finding_lines_for(&Diagnosis::compute_snapshot(snapshot, None))
 }

@@ -1,4 +1,4 @@
-//! Scale evidence for remote pagination: a legal trial or `sync` feed larger than the
+//! Scale evidence for remote paging: a legal trial or `sync` feed larger than the
 //! 64-MiB frame cap is *retrievable* over a real socket, pagination is stable
 //! while another worker writes, a walk survives a reconnect, and a peer on an
 //! older wire version fails loudly.
@@ -315,7 +315,7 @@ fn assert_page_has_distinct_trials(page: &SyncPage) {
 // 1. the >64 MiB trial
 // ---------------------------------------------------------------------------
 
-/// Remote pagination's headline: a **legal** trial whose serialized form is larger than
+/// The headline case: a **legal** trial whose serialized form is larger than
 /// the 64-MiB frame cap is reconstructed, whole and exact, by a client that has
 /// never seen it before, over a real TCP socket.
 ///
@@ -729,7 +729,7 @@ fn read_snapshot_restarts_after_page_session_eviction() {
         snapshot.consistency(),
         atune_core::storage::SnapshotConsistency::Atomic
     );
-    assert!(snapshot.outboxes().is_empty());
+    assert_eq!(snapshot.outboxes(), []);
 }
 
 /// A [`Storage`] that delegates to a `MemStorage` and, once, lets another

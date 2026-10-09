@@ -929,7 +929,7 @@ mod tests {
                 failed: 0,
             }
         );
-        assert!(states_of(&destination, study).is_empty());
+        assert_eq!(states_of(&destination, study), [] as [TrialState; 0]);
 
         let retry = seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
         assert_eq!(retry.committed, 1, "the one-shot skip did not poison retry");

@@ -1,7 +1,7 @@
 //! The `atune-parity/1` block: its grammar, its parser, and the comparison.
 //!
-//! The format is defined here and
-//! printed by each example itself, in each language, as the last thing it writes:
+//! The format is defined by this module's parser and printed by each example
+//! itself, in each language, as the last thing it writes:
 //!
 //! ```text
 //! atune-parity/1
@@ -106,8 +106,8 @@ impl Block {
     /// [`Error::Arm`] naming `origin` when there is no block, when a line is not
     /// `key: value` with exactly one space after the colon, when a key repeats,
     /// when a required key is absent, or when the `best.param.*` lines are not
-    /// last and ascending. Every one of those is a printer that does not meet
-    /// and a lenient parser here would turn a broken printer into a green
+    /// last and ascending. Every one of those is a printer that does not meet the
+    /// format, and a lenient parser here would turn a broken printer into a green
     /// gate.
     pub fn parse(source: &str, origin: &str) -> Result<Self> {
         let lines: Vec<&str> = source.lines().collect();
@@ -172,7 +172,7 @@ impl Block {
         self.fields.len()
     }
 
-    /// Enforces the parts of that are properties of the whole block.
+    /// Enforces the parts of the format that are properties of the whole block.
     fn check_shape(&self, origin: &str) -> Result<()> {
         for required in REQUIRED_KEYS {
             if !self.fields.iter().any(|(key, _)| key == required) {
@@ -303,7 +303,7 @@ fn compare_value(
         (true, Ok(ours), Ok(others)) => Some((ours, others)),
         // Not a float-valued key, or a value that is not a number on one of the
         // two sides (a categorical parameter's label). Byte comparison, which is
-        // what asks of a string-valued field.
+        // what the parity gate asks of a string-valued field.
         _ => None,
     };
 
@@ -422,7 +422,7 @@ fn mismatch(
     }))
 }
 
-/// Splits one `key: value` line, rejecting every spelling forbids.
+/// Splits one `key: value` line, rejecting every spelling the format forbids.
 fn split_field<'a>(line: &'a str, origin: &str, number: usize) -> Result<(&'a str, &'a str)> {
     let bad = |detail: &str| {
         Error::arm(

@@ -1,12 +1,12 @@
 //! `atune top` — a live terminal view of a study, read from its journal.
 //!
-//! The viewer — *renders a live study from storage without any
-//! server*. It opens the
-//! journal **read-only** — no create, no lock — builds a [`StudyReader`] over it,
-//! and refreshes on a timer by replacing that handle's hydrated snapshot; a
-//! study being written concurrently by an `atune run` therefore just shows its
-//! latest observed state. `q` (or `Esc`, or `Ctrl-C`) quits, and terminal resize
-//! is handled by the next redraw picking up the new size.
+//! The live viewer — *renders a live study from storage without any server*.
+//! It opens the journal **read-only** — no create, no lock — builds a
+//! [`StudyReader`] over it, and refreshes on a timer by replacing that handle's
+//! hydrated snapshot; a study being written concurrently by an `atune run`
+//! therefore just shows its latest observed state. `q` (or `Esc`, or `Ctrl-C`)
+//! quits, and terminal resize is handled by the next redraw picking up the new
+//! size.
 //!
 //! # Running it live
 //!
@@ -26,6 +26,7 @@
 //! then assert the rendered text carries the right counts, the best trial and
 //! the recent-trials rows. The live loop is the only part that touches a real
 //! terminal, and it is a thin wrapper over the same [`draw`].
+
 use std::io::{self, Stdout};
 use std::time::Duration;
 
@@ -734,8 +735,8 @@ mod tests {
     }
 
     /// The growth panel: hidden for a closed study, shown with the newest
-    /// lines and an honest total when a study grew, with one line per bound
-    /// movement in the live viewer.
+    /// lines and an honest total when a study grew (one line per bound
+    /// movement in the live viewer).
     #[test]
     fn growth_panel_shows_newest_movements_and_total() {
         let closed = demo_summary();
@@ -1062,7 +1063,7 @@ mod tests {
         let summary = StudySummary::from_view(&config, &view);
         assert_eq!(summary.counts.total, 0);
         assert!(summary.best.is_none());
-        assert!(summary.history.is_empty());
+        assert_eq!(summary.history, [] as [(u64, f64); 0]);
 
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
@@ -1092,8 +1093,8 @@ mod tests {
             spark_bars(&[(0, 3.0), (1, 3.0)], Some(Direction::Minimize)),
             vec![50, 50]
         );
-        assert!(spark_bars(&[], Some(Direction::Maximize)).is_empty());
-        assert!(spark_bars(&hist, None).is_empty());
+        assert_eq!(spark_bars(&[], Some(Direction::Maximize)), [] as [u64; 0]);
+        assert_eq!(spark_bars(&hist, None), [] as [u64; 0]);
     }
 
     /// A tiny use of `BTreeMap` to keep the import honest if the trial builder

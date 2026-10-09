@@ -8,8 +8,8 @@
 //! callables. A hand-written stub rots; a fully automatic one is impossible,
 //! because pyo3 knows the *names* of a binding's parameters but not their
 //! *types* — `experimental-inspect` marks a `#[pymodule]`-registered module
-//! `Incomplete` and hands back `def __getattr__(name: str) -> Incomplete`
-//! instead. So this generator composes two sources:
+//! `Incomplete` and hands back `def __getattr__(name: str) -> Incomplete`. So
+//! this generator composes two sources:
 //!
 //! - **the live module**, imported through the embedded interpreter
 //!   [`atune_python::init_python`] already gives the bindings' own tests — the
@@ -1028,9 +1028,9 @@ fn split_top_level(input: &str) -> Vec<String> {
 /// comments, and stopping the run is how a bad link gets fixed. `pystub` is
 /// different in kind — its input is every doc comment in `crates/atune_py/src`
 /// verbatim, and `crates/atune_py/src/study.rs` uses the plain-label spelling
-/// (`[pruned](atune_facade::trial::TrialState::Pruned)`, a file. does not
-/// own. Refusing to translate a legal
-/// rustdoc link would not be fail-closed, it would be stuck.
+/// (`[pruned](atune_facade::trial::TrialState::Pruned)`), a file this generator
+/// does not own. Refusing to translate a legal rustdoc link would not be
+/// fail-closed, it would be stuck.
 ///
 /// So this normalises the label into a code span and hands the result to the
 /// shared rewrite, which then applies its own rules unchanged — including its

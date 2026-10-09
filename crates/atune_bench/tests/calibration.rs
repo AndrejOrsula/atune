@@ -4,18 +4,17 @@
     clippy::panic,
     reason = "an integration test may panic and compare exact values"
 )]
-//! The calibration sweep: now that
-//! slice C exists, measure the **detection** constants against real
+//! The calibration sweep that follows the open-range benchmark: now that
+//! automated growth exists, measure the **detection** constants against real
 //! trajectories — the pressure threshold's margins, not the growth mechanics
 //! (`open_range.rs` owns those).
 //!
 //! Method: run the *fixed* arm (no widening — the question is when the
 //! detector would fire, not what growth does after) and, after every
-//! completed trial, compute the `pressure` on each bound over the
-//! `top_set`, plus whether the best trial sits in the band (the
-//! conjunct, measured through the same public `pressure` with a
-//! single-value slice). Report, per `(problem, sampler)`, the medians over
-//! five seeds of:
+//! completed trial, compute the `pressure` on each bound over the `top_set`,
+//! plus whether the best trial sits in the band (the best-in-band conjunct,
+//! measured through the same public `pressure` with a single-value slice).
+//! Report, per `(problem, sampler)`, the medians over five seeds of:
 //!
 //! - **detect** — the first trial where the pressed side reaches
 //!   `pressure >= 0.5` *and* the best trial is in the band (censored at the
@@ -26,11 +25,11 @@
 //! - **max control** — the highest pressure *any* side of a
 //!   correctly-bounded problem ever reaches (the false-fire margin).
 //!
-//! Assertions pin only the two facts the B/C arms already established —
-//! `Tpe` detects every smooth misplaced arm, `Random` never does — plus the
-//! control margin staying strictly under the threshold, which is what makes
-//! 0.5 a *calibrated* value rather than a guess. Everything else is printed
-//! evidence for the author's pass: retuning a constant is a spec
+//! Assertions pin only the two facts the open-range arms already established
+//! — `Tpe` detects every smooth misplaced arm, `Random` never does — plus
+//! the control margin staying strictly under the threshold, which is what
+//! makes 0.5 a *calibrated* value rather than a guess. Everything else is
+//! printed evidence for a calibration pass: retuning a constant is a design
 //! decision, not this file's.
 
 use atune::atune_core::id::StudyId;
@@ -44,7 +43,7 @@ use atune_bench::sampler::SamplerKind;
 const STUDY: StudyId = StudyId::new(0);
 const BUDGET: usize = 150;
 const SEEDS: [u64; 5] = [11, 23, 37, 53, 71];
-/// the pressure threshold, restated here as the value under test.
+/// The calibrated pressure threshold, restated here as the value under test.
 const THRESHOLD: f64 = 0.5;
 
 /// One run's detection record.
@@ -106,9 +105,10 @@ fn run_trace(problem: &Problem, kind: SamplerKind, seed: u64, pressed: Option<Si
                 if is_pressed_side {
                     trace.max_pressed = trace.max_pressed.max(crowding);
                     if trace.detect.is_none() && crowding >= THRESHOLD {
-                        // the second conjunct: the best trial itself sits
-                        // in the band — measured through the same public
-                        // surface, as the pressure of a one-value slice.
+                        // The detector's second conjunct: the best trial
+                        // itself sits in the band — measured through the same
+                        // public surface, as the pressure of a one-value
+                        // slice.
                         let best_in_band = best_value
                             .as_ref()
                             .filter(|(name, _)| name == spec.name())
@@ -213,7 +213,7 @@ fn the_pressure_threshold_has_measured_margins() {
                     );
                 }
                 (Some(_), SamplerKind::Random) => {
-                    // The datum, quantified: under uniform sampling the
+                    // The calibration datum, quantified: under uniform sampling the
                     // pressed side never reaches the threshold at all.
                     assert!(
                         traces.iter().all(|t| t.max_pressed < THRESHOLD),

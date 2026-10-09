@@ -15,8 +15,9 @@ here, as does an objective that only reports and lets the exception fly.
 
 Everything on this page is that snippet's file,
 [`examples/python/migrate.py`](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py),
-which `pytest examples/python` runs on every push. Each claim below is a call in it
-and each refusal is caught there by type, so this page cannot drift from the
+which `pytest examples/python` runs in the documentation workflow (pushes to
+`main` and pull requests). Most claims below are calls in
+it and each refusal is caught there by type, so this page cannot drift from the
 binding without a red gate. It is the **source-level** half of migration; the
 storage-level half — moving a study you already have — is
 [Optuna interop](optuna-interop.md).
@@ -38,21 +39,17 @@ winning.
 
 ## Six traps
 
-### `report` takes Optuna's order — but atune's own older code does not
+### `report` takes Optuna's order; Rust takes `(step, value)`
 
 `Trial.report(value, step)` is Optuna's order, unchanged, so a migrated
 objective needs no edit here at all. The difference that remains is *between
 languages*: Rust's `TrialCtx::report` takes `(step, value)`, because that is
 what its own callers already write. Both forms appear side by side below.
 
-The trap now points at **atune's own earlier Python code**, which took
-`(step, value)`. With a float value such a call now raises `TypeError`, which is
-how most of it will be found. When *both* arguments are integral — a reward
-total, a token count, a count of correct predictions — the old call still
-type-checks and **records the pair swapped**, with no warning and a study that
-looks fine. Nothing in the call can distinguish the two orders, so this is not
-something the binding can detect for you: read every pre-flip `report` call
-once, by hand.
+The trap is a call ported from Rust. In Python, `(step, value)` with a float
+value raises `TypeError`; when *both* arguments are integral — a reward total, a
+token count — it type-checks and **records the pair swapped**, with no warning.
+Read every ported `report` call once, by hand.
 
 {{ code_block("migrate", section="report", languages=["python"]) }}
 
@@ -89,8 +86,8 @@ those four scalars is refused at `suggest_categorical` time where Optuna accepts
 object and warns.
 
 **The one wrong case, stated plainly.** A categorical recorded as *labels only* —
-by `atune import` from an Optuna study, by the CLI's `choice(a, b, c)` space DSL, or
-by an older atune — reads back as `str`, because the source type was never written
+by `atune import` from an Optuna study or by the CLI's `choice(a, b, c)` space
+DSL — reads back as `str`, because the source type was never written
 down and cannot be recovered.
 
 {{ code_block("migrate", section="categorical", languages=["python"]) }}
@@ -161,14 +158,10 @@ spelling or defaults on purpose, because the quantity is *not* the same one:
 `intermediate_values` is the same `dict[int, float]`, and `set_user_attr` /
 `user_attrs` work on both a study and a trial. A `FrozenTrial` is a **value** as
 Optuna's is — two reads of one trial compare equal, hash alike, and work as a
-`dict` key — and it has a short `repr`. Three differences:
+`dict` key — and it has a short `repr`. Two differences:
 `study.param_importance()` is a **method** where Optuna's is the free function
 `optuna.importance.get_param_importances(study)`; `enqueue(params)` is Optuna's
-`enqueue_trial`; and {{ api("atune.Study.trials_dataframe") }} returns one `numpy`
-column per field rather than a `pandas.DataFrame`, because atune does not depend on
-pandas — `pandas.DataFrame(study.trials_dataframe())` is the whole conversion.
-[Inspect a study](inspect-a-study.md#the-same-study-in-a-dataframe) covers the read
-path properly.
+`enqueue_trial`.
 
 {{ code_block("migrate", section="read", languages=["python"]) }}
 
@@ -199,7 +192,7 @@ seeds ([multi-seed RL protocol](multi-seed-rl-protocol.md)); schedulers that
 guess and the range *grows during the study* when the evidence crowds it
 ([open search spaces](../concepts/search-spaces.md#open-search-spaces)); and a
 [determinism contract](../concepts/determinism.md) that is asserted across both
-language bindings on every push.
+language bindings by the parity gate.
 
 ## Next
 

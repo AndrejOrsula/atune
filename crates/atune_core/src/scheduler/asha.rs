@@ -12,6 +12,7 @@
 //! Fidelity is the study's declared
 //! [`ResourceUnit`](crate::study::ResourceUnit) — env-steps by default — so a
 //! rung means what an RL practitioner expects it to mean.
+
 use super::rung::{RungLadder, RungTable, competitors_at_rung, is_promotable};
 use super::{Decision, Scheduler, SchedulerState};
 use crate::error::Result;
@@ -135,7 +136,7 @@ impl AshaPruner {
     /// The [`Scope::Scheduler`](crate::storage::Scope::Scheduler) state shape the
     /// design mandates, built on demand rather than persisted: it round-trips
     /// through a [`StateBlob`](crate::storage::StateBlob) and is handy for a
-    /// dashboard, a test, or the DEHB.
+    /// dashboard, a test, or DEHB.
     #[must_use]
     pub fn rung_table(&self, view: &StudyView) -> RungTable {
         RungTable::build(view, &self.ladder, self.obj, |_| true)

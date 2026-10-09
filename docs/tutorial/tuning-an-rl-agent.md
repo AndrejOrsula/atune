@@ -29,13 +29,8 @@ The concrete version of the problem, from this project's own RL work: a
 soft actor-critic recipe on CartPole, at a fixed budget, returned mean scores of
 roughly **183, 86 and 119** on seeds 0, 1 and 2. Same code, same configuration,
 same budget. Any two configurations compared on one seed apiece at that budget
-are being compared on noise.
-
-That measurement comes from an internal harness driving an external RL
-implementation, so it is not reproducible from this repository alone — treat it
-as an illustration of the size of the effect rather than as a benchmark. The
-effect itself is not controversial; it is why the RL literature reports
-distributions over seeds rather than single runs.
+are being compared on noise. [RL evidence](../explanation/rl-evidence.md#one-number-and-what-it-is-not)
+says where that number comes from and what it does not show.
 
 ## The protocol
 
@@ -117,7 +112,9 @@ the two disagree — as they do above — the search overfit its tuning seeds, a
 that disagreement is the signal the whole protocol exists to produce.
 
 So: read `best_trial` if you want to know what the search converged on, and read
-the report's best if you want to know what to ship.
+the report's best if you want to know what to ship. Choosing by test-seed score
+spends those seeds on selection; for an unbiased estimate of the shipped
+configuration, evaluate it once more on seeds neither stage used.
 
 ## What changes with a real agent
 
@@ -134,9 +131,10 @@ The protocol is the same. Three things around it are different:
   away good configurations. The remedies in the catalogue are a patience
   decorator that suppresses pruning until a trial has genuinely stopped
   improving, and a median pruner that only prunes when the gap exceeds the
-  spread of its competitors. Note also that pruning does not happen *inside* a
-  multi-seed fan — reports are collected during the fan and the scheduler sees
-  the trial when it ends.
+  spread of its competitors. Pruning saves no compute inside a multi-seed
+  fan: every replicate runs first, then atune reports the per-step aggregate of
+  the steps all replicates reached, and the scheduler's decision applies to the
+  whole trial.
 
 ## Where to go next
 

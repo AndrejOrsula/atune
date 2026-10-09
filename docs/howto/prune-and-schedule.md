@@ -49,8 +49,8 @@ The other schedulers differ in what they compare, not in how they attach:
 | `MedianPruner` | it is worse than the running median at the same step |
 | `AshaPruner` | it falls outside the top fraction at a rung of the ladder |
 | `HyperbandPruner` | it loses within a bracket, across several ladder configurations |
-| `WilcoxonPruner` | a signed-rank test says it is behind — for noisy objectives |
-| `Patient` | it has not improved for a given number of reports |
+| `WilcoxonPruner` | a paired signed-rank test says it is behind the incumbent — for steps that are independent sub-evaluations, not a learning curve |
+| `Patient` | its wrapped scheduler says prune *and* it has not improved for a given number of reports |
 
 `Pbt` and `FreezeThaw` implement the same seam but do something else with it: they
 fork and revive trials rather than only stopping them. See
@@ -58,8 +58,7 @@ fork and revive trials rather than only stopping them. See
 
 ## The curve must improve with the resource
 
-This is the one thing that will silently ruin a pruning setup, and it is worth
-stating plainly because this project got it wrong first.
+This is the one thing that will silently ruin a pruning setup.
 
 A pruned trial's objective value is **its last intermediate report**. So if the
 metric you report gets *worse* as the resource grows — a loss reported as
@@ -68,9 +67,7 @@ the first rung records a small number while one that ran to the end records a
 large one. The pruned trials look like the winners, and any sampler that learns
 from the study's history is being told to chase exactly what the pruner rejected.
 
-Measured here, on an earlier version of the example above: with a rising curve the
-best trial in the study was one **pruned at step 1**, and TPE — fed those records —
-converged on the far end of the range from the true optimum. The fix is not a
+The fix is not a
 special case in the pruner. Report a metric that improves with the resource: a
 loss that decays, an accuracy that climbs. If your natural metric does not, report
 its best-so-far instead.
@@ -86,8 +83,8 @@ The example prints those counts in its human-readable summary (the
 whether the pruner ran at all.
 Zero pruned trials means the scheduler never fired — usually a ladder no trial
 reached, or reports at steps the ladder does not contain. Almost everything
-pruned usually means a ladder too aggressive for how noisy the objective is,
-and `WilcoxonPruner` is the answer to that rather than a gentler ladder.
+pruned usually means a ladder too aggressive for how noisy the curve is: use a
+gentler ladder, `MedianPruner`, or wrap the scheduler in `Patient`.
 
 From the command line, `atune trials` shows each trial's state, so pruned and
 complete trials are distinguishable without writing code — see the

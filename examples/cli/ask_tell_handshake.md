@@ -4,8 +4,9 @@
 that knows how to run the job is a Slurm submission, a Makefile, a CI job or a
 notebook — something that has to stay in charge itself. For those, atune turns
 inside out into two commands. `atune ask` samples one parameter and prints it;
-`atune tell` records the result. The study file is the only thing between them:
-no daemon, no socket, no server, nothing to keep running between the two calls.
+`atune tell` records the result. The journal and its small `.session` sidecar are
+the only things between them: no daemon, no socket, no server, nothing to keep
+running between the two calls.
 
 Which is also what makes it work across machines and across days. The value you
 were handed this morning belongs to a trial that is still open this afternoon.
@@ -54,7 +55,9 @@ atune tell: trial#0 = 1.31
 ```
 
 `tell` completes the trial and clears the session pointer, so the next `ask`
-opens a fresh trial instead of adding a second value to a finished one.
+opens a fresh trial instead of adding a second value to a finished one. The
+pointer is a sibling file (`demo.atj.session`); the journal remains the durable
+study record.
 
 ### Without `--study`
 
@@ -75,10 +78,11 @@ $ ATUNE_JOURNAL=demo.atj atune ask ki 'loguniform(1e-4, 1e-1)'
 ```
 
 Note what the two trials' values are, and are not. `ask` samples with `random`
-unless told otherwise, and `random` derives its draws from the study seed and the
-trial number alone. So trial 1 got the values above because it is trial 1 of a
-study seeded with `11` — not because of when it ran, or on which machine, or in
-what order relative to any other worker.
+unless told otherwise. Each draw is a pure function of the trial's sampler
+seed, parameter name, and distribution; the sampler seed derives from the study
+seed and trial number. So trial 1 got the values above because it is trial 1 of
+a study seeded with `11` — not because of when it ran, or on which machine, or
+in what order relative to any other worker.
 
 `--sampler tpe` works here too, and reads the study's finished trials the way
 `atune run` does. `tell` runs the same sampler/scheduler terminal callbacks and

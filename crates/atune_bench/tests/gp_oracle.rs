@@ -39,9 +39,9 @@ use atune::sampler::{GpEi, Random};
 use atune::study::Direction;
 use atune_bench::{Problem, optimize};
 
-/// The seeds every quality claim is checked over — a wide sweep, so the
-/// win-rate is a real distribution and the asserted threshold sits with headroom
-/// below the measured value (see [`gp_ei_beats_random_on_an_off_grid_bowl`] and
+/// The seeds every quality claim is checked over — a wide sweep, so the win-rate
+/// is a real distribution and the asserted threshold sits with headroom below the
+/// measured value (see [`gp_ei_beats_random_on_an_off_grid_bowl`] and
 /// [`gp_fit_beats_pure_qmc_on_the_off_grid_bowl`]).
 const SEEDS: std::ops::Range<u64> = 0..64;
 
@@ -151,10 +151,10 @@ fn gp_posterior_golden() {
 /// `0.0006` vs Random's `0.735` (~1170×). The `≥ 0.90` rate sits well below the
 /// observed `1.000`.
 ///
-/// This is an **** claim about the *heuristic* GP-EI, so it pins
+/// This is a claim about the *heuristic* GP-EI, so it pins
 /// [`HyperFit::MedianHeuristic`](atune::gp::HyperFit) explicitly — both to keep
 /// the measured numbers above exactly reproducible and because the marginal-
-/// likelihood path (the marginal-likelihood default) is exercised, and asserted to *beat* this
+/// likelihood path (the default) is exercised, and asserted to *beat* this
 /// heuristic, by [`gp_mle_beats_median_heuristic_on_the_anisotropic_bowl`].
 #[test]
 fn gp_ei_beats_random_on_an_off_grid_bowl() {
@@ -355,7 +355,7 @@ fn below_warmup_gp_ei_equals_qmc() {
     assert_eq!(gp, qmc, "below the warmup floor GP-EI must be the Qmc draw");
 }
 
-/// THE marginal-likelihood ablation: marginal-likelihood fitting
+/// THE MLE ABLATION: marginal-likelihood fitting
 /// ([`HyperFit::Mle`](atune::gp::HyperFit), the default) **materially beats** the
 /// median heuristic ([`HyperFit::MedianHeuristic`]) on an objective whose
 /// scale genuinely punishes a single fixed lengthscale.
@@ -439,7 +439,7 @@ fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
     let mle_mean = mle_sum / f64::from(total);
     let heur_mean = heur_sum / f64::from(total);
     println!(
-        "Ablation on ill_scaled_ellipsoid(2), {BUDGET} trials, {total} seeds: \
+        "GP hyperparameter ablation on ill_scaled_ellipsoid(2), {BUDGET} trials, {total} seeds: \
          MLE-win {wins}/{total} = {rate:.3}; \
          means MLE {mle_mean:.5} vs Heuristic {heur_mean:.5} ({:.1}x); \
          MLE reached <0.1 on {mle_reached}/{total}",
@@ -486,7 +486,7 @@ fn gp_mle_default_run_is_reproducible() {
     assert_eq!(GpEi::new().hyperparameter_fit(), HyperFit::Mle);
 }
 
-/// The definitive distribution for the marginal-likelihood ablation: the full `0.64`
+/// The definitive seed-sweep distribution for the MLE ablation: the full `0..64`
 /// sweep at `budget = 40`, printing both arms' means and the win-rate. `#[ignore]`d
 /// because the MLE fit over 64×40 trials is too slow for the standard gate — the
 /// fast [`gp_mle_beats_median_heuristic_on_the_anisotropic_bowl`] carries the
@@ -541,7 +541,7 @@ fn gp_mle_ablation_full_sweep() {
     let mle_mean = mle_sum / f64::from(total);
     let heur_mean = heur_sum / f64::from(total);
     println!(
-        "Full ablation on ill_scaled_ellipsoid(2), {BUDGET} trials, {total} seeds: \
+        "GP hyperparameter full ablation on ill_scaled_ellipsoid(2), {BUDGET} trials, {total} seeds: \
          MLE-win {wins}/{total} = {rate:.3}; \
          means MLE {mle_mean:.5} vs Heuristic {heur_mean:.5} ({:.1}x); \
          MLE reached <0.1 on {mle_reached}/{total}",

@@ -7,7 +7,7 @@ targets = [
     { triple = "x86_64-apple-darwin" },
     { triple = "x86_64-pc-windows-gnu" },
     { triple = "x86_64-pc-windows-msvc" },
-    # `atune_core` must stay green here.
+    # `atune_core` must support its documented targets.
     { triple = "wasm32-unknown-unknown" },
 ]
 all-features = true
@@ -50,7 +50,7 @@ allow = [
     # with no binary-attribution burden, in the same class as MIT/BSD.
     "Zlib", # https://spdx.org/licenses/Zlib.html
     # The four below all arrive through `atune_gui` (`publish = false`), which
-    # landed without extending this list — so `cargo deny check licenses`,
+    # was added without extending this list — so `cargo deny check licenses`,
     # and therefore the whole `deny` CI job, has been red since then. Each is
     # permissive and in the same class as the entries above.
     #

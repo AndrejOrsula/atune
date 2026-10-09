@@ -1,0 +1,11 @@
+# Serve the live demo locally with `trunk serve` from this crate directory
+# (install once with `cargo install --locked trunk` and
+# `rustup target add wasm32-unknown-unknown`). Trunk compiles the
+# `atune_showcase` binary for `wasm32-unknown-unknown`, runs `wasm-bindgen` and
+# `wasm-opt`, and hosts `index.html`.
+[build]
+target = "index.html"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8081

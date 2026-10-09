@@ -31,8 +31,9 @@ implement that capability as well as the base trait.
 [Storage](../concepts/storage.md) explains all of that from the user's side, and
 it is worth reading first — this page assumes it. One property is worth repeating
 here because it is a requirement on *your code* rather than a feature of the
-system: **storage never reads a clock.** Timestamps are handed in by the caller,
-which is what lets a test drive a time-bounded study deterministically.
+system: **storage never reads the operating-system clock implicitly.** Caller
+timestamps are handed in, and storage-owned timestamps come from an injected
+`Clock`, which is what lets a test drive a time-bounded study deterministically.
 
 ### Snapshot compatibility
 
@@ -41,8 +42,11 @@ Implementing the existing storage methods without overriding
 `SnapshotConsistency::BestEffort`, not an atomic observation. Per pass it does
 one `sync` trial-list read, one `get_state` call per concrete requested scope,
 and, when outbox reads are requested and the lifecycle capability is present,
-one `list_outbox` call plus one `get_trial` call per listed record. Named-prefix
-state cannot be enumerated by this fallback. `StudySnapshot` may make one
+bounded `list_outbox_page` reads followed by one `get_trial` call per listed
+record. If paging is unsupported or a record exceeds the page budget, this
+best-effort full-snapshot fallback uses `list_outbox`; its assembled result can
+therefore be unbounded. Named-prefix state cannot be enumerated by this fallback.
+`StudySnapshot` may make one
 additional pass when returned trial parameters reveal policy names not present
 in the immutable configuration; it does not retry discovery indefinitely.
 
@@ -52,6 +56,18 @@ an exact backend; a custom backend using the fallback remains `BestEffort`.
 `StudyReader::user_attrs()` is a separate metadata read and is not covered by
 the snapshot epoch.
 
+Backends used for writable study load or finalization recovery must implement
+the finalization claim operations (observe, acquire, renew and release) and the
+guarded lifecycle operations. Recovery also requires bounded outbox paging.
+Unsupported paging and records too large for the requested page fail closed;
+they do not fall back to the unbounded `list_outbox` method. The full-snapshot
+fallback above is a separate, best-effort observation path.
+
+Finalization effects are at-least-once across crashes or claim takeover. Make
+external effects idempotent using stable effect identities. A live but stalled
+owner can lose its fence after recovery observes an unchanged claim for the
+recovery grace, so later guarded writes from that owner are rejected.
+
 ## The suite is the guide
 
 The suite's own module documentation is the step-by-step walkthrough, its code
@@ -59,12 +75,10 @@ examples are compiled and run by the repository's gate, and it lives at
 [`crates/atune_core/src/storage/conformance.rs`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_core/src/storage/conformance.rs).
 Rather than restate it, here is what it costs you and what it gives back.
 
-**It costs one dev-dependency and one feature.** Depend on `atune_core` with the
-`conformance` feature — as a dev-dependency, so the battery never ships in your
-release builds:
-`atune_core = { version = "0.1", features = ["conformance"] }` under
-`[dev-dependencies]` — a path or git dependency until the first release, as
-[Install](../tutorial/install.md) explains.
+Add `atune_core` with the `conformance` feature under `[dev-dependencies]`, so
+the suite is not included in release builds. Use a path or git dependency until
+the first release, as [Install](../tutorial/install.md) explains:
+`atune_core = { version = "0.1", features = ["conformance"] }`.
 
 Name `atune_core` even if your crate otherwise depends on the facade. The facade's
 `conformance` feature re-exports the *module* as `atune::storage::conformance`, so
@@ -72,18 +86,11 @@ Name `atune_core` even if your crate otherwise depends on the facade. The facade
 is exported at `atune_core`'s root and `atune::storage_conformance_tests!` does not
 resolve. The facade's own SQLite suite names `atune_core` for that reason.
 
-**It asks for a factory.** A closure returning a *fresh, empty* backend as a
-`Box<dyn Storage>`. It is called once per check, so no check can be polluted by
-another's state.
-
-**It gives you one test per invariant.**
-`atune_core::storage_conformance_tests!(factory)` expands to thirty-four `#[test]`
-functions, each named after the invariant it pins. Put the call in its own module — the macro defines items with fixed names.
-A single-test variant, `run_all`, exists for a smoke check.
-
-That "one test per invariant" is the point of the shape. A failure reports the
-check, the invariant it broke, and what was observed instead, so you are told
-*which promise* your backend broke rather than that the storage suite failed.
+Pass a factory returning a *fresh, empty* `Box<dyn Storage>` to
+`atune_core::storage_conformance_tests!(factory)`. The macro expands to thirty-four
+tests named for their invariants; put it in its own module because it defines
+fixed item names. Each check gets a fresh backend and reports the invariant and
+observed result on failure. `run_all` runs the same checks as one smoke test.
 
 ## Four backends already run it
 
@@ -91,7 +98,7 @@ check, the invariant it broke, and what was observed instead, so you are told
 |---|---|
 | In memory | The reference implementation, and the oracle the suite is calibrated against |
 | Journal file | The same battery over a real file, with its own extra tests for what the trait cannot express |
-| SQLite | The suite unchanged, through the exported macro, *exactly the way an out-of-tree backend would run it* — that was the acceptance criterion for the slice that added it |
+| SQLite | The suite unchanged, through the exported macro, *exactly the way an out-of-tree backend would run it* |
 | Remote | The suite unchanged, over a real loopback TCP connection, against a fresh embedded server per check |
 
 The remote row is the strongest evidence that the suite is genuinely
@@ -101,28 +108,20 @@ subtly lossy translation layer would break.
 
 ## The concurrent checks, and how to know they ran
 
-Four checks spawn threads — atomic empty-catalog creation when that capability
-exists, race-free trial numbering, exactly-one-winner transitions, and
-interleaved writers under a sync cursor. They use barriers rather than sleeps,
-so their ordering is deterministic, and they exist unconditionally so that the
-macro's expansion never depends on your crate's feature set.
-
-Their bodies compile only where there are threads to race with. On `wasm32`, or in
-a `--no-default-features` build, they become no-ops. `runs_concurrent_checks()`
-reports which build you are in, and the honest use of it is an assertion in
-whichever build you consider your release gate. Thirty-four tests still pass in a
-build where the concurrent checks assert nothing, and that is worse than a failure,
-because it looks like success.
+Four checks exercise concurrent catalog creation (when supported), trial
+numbering, transitions, and cursor reads. Barriers make their ordering
+deterministic. Their bodies are no-ops on `wasm32` and in
+`--no-default-features` builds; assert `runs_concurrent_checks()` in any build
+where concurrency is part of your release gate.
 
 ## What the suite deliberately does not check
 
-Durability, cross-process visibility and crash recovery. None of the three is
-expressible through the trait, and each is backend-specific — the journal backend
-brings its own tests for exactly this reason, and yours should too. The suite
-also does not require unique study names. If the backend opts into
-`StudyCatalog`, it must return a typed conflict for duplicates and atomically
-create into an empty catalog; consumers such as the CLI can then enforce their
-own one-study-per-file convention without guessing an ID.
+The suite does not cover durability, cross-process visibility or crash recovery;
+those are backend-specific, and the journal backend has separate tests. It also
+does not require unique study names. If the backend opts into `StudyCatalog`, it
+must return a typed conflict for duplicates and atomically create into an empty
+catalog. Consumers such as the CLI can then enforce their own one-study-per-file
+convention without guessing an ID.
 
 ## How a user reaches your backend
 
@@ -130,7 +129,7 @@ By handing it over directly: the study builder takes an `Arc<dyn Storage>`, and
 yours goes exactly where a built-in would.
 
 What will *not* pick it up is a spec string. `:memory:`, `study.atj`,
-`study.db`/`study.sqlite` and `atune://host:port` are matched by a closed
+`study.db`/`study.sqlite`/`study.sqlite3` and `atune://host:port` are matched by a closed
 function in the facade. The CLI's `--study` flag goes through that function;
 Python's `create_study(storage=…)` accepts the in-memory, journal and SQLite
 forms, but the Python wheel does not enable the facade's `remote` feature and

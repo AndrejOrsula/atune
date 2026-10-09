@@ -514,7 +514,7 @@ fn a_partial_v7_upgrade_adds_only_the_missing_user_attrs_column() {
 /// even the `created_by` stamp it used to re-issue on every open.
 ///
 /// That unconditional `INSERT OR IGNORE` made a `chmod 444` study file
-/// impossible to open at all, which is the same class of bug fixed for the
+/// impossible to open at all, which is the same class of bug already fixed for the
 /// journal's read commands. `total_changes` counts every row the connection has
 /// ever inserted, updated or deleted, so it is the exact instrument: a no-op
 /// migration must not move it.
@@ -1319,7 +1319,7 @@ fn newly_discovered_effect_keeps_sqlite_outbox_pending() {
         .unwrap();
     assert_eq!(record.phase, OutboxPhase::Effects);
     assert_eq!(record.intent.effects, vec![effect]);
-    assert!(record.completed_effects.is_empty());
+    assert_eq!(record.completed_effects, [] as [OutboxEffectKey; 0]);
 }
 
 #[test]
@@ -2453,8 +2453,8 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
         .iter()
         .find(|delta| delta.trial.id == trial.id)
         .unwrap();
-    assert!(raw_trial.trial.constraints.is_empty());
-    assert!(raw_trial.trial.replicates.is_empty());
+    assert_eq!(raw_trial.trial.constraints, [] as [f64; 0]);
+    assert_eq!(raw_trial.trial.replicates, [] as [ReplicateResult; 0]);
     assert_eq!(
         snapshot.state(&constraint_scope(study_id, trial.id)),
         Some(&constraints)
@@ -2729,7 +2729,7 @@ fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
         .unwrap();
 
     let (deltas, after_state_writes) = storage.sync(study_id, cursor).unwrap();
-    assert!(deltas.is_empty());
+    assert_eq!(deltas, [] as [atune_core::trial::TrialDelta; 0]);
     assert_eq!(after_state_writes, cursor);
 
     reader.refresh().unwrap();

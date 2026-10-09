@@ -299,7 +299,7 @@ has_best = study.best_trial is not None
     });
 }
 
-/// 8. The interaction bug (the must-fix: a study with a real pruning
+/// 8. The pruned-but-returned interaction bug (the must-fix): a study with a real pruning
 ///    scheduler whose objective CATCHES `atune.Pruned` and returns a normal
 ///    float is still recorded `pruned`, not `complete` — the loop consults the
 ///    context, mirroring core's `run_trial` (`TrialCtx::is_pruned`).
@@ -508,7 +508,7 @@ n = len(first)
 fn trials_dataframe_has_columns_and_labels() {
     crate::init_python();
     Python::attach(|py| {
-        // Probe for numpy at runtime; the dataframe export needs it.
+        // The dataframe export needs numpy at runtime (probe-and-skip).
         if py.import("numpy").is_err() {
             eprintln!("skipping trials_dataframe test: numpy is not importable");
             return;
@@ -1030,7 +1030,7 @@ steps = [step for (step, value) in inter]
 }
 
 /// 21. `param_importance()` ranks a dominating parameter first and (normalized)
-///  its values sum to one — the PED-ANOVA binding.
+///     its values sum to one — the PED-ANOVA binding.
 ///
 /// The objective is `x*x + 0.001*y*y`, so `x`'s contribution dwarfs `y`'s; the
 /// returned dict is insertion-ordered most-important-first (Optuna-shaped), so
@@ -1641,7 +1641,7 @@ except BaseException as error:
             message.contains("already holds a study"),
             "the message must say the storage is taken, got {message:?}"
         );
-        // The refusal message names the two ways out, so the assertions
+        // The message names the two ways out, so the assertions
         // are on those: a refusal that does not say what to do instead is how a
         // loud error becomes a support question.
         assert!(
@@ -1722,7 +1722,7 @@ except ImportError:
         assert_eq!(
             inside_types,
             vec![vec!["int", "str", "float", "bool", "str"]],
-            "the objective receives the original Python objects (unchanged by this slice)"
+            "the objective receives the original Python objects, not converted copies"
         );
         assert_eq!(
             read_back,
@@ -2027,7 +2027,7 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
 ///     runs more trials into the same study.
 ///
 /// This BITES: without `load_study` the binding had no way to reopen a study at
-/// all (`create_study` only creates and refuses a second one), so a
+/// all (`create_study` only creates, and refuses a second one), so a
 /// Python user could not resume a run — the gap that kept
 /// `examples/python/resume.py` from existing.
 #[test]
@@ -2269,7 +2269,7 @@ absent = outcome(lambda: atune.load_study(missing))
 ///     already there — and still verifies its name.
 ///
 /// This is the Optuna resume idiom: rerun the same script against the same
-/// storage. Without the keyword the second run raises, which is loud but
+/// storage. Without the keyword the second run raises (test 25), which is loud but
 /// still not a resume.
 #[test]
 fn create_study_load_if_exists_reopens_instead_of_raising() {
@@ -2441,7 +2441,8 @@ fn binding_catalog_create_is_atomic_across_threads() {
 /// the other half: the configuration the objective has resolved so far. The type
 /// assertion is the part that could rot — two resolution rules for one
 /// categorical would let `trial.params["n"]` and `best_trial.params["n"]`
-/// disagree, reintroducing the categorical type mismatch for `Trial.params`.
+/// disagree, which is test 26's categorical-readback defect reintroduced one
+/// level down.
 #[test]
 fn trial_exposes_its_number_and_the_params_it_has_suggested() {
     crate::init_python();
@@ -3027,7 +3028,7 @@ string_accepted = outcome(lambda: string_study.enqueue({"s": "1"}))
 /// A fabricated core trial with known timestamps, multi-objective intermediates
 /// and one distribution of each kind.
 ///
-/// These accessors cannot be pinned exactly by a real run: its timestamps
+/// The `FrozenTrial` record accessors cannot be pinned exactly by a real run: its timestamps
 /// come from the wall clock, and its intermediates cannot carry more than one
 /// value because `Trial.report` takes a single float. So the record is built from
 /// core's own public data and read back through the pyclass, which is the very

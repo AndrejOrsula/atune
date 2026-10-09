@@ -6,8 +6,8 @@ machines — without a coordinator.**
 Both halves of this page are the same idea: a study lives in *storage*, not in the
 handle that created it. Point a study at a file and it outlives the process. Point
 several workers at the same storage and they are the same study. There is no
-scheduler daemon and no server to stand up — [storage](../concepts/storage.md) is
-the only thing workers coordinate through.
+scheduler daemon, and on one machine or a shared filesystem no server to stand up
+— [storage](../concepts/storage.md) is the only thing workers coordinate through.
 
 ## Give the study a file
 
@@ -35,10 +35,8 @@ one.
     passes the constant id `0` a single-study journal always has, and
     `StudyLocator` is the lookup for storages that hold more; Python with
     `atune.load_study(spec)`, or `create_study(..., load_if_exists=True)` when the
-    same script both creates and resumes. Core storage can contain multiple studies;
-    these adapters enforce one study per spec through the atomic catalog. They never
-    probe a guessed numeric ID, and `create_study` without `load_if_exists` still
-    **raises** on a non-empty storage rather than quietly starting a second study.
+    same script both creates and resumes. Both adapters keep
+    [one study per spec](../concepts/storage.md#one-storage-spec-one-study).
 
 ## Prove the resume was exact
 
@@ -61,8 +59,8 @@ resume-equals-uninterrupted check is a small sanity assertion on top of it.
 Three levels, in increasing order of how much can go wrong:
 
 **Threads in one process.** `parallelism(n)` on the builder. Same storage, same
-process, `n` objectives evaluated at once. For a stateless sampler the study is
-still reproducible trial-for-trial: the worker count is not an input to which
+process, `n` objectives evaluated at once. For a stateless sampler over a fixed space
+with no enqueued trials the study is still reproducible trial-for-trial: the worker count is not an input to which
 configurations get evaluated.
 
 **Processes on one machine.** Point each at the same journal file. Trial numbers
@@ -75,118 +73,42 @@ an `atune://host:port` storage spec. The wire protocol mirrors the `Storage` tra
 operation for operation, and the proof it does is that the same conformance suite
 that tests the local backends passes over TCP unchanged.
 
-`atune serve` is a plaintext TCP endpoint with **no authentication and no TLS**.
-It defaults to `127.0.0.1:7878` and warns on stderr before serving when
-`--bind` selects a non-loopback address. A reachable peer can read and modify
-every study, so a warning is not an access control. Bind beyond loopback only on a trusted network or through an authenticated tunnel.
-
-For a remote deployment, establish the outer controls before starting the
-listener:
-
-1. Use a private VPN such as Tailscale or WireGuard, then restrict the host
-   firewall and any network/cloud ACL to the expected worker addresses and
-   port. Deny public ingress; a private LAN without those rules is not an
-   authorization boundary.
-2. For client identity, bind atune to loopback and put a layer-4 mTLS proxy in
-   front. The proxy must validate and authorize client certificates before
-   forwarding the raw TCP stream. Atune still has no auth/TLS on its local hop.
-3. Set `--max-connections` to the number of workers the host can support. This
-   bounds admitted handlers, but does not stop an authorized or reachable peer
-   from changing study data and is not complete denial-of-service protection.
-
-Keep Journal (`*.atj`) and SQLite (`*.db`, `*.sqlite`, `*.sqlite3`) files in a
-private directory owned by the service account, with restrictive modes (for
-example `umask 077`). Protect SQLite `-wal`/`-shm` files and backups the same
-way; use an encrypted volume and encrypted backup transfer when study data is
-confidential. The network wrapper does not encrypt storage at rest.
-
-The Rust/Python objective and every CLI/Oniro subprocess are operator-selected
-code. They inherit the launcher's privileges, environment, filesystem, and
-network access; argv substitution has no shell, but it is not a sandbox. Put
-untrusted work in an external OS/container/VM/job boundary with a dedicated
-unprivileged account and explicit CPU, memory, process, disk, wall-time, and
-network-egress limits. Atune timeouts, output caps, and Oniro caps are local
-guards, not a complete resource or privilege boundary. Keep credentials out of
-command arguments, storage specs, trial records, and output; the service
-banner and bounded child stderr can appear in logs or study data.
-
-Assign a deployment owner before launch. On suspected exposure, stop the
-server, deny the port, revoke VPN/mTLS access, rotate affected credentials,
-and preserve a read-only copy of evidence. Atune supplies no credential
-revocation or rollback workflow: restore a verified backup to a new path and
-validate it before cutover. See the [CLI reference](../reference/cli.md) for
-the flags and the [feature reference](../reference/features.md) for the
-`remote` feature that provides it.
+`atune serve` is plaintext TCP with **no authentication and no TLS**; a peer
+that can reach it can read and modify every study. Bind beyond loopback
+only on a trusted network or through an authenticated tunnel. The [feature reference](../reference/features.md)
+describes the `remote` feature.
 
 ## Structural costs to plan for
 
-The Journal backend publishes a complete replacement image for every mutation:
-it copies the current canonical image into a generation-bound ticket, appends
-one record, and atomically renames the ticket over the Journal. If the current
-image is `B` bytes, one successful mutation copies `O(B)` bytes before its new
-record is added. Across `N` mutations, the copied volume is
-`Σ O(B_i)`; when the image grows roughly linearly, that cumulative volume is
-`O(N²)`. This is write amplification, not a throughput promise. The
-`journal_bytes_staged` and `journal_canonical_size` metrics expose the staged
-and published sizes for an operator's workload. A long local-disk run should
-prefer SQLite; Journal remains the shared-filesystem option.
+Journal write amplification and observer refresh costs are covered in
+[Storage](../concepts/storage.md#the-backends).
 
-Both Journal durability modes sync the complete staged image before its
-atomic rename. `Durability::Record` additionally requests a containing-directory
-sync after publication where the platform supports it; `Durability::Os` leaves
-that metadata to filesystem policy. These are local durability requests, not
-power-loss evidence for a particular filesystem or NFS export.
+Finalization recovery has a separate rule: it may reclaim a held claim only
+after the exact claim remains unchanged for three seconds of local monotonic
+observation, with nominal 100 ms polling. This recovery grace does not use
+Journal's heartbeat setting or wall-clock timestamps. Direct finalizer
+admission remains nonblocking; a terminal call's pending-work drain can invoke
+the same recovery path. A live but stalled callback can lose its ownership
+fence after the grace; its later guarded writes are rejected. Claim-acquisition errors are
+not retried automatically. In builds without `system`, including browser
+builds, recovery leaves a held claim in place and fails closed.
 
-`journal_lock_wait` reports the append-lock acquisition call after the
-process-local mutex has been acquired, including filesystem retries, as one
-terminal duration event. It does not measure time queued on that in-process
-mutex. A successful acquisition after a holder is `contended`; a terminal
-timeout is `failed`, even though it waited. It is not a per-retry count.
-
-An active lifecycle trial using Journal renews its owner lease every one second
-in the system build. This is separate from Journal's default
-`heartbeat_interval_millis = 30_000`: that setting supplies the default
-60-second stale-trial fail-over grace (`2 × interval`), unless
-`stale_after_millis` overrides it. It is not the live-trial renewal cadence.
-Journal persists each lifecycle renewal; renewal coalescing is not enabled. With
-`P` live Journal trials, the configured cadence nominally adds `P` durable
-renewal mutations per second, each with the full-image staging shape above.
-
-`lease_renewal_latency` and `active_trial_leases` cover those lifecycle trial
-leases only. The separate filesystem append-lock sidecar renewer is not
-represented by either metric.
-
-Observer refreshes have their own full-history cost. `StudyReader::refresh`,
-`atune report`, and every `atune top` refresh read and hydrate the full
-`StudySnapshot`, including requested side state and pending finalizations; they
-do not incrementally update only the newest trial. The observer then clones and
-orders the trial list, scans history, and rebuilds the immediate-mode view.
-If a consumer requests the snapshot's Pareto front, multi-objective ranking
-retains its `O(M·N²)` comparison cost for `N` comparable trials and `M`
-objectives. `atune report` pays its full summary once; `atune top` pays the
-full summary on each refresh interval. A front view pays its comparison cost
-when requested. The raw `StudyView` remains the lower-overhead API for samplers
-and schedulers, but no observer refresh-throughput claim is made.
+Finalization callback effects may run more than once across a crash or claim
+takeover. Give external effects stable identities and make them idempotent;
+exactly-once external effects are not promised.
 
 ## What breaks when you scale
 
-- **A history-dependent sampler or scheduler stops being reproducible
-  trial-for-trial.** TPE, DEHB, NSGA-II and every pruner see a different history
-  under a different interleaving. The parameters of trial *n* are still a pure
-  function of the seed for a *stateless* sampler; with a stateful one, what changes
-  is which trials the model was fitted to.
-  [Determinism](../concepts/determinism.md) is precise about the boundary.
-- **A journal grows without bound.** It is append-only by design — that is what
-  makes it crash-safe and readable by another tool — and each mutation stages
-  the full current image. A very long local-disk study is better served by the
-  `sqlite` backend; use the Journal when shared-filesystem reach matters.
-- **A lost worker costs its trials in flight**, not the study. Those trials are
-  left `Running`; nothing else is affected.
+- [Determinism](../concepts/determinism.md#where-determinism-stops) explains
+  history-dependent sampling under parallel workers.
+- **A lost worker leaves its in-flight trials `Running`** until a caller runs
+  `fail_over_stale`, which marks them `Failed` and, when the policy enables
+  requeue, enqueues a `Waiting` replacement.
 - **`atune serve` is a single point of failure** while it is up. It is a
   convenience for sharing a study, not a replicated store.
 
 ## Next
 
-- [Storage](../concepts/storage.md) — the four duties every backend must meet.
+- [Storage](../concepts/storage.md) — the five duties every study backend must meet.
 - [Inspect a study](inspect-a-study.md) — reading a study back while it runs.
 - [Tune any program](tune-any-program.md) — the CLI path, which resumes by default.

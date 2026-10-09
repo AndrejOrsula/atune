@@ -3,9 +3,8 @@
 //!
 //! Hand-written bindings (a small, stable surface) over the `atune` facade,
 //! re-exported here as `atune_facade` to avoid a name clash with this crate's
-//! own `[lib] name = "atune"`. This implementation delivers the **live objective
-//! path** end to
-//! end: `create_study`, `Study.optimize`/`ask`/`tell`, the `Trial` suggest API
+//! own `[lib] name = "atune"`. The bindings deliver the **live objective
+//! path** end to end: `create_study`, `Study.optimize`/`ask`/`tell`, the `Trial` suggest API
 //! with `report`/`should_stop`/checkpoints, `best_trial`, `FrozenTrial`, the
 //! `Random`/`Tpe` samplers, and the `Pruned`/`Paused`/`AtuneError` exceptions.
 //!
@@ -40,12 +39,12 @@
 //!
 //! # A note on `unsafe`
 //!
-//! The no-unsafe rule is relaxed for this crate from `forbid` to `deny`: the
-//! live-objective bridge needs four tiny, isolated hand-written `unsafe`
-//! operations in `ownership`: `Send`/`Sync` implementations for the parked
-//! context, one guarded pointer dereference, and one lifetime erasure. Each
-//! carries a `// SAFETY:` proof. Pyo3's own proc-macros also expand to `unsafe`
-//! a crate-level `forbid` would reject.
+//! The workspace's no-`unsafe` rule is relaxed for this crate from `forbid`
+//! to `deny`: the live-objective bridge needs four tiny, isolated hand-written
+//! `unsafe` operations in `ownership`: `Send`/`Sync` implementations for the
+//! parked context, one guarded pointer dereference, and one lifetime erasure.
+//! Each carries a `// SAFETY:` proof. Pyo3's own proc-macros also expand to
+//! `unsafe` a crate-level `forbid` would reject.
 
 use std::sync::Arc;
 
@@ -535,7 +534,7 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("AtuneError", py.get_type::<AtuneError>())?;
     module.add("Pruned", py.get_type::<Pruned>())?;
     module.add("Paused", py.get_type::<Paused>())?;
-    // The third exception alias, and the one that has to be an *identity* rather than a
+    // The third Optuna alias, and the one that has to be an *identity* rather than a
     // second class: `except atune.TrialPruned` must catch what `report` raises,
     // and `raise atune.TrialPruned()` must be the sentinel `optimize` records as
     // a prune. Two classes with the same name would do neither.

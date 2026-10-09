@@ -8,11 +8,12 @@
 //! ones that carry the feature-gated entries — `atune::storage::SqliteStorage`
 //! exists, `atune::SqliteStorage` does not.
 //!
-//! **Why this generator fails rather than reconciles.** measured the two
-//! lists disagreeing: `FreezeThaw` was exported at the crate root and from the
+//! **Why this generator fails rather than reconciles.** The two lists were once
+//! measured disagreeing: `FreezeThaw` was exported at the crate root and from the
 //! prelude while `atune::scheduler` omitted it, so one spelling of the same type
 //! compiled and the other did not. A generator that picked whichever list was
-//! longer would have published a plausible page over a real bug.
+//! longer would have published a plausible page over a real bug — a generator
+//! never invents structure the code does not have.
 //! So this one checks three invariants before it renders a line, and each is a
 //! shape of that same defect:
 //!
@@ -244,7 +245,7 @@ fn implementors(facade: &[SourceFile], core: &[SourceFile]) -> BTreeMap<String, 
     for file in facade.iter().chain(core) {
         for item in rust_source::items(&file.file) {
             let Item::Impl(block) = item else { continue };
-            let Some((_, path, _)) = &block.trait_ else {
+            let Some((path, _)) = &block.trait_ else {
                 continue;
             };
             let Some(trait_name) = path.segments.last().map(|last| last.ident.to_string()) else {
@@ -536,7 +537,7 @@ fn scope_of(from: &str) -> String {
 /// # Errors
 ///
 /// [`Error::Unclassifiable`] naming the name, the flat path and the module it is
-/// missing from. This is the defect stated as a rule: `atune::FreezeThaw`
+/// missing from. This is that defect stated as a rule: `atune::FreezeThaw`
 /// resolved while `atune::scheduler::FreezeThaw` did not.
 fn check_flat_list_agrees(lib: &SourceFile, modules: &BTreeMap<String, Vec<Export>>) -> Result<()> {
     for item in &lib.file.items {
@@ -560,7 +561,7 @@ fn check_flat_list_agrees(lib: &SourceFile, modules: &BTreeMap<String, Vec<Expor
                     format!(
                         "the crate root re-exports `atune_core::{module}::{}` but `atune::{module}` \
                          does not, so `atune::{}` resolves and `atune::{module}::{}` does not; the \
-                         both re-export paths must agree before either can be documented.",
+                         two lists must agree before either can be documented",
                         export.name, export.name, export.name
                     ),
                 ));

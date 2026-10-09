@@ -13,18 +13,22 @@ built from:
 * `api(symbol, ...)` — one Markdown link to a symbol's reference page, for
   prose.
 
+Why a macro at all: a hand-written Markdown page may not contain code. Every
+code block on the site is therefore a call into this file, resolving to a path
+under `examples/` that CI compiles and runs. A page cannot show code that
+does not work, because a page cannot show code.
 
 Design shape borrowed from polars, with atune's fail-closed rules
 bolted on.
 
 ## The API-link map
 
- The API-link rule, in one sentence: "Prose never spells a reference URL; it names a symbol,
+The API-link rule, in one sentence: "Prose never spells a reference URL; it names a symbol,
 and `api_links.yml` resolves it." `docs/api_links.yml` is generated from the
 live API of all three surfaces by `cargo dev generate-all --mode write`, and
-`--mode check` fails on an identifier the API no longer carries (
-point 3). This module is the consuming half. Two rules of it are worth stating,
-because both were tempting to do the easy way:
+`--mode check` fails on an identifier the API no longer carries. This
+module is the consuming half. Two rules of it are worth stating, because both
+were tempting to do the easy way:
 
 * **The language is never inferred from the spelling.** `atune::Study`,
   `atune.Study` and `atune run` differ only by separator *today*, which is an
@@ -72,9 +76,8 @@ renders rather than during it.
    is an assertion by the page author; breaking it is an error.
 
 The one failure that is *not* an error is a language the caller did not name
-explicitly being absent: point 2 requires a missing Python arm to degrade to
-a Rust-only tab group rather than to a fabricated one. That degradation is
-logged (at INFO, so `mkdocs build -v` shows it) rather than being wholly
+explicitly being absent: a missing Python arm must degrade to a Rust-only tab
+group rather than to a fabricated one. That degradation is logged (at INFO, so `mkdocs build -v` shows it) rather than being wholly
 invisible — a deleted example should leave a trace even though it may not stop
 the build. It is not logged at WARNING because `--strict` promotes a warning to
 a failure, and most pages legitimately have no CLI arm: `examples/cli/` exists
@@ -114,9 +117,10 @@ import os
 import re
 from pathlib import Path
 
-# Not a fifth entry in `docs/requirements.txt`: mkdocs itself reads
-# `mkdocs.yml` with PyYAML, so `yaml` is importable wherever this module is,
-# and the four-entry cap on that file is untouched.
+# Not a fifth entry in `docs/requirements.txt` (documentation rule 5 in
+# `docs/project/contributing.md`): mkdocs itself reads `mkdocs.yml` with PyYAML,
+# so `yaml` is importable wherever this module is, and the four-entry cap on
+# that file is untouched.
 import yaml
 
 #: The repository root: `docs/_build/macros.py` -> `docs/_build` -> `docs` -> `.`
@@ -140,7 +144,7 @@ SECTION_NAME = re.compile(r"^[a-z][-_0-9a-z]*$")
 #: contain `/` or `.` cannot climb out of it.
 EXAMPLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
-# The generated link map of point 3: every symbol a page may name, valued by
+#: The generated API-link map: every symbol a page may name, valued by
 #: where its reference lives. Not hand-written and not hand-checkable.
 API_LINKS = REPO_ROOT / "docs" / "api_links.yml"
 
@@ -243,7 +247,7 @@ LANGUAGES: tuple[Language, ...] = (
     # `examples/cli/` exists but holds three `trycmd` cases rather than
     # one file per example, and those are included directly by the how-to pages
     # that own them. So a `code_block` call still degrades to two tabs for every
-    # example without a CLI arm, which is the rule; adding
+    # example without a CLI arm, which is the absent-arm rule; adding
     # `examples/cli/<name>.md` is all it takes to give one a third.
     Language("cli", "CLI", "cli", ".md", None),
 )
@@ -287,7 +291,7 @@ def define_env(env) -> None:  # noqa: ANN001 - the plugin's own hook signature
 def api(symbol: str, text: str | None = None, lang: str | None = None) -> str:
     """Return one Markdown link to `symbol`'s reference page.
 
- The prose-facing half of the rule: a page names a symbol and
+    The prose-facing half of the API-link rule: a page names a symbol and
     `docs/api_links.yml` resolves it. A symbol the map does not carry fails the
     build, which is the whole point — the map is generated from the live API, so
     a name that is not in it is a name that no longer exists.
@@ -349,13 +353,10 @@ def code_header(
 ) -> str:
     """Return the `=== "Label"` header line for one language's tab.
 
-    `section` is accepted and ignored. It was added so that a page written before
-    region markers were added; they exist,
-    and the header still does not carry the region name, so this is now the
-    permanent state rather than a placeholder. Callers pass it for symmetry with
-    `code_block`.
+    `section` is accepted and ignored: the header does not carry the region
+    name. Callers pass it for symmetry with `code_block`.
 
- `api_functions` is the link row: the symbols the tab's code
+    `api_functions` is the tab's link row: the symbols the tab's code
     demonstrates, each resolved through `docs/api_links.yml` by `api()`. Every
     entry resolves independently and any one failure fails the build; a header
     that silently dropped the links it was asked for is exactly the quiet
@@ -366,7 +367,7 @@ def code_header(
 
         code_header("rust", api_functions=["atune::Study", "atune::Tpe"])
 
-        '=== "Rust"\n\n [`atune::Study`](…) · [`atune::Tpe`](…)'
+        '=== "Rust"\\n\\n [`atune::Study`](…) · [`atune::Tpe`](…)'
 
     The indent is what lands the row *inside* the Material content tab instead
     of ending it. There is no trailing newline, exactly as for the bare header:
@@ -529,8 +530,7 @@ def _check_readable(path: Path, relative: str, name: str, section: str | None) -
     # them. A region emptied by moving its code elsewhere renders as a heading and
     # an empty code box — the silent-empty-tab failure this function exists to
     # prevent, arrived at by a different route than the missing-region one. Not
-    # exercised in the tree today; reachable by one edit, and found during the
-    # infrastructure review.
+    # exercised in the tree today, but reachable by one edit.
     if bounds["end"].start() < bounds["start"].start():
         msg = (
             f"code_block({name!r}, section={section!r}): {relative} carries the "
@@ -726,7 +726,7 @@ def _lookup(api_map: dict, symbol: str, lang: str | None) -> tuple[str, str]:
 
 
 def _rust_url(policy: dict, symbol: str, path: str) -> str:
-    """the one Rust-link rule, applied to one symbol.
+    """The Rust-link rule, applied to one symbol.
 
     Published crate **and** released version -> docs.rs, where a Rust reader
     goes by reflex. Everything else -> this site's own `/api/rust/` for the
@@ -740,10 +740,11 @@ def _rust_url(policy: dict, symbol: str, path: str) -> str:
     Both branches compose a template with data from the map and nothing else —
     `site_base` for the self-hosted branch rather than the live `site_url`,
     because `mike` rewrites that value before the build and the version would then
-    appear twice. A Rust link is the one section of the map that stays
-    absolute, and it has to: `mkdocs build --strict` rejects a page-relative link
-    into a tree that is assembled after the build, so `check-api-links` verifies these
-    against the real rustdoc tree instead of mkdocs verifying them.
+    appear twice. A Rust link is the one section of the map that stays absolute,
+    and it has to: `mkdocs build --strict` rejects a page-relative link into a
+    tree that is assembled after the build, so `cargo dev check-api-links`
+    verifies these against the real rustdoc tree instead of mkdocs verifying
+    them.
     """
     # `or`, not a `get` default: an exported-but-empty variable is the case that
     # matters. `.github/workflows/docs.yml` sets `ATUNE_DOCS_VERSION` from a step
@@ -751,8 +752,7 @@ def _rust_url(policy: dict, symbol: str, path: str) -> str:
     # empty string rather than leaving the variable unset. `get(k, default)` then
     # returns `""`, which is not `unreleased_version`, so the *released* branch ran
     # and every published crate resolved to `https://docs.rs/atune//atune/…` — a
-    # 404, on a build that also silently claimed a release exists. Measured at the
-    # time of testing.
+    # 404, on a build that also silently claimed a release exists.
     version = os.environ.get(policy["version_env"]) or policy["unreleased_version"]
     crate = path.split("/", 1)[0]
     published = crate in policy["published_crates"]
@@ -843,9 +843,9 @@ def _check_site_base(policy: dict) -> str:
     with `…/atune` — so the one edit this check exists to catch, renaming the
     repository and updating `site_url` without regenerating the map, passed it.
     Every self-hosted Rust link would then have been emitted against the old
-    path, on a green build, and nothing downstream could see it: the link check parses a URL
-    back to a file and never fetches, `lychee` runs `--offline`, and `--strict`
-    does not validate external URLs.
+    path, on a green build, and nothing downstream could see it:
+    `cargo dev check-guide-links` parses a URL back to a file and never fetches,
+    `lychee` runs `--offline`, and `--strict` does not validate external URLs.
     """
     base = policy.get("site_base")
     if not base:

@@ -155,7 +155,7 @@ fn unit_coordinate(dist: &Distribution, rng: &mut ChaCha8Rng) -> f64 {
     match dist.cardinality() {
         // `random_range` requires a non-empty range; `cardinality` never
         // reports `Some(0)`, but the guard keeps that an invariant rather than
-        // an assumption (no implicit panics.
+        // an assumption (no implicit panics on a library path).
         Some(count) if count > 0 => cell_centre(rng.random_range(0..count), count),
         // Continuous — or a malformed distribution, whose `from_unit` will
         // report the real problem in a moment.

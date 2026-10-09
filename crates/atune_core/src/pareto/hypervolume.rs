@@ -10,8 +10,8 @@ use crate::study::Direction;
 /// objectives, and every general algorithm (HSO, WFG, FPRAS) is either
 /// exponential in the dimension or approximate. Refusing is the honest answer
 /// for a function whose contract says *exact*; a general-dimension WFG
-/// implementation is a later slice, and it will be a **new** entry point rather
-/// than a silent change of this one's cost.
+/// implementation, if one is added, will be a **new** entry point rather than a
+/// silent change of this one's cost.
 pub const MAX_EXACT_HYPERVOLUME_DIM: usize = 3;
 
 /// The **hypervolume indicator**: the volume of objective space that `points`

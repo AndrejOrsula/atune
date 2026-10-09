@@ -3185,10 +3185,18 @@ impl JournalState {
                     entry.trial
                 )));
             }
-            if !trials.contains_key(&entry.trial) {
-                return Err(corrupt(&format!(
+            let trial = trials.get(&entry.trial).copied().ok_or_else(|| {
+                corrupt(&format!(
                     "snapshot lifecycle entry references unknown trial {}",
                     entry.trial
+                ))
+            })?;
+            if let Some(owner) = entry.owner
+                && trial.trial.worker != Some(owner)
+            {
+                return Err(corrupt(&format!(
+                    "snapshot lifecycle owner {owner} for {} disagrees with trial worker provenance {:?}",
+                    entry.trial, trial.trial.worker
                 )));
             }
             if !lifecycle.insert(entry.trial) {
@@ -3692,7 +3700,7 @@ struct TrialRepr {
     finished_at_millis: Option<u64>,
     /// Last heartbeat.
     heartbeat_millis: Option<u64>,
-    /// Retry count (unwritten.
+    /// Retry count.
     retries: u32,
     /// Why the trial failed, if it did.
     error: Option<String>,

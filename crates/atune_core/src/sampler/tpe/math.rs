@@ -6,7 +6,7 @@
 //! for the core. All three functions are pure, total and
 //! finite on their documented domains — no input a TPE decision can produce
 //! makes them return NaN — which is what keeps the sampler off the panic
-//! paths safety rule forbids.
+//! paths library code must not take.
 //!
 //! | Function | What it is | Accuracy |
 //! |---|---|---|
@@ -20,6 +20,7 @@
 //! the bias cancels to first order, and the quality oracle
 //! (`tpe::tests`) measures the end result empirically rather than trusting the
 //! constants.
+
 use core::f64::consts::{PI, SQRT_2};
 
 /// The Gauss error function, via Abramowitz–Stegun 7.1.26.

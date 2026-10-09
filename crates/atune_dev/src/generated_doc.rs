@@ -9,9 +9,9 @@
 //! ```
 //!
 //! — and this module is the only code that touches what lies between them.
-//! Everything outside is the author's: introduction, caveats, cross-links. The
-//! four requirements of a generated page are all
-//! enforced here rather than left to each generator:
+//! Everything outside is the author's: introduction, caveats, cross-links. Four
+//! requirements of a generated page are all enforced here rather than left to
+//! each generator:
 //!
 //! - **idempotent** — the splice is a pure function of (framing, rendered
 //!   content), so writing twice writes the same bytes;
@@ -40,9 +40,8 @@ pub fn repo_root() -> &'static Path {
 
 /// How a generator's output relates to the file that holds it.
 ///
-/// The pragma form assumes the
-/// output is Markdown, because the pragmas *are* HTML comments. `pystub`
-/// broke that assumption: its three outputs under
+/// The pragma form assumes the output is Markdown, because the pragmas *are*
+/// HTML comments. `pystub` broke that assumption: its three outputs under
 /// `crates/atune_py/python/atune/` are Python stubs, and a Python stub has no
 /// HTML comment to hide a pragma in. This enum is the whole accommodation —
 /// one method on the trait with a default, so the seven Markdown generators are
@@ -248,15 +247,14 @@ fn whole_file(content: &str) -> String {
 /// Ends a page with exactly one newline.
 ///
 /// This is the one byte of a pragma page that framing-preservation does *not*
-/// leave to the author, and closing it was part of the cleanup
-///
-/// [`splice`] copies the framing — the final newline included — from the file on
-/// disk, so a page whose last byte had been stripped produced expected bytes that
-/// were also missing it, and `--mode check` compared them equal. `check` and
-/// `write` agreed, so nothing was ever *inconsistent*; a byte of formatting was
-/// simply unenforced, and a text file without its final newline is the kind of
-/// thing every diff tool complains about and no gate noticed. Normalising here
-/// means `write` fixes it and `check` reports it as drift on the last line.
+/// leave to the author. The blind spot was that [`splice`] copies the framing —
+/// the final newline included — from the file on disk, so a page whose last
+/// byte had been stripped produced expected bytes that were also missing it,
+/// and `--mode check` compared them equal. `check` and `write` agreed, so
+/// nothing was ever *inconsistent*; a byte of formatting was simply unenforced,
+/// and a text file without its final newline is the kind of thing every diff
+/// tool complains about and no gate noticed. Normalising here means `write`
+/// fixes it and `check` reports it as drift on the last line.
 fn normalise_final_newline(page: &str) -> String {
     format!("{}\n", page.trim_end_matches('\n'))
 }
@@ -487,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_stripped_final_newline_is_no_longer_invisible() {
-        // the blind spot. The splice copies the framing from disk, so a
+        // A former blind spot. The splice copies the framing from disk, so a
         // page missing its final byte produced expected bytes missing it too and
         // `--mode check` compared them equal. Normalising is what makes the two
         // differ, which is what makes the gate able to report it.

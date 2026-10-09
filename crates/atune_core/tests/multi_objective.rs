@@ -1,4 +1,4 @@
-//! Integration test: NSGA-II, the Pareto API and typed constraints, driven
+//! Acceptance tests for NSGA-II, the Pareto API and typed constraints, driven
 //! through the **real** study loop and a **real** storage backend.
 //!
 //! The unit tests in `src/pareto` and `src/sampler/nsga2` pin the arithmetic
@@ -143,8 +143,8 @@ fn a_multi_objective_study_reports_a_pareto_front() {
 /// while random search scatters, and a scattered sample's *staircase* covers
 /// more area than a converging population's until the population has actually
 /// arrived. A genetic algorithm needs generations; twenty is not enough, forty
-/// is. This mirrors the DEHB finding (`earlier design notes`) that full-budget TPE
-/// beats DEHB on cheap synthetic surfaces — the honest result is recorded rather
+/// is. This mirrors the DEHB finding that full-budget TPE beats DEHB on cheap
+/// synthetic surfaces — the honest result is recorded rather
 /// than replaced with a friendlier benchmark, and the gate asserts the property
 /// that *is* robust at gate-sized budgets.
 #[test]
@@ -281,7 +281,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
 
     // …and every front member is feasible.
     let front = study.pareto_front().unwrap();
-    assert!(!front.is_empty());
+    assert_ne!(front, [] as [atune_core::trial::FrozenTrial; 0]);
     for member in &front {
         assert!(
             is_feasible(&member.constraints),
@@ -333,7 +333,7 @@ fn a_recorded_constraint_drives_the_feasible_front() {
 }
 
 /// A study torn down and resumed with a **fresh** `Nsga2` continues exactly
-/// where it left off — the state seam, proven against a real backend.
+/// where it left off — the sampler-state seam, proven against a real backend.
 #[test]
 fn a_reopened_study_continues_the_same_population() {
     let assignments = |study: &Study| -> Vec<(u64, Vec<(String, ParamValue)>)> {
@@ -462,7 +462,10 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
             );
         }
     }
-    assert!(!study.pareto_front().unwrap().is_empty());
+    assert_ne!(
+        study.pareto_front().unwrap(),
+        [] as [atune_core::trial::FrozenTrial; 0]
+    );
 }
 
 /// **A `Maximize` direction really reaches NSGA-II's ranking** — the population
@@ -715,13 +718,13 @@ fn best_trial_prefers_a_feasible_configuration() {
 /// **A multi-seed fan's feasibility is the worst replicate's, not the last
 /// one's.**
 ///
-/// The interaction bug this pins: a fan
-/// evaluates the objective *k* times through one `TrialCtx`, and the trial's
-/// constraint slot is keyed by trial — so writing each replicate's values
-/// straight to it left the trial carrying whichever replicate ran **last**. A
-/// configuration that violated on two seeds out of three was then ranked
-/// feasible, while its *objective* was the aggregate over all three: half the
-/// trial spoke for the fan and half for one arbitrary member of it.
+/// The interaction bug this pins: a fan evaluates the objective *k* times
+/// through one `TrialCtx`, and the trial's constraint slot is keyed by trial —
+/// so writing each replicate's values straight to it left the trial carrying
+/// whichever replicate ran **last**. A configuration that violated on two seeds
+/// out of three was then ranked feasible, while its *objective* was the
+/// aggregate over all three: half the trial spoke for the fan and half for one
+/// arbitrary member of it.
 ///
 /// Both directions are asserted, because a rule that only ever answers
 /// "infeasible" would pass the first half by accident.
@@ -885,7 +888,7 @@ fn the_test_stage_does_not_overwrite_the_tune_stage_constraints() {
         .map(|trial| trial.number.get())
         .collect();
     let best_before = study.best_trial().unwrap().map(|trial| trial.number.get());
-    assert!(!front_before.is_empty());
+    assert_ne!(front_before, [] as [u64; 0]);
 
     let report = study.reevaluate_with(&objective, 3).unwrap();
     assert!(report.best.is_some(), "the test stage must still run");

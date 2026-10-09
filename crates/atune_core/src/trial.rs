@@ -40,10 +40,9 @@ pub enum TrialState {
     Running,
     /// Suspended by a scheduler, with a checkpoint reference; may resume.
     ///
-    /// Declared in the public model and legal in the state machine, but no built-in
-    /// scheduler produces it today (PBT/PASHA) — the state exists now so
-    /// that storage backends and journal formats do not need a breaking
-    /// change later.
+    /// Legal in the state machine from the start, so that storage backends
+    /// and journal formats needed no breaking change when pausing schedulers
+    /// arrived.
     Paused,
     /// Finished successfully; `values` hold the objective.
     Complete,
@@ -81,8 +80,10 @@ impl TrialState {
     /// | `Paused` | `Running`, `Pruned`, `Failed` |
     /// | terminal | — |
     ///
-    /// `Running -> Waiting` is the fail-over re-enqueue path: a worker whose
-    /// heartbeat went stale loses its trial back to the pool. A transition to
+    /// `Running -> Waiting` is legal but unused in-tree: stale-worker fail-over
+    /// ([`fail_over_stale`](crate::storage::failover::fail_over_stale)) moves the
+    /// trial to `Failed` and, when the policy requeues, creates a replacement
+    /// trial instead of returning the original to the pool. A transition to
     /// the same state is never legal — the caller has already lost the race
     /// (see [`Storage::try_transition`](crate::storage::Storage::try_transition)).
     #[must_use]
@@ -181,10 +182,9 @@ pub struct FrozenTrial {
     /// The trial this one was forked from, copied verbatim from the
     /// [`TrialTemplate`] it was created with.
     ///
-    /// Purely **descriptive**: nothing samples from it, filters on it or
-    /// follows it, because no built-in scheduler produces a fork. It exists now
-    /// because PBT-style lineage has to be recorded when the child is
-    /// created, and the journal format would otherwise have to change to
+    /// Purely **descriptive**: nothing samples from it or filters on it. It
+    /// exists because PBT-style lineage has to be recorded when the child is
+    /// created, and the journal format would otherwise have had to change to
     /// grow the field later.
     pub parent: Option<TrialId>,
     /// The per-seed sub-results of a [multi-seed
@@ -379,9 +379,9 @@ pub struct TrialRecord {
 /// - **enqueued trials**: fixed parameters the user wants evaluated, which
 ///   take priority over sampling ([what a trial's parameters actually
 ///   are](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/));
-/// - **forks**: a child of `parent`, used by PBT-style schedulers.
-/// Storage persists the reference onto [`FrozenTrial::parent`]; does
-///   nothing else with it.
+/// - **forks**: a child of `parent`, used by PBT-style schedulers. Storage
+///   persists the reference onto [`FrozenTrial::parent`] and does nothing
+///   else with it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrialTemplate {
     /// Parameters that must not be sampled.
@@ -474,7 +474,7 @@ impl TrialMeta {
 /// One change to one trial, as seen through
 /// [`Storage::sync`](crate::storage::Storage::sync).
 ///
-/// keeps this coarse: a delta is a whole-trial snapshot plus a sequence
+/// This is coarse: a delta is a whole-trial snapshot plus a sequence
 /// number. That is all the in-memory backend needs, and it makes the merge in
 /// [`StudyView::apply`](crate::study::StudyView::apply) a replace.
 ///

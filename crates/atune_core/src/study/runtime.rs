@@ -5,6 +5,7 @@
 //! here — rather than in [`objective`](crate::objective) — is what lets the
 //! study loop grow its plumbing without touching the frozen public method
 //! signatures an objective calls.
+
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};

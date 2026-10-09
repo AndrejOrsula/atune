@@ -102,12 +102,15 @@
 //! explicit opt-in and must be protected by a private VPN plus firewall,
 //! cloud/network ACL, or an mTLS proxy. Network reachability is not an
 //! identity check. Every frame read is capped (64 MiB) so a peer cannot size an
-//! unbounded framing allocation (the no-unbounded-allocation safety rule,
-//! applied to the network).
+//! unbounded framing allocation (the bounded-allocation rule, applied to the
+//! network).
 
 mod client;
 mod server;
 mod wire;
+
+#[cfg(test)]
+mod import_e2e;
 
 pub use client::RemoteStorage;
 pub use server::{

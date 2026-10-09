@@ -9,7 +9,7 @@
 //! - **Hyperband** provides the multi-fidelity *schedule*: a set of successive-
 //!   halving brackets over a geometric ladder of resource levels (fidelities).
 //!   Each bracket allocates configurations to a low fidelity and promotes the
-//!  best `1/η` to the next. This is the very machinery built for
+//!   best `1/η` to the next. This is the very machinery built for
 //!   [`AshaPruner`](crate::scheduler::AshaPruner)/[`HyperbandPruner`](crate::scheduler::HyperbandPruner):
 //!   [`Dehb`] reuses [`RungLadder`] for the fidelity ladder and the same
 //!   successive-halving bracket arithmetic.
@@ -106,7 +106,7 @@
 //! it is a fresh higher-budget evaluation. `Dehb` generates the *configuration*
 //! and records each job's target fidelity ([`Dehb::target_fidelity`]); wiring an
 //! executor to run each job to its budget — and to warm-continue promotions — is
-//! the paired-scheduler integration the integration tests exercise. Pairing `Dehb`
+//! the paired-scheduler integration. Pairing `Dehb`
 //! with a [`HyperbandPruner`](crate::scheduler::HyperbandPruner) over the same
 //! ladder realises the multi-fidelity gating through the trial's report cadence.
 //!
@@ -115,7 +115,7 @@
 //! Unlike [`Tpe`](crate::sampler::Tpe) (which recomputes from the
 //! [`StudyView`]), DEHB carries genuine mutable state — the per-fidelity
 //! populations, the parent counters, the bracket cursor, and the trial→job map. It is therefore the framework's **first stateful sampler**
-//! and the first real exercise of the state seam:
+//! and the first real exercise of the sampler-state seam (before CMA-ES):
 //! [`state`](Sampler::state) serializes the whole machine and
 //! [`restore_state`](Sampler::restore_state) rebuilds it, so a study torn down
 //! and reopened continues **identically** — see [determinism,
@@ -124,7 +124,7 @@
 //! `Option<f64>` — and a non-finite loss is refused at selection — so nothing
 //! non-finite ever reaches the JSON state blob (the `StateBlob`-`null` trap,
 //! where a `Some(±∞)` would come back as `None` and silently
-//! turn an evaluated individual into an unevaluated one; the journal float-exactness
+//! turn an evaluated individual into an unevaluated one); the journal's float-exactness
 //! path round-trips the coordinates bit for bit, which a reopen test proves.
 //!
 //! The blob also carries the **ladder identity** `(min_fidelity, max_fidelity,
@@ -192,8 +192,8 @@ pub const DEFAULT_CROSSOVER_PROB: f64 = 0.5;
 ///
 /// The widest Hyperband bracket wants `η^(n_fid−1)` configurations at its entry
 /// rung, which grows without bound for a wide fidelity range and a small `η`.
-/// Capping the population keeps every allocation bounded (no
-/// allocation sized by an unbounded arithmetic-derived count) — the reference's
+/// Capping the population keeps every allocation bounded (no allocation sized
+/// by an unbounded arithmetic-derived count) — the reference's
 /// `max_clip`, made mandatory.
 ///
 /// The cap is on the **total** because the schedule keeps one subpopulation per
@@ -413,7 +413,7 @@ impl Dehb {
     }
 
     /// Locks the interior state, mapping a poisoned lock to a sampler error
-    /// rather than panicking.
+    /// rather than panicking (the no-panic rule).
     fn lock_state(&self) -> Result<MutexGuard<'_, DehbState>> {
         self.state
             .lock()
@@ -838,7 +838,7 @@ fn bracket_schedule(n_fid: usize, eta: u32, it: u64) -> (Vec<usize>, Vec<usize>)
 }
 
 // =========================================================================
-// The evolving state (serialized through the seam)
+// The evolving state (serialized through the sampler-state seam)
 // =========================================================================
 
 /// The mutable DEHB state persisted through [`Scope::Sampler`](crate::storage::Scope).
@@ -956,7 +956,7 @@ impl DehbState {
     /// [`Error::Sampler`] if the state's shape does not fit the live schedule.
     /// [`restore_state`](Sampler::restore_state) already refuses to build such a
     /// state, so this is unreachable in practice — it exists so that no future
-    /// shape drift can turn a library path into an out-of-bounds **panic**
+    /// shape drift can turn a library path into an out-of-bounds **panic**.
     fn next_job(
         &mut self,
         schedule: &Schedule,

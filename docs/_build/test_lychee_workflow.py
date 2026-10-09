@@ -1,4 +1,4 @@
-"""Focused tests for the self-hosted Lychee installation and invocation."""
+"""Focused tests for the self-hosted Lychee link check's installation and invocation."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def test_installer_pins_the_static_asset_and_version() -> None:
     assert script.index("sha256sum") < script.index("tar --extract")
 
     check = next(
-        step for step in steps if step.get("name") == "no broken internal link"
+        step for step in steps if step.get("name") == "no broken internal link (lychee)"
     )
     assert check["timeout-minutes"] == 5
     assert check["run"] == 'bash docs/_build/run_lychee.sh "$ATUNE_LYCHEE"'

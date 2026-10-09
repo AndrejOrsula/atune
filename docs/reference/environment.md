@@ -27,7 +27,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated environment -->
 
-atune publishes **10** environment variables. The other 53 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
+atune publishes **11** environment variables. The other 59 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
 
 Most of these are the **handshake**: the values atune sets on a trial's child process, for the program being tuned to read. A script that reads them needs no atune library at all.
 
@@ -86,6 +86,12 @@ Declared as `DEFAULT_PARAM_PREFIX` in `crates/atune_core/src/exec/mod.rs`.
 The default prefix for exported parameter environment variables.
 
 With `Subprocess::export_params` a parameter `lr` is set as `ATUNE_PARAM_lr`. The prefix is non-empty by default so a parameter cannot silently clobber an inherited variable such as `PATH`.
+
+### `SPACEDECK_CLI`
+
+Declared as `ENV_SPACEDECK_CLI` in `crates/atune_core/src/exec/mod.rs`; read by atune in `crates/atune_core/src/exec/spacedeck.rs`.
+
+Names the `spacedeck` executable `SpacedeckExecutor` invokes, when the default — `spacedeck` on `PATH` — is not the one to use. Read once, when the executor is built; `SpacedeckExecutor::cli_path` overrides it.
 
 ### `ATUNE_JOURNAL`
 

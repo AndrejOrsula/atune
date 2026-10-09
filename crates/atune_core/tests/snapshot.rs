@@ -36,16 +36,24 @@ struct TempDir {
 #[cfg(feature = "system")]
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "atune-snapshot-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).expect("create temporary directory");
-        Self { path }
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("atune-snapshot-{}-{sequence}", std::process::id()));
+            match Self::create(path) {
+                Ok(directory) => return directory,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create temporary directory: {error}"),
+            }
+        }
+    }
+
+    fn create(path: std::path::PathBuf) -> std::io::Result<Self> {
+        // Own cleanup only after exclusively creating this directory. A stale
+        // path or another live fixture must never acquire a second owner.
+        fs::create_dir(&path)?;
+        Ok(Self { path })
     }
 
     fn file(&self) -> std::path::PathBuf {
@@ -58,6 +66,23 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+#[cfg(feature = "system")]
+fn temporary_directory_does_not_adopt_an_occupied_path() {
+    let owner = TempDir::new();
+    fs::write(owner.file(), b"owned fixture").expect("write owned fixture");
+    let error = TempDir::create(owner.path.clone())
+        .expect_err("an existing directory must never receive a second cleanup owner");
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    let file_error = TempDir::create(owner.file())
+        .expect_err("an existing file must not be adopted as a directory");
+    assert_eq!(file_error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::read(owner.file()).expect("original fixture remains"),
+        b"owned fixture"
+    );
 }
 
 fn complete_trial(
@@ -208,13 +233,16 @@ fn assert_empty_reader(reader: &StudyReader, study: atune_core::id::StudyId) {
     assert_eq!(reader.config().name(), "empty");
     assert!(reader.view().is_empty());
     assert_eq!(reader.snapshot().best_trial(), None);
-    assert!(reader.snapshot().pareto_front().is_empty());
+    assert_eq!(
+        reader.snapshot().pareto_front(),
+        [] as [&atune_core::trial::FrozenTrial; 0]
+    );
     assert_eq!(reader.snapshot().nadir_point(), None);
     assert_eq!(
         reader.trial_fan(atune_core::id::TrialId::new(0)).unwrap(),
         None
     );
-    assert!(reader.pending_finalizations().is_empty());
+    assert_eq!(reader.pending_finalizations(), []);
     assert!(reader.snapshot().policies().is_empty());
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
 }
@@ -375,7 +403,7 @@ fn assert_explicit_empty_constraints_are_undeclared(storage: Arc<dyn Storage>) {
         .all()
         .find(|trial| trial.id == unchecked)
         .expect("unchecked trial");
-    assert!(unchecked_view.constraints.is_empty());
+    assert_eq!(unchecked_view.constraints, [] as [f64; 0]);
     assert_eq!(
         reader.snapshot().best_trial().map(|trial| trial.id),
         Some(infeasible),

@@ -101,7 +101,7 @@
 //!
 //! This matters because a diverged RL trial reporting `NaN` is a real
 //! observation the model must keep (`Storage::report` stores values verbatim),
-//! and because the journal shipped a bug where floats came back 1 ULP off.
+//! and because the journal once shipped a bug where floats came back 1 ULP off.
 //!
 //! **What that costs a query.** A `NULL` in a `value`/`num` column is never
 //! "no value" — it always means the tag column beside it holds the real one.

@@ -1,15 +1,15 @@
-//! The cross-language parity gate,
-//! and the runner that keeps every example executed.
+//! The cross-language parity gate, and the runner that keeps every
+//! example executed.
 //!
 //! # What this proves
 //!
 //! atune's determinism contract says the parameters of trial *n* are a pure
 //! function of `(study seed, n, space)`. That promise crosses the binding
 //! boundary too, because `atune_py` delegates to core's `optimize_with` and the
-//! Python sampler factories ignore their `seed` argument in favour of the study
-//! seed. So the strongest documentation gate available is: **the Rust
-//! and Python versions of an example must agree on the answer** — and not
-//! approximately, but bit for bit.
+//! Python sampler factories take no seed of their own (a non-`None` `seed=`
+//! raises), so the study seed is the only one. So the strongest documentation
+//! gate available is: **the Rust and Python versions of an example must agree
+//! on the answer** — and not approximately, but bit for bit.
 //!
 //! No other HPO framework can run this gate, because none of them promises
 //! bit-reproducibility across its bindings.
@@ -25,8 +25,8 @@
 //! **The goldens are platform-pinned**, and each file says so. A parity block
 //! carries float bits, and float bits from `cos` come from the platform libm,
 //! which is not required to be correctly rounded and may differ between
-//! platforms. Every `rust.yml` job is `ubuntu-latest` today
-//! so one golden per arm is correct and cheap. If the release gate
+//! platforms. Every `rust.yml` job is `ubuntu-latest` today, so one golden per
+//! arm is correct and cheap. If the release gate
 //! ever gains a second OS, the choice is per-platform goldens or dropping the
 //! value line — never a tolerance.
 
@@ -67,8 +67,8 @@ pub fn check(rust_golden: bool) -> core::result::Result<(), Vec<Error>> {
     // A gate with nothing to check is not a gate. An empty `[[pair]]` list — the
     // manifest emptied by a bad merge, or every pair moved to `unpaired` — printed
     // "0 pair(s) agree bit-for-bit" and exited 0, which reads in a CI log exactly
-    // like the gate having run. This is the shape, and `check_api_links.rs`
-    // was hardened against it while these two were not.
+    // like the gate having run. `check_api_links.rs` was hardened against that
+    // shape while these two were not.
     if manifest.pairs.is_empty() {
         return Err(vec![Error::manifest(
             manifest::MANIFEST,
@@ -187,8 +187,8 @@ fn golden_text(pair: &Pair, rendered: &str) -> String {
          # The libm is named, not just the OS. `linux/x86_64` cannot distinguish the\n\
          # glibc a developer blessed on from the one `ubuntu-latest` runs, and glibc\n\
          # picks `__cos_fma`/`__exp_fma` by CPU ifunc, so two machines with the same\n\
-         # version can still differ by a ULP. If this ever reddens on a float bit,\n\
-         # this is the first line to inspect.\n\
+         # version can still differ by a ULP. If the parity gate ever reddens on a\n\
+         # float bit, this line is the first thing to compare.\n\
          # Blessed on: {os}/{arch}, {libm}\n\
          # Regenerate deliberately: {BLESS}=1 cargo dev check-parity --rust-golden\n\
          {rendered}",
@@ -236,7 +236,7 @@ fn strip_header_comments(text: &str) -> String {
 ///
 /// **Every** one, not only the `parity.toml` pairs: running only the paired ones
 /// would leave the unpaired examples compiled but never executed, which is
-/// exactly the state the tree's single example was in before execution.
+/// exactly the state the tree's single example was once in.
 ///
 /// The listing descends into subdirectories, and finding nothing is a failure —
 /// see [`manifest::rust_sources`] and the empty check below.
@@ -256,18 +256,18 @@ pub fn run_examples() -> core::result::Result<(), Vec<Error>> {
     };
     names.sort();
 
-    // The regression exists because the tree's single example was compiled and never run. A
-    // runner that finds no example and reports "0 example(s) ran" at exit 0 puts it
-    // straight back into that state while reading, in a CI log, as the gate having
-    // held — the shape again.
+    // This runner exists because the tree's single example was compiled and never
+    // run. A runner that finds no example and reports "0 example(s) ran" at exit 0
+    // puts it straight back into that state while reading, in a CI log, as the gate
+    // having held.
     if names.is_empty() {
         return Err(vec![Error::io(
             manifest::RUST_DIR,
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "holds no `.rs` example, so the example gate would pass by having nothing to run. Every \
-                 example is executed on every push precisely so that none of them is merely \
-                 compiled.",
+                "holds no `.rs` example, so `run-examples` would pass by having nothing to \
+                 run. Every example is executed on every push precisely so that none of them \
+                 is merely compiled.",
             ),
         )]);
     }
@@ -307,10 +307,10 @@ const FACADE_MANIFEST: &str = "crates/atune/Cargo.toml";
 
 /// The features an example declares through `[[example]] required-features`.
 ///
-/// says "examples needing a feature declare it with `required-features` in
-/// `crates/atune/Cargo.toml`", and that mechanism only works if the runner passes
+/// An example needing a feature declares it with `required-features` in
+/// `crates/atune/Cargo.toml`, and that mechanism only works if the runner passes
 /// them: `cargo run --example <name>` on a gated example fails outright with
-/// `target '<name>' in package 'atune' requires the features: '<feature>'`
+/// `target '<name>' in package 'atune' requires the features: '<feature>'`.
 /// Reading the manifest keeps the build light — the alternative,
 /// `--all-features` for every example, drags `faer` and a bundled `SQLite` C
 /// compile into a run that may need neither.

@@ -1,16 +1,16 @@
-//! The PBT oracle's driver: prove [`Pbt`]
-//! discovers a hyperparameter **schedule** on a nonstationary problem and beats
-//! the best fixed hyperparameter and random search at a matched budget.
+//! The PBT oracle's driver: prove [`Pbt`] discovers a hyperparameter
+//! **schedule** on a nonstationary problem and beats the best fixed
+//! hyperparameter and random search at a matched budget.
 //!
 //! This is to PBT what [`scheduler_bench`](crate::scheduler_bench) is to the
-//! pruners: it drives the **real study loop**
-//! with the **real** `Pbt` scheduler, so the [`Decision::Fork`](atune_core::scheduler::Decision::Fork) path, the
+//! pruners: it drives the **real study loop** with the **real** `Pbt` scheduler,
+//! so the [`Decision::Fork`](atune_core::scheduler::Decision::Fork) path, the
 //! checkpoint-reference hand-off and the recorded lineage are all exercised
 //! end-to-end, not mocked. PBT only earns its complexity when the best
-//! hyperparameter *changes over training*, so
-//! the problem here is deliberately **schedule-dependent**: no single fixed
-//! learning rate can reach the optimum, a decreasing schedule can, and PBT has to
-//! find that schedule by exploit-and-explore.
+//! hyperparameter *changes over training*, so the problem here is deliberately
+//! **schedule-dependent**: no single fixed learning rate can reach the optimum, a
+//! decreasing schedule can, and PBT has to find that schedule by
+//! exploit-and-explore.
 //!
 //! # The schedule-dependent problem
 //!
@@ -31,10 +31,9 @@
 //! # How PBT realizes a schedule through the loop
 //!
 //! atune runs the segments as a **chain of trials** — the run-chaining PBT model
-//! the run-chaining model (`run_training(steps=interval)` →
-//! `run_training_resume`). Each trial trains **one** segment, starting from the
-//! carried progress its parent left in a checkpoint, and records a new checkpoint
-//! so an exploit can copy it:
+//! oniro needs (`run_training(steps=interval)` → `run_training_resume`). Each
+//! trial trains **one** segment, starting from the carried progress its parent
+//! left in a checkpoint, and records a new checkpoint so an exploit can copy it:
 //!
 //! - a **root** trial (no parent) trains segment 0 with a freshly sampled `lr`;
 //! - a **fork** child, created when PBT's [`Decision::Fork`](atune_core::scheduler::Decision::Fork) fires for an

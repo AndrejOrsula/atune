@@ -1,0 +1,2 @@
+{"atune_wire":5,"lifecycle":{"version":4},"outbox_pages":{"version":1},"atomic_import":{"version":1},"finalization_ownership":{"version":1},"role":"Writer"}
+{"atune_wire":5,"accepted":true,"lifecycle":{"version":4},"outbox_pages":{"version":1},"atomic_import":{"version":1},"finalization_ownership":{"version":1},"server_incarnation":1,"role":"Writer","page_tokens":true}

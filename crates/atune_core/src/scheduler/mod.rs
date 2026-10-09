@@ -35,7 +35,7 @@
 //!
 //! ASHA and Hyperband share a reusable rung core — the [`RungLadder`] of
 //! resource levels, the [`is_promotable`] promotion rule, and the storage-free
-//! [`bracket_of`] bracket assignment — which the DEHB reuses unchanged.
+//! [`bracket_of`] bracket assignment — which DEHB reuses unchanged.
 //!
 //! # Determinism honesty
 //!
@@ -49,11 +49,6 @@
 //! honestly](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)).
 //! Under a single worker with a fixed seed the completion order is fixed, so the
 //! pruning is fully reproducible. Each scheduler restates this in its own docs.
-//!
-//! # Status
-//!
-//! The declarations are frozen; [`NopScheduler`] and the real
-//! pruners above are available, as is [`Pbt`], the first fork-capable population scheduler.
 
 mod asha;
 mod forwarding;
@@ -86,13 +81,90 @@ pub use wrappers::{
     wilcoxon_signed_rank, wilcoxon_worse,
 };
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::TrialId;
 use crate::space::Assignment;
 use crate::storage::StateBlob;
 use crate::study::StudyView;
-use crate::trial::{FrozenTrial, TrialMeta};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Validates a population boundary and adds its reports to a private snapshot.
+///
+/// The caller receives the one shared view every member decision must use;
+/// mutations never reach the study's original view or storage.
+///
+/// # Errors
+///
+/// Returns a typed error for an empty batch, inconsistent resource step,
+/// wrong objective arity, duplicate/unknown member, identity mismatch, or a
+/// member that is not running.
+pub fn population_view(study: &StudyView, reports: &[PopulationReport]) -> Result<StudyView> {
+    let Some(first) = reports.first() else {
+        return Err(Error::Scheduler(
+            "a population report batch must contain at least one member".into(),
+        ));
+    };
+    let step = first.step;
+    let arity = study.directions().len();
+    if arity == 0 {
+        return Err(Error::Scheduler(
+            "population reports require at least one objective".into(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    let mut view = study.clone();
+    for report in reports {
+        if report.step != step {
+            return Err(Error::Scheduler(
+                "all population reports must use the same resource step".into(),
+            ));
+        }
+        if report.values.len() != arity {
+            return Err(Error::Scheduler(format!(
+                "population report for trial {} has {} value(s), expected {arity}",
+                report.trial.id,
+                report.values.len()
+            )));
+        }
+        if !ids.insert(report.trial.id) {
+            return Err(Error::Conflict(format!(
+                "population report batch repeats trial {}",
+                report.trial.id
+            )));
+        }
+        let Some(existing) = view
+            .all()
+            .find(|trial| trial.id == report.trial.id)
+            .cloned()
+        else {
+            return Err(Error::NotFound(format!(
+                "population member trial {} is absent from the study view",
+                report.trial.id
+            )));
+        };
+        if existing.number != report.trial.number || existing.study != view.study() {
+            return Err(Error::Conflict(format!(
+                "population report identity does not match trial {}",
+                report.trial.id
+            )));
+        }
+        if existing.state != TrialState::Running {
+            return Err(Error::Conflict(format!(
+                "population member trial {} is {:?}, not running",
+                report.trial.id, existing.state
+            )));
+        }
+        let mut updated = existing;
+        updated
+            .intermediates
+            .retain(|(reported_step, _)| *reported_step != step);
+        updated.intermediates.push((step, report.values.clone()));
+        view.upsert(updated);
+    }
+    Ok(view)
+}
 
 /// Scheduler state as the framework persists it.
 ///
@@ -125,15 +197,15 @@ pub enum Decision {
     /// Suspend, keeping the checkpoint. The trial may be resumed later via
     /// [`Command::ResumeTrial`].
     ///
-    /// Declared in the public model, **executed from **: the study loop transitions the
-    /// trial to [`TrialState::Paused`](crate::trial::TrialState::Paused) — a
+    /// Executed by the study loop, which transitions the
+    /// trial to [`TrialState::Paused`] — a
     /// resumable, non-terminal state that keeps the trial's checkpoint
     /// reference — instead of completing, pruning or failing it.
     Pause,
     /// Start a child of `parent` with mutated parameters — PBT's
     /// exploit-and-explore step.
     ///
-    /// Declared in the public model, **executed from **. A fork does **not** stop the
+    /// Executed by the study loop. A fork does **not** stop the
     /// trial that reported it (see [`stops_the_trial`](Decision::stops_the_trial)):
     /// the study loop materializes a *new* trial whose
     /// [`TrialTemplate`](crate::trial::TrialTemplate) carries the parent
@@ -160,9 +232,9 @@ impl Decision {
 
 /// Something a scheduler asks the study loop to do.
 ///
-/// Kept intentionally small: a command must be something the loop could
+/// Kept intentionally small: a command must be something the loop can
 /// honestly execute or honestly ignore. Population operations grow this enum
-/// when there is a scheduler that emits them.
+/// only when there is a scheduler that emits them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     /// Put a paused trial back into the pool of work.
@@ -177,6 +249,51 @@ pub enum FanReportMode {
     AlignedAggregate,
     /// Fan reports have no defined semantics for this scheduler.
     Unsupported,
+}
+
+/// Whether a scheduler can consume a population boundary in one call.
+///
+/// This is separate from [`FanReportMode`]: a fan combines replicates of one
+/// logical trial, while a population batch contains reports from several
+/// distinct trials. The default fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopulationReportMode {
+    /// The scheduler accepts one report from each member in a shared batch.
+    Batched,
+    /// Population batches have no defined semantics for this scheduler.
+    Unsupported,
+}
+
+/// One member's report at a population boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PopulationReport {
+    /// Deterministic identity and scheduler seed for the reporting trial.
+    pub trial: TrialMeta,
+    /// Resource step shared by every member in a batch.
+    pub step: u64,
+    /// The objective vector reported at `step`.
+    pub values: Vec<f64>,
+}
+
+impl PopulationReport {
+    /// Builds one member report.
+    #[must_use]
+    pub const fn new(trial: TrialMeta, step: u64, values: Vec<f64>) -> Self {
+        Self {
+            trial,
+            step,
+            values,
+        }
+    }
+}
+
+/// The scheduler's response for one population member.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PopulationDecision {
+    /// Member whose report produced this response.
+    pub trial: TrialId,
+    /// Continue, or the exploit/explore fork to execute for this member.
+    pub decision: Decision,
 }
 
 /// Decides the fate of running trials.
@@ -202,6 +319,34 @@ pub trait Scheduler: Send + Sync {
         FanReportMode::Unsupported
     }
 
+    /// Declares whether this scheduler accepts one shared report batch from
+    /// several population members. This is distinct from fanned replicate
+    /// reports. The default is fail-closed.
+    fn population_report_mode(&self) -> PopulationReportMode {
+        PopulationReportMode::Unsupported
+    }
+
+    /// Decides all members at one population boundary from the same snapshot.
+    ///
+    /// Implementations must return one result per input report in input order.
+    /// The default refuses the operation, so an external runner cannot silently
+    /// substitute per-member decisions for a batched population decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unsupported` by default. An opted-in scheduler may return its
+    /// configuration or batch validation error without producing decisions.
+    fn on_population_report(
+        &self,
+        study: &StudyView,
+        reports: &[PopulationReport],
+    ) -> Result<Vec<PopulationDecision>> {
+        let _ = (study, reports);
+        Err(Error::Unsupported(
+            "scheduler does not support batched population reports".into(),
+        ))
+    }
+
     /// Called on every intermediate report.
     ///
     /// `values` is a slice: a multi-objective study reports every objective at
@@ -214,7 +359,7 @@ pub trait Scheduler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Scheduler`](crate::error::Error::Scheduler) on failure. The
+    /// [`Error::Scheduler`] on failure. The
     /// study loop treats an error as "no decision", not as a trial failure.
     fn on_report(
         &self,
@@ -250,7 +395,7 @@ pub trait Scheduler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Scheduler`](crate::error::Error::Scheduler) on failure.
+    /// [`Error::Scheduler`] on failure.
     fn on_trial_end(&self, study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
         let _ = (study, trial);
         Ok(Vec::new())
@@ -281,7 +426,7 @@ pub trait Scheduler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Scheduler`](crate::error::Error::Scheduler) on failure.
+    /// [`Error::Scheduler`] on failure.
     fn resume_candidates(&self, study: &StudyView) -> Result<Vec<Command>> {
         let _ = study;
         Ok(Vec::new())
@@ -294,7 +439,7 @@ pub trait Scheduler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Scheduler`](crate::error::Error::Scheduler) if the state
+    /// [`Error::Scheduler`] if the state
     /// cannot be serialized.
     fn state(&self) -> Result<Option<SchedulerState>> {
         Ok(None)
@@ -319,7 +464,7 @@ pub trait Scheduler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Scheduler`](crate::error::Error::Scheduler) if the blob cannot
+    /// [`Error::Scheduler`] if the blob cannot
     /// be decoded.
     fn restore_state(&self, blob: &SchedulerState) -> Result<()> {
         let _ = blob;
@@ -332,7 +477,8 @@ pub trait Scheduler: Send + Sync {
 mod tests {
     use super::{
         AshaPruner, Command, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
-        NopScheduler, Patient, Pbt, Scheduler, WilcoxonPruner,
+        NopScheduler, Patient, Pbt, PopulationReport, PopulationReportMode, Scheduler,
+        WilcoxonPruner,
     };
     use crate::error::Result;
     use crate::id::{StudyId, TrialId};
@@ -360,13 +506,22 @@ mod tests {
     fn the_seam_is_object_safe_and_defaults_are_inert() {
         let scheduler: std::sync::Arc<dyn Scheduler> = std::sync::Arc::new(AlwaysContinue);
         assert_eq!(scheduler.fan_report_mode(), FanReportMode::Unsupported);
+        assert_eq!(
+            scheduler.population_report_mode(),
+            PopulationReportMode::Unsupported
+        );
         let view = StudyView::new(StudyId::new(0), vec![], None);
         let meta = TrialMeta::new(TrialId::new(1), crate::id::TrialNumber::new(0), 0);
         assert_eq!(
             scheduler.on_report(&view, &meta, 1, &[0.5, 0.25]).unwrap(),
             Decision::Continue
         );
-        assert!(
+        assert!(matches!(
+            scheduler
+                .on_population_report(&view, &[PopulationReport::new(meta, 1, vec![0.5, 0.25])]),
+            Err(crate::error::Error::Unsupported(_))
+        ));
+        assert_eq!(
             scheduler
                 .on_trial_end(
                     &view,
@@ -377,14 +532,17 @@ mod tests {
                         0
                     )
                 )
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [] as [Command; 0]
         );
         assert!(scheduler.state().unwrap().is_none());
         // The default `resume_candidates` is inert: a scheduler that never pauses
         // offers no slot-driven resume, so the loop's fresh-trial path is
         // unchanged (ASHA/Median/Hyperband/PBT/Nop all inherit this).
-        assert!(scheduler.resume_candidates(&view).unwrap().is_empty());
+        assert_eq!(
+            scheduler.resume_candidates(&view).unwrap(),
+            [] as [Command; 0]
+        );
         // The default `restore_state` is inert: a stateless scheduler ignores
         // any blob without erroring.
         scheduler

@@ -11,9 +11,9 @@
 //!   reddens one. (The error-injection detail lives in the module's own unit
 //!   tests; this file re-asserts the headline values so the oracle is
 //!   self-contained.)
-//! - **Quality is a distribution, not a seed.** "PB2 beats random PBT" is a
-//!   **mean margin and a win-rate** over a wide seed sweep, on a problem where
-//!   modelling `(time, hyperparameter) → improvement` matters — a **non-stationary**
+//! - **Quality is a distribution, not a seed.** "PB2 beats random PBT" is a **mean
+//!   margin and a win-rate** over a wide seed sweep, on a problem where modelling
+//!   `(time, hyperparameter) → improvement` matters — a **non-stationary**
 //!   objective whose optimum drifts *fast*. The **regression-bite** — replace the
 //!   GP-UCB explore step with the random perturbation
 //!   ([`Pb2::with_gp_exploit`]`(false)`) and the win collapses to PBT's level —
@@ -33,8 +33,8 @@
 //! # Determinism honesty
 //!
 //! Single-worker + fixed seed → the whole run replays bit-for-bit on a platform.
-//! The reward and log-scaled sampler use `libm` transcendentals, which are not the
-//! pure-Rust bit-identity path, so the headline
+//! The reward and log-scaled sampler use `libm` transcendentals, and bit-exactness
+//! is a per-platform property, so the headline
 //! quality claims are asserted as **margins and win-rates with tolerance**, robust
 //! to a last-ULP wobble — the same stance the PBT oracle takes.
 
@@ -68,7 +68,7 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
     );
 }
 
-// ======================================================= 1. exact goldens
+// ============================================================== 1. exact goldens
 
 /// THE TV-kernel GOLDEN: `temporal(|Δt|, ε) · matern52(‖Δθ‖, ℓ, σ_f²)` at a fixed
 /// point, against the independent `mpmath` reference. A temporal-factor sign or
@@ -118,7 +118,7 @@ fn tv_gp_posterior_and_ucb_golden() {
     );
 }
 
-// ======================================================= 2. the ablation
+// ============================================================== 2. the ablation
 
 /// One arm's mean best-progress and, for the GP arm, its per-seed win over another
 /// arm, over the seed sweep.
@@ -160,7 +160,7 @@ fn pb2_beats_random_pbt_because_of_the_gp_bandit() {
         .filter(|(g, c)| g > c)
         .count();
 
-    // Report both arms' true means.
+    // Report both arms' true means (quality is a distribution).
     println!(
         "PB2 ablation (fast-drift, budget {BUDGET}, {} seeds): GP mean {:.2}, control(GP-off) mean \
          {:.2}, PBT mean {:.2}; GP beats control on {gp_wins}/{} seeds",

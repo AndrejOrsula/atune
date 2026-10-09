@@ -414,7 +414,7 @@ mod tests {
                 .expect("an empty study still has a valid view selection")
                 .expect("route present");
             assert_eq!(selection.view, view);
-            assert!(selection.parameter.is_empty());
+            assert_eq!(selection.parameter, "");
         }
     }
 

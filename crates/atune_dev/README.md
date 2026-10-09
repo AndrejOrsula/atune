@@ -1,5 +1,9 @@
 # `atune_dev`
 
+The repository's own developer tool, reached as `cargo dev` (an alias in
+`.cargo/config.toml`). It owns the generated documentation pages and the
+repository's cross-cutting gates: pages are *written* by code that reads the
+code, and `--mode check` turns drift into a red build instead of a stale page.
 
 `publish = false`, never a dependency of anything shipped.
 
@@ -19,17 +23,20 @@ The command doc comments in [`src/main.rs`](src/main.rs) are the authority on
 each command's flags and failure modes; `cargo dev <command> --help` prints
 them.
 
-## Two traps
+## Traps
 
-- **`check-parity` dying with `error while loading shared libraries: libpython3.NN.so.1.0`** is the loader, not the tool: the binary embeds a
-  Python interpreter and needs `libpython` at load time. Point
-  `LD_LIBRARY_PATH` at the interpreter's `LIBDIR` (the full incantation is in
-  `src/main.rs`'s doc comment), and run inside the venv maturin installed the
-  wheel into.
 - **`check-api-links` reads a shared rustdoc tree.** If `CARGO_TARGET_DIR` is
   shared across repositories, a sibling's `cargo doc` leaves it stale and the
   check reports missing pages that are not missing. Rebuild before believing
   it.
+- **`check-parity` spawns bare `python`.** Put the maturin venv on
+  `VIRTUAL_ENV`/`PATH`, or import errors are reported as parity failures. After
+  a stable toolchain bump, run `cargo dev check-parity --rust-golden`: codegen
+  can move a committed golden by one ulp while pair mode stays green.
+- **The `cargo dev` alias does not enforce `--locked`/`--offline`.** For strict
+  evidence run `cargo run --locked --offline --package atune_dev -- …`.
+- **The environment-variable scanner is lexical, not scope-aware.** A local
+  name colliding with a scanned constant needs renaming.
 
 ## Where the sources of truth live
 

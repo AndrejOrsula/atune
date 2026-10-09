@@ -91,9 +91,9 @@ struct Var {
     high: f64,
     /// Sample uniformly in `ln(value)` instead of `value` — [`Problem::schema`]
     /// then emits [`Distribution::float_log`]. Every classic constructor is
-    /// linear; only [`Problem::log_sphere`] sets this, because names the
-    /// log growth factor as the calibration a benchmark most needs to move and
-    /// a harness whose every arm is linear cannot measure it.
+    /// linear; only [`Problem::log_sphere`] sets this, because the log growth
+    /// factor is the calibration a benchmark most needs to move and a harness
+    /// whose every arm is linear cannot measure it.
     log: bool,
 }
 
@@ -211,9 +211,9 @@ impl Problem {
     /// Replaces the per-variable offsets, moving the optimum off the domain
     /// centre — or, with an offset larger than the half-width, **outside the
     /// box entirely**, which is the misplaced-optimum arm of the open-range
-    /// benchmark: nothing clamps an
-    /// offset to the domain, and the objective is a pure function that is
-    /// perfectly happy to be evaluated wherever a widened range sends it.
+    /// benchmark: nothing clamps an offset to the domain, and the objective is
+    /// a pure function that is perfectly happy to be evaluated wherever a
+    /// widened range sends it.
     ///
     /// `offsets` must have one entry per variable; a debug build stops on a
     /// mismatch, a release build zips and ignores the excess exactly as
@@ -345,14 +345,14 @@ impl Problem {
     /// anisotropic**: the per-axis curvature spans a factor of `100` (condition
     /// number `10^2` for `dim ≥ 2`), so the correlation length of the objective
     /// is genuinely different along each axis. A single median-heuristic
-    /// lengthscale — the default — is a poor compromise for such a surface,
-    /// whereas an **MLE-fitted** lengthscale (and noise) adapts to it. This is the
-    /// problem marginal-likelihood fit is meant to help on, and the
-    /// `HyperFit::Mle`-vs-`HyperFit::MedianHeuristic` ablation runs here
+    /// lengthscale — the original GP-EI default — is a poor compromise for such a
+    /// surface, whereas an **MLE-fitted** lengthscale (and noise) adapts to it.
+    /// This is the problem the marginal-likelihood fit is meant to help on, and
+    /// the `HyperFit::Mle`-vs-`HyperFit::MedianHeuristic` ablation runs here.
     ///
     /// The offset `cᵢ` alternates `+1.234 / −2.345` exactly as
     /// [`shifted_sphere`](Problem::shifted_sphere), so the optimum is not a Sobol
-    /// warmup node.
+    /// warmup node (no "lucky exact hit" — the vacuous-oracle trap,
     /// Minimum `0` at `c`.
     #[must_use]
     #[allow(
@@ -468,14 +468,14 @@ impl Problem {
 /// tuning parameters whose loss is bought down by a **resource** knob that also
 /// makes each evaluation more expensive.
 ///
-/// The point is that **cost varies across the space and cost-awareness pays**
-///; concretely, over tuning parameters
-/// `x0..x{d-1} ∈ [-5, 5]` and a resource `r ∈ [0, 1]`:
+/// The point is that **cost varies across the space and cost-awareness pays**.
+/// Concretely, over tuning parameters `x0..x{d-1} ∈ [-5, 5]` and a resource
+/// `r ∈ [0, 1]`:
 ///
 /// - **performance loss** (minimize): `f(x, r) = Σ (xᵢ − cᵢ)² − gain·r`. The bowl
 ///   is shifted **off the Sobol grid** (`cᵢ` alternating `+1.234 / −2.345`, the
-/// vacuous-oracle guard, and more resource lowers the loss — so the
-///   *global* optimum sits at the **most expensive** corner `r = 1`.
+///   vacuous-oracle guard), and more resource lowers the loss — so the *global*
+///   optimum sits at the **most expensive** corner `r = 1`.
 /// - **cost** (minimize): `cost(r) = exp(cost_rate·r)`, independent of `x`,
 ///   growing from `1` at `r = 0` to `exp(cost_rate)` at `r = 1`.
 ///

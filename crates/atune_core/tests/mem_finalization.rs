@@ -314,7 +314,10 @@ fn activated_claim_keeps_lost_stale_failure_before_state_guard() {
         storage.get_trial(trial_token.trial_id()).expect("trial"),
         before_trial
     );
-    assert!(storage.list_outbox().expect("outbox").is_empty());
+    assert_eq!(
+        storage.list_outbox().expect("outbox"),
+        [] as [atune_core::OutboxRecord; 0]
+    );
     assert!(
         storage
             .get_state(Scope::Sampler(study))

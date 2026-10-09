@@ -96,10 +96,7 @@ impl GuiApp {
             let rect = ui.available_rect_before_wrap();
             ui.allocate_rect(rect, Sense::hover());
             let painter = ui.painter_at(rect);
-            let plot = Rect::from_min_max(
-                pos2(rect.left() + 52.0, rect.top() + 14.0),
-                pos2(rect.right() - 14.0, rect.bottom() - 30.0),
-            );
+            let plot = chart_plot_rect(rect);
             if plot.width() > 20.0 && plot.height() > 20.0 {
                 self.draw_view(&painter, plot, &palette);
             }
@@ -293,7 +290,15 @@ impl GuiApp {
             screen(plot, &geo.mean),
             Stroke::new(2.0, palette.accent),
         ));
-        axis_labels(painter, plot, palette, geo.x_range, geo.y_range);
+        axis_labels(
+            painter,
+            plot,
+            palette,
+            "step",
+            "objective",
+            geo.x_range,
+            geo.y_range,
+        );
     }
 
     fn draw_slice(&self, painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
@@ -333,7 +338,15 @@ impl GuiApp {
         for marker in &geo.markers {
             painter.circle_filled(map(plot, *marker), 4.0, palette.marker);
         }
-        axis_labels(painter, plot, palette, geo.x_range, geo.y_range);
+        axis_labels(
+            painter,
+            plot,
+            palette,
+            &self.slice_param,
+            "objective",
+            geo.x_range,
+            geo.y_range,
+        );
     }
 
     /// View 8 — bounds over time: the range each
@@ -390,7 +403,39 @@ impl GuiApp {
         };
         line(&geo.lows, palette.accent);
         line(&geo.highs, palette.marker);
-        axis_labels(painter, plot, palette, geo.x_range, geo.y_range);
+        axis_labels(
+            painter,
+            plot,
+            palette,
+            "trial",
+            &self.growth_param,
+            geo.x_range,
+            geo.y_range,
+        );
+    }
+}
+
+/// Paints the optimization-history chart for `data` into `rect`, with the same
+/// axis insets, palette and geometry the viewer's history view uses.
+pub(crate) fn paint_history(ui: &egui::Ui, rect: Rect, data: &StudyData) {
+    let palette = Palette::resolve(ui);
+    let painter = ui.painter_at(rect);
+    let plot = chart_plot_rect(rect);
+    if plot.width() > 20.0 && plot.height() > 20.0 {
+        frame(&painter, plot, &palette);
+        draw_history(&painter, plot, &palette, data);
+    }
+}
+
+/// Paints the two-objective Pareto chart for `data` into `rect`, with the same
+/// axis insets, palette and geometry the viewer's Pareto view uses.
+pub(crate) fn paint_pareto(ui: &egui::Ui, rect: Rect, data: &StudyData) {
+    let palette = Palette::resolve(ui);
+    let painter = ui.painter_at(rect);
+    let plot = chart_plot_rect(rect);
+    if plot.width() > 20.0 && plot.height() > 20.0 {
+        frame(&painter, plot, &palette);
+        draw_pareto(&painter, plot, &palette, data);
     }
 }
 
@@ -467,6 +512,8 @@ fn draw_history(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &S
         painter,
         plot,
         palette,
+        "trial",
+        "objective",
         (0.0, points_len_minus_one(points.len())),
         geo.y_range,
     );
@@ -537,21 +584,25 @@ fn draw_importance(painter: &egui::Painter, plot: Rect, palette: &Palette, data:
             pos2(left, cy + half),
         ];
         painter.add(Shape::convex_polygon(quad, palette.accent, Stroke::NONE));
+        // Above the bar, never on it: text over the accent fill is unreadable
+        // in both themes.
+        let label_y = cy - half - 2.0;
         painter.text(
-            pos2(left + 4.0, cy),
-            Align2::LEFT_CENTER,
+            pos2(left + 4.0, label_y),
+            Align2::LEFT_BOTTOM,
             &bar.name,
             small(),
             palette.fg,
         );
         painter.text(
-            pos2(plot.right(), cy),
-            Align2::RIGHT_CENTER,
+            pos2(plot.right(), label_y),
+            Align2::RIGHT_BOTTOM,
             format!("{:.3}", bar.value),
             small(),
-            palette.weak,
+            palette.fg,
         );
     }
+    axis_titles(painter, plot, palette, "importance", "parameter");
 }
 
 fn draw_pareto(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
@@ -581,7 +632,15 @@ fn draw_pareto(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &St
     for point in &geo.front {
         painter.circle_filled(map(plot, *point), 4.5, palette.accent);
     }
-    axis_labels(painter, plot, palette, geo.x_range, geo.y_range);
+    axis_labels(
+        painter,
+        plot,
+        palette,
+        "objective 1",
+        "objective 2",
+        geo.x_range,
+        geo.y_range,
+    );
 }
 
 fn draw_lineage(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &StudyData) {
@@ -632,16 +691,18 @@ fn screen(plot: Rect, points: &[P]) -> Vec<Pos2> {
 
 /// Draws the plot's left and bottom axes plus a faint border.
 fn frame(painter: &egui::Painter, plot: Rect, palette: &Palette) {
-    let stroke = Stroke::new(1.0, palette.weak);
+    let stroke = Stroke::new(1.0, palette.fg);
     painter.line_segment([plot.left_bottom(), plot.right_bottom()], stroke);
     painter.line_segment([plot.left_top(), plot.left_bottom()], stroke);
 }
 
-/// Writes the `x`/`y` min-max axis labels at the plot corners.
+/// Writes semantic axis titles and the `x`/`y` min-max values.
 fn axis_labels(
     painter: &egui::Painter,
     plot: Rect,
     palette: &Palette,
+    x_title: &str,
+    y_title: &str,
     x: (f64, f64),
     y: (f64, f64),
 ) {
@@ -650,29 +711,71 @@ fn axis_labels(
         Align2::RIGHT_CENTER,
         format!("{:.2}", y.0),
         small(),
-        palette.weak,
+        palette.fg,
     );
     painter.text(
         plot.left_top() + vec2(-4.0, 0.0),
         Align2::RIGHT_CENTER,
         format!("{:.2}", y.1),
         small(),
-        palette.weak,
+        palette.fg,
     );
     painter.text(
         plot.left_bottom() + vec2(0.0, 14.0),
         Align2::CENTER_CENTER,
         format!("{:.2}", x.0),
         small(),
-        palette.weak,
+        palette.fg,
     );
     painter.text(
         plot.right_bottom() + vec2(0.0, 14.0),
         Align2::CENTER_CENTER,
         format!("{:.2}", x.1),
         small(),
-        palette.weak,
+        palette.fg,
     );
+    axis_titles(painter, plot, palette, x_title, y_title);
+}
+
+fn axis_titles(
+    painter: &egui::Painter,
+    plot: Rect,
+    palette: &Palette,
+    x_title: &str,
+    y_title: &str,
+) {
+    let (x_title_pos, y_title_pos) = axis_title_positions(plot);
+    painter.text(
+        x_title_pos,
+        Align2::CENTER_CENTER,
+        x_title,
+        small(),
+        palette.fg,
+    );
+    painter.text(
+        y_title_pos,
+        Align2::LEFT_CENTER,
+        y_title,
+        small(),
+        palette.fg,
+    );
+}
+
+/// Reserves enough room around the plot for endpoint ticks and semantic titles.
+fn chart_plot_rect(rect: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(rect.left() + 52.0, rect.top() + 24.0),
+        pos2(rect.right() - 14.0, rect.bottom() - 48.0),
+    )
+}
+
+/// Places the horizontal title below its endpoint values and the vertical title
+/// above the plot, within the space reserved by [`chart_plot_rect`].
+fn axis_title_positions(plot: Rect) -> (Pos2, Pos2) {
+    (
+        pos2(plot.center().x, plot.bottom() + 34.0),
+        pos2(plot.left() + 2.0, plot.top() - 12.0),
+    )
 }
 
 /// Centres a short message in the plot area.
@@ -682,7 +785,7 @@ fn note(painter: &egui::Painter, plot: Rect, palette: &Palette, text: &str) {
         Align2::CENTER_CENTER,
         text,
         small(),
-        palette.weak,
+        palette.fg,
     );
 }
 
@@ -803,7 +906,10 @@ fn pending_line(record: &OutboxRecord) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::{GuiApp, Selection, ViewKind, source_caption, summary_status_lines};
+    use super::{
+        GuiApp, Selection, ViewKind, axis_title_positions, chart_plot_rect, source_caption,
+        summary_status_lines,
+    };
     use crate::data::StudyData;
     use crate::demo;
     use atune_core::id::{TrialId, WorkerId};
@@ -837,6 +943,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn chart_axis_titles_fit_the_reserved_margins() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+        let plot = chart_plot_rect(bounds);
+        let (x_title, y_title) = axis_title_positions(plot);
+        assert!(x_title.x > plot.left() && x_title.x < plot.right());
+        assert!(x_title.y > plot.bottom() && x_title.y < bounds.bottom());
+        assert!(y_title.x > plot.left() && y_title.x < plot.right());
+        assert!(y_title.y > bounds.top() && y_title.y < plot.top());
     }
 
     #[test]

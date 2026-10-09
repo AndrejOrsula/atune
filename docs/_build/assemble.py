@@ -1,15 +1,19 @@
 """Copies the three non-markdown parts of the published site into the build.
 
+`mkdocs build` renders the guide. Three published paths are not markdown and are
+produced by other tools:
 
-    /api/rust/   `cargo doc --workspace --all-features --no-deps`
+    /api/rust/   `cargo doc --workspace --all-features --no-deps`   (CI
+                 builds it on nightly with `--html-no-source`)
     /demo/       `trunk build index.html --release`, in atune_showcase/ (the
+                 live demo), then in atune_gui/ into its gallery/ child
     /bench/      `crates/atune_bench/bench/benchmark.html`
 
 They are copied by an `on_post_build` hook rather than by a `cp` in the deploy
-job, for one reason: **`mike deploy`
-runs its own `mkdocs build` and publishes that output.** The original sketch built the
-site, copied the three artefacts into `site/`, and then handed the deploy to
-`mike` in a second job — which would have published a site whose `/api/rust/`,
+job, for one reason that only turned up on contact: **`mike deploy`
+runs its own `mkdocs build` and publishes that output.** The first sketch of the
+deploy built the site, copied the three artefacts into `site/`, and then handed
+the deploy to `mike` in a second job — which would have published a site whose `/api/rust/`,
 `/demo/` and `/bench/` were the three paths the guide links to and the only three
 it does not carry. A hook runs *inside* the build `mike` drives, so
 `mkdocs build`, `mkdocs serve` and `mike deploy` all assemble the same site.
@@ -32,6 +36,7 @@ already knows. So the workflow resolves the tree and names it here.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -46,8 +51,7 @@ log = get_plugin_logger(__name__)
 #: relative default resolves against the *caller's* working directory, so
 #: `mkdocs build -f /path/to/atune/mkdocs.yml` from anywhere else silently
 #: dropped `/bench/` — or, under `ATUNE_DOCS_REQUIRE_ARTEFACTS=1`, failed naming
-# an environment variable the caller never set. Found by the infrastructure
-#: review.
+#: an environment variable the caller never set.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: `mkdocs build` treats a hook's `logging.warning` as a failure under
@@ -74,7 +78,7 @@ ARTEFACTS = (
 #: `site/api/rust/index.html` and is the landing page on purpose: it explains the
 #: `docs.rs`-versus-self-hosted split and names every crate, which
 #: rustdoc's own crate list does not. A `cargo doc --workspace` over ten crates
-# writes no root `index.html` at all (measured, so this excludes
+#: writes no root `index.html` at all (measured), so this excludes
 #: nothing today — but a single-crate build writes a redirect there, and the
 #: guide's page must win rather than lose to whichever command ran.
 RUSTDOC_EXCLUDED_ROOT = "index.html"
@@ -104,6 +108,10 @@ def on_post_build(config, **_kwargs) -> None:
         else:
             files = _copy_file(source, site / destination)
         log.info("assembled %s from %s (%d file(s))", destination, source, files)
+        if destination == "api/rust":
+            dropped = _drop_dead_source_links(site / destination)
+            if dropped:
+                log.info("dropped %d rustdoc Source link(s) to absent pages", dropped)
 
     if not missing:
         return
@@ -114,7 +122,8 @@ def on_post_build(config, **_kwargs) -> None:
             f"{len(missing)} is not: {listed}. These are the paths the guide links to "
             "and cannot build itself — /api/rust/ from `cargo doc --workspace "
             "--all-features --no-deps`, /demo/ from `trunk build index.html --release` "
-            "run in `crates/atune_gui/`, /bench/ from the committed benchmark page. "
+            "run in `crates/atune_showcase/` and, into its `gallery/` child, in "
+            "`crates/atune_gui/`, /bench/ from the committed benchmark page. "
             "A deploy that skips one publishes a site with a hole where a reader "
             "expects a reference."
         )
@@ -138,10 +147,9 @@ def _unusable(source: Path, is_directory: bool) -> str | None:
     hole with a directory listing over it is worse than the absence this hook
     already reports, because the absence is reported and the hole is not.
 
-    The module docstring has long promised "present and non-empty", but until
-    the infrastructure review only the first half was implemented, and
-    `ATUNE_DOCS_REQUIRE_ARTEFACTS=1` accepted all three empty artefacts with a
-    green build.
+    The module docstring has promised "present and non-empty"; once
+    only the first half was implemented, and `ATUNE_DOCS_REQUIRE_ARTEFACTS=1`
+    accepted all three empty artefacts with a green build.
 
     The type checks are here for the same reason: a variable pointing at a file
     where a tree belongs used to reach `iterdir()` and abort the build with a
@@ -201,6 +209,40 @@ def _copy_tree(source: Path, destination: Path) -> int:
             shutil.copy2(entry, destination / entry.name)
             copied += 1
     return copied
+
+
+def _drop_dead_source_links(tree: Path) -> int:
+    """Removes rustdoc "Source" anchors whose local target page does not exist.
+
+    The published reference is built with nightly `--html-no-source`, so it
+    carries no `src/` pages; rustdoc still emits a "Source" anchor on items it
+    inlines from another workspace crate, and each would be a dead link. Only
+    anchors whose resolved target is absent are removed, so a local build with
+    source pages keeps every link, and an external `https:` anchor is never
+    touched.
+    """
+    dropped = 0
+    for page in sorted(tree.rglob("*.html")):
+        text = page.read_text(encoding="utf-8")
+        if ">Source</a>" not in text:
+            continue
+
+        def keep_live(match: re.Match[str]) -> str:
+            nonlocal dropped
+            target = match.group(1).split("#", 1)[0]
+            if (page.parent / target).is_file():
+                return match.group(0)
+            dropped += 1
+            return ""
+
+        new = _SOURCE_ANCHOR.sub(keep_live, text)
+        if new != text:
+            page.write_text(new, encoding="utf-8")
+    return dropped
+
+
+#: Rustdoc's per-item "Source" anchor with a relative target.
+_SOURCE_ANCHOR = re.compile(r'<a class="src[^"]*" href="((?!https?:)[^"]*)">Source</a>')
 
 
 def _copy_file(source: Path, destination: Path) -> int:

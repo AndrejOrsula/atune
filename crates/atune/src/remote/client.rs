@@ -889,14 +889,24 @@ impl RemoteStorage {
             ));
         }
         let method = request.method();
-        let sequence = self
-            .next_operation
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .map_err(|_| {
+        // A checked increment returning the previous value. Spelled as a
+        // compare-exchange loop because `fetch_update` is deprecated and its
+        // replacement, `try_update`, is newer than the 1.92 MSRV.
+        let mut sequence = self.next_operation.load(Ordering::Relaxed);
+        loop {
+            let next = sequence.checked_add(1).ok_or_else(|| {
                 Error::Storage("remote: lifecycle operation sequence exhausted".to_owned())
             })?;
+            match self.next_operation.compare_exchange_weak(
+                sequence,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => sequence = actual,
+            }
+        }
         let request = Request::Lifecycle {
             envelope: LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {
                 operation_id: LifecycleOperationId::v1(self.client_namespace, sequence),
@@ -1704,6 +1714,16 @@ impl AtomicImportStorage for RemoteStorage {
             AtomicImportV1Response::Result(result) => Ok(result),
             _ => Err(unknown_atomic_import_commit("atomic_import.commit")),
         }
+    }
+}
+
+#[cfg(test)]
+impl RemoteStorage {
+    pub(super) fn atomic_import_test_call(
+        &self,
+        request: AtomicImportV1Request,
+    ) -> Result<AtomicImportV1Response> {
+        self.atomic_import_call(request)
     }
 }
 

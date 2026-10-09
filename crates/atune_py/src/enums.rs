@@ -53,7 +53,7 @@
 //! `FAIL` is Optuna's spelling of the state atune labels `"failed"`; the member
 //! carries Optuna's name and atune's value, and there is no second `FAILED`
 //! member, because one concept with two spellings inside the same enum is the
-//! doubling declined for the class names. `PAUSED` is atune's own — Optuna
+//! doubling the Optuna aliases decline for the class names. `PAUSED` is atune's own — Optuna
 //! has no equivalent, so none is invented for it. Optuna's `StudyDirection`
 //! also carries `NOT_SET`; atune has no unset direction (a study always has at
 //! least one), so that member is likewise not invented.

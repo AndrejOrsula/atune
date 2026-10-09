@@ -49,14 +49,9 @@ compiles the crate for `wasm32-unknown-unknown` on every change.
 
 ## Callback admission
 
-Finalization excludes concurrent calls into the same handle's sampler and
-scheduler. Keep finalization callbacks and synchronous observers short; do not
-synchronously join a worker that needs those seams. Same-thread reentry returns `Error::Backpressure`
-immediately. With `system`, a previously admitted trial reaching a seam during
-another thread's callback waits up to one second, then returns backpressure;
-without `system`, callback contention returns immediately. A long callback can
-therefore interrupt a concurrent objective. This is admission failure, not
-permission to rerun an objective or report with already-persisted effects.
+Finalization admission, recovery fencing, callback timing, and at-least-once
+effects follow the [resume and fail-closed guidance](../../docs/howto/resume-and-scale.md).
+Keep callbacks short and external effects idempotent.
 
 ## Features
 
@@ -69,11 +64,10 @@ Those two are the whole list. What each one pulls into a dependency graph is on
 the [feature reference](https://andrejorsula.github.io/atune/latest/reference/features/),
 which is generated from the manifests and so cannot drift from them.
 
+## Compatibility
 
-**Pre-release.** No version has been published to crates.io and no API is
-stable; a minor bump before 1.0 may break any of it. The guide, the API
-reference and the changelog live in the
-[atune repository](https://github.com/AndrejOrsula/atune).
+Pre-release; APIs may change before 1.0. See the
+[versioning and stability guide](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/).
 
 ## License
 

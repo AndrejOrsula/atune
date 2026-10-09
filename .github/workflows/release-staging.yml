@@ -956,11 +956,17 @@ jobs:
           set -euxo pipefail
           RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-deps
           test -s "$CARGO_TARGET_DIR/doc/atune/index.html"
+          # The live demo is the root and the fixture gallery its `gallery/`
+          # child; `--dist` empties its destination, so root first.
           (
-            cd crates/atune_gui
+            cd crates/atune_showcase
             trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo" --public-url ./
           )
-          test -s "$ATUNE_STAGE/docs/demo/index.html"
+          (
+            cd crates/atune_gui
+            trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo/gallery" --public-url ./
+          )
+          bash crates/atune_showcase/scripts/check_demo_tree.sh "$ATUNE_STAGE/docs/demo"
           cp crates/atune_bench/bench/benchmark.html "$ATUNE_STAGE/docs/benchmark.html"
 
       - name: assemble and validate the documentation site

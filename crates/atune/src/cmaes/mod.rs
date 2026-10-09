@@ -5,10 +5,10 @@
 //! multivariate normal search distribution `N(m, σ²C)` and, generation by
 //! generation, moves its mean toward the better offspring while *learning the
 //! shape of the landscape* into the covariance `C`. That last part is what
-//! separates it from every sampler `atune` shipped: `C` and the two
+//! separates it from every earlier, stateless `atune` sampler: `C` and the two
 //! evolution paths are **accumulated history that cannot be recomputed from the
-//! trial record**. Which is precisely why this slice is the acceptance test for
-//! the state seam — if `state`/`restore_state` were subtly wrong, CMA-ES
+//! trial record**. Which is precisely why this sampler is the acceptance test
+//! for the sampler state seam — if `state`/`restore_state` were subtly wrong, CMA-ES
 //! would keep running and silently search a different landscape after a reopen.
 //! The acceptance test in `tests/cmaes_state_seam.rs` pins that it does not,
 //! over both `MemStorage` and `JournalStorage`.
@@ -176,7 +176,7 @@
 //! relative space is empty and every parameter goes through
 //! [`sample_independent`](Sampler::sample_independent)'s uniform draw.
 //!
-//! # State: the acceptance test for the seam
+//! # State: the acceptance test for the state seam
 //!
 //! [`state`](Sampler::state) serializes mean, step size, covariance, the cached
 //! `B`/`D`, both evolution paths, the generation counter, the current
@@ -199,7 +199,7 @@
 //!    which the live space is known. Every access into a persisted vector is
 //!    checked, so no library path can panic on shape drift.
 //!
-//!  The review found the *one* way that guarantee could still be
+//!    A review found the *one* way that guarantee could still be
 //!    escaped: a blob saying `initialised: false` short-circuited the whole
 //!    validator, so its dimension went unchecked and then sized an `O(dim²)`
 //!    allocation. The dimension is now bounded **before** any branch, and an
@@ -275,7 +275,7 @@ pub const DEFAULT_INITIAL_SIGMA: f64 = 0.2;
 ///
 /// CMA-ES is `O(d²)` in state and `O(d³)` per eigendecomposition, and the study
 /// loop rewrites the whole state blob after **every** trial — the exact shape of
-/// defect the review caught in DEHB, where a realistic ladder built a
+/// defect a review caught in DEHB, where a realistic ladder built a
 /// 679 KiB blob per trial. At the cap the blob holds `2·d² + d` floats
 /// (≈ 8.3 k numbers, well under a megabyte of JSON); above it, full CMA-ES is
 /// the wrong algorithm and the answer is a diagonal variant (sep-CMA-ES,
@@ -453,7 +453,7 @@ fn is_continuous(dist: &Distribution) -> bool {
 ///
 /// A stateful [`Sampler`]: it carries a mean, a step size, a covariance matrix
 /// and two evolution paths across trials, and persists them through the
-/// state seam. See the [module documentation](self) for the algorithm, the
+/// sampler state seam. See the [module documentation](self) for the algorithm, the
 /// constants, the mixed-space rule and the determinism statement.
 ///
 /// ```
@@ -525,7 +525,7 @@ impl Cmaes {
     /// Clamped into `[`[`MIN_POPULATION`]`, `[`MAX_POPULATION`]`]`. A larger `λ`
     /// buys global search power at the cost of a slower convergence rate — the
     /// IPOP/BIPOP restart strategies exist to schedule that trade-off and are
-    /// deliberately **not** implemented in this slice.
+    /// deliberately **not** implemented here.
     ///
     /// Setting this also makes the population size part of the sampler's
     /// identity: [`restore_state`](Sampler::restore_state) refuses a blob saved
@@ -691,7 +691,7 @@ impl Sampler for Cmaes {
     ///
     /// [`Error::Sampler`] when the space has no continuous dimension, has more
     /// than [`MAX_DIMENSION`] of them, when the live space's driven parameters
-    /// disagree with the restored state's (the shape check the review asked
+    /// disagree with the restored state's (the shape check the DEHB review asked
     /// for, made at the first moment the live space is known), or when the state
     /// lock is poisoned. [`Error::InvalidSpace`] if a declared distribution is
     /// malformed.
@@ -753,7 +753,7 @@ impl Sampler for Cmaes {
     ///
     /// The trial's in-flight offspring is taken **unconditionally and first**, so
     /// every path out of this method releases it and the pending map cannot grow
-    /// with trials that ended without contributing (the leak the review
+    /// with trials that ended without contributing (the leak a review
     /// found in DEHB). The offspring then joins the generation only if all of
     /// the following hold; otherwise it is dropped, which is never an error:
     ///
@@ -927,7 +927,7 @@ fn evaluated_the_bred_coordinates(
 }
 
 // =========================================================================
-// The evolving state (serialized through the seam)
+// The evolving state (serialized through the sampler state seam)
 // =========================================================================
 
 /// One in-flight offspring: the point a trial was asked to evaluate, and the
@@ -1460,9 +1460,9 @@ impl CmaesState {
         // this state implies is sized from — `restore_state` rebuilds
         // `C^(-1/2)` at `dim²` floats through an O(dim³) loop the moment
         // `validate` returns — so a blob that skipped this check could abort the
-        // process from an attacker-supplied integer. That is
-        // exactly the trap the DEHB review closed for the initialised path
-        // and it used to reappear here through the early return.
+        // process from an attacker-supplied integer. That is exactly the trap
+        // the DEHB review closed for the initialised path and it used to
+        // reappear here through the early return.
         if dim > MAX_DIMENSION || (self.initialised && dim == 0) {
             return fail(&format!("dimension {dim} is outside 1..={MAX_DIMENSION}"));
         }

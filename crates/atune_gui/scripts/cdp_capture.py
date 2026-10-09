@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -29,6 +30,78 @@ MIN_CONTENT_COLORS = 16
 EXPECTED_SCREENSHOT_SIZE = (1280, 800)
 COMPOSITE_BACKGROUND = (0, 0, 0)
 KNOWN_CRITICAL_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND"})
+PROC_MAPS = Path("/proc/self/maps")
+PROC_EXECUTABLE = Path("/proc/self/exe")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _loaded_libpython_path(maps: str) -> Path | None:
+    paths: set[Path] = set()
+    for line in maps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6:
+            continue
+        candidate = fields[5].strip()
+        path = Path(candidate)
+        if path.is_absolute() and "libpython" in path.name.lower():
+            if candidate.endswith(" (deleted)"):
+                raise RuntimeError("loaded libpython mapping is deleted")
+            paths.add(path)
+    if len(paths) > 1:
+        names = ", ".join(sorted(str(path) for path in paths))
+        raise RuntimeError(f"multiple loaded libpython paths: {names}")
+    return next(iter(paths), None)
+
+
+def python_runtime_identity() -> dict[str, object]:
+    """Return identity for the interpreter executing this evidence helper."""
+
+    try:
+        implementation = sys.implementation.name
+        full_version = sys.version
+        if not implementation or not full_version:
+            raise RuntimeError("implementation or full version is empty")
+        executable = Path(sys.executable).resolve(strict=True)
+        running_executable = PROC_EXECUTABLE.resolve(strict=True)
+        if not executable.samefile(running_executable):
+            raise RuntimeError(
+                f"sys.executable does not identify the running binary: {executable}"
+            )
+        executable_sha256 = _sha256_file(executable)
+        loaded_libpython = _loaded_libpython_path(PROC_MAPS.read_text(encoding="utf-8"))
+        shared_libpython = None
+        if loaded_libpython is not None:
+            resolved_libpython = loaded_libpython.resolve(strict=True)
+            shared_libpython = {
+                "path": str(resolved_libpython),
+                "sha256": _sha256_file(resolved_libpython),
+            }
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        raise RuntimeError(f"Python runtime identity unreadable: {error}") from error
+    return {
+        "implementation": implementation,
+        "full_version": full_version,
+        "executable": str(executable),
+        "executable_sha256": executable_sha256,
+        "shared_libpython": shared_libpython,
+    }
+
+
+def with_python_runtime_identity(
+    manifest: dict[str, object],
+) -> dict[str, object]:
+    """Add this process's runtime identity to a terminal manifest."""
+
+    output = dict(manifest)
+    output["python_runtime"] = python_runtime_identity()
+    return output
 
 
 def validate_manifest_metadata(

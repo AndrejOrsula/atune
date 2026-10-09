@@ -16,8 +16,8 @@
 //! - a variable `env_public.toml` classifies and the code no longer touches is
 //!   *also* an error, so the list cannot outlive what it describes.
 //!
-//! **Three registries, not one.** says "`env::var` call sites", which turns out
-//! to be the smaller half of the surface. The most user-facing variables of all —
+//! **Three registries, not one.** "`env::var` call sites" turns out to be the
+//! smaller half of the surface. The most user-facing variables of all —
 //! `ATUNE_STUDY`, `ATUNE_SEED`, `ATUNE_CHECKPOINT`, `ATUNE_PARAM_<name>` — are the
 //! handshake atune *writes* for a trial's child process, and atune never reads
 //! them: the user's own script does. They are declared as `pub const ENV_*` in
@@ -54,13 +54,13 @@ use toml_edit::{DocumentMut, Value};
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "environment";
 
-/// The allow-list requires.
+/// The allow-list every read must appear in.
 const ALLOW_LIST: &str = "crates/atune_dev/env_public.toml";
 
 /// The directories scanned for call sites: every crate and every example.
 ///
 /// Tests included, deliberately. The harness switches live there, and a variable
-/// this generator cannot see is a variable cannot classify.
+/// this generator cannot see is a variable the allow-list cannot classify.
 const SCANNED: &[&str] = &["crates", "examples"];
 
 /// Generates the environment-variable reference page.
@@ -300,9 +300,10 @@ impl Visit<'_> for Scan<'_> {
         // **A macro body is a token stream, and `syn::visit` does not walk into
         // one.** Every read inside `assert!(env::var("X").is_ok())`,
         // `println!("{}", env::var("Y")?)` or a `matches!` arm was therefore
-        // invisible to all three registries: the "an unclassified variable is an
-        // error" held only for the syntax the walk happens to reach, so its own
-        // bite test passed or failed depending on where the call was written
+        // invisible to all three registries: the rule "an unclassified variable is an
+        // error" held only for the syntax the walk happens to reach, so the
+        // generator's own bite test passed or failed depending on where the call
+        // was written.
         //
         // Most macro bodies are comma-separated expressions, which parse. Those are
         // visited exactly as though they had been written outside the macro, so a
@@ -316,7 +317,7 @@ impl Visit<'_> for Scan<'_> {
         }
         // The rest — `matches!(x, Some(_))`, `vec![a; n]`, a `macro_rules!`
         // definition — are not expression lists. Fail closed on the text instead:
-        // a body that names `env::var` at all makes the file opaque, which the rule
+        // a body that names `env::var` at all makes the file opaque, which the allow-list
         // already requires an `[[opaque]]` entry and a reason for. `env!` is the
         // compile-time macro and is a different thing entirely, so the match is on
         // the two-segment path rather than on the word.
@@ -393,7 +394,7 @@ impl AllowList {
             .collect()
     }
 
-    /// The classification rule, both ways round.
+    /// The allow-list rule, both ways round.
     ///
     /// # Errors
     ///
@@ -700,8 +701,8 @@ mod tests {
     #[test]
     fn a_read_inside_a_macro_is_seen_rather_than_walked_past() {
         // `syn::visit` does not descend into a macro's token stream, so every one of
-        // these was invisible to the "an unclassified variable is an error" — the
-        // rule held only for the syntax the walk happens to reach, which no plan
+        // these was invisible to the rule "an unclassified variable is an error" — the
+        // rule held only for the syntax the walk happens to reach, which nothing
         // states and no reader would guess. Nothing in the tree writes one
         // today, which is exactly why this needs a synthetic source: the fix is
         // unexercised and would otherwise be untested.
@@ -722,7 +723,7 @@ mod tests {
     fn a_read_in_a_macro_body_that_is_not_an_expression_list_fails_closed() {
         // `vec![expr; n]` is separated by `;`, so it is not a `Punctuated<Expr,
         // Comma>` and the resolvable path is unavailable. The file is marked opaque
-        // instead — which already requires an `[[opaque]]` entry and a reason
+        // instead — which the allow-list already requires an `[[opaque]]` entry and a reason
         // for. Fail-closed beats a read silently absent from a page claiming to
         // list them all. (A `matches!` arm, by contrast, *does* parse as an
         // expression list — `Ok(_)` is an expression to syn — so its read is

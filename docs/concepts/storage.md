@@ -9,8 +9,9 @@ thing workers coordinate through.
 ## What storage is responsible for
 
 Storage is not a passive log. Five of its duties are correctness requirements
-that every backend must meet, and they are what make coordinator-free workers
-safe:
+for every backend that runs a study — the lifecycle methods default to
+`Unsupported` on a plain `Storage` — and they are what make coordinator-free
+workers safe:
 
 - **Trial numbers.** Storage assigns them: contiguous from 0, per study, race
   safe. Two workers asking for a trial at the same instant get two different
@@ -99,6 +100,12 @@ structural costs, not throughput guarantees:
 | SQLite | Many workers on **one host** | Indexed targeted queries and real SQL for tooling | Broad summaries still materialize required history; it does not work over NFS, and the bundled engine costs a C compile |
 | Remote | Many machines, no shared filesystem | Wraps *any* other backend and serves it over TCP | A round trip per operation, and **no authentication and no encryption** — it binds to localhost unless you say otherwise |
 
+The Journal stages its full current image on every mutation, so `N` mutations
+copy up to `O(N²)` bytes as the log grows: prefer SQLite for a long local-disk run.
+Observers (`StudyReader::refresh`, `atune top`) rehydrate the full snapshot on
+every refresh. The `atune_core::storage::journal` module documentation owns the
+lease cadence; `atune_core::telemetry::Metric` documents the journal metrics.
+
 The remote backend wrapping any other is worth a second look: remote-over-journal
 and remote-over-SQLite are both valid stacks, so "which backend" and "how do
 workers reach it" are independent choices.
@@ -165,7 +172,7 @@ own — so what the workers talk to and what actually holds the study stay two
 separate decisions.
 
 Remote telemetry separates client-side serialization from service time. The
-`atune::metrics` target emits `remote_queue_time` as whole microseconds waiting
+`atune_core::metrics` target emits `remote_queue_time` as whole microseconds waiting
 for that handle's socket mutex and `remote_request_latency` as whole
 microseconds after acquisition, including transport, backend work, and any
 lifecycle reconnect/replay. Their shared `operation` value joins the two events;
@@ -184,84 +191,25 @@ grace period, then atomically records one failed outcome and durable replacement
 intent when requeue is enabled. A renewal racing that commit leaves either the
 live owner intact or exactly one complete stale failure.
 
-The Journal's write shape is intentionally visible in its cost model. Every
-mutation stages the full current JSONL image and atomically replaces the
-canonical path. For a current image of `B` bytes, that mutation copies
-`O(B)` bytes; over `N` mutations the cumulative copied volume is
-`Σ O(B_i)`, potentially `O(N²)` as the image grows. `journal_bytes_staged` and
-`journal_canonical_size` report those sizes; they do not imply a throughput
-bound. Prefer SQLite for a long local-disk run, and retain Journal for the
-shared-filesystem case.
-
-Both Journal durability modes sync the complete staged image before its
-atomic rename. `Durability::Record` also requests a sync of the containing
-directory after publication where the platform supports it; `Durability::Os`
-leaves that directory metadata to filesystem policy. These calls describe the
-local requests, not proof of power-loss behavior for a particular filesystem or
-NFS export.
-
-`journal_lock_wait` reports the append-lock acquisition call after the
-process-local mutex has been acquired, including filesystem retries, as one
-terminal duration event. It does not measure time queued on that in-process
-mutex. A successful acquisition after a holder is `contended`; a terminal
-timeout is `failed`, even though it waited. It is not a per-retry count.
-
-The live-trial lease and stale-trial policy use different cadences. A system
-build renews each active Journal lifecycle lease every one second. Journal's default
-`heartbeat_interval_millis` is 30 seconds and only derives the 60-second
-stale-trial grace (twice that interval), unless `stale_after_millis` is set.
-The 30-second policy value does not slow the one-second durable renewals, and
-Journal persists each renewal without coalescing. With `P` live Journal trials,
-the configured cadence nominally adds `P` durable renewal mutations per second,
-each with the full-image staging shape above.
-
-`lease_renewal_latency` and `active_trial_leases` describe lifecycle trial
-leases. They do not instrument the journal append-lock sidecar renewer, whose
-filesystem lease is a separate mechanism.
-
-Read-only observers also pay a structural refresh cost. `StudyReader::refresh`
-and the `atune top` loop rebuild a full hydrated `StudySnapshot`, including
-trial history, requested side state, and pending finalizations, on each
-refresh. The observer then clones/orders trials, scans history, rebuilds
-immediate-mode geometry. If a consumer requests the snapshot's Pareto front,
-the `O(M·N²)` multi-objective comparison remains for `N` comparable trials and
-`M` objectives. `atune report` pays its full summary once; `atune top` pays the
-full summary on every refresh. A front view pays its comparison cost when
-requested. These are structural costs, not benchmarked throughput claims.
-
-Policy-aware growth replay consumes the policy map carried by that same
-snapshot. Exact snapshot backends enumerate every persisted policy slot in the
-read; a source-compatible `BestEffort` fallback cannot enumerate named state,
-so it can replay only names already known from the configured space or trial
-records and may miss a policy-only slot written concurrently. That is a
-completeness boundary, not a throughput claim.
-
-Hydration's batching claim has a deliberate boundary. Exact built-in backends
-(Memory, Journal, and SQLite) and remote over an exact built-in backend fulfill
-one `read_snapshot` call from one backend read epoch (remote may page that
-immutable result). A custom backend that relies on the source-compatible
-default is marked `BestEffort`:
-each pass makes one `sync` trial-list read, one `get_state` call for every
-concrete requested scope, one `list_outbox` call when its lifecycle capability
-is available, and one `get_trial` call for every listed outbox record. If a
-returned trial introduces a policy name absent from the immutable
-configuration, hydration makes at most one second pass with the discovered
-names. This is a bounded call shape, not a throughput guarantee; the marker
-still permits concurrent writes between those separate reads. `StudyReader::user_attrs()`
-is a separate `study_user_attrs` read, outside the snapshot epoch, so combining
-it with a snapshot can observe mixed-epoch metadata.
+Built-in backends read a `StudySnapshot` from one backend read epoch; remote
+storage may page that immutable result. A custom backend using the default
+`read_snapshot` is marked `BestEffort`, because its trial, state, and outbox
+reads can observe concurrent writes. The default reads outbox records in finite
+pages, falling back to `list_outbox` if paging is unsupported or a record
+exceeds the page budget; a policy-discovery retry is bounded to one additional
+pass. `StudyReader::user_attrs()` is a separate read and can observe different
+metadata from the snapshot.
 
 [Resume and scale](../howto/resume-and-scale.md) is the recipe.
 
 ## Writing your own backend
 
-The storage seam is a trait with twenty methods and a written contract, and
-the contract is not left as prose: a **conformance suite** ships behind a cargo
-feature, and running it against your backend produces one test per invariant, so
-a failure names the invariant you broke rather than saying that the suite
-failed. It covers numbering under real thread contention, the transition matrix,
-immutability, the parameter-write gate, report ordering, state blobs and the
-synchronisation cursor.
+The storage seam has a written contract, backed by a **conformance suite** that
+ships behind a cargo feature. Running it against your backend produces one test
+per invariant, so a failure names the invariant you broke rather than saying
+that the suite failed. It covers numbering under real thread contention, the
+transition matrix, immutability, the parameter-write gate, report ordering,
+state blobs and the synchronisation cursor.
 
 All four backends in this repository are themselves customers of it, and one of
 them runs the whole suite over TCP. [Extending: storage](../extending/storage.md)

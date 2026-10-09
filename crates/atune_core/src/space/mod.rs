@@ -21,8 +21,9 @@
 //!   step snapping and categorical indexing in the codebase; a sampler that
 //!   wants numeric vectors goes through them explicitly.
 //!
-//! Conditional parameters (`enabled_if`) are deliberately absent: they arrive
-//! with `#[derive(Space)]`.
+//! Declared conditional parameters (`enabled_if`) do not exist; a conditional
+//! is written define-by-run, by suggesting a parameter only on the branch that
+//! uses it.
 
 mod assignment;
 mod derive_support;

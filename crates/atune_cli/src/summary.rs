@@ -98,7 +98,7 @@ pub(crate) struct StudySummary {
     /// the sorted union of every trial's parameter names.
     pub(crate) param_order: Vec<String>,
     /// One pre-rendered line per growth decision, in decision order — the
-    /// growth movement record. Empty for a study with no
+    /// bound-movement record. Empty for a study with no
     /// open parameter. The policy map comes from the same hydrated snapshot:
     /// exact backends enumerate all persisted slots in that read, while a
     /// `BestEffort` fallback can include only configured or trial-known names.

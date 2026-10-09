@@ -807,9 +807,16 @@ impl Study {
 
     /// Replays incomplete finalizations and reconstructs actionable effects
     /// from completed records. This is safe to call repeatedly.
+    ///
+    /// With `system`, an unchanged held claim can be reclaimed after three
+    /// seconds of local monotonic observation. An observed renewal or local
+    /// callback reentry returns [`Error::Backpressure`]. Without `system`,
+    /// held claims are never automatically reclaimed. Acquisition errors are
+    /// not retried; callback effects remain at-least-once across crashes.
+    /// Bounded paging errors propagate without an unbounded listing fallback.
     #[doc(hidden)]
     pub fn recover_finalizations(&self) -> Result<()> {
-        let admission = self.enter_finalization()?;
+        let admission = self.enter_finalization_for_recovery()?;
         self.recover_finalizations_owned(admission)
     }
 
@@ -829,25 +836,7 @@ impl Study {
         let mut request = OutboxPageRequest::defaults(self.id);
         let mut horizon = None;
         loop {
-            let page = match lifecycle.list_outbox_page(request.clone()) {
-                Ok(page) => page,
-                Err(Error::Unsupported(_) | Error::ResourceLimit { .. }) => {
-                    // Older third-party lifecycle implementations expose only
-                    // the unbounded listing. Preserve that compatibility path
-                    // when bounded paging is unavailable or one record cannot
-                    // fit the finite page byte budget.
-                    for record in lifecycle.list_outbox()? {
-                        if self.storage.get_trial(record.key.trial_id())?.study == self.id {
-                            // Recovery has no live caller operation. NONE is
-                            // intentional: replay identity and telemetry
-                            // identity must not masquerade as worker identity.
-                            self.process_outbox_owned(record.key, OperationId::NONE, admission)?;
-                        }
-                    }
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
+            let page = lifecycle.list_outbox_page(request.clone())?;
             if let Some(expected) = horizon {
                 if page.horizon != expected {
                     return Err(Error::Conflict(

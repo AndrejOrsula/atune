@@ -9,7 +9,7 @@
 ## What a version number means
 
 Every crate in the workspace carries the same version, and the internal
-dependencies are pinned to it exactly (`atune_core = { path = …, version = "0.1.0" }`). A release is therefore all of them at one number, not four
+dependencies declare it (`atune_core = { path = …, version = "0.1.0" }`). A release is therefore all of them at one number, not four
 independently versioned crates. The Python wheel is built from the same tree and
 carries the same version.
 
@@ -27,9 +27,10 @@ written as `atune = "0.1"` will not silently pick up `0.2`.
 
 ## What is stable today
 
-Nothing. No API is frozen, and the pre-1.0 period exists precisely so that the
-seams can still move. What *is* already guaranteed is narrower and more
-useful than a stability promise:
+Almost nothing. Apart from the one declared facade subset in the next section,
+no API is frozen, and the pre-1.0 period exists precisely so that the seams can
+still move. What *is* already guaranteed is narrower and more useful than a
+stability promise:
 
 - **The four plugin seams are frozen in shape**, not in signature: a
   {{ api("atune::Storage") }}, {{ api("atune::Sampler") }},
@@ -48,6 +49,57 @@ useful than a stability promise:
 - **Determinism is asserted, within a version.** See the section below, which is
   the one stability question that bites people who record results.
 
+## The facade subset Oniro builds on
+
+Oniro, the sibling reinforcement-learning framework, tunes through a small part
+of the Rust facade. That part is covered by the **Oniro facade contract, version 1**: the
+paths below keep resolving under the named features, and the calls a downstream
+crate makes with them keep compiling, for as long as version 1 is supported.
+
+| Area | Pinned facade paths | Feature |
+|---|---|---|
+| Study builder and handle | `atune::study::Study` (`builder`, `id`, `optimize`, `optimize_with`, `reevaluate`, `reevaluate_with`, `best_trial`, `trial_count`, `trial_fan`, `trial_checkpoints`, `latest_checkpoint`); `StudyBuilder` (`parallelism`, `budget`, `storage`, `sampler`, `scheduler`, `seed_protocol`, `create`, `load`); `StudyConfig` (`new`, `with_seed`, `with_directions`, `with_space`, `with_seed_protocol`); `Budget::trials`; `Direction` (`Minimize`, `Maximize`); `FinalReport`; `atune::id::StudyId`; `atune::trial::{FrozenTrial, TrialMeta, TrialState}` (`Complete`, `Pruned`, `Failed`); `atune::Error` | none |
+| Objective and reporting | `atune::objective::Objective`; `Outcome` (`new`); `TrialCtx` (`suggest`, `suggest_declared`, `report`, `record_checkpoint`, `parent_checkpoint`, `parent_step`, `replicate_seed`, `replicate_index`, `meta`) | none |
+| Multi-seed protocol | `atune::seed_protocol::SeedProtocol` (`new`, `with_tune_seeds`, `with_test_seeds`, `with_pairing`, `with_aggregate`); `Pairing` (`Paired`, `Independent`); `Aggregate` (`Mean`, `Median`, `Iqm`, `MeanMinusStd`); `ReplicateFan` | none |
+| Search spaces | `atune::space::{SpaceSchema, Distribution, ParamValue}`, `ParamValue::as_f64`; `atune::space::dsl::{parse, parse_schema}` | none |
+| Samplers and schedulers | `atune::sampler::{Sampler, Tpe}` (`Tpe::new`); `atune::scheduler::{Scheduler, AshaPruner, Pbt}` (`AshaPruner::new`, `Pbt::new`, `with_bottom_fraction`, `with_top_fraction`) | none |
+| Storage | `atune::storage::Storage`; `atune::open_storage` | none |
+| | `atune::storage::JournalStorage::open` | `system` |
+| | `atune::storage::SqliteStorage::open` | `sqlite` |
+| Subprocess executor | `atune::exec::Subprocess` (`new`, `timeout`, `prune_exit_code`, `export_params`, `env`, `deadline_env`, `working_dir`, `run`, and its `Objective` implementation); `CommandTemplate::new`; the constants `DEFAULT_PARAM_PREFIX`, `ENV_STUDY`, `ENV_TRIAL`, `ENV_TRIAL_NUMBER`, `ENV_SEED`, `ENV_CHECKPOINT` and `PRUNE_EXIT_CODE` | `system` |
+
+Within version 1 the contract only grows: a new pinned item, or a signature
+that accepts more than it did, is an ordinary change. Removing, renaming or
+moving a pinned item, or changing it so that a call that compiled before no
+longer does, is a breaking change to the contract. It ships as version 2 *next
+to* version 1, with the old path kept, deprecated, until Oniro has migrated.
+
+The contract is narrower than it may look:
+
+- It is still a pre-1.0 promise between two repositories with one owner, not
+  the semantic-versioning guarantee 1.0 will make. Everything outside the table
+  may change with a minor bump.
+- Only the module paths above are pinned. The crate-root and prelude aliases
+  (`atune::Study`, `atune::Tpe`, `use atune::prelude::*`) are conveniences and
+  may move.
+- Pinned enums can grow variants within version 1; match on them with a
+  wildcard arm.
+- The numbers a study produces are not pinned across versions: determinism stays
+  a within-version promise, and the journal keeps its own format version.
+- The environment-variable names the executor sets (`ATUNE_PARAM_<name>`,
+  `ATUNE_TRIAL_NUMBER`, `ATUNE_SEED`, and the rest) and its default prune exit
+  code, 42, are part of the contract. Its stdout protocol is the one described
+  in [tune any program](../howto/tune-any-program.md).
+
+The contract is checked, not just written down. `crates/atune/tests/facade_contract.rs`
+resolves every pinned path at compile time and renders the list, which must
+equal the checked-in `crates/atune/tests/fixtures/oniro-facade-v1.txt` byte for
+byte. The same file drives each area end to end through these paths only, as a
+dependent crate would: an in-memory study under ASHA, PBT and a multi-seed fan;
+a journal study and an SQLite study that are reopened by spec string and
+resumed; and a subprocess objective on a journal. The SQLite case needs
+`--features sqlite`, and the subprocess case runs only on Unix.
+
 ## Determinism is a within-version promise
 
 Given the same version, seed, closed search space, and stateless sampler, a
@@ -64,11 +116,17 @@ happens, and the diff is the record of the change. If a result has to be
 reproducible later, pin the exact version that produced it — a caret requirement
 is not enough.
 
+An open search space stores its growth policy in the study. A build that
+predates open search spaces does not read that policy: it samples the declared
+seed range while earlier trials recorded wider distributions. The compatibility
+check accepts that bound drift, so such a study degrades — growth stops — rather
+than corrupting.
+
 ## The surfaces, and what each one commits to
 
 | Surface | What it is | Pre-1.0 expectation |
 |---|---|---|
-| `atune` (Rust facade) | The crate to depend on | The main API surface; anything may change with a minor bump |
+| `atune` (Rust facade) | The crate to depend on | The main API surface; outside the [pinned subset](#the-facade-subset-oniro-builds-on), anything may change with a minor bump |
 | `atune_core` | The model layer and the four seams | Depend on it directly only when implementing a seam |
 | `atune_derive` | `#[derive(Space)]` | Generated code names the facade, so the two travel together |
 | `atune_cli` (binary `atune`) | The command-line tool | Flags and subcommands may change; the [CLI reference](../reference/cli.md) is generated from the code, so it cannot describe a flag that no longer exists |
@@ -83,8 +141,7 @@ twice:
   familiarity with Optuna's spelling, and passing one is answered with a message
   pointing at `create_study(seed=…)`, because determinism belongs to the study
   seed. Keeping the keyword and rejecting its value is the loud version of a
-  divergence; accepting and ignoring it, which is what these arguments used to
-  do, was a silent one.
+  divergence; accepting and ignoring it would be a silent one.
 - **The wheels are `abi3-py310` for GIL-enabled CPython**, so one wheel per
   platform serves every GIL-enabled CPython from 3.10 upward. Free-threaded
   builds, including `cp314t`, are not shipped. Raising that floor is a breaking
@@ -110,14 +167,10 @@ with:
 
 `no matching package named atune_core found … location searched: crates.io index`
 
-The push gate uses `cargo package --locked --list` for a fast include/exclude
-check. The dispatch-only release-staging rehearsal packages all four crates
-bottom-up with temporary same-workspace patches, verifies each archive, and
-compiles disposable external consumers from those archives. It also copies the
-real `atune_plugin_example` unchanged into an isolated workspace, proves that its
-only atune dependency is the extracted `atune_core` package with no features, and
-runs the plugin's build and tests. The patches are runner-local and do not alter
-publication order or registry state; none of this is registry-publication proof.
+The push gate runs a fast package include/exclude check. The dispatch-only
+release-staging rehearsal packages all four crates bottom-up with temporary
+same-workspace patches and verifies each archive; authorization and artifact
+handling are in [Staging, authorization, and rollback](#staging-authorization-and-rollback).
 
 
 ## Staging, authorization, and rollback
@@ -149,10 +202,10 @@ writes a public registry or production documentation target.
 ## Documentation versions
 
 The site is versioned from the start: `/latest/` moves with each release, each
-release also keeps an immutable `/0.1/`-style snapshot, and `/dev/` follows the
-main branch. Retrofitting that later would rewrite every published URL, so the
-mechanism is in place before there is anything to publish with it. Nothing is
-deployed yet.
+release also keeps an immutable `/0.1.0/`-style snapshot, and `/dev/` is built
+from the repository's default branch when the documentation workflow publishes
+it. Retrofitting that later would rewrite every published URL, so the
+mechanism is in place before there is anything to publish with it.
 
 ## Where to go next
 

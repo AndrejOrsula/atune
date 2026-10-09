@@ -23,7 +23,7 @@
 //! # The schema is Optuna's, byte-for-byte
 //!
 //! The 13 tables below are **mirrored from what Optuna 4.9.0 actually writes**,
-//! not invented: the DDL was dumped off a
+//! not invented (a hard rule — the DDL was dumped off a
 //! real Optuna sqlite study and reproduced here so Optuna's own loader accepts the
 //! file):
 //!
@@ -337,6 +337,7 @@ fn write_rdb_with_provenance(
     trials: &[ExportTrial<'_>],
 ) -> Result<()> {
     validate_export_attrs(user_attrs, trials)?;
+    validate_intermediate_steps(trials)?;
     let plan = OutputPlan::new(protected, &[path])?;
     let staged = plan.stage(path)?;
 
@@ -490,7 +491,7 @@ fn write_trials(
         trial_stmt
             .execute(params![
                 trial_id,
-                u64_to_i64(trial.number.get()),
+                trial_number_to_i64(trial.number.get()),
                 STUDY_ID,
                 state,
                 started,
@@ -585,11 +586,24 @@ fn write_intermediates(
         stmt.execute(params![
             *next_id,
             trial_id,
-            u64_to_i64(*step),
+            intermediate_step_to_i64(*step)?,
             value,
             value_type
         ])
         .map_err(|err| sql("inserting an intermediate value", &err))?;
+    }
+    Ok(())
+}
+
+/// Checks every intermediate step that will be written before creating a staged
+/// artifact. `SQLite`'s INTEGER and Optuna's step field are signed 64-bit values.
+fn validate_intermediate_steps(trials: &[ExportTrial<'_>]) -> Result<()> {
+    for export in trials {
+        for (step, values) in &export.trial.intermediates {
+            if !values.is_empty() {
+                intermediate_step_to_i64(*step)?;
+            }
+        }
     }
     Ok(())
 }
@@ -781,9 +795,20 @@ fn index_to_i64(index: usize) -> i64 {
     i64::try_from(index).unwrap_or(i64::MAX)
 }
 
-/// A `u64` (trial number, step) as the `i64` sqlite stores; saturating.
-fn u64_to_i64(value: u64) -> i64 {
+/// A trial number as the `i64` sqlite stores. Trial numbering is bounded by
+/// the number of trials in a realizable study.
+fn trial_number_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// An intermediate step as the `i64` `SQLite` and Optuna store, refusing values
+/// that cannot be represented exactly.
+fn intermediate_step_to_i64(step: u64) -> Result<i64> {
+    i64::try_from(step).map_err(|_| {
+        Error::Storage(format!(
+            "optuna rdb export: intermediate step {step} exceeds SQLite INTEGER range"
+        ))
+    })
 }
 
 /// Wraps a `rusqlite` failure as the crate's storage error.
@@ -834,6 +859,21 @@ mod tests {
             FIXED_MILLIS,
         ))));
         Study::builder().storage(storage).create(cfg).unwrap()
+    }
+
+    /// A public Study report path with exactly the requested intermediate steps.
+    fn study_with_intermediate_steps(name: &str, steps: &[u64]) -> Study {
+        let s = study(
+            StudyConfig::new(name)
+                .with_directions([Direction::Minimize])
+                .unwrap(),
+        );
+        let mut ctx = s.ask().unwrap().unwrap();
+        for &step in steps {
+            ctx.report(step, &[0.5]).unwrap();
+        }
+        s.tell(ctx, 1.0.into()).unwrap();
+        s
     }
 
     /// Builds a single-objective study covering every distribution kind, with a
@@ -934,6 +974,82 @@ mod tests {
         ctx.report(20, &[0.5]).unwrap();
         s.tell(ctx, 0.5.into()).unwrap();
         s
+    }
+
+    #[test]
+    fn rdb_intermediate_step_i64_max_is_preserved() {
+        let path = temp_db("step_i64_max");
+        let study = study_with_intermediate_steps("step-i64-max", &[i64::MAX as u64]);
+
+        export_study_rdb(&study, &path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let step: i64 = conn
+            .query_row("SELECT step FROM trial_intermediate_values", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(step, i64::MAX);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rdb_intermediate_steps_above_i64_max_refuse_without_publishing() {
+        for (tag, step) in [
+            ("step_i64_max_plus_one", i64::MAX as u64 + 1),
+            ("step_u64_max", u64::MAX),
+        ] {
+            let study = study_with_intermediate_steps(tag, &[step]);
+
+            let new_path = temp_db(&format!("{tag}_new"));
+            let error = export_study_rdb(&study, &new_path).unwrap_err();
+            assert!(
+                matches!(&error, atune_core::Error::Storage(reason)
+                    if reason.contains("intermediate step")
+                        && reason.contains(&step.to_string())),
+                "step {step} must return an explicit representability error: {error}"
+            );
+            assert!(
+                !new_path.exists(),
+                "step {step} must be refused without creating an output: {error}"
+            );
+
+            let existing_path = temp_db(&format!("{tag}_existing"));
+            let original = b"preserve existing RDB output";
+            std::fs::write(&existing_path, original).unwrap();
+            let error = export_study_rdb(&study, &existing_path).unwrap_err();
+            assert_eq!(
+                std::fs::read(&existing_path).unwrap(),
+                original,
+                "step {step} refusal must preserve the existing output: {error}"
+            );
+
+            let _ = std::fs::remove_file(new_path);
+            let _ = std::fs::remove_file(existing_path);
+        }
+    }
+
+    #[test]
+    fn rdb_intermediate_step_clamp_collision_refuses_and_preserves_output() {
+        let path = temp_db("step_clamp_collision");
+        let original = b"preserve existing RDB output";
+        std::fs::write(&path, original).unwrap();
+        let study = study_with_intermediate_steps(
+            "step-clamp-collision",
+            &[i64::MAX as u64, i64::MAX as u64 + 1],
+        );
+
+        let error = export_study_rdb(&study, &path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("intermediate step 9223372036854775808"),
+            "collision must be refused as an invalid intermediate step: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

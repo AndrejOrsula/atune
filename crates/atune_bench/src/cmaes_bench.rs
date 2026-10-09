@@ -10,8 +10,8 @@
 //!
 //! # What is actually being claimed
 //!
-//! "Beats random search on a smooth bowl" is table stakes; TPE has cleared that
-//! bar for a long time. CMA-ES's distinguishing claim is narrower and much sharper:
+//! "Beats random search on a smooth bowl" is table stakes; TPE already clears
+//! that bar. CMA-ES's distinguishing claim is narrower and much sharper:
 //!
 //! > it adapts a full covariance, so it solves an **ill-conditioned** problem
 //! > whose valley runs at an angle to the coordinate axes — the case an
@@ -44,11 +44,11 @@
 //! # How the claims are stated
 //!
 //! Win-**rates** over a seed set, with thresholds taken from a measured 64-seed
-//! sweep, never per-seed universals — the lesson of the DEHB oracle, which
-//! (`earlier design notes`, DEHB notes: "the oracle asserted a ~94 %-true property as
-//! universal. Structural properties of the fixtures (the condition number, the
-//! orthogonality of the rotation, the location of the optimum) stay hard
-//! assertions, because those really are universal.
+//! sweep, never per-seed universals — the DEHB
+//! oracle once asserted a ~94 %-true property as universal. Structural
+//! properties of the fixtures (the condition number, the orthogonality of the
+//! rotation, the location of the optimum) stay hard assertions, because those
+//! really are universal.
 //!
 //! # Determinism
 //!
@@ -526,8 +526,8 @@ pub fn rayleigh(cov: &[Vec<f64>], direction: &[f64]) -> f64 {
 
 /// Which searcher a [`run`] drives.
 ///
-/// The three from the sampler gate ([`SamplerKind`]) plus the two this
-/// slice adds: the real [`Cmaes`] and the covariance-free ablation
+/// The three from the sampler-quality gate ([`SamplerKind`]) plus the two
+/// CMA-ES-specific ones: the real [`Cmaes`] and the covariance-free ablation
 /// ([`IsotropicEs`]) its regression sentinel measures against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Searcher {

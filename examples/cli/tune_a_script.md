@@ -145,11 +145,9 @@ best trial #7: f = 2.293268
 TPE is a different matter, and this is the one place on the page where the
 documentation cannot print the answer. TPE builds its next proposal out of the
 trials that have *finished*, so under `--parallel` it sees a different history
-depending on which child returned first. The run below is genuinely not
-reproducible: repeated twelve times on one machine it settled on trial 7 eleven
-times and on trial 11 once. Each `[..]` below is that fact written down — this
-page is checked against the CLI's real output, and `[..]` is how it says "any
-value here", so an elision marks precisely what atune does not promise:
+depending on which child returned first. Each `[..]` below marks a result that
+depends on that completion order — this page is checked against the CLI's real
+output, and `[..]` is how it says "any value here":
 
 <!-- Every `[..]` below stands for a value that `--parallel 4` plus a
      history-dependent sampler makes non-reproducible, and for nothing else: the
@@ -170,5 +168,5 @@ best trial #[..]: f = [..]
 ```
 
 The choice is therefore explicit rather than accidental: a stateless sampler buys
-exact reproducibility across any number of workers, TPE buys a better answer per
-trial, and TPE on one worker buys both.
+exact reproducibility across any number of workers, TPE adapts each proposal to
+the trials that have completed, and TPE on one worker gets both.

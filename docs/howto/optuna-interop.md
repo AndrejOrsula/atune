@@ -29,8 +29,8 @@ from the binary and therefore cannot drift from it.
 The RDB output is the one to reach for if the goal is the dashboard:
 `optuna-dashboard sqlite:///PATH` opens it, as does
 `optuna.load_study(storage="sqlite:///PATH")`. Nothing atune-specific is needed on
-the Optuna side; the schema is Optuna's own, mirrored from what the installed
-version actually writes.
+the Optuna side; the schema is Optuna's own, mirrored from what Optuna 4.9.0
+writes (schema version 12).
 
 ## Import an Optuna study into atune
 
@@ -55,6 +55,10 @@ than silent:
   equivalent, so it degrades to the nearest one rather than being dropped.
 - **Worker attribution, retry counts, and multi-seed parent/fan structure are
   dropped.** They have nowhere to go in Optuna's model.
+- **Wide integer parameters may lose precision.** Optuna represents parameter
+  values internally as `f64`, so it cannot preserve every distinct integer
+  above `2^53`. Round-tripping such values can change an integer; keep Optuna
+  integer ranges within the exact-integer range when exact fidelity matters.
 - **An open search space exports its trials, not its policy.** Every trial of
   a grown study carries the range it was actually drawn from — the export
   writes each trial with its own recorded distribution, so nothing about
@@ -71,27 +75,11 @@ That last pair is not a detail. A NaN written the naive way produces a database
 Optuna's loader refuses to open — the whole study, not the one trial. Both cases are
 regression-tested against a real Optuna load.
 
-## What has no example on this site
+## What verifies this page
 
-Nearly every other how-to here pulls its code from a file under `examples/`
-that CI runs ([Read a doctor report](read-a-doctor-report.md) is the other
-exception, for its own stated reason). This page does not, and the reason is
-worth stating rather than hiding:
-
-- **The Python binding cannot do this.** `atune_py` does not enable the
-  `optuna-compat` feature and exposes no Optuna symbol, so there is no Python arm to
-  write.
-- **The Rust arm is deferred.** It needs a feature-gated example, and the interop
-  story is better told through the CLI in any case — `atune_cli` depends on the
-  facade with `optuna-compat` and `optuna-rdb` unconditionally, so `atune export`
-  works out of the box with nothing to configure.
-
-So treat the commands above as documented-but-ungated until a CLI case covers them.
-Everything on this page comes from the generated
-[CLI reference](../reference/cli.md) and from the interop implementation's own
-tests; none of it is a guess. But it is not held true by a test on *this* page, the
-way [tune any program](tune-any-program.md) is, and you are entitled to know which
-pages carry that guarantee and which do not.
+The command surface is generated in the [CLI reference](../reference/cli.md).
+CLI integration tests cover import/export, and Optuna-dependent journal and RDB
+loads run when Optuna is installed. This page has no runnable example of its own.
 
 ## Next
 

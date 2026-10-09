@@ -23,6 +23,7 @@
 //! plain JSON number. The `*Repr` types below apply it to every float-bearing
 //! payload; [`StateBlob`] ships as-is because its `serde_json::Value` already
 //! carries non-finite values as strings (its producer encoded them).
+
 use atune_core::attrs::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
@@ -82,10 +83,9 @@ pub(crate) const FINALIZATION_OWNERSHIP_VERSION: u32 = 1;
 /// The largest single frame either side will read, in bytes (64 MiB).
 ///
 /// A frame longer than this is rejected *before* its bytes are accumulated, so
-/// a hostile peer cannot make the reader allocate without bound.
-/// Since wire 3 no read is *sized* by
-/// this number — every unbounded read is paged (see [`PageLimit`]) — so it is
-/// the hard backstop, not the working budget.
+/// a hostile peer cannot make the reader allocate without bound. Since wire 3
+/// no read is *sized* by this number — every unbounded read is paged (see
+/// [`PageLimit`]) — so it is the hard backstop, not the working budget.
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// The encoded-payload accounting budget for one paged response body, in
@@ -1055,7 +1055,7 @@ impl PageLimit {
 /// A `Write` that allocates nothing and only counts.
 ///
 /// Sizing a payload by serializing it into a `Vec` is exactly the bug this
-/// slice exists to remove, so every budget decision below measures through
+/// writer exists to prevent, so every budget decision below measures through
 /// this instead.
 struct CountingWriter {
     bytes: usize,
@@ -1182,7 +1182,7 @@ pub(crate) struct ChunkWork {
 /// only field a chunk splits: `trial.intermediates` holds the window starting
 /// at `from`, and `total` says how many exist. A reader that has not got them
 /// all asks again from where it stopped, so a legal trial is retrievable at
-/// any size — the point of pagination.
+/// any size.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TrialChunkRepr {
     /// The trial, carrying only this window of intermediates.
@@ -4393,7 +4393,7 @@ mod tests {
         assert!(read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().is_none());
     }
 
-    /// an oversized line is rejected without a huge allocation.
+    /// An oversized line is rejected at the cap, without a huge allocation.
     #[test]
     fn an_oversized_frame_is_rejected_at_the_cap() {
         // 40 bytes with no newline, against a 16-byte cap.
@@ -4828,5 +4828,43 @@ mod tests {
             .expect("the v4 server hello remains readable");
         assert_eq!(server.server_incarnation, 0);
         assert!(!server.page_tokens);
+    }
+
+    #[test]
+    fn v5_handshake_matches_the_checked_in_compatibility_fixture() {
+        use super::{
+            AtomicImportCapability, FinalizationOwnershipCapability, LifecycleCapability,
+            OutboxPagesCapability,
+        };
+
+        let client = ClientHello {
+            atune_wire: WIRE_VERSION,
+            lifecycle: Some(LifecycleCapability::CURRENT),
+            outbox_pages: Some(OutboxPagesCapability::CURRENT),
+            atomic_import: Some(AtomicImportCapability::CURRENT),
+            finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+            role: ClientRole::Writer,
+        };
+        let server = ServerHello {
+            atune_wire: WIRE_VERSION,
+            accepted: true,
+            lifecycle: Some(LifecycleCapability::CURRENT),
+            outbox_pages: Some(OutboxPagesCapability::CURRENT),
+            atomic_import: Some(AtomicImportCapability::CURRENT),
+            finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+            error: None,
+            server_incarnation: 1,
+            role: ClientRole::Writer,
+            page_tokens: true,
+        };
+        let actual = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&client).expect("client hello serializes"),
+            serde_json::to_string(&server).expect("server hello serializes")
+        );
+        assert_eq!(
+            actual,
+            include_str!("../../tests/fixtures/remote-handshake-v5.jsonl")
+        );
     }
 }

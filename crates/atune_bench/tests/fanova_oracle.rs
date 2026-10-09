@@ -1,6 +1,6 @@
-//! The fANOVA ranking-agreement oracle (
-//! the in-house **PED-ANOVA** evaluator and the `fanova` crate's
-//! forest-fANOVA must **agree on the ranking** of hyperparameter importance.
+//! The fANOVA ranking-agreement oracle: the in-house **PED-ANOVA**
+//! evaluator and the `fanova` crate's forest-fANOVA must **agree on the
+//! ranking** of hyperparameter importance.
 //!
 //! The two are different estimators — PED-ANOVA is a closed-form Parzen-density
 //! divergence, forest-fANOVA is a random-forest variance decomposition — so
@@ -9,21 +9,22 @@
 //! study whose answer is knowable, both estimators must put the parameter that
 //! actually drives the objective first.
 //!
-//! Each scenario is a fully deterministic, ~200-trial study sampled from a fixed
-//! seed with an additive objective `y = a·p1 + b·p2 + c·p3`, `a ≫ b ≫ c`, so the
-//! true importance ordering is `p1 ≫ p2 ≫ p3`. Following (a quality claim
-//! is a distribution, not a seed — do not over-assert a noisy tail) the
-//! **asserted** claim is the robust one both estimators must satisfy: the
-//! **dominant** parameter ranks first in each, well ahead of the rest, and the
-//! two agree on it. The ordering of the near-zero tail is only printed, because
-//! it genuinely diverges between the estimators — a random forest can reorder
-//! `p2`/`p3` when `c`'s effect is at the noise floor, and PED-ANOVA's
-//! Aitchison–Aitken kernel *understates* a categorical relative to forest-fANOVA
-//! (a perfectly separating categorical can even out-rank the true `p1` under one
-//! estimator and not the other). So the dominant parameter is kept **numeric**;
-//! the second scenario carries a categorical only as a *minor* parameter, to
-//! exercise the choice-index encoding without resting an assertion on the
-//! estimator-dependent magnitude of a categorical.
+//! Each scenario is a fully deterministic, ~200-trial study sampled from a
+//! fixed seed with an additive objective `y = a·p1 + b·p2 + c·p3`, `a ≫ b ≫ c`,
+//! so the true importance ordering is `p1 ≫ p2 ≫ p3`. Following
+//! the bench's rule (a quality claim is a distribution, not a seed
+//! — do not over-assert a noisy tail) the **asserted** claim is the robust one
+//! both estimators must satisfy: the **dominant** parameter ranks first in
+//! each, well ahead of the rest, and the two agree on it. The ordering of the
+//! near-zero tail is only printed, because it genuinely diverges between the
+//! estimators — a random forest can reorder `p2`/`p3` when `c`'s effect is at
+//! the noise floor, and PED-ANOVA's Aitchison–Aitken kernel *understates* a
+//! categorical relative to forest-fANOVA (a perfectly separating categorical
+//! can even out-rank the true `p1` under one estimator and not the other). So
+//! the dominant parameter is kept **numeric**; the second scenario carries a
+//! categorical only as a *minor* parameter, to exercise the choice-index
+//! encoding without resting an assertion on the estimator-dependent magnitude
+//! of a categorical.
 
 #![allow(
     clippy::unwrap_used,
@@ -116,7 +117,7 @@ fn assert_dominant(kind: &str, ranking: &[(String, f64)], expected: &str) {
 ///
 /// Both estimators must rank `x1` first and dominant, and agree on it. The tail
 /// order (`x2`/`x3`, whose effects are near the noise floor) is only printed —
-/// PED-ANOVA measured it here as a near-tie that reorders — a
+/// PED-ANOVA measured it here as a near-tie that reorders, exactly the noisy
 /// tail that must not be asserted.
 #[test]
 fn fanova_and_ped_anova_agree_the_dominant_numeric_ranks_first() {

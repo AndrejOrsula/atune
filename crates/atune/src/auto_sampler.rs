@@ -65,7 +65,7 @@ const GRID_CARDINALITY_CAP: u64 = 256;
 /// Below this many trials a study cannot usefully fit a history model, so a
 /// space-filling [`Qmc`] design is preferred over a starved model or random.
 /// `pub(crate)` so `diagnose`'s `BudgetStarved` reads the same floor rather
-/// than mirroring it.
+/// than mirroring it (every constant lives in one place).
 pub(crate) const MIN_MODEL_TRIALS: u64 = 8;
 
 /// The largest dimension at which a GP is the default continuous choice (its
@@ -131,8 +131,8 @@ pub enum SamplerChoice {
 /// [`Error::Unsupported`] for a multi-objective study with an open
 /// parameter: `Nsga2` is the only front-ranking built-in and it persists a
 /// bound-relative population, so no sampler choice would help — the honest
-/// answer names the capability boundary, not a sampler (the rule 1
-/// exception).
+/// answer names the capability boundary, not a sampler (the policy
+/// exception to rule 1).
 pub fn auto_sampler_choice(
     space: &SpaceSchema,
     budget: &Budget,
@@ -171,7 +171,7 @@ pub fn auto_sampler_choice(
 
     // 3. A small, fully finite space the budget can enumerate: Grid is
     //    optimal — unless the space can grow, in which case its cardinality
-    // changes underneath the enumeration and the arm is skipped.
+    //    changes underneath the enumeration and the arm is skipped.
     if !open
         && let Some(cardinality) = space.cardinality()
         && cardinality <= GRID_CARDINALITY_CAP

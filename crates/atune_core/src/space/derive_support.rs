@@ -7,6 +7,7 @@
 //! facade). All three lower to the *same* [`SpaceSchema`] / [`Distribution`]
 //! engine — this module invents no parallel model, it only names the seam a
 //! typed config plugs into.
+
 use crate::error::Result;
 use crate::space::{Assignment, SpaceSchema};
 

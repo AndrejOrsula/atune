@@ -33,7 +33,7 @@
 //!   distance `r = ‖x − x'‖` in unit space, with a single shared lengthscale `ℓ`
 //!   (isotropic; ARD is a later refinement).
 //! - **Heuristic hyperparameters (v1)** — no marginal-likelihood fitting (that is
-//! ****, and the split is deliberate. The objective is
+//!   the separate MLE path, and the split is deliberate). The objective is
 //!   **standardized** (subtract the mean, divide by the standard deviation) so the
 //!   GP sees zero-mean unit-variance targets; the lengthscale `ℓ` is the **median
 //!   pairwise distance** of the training inputs (the median heuristic, with the
@@ -78,8 +78,8 @@
 //! hidden mutable state, recomputes the whole GP from the [`StudyView`]'s
 //! completed trials on every decision, and [`state`](Sampler::state) returns
 //! `None`. It is therefore **history-dependent** — what it samples depends on
-//! which trials have *completed* — so it does **not** get trial-number determinism
-//! under parallelism (the [determinism
+//! which trials have *completed* — so it does **not** get trial-number-indexed
+//! determinism under parallelism (the [determinism
 //! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)). It gets
 //!
 //! - **single-worker + fixed seed → fully reproducible** (tested), and
@@ -87,7 +87,7 @@
 //!
 //! The only randomness is the acquisition candidate set, and it is seeded from
 //! the trial seed, so a resume reproduces it bit for bit. v1's heuristic
-//! hyperparameters keep even the fit deterministic; the MLE must seed its
+//! hyperparameters keep even the fit deterministic; the MLE fit must seed its
 //! multi-start the same way.
 //!
 //! # Single-objective, and the mixed-space stance
@@ -246,11 +246,12 @@ fn median_pairwise_distance(inputs: &[Vec<f64>]) -> Option<f64> {
 /// Standardizes `targets` to zero mean and unit variance, returning
 /// `(mean, std, standardized)`.
 ///
-/// A degenerate (flat, or non-finite) spread falls back to a `std` of `1.0` so a
-/// flat surface standardizes to zeros rather than dividing by zero. This is the
-/// exact transform [`Gp::fit`] and [`Gp::fit_mle`] share, extracted so the two
+/// A degenerate flat spread falls back to a `std` of `1.0` so a flat surface
+/// standardizes to zeros rather than dividing by zero. Overflowing finite inputs
+/// use a scaled frame when representable, or fail at the fit boundary. This is
+/// the exact transform [`Gp::fit`] and [`Gp::fit_mle`] share, extracted so the two
 /// cannot drift apart.
-fn standardize(targets: &[f64]) -> (f64, f64, Vec<f64>) {
+fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
     let n = targets.len();
     let mean = targets.iter().sum::<f64>() / count_as_f64(n);
     let variance = targets
@@ -268,7 +269,71 @@ fn standardize(targets: &[f64]) -> (f64, f64, Vec<f64>) {
         1.0
     };
     let standardized: Vec<f64> = targets.iter().map(|t| (t - mean) / std).collect();
-    (mean, std, standardized)
+    // Keep the established arithmetic for ordinary inputs, including its exact
+    // rounding. Use a scaled frame only when that path overflows or poisons data.
+    if mean.is_finite()
+        && variance.is_finite()
+        && std.is_finite()
+        && (std * std).is_finite()
+        && standardized.iter().all(|value| value.is_finite())
+    {
+        return Ok((mean, std, standardized));
+    }
+
+    if targets.iter().any(|target| !target.is_finite()) {
+        return Err(Error::Sampler(
+            "gp targets must be finite to standardize".into(),
+        ));
+    }
+    let scale = targets
+        .iter()
+        .map(|target| target.abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok((0.0, 1.0, vec![0.0; n]));
+    }
+
+    let scaled_mean = targets.iter().map(|target| target / scale).sum::<f64>() / count_as_f64(n);
+    let scaled_variance = targets
+        .iter()
+        .map(|target| {
+            let centered = target / scale - scaled_mean;
+            centered * centered
+        })
+        .sum::<f64>()
+        / count_as_f64(n);
+    let scaled_std = scaled_variance.sqrt();
+    let mean = scaled_mean * scale;
+    if !mean.is_finite() || !scaled_std.is_finite() {
+        return Err(Error::Sampler(
+            "gp target mean or spread cannot be represented".into(),
+        ));
+    }
+    if scaled_std == 0.0 || scaled_std * scale <= STD_FLOOR {
+        let standardized: Vec<f64> = targets.iter().map(|target| target - mean).collect();
+        if standardized.iter().all(|value| value.is_finite()) {
+            return Ok((mean, 1.0, standardized));
+        }
+        return Err(Error::Sampler(
+            "gp standardized targets cannot be represented".into(),
+        ));
+    }
+    let std = scaled_std * scale;
+    if !std.is_finite() || !(std * std).is_finite() {
+        return Err(Error::Sampler(
+            "gp target variance cannot be represented".into(),
+        ));
+    }
+    let standardized: Vec<f64> = targets
+        .iter()
+        .map(|target| (target / scale - scaled_mean) / scaled_std)
+        .collect();
+    if standardized.iter().any(|value| !value.is_finite()) {
+        return Err(Error::Sampler(
+            "gp standardized targets cannot be represented".into(),
+        ));
+    }
+    Ok((mean, std, standardized))
 }
 
 /// The median-heuristic lengthscale of `inputs`, with the degenerate case
@@ -322,8 +387,9 @@ impl Gp {
     /// # Errors
     ///
     /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
-    /// length, or its covariance cannot be made positive definite even after the
-    /// jitter escalation.
+    /// length, the targets or their normalization and inverse scaling cannot be
+    /// represented finitely, or its covariance cannot be made positive definite
+    /// even after jitter escalation. Nonfinite posterior weights are refused.
     pub fn fit(inputs: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
         let n = targets.len();
         if n == 0 {
@@ -331,7 +397,7 @@ impl Gp {
                 "gp fit needs at least one observation".into(),
             ));
         }
-        let (mean, std, standardized) = standardize(targets);
+        let (mean, std, standardized) = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(inputs);
         Self::build(
             inputs.to_vec(),
@@ -357,10 +423,10 @@ impl Gp {
     ///
     /// # Errors
     ///
-    /// Never fails where [`Gp::fit`] would succeed: on a degenerate covariance it
-    /// falls back to the heuristic [`Gp::fit`] rather than returning an error,
-    /// and only propagates [`Error::Sampler`] when even that cannot fit (an empty
-    /// or mismatched `inputs`/`targets`).
+    /// Never fails where [`Gp::fit`] would succeed: if the selected model cannot
+    /// be represented finitely or its covariance is degenerate, it falls back
+    /// to the heuristic [`Gp::fit`]. It propagates [`Error::Sampler`] only when
+    /// normalization or that fallback also fails; see [`Gp::fit`].
     pub fn fit_mle(inputs: &[Vec<f64>], targets: &[f64], seed: u64) -> Result<Self> {
         let n = targets.len();
         if n == 0 {
@@ -368,7 +434,7 @@ impl Gp {
                 "gp fit needs at least one observation".into(),
             ));
         }
-        let (mean, std, standardized) = standardize(targets);
+        let (mean, std, standardized) = standardize(targets)?;
         let median = heuristic_lengthscale(inputs);
         let hyper = mle::fit_hyperparameters(inputs, &standardized, median, seed);
         Self::build(
@@ -389,13 +455,14 @@ impl Gp {
     /// the same units.
     ///
     /// This is the "bypass the median heuristic" entry the exact posterior
-    /// golden pins, and the seam fitted hyperparameters plug into.
+    /// golden pins, and the seam the MLE-fitted hyperparameters plug into.
     ///
     /// # Errors
     ///
     /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
-    /// length, or its covariance cannot be made positive definite even after the
-    /// jitter escalation.
+    /// length, the targets or posterior weights are nonfinite, the prior
+    /// variance is not representable, or its covariance cannot be made positive
+    /// definite even after jitter escalation.
     pub fn with_hyperparameters(
         inputs: &[Vec<f64>],
         targets: &[f64],
@@ -433,6 +500,20 @@ impl Gp {
                 "gp inputs and targets disagree in length".into(),
             ));
         }
+        let prior_variance = kernel.signal_variance();
+        if targets.iter().any(|target| !target.is_finite())
+            || !target_mean.is_finite()
+            || !target_std.is_finite()
+            || !(target_std * target_std).is_finite()
+            // The posterior variance is bounded by the kernel's prior variance.
+            // Check that bound in the same multiplication order as `posterior`
+            // so every accepted model can return a finite variance at any query.
+            || !(prior_variance * target_std * target_std).is_finite()
+        {
+            return Err(Error::Sampler(
+                "gp targets or inverse scaling are not finite".into(),
+            ));
+        }
         let dim = inputs.first().map_or(0, Vec::len);
         let mut covariance = vec![0.0; n.saturating_mul(n)];
         for (i, xi) in inputs.iter().enumerate() {
@@ -450,6 +531,9 @@ impl Gp {
             Error::Sampler("gp covariance is not positive definite even after jitter".into())
         })?;
         let alpha = chol.solve(&targets);
+        if alpha.iter().any(|weight| !weight.is_finite()) {
+            return Err(Error::Sampler("gp posterior weights are not finite".into()));
+        }
         Ok(Self {
             inputs,
             targets,
@@ -664,9 +748,9 @@ impl GpEi {
     }
 
     /// Selects the GP hyperparameter source: [`HyperFit::Mle`] (the default —
-    /// marginal-likelihood fitting) or [`HyperFit::MedianHeuristic`] (the
-    /// exact closed-form heuristics, kept for A/B comparison and as the
-    /// fitter's own fallback).
+    /// marginal-likelihood fitting) or [`HyperFit::MedianHeuristic`] (the exact
+    /// closed-form heuristics, kept for A/B comparison and as the fitter's own
+    /// fallback).
     #[must_use]
     pub const fn with_hyperparameter_fit(mut self, hyper_fit: HyperFit) -> Self {
         self.config.hyper_fit = hyper_fit;

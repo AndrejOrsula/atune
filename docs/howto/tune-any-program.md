@@ -9,8 +9,10 @@ the values.
 Nothing here needs a Rust or Python integration, and the program's language does
 not matter. What it does need is the `atune` binary — `cargo install atune_cli`
 builds it, or see [Install](../tutorial/install.md) for working from a clone — and
-a program that follows two conventions: it takes its settings from its command
-line or its environment, and it prints its result on standard output.
+for the spawned route, a program that follows two conventions: it takes its
+settings from its command line or its environment, and it prints its result on
+standard output. The ask/tell route instead has your script call `atune ask` and
+`atune tell`.
 
 ## Safety and data handling
 

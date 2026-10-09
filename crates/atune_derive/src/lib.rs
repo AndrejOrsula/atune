@@ -46,7 +46,7 @@
 //!   `#[space(choices = [Enum::A, Enum::B])]`. `encode` finds a value's index
 //!   with `==`, so a choice field's type must be `PartialEq`. Automatic
 //!   enumeration of a bare enum field's variants (the companion
-//!   `#[derive(Categorical)]`) is a later slice.
+//!   `#[derive(Categorical)]`) is not implemented.
 //! - **`fixed`** is a field that is present on the decoded value but **not
 //!   tuned**: it is excluded from the schema and never appears in an encoded
 //!   point. On `decode` a bare `#[space(fixed)]` takes the field from the
@@ -90,7 +90,7 @@
 //! [`Space::schema`]: https://docs.rs/atune/latest/atune/trait.Space.html#tymethod.schema
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
@@ -304,7 +304,7 @@ enum PlanKind {
     },
     /// A field excluded from the schema.
     Fixed(FixedSource),
-    /// A float field declared by centre and spread: the
+    /// A float field declared by centre and spread (`around`): the
     /// seed distribution is *computed* by [`Open::around`] at schema time,
     /// so the derive stores the ingredients rather than bounds.
     Around { is_f32: bool },
@@ -326,7 +326,7 @@ struct AroundPlan {
     spread: SpreadPlan,
 }
 
-/// Exactly one of `times = …` / `plus = …`.
+/// Exactly one of `times = …` / `plus = …` (multiplicative or additive spread).
 enum SpreadPlan {
     Times(Expr),
     Plus(Expr),
@@ -678,8 +678,41 @@ fn cat_encode_index(ident: &syn::Ident, values: &[Expr]) -> TokenStream2 {
     reason = "tests may panic on an invalid expansion"
 )]
 mod tests {
-    use super::expand;
+    use super::{expand, label_of};
     use syn::parse_quote;
+
+    #[test]
+    fn choice_labels_preserve_literal_whitespace_and_normalize_non_literals() {
+        let spaced: syn::Expr = parse_quote! { "a b" };
+        let tabbed: syn::Expr = parse_quote! { r"a	b" };
+        let compact: syn::Expr = parse_quote! { "ab" };
+
+        let spaced_label = label_of(&spaced);
+        let tabbed_label = label_of(&tabbed);
+        let compact_label = label_of(&compact);
+        assert_eq!(spaced_label, "\"a b\"");
+        assert_ne!(spaced_label, compact_label);
+        assert_ne!(tabbed_label, compact_label);
+
+        let integer: syn::Expr = parse_quote! { 64 };
+        let path: syn::Expr = parse_quote! { Optimizer :: Adam };
+        assert_eq!(label_of(&integer), "64");
+        assert_eq!(label_of(&path), "Optimizer::Adam");
+    }
+
+    #[test]
+    fn tab_characters_inside_literal_tokens_are_preserved() {
+        let tabbed_source = format!(r#"r"a{}b""#, '\t');
+        let tabbed: syn::Expr = syn::parse_str(&tabbed_source).unwrap();
+        let compact: syn::Expr = parse_quote! { r"ab" };
+        let tabbed_label = label_of(&tabbed);
+
+        assert!(
+            tabbed_label.contains('\t'),
+            "tab literal lost its tab: {tabbed_label:?}"
+        );
+        assert_ne!(tabbed_label, label_of(&compact));
+    }
 
     #[test]
     fn f32_decode_rejects_nonfinite_narrowing() {
@@ -828,11 +861,11 @@ mod tests {
         }
     }
 
-    /// the rejected combinations, each with a spanned `compile_error!` —
-    /// the four the draft named and the four an implementer would not think
+    /// The rejected openness combinations, each with a spanned
+    /// `compile_error!` — including the ones an implementer would not think
     /// to add, plus the `around` family's own arity rules. The one *legal*
-    /// combination the table warns against over-restricting (`open` with
-    /// `step`) is asserted at the end.
+    /// combination that is easy to over-restrict (`open` with `step`) is
+    /// asserted at the end.
     #[test]
     fn the_open_family_rejections_each_name_their_reason() {
         let cases: [(syn::DeriveInput, &str); 10] = [
@@ -885,7 +918,7 @@ mod tests {
             );
         }
 
-        // Legal: an open *stepped* range — handles stepped growth, so
+        // Legal: an open *stepped* range — growth handles stepped supports, so
         // the derive must not over-restrict it by symmetry with `around`.
         let stepped_open: syn::DeriveInput = parse_quote! {
             struct C {
@@ -1043,8 +1076,8 @@ impl RawSpace {
 /// Extracts the bounds of a `limit = ...` attribute — **deliberately not**
 /// [`range_bounds`]: a limit is meaningfully half-bounded (`limit = ..=1.0`
 /// caps one side), which `range_bounds` refuses by design, so the obvious
-/// reuse would reject the flagship spelling. Inclusive limits only:
-/// a ceiling that cannot be reached is not what anyone means by a limit
+/// reuse would reject the flagship spelling. Inclusive limits only: a
+/// ceiling that cannot be reached is not what anyone means by a limit.
 fn limit_bounds(range: &ExprRange) -> syn::Result<(Option<Expr>, Option<Expr>)> {
     // An upper bound must be attainable, so it is spelled `..=high` — but a
     // lower-only limit has no end to be inclusive *of*, and its only Rust
@@ -1085,7 +1118,7 @@ fn range_bounds(range: &ExprRange) -> syn::Result<(Expr, Expr)> {
 }
 
 /// Resolves a field's growth declaration, consuming the openness keys out of
-/// `raw` — the eight rejected combinations, at compile time with a span.
+/// `raw` — every rejected combination fails at compile time with a span.
 fn resolve_openness(
     ident: &syn::Ident,
     _ty: &Type,
@@ -1123,7 +1156,7 @@ fn resolve_openness(
         }));
     }
 
-    // The `around` family.
+    // The `around` family: no `range`, `log`, or `step`, and exactly one spread.
     let Some(center) = around else {
         return Ok(None);
     };
@@ -1171,7 +1204,7 @@ fn resolve_openness(
     }))
 }
 
-/// the side rule at compile time: a limit on a side `sides` never lets
+/// The limit-side rule at compile time: a limit on a side `sides` never lets
 /// move is refused with a span rather than at the first run.
 fn reject_limit_on_a_closed_side(
     ident: &syn::Ident,
@@ -1302,9 +1335,34 @@ fn resolve_kind(ident: &syn::Ident, ty: &Type, raw: RawSpace) -> syn::Result<Pla
 }
 
 /// The label stored in the schema for a categorical choice: its source text
-/// with insignificant whitespace removed (`64`, `Optimizer::Adam`).
+/// with insignificant whitespace removed outside literal tokens
+/// (`64`, `Optimizer::Adam`).
 fn label_of(expr: &Expr) -> String {
-    quote!(#expr).to_string().split_whitespace().collect()
+    fn compact(stream: TokenStream2) -> String {
+        let mut label = String::new();
+        for token in stream {
+            match token {
+                TokenTree::Group(group) => {
+                    if let Some((open, close)) = match group.delimiter() {
+                        Delimiter::Parenthesis => Some(('(', ')')),
+                        Delimiter::Brace => Some(('{', '}')),
+                        Delimiter::Bracket => Some(('[', ']')),
+                        Delimiter::None => None,
+                    } {
+                        label.push(open);
+                        label.push_str(&compact(group.stream()));
+                        label.push(close);
+                    } else {
+                        label.push_str(&compact(group.stream()));
+                    }
+                }
+                token => label.push_str(&token.to_string()),
+            }
+        }
+        label
+    }
+
+    compact(quote!(#expr))
 }
 
 /// A field type coarsely classified by the distribution it maps to.

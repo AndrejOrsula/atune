@@ -1,8 +1,8 @@
 # Serve the browser build locally with `trunk serve` from this crate directory
 # (install once with `cargo install --locked trunk` and
-# `rustup target add wasm32-unknown-unknown`). Trunk compiles the `cdylib` for
-# `wasm32-unknown-unknown`, runs `wasm-bindgen`, and hosts `index.html`, whose
-# `#egui_canvas` the library's `start` mounts the eframe app onto.
+# `rustup target add wasm32-unknown-unknown`). Trunk compiles the
+# `atune_gui_gallery` binary for `wasm32-unknown-unknown`, runs `wasm-bindgen`,
+# and hosts `index.html`, whose `#egui_canvas` that binary mounts the viewer onto.
 [build]
 target = "index.html"
 

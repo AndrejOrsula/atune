@@ -19,7 +19,7 @@
 //!
 //! # Multi-objective is not a bolt-on
 //!
-//! The seams support this: a trial's
+//! The seams were built for this from the start: a trial's
 //! [`values`](crate::trial::FrozenTrial::values) is a `Vec<f64>`,
 //! [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report) takes a
 //! **values slice** so pruning is multi-objective-aware, and

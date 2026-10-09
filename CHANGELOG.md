@@ -9,14 +9,6 @@ before 1.0 means that a **minor** bump may break any API.
 
 ## \[Unreleased\]
 
-Nothing has been published. No version of atune exists on crates.io or PyPI, so
-there is no released line to compare against and no upgrade note to write. The
-entries below describe what a first release would contain; the commit history is
-the finer-grained record until then.
-
-All crates in the workspace share one version and are released together, in the
-order `atune_core` → `atune_derive` → `atune` → `atune_cli`.
-
 ### Added
 
 - **The study model.** Studies, trials and the ask/tell loop, with budgets,
@@ -39,13 +31,17 @@ order `atune_core` → `atune_derive` → `atune` → `atune_cli`.
   when asked to.
 - **Schedulers** that pause, resume and fork rather than only prune: median,
   ASHA, Hyperband, Wilcoxon and a patience decorator, plus population-based
-  training, PB2 and a freeze-thaw scheduler.
+  training, PB2 and a freeze-thaw scheduler. PBT and PB2 also take a whole
+  synchronized population in one batched report and decide every member from
+  one snapshot; a malformed batch is refused before any member is decided.
 - **The multi-seed protocol**: several tune seeds per trial with paired common
   random numbers, per-seed results retained, a choice of aggregate including the
   interquartile mean, a disjoint test-seed set, and a final re-evaluation stage
   that reports the tune-versus-test gap.
 - **An in-loop tuner** that adapts hyperparameters between updates of a single
-  training run, cheap enough for a real-time loop.
+  training run, cheap enough for a real-time loop. Each round's callback gets
+  its own seeded random stream, derived from the tuner's persisted seed and the
+  round number.
 - **Storage**: in-memory, an append-only journal (format version 5, with a
   documented compatibility rule and a committed golden), SQLite, and a storage
   server that remote workers share over TCP. A conformance suite that any
@@ -53,7 +49,8 @@ order `atune_core` → `atune_derive` → `atune` → `atune_cli`.
 - **Optuna interoperability**: journal import and export, and an RDB export, so
   an existing Optuna dashboard keeps working.
 - **A command-line tool** (`atune`) with twelve subcommands, which tunes any
-  program that reads its settings from its environment and prints a number.
+  program that takes its settings as arguments or environment variables and
+  prints a number.
 - **A study doctor** (`atune doctor`, behind the `diagnose` feature as a
   library): findings that likely cost you budget — crowded bounds, scale
   mismatches, inert parameters, a stopped open-space side and which brake
@@ -62,11 +59,24 @@ order `atune_core` → `atune_derive` → `atune` → `atune_cli`.
   wheels with a type stub.
 - **A study viewer** (`atune_gui`), native and in the browser, with per-seed band
   curves and a population-based-training lineage tree among its views.
+- **A live browser demo** (`atune_showcase`) on the documentation site: seeded
+  runs of every sampler under every scheduler, on the Rastrigin, Ackley,
+  Rosenbrock and Himmelblau functions, one trial at a time, with the sampled
+  points, the best-so-far curve (the Pareto front for the cost-aware sampler),
+  and every trial and its outcome — complete, pruned, forked, paused or
+  resumed — listed.
 - **Determinism as a tested contract**: identical results across thread counts,
   and identical results across the Rust and Python surfaces, compared as raw
   `f64` bits by a cross-language parity gate.
 - **Hyperparameter importance** (PED-ANOVA), closed-form and deterministic.
 - **A documentation site** whose reference pages are generated from the code and
-  whose every code block is a real file that CI runs.
+  whose every program listing is a real file that CI runs.
+- **A spacedeck executor** (`SpacedeckExecutor`) that runs each trial's program
+  on a host spacedeck places, with the same parameter handshake, prune exit and
+  objective parsing as a local subprocess.
+- **Versioned contracts for sibling projects**: a pinned subset of the facade
+  that Oniro builds on, and fixtures for the in-loop tuner's random stream, the
+  population report and the remote-storage handshake, each regenerated and
+  compared by a test.
 
 <!-- --8<-- [end:body] -->

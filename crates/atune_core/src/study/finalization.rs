@@ -7,7 +7,11 @@
 //! operation and never while invoking a seam.
 
 use crate::error::{Error, Result};
-use crate::storage::{FinalizationToken, Storage};
+use crate::id::StudyId;
+use crate::storage::{
+    FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, Storage,
+    TrialLifecycleStorage,
+};
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -20,7 +24,81 @@ use std::sync::mpsc::{self, SyncSender};
 #[cfg(feature = "system")]
 use std::thread::JoinHandle;
 #[cfg(feature = "system")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "system")]
+#[cfg(not(test))]
+const RECOVERY_FINALIZATION_GRACE: Duration = Duration::from_secs(3);
+#[cfg(all(feature = "system", test))]
+const RECOVERY_FINALIZATION_GRACE: Duration = Duration::from_millis(30);
+
+#[cfg(feature = "system")]
+#[cfg(not(test))]
+const RECOVERY_FINALIZATION_POLL: Duration = Duration::from_millis(100);
+#[cfg(all(feature = "system", test))]
+const RECOVERY_FINALIZATION_POLL: Duration = Duration::from_millis(1);
+
+/// Acquires the durable claim for recovery after locally proving that any
+/// existing held observation stayed unchanged for the recovery grace period.
+///
+/// Ordinary finalization intentionally uses an immediate acquire. Recovery
+/// alone is permitted to establish stale-owner proof. Every acquisition below
+/// is a single exact-observation compare-and-acquire; an ambiguous backend
+/// response is returned without retry.
+pub(super) fn acquire_finalization_for_recovery(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+) -> Result<FinalizationToken> {
+    let observed = lifecycle.observe_finalization(study)?;
+    if !observed.held() {
+        return acquire_for_observation(lifecycle, study, observed);
+    }
+
+    #[cfg(not(feature = "system"))]
+    {
+        let _ = (lifecycle, study, observed);
+        Err(Error::Backpressure(
+            "study finalization is held; automatic recovery reclaim requires the system feature"
+                .into(),
+        ))
+    }
+
+    #[cfg(feature = "system")]
+    {
+        let started = Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= RECOVERY_FINALIZATION_GRACE {
+                return acquire_for_observation(lifecycle, study, observed);
+            }
+            std::thread::sleep(
+                RECOVERY_FINALIZATION_POLL.min(RECOVERY_FINALIZATION_GRACE.saturating_sub(elapsed)),
+            );
+            let current = lifecycle.observe_finalization(study)?;
+            if current != observed {
+                if current.held() {
+                    return Err(Error::Backpressure(
+                        "study finalization ownership changed during recovery grace".into(),
+                    ));
+                }
+                return acquire_for_observation(lifecycle, study, current);
+            }
+            if started.elapsed() >= RECOVERY_FINALIZATION_GRACE {
+                return acquire_for_observation(lifecycle, study, observed);
+            }
+        }
+    }
+}
+
+fn acquire_for_observation(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    observed: FinalizationObservation,
+) -> Result<FinalizationToken> {
+    lifecycle.acquire_finalization(
+        FinalizationAcquireRequest::new(study).with_stale_observation(observed),
+    )
+}
 
 #[cfg(feature = "system")]
 #[cfg(not(test))]
@@ -631,11 +709,296 @@ impl Drop for FinalizationLease<'_> {
     reason = "coordinator tests use infallible setup"
 )]
 mod tests {
-    use super::FinalizationRuntime;
+    use super::{FinalizationRuntime, acquire_finalization_for_recovery};
     use crate::error::Error;
+    use crate::id::{StudyId, TrialId};
+    use crate::storage::{
+        AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest,
+        FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, LeaseObservation,
+        ReservationOutcome, ReserveAndCreateRequest, TerminalRequest, TrialLifecycleStorage,
+        TrialOwnerToken,
+    };
+    #[cfg(feature = "system")]
+    use crate::storage::{MemStorage, Storage};
+    #[cfg(feature = "system")]
+    use crate::study::StudyConfig;
+    use std::collections::VecDeque;
     use std::sync::Arc;
+    use std::sync::Mutex;
+    #[cfg(feature = "system")]
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
+
+    struct RecoveryProbe {
+        study: StudyId,
+        observations: Mutex<VecDeque<FinalizationObservation>>,
+        last: Mutex<FinalizationObservation>,
+        acquisitions: Mutex<Vec<FinalizationAcquireRequest>>,
+        acquisition_error: bool,
+    }
+
+    impl RecoveryProbe {
+        fn new(
+            study: StudyId,
+            observations: impl IntoIterator<Item = FinalizationObservation>,
+            acquisition_error: bool,
+        ) -> Self {
+            let observations = observations.into_iter().collect::<VecDeque<_>>();
+            let last = observations
+                .front()
+                .copied()
+                .unwrap_or(FinalizationObservation::new(study, 0, 0, false));
+            Self {
+                study,
+                observations: Mutex::new(observations),
+                last: Mutex::new(last),
+                acquisitions: Mutex::new(Vec::new()),
+                acquisition_error,
+            }
+        }
+    }
+
+    impl TrialLifecycleStorage for RecoveryProbe {
+        fn reserve_and_create_if_budget(
+            &self,
+            _request: ReserveAndCreateRequest,
+        ) -> crate::error::Result<ReservationOutcome> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn abandon(&self, _request: AbandonRequest) -> crate::error::Result<bool> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn observe(&self, _trial: TrialId) -> crate::error::Result<LeaseObservation> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn observe_finalization(
+            &self,
+            study: StudyId,
+        ) -> crate::error::Result<FinalizationObservation> {
+            assert_eq!(study, self.study);
+            let mut observations = self.observations.lock().unwrap();
+            if let Some(observed) = observations.pop_front() {
+                *self.last.lock().unwrap() = observed;
+                Ok(observed)
+            } else {
+                Ok(*self.last.lock().unwrap())
+            }
+        }
+
+        fn acquire_finalization(
+            &self,
+            request: FinalizationAcquireRequest,
+        ) -> crate::error::Result<FinalizationToken> {
+            self.acquisitions.lock().unwrap().push(request);
+            if self.acquisition_error {
+                return Err(Error::Storage("ambiguous acquire response".into()));
+            }
+            let fence = request
+                .stale_observation()
+                .map_or(1, |observed| observed.fence().saturating_add(1));
+            Ok(FinalizationToken::new(request.study, fence))
+        }
+
+        fn claim(&self, _request: ClaimRequest) -> crate::error::Result<TrialOwnerToken> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn renew(
+            &self,
+            _request: crate::storage::RenewRequest,
+        ) -> crate::error::Result<LeaseObservation> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn fail_stale(&self, _request: FailStaleRequest) -> crate::error::Result<bool> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn fenced_mutate(&self, _request: FencedMutationRequest) -> crate::error::Result<()> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+
+        fn terminal(&self, _request: TerminalRequest) -> crate::error::Result<()> {
+            Err(Error::Unsupported("unused recovery probe operation".into()))
+        }
+    }
+
+    #[cfg(feature = "system")]
+    struct RenewBeforeAcquire {
+        storage: MemStorage,
+        owner: FinalizationToken,
+        acquire_calls: AtomicUsize,
+    }
+
+    #[cfg(feature = "system")]
+    impl TrialLifecycleStorage for RenewBeforeAcquire {
+        fn reserve_and_create_if_budget(
+            &self,
+            request: ReserveAndCreateRequest,
+        ) -> crate::error::Result<ReservationOutcome> {
+            self.storage.reserve_and_create_if_budget(request)
+        }
+
+        fn abandon(&self, request: AbandonRequest) -> crate::error::Result<bool> {
+            self.storage.abandon(request)
+        }
+
+        fn observe(&self, trial: TrialId) -> crate::error::Result<LeaseObservation> {
+            self.storage.observe(trial)
+        }
+
+        fn observe_finalization(
+            &self,
+            study: StudyId,
+        ) -> crate::error::Result<FinalizationObservation> {
+            self.storage.observe_finalization(study)
+        }
+
+        fn acquire_finalization(
+            &self,
+            request: FinalizationAcquireRequest,
+        ) -> crate::error::Result<FinalizationToken> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            self.storage.renew_finalization(self.owner)?;
+            self.storage.acquire_finalization(request)
+        }
+
+        fn claim(&self, request: ClaimRequest) -> crate::error::Result<TrialOwnerToken> {
+            self.storage.claim(request)
+        }
+
+        fn renew(
+            &self,
+            request: crate::storage::RenewRequest,
+        ) -> crate::error::Result<LeaseObservation> {
+            self.storage.renew(request)
+        }
+
+        fn fail_stale(&self, request: FailStaleRequest) -> crate::error::Result<bool> {
+            self.storage.fail_stale(request)
+        }
+
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> crate::error::Result<()> {
+            self.storage.fenced_mutate(request)
+        }
+
+        fn terminal(&self, request: TerminalRequest) -> crate::error::Result<()> {
+            self.storage.terminal(request)
+        }
+    }
+
+    fn held(study: StudyId, fence: u64, heartbeat_seq: u64) -> FinalizationObservation {
+        FinalizationObservation::new(study, fence, heartbeat_seq, true)
+    }
+
+    fn vacant(study: StudyId, fence: u64, heartbeat_seq: u64) -> FinalizationObservation {
+        FinalizationObservation::new(study, fence, heartbeat_seq, false)
+    }
+
+    #[test]
+    fn recovery_vacancy_uses_one_exact_observation_acquisition() {
+        let study = StudyId::new(91);
+        let observed = vacant(study, 4, 9);
+        let probe = RecoveryProbe::new(study, [observed], false);
+        assert!(acquire_finalization_for_recovery(&probe, study).is_ok());
+        assert_eq!(
+            *probe.acquisitions.lock().unwrap(),
+            [FinalizationAcquireRequest::new(study).with_stale_observation(observed)]
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn recovery_acquires_the_original_held_observation_after_unchanged_grace() {
+        let study = StudyId::new(92);
+        let observed = held(study, 3, 7);
+        let probe = RecoveryProbe::new(study, [observed], false);
+        let started = std::time::Instant::now();
+        assert!(acquire_finalization_for_recovery(&probe, study).is_ok());
+        assert!(started.elapsed() >= super::RECOVERY_FINALIZATION_GRACE);
+        assert_eq!(
+            *probe.acquisitions.lock().unwrap(),
+            [FinalizationAcquireRequest::new(study).with_stale_observation(observed)]
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn recovery_rejects_changed_held_observation_without_restarting_grace() {
+        let study = StudyId::new(93);
+        let initial = held(study, 3, 7);
+        let renewed = held(study, 3, 8);
+        let probe = RecoveryProbe::new(study, [initial, renewed], false);
+        assert!(matches!(
+            acquire_finalization_for_recovery(&probe, study),
+            Err(Error::Backpressure(_))
+        ));
+        assert!(probe.acquisitions.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn recovery_acquires_a_changed_vacant_observation_once() {
+        let study = StudyId::new(94);
+        let initial = held(study, 3, 7);
+        let released = vacant(study, 3, 8);
+        let probe = RecoveryProbe::new(study, [initial, released], false);
+        assert!(acquire_finalization_for_recovery(&probe, study).is_ok());
+        assert_eq!(
+            *probe.acquisitions.lock().unwrap(),
+            [FinalizationAcquireRequest::new(study).with_stale_observation(released)]
+        );
+    }
+
+    #[test]
+    fn recovery_never_retries_an_ambiguous_acquisition() {
+        let study = StudyId::new(95);
+        let observed = vacant(study, 0, 0);
+        let probe = RecoveryProbe::new(study, [observed], true);
+        assert!(matches!(
+            acquire_finalization_for_recovery(&probe, study),
+            Err(Error::Storage(message)) if message == "ambiguous acquire response"
+        ));
+        assert_eq!(probe.acquisitions.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn renewal_at_atomic_acquire_race_returns_lease_lost_without_retry() {
+        let storage = MemStorage::new();
+        let study = storage
+            .create_study(StudyConfig::new("recovery-acquire-race"))
+            .unwrap();
+        let owner = storage
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .unwrap();
+        let racing = RenewBeforeAcquire {
+            storage,
+            owner,
+            acquire_calls: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            acquire_finalization_for_recovery(&racing, study),
+            Err(Error::LeaseLost)
+        ));
+        assert_eq!(racing.acquire_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(not(feature = "system"))]
+    #[test]
+    fn recovery_fails_closed_for_held_claim_without_system_clock() {
+        let study = StudyId::new(96);
+        let probe = RecoveryProbe::new(study, [held(study, 2, 4)], false);
+        assert!(matches!(
+            acquire_finalization_for_recovery(&probe, study),
+            Err(Error::Backpressure(_))
+        ));
+        assert!(probe.acquisitions.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn finalization_excludes_new_seam_calls_without_waiting() {

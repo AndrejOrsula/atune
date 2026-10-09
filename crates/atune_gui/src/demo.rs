@@ -352,7 +352,7 @@ fn growth_demo() -> StudyData {
     }
     let findings = crate::findings::finding_lines(&view);
     StudyData {
-        name: "demo · open range (grown 10 → 80)".to_owned(),
+        name: "demo · open range (grown 10 to 80)".to_owned(),
         source: "bundled demo data".to_owned(),
         consistency: SnapshotConsistency::Atomic,
         pending_finalizations: Vec::new(),
@@ -414,6 +414,7 @@ mod tests {
         // The open-range study: recorded upper bounds actually widen, so the
         // bounds-over-time view has something true to draw.
         let grown = &studies[2];
+        assert_eq!(grown.name, "demo · open range (grown 10 to 80)");
         let highs: Vec<f64> = grown
             .view
             .completed()

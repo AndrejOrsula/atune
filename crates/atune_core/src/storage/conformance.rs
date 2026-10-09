@@ -1,8 +1,8 @@
 //! The shared [`Storage`] conformance suite — *"write your own backend"*.
 //!
 //! Every storage backend in the ecosystem — the in-memory reference
-//! ([`MemStorage`](super::MemStorage), the journal sqlite remote
-//! and anything you write out of tree — must uphold the same invariants
+//! ([`MemStorage`](super::MemStorage)), the journal, sqlite, remote, and
+//! anything you write out of tree — must uphold the same invariants
 //! ([writing your own backend](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
 //! Those invariants are subtle, mostly
 //! concurrent, and easy to *almost* get right, so they are not re-tested per
@@ -756,7 +756,7 @@ pub fn check_contiguous_trial_numbers(new_storage: &dyn Fn() -> Box<dyn Storage>
 
 /// `create_trial` **honours** its [`TrialTemplate`] instead of discarding it.
 ///
-/// Enqueued trials (a user's fixed configuration) and forks (the PBT lineage
+/// Enqueued trials (a user's fixed configuration) and forks (PBT's lineage)
 /// both arrive as a template, and a backend that quietly dropped one would
 /// evaluate a different configuration than the caller asked for — silently,
 /// and only for the callers that use the feature. So: every fixed parameter
@@ -3444,7 +3444,7 @@ pub fn check_absurd_inputs_do_not_panic(new_storage: &dyn Fn() -> Box<dyn Storag
     let _ = storage.create_study(StudyConfig::new(long.clone()));
 
     // A template with nothing in it, and one with a parent that will never be
-    // resolvable by anything.
+    // resolvable.
     let trial = expect_ok(
         CHECK,
         "an empty template must be accepted",

@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
 use atune_facade::atune_core::telemetry::{OperationId, Outcome as TelemetryOutcome};
@@ -303,27 +303,72 @@ pub(crate) fn active_run_error() -> PyErr {
 
 /// A parked, owning ask/tell context.
 ///
-/// The `ctx` field is declared before `finalizer`: Rust drops fields in
-/// declaration order, so the borrowed context is destroyed before the `Arc`
-/// that keeps its core study alive. The context is lifetime-erased only after
-/// that owning relationship has been installed.
+/// The `slot` field is declared before `finalizer`: when it still contains a
+/// context, Rust drops that borrowed context before the `Arc` that keeps its
+/// core study alive. The context is lifetime-erased only after that owning
+/// relationship has been installed.
 #[derive(Debug)]
 pub(crate) struct ParkedTrial {
-    ctx: Mutex<Option<Box<TrialCtx<'static>>>>,
+    slot: Mutex<ParkedSlot>,
     finalizer: Arc<OwnerFinalizer>,
     token: TrialOwnerToken,
     owner_thread: ThreadId,
-    active: AtomicBool,
-    /// Set while [`ParkedTrial::with_ctx`] holds the context.
-    ///
-    /// Same re-entrancy as [`BorrowedCtx::entered`], different failure: the
-    /// `Mutex` below already makes a second `&mut` impossible, so this path was
-    /// never *unsound* — it would simply deadlock, because `std`'s mutex is not
-    /// reentrant and the owner thread would wait on a lock only it can release.
-    /// A hang inside a garbage collection is a bug report with nothing in it, so
-    /// the flag is checked first and the caller gets the same named error the
-    /// borrowed path gives.
-    entered: AtomicBool,
+}
+
+/// State of a parked context while no operation owns its mutable borrow.
+#[derive(Debug)]
+enum ParkedSlot {
+    Present(Box<TrialCtx<'static>>),
+    Entered { pending: Option<CleanupIntent> },
+    Closed,
+}
+
+/// The first close or retirement requested while an operation is entered.
+#[derive(Clone, Copy, Debug)]
+enum CleanupIntent {
+    Close,
+    Retire,
+}
+
+/// Owns the context for one operation and drains deferred cleanup on every exit.
+struct ParkedFrame<'a> {
+    owner: &'a ParkedTrial,
+    ctx: Option<Box<TrialCtx<'static>>>,
+}
+
+impl Drop for ParkedFrame<'_> {
+    fn drop(&mut self) {
+        let (ctx, intent) = {
+            let mut slot = self
+                .owner
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ParkedSlot::Entered { pending } = &mut *slot else {
+                // Only this frame can replace Entered, and it does so once.
+                return;
+            };
+            let intent = pending.take();
+            if intent.is_some() {
+                *slot = ParkedSlot::Closed;
+                (self.ctx.take(), intent)
+            } else {
+                let Some(ctx) = self.ctx.take() else {
+                    *slot = ParkedSlot::Closed;
+                    return;
+                };
+                *slot = ParkedSlot::Present(ctx);
+                (None, None)
+            }
+        };
+
+        if let Some(ctx) = ctx {
+            if matches!(intent, Some(CleanupIntent::Close)) {
+                self.owner.finalizer.finalize(self.owner.token);
+            }
+            drop(ctx);
+        }
+    }
 }
 
 impl ParkedTrial {
@@ -335,12 +380,10 @@ impl ParkedTrial {
         let token = ctx.handoff_token()?;
         let ctx = Box::new(erase_ctx_lifetime(ctx));
         Ok(Arc::new(Self {
-            ctx: Mutex::new(Some(ctx)),
+            slot: Mutex::new(ParkedSlot::Present(ctx)),
             finalizer: Arc::new(OwnerFinalizer { study }),
             token,
             owner_thread: thread::current().id(),
-            active: AtomicBool::new(true),
-            entered: AtomicBool::new(false),
         }))
     }
 
@@ -349,13 +392,47 @@ impl ParkedTrial {
         &self,
         f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>,
     ) -> PyResult<R> {
-        self.ensure_active_on_owner()?;
-        // Before the lock, not after: taking it re-entrantly is the deadlock
-        // this replaces with a message. See the field's documentation.
-        let _entered = EntryGuard::claim(&self.entered).ok_or_else(reentrant_trial)?;
-        let mut guard = self.lock_ctx();
-        let ctx = guard.as_deref_mut().ok_or_else(expired_trial)?;
-        f(ctx)
+        if thread::current().id() != self.owner_thread {
+            return Err(wrong_thread("Trial"));
+        }
+        let entered = {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *slot, ParkedSlot::Closed) {
+                ParkedSlot::Present(ctx) => {
+                    *slot = ParkedSlot::Entered { pending: None };
+                    Ok(ctx)
+                }
+                entered @ ParkedSlot::Entered { pending: None } => {
+                    *slot = entered;
+                    Err(true)
+                }
+                entered @ ParkedSlot::Entered { pending: Some(_) } => {
+                    *slot = entered;
+                    Err(false)
+                }
+                ParkedSlot::Closed => Err(false),
+            }
+        };
+        let ctx = entered.map_err(|is_reentrant| {
+            if is_reentrant {
+                reentrant_trial()
+            } else {
+                expired_trial()
+            }
+        })?;
+        let mut frame = ParkedFrame {
+            owner: self,
+            ctx: Some(ctx),
+        };
+        let result = match frame.ctx.as_deref_mut() {
+            Some(ctx) => f(ctx),
+            None => Err(expired_trial()),
+        };
+        drop(frame);
+        result
     }
 
     /// Reads the durable attrs for the still-live trial represented by this
@@ -369,22 +446,53 @@ impl ParkedTrial {
 
     /// Whether this owner is the exact operation represented by `trial`.
     pub(crate) fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+        let slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            &*slot,
+            ParkedSlot::Present(_) | ParkedSlot::Entered { pending: None }
+        )
     }
 
     /// Marks a successful tell as retired and releases the parked context.
     pub(crate) fn retire(&self) {
-        if self.active.swap(false, Ordering::SeqCst) {
-            drop(self.take_ctx());
-        }
+        self.request_cleanup(CleanupIntent::Retire);
     }
 
     /// Terminalizes an abandoned ask/tell operation through the core's
     /// thread-safe owner-token path, then releases its borrowed context.
     pub(crate) fn close(&self) {
-        if self.active.swap(false, Ordering::SeqCst) {
-            self.finalizer.finalize(self.token);
-            drop(self.take_ctx());
+        self.request_cleanup(CleanupIntent::Close);
+    }
+
+    fn request_cleanup(&self, intent: CleanupIntent) {
+        let ctx = {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *slot, ParkedSlot::Closed) {
+                ParkedSlot::Present(ctx) => Some(ctx),
+                ParkedSlot::Entered { pending: None } => {
+                    *slot = ParkedSlot::Entered {
+                        pending: Some(intent),
+                    };
+                    None
+                }
+                entered @ ParkedSlot::Entered { pending: Some(_) } => {
+                    *slot = entered;
+                    None
+                }
+                ParkedSlot::Closed => None,
+            }
+        };
+        if let Some(ctx) = ctx {
+            if matches!(intent, CleanupIntent::Close) {
+                self.finalizer.finalize(self.token);
+            }
+            drop(ctx);
         }
     }
 
@@ -396,19 +504,6 @@ impl ParkedTrial {
             return Err(expired_trial());
         }
         Ok(())
-    }
-
-    fn lock_ctx(&self) -> MutexGuard<'_, Option<Box<TrialCtx<'static>>>> {
-        self.ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn take_ctx(&self) -> Option<Box<TrialCtx<'static>>> {
-        self.ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
     }
 }
 
@@ -642,6 +737,8 @@ mod tests {
     //! makes it safe to send there. Both are pinned here so that changing
     //! either is a visible, deliberate edit rather than a silent break.
 
+    const PARKED_CLOSE_CHILD_MODE: &str = "ATUNE_PY_PARKED_CLOSE_CHILD";
+
     use super::{CLEANUP_TARGET, ParkedTrial, wrong_thread};
     use atune_facade::atune_core::telemetry::OperationId;
     use atune_facade::atune_core::trial::{TrialDelta, TrialRecord, TrialTemplate};
@@ -753,7 +850,7 @@ mod tests {
     /// [`MemStorage`], breakable on the finalization path only.
     ///
     /// `atune_py` had no way to simulate a failing backend before this, and the
-    /// failure under test — a backend that dies *during* finalization —
+    /// failure this guards against — a backend that dies *during* finalization —
     /// cannot be produced by driving the public Python surface, because every
     /// public path either finalizes successfully or never starts. Injecting the
     /// fault at the two storage calls `finalize_owned` and
@@ -1137,6 +1234,331 @@ mod tests {
         owner
             .with_ctx(|_| Ok(()))
             .expect("a later call is unaffected by the refused one");
+    }
+
+    /// A close requested by Python finalization can run while a parked getter
+    /// still holds the context. Run each case in a bounded child: the original
+    /// bug recursively locked `ctx`, which otherwise hangs the whole test
+    /// process and every test behind it.
+    #[test]
+    fn parked_close_during_with_ctx_is_deferred_through_all_exits() {
+        const TEST_NAME: &str =
+            "ownership::tests::parked_close_during_with_ctx_is_deferred_through_all_exits";
+
+        if let Ok(mode) = std::env::var(PARKED_CLOSE_CHILD_MODE) {
+            parked_close_child(&mode);
+            return;
+        }
+
+        for mode in [
+            "ok",
+            "error",
+            "unwind",
+            "foreign-close",
+            "retire",
+            "successful-close",
+            "error-control",
+            "unwind-control",
+            "noisy",
+        ] {
+            let mut child = std::process::Command::new(
+                std::env::current_exe().expect("test executable path is available"),
+            )
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(PARKED_CLOSE_CHILD_MODE, mode)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("bounded regression child starts");
+            let mut stdout = child
+                .stdout
+                .take()
+                .expect("regression child stdout is piped");
+            let stdout_reader = std::thread::spawn(move || {
+                use std::io::Read;
+
+                let mut output = Vec::new();
+                stdout.read_to_end(&mut output).map(|_| output)
+            });
+            let mut stderr = child
+                .stderr
+                .take()
+                .expect("regression child stderr is piped");
+            let stderr_reader = std::thread::spawn(move || {
+                use std::io::Read;
+
+                let mut output = Vec::new();
+                stderr.read_to_end(&mut output).map(|_| output)
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("child status is readable") {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().expect("hung regression child is stopped");
+                    child.wait().expect("stopped regression child is reaped");
+                    let stdout = stdout_reader
+                        .join()
+                        .expect("stdout reader finishes after child termination")
+                        .expect("stdout is readable");
+                    let stderr = stderr_reader
+                        .join()
+                        .expect("stderr reader finishes after child termination")
+                        .expect("stderr is readable");
+                    panic!(
+                        "parked close {mode:?} child exceeded five seconds\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let stdout = stdout_reader
+                .join()
+                .expect("stdout reader finishes after child exit")
+                .expect("stdout is readable");
+            let stderr = stderr_reader
+                .join()
+                .expect("stderr reader finishes after child exit")
+                .expect("stderr is readable");
+            assert_parked_close_child_output(mode, status, &stdout, &stderr, TEST_NAME);
+        }
+    }
+
+    fn assert_parked_close_child_output(
+        mode: &str,
+        status: std::process::ExitStatus,
+        stdout: &[u8],
+        stderr: &[u8],
+        test_name: &str,
+    ) {
+        let stdout = String::from_utf8_lossy(stdout);
+        let stderr = String::from_utf8_lossy(stderr);
+        assert!(
+            status.success(),
+            "parked close {mode:?} child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed; 0 failed") && stdout.contains(test_name),
+            "parked close {mode:?} child did not run the exact regression test:\n{stdout}"
+        );
+        if mode == "noisy" {
+            assert!(
+                stdout.contains("NOISY_STDOUT_END") && stderr.contains("NOISY_STDERR_END"),
+                "noisy child output was truncated\nstdout ends with: {}\nstderr ends with: {}",
+                stdout
+                    .chars()
+                    .rev()
+                    .take(80)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>(),
+                stderr
+                    .chars()
+                    .rev()
+                    .take(80)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>(),
+            );
+        }
+    }
+
+    fn parked_close_child(mode: &str) {
+        crate::init_python();
+        if mode == "noisy" {
+            use std::io::Write;
+
+            std::thread::scope(|scope| {
+                let payload = vec![b'x'; 256 * 1024];
+                let stderr_payload = payload.clone();
+                scope.spawn(move || {
+                    let stdout = std::io::stdout();
+                    let mut stdout = stdout.lock();
+                    stdout.write_all(b"NOISY_STDOUT_BEGIN\n").unwrap();
+                    stdout.write_all(&payload).unwrap();
+                    stdout.write_all(b"\nNOISY_STDOUT_END\n").unwrap();
+                });
+                scope.spawn(move || {
+                    let stderr = std::io::stderr();
+                    let mut stderr = stderr.lock();
+                    stderr.write_all(b"NOISY_STDERR_BEGIN\n").unwrap();
+                    stderr.write_all(&stderr_payload).unwrap();
+                    stderr.write_all(b"\nNOISY_STDERR_END\n").unwrap();
+                });
+            });
+            return;
+        }
+        let (owner, study, fault) = parked_close_fixture();
+        let injected_fault = if mode == "successful-close" {
+            FAULT_NONE
+        } else {
+            FAULT_TERMINAL
+        };
+        fault.store(injected_fault, Ordering::SeqCst);
+        let events = exercise_parked_close(&owner, mode);
+        assert_parked_close_result(&owner, &study, mode, &events);
+    }
+
+    fn parked_close_fixture() -> (Arc<ParkedTrial>, Arc<atune_facade::Study>, Arc<AtomicU8>) {
+        let fault = Arc::new(AtomicU8::new(FAULT_NONE));
+        let storage = Arc::new(FailingStorage::new(&fault));
+        let study = Arc::new(
+            atune_facade::Study::builder()
+                .storage(storage)
+                .create(StudyConfig::new("parked-close-reentry"))
+                .expect("the study is created before the terminalization fault"),
+        );
+        let owner = {
+            let ctx = study
+                .ask()
+                .expect("ask succeeds")
+                .expect("the default budget yields a trial");
+            ParkedTrial::new(ctx, Arc::clone(&study)).expect("the context hands off its token")
+        };
+        (owner, study, fault)
+    }
+
+    fn exercise_parked_close(owner: &Arc<ParkedTrial>, mode: &str) -> Vec<CapturedEvent> {
+        use std::panic::AssertUnwindSafe;
+
+        use pyo3::exceptions::PyRuntimeError;
+
+        captured(|| match mode {
+            "ok" => {
+                owner
+                    .with_ctx(|_| {
+                        owner.close();
+                        let error = owner
+                            .with_ctx(|_| Ok(()))
+                            .expect_err("a queued close expires nested access immediately");
+                        assert!(
+                            Python::attach(|_| error.to_string()).contains("no longer active"),
+                            "queued close reports expiration rather than re-entry: {error}"
+                        );
+                        owner.close();
+                        Ok(())
+                    })
+                    .expect("a close request does not change the operation result");
+            }
+            "error" => {
+                let error: pyo3::PyResult<()> = owner.with_ctx(|_| {
+                    owner.close();
+                    Err(PyRuntimeError::new_err("expected context error"))
+                });
+                assert!(error.is_err(), "the closure error is preserved");
+            }
+            "unwind" => {
+                let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let _ = owner.with_ctx(|_| -> pyo3::PyResult<()> {
+                        owner.close();
+                        panic!("expected context unwind");
+                    });
+                }));
+                assert!(panic.is_err(), "the closure panic is preserved");
+            }
+            "foreign-close" => {
+                owner
+                    .with_ctx(|_| {
+                        let foreign = Arc::clone(owner);
+                        std::thread::spawn(move || foreign.close())
+                            .join()
+                            .expect("foreign close request completes without the context lock");
+                        assert!(!owner.is_active(), "queued close expires the owner at once");
+                        Ok(())
+                    })
+                    .expect("foreign close drains after the operation releases its borrow");
+            }
+            "retire" => {
+                owner
+                    .with_ctx(|_| {
+                        owner.retire();
+                        owner.close();
+                        assert!(!owner.is_active(), "retire is immediately visible");
+                        Ok(())
+                    })
+                    .expect("retire drains after the operation releases its borrow");
+            }
+            "successful-close" => {
+                owner
+                    .with_ctx(|_| {
+                        owner.close();
+                        owner.close();
+                        Ok(())
+                    })
+                    .expect("successful close drains after the operation releases its borrow");
+            }
+            "error-control" => {
+                let error: pyo3::PyResult<()> = owner.with_ctx(|_| {
+                    Err(PyRuntimeError::new_err(
+                        "expected recoverable context error",
+                    ))
+                });
+                assert!(error.is_err(), "the context error is preserved");
+                owner
+                    .with_ctx(|_| Ok(()))
+                    .expect("a recoverable error without close restores the context");
+                owner.close();
+            }
+            "unwind-control" => {
+                let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let _ = owner.with_ctx(|_| -> pyo3::PyResult<()> {
+                        panic!("expected recoverable context unwind");
+                    });
+                }));
+                assert!(panic.is_err(), "the context panic is preserved");
+                owner
+                    .with_ctx(|_| Ok(()))
+                    .expect("an unwind without close restores the context");
+                owner.close();
+            }
+            _ => panic!("unknown parked-close child mode: {mode}"),
+        })
+    }
+
+    fn assert_parked_close_result(
+        owner: &ParkedTrial,
+        study: &atune_facade::Study,
+        mode: &str,
+        events: &[CapturedEvent],
+    ) {
+        if mode != "retire" {
+            owner.close();
+        }
+        assert!(!owner.is_active(), "close retires the parked owner");
+        if mode == "retire" {
+            assert!(events.is_empty(), "retirement never finalizes the trial");
+        } else {
+            let error = owner
+                .with_ctx(|_| Ok(()))
+                .expect_err("a closed parked owner cannot be entered again");
+            assert!(
+                Python::attach(|_| error.to_string()).contains("no longer active"),
+                "the retired owner reports named expiration: {error}"
+            );
+            if mode == "successful-close" {
+                assert!(events.is_empty(), "healthy terminalization is silent");
+            } else {
+                assert_eq!(events.len(), 1, "failed terminalization is attempted once");
+            }
+            let states = study
+                .view()
+                .expect("the recovered durable state can be read")
+                .all()
+                .map(|trial| trial.state)
+                .collect::<Vec<_>>();
+            let expected = if mode == "successful-close" {
+                TrialState::Failed
+            } else {
+                TrialState::Running
+            };
+            assert_eq!(states, vec![expected]);
+        }
     }
 
     #[test]

@@ -17,10 +17,10 @@ to a `Cargo.toml`, a Python package you import, and a command-line binary called
 | To use | You need |
 |---|---|
 | The Rust library | Rust **1.92** or newer. That is the workspace's `rust-version`, and the crates are edition 2024; an older toolchain refuses the build outright rather than failing halfway through it. |
-| The Python package | GIL-enabled (non-free-threaded) CPython **3.10** or newer, and `numpy` 1.21 or newer, which the package depends on for `trials_dataframe()`. Until there is a wheel to download you also need a Rust toolchain and [maturin](https://www.maturin.rs/). |
+| The Python package | GIL-enabled (non-free-threaded) CPython **3.10** or newer, and `numpy` 1.21 or newer, which the package depends on for `trials_dataframe()`. Until there is a wheel to download you also need a Rust toolchain, [maturin](https://www.maturin.rs/), and a C compiler (bundled SQLite). |
 | The `atune` binary | Rust 1.92 or newer, **and a C compiler**. The CLI bundles SQLite and compiles the amalgamation from source, so it needs no system `libsqlite3` and every machine ends up with the same SQLite — at the price of a C toolchain at build time. |
 
-A release will shorten the first two rows. The published wheels target
+A release will shorten the Python row. The published wheels target
 GIL-enabled CPython and use `abi3-py310`, so one wheel per platform covers every
 GIL-enabled CPython from 3.10 upward and no Rust toolchain is involved in
 installing one. Free-threaded builds, including `cp314t`, are not shipped.
@@ -32,9 +32,6 @@ from:
 
 `git clone https://github.com/AndrejOrsula/atune && cd atune`
 
-The repository is a cargo workspace. `cargo build --workspace` compiles all of
-it and verifies that your toolchain meets the workspace requirements.
-
 ## The Rust library
 
 After the first release: `cargo add atune`.
@@ -45,16 +42,10 @@ it would accept a version.
 
 `atune` is the crate you depend on. Underneath it sits `atune_core`, which is
 deliberately small and compiles to `wasm32`; the facade is where the heavier
-algorithms live, each behind a cargo feature. The default feature set is
-`system` — the operating-system surface, which means a system clock and
-thread-parallel `optimize`. Everything else is opt-in: `sqlite`, `remote`,
-`cmaes`, `gp`, `pb2`, `carbs`, `importance`, `diagnose`, `optuna-compat`,
-`optuna-rdb`.
-
-Turning one on is the usual `features = ["cmaes", "sqlite"]`. Which feature
-carries which sampler, scheduler or storage backend — and what each one adds to
-your dependency graph — is on the [feature reference](../reference/features.md),
-which is generated from the manifests and so cannot drift from them.
+algorithms live behind cargo features. The default `system` feature enables OS
+facilities; other features are opt-in. See the generated
+[feature reference](../reference/features.md) for the complete list and its
+dependency effects.
 
 ## The Python package
 
@@ -67,22 +58,8 @@ maturin — `pip install maturin`, then
 Use `--release` for a normal package build. `-m` points maturin at the binding
 crate, which is not at the repository root.
 
-Two things about the Python surface are worth knowing before you write against
-it, because both are deliberate and neither is guessable:
-
-- **A sampler `seed` argument raises.** `atune.samplers.Tpe(seed=7)` — the
-  Optuna spelling — is rejected with a message naming the knob that does work,
-  because determinism in atune belongs to the *study* seed,
-  `create_study(seed=42)`. The keyword is kept in the signature only so the
-  mistake can be answered rather than silently ignored, which is exactly why a
-  Python `Tpe()` and a Rust `Tpe::new()` produce the same run. See
-  [Determinism](../concepts/determinism.md).
-- **The package uses Maturin's mixed Rust/Python layout**, not a single module.
-  `atune/__init__.py` is the import shim beside the native `atune/atune`
-  extension (with the platform's extension suffix); the wheel ships generated
-  `atune/__init__.pyi`, `atune/samplers.pyi`, `atune/schedulers.pyi`, and
-  `atune/py.typed`. `atune.samplers` and `atune.schedulers` are real importable
-  submodules, and mypy and pyright discover all three typed surfaces.
+- The [Python API reference](../api/python.md) documents sampler seed behavior
+  and the package's compiled modules and generated typing files.
 - **Remote storage is not part of the Python wheel.** Python storage accepts
   `:memory:`, journal paths and SQLite paths. Use Rust or the CLI for an
   `atune://host:port` endpoint.
@@ -120,17 +97,8 @@ If your two runs disagree, something is wrong, and
 
 ## Building this documentation
 
-You are reading pages built from the same repository, and you can build them
-yourself. It needs [uv](https://docs.astral.sh/uv/) and an environment with the
-`atune` wheel in it, because the Python API reference is produced by importing
-the module rather than by parsing it:
-
-`maturin develop -m crates/atune_py/Cargo.toml`, then
-`uv run --with-requirements docs/requirements.txt mkdocs serve`.
-
-Without the wheel the build fails on the API reference instead of quietly
-skipping it — the same fail-closed rule the rest of the site follows, and the
-reason no page here can show you code that does not run.
+For the site build command and its wheel prerequisite, see the
+[documentation gate](../project/contributing.md#the-gates).
 
 ## Where to go next
 

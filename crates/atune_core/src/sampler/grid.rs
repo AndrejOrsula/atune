@@ -202,7 +202,7 @@ impl Grid {
             let radix = axis.radix();
             if radix == 0 {
                 // Unreachable: `new` rejects empty axes. Reported rather than
-                // divided.
+                // divided by, so the library path cannot panic.
                 return Err(Error::Sampler(format!(
                     "grid axis `{}` is empty",
                     axis.name
@@ -252,7 +252,7 @@ impl Grid {
 impl super::Sampler for Grid {
     /// `true`: the grid is an enumeration of the space snapshotted in
     /// [`Grid::new`], so a bound that grows mid-study would change the
-    /// grid's cardinality underneath the trial-number-to-point mapping
+    /// grid's cardinality underneath the trial-number-to-point mapping.
     fn snapshots_space(&self) -> bool {
         true
     }

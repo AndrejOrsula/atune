@@ -1,7 +1,7 @@
 //! Tree-structured Parzen Estimator sampling — the first learning sampler.
 //!
-//! TPE is the workhorse of modern black-box optimization and the sampler this
-//! release exists to get right. Unlike [`Random`](crate::sampler::Random) and
+//! TPE is the workhorse of modern black-box optimization and the sampler most
+//! worth getting right. Unlike [`Random`](crate::sampler::Random) and
 //! [`Grid`](crate::sampler::Grid) it **learns from history**: it fits two
 //! density models over the parameters seen so far — `l(x)` over the trials that
 //! did well, `g(x)` over the rest — and proposes the point that most improves
@@ -31,8 +31,8 @@
 //! grows, so `l(x)` tracks the current best region rather than diluting across
 //! a linearly-growing quantile. Optuna offers both this rule
 //! (`hyperopt_default_gamma`) and a linear-capped one; the sub-linear form is
-//! the one atune uses, and it is what the quality oracle in
-//! this module's tests is tuned against.
+//! the one atune uses, and it is what the quality oracle in this module's tests
+//! is tuned against.
 //!
 //! ## Group decomposition, precisely
 //!
@@ -71,8 +71,8 @@
 //! of storage. [`state`](Sampler::state) therefore returns `None`, and
 //! [`reseed`](Sampler::reseed) is a no-op: the candidate RNG is keyed on
 //! [`TrialMeta::sampler_seed`](crate::trial::TrialMeta::sampler_seed), exactly
-//! as the stateless samplers are. The consequence is the property this
-//! sampler needs: a study torn down and reopened (through
+//! as the stateless samplers are. The consequence is the property that
+//! matters: a study torn down and reopened (through
 //! [`JournalStorage`](crate::storage::JournalStorage), say) **continues
 //! identically**, because the reopened study replays the same history into the
 //! same view and TPE draws the same conclusion. Nothing to persist means

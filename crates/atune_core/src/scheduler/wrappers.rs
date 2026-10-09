@@ -28,7 +28,7 @@
 //!   deterministic aggregate per aligned step to
 //!   [`on_report`](Scheduler::on_report). A decision applies to the whole fan;
 //!   a per-replicate or partially evaluated mid-fan Wilcoxon prune is therefore
-//!  not possible. Since the loop
+//!   not possible. The loop
 //!   *does* hand [`on_trial_end`](Scheduler::on_trial_end) the finishing trial's
 //!   fan — its per-seed [`replicates`](FrozenTrial::replicates) are populated for
 //!   a fanned study — so a scheduler can read the just-finished trial's per-seed
@@ -273,7 +273,7 @@ pub const DEFAULT_MIN_PAIRS: usize = 5;
 /// reports and, after all replicates finish, sends one deterministic aggregate
 /// per aligned step to the scheduler. A decision applies to the whole fan, so
 /// a per-replicate or partially evaluated mid-fan prune remains impossible.
-/// Since the finishing
+/// The finishing
 /// trial's fan *is* visible at [`on_trial_end`](Scheduler::on_trial_end) (its
 /// [`replicates`](FrozenTrial::replicates) are populated for a fanned study),
 /// but the *other* trials in the [`StudyView`] still have empty `replicates`, so
@@ -610,6 +610,38 @@ impl Scheduler for Patient {
 
     fn fan_report_mode(&self) -> super::FanReportMode {
         self.inner.fan_report_mode()
+    }
+
+    fn population_report_mode(&self) -> super::PopulationReportMode {
+        self.inner.population_report_mode()
+    }
+
+    fn on_population_report(
+        &self,
+        study: &StudyView,
+        reports: &[super::PopulationReport],
+    ) -> Result<Vec<super::PopulationDecision>> {
+        let selected: Vec<_> = reports
+            .iter()
+            .map(|report| self.selected_value(study, &report.values))
+            .collect::<Result<_>>()?;
+        let mut decisions = self.inner.on_population_report(study, reports)?;
+        if decisions.len() != reports.len() {
+            return Err(Error::Scheduler(format!(
+                "inner population scheduler returned {} decision(s) for {} report(s)",
+                decisions.len(),
+                reports.len()
+            )));
+        }
+        for ((report, (direction, value)), response) in
+            reports.iter().zip(selected).zip(&mut decisions)
+        {
+            let stale = self.observe(report.trial.id, value, direction);
+            if response.decision == Decision::Prune && stale < self.patience {
+                response.decision = Decision::Continue;
+            }
+        }
+        Ok(decisions)
     }
 
     fn on_report(
@@ -1016,7 +1048,10 @@ mod tests {
         );
         // Forwards on_trial_end + state to the inner.
         let frozen = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), STUDY, 0);
-        assert!(patient.on_trial_end(&view, &frozen).unwrap().is_empty());
+        assert_eq!(
+            patient.on_trial_end(&view, &frozen).unwrap(),
+            [] as [Command; 0]
+        );
         assert!(patient.state().unwrap().is_none());
     }
 
@@ -1030,6 +1065,12 @@ mod tests {
             patient.fan_report_mode(),
             FanReportMode::AlignedAggregate,
             "the decorator preserves the inner fan-report contract"
+        );
+        assert_eq!(
+            Patient::new(0, Arc::new(super::super::pbt::Pbt::new(1).unwrap()))
+                .population_report_mode(),
+            super::super::PopulationReportMode::Batched,
+            "the decorator preserves an inner population-report contract"
         );
         assert_eq!(
             patient.scripted_capability(),

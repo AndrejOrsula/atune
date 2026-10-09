@@ -2,9 +2,9 @@
 //! continuous specialist it claims to be, and prove it **where the covariance is
 //! what does the work**.
 //!
-//! Beating uniform random search on a smooth bowl is table stakes — TPE has
-//! cleared that bar already, and a CMA-ES that only cleared it would be
-//! unfalsifiable. CMA-ES's distinguishing claim is narrower:
+//! Beating uniform random search on a smooth bowl is table stakes — TPE already
+//! clears that bar, and a CMA-ES that only cleared it would be unfalsifiable.
+//! CMA-ES's distinguishing claim is narrower:
 //!
 //! > it adapts a **full** covariance, so it solves a problem that is
 //! > ill-conditioned *and rotated off the coordinate frame* — the case an
@@ -24,18 +24,18 @@
 //!
 //! # How the claims are stated: win-rates, never per-seed universals
 //!
-//! A stochastic searcher does not beat another on every seed, and an oracle that
-//! says it does is a fixture pinned to the seeds it was written against — the
-//!  lesson (`earlier design notes`, DEHB notes). Every quality claim below is a
-//! **win-rate** over [`SEEDS`] ([`assert_win_rate`]) or an **aggregate** (mean /
-//! median), never a per-seed universal. Structural properties (the condition
-//! number, the orthogonality of the rotation, the location of the optimum,
-//! determinism) stay hard assertions, because those really are universal.
+//! A stochastic searcher does not beat another on every seed, and an oracle
+//! that says it does is a fixture pinned to the seeds it was written against
+// !. Every quality claim below is a **win-rate**
+//! over [`SEEDS`] ([`assert_win_rate`]) or an **aggregate** (mean / median),
+//! never a per-seed universal. Structural properties (the condition number, the
+//! orthogonality of the rotation, the location of the optimum, determinism)
+//! stay hard assertions, because those really are universal.
 //!
 //! Stating a claim as a rate is necessary but not sufficient: the **threshold**
-//! has to be a true statement about the population too. The review found
-//! one that was not — [`ABLATION_RATE`] shipped at `0.70` against a population
-//! rate of ~`0.71`, so the gate sat *on* the value it tested and a 196-seed
+//! has to be a true statement about the population too. A review found one that
+//! was not — [`ABLATION_RATE`] shipped at `0.70` against a population rate of
+//! ~`0.71`, so the gate sat *on* the value it tested and a 196-seed
 //! sweep turned it red. Thresholds are therefore taken from the worst rate any
 //! **prefix** `0..n` of a wide sweep shows (widening [`SEEDS`] is exactly taking
 //! a longer prefix), not from the sweep's endpoint. The wide sweeps behind the
@@ -67,7 +67,7 @@
 //! general-purpose sampler on cheap, low-dimensional, separable synthetic
 //! surfaces** (it wins Rastrigin outright and the axis-aligned ellipsoid
 //! decisively, and ties Rosenbrock per-seed). CMA-ES owns the smooth bowl and —
-//! the point of this slice — the **rotated ill-conditioned** case, which is the
+//! the case it exists for — the **rotated ill-conditioned** case, which is the
 //! shape a real continuous hyperparameter landscape has when its dimensions
 //! interact.
 //!
@@ -106,8 +106,8 @@ use atune_bench::cmaes_bench::{
 
 /// The seeds every quality claim is checked over.
 ///
-/// A margin that holds for one seed is not a result (the lesson), and
-/// neither is one that holds for eight (the lesson). Thresholds come from a
+/// A margin that holds for one seed is not a result, and neither is one that
+/// holds for eight. Thresholds come from a
 /// 64-seed sweep; the gate runs half of it.
 const SEEDS: std::ops::Range<u64> = 0..32;
 
@@ -143,9 +143,9 @@ const HEADLINE_MEAN_RATIO: f64 = 1.8;
 
 /// The floor the win-rate against the covariance-free ablation must clear.
 ///
-/// This one was measured **wrong** and shipped at `0.70`, which is where the
-/// review caught it: the rate is not the `0.844` of the gate's own 32 seeds
-/// but roughly `0.71` in the population, so the floor sat *on* the value it was
+/// This one was measured **wrong** and shipped at `0.70`, which is where a
+/// review caught it: the rate is not the `0.844` of the gate's own 32 seeds but
+/// roughly `0.71` in the population, so the floor sat *on* the value it was
 /// testing. A wider sweep of the same fixture (`0..512`, the numbers in the
 /// table above) reads `0.844` over `0..32`, `0.812` over `0..64`, `0.713` over
 /// `0..512`, and — the statistic that actually matters, since widening [`SEEDS`]
@@ -331,8 +331,8 @@ fn cmaes_beats_random_search_on_rosenbrock() {
 /// ES at the default population size is not: **TPE beats CMA-ES on 45/64 seeds**.
 /// Asserted in that direction on purpose — an oracle that only ever asserts its
 /// subject winning is a fixture, not an oracle. (The textbook fix is a restart
-/// strategy, IPOP/BIPOP; deliberately ships neither, so the honest result is
-/// this one.)
+/// strategy, IPOP/BIPOP; the sampler deliberately ships neither, so the honest
+/// result is this one.)
 #[test]
 fn cmaes_beats_random_search_on_rastrigin_but_loses_to_tpe() {
     let landscape = Landscape::rastrigin(4).unwrap();
@@ -526,9 +526,9 @@ fn tpe_wins_when_the_same_ellipsoid_is_axis_aligned() {
 /// here, 52/64 on the 64-seed sweep and **365/512 (`0.713`)** on a 512-seed one,
 /// means `312` / `610` at 64 seeds and `357` / `595` at 512.
 ///
-/// The floor is [`ABLATION_RATE`], and it is the one number in this file the
-/// review found to be dishonest — see that constant for the full sweep and
-/// why `0.70` was the wrong side of the measurement.
+/// The floor is [`ABLATION_RATE`], and it is the one number in this file a
+/// review found to be dishonest — see that constant for the full sweep and why
+/// `0.70` was the wrong side of the measurement.
 ///
 /// The comparison is **paired**: for a given `(study seed, trial number)` both
 /// samplers draw the same `z ~ N(0, I)`, so the only moving part is `B·D`.

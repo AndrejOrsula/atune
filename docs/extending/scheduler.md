@@ -35,7 +35,7 @@ below exists for, and `FreezeThaw` is exactly that regime — a slot is freed by
 
 ## What the trait asks for
 
-Seven methods, of which **one** is required:
+Nine methods, of which **one** is required:
 
 | Method | Required | What it does |
 |---|---|---|
@@ -46,6 +46,8 @@ Seven methods, of which **one** is required:
 | `restore_state` | no | Called once, before any decision, when a study is created or resumed. |
 | `scripted_capability` | no | What the scripted `ask`/`tell` path may do with this scheduler; the default declines it. |
 | `fan_report_mode` | no | How multi-seed fans report to `on_report`; the default rejects a fan before trial creation (see below). |
+| `population_report_mode` | no | Whether the scheduler accepts one shared report batch from population members; the default rejects it. |
+| `on_population_report` | no | Decides a population batch from one shared study snapshot; the default returns `Unsupported`. |
 
 `step` is counted in the study's declared resource unit, so multi-fidelity
 arithmetic is explicit rather than "whatever `step` meant to the caller".
@@ -125,10 +127,8 @@ reported metric gets worse as the resource grows, the trials your scheduler
 stopped early will beat the ones that ran to completion, and any sampler learning
 from that history is steered away from the good region.
 
-That is worth knowing while writing a scheduler so that you do not try to correct
-it *in* the scheduler — the fix belongs in the objective, and
-[Prune and schedule](../howto/prune-and-schedule.md) states it in full, with the
-measurement that made the point.
+[Prune and schedule](../howto/prune-and-schedule.md) explains the objective-side
+fix and the measurement behind it.
 
 ## Where to go next
 

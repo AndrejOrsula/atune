@@ -126,7 +126,10 @@ mod tests {
     fn a_missing_param_yields_no_points() {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, 0.1, 5.0));
-        assert!(slice_points(&view, "nonexistent", 0).is_empty());
+        assert_eq!(
+            slice_points(&view, "nonexistent", 0),
+            [] as [crate::geometry::slice::SlicePoint; 0]
+        );
     }
 
     #[test]

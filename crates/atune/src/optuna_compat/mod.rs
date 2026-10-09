@@ -12,7 +12,7 @@
 //!   directly — the first real study is viewable without atune shipping a single
 //!   line of dashboard code.
 //! - [`import_journal`](crate::optuna_compat::import_journal) is the **reader**
-//!  half: it replays an Optuna journal op log into an atune
+//!   half: it replays an Optuna journal op log into an atune
 //!   [`Storage`] backend with the additive atomic-import capability, so a
 //!   study produced by `optuna.optimize` (or `study.add_trial`) can be read,
 //!   resumed and tuned by atune (`atune import`). Backends without that
@@ -29,7 +29,7 @@
 //! # }
 //! ```
 //!
-//! The other half — the RDB-sqlite writer `export_study_rdb` (`atune export
+//! The other writer — the RDB-sqlite writer `export_study_rdb` (`atune export
 //! --optuna-rdb`) — ships behind the `optuna-rdb` feature (`= ["optuna-compat",
 //! "sqlite"]`): it writes Optuna's *relational* on-disk form (the `sqlite:///…`
 //! `RDBStorage` database) instead of the journal, mirrored from Optuna 4.9.0's

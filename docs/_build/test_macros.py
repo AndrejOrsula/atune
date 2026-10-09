@@ -160,9 +160,9 @@ def test_the_stub_site_url_is_what_mkdocs_yml_carries() -> None:
 def test_the_committed_sections_collide_on_exactly_one_key() -> None:
     """`atune` is the facade crate *and* the root CLI command, and nothing else is two things.
 
-    This test asserted the sections were disjoint until the generator added a crate-root
-    key per crate, at which point `rust:` gained `atune` — which `cli:` has carried
-    from the start as the root command. The collision is not a defect: it is the case
+    This test asserted the sections were disjoint until a crate-root key per
+    crate was added, at which point `rust:` gained `atune` — which `cli:` carries
+    as the root command. The collision is not a defect: it is the case
     the ambiguity rule was written for, and a page naming it is told to pass
     `lang=`. What matters is that there is exactly **one**, so it can be named here
     and any second collision fails this test rather than surprising a page author.
@@ -187,7 +187,7 @@ def test_the_one_colliding_key_is_ambiguous_and_lang_resolves_it() -> None:
 
 
 def test_the_rust_section_now_reaches_unpublished_crates() -> None:
-    """The released branch uses real data; the development branch did not.
+    """The Rust-link rule's second branch has real data since the crate-root keys were added.
 
     Until the crate-root keys existed, every `rust:` value began with `atune` or
     `atune_core` — both published — so `policy.unpublished_crates` was policy with
@@ -238,7 +238,7 @@ def test_a_missing_section_is_an_error(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# the Rust-link rule, both branches
+# The Rust-link rule, both branches
 # ---------------------------------------------------------------------------
 
 
@@ -467,8 +467,8 @@ def test_define_env_registers_all_three_macros() -> None:
 
 
 # ---------------------------------------------------------------------------
-# `code_block` — the other half of the module, and until the infrastructure
-# review the untested half. Measured then: gutting the empty-file check, the
+# `code_block` — the other half of the module, and once the untested half.
+# Measured then: gutting the empty-file check, the
 # region-marker check, `_fence` and `EXAMPLE_NAME` all at once left the suite
 # green, so every guard in the file that a page depends on was unpinned.
 # ---------------------------------------------------------------------------
@@ -512,7 +512,7 @@ def test_two_arms_render_two_linked_tabs(tmp_path: Path) -> None:
 
 
 def test_an_absent_arm_degrades_instead_of_failing(tmp_path: Path) -> None:
-    """ point 2: a missing Python arm gives a Rust-only group, not a fake one."""
+    """A missing Python arm gives a Rust-only group, not a fake one."""
     macros = macros_with_examples(tmp_path)
     (tmp_path / "examples" / "rust").mkdir(parents=True)
     (tmp_path / "examples" / "rust" / "solo.rs").write_text("fn main() {}\n")
@@ -649,7 +649,7 @@ def test_the_cli_arm_is_included_without_a_fence(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Infrastructure regression guards
+# Guards added by the documentation infrastructure review
 # ---------------------------------------------------------------------------
 
 

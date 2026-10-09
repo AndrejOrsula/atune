@@ -5,14 +5,15 @@ name: Documentation
 # Everything here needs a build artefact the fast per-push gate does not have —
 # the Python extension module, the wasm bundle, the rustdoc tree — which is why
 # it is a workflow of its own rather than more steps in `rust.yml`. The cheap
-# documentation gates that need nothing but the workspace live there instead (Rust
-# examples, parity's Rust half, generated pages), measured at 0.63 s of extra compile time.
+# documentation gates that need nothing but the workspace live there instead
+# (gates 9, 10 and 13's Rust half, numbered as in `docs/project/contributing.md`),
+# measured at 0.63 s of extra compile time.
 #
-# Gates enforced here: every Python example runs, cross-language parity
-# (both arms), the site builds with no warning, no broken internal
-# link, the Python reference renders, the `docs.rs` build is green, and
-# every API link resolves to a page that exists. Generated-page drift is
-# repeated here deliberately — see its step.
+# Gates enforced here: 11 (every Python example runs), 13 (cross-language parity,
+# both arms), 14 (the site builds with no warning, the Python reference
+# included), 15 (the `docs.rs` build is green), plus the offline link check over
+# the built site and `check-api-links` (every API link resolves to a page that
+# exists). Gate 9 is repeated here deliberately — see its step.
 #
 # Pages must use workflow publishing. `mike` keeps the version history on
 # `gh-pages`; explicit Pages actions deliver the full immutable tree. A
@@ -47,9 +48,9 @@ on:
 # exempt it from workflow-level cancellation of its own run — so with a blanket
 # `cancel-in-progress: true`, a second dispatch could kill the first
 # mid-`mike deploy --push`, or between that push and `mike set-default --push`,
-# leaving `gh-pages` with a new version and a stale root redirect. The next
-# deploy repairs it, but the invariant the deploy job
-# claims was not the one in force.
+# leaving `gh-pages` with a new version and a stale root redirect. Found in
+# review; the next deploy repairs it, but the invariant the deploy job claims
+# was not the one in force.
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -83,14 +84,23 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # exact nightly selector still resolves. needs nightly because docs.rs itself
-      # builds on nightly — the gate's toolchain risk is exactly the risk it is
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
+      # Nightly first, MSRV second, so MSRV is the default toolchain and gate
+      # 15's exact nightly selector still resolves. Gate 15 needs nightly because
+      # docs.rs itself builds on nightly — the gate's toolchain risk is exactly the risk it is
       # testing — and it must be a nightly at or above the workspace
       # `rust-version`, or it fails before compiling anything with a message
       # about MSRV rather than about documentation.
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
@@ -129,10 +139,10 @@ jobs:
       - name: documentation build Python locks are fresh
         run: python3 .github/release/check_python_locks.py
 
-      # Pinned to the version the bundle was first built with, and built
-      # from the registry rather than fetched through a third-party installer
-      # action. It costs a few minutes on a cold cache and buys two things this
-      # slice learned to value: the bundler is the same one whose CLI grammar the
+      # Pinned to the version the bundle was first built with, and built from the
+      # registry rather than fetched through a third-party installer action. It
+      # costs a few minutes on a cold cache and buys two things this job learned
+      # to value: the bundler is the same one whose CLI grammar the
       # step below was written against — `trunk build`'s flag order and manifest
       # discovery are both version-sensitive — and there is one less
       # unverifiable dependency in the path that publishes the site.
@@ -149,13 +159,11 @@ jobs:
       # explicitly is the same as leaving it unset — stated rather than implied.
       # A release tag is stripped of its leading `v`, because
       # `docs.rs/<crate>/<version>/` does not take one — and NOTHING ELSE is
-      # stripped, so `v0.1.0` publishes `/atune/0.1.0/`. An earlier table illustrated
-      # `/atune/0.1/` until 2026-08-01; the table was corrected rather than this
-      # step, because the same table calls the snapshots *immutable* and a
-      # minor-series directory is not one — `0.1.1` would overwrite `0.1.0`'s
-      # pages under a reader who pinned `atune 0.1.0`. Truncating to the series is
-      # still the author's to choose and is one expansion, `${version%.*}`;
-      # states what it costs.
+      # stripped, so `v0.1.0` publishes `/atune/0.1.0/`. Per-version snapshots
+      # are *immutable*, and a minor-series directory is not one — `0.1.1` would
+      # overwrite `0.1.0`'s pages under a reader who pinned `atune 0.1.0`.
+      # Truncating to the series is still the author's to choose and is one
+      # expansion, `${version%.*}`, at exactly that cost.
       #
       # Pass the tag through the step environment, not inline interpolation.
       # An expression is substituted into the script *text* before any shell runs,
@@ -178,15 +186,15 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # ONE interpreter for everything Python in this job.: a system
+      # ONE interpreter for everything Python in this job. Measured: a system
       # `pytest` against a venv-installed wheel fails 6 of 7 with
       # `ModuleNotFoundError: No module named 'atune'`, and the fix is not to
       # reorder the steps — it is to put the test runner in the same environment
       # as the module under test. `VIRTUAL_ENV` + `$GITHUB_PATH` is an activation
       # that survives across steps, which `. .venv/bin/activate` is not, and
       # `uv run --with-requirements` layers over it instead of replacing it
-      # — which is what makes a precondition rather than a separate
-      # command.
+      # — which is what makes the Python reference's import a precondition of
+      # gate 14 rather than a separate command.
       #
       # `--python` is not optional decoration: `uv venv` otherwise picks an
       # interpreter by its own preference (managed downloads first), which need
@@ -194,14 +202,19 @@ jobs:
       # against — and since the venv goes first on `PATH`, that interpreter is
       # also the one pyo3 links `libpython` against for every later `cargo`
       # step. The abi3 wheel would keep working either way; the *claim* would be
-      # false.
+      # false. Found in review.
       - name: one virtualenv, on PATH for every later step
         run: |
           set -euxo pipefail
-          uv venv --python "${{ env.PYTHON_VERSION }}" "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" --version
-          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          test -n "${RUNNER_TEMP:-}"
+          test -d "$RUNNER_TEMP"
+          atune_docs_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-docs-venv.XXXXXXXX")"
+          docs_venv="$atune_docs_venv_parent/venv"
+          uv venv --python "${{ env.PYTHON_VERSION }}" "$docs_venv"
+          "$docs_venv/bin/python" --version
+          export VIRTUAL_ENV="$docs_venv"
+          echo "VIRTUAL_ENV=$VIRTUAL_ENV" >> "$GITHUB_ENV"
+          echo "$docs_venv/bin" >> "$GITHUB_PATH"
 
       - name: install the documentation build's Python tools
         run: |
@@ -260,16 +273,18 @@ jobs:
           PYTHONPATH="" ATUNE_TEST_PYTHON="$wheel_python" python -m pytest \
             crates/atune_py/tests/test_installed_wheel.py crates/atune_py/tests/test_canonical_analysis.py -q
 
-      - name: every Python example runs
+      # Gate 11.
+      - name: gate 11 — every Python example runs
         run: python -m pytest examples/python -q
 
-      # The resolver's and the assembly hook's own tests. Ungated until now
-      # — they existed and ran only when someone executed them by hand.
+      # The resolver's and the assembly hook's own tests. Once ungated: they
+      # existed and ran only when someone ran them by hand.
       #
       # Through `uv run --with-requirements`, not a bare `pytest`: the assembly
       # tests import `mkdocs.exceptions.PluginError`, and `mkdocs` is a
       # *transitive* dependency of the four direct entries in
-      # input at four direct entries, and
+      # `docs/requirements.in` rather than one of them — documentation rule 5 in
+      # `docs/project/contributing.md` caps that input at four direct entries, and
       # naming mkdocs in the venv install to satisfy an import would turn a
       # resolver's job into a hand-maintained list. Layering gets the same
       # environment the site build uses, and `uv run` layers over the activated
@@ -277,24 +292,30 @@ jobs:
       # for the resolver's tests. Measured: the bare invocation fails
       # collection with `ModuleNotFoundError: No module named 'mkdocs'`.
       - name: the resolver's and the hook's tests
-        run: uv run --with-requirements docs/requirements.txt pytest docs/_build -q
+        run: |
+          set -euxo pipefail
+          # Lifecycle subprocesses must use the installed wheel even if
+          # the docs dependency overlay chooses another pytest interpreter.
+          ATUNE_TEST_PYTHON="$VIRTUAL_ENV/bin/python" \
+            uv run --with-requirements docs/requirements.txt pytest docs/_build -q
 
-      # Cross-language parity, both arms. The Rust half runs in `rust.yml` against committed
+      # Gate 13, both arms. The Rust half runs in `rust.yml` against committed
       # goldens; this is the cross-language comparison, which needs the wheel and
       # so cannot live there.
       # `cargo dev` is the repository's custom cargo subcommand; its CLI does
       # not accept Cargo's `--locked` flag, and these checks do not resolve the
       # dependency graph themselves.
-      - name: cross-language parity
+      - name: gate 13 — cross-language parity
         run: cargo dev check-parity
 
-      # +. Also run in `rust.yml`, and repeated here on purpose: below
-      # checks what the generator *would* write, `--mode check` checks that the
-      # file on disk is that, and a hand-edited map passes either one alone
-      # undetected. Pairing them inside the job that consumes the map means a
-      # `workflow_dispatch` of this workflow alone is still sound. All nine
-      # generators need nothing but the workspace, measured under `env -i`.
-      - name: generated pages are current
+      # Gate 9, the Python stub included. Also run in `rust.yml`, and repeated
+      # here on purpose: `check-api-links` below checks what the generator
+      # *would* write, `--mode check` checks that the file on disk is that, and a
+      # hand-edited map passes either one alone. Pairing them inside the job that
+      # consumes the map means a `workflow_dispatch` of this workflow alone is
+      # still sound. All nine generators need nothing but the workspace,
+      # measured under `env -i`.
+      - name: gate 9 — generated pages are current
         run: cargo dev generate-all --mode check
 
       # The public timing table is a narrow generated block inside narrative
@@ -306,12 +327,13 @@ jobs:
           python3 crates/atune_bench/bench/summarize.py --summary crates/atune_bench/bench/summary.json --check
           python3 -m unittest crates/atune_bench/bench/test_summarize.py
 
-      # — the docs.rs shape, and the ONLY gate that exercises `--cfg docsrs`.
-      # Without it a `docsrs`-only rustdoc error ships to docs.rs with every local
-      # gate green (: `doc(cfg)` is unstable, and so is
+      # Gate 15 — the docs.rs shape, and the ONLY gate that exercises `--cfg
+      # docsrs`. Without it a `docsrs`-only rustdoc error ships to docs.rs with
+      # every local gate green (`doc(cfg)` is unstable, and so is
       # `feature(doc_cfg)`). Into its OWN target directory: it covers only the
       # four published crates, so letting it land in the shared `doc/` would
       # replace the workspace tree that `/api/rust/` exists to publish.
+      # Deliberately WITHOUT `-D warnings`: docs.rs reports warnings and
       # publishes anyway, so the gate asserts the build succeeds. Adding the flag
       # couples a documentation gate to nightly's evolving lint set — measured, it
       # fails today on two `rustdoc::redundant_explicit_links` that stable 1.94
@@ -319,15 +341,15 @@ jobs:
       #
       # **One invocation per crate, not one over four.** `-p a -p b --all-features`
       # is a single resolve, so cargo unifies the feature sets: `atune_core` was
-      # documented with whatever `atune` and `atune_cli` turned on in the same
-      # graph. docs.rs builds each crate on its own, from the registry, with only
-      # that crate's own features — so the unified build was strictly weaker than
-      # the thing this gate exists to predict, and a `docsrs` error reachable only
-      # under a crate's own feature set would have shipped green
-      # unnoticed. One shared target directory across the four: the feature
-      # sets differ, so cargo fingerprints them separately and rebuilds what it
-      # must, which costs time rather than correctness.
-      - name: the docs.rs build is green
+      # documented with whatever `atune` and `atune_cli` turned on in the same graph.
+      # docs.rs builds each crate on its own, from the registry, with only that
+      # crate's own features — so the unified build was strictly weaker than the
+      # thing this gate exists to predict, and a `docsrs` error reachable only under
+      # a crate's own feature set would have shipped green. One shared
+      # target directory across the four: the feature sets differ, so cargo
+      # fingerprints them separately and rebuilds what it must, which costs time
+      # rather than correctness.
+      - name: gate 15 — the docs.rs build is green
         run: |
           set -euxo pipefail
           for crate in atune_core atune_derive atune atune_cli; do
@@ -341,13 +363,21 @@ jobs:
       # have — five of the six. `atune_py` is the exception and is deliberate: its
       # lib target is named `atune`, so `doc = false` keeps it out of the facade's
       # directory, and its API is Python.
+      #
+      # Nightly `--html-no-source` (unstable) because the site publishes the
+      # reference, not the source: no `src/` pages are written. Rustdoc still
+      # emits a "Source" anchor on items inlined from another workspace crate;
+      # `docs/_build/assemble.py` drops each one whose target page is absent.
       - name: the published Rust reference
-        run: cargo doc --locked --workspace --all-features --no-deps
+        run: |
+          set -euxo pipefail
+          RUSTDOCFLAGS='-Zunstable-options --html-no-source' \
+            cargo +"$RUST_NIGHTLY" doc --locked --workspace --all-features --no-deps
 
       # Resolve the tree from `cargo metadata`, never from a hardcoded
-      # `target/doc` — which is wrong whenever `CARGO_TARGET_DIR` is set
-      # in the environment. Two traps measurement found: the per-command
-      # `CARGO_TARGET_DIR=` assignment in that step is NOT exported, so a later
+      # `target/doc` — which is wrong whenever `CARGO_TARGET_DIR` is set. Two
+      # traps measurement found: the per-command `CARGO_TARGET_DIR=` assignment
+      # in gate 15 is NOT exported, so a later
       # `"$CARGO_TARGET_DIR/doc"` reads `/doc`; and `atune_py` has no directory in
       # this tree at all, because its `[lib] name = "atune"` is forced by
       # `import atune` and its manifest therefore sets `doc = false`.
@@ -359,15 +389,16 @@ jobs:
           test -d "$DOC_DIR/atune"
           echo "ATUNE_DOCS_RUSTDOC=$DOC_DIR" >> "$GITHUB_ENV"
 
-      # The wasm GUI, which closes. `--public-url./` keeps the bundle's
+      # The wasm GUI. `--public-url ./` keeps the bundle's
       # asset references relative, so one build is correct under every `mike`
       # version prefix — `/atune/dev/demo/` and `/atune/0.1/demo/` alike. A
       # version-specific `--public-url` would need one build per deployed version
       # for no benefit.
       #
-      # The original sketch was `trunk build --release crates/atune_gui/index.html
-      # --public-url …`, and running it found three separate faults in
-      # that one line — the demo had never been built, only `cargo check`ed:
+      # The first sketch of this step was `trunk build --release
+      # crates/atune_gui/index.html --public-url …`, and running it found three
+      # separate faults in that one line — the demo had never been built, only
+      # `cargo check`ed:
       #
       #   1. `--release` takes an OPTIONAL value, so it swallows the path:
       #      `error: invalid value 'crates/atune_gui/index.html' for '--release
@@ -376,29 +407,54 @@ jobs:
       #      package of the target crate`. It resolves the manifest from the
       #      working directory, so it runs in the crate directory.
       #   3. `error: found more than one target artifact: ["atune_gui",
-      #      "atune_gui"]` — the `cdylib` and the `[[bin]]` share a name and both
-      #      emit `atune_gui.wasm`. Fixed in the crate rather than here, by
-      #      gating the bin on the `system` feature it genuinely needs.
+      #      "atune_gui"]` — the `cdylib` and the `[[bin]]` shared a name and
+      #      both emitted `atune_gui.wasm`. Fixed in the crates rather than here:
+      #      each `index.html` now names its browser binary with `data-bin`
+      # and the native viewer stays gated on `system`.
       #
       # `--public-url ./` keeps the bundle's asset references relative, so one
       # build is correct under every `mike` version prefix — `/atune/dev/demo/`
       # and `/atune/0.1/demo/` alike. A version-specific `--public-url` would
       # need one build per deployed version for no benefit.
+      #
+      # The site splits the route: the live demo (`atune_showcase`) is the root, and
+      # the fixture gallery (`atune_gui`) is its `gallery/` child. Order
+      # matters, because `trunk build --dist` empties its destination: the root
+      # first, then the child.
+      #
+      # Panic locations embed absolute source paths, so the build remaps the
+      # runner's home, toolchain and checkout prefixes to neutral ones, and the
+      # step fails if any of those prefixes survives in a published bundle.
+      # `.cargo/config.toml` sets no rustflags, so this `RUSTFLAGS` is the only
+      # writer.
       - name: the wasm demo
-        working-directory: crates/atune_gui
         run: |
           set -euxo pipefail
-          trunk build index.html --release --locked --dist "$RUNNER_TEMP/demo" --public-url ./
-          test -f "$RUNNER_TEMP/demo/index.html"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=$cargo_home/registry/src=/cargo/registry/src \
+            --remap-path-prefix=$cargo_home/git/checkouts=/cargo/git/checkouts \
+            --remap-path-prefix=$rustup_home=/rustup \
+            --remap-path-prefix=$GITHUB_WORKSPACE=/atune"
+          (cd crates/atune_showcase && trunk build index.html --release --locked \
+            --dist "$RUNNER_TEMP/demo" --public-url ./)
+          (cd crates/atune_gui && trunk build index.html --release --locked \
+            --dist "$RUNNER_TEMP/demo/gallery" --public-url ./)
+          bash crates/atune_showcase/scripts/check_demo_tree.sh "$RUNNER_TEMP/demo"
+          if grep -rlaF -e "$HOME" -e "$GITHUB_WORKSPACE" "$RUNNER_TEMP/demo"; then
+            echo "::error::a published demo file embeds a runner path"
+            exit 1
+          fi
           echo "ATUNE_DOCS_DEMO=$RUNNER_TEMP/demo" >> "$GITHUB_ENV"
 
-      # +, and the assembled site. `--strict` promotes mkdocs' own
-      # `validation.*` warnings to errors; the macros plugin's `on_error_fail`
-      # aborts at exit 100 on a bad macro call regardless, so the check survives
-      # someone dropping the flag. `ATUNE_DOCS_REQUIRE_ARTEFACTS=1`
-      # makes `docs/_build/assemble.py` fail rather than skip: a site published
+      # Gate 14, the Python reference included, and the assembled site.
+      # `--strict` promotes mkdocs' own `validation.*` warnings to errors; the
+      # macros plugin's `on_error_fail` aborts at exit 100 on a bad macro call
+      # regardless, so the check survives someone dropping the flag.
+      # `ATUNE_DOCS_REQUIRE_ARTEFACTS=1` makes `docs/_build/assemble.py` fail
+      # rather than skip: a site published
       # with no `/api/rust/` is worse than a red build.
-      - name: the site builds, with every artefact required
+      - name: gate 14 — the site builds, with every artefact required
         run: uv run --with-requirements docs/requirements.txt mkdocs build --strict
         env:
           ATUNE_DOCS_VERSION: ${{ steps.version.outputs.version }}
@@ -420,8 +476,8 @@ jobs:
             test -s "site/$asset"
           done
 
-      # Needs both build artefacts, which is why it is here and not in the
-      # fast gate: the forward direction checks every `rust:` path against the
+      # `check-api-links`. Needs both build artefacts, which is why it is here
+      # and not in the fast gate: the forward direction checks every `rust:` path against the
       # rustdoc tree, the reverse direction checks that no page in the facade's
       # subtree is unreachable from the guide, and the third checks every
       # `python:`/`cli:` anchor against the built page's `id=` attributes. It
@@ -429,28 +485,29 @@ jobs:
       - name: every API link resolves to a page that exists
         run: cargo dev check-api-links
 
-      # — the sweep stays swept, and every guide URL in a doc comment names a
-      # is where it also runs; repeated here for the same reason as the generated-page check.
+      # `check-guide-links` — the sweep stays swept, and every guide URL in a
+      # doc comment names a page that exists. Cheap enough for `rust.yml`, which
+      # is where it also runs; repeated here for the same reason as gate 9.
       - name: every guide link resolves
         run: cargo dev check-guide-links
 
-      # `--offline` resolves every link against the filesystem, which is the
-      # only thing that can check the three assembled artefacts: a guide page
+      # The link check. `--offline` resolves every link against the filesystem,
+      # which is the only thing that can check the three assembled artefacts: a guide page
       # linking to `demo/`, `bench/` or `api/rust/atune/index.html` is a link
       # mkdocs cannot validate, because none of those paths exists when it runs.
       # Two exclusions, each for a stated reason rather than to make the step
       # pass:
       #
       #   `api/rust/**` — as a *source* of links. Rustdoc's own internal linking
-      # is rustdoc's business and `cargo doc -D warnings`
+      #   is rustdoc's business and `cargo doc -D warnings` (gate 8, in `rust.yml`)
       #   already covers it, while pointing a link checker at 1900 generated
       #   files with JS-driven navigation reports noise, not defects. It is still
       #   checked as a *target*: a guide page linking into it is verified.
       #
       #   `404.html` — mkdocs-material writes that page's links root-relative on
       #   purpose, because a 404 is served from a path nobody can predict, so
-      #   they are unresolvable against the filesystem by construction. Measured
-      #   once: all 53 offline failures over the whole assembled site came
+      #   they are unresolvable against the filesystem by construction. Measured:
+      #   all 53 offline failures over the whole assembled site came
       #   from this one file and nothing else. It is also the one page `mike`
       #   makes wrong — its links are `/atune/<page>/` with no version segment,
       #   because they are built from `site_url`, which carries no version. Only
@@ -497,7 +554,7 @@ jobs:
       # The explicit input check preserves the action's default `failIfEmpty`.
       # The helper then invokes the exact binary with the measured offline scope,
       # and lets its nonzero exit status fail this step.
-      - name: no broken internal link
+      - name: no broken internal link (lychee)
         timeout-minutes: 5
         run: bash docs/_build/run_lychee.sh "$ATUNE_LYCHEE"
 
@@ -547,8 +604,8 @@ jobs:
   # why the three non-markdown artefacts are assembled by an `on_post_build` hook
   # (docs/_build/assemble.py) rather than copied into `site/` by the job above —
   # anything copied after a plain `mkdocs build` never reaches a published
-  # version. The original sketch did the copy in the job and would have deployed a site
-  # whose `/api/rust/`, `/demo/` and `/bench/` were the only three paths missing.
+  # version. Doing the copy in the job would have deployed a site whose
+  # `/api/rust/`, `/demo/` and `/bench/` were the only three paths missing.
   # ---------------------------------------------------------------------------
   deploy:
     needs: build
@@ -604,12 +661,17 @@ jobs:
       - name: install the wheel and the documentation build's Python tools
         run: |
           set -euxo pipefail
-          uv venv --python "${{ env.PYTHON_VERSION }}" "$RUNNER_TEMP/venv"
-          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --require-hashes --only-binary=:all: \
-            -r .github/release/python-docs-build-requirements.txt
-          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --no-deps deploy-inputs/*.whl
+          test -n "${RUNNER_TEMP:-}"
+          test -d "$RUNNER_TEMP"
+          atune_docs_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-docs-venv.XXXXXXXX")"
+          docs_venv="$atune_docs_venv_parent/venv"
+          uv venv --python "${{ env.PYTHON_VERSION }}" "$docs_venv"
+          "$docs_venv/bin/python" --version
+          export VIRTUAL_ENV="$docs_venv"
+          echo "VIRTUAL_ENV=$VIRTUAL_ENV" >> "$GITHUB_ENV"
+          echo "$docs_venv/bin" >> "$GITHUB_PATH"
+          uv pip install --require-hashes --only-binary=:all: -r .github/release/python-docs-build-requirements.txt
+          uv pip install --no-deps deploy-inputs/*.whl
 
       - name: verify Pages identity
         env:
@@ -681,7 +743,7 @@ jobs:
           # so any failure of `mike list` (a `uv` resolution error, a corrupt
           # `versions.json`, a future change in mike's output format) fell into
           # the branch that moves `latest` onto unreleased documentation — the
-          # exact thing the comment below forbids. The separate check preserves that distinction.
+          # exact thing the comment below forbids. Found in review.
           if ! versions="$($mike list)"; then
             echo "::error::mike list failed, so it is not known whether a release exists."
             echo "::error::Refusing to guess: moving \`latest\` wrongly is the one"
@@ -700,8 +762,8 @@ jobs:
           # 404ed against the published site, and the run self-heals on the second
           # push to `main`, which makes it read as a transient failure rather than
           # as the missing alias it is. Confirmed end to end against real mike
-          # The empty-list branch was confirmed with mike 2.2.0 and a bare origin.
-          # The preceding check handles a failed query; this branch handles an empty result.
+          # 2.2.0 and a bare origin in an infrastructure review; an earlier fix
+          # had closed the *failure* path of this same decision and left this one.
           if [ -z "$(printf '%s' "$versions" | tr -d '[:space:]')" ]; then
             released=false
           elif printf '%s\n' "$versions" | grep -qvE '^dev([[:space:]]|$)'; then
@@ -723,16 +785,16 @@ jobs:
           #                       the default branch is the newest documentation;
           #                       `latest` has to resolve, because every
           #                       de-internalised doc comment in the published
-          #                       crates links to `/atune/latest/<page>/`
+          #                       crates links to `/atune/latest/<page>/`.
           #                       Without this arm the first deploy
           #                       ships a rustdoc full of dead guide links.
           #   PRE-release     -> `<version>` only, once `latest` already exists.
           #                       A GitHub pre-release is a `release: published`
           #                       event like any other, so moving `latest` off
-          #                       the newest stable release would be wrong
+          #                       the newest stable release would be wrong.
           # A version-only pre-release cannot be the first publication: without
           # an existing `latest`, it would leave the root redirect and every
-          # `/atune/latest/<page>/` link unresolved. permits `latest` to
+          # `/atune/latest/<page>/` link unresolved. The version policy lets `latest`
           # point at `dev` before the first stable release, so reject only when
           # no version currently carries that alias.
           if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" = "true" ]; then

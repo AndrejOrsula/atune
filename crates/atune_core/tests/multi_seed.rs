@@ -1,5 +1,5 @@
-//! End-to-end tests for the multi-seed protocol (
-//! the CRN fan through the study loop, deterministic per-seed values, the
+//! End-to-end tests for the multi-seed protocol (see
+//! `docs/concepts/study-and-trial.md`): the CRN fan through the study loop, deterministic per-seed values, the
 //! tune/test split re-ranking, the fan-free k=1 path, and the clean-not-panic
 //! edge cases (k=0, no test seeds, a NaN replicate).
 
@@ -16,7 +16,7 @@ use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, SeedProtocol};
 use atune_core::space::{Distribution, ParamSpec, Scale, SpaceSchema};
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Direction, FinalReport, Study, StudyConfig};
-use atune_core::trial::FrozenTrial;
+use atune_core::trial::{FrozenTrial, TrialState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -183,7 +183,10 @@ fn k1_is_byte_identical_to_a_non_multi_seed_study() {
             single.trial_fan(trial.id).unwrap().is_none(),
             "a k=1 study stores no fan"
         );
-        assert!(trial.replicates.is_empty());
+        assert_eq!(
+            trial.replicates,
+            [] as [atune_core::seed_protocol::ReplicateResult; 0]
+        );
     }
 }
 
@@ -515,6 +518,36 @@ fn a_nan_replicate_is_clean_not_a_panic() {
     assert!(s.best_trial().unwrap().is_none(), "NaN never wins");
 }
 
+/// A finite fan whose ordinary sum overflows still completes and stores both
+/// its finite aggregate and the original per-seed observations.
+#[test]
+fn a_large_finite_fan_completes_with_finite_aggregate_and_raw_replicates() {
+    let s = study(
+        SeedProtocol::new()
+            .with_tune_seeds(2)
+            .with_aggregate(Aggregate::Mean),
+        1,
+    );
+    s.optimize(|_| Ok(1.0e308.into())).unwrap();
+
+    let trials: Vec<_> = s.view().unwrap().all().cloned().collect();
+    assert_eq!(trials.len(), 1);
+    let trial = &trials[0];
+    assert_eq!(trial.state, TrialState::Complete);
+    assert_eq!(trial.values.as_deref(), Some(&[1.0e308][..]));
+
+    let fan = s.trial_fan(trial.id).unwrap().unwrap();
+    assert_eq!(fan.tune.len(), 2);
+    assert_eq!(
+        fan.tune
+            .iter()
+            .map(|replicate| replicate.values[0])
+            .collect::<Vec<_>>(),
+        vec![1.0e308, 1.0e308],
+        "the raw finite observations remain stored"
+    );
+}
+
 /// The trial with the given per-study `number`, from a study's current view.
 fn trial_by_number(study: &Study, number: u64) -> FrozenTrial {
     study
@@ -668,7 +701,7 @@ fn a_seed_protocol_round_trips_through_journal_storage() {
 /// A `max_fidelity_units` budget counts a fan's *k* replicates.
 ///
 /// Per-replicate reports live on the fan blob and never reach `storage.report`,
-/// so before the -review fix `fidelity_used` read 0 for a fanned study and
+/// so before a review fix `fidelity_used` read 0 for a fanned study and
 /// the env-step cap — the first-class RL budget knob — was a silent no-op. A
 /// fanned trial now records its total consumed fidelity (summed over
 /// replicates) as one trial-level intermediate, so the cap fires. This pins
@@ -687,7 +720,7 @@ fn the_fidelity_budget_counts_a_whole_fan() {
         Ok(x.into())
     }
 
-    // Reports 10 steps, then fails at replicate 0 — a diverged RL run (04-A.4).
+    // Reports 10 steps, then fails at replicate 0 — a diverged RL run.
     fn reports_then_fails(
         ctx: &mut atune_core::objective::TrialCtx<'_>,
     ) -> atune_core::Result<atune_core::objective::Outcome> {
@@ -729,8 +762,8 @@ fn the_fidelity_budget_counts_a_whole_fan() {
     );
 
     // A fan that FAILS mid-way must still charge the steps its replicates ran
-    // (a diverged RL run is normal, 04-A.4). The fix charged fidelity only
-    // on the success path; the fix charges it on the fail path too.
+    // (a diverged RL run is normal). An earlier fix charged fidelity only on
+    // the success path; a later fix charges it on the fail path too.
     // The objective reports 10 steps then fails at replicate 0, so the fan
     // early-returns having consumed 10 units. At a 25-unit cap that allows
     // exactly 3 failing fanned trials (ask 0/1/2 see used 0/10/20 < 25, ask 3

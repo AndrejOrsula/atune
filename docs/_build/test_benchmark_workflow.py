@@ -20,6 +20,11 @@ INSTALL_CASES = (
     ("page", "install kurobako", False),
 )
 
+OPTUNA_CASES = (
+    ("kurobako", "install the Optuna reference arm"),
+    ("page", "install the Optuna reference arm"),
+)
+
 
 def workflow() -> dict[str, Any]:
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
@@ -236,3 +241,118 @@ def test_smoke_install_failure_is_optional_but_page_install_failure_is_required(
         named_step("page", "install kurobako")["run"], env=page_environment
     )
     assert page.returncode != 0
+
+
+def test_optuna_setup_allocates_distinct_venvs_and_preserves_stale_environment(
+    tmp_path: Path,
+) -> None:
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    stale_venv = runner_temp / "bench-venv"
+    stale_metadata = (
+        stale_venv / "lib" / "python3.10" / "site-packages" / "alembic-1.20.0.dist-info"
+    )
+    stale_metadata.mkdir(parents=True)
+    sentinel = stale_venv / "user-owned-sentinel"
+    sentinel.write_text("preserve me", encoding="utf-8")
+    github_output = tmp_path / "github output"
+    github_output.write_text("", encoding="utf-8")
+
+    setup_scripts: list[str] = []
+    for job_name, install_name in OPTUNA_CASES:
+        script = named_step(job_name, install_name)["run"]
+        setup_scripts.append(script)
+
+    environment = os.environ.copy()
+    environment.pop("LD_PRELOAD", None)
+    fake_bin = tmp_path / "fake tools"
+    fake_bin.mkdir()
+    _write_executable(
+        fake_bin / "python",
+        r"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" != "-m" || "$2" != "venv" ]]; then
+    exit 41
+fi
+venv=$3
+mkdir -p "$venv/bin"
+cat > "$venv/bin/pip" <<'PIP'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "install" ]]
+[[ "$*" == *".github/release/python-benchmark-requirements.txt"* ]]
+if [[ "${FAKE_PIP_FAIL:-0}" == 1 ]]; then
+    exit 42
+fi
+PIP
+cat > "$venv/bin/python" <<'PYTHON'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "-c" ]]
+[[ "$2" == "import optuna, kurobako, cmaes, scipy, numpy" ]]
+PYTHON
+chmod +x "$venv/bin/pip" "$venv/bin/python"
+""",
+    )
+    environment["PATH"] = os.pathsep.join((str(fake_bin), os.defpath))
+    environment.update(
+        RUNNER_TEMP=str(runner_temp),
+        GITHUB_OUTPUT=str(github_output),
+    )
+
+    for script in setup_scripts:
+        for _ in range(2):
+            setup = _run_script(script, env=environment)
+            assert setup.returncode == 0, setup.stdout + setup.stderr
+
+    published = [
+        line.partition("=")[2]
+        for line in github_output.read_text(encoding="utf-8").splitlines()
+        if line.startswith("python=")
+    ]
+    assert len(published) == len(setup_scripts) * 2
+    assert len(published) == len(set(published))
+    assert all(Path(path).is_absolute() for path in published)
+    assert all(Path(path).is_file() and os.access(path, os.X_OK) for path in published)
+    assert all(Path(path).parents[3] == runner_temp for path in published)
+    assert stale_metadata.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "preserve me"
+
+
+@pytest.mark.parametrize("job_name, install_name", OPTUNA_CASES)
+def test_optuna_install_failure_does_not_publish_python(
+    tmp_path: Path, job_name: str, install_name: str
+) -> None:
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    fake_bin = tmp_path / "fake tools"
+    fake_bin.mkdir()
+    _write_executable(
+        fake_bin / "python",
+        r"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "-m" && "$2" == "venv" ]]; then
+    venv=$3
+    mkdir -p "$venv/bin"
+    printf '#!/usr/bin/env bash\nexit 42\n' > "$venv/bin/pip"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$venv/bin/python"
+    chmod +x "$venv/bin/pip" "$venv/bin/python"
+    exit 0
+fi
+exit 41
+""",
+    )
+    github_output = tmp_path / "github output"
+    github_output.write_text("", encoding="utf-8")
+    environment = {
+        **os.environ,
+        "PATH": os.pathsep.join((str(fake_bin), os.defpath)),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(github_output),
+    }
+    environment.pop("LD_PRELOAD", None)
+
+    failed = _run_script(named_step(job_name, install_name)["run"], env=environment)
+
+    assert failed.returncode != 0
+    assert github_output.read_text(encoding="utf-8") == ""

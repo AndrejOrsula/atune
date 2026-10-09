@@ -143,7 +143,8 @@ pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction
     }
 
     // A pure relation cannot safely align or sum vectors of different widths.
-    // The persisted study schema will own that invariant in a later slice.
+    // The persisted study schema owns that invariant: storage enforces one
+    // exact constraint arity per study.
     if let (Some(ca), Some(cb)) = (a.constraints, b.constraints)
         && ca.len() != cb.len()
     {

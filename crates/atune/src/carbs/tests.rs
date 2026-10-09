@@ -1,6 +1,6 @@
 //! Unit tests for the CARBS sampler: the cost convention validation, the
 //! deterministic acquisition, the driven/categorical split, the warmup fallback,
-//! and a compact set of goldens (the full oracle lives in
+//! and a compact set of exact goldens (the full oracle lives in
 //! `atune_bench/tests/carbs_oracle.rs`).
 
 #![allow(
@@ -73,7 +73,7 @@ fn meta(number: u64) -> TrialMeta {
     TrialMeta::derive(TrialId::new(number + 1), TrialNumber::new(number), SEED)
 }
 
-// ============================================================ goldens
+// =========================================================== exact goldens
 
 /// THE ANALYTIC EI GOLDEN: `σ·(φ(z) + z·Φ(z))` against a 60-dps `mpmath`
 /// reference, with and without an exploration bias. A wrong `z` or a dropped
@@ -368,6 +368,32 @@ fn below_warmup_carbs_equals_qmc() {
         carbs, qmc,
         "below the warmup floor CARBS must be the Qmc draw"
     );
+}
+
+/// A finite but unrepresentable objective spread makes the GP fit refuse the
+/// model; CARBS must take its existing deterministic QMC fallback.
+#[test]
+fn extreme_objective_spread_falls_back_to_qmc() {
+    let space = two_float_space();
+    let mut view = StudyView::new(
+        STUDY,
+        vec![Direction::Maximize, Direction::Minimize],
+        Some(space.clone()),
+    );
+    for i in 0..12_u64 {
+        let x0 = -4.0 + 8.0 * (f64::from(u32::try_from(i).unwrap()) / 12.0);
+        let r = f64::from(u32::try_from(i % 5).unwrap()) / 5.0;
+        let perf = if i % 2 == 0 { -1e308 } else { 1e308 };
+        view.upsert(trial(i, x0, r, perf, (3.0 * r).exp()));
+    }
+
+    let got = Carbs::new()
+        .sample_relative(&view, &meta(12), &space)
+        .unwrap();
+    let qmc = Qmc::new()
+        .sample_relative(&view, &meta(12), &space)
+        .unwrap();
+    assert_eq!(got, qmc, "a refused finite-target model falls back to QMC");
 }
 
 /// The suggestion binds every declared parameter and each value lies in its

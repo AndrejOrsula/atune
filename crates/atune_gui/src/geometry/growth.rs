@@ -1,4 +1,4 @@
-//! View 8 — bounds over time.
+//! View 8 — bounds over time for an open search space.
 //!
 //! For one chosen numeric parameter, the range each trial was **actually
 //! drawn from**, plotted against the trial number — the strip that makes a
@@ -162,7 +162,7 @@ mod tests {
             Distribution::cat_labels(["a", "b"]).unwrap(),
         );
         view.upsert(t);
-        assert!(bounds_series(&view, "algo").is_empty());
-        assert!(bounds_series(&view, "missing").is_empty());
+        assert_eq!(bounds_series(&view, "algo"), [] as [BoundsAt; 0]);
+        assert_eq!(bounds_series(&view, "missing"), [] as [BoundsAt; 0]);
     }
 }

@@ -66,7 +66,10 @@ mod tests {
 
     #[test]
     fn an_empty_input_yields_no_bars() {
-        assert!(importance_bars(&[]).is_empty());
+        assert_eq!(
+            importance_bars(&[]),
+            [] as [crate::geometry::importance::ImportanceBar; 0]
+        );
     }
 
     #[test]

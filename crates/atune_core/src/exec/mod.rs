@@ -23,6 +23,14 @@
 //! `atune_core` piece rather than a CLI-private helper, because oniro drives
 //! the same executor.
 //!
+//! [`SpacedeckExecutor`] is the placement variant: it invokes spacedeck's
+//! machine-readable `run` command for one selected target, passes trial
+//! parameters and identity through spacedeck's explicit `--env` passthrough,
+//! and maps the single host result's payload exit code and stdout back to the
+//! ordinary objective result protocol. It never treats spacedeck's aggregate
+//! process exit code as the trainer's exit code. [`ENV_SPACEDECK_CLI`] may
+//! name the spacedeck executable; the default is `spacedeck` on `PATH`.
+//!
 //! ```no_run
 //! use atune_core::exec::{CommandTemplate, Subprocess};
 //! use atune_core::space::dsl;
@@ -146,8 +154,10 @@
 //! run.
 
 mod result;
+mod spacedeck;
 mod template;
 
+pub use spacedeck::SpacedeckExecutor;
 pub use template::CommandTemplate;
 
 use crate::error::{Error, Result};
@@ -312,6 +322,46 @@ pub const ENV_SEED: &str = "ATUNE_SEED";
 /// reference hand-off. Absent for an ordinary trial, so a program that never
 /// forks or resumes never sees it.
 pub const ENV_CHECKPOINT: &str = "ATUNE_CHECKPOINT";
+
+/// Names the `spacedeck` executable [`SpacedeckExecutor`] invokes, when the
+/// default — `spacedeck` on `PATH` — is not the one to use. Read once, when the
+/// executor is built; [`SpacedeckExecutor::cli_path`] overrides it.
+pub const ENV_SPACEDECK_CLI: &str = "SPACEDECK_CLI";
+
+fn set_spacedeck_child_identity(
+    command: &mut Command,
+    ctx: &TrialCtx<'_>,
+) -> Result<Vec<&'static str>> {
+    for key in [
+        ENV_STUDY,
+        ENV_TRIAL,
+        ENV_TRIAL_WORKER,
+        ENV_TRIAL_EPOCH,
+        ENV_TRIAL_NUMBER,
+        ENV_SEED,
+        ENV_CHECKPOINT,
+    ] {
+        command.env_remove(key);
+    }
+    command.env(ENV_STUDY, ctx.study_id().get().to_string());
+    let mut keys = vec![ENV_STUDY];
+    if let Some(token) = ctx.owner_token_if_live()? {
+        command
+            .env(ENV_TRIAL, token.trial_id().get().to_string())
+            .env(ENV_TRIAL_WORKER, token.worker().get().to_string())
+            .env(ENV_TRIAL_EPOCH, token.epoch().to_string());
+        keys.extend([ENV_TRIAL, ENV_TRIAL_WORKER, ENV_TRIAL_EPOCH]);
+    }
+    command
+        .env(ENV_TRIAL_NUMBER, ctx.meta().number.get().to_string())
+        .env(ENV_SEED, ctx.replicate_seed().to_string());
+    keys.extend([ENV_TRIAL_NUMBER, ENV_SEED]);
+    if let Some(reference) = ctx.parent_checkpoint() {
+        command.env(ENV_CHECKPOINT, reference);
+        keys.push(ENV_CHECKPOINT);
+    }
+    Ok(keys)
+}
 
 /// The default prefix for exported parameter environment variables.
 ///

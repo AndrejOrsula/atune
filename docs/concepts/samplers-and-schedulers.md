@@ -83,39 +83,6 @@ them is this:
 | **Curve extrapolation** — `FreezeThaw` | `Pause` | A trial that looks bad early might still win. It fits each curve, suspends the ones whose *asymptote* is not competitive, and wakes the most promising later — reversible, where a prune is not. |
 | **Neither** — `NopScheduler`, `Patient` | — | `NopScheduler` is the default and never intervenes. `Patient` is a **decorator**: it wraps another scheduler and swallows its prunes until a trial has gone *n* reports without improving on itself, which is the retrofit for a metric noisy enough to dip. |
 
-## Why a pruning example's curve falls
-
-This is the one rule to internalise before writing a pruned objective, and
-getting it wrong inverts the feature.
-
-**A pruned trial's objective value is its last intermediate value.** It is not
-discarded, and it is not treated as infinitely bad — successive halving depends
-on that, and so does every sampler learning from a pruned trial.
-
-Now suppose your reported metric *rises* with the resource — a cumulative
-reward, say, or an accuracy under a minimisation study. A trial killed at step 1
-records a small number. A trial that survived to step 27 records a large one.
-Under minimisation the killed trial then *beats* every trial that ran to
-completion, the study's best trial is one that was stopped for being bad, and a
-model-based sampler that learns from those records is steered away from the good
-region rather than towards it.
-
-That is not hypothetical. An earlier version of this repository's pruning
-example reported `value = x * step`; the best trial in the study was one pruned
-at step 1, and TPE converged on `x ≈ 5` when the optimum was `x = 0`. The
-example argued against the feature it documented.
-
-The fix is not a special case in the pruner. It is to report the quantity you
-are actually minimising, on a curve that improves with the resource — a **loss
-that decays towards a floor**, which is the shape a real learning curve has.
-Here is the corrected example's study, with the ladder and the sampler both set
-explicitly:
-
-{{ code_block("pruning", section="study") }}
-
-If your metric genuinely rises with the resource, minimise its negation, or
-maximise it and let the direction do the work. Do not leave the pruner to guess.
-
 ## What a scheduler can and cannot see
 
 Two limits are worth knowing, because they explain behaviour that otherwise
@@ -138,9 +105,10 @@ trial. The finished trial's per-seed results are also visible when it ends. See
 
 The two seams have different standings, and every implementation states its own:
 
-- **A stateless sampler is pre-determined.** The parameters of trial *n* depend
-  on the study seed, *n* and the space, and on nothing else — not on the worker
-  count, not on completion order.
+- **A stateless sampler is pre-determined.** Over a fixed space with no
+  enqueued trials, the parameters of trial *n* depend on the study seed, *n*
+  and the space, and on nothing else — not on the worker count, not on
+  completion order.
 - **Everything else is replayable, not pre-determined.** A history-dependent
   sampler and every real scheduler decide from the set of trials that have
   finished, and under parallelism that set depends on thread scheduling. Under a

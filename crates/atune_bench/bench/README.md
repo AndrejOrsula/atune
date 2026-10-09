@@ -14,7 +14,7 @@ harness, against an Optuna reference arm on the same problems, budget and seeds.
 | `run_suite.sh` | The reproduction script: builds `atune-solver`, assembles the arms and problems, preflights the matrix, runs it, writes `result.json` + kurobako's `report.md` |
 | `optuna_solver.py` | The Optuna reference arm — a kurobako solver adapter for a *current* Optuna (see below) |
 | `summarize.py` | Distils a run into `summary.json`, `RESULTS.md` and the self-contained `benchmark.html` |
-| `summary.json`, `RESULTS.md`, `benchmark.html` | The committed artifacts of the last run |
+| `summary.json`, `RESULTS.md`, `benchmark.html` | The committed artifacts of the last reviewed run |
 | `oracle.json` | The in-repo oracle's committed numbers (`ATUNE_BENCH_JSON=… cargo run --locked --release -p atune_bench --bin atune-bench -- 120 8`) — the file the guide's oracle tables cite; deterministic for fixed source, lockfile and toolchain |
 
 The raw `result.json` is **not** committed: it is tens of megabytes and fully
@@ -23,14 +23,9 @@ finals), and it alone is enough to redraw the page.
 
 ## Running it
 
-The recorded measurement used a clean checkout at
-`an earlier source revision`; verify that `git status --porcelain`
-is empty and `git rev-parse HEAD` prints the recorded revision when inspecting its source.
-The checked-in universal hash lock was added afterward: it makes candidate
-refreshes exact with `--require-hashes`, but does not recover the historical run's
-missing package and toolchain record. An unpinned install is not equivalent
-evidence. Run the recipe from a clean checkout of the revision containing this
-lock; the historical checkout is provenance evidence and predates it.
+The committed artifacts were measured at commit
+`an earlier source revision`, before the hash lock below existed;
+run the recipe from a clean checkout that contains the lock.
 
 ```console
 $ cargo install kurobako --version 0.2.10 --locked   # documented candidate recipe pin
@@ -72,24 +67,13 @@ problem definitions are part of the measurement. Set `KUROBAKO_PIN` to have
 the script warn if the installed harness version differs; otherwise it records
 the installed version without asserting a historical one.
 
-**When the committed artifacts were measured.** The artifacts stamp it
-themselves since the 2026-08-26 re-run: `run_suite.sh` passes the date and the
-measured commit (with a `+dirty` marker for an uncommitted worktree) to
-`summarize.py`, which writes them into `summary.json`'s provenance and the
-`run:` line of `RESULTS.md` — and a later `--summary` replay keeps the
-original run's stamp rather than the replay's. If the samplers change after
-the stamped commit, the numbers describe the stamped tree until the suite is
-re-run.
-
-New summaries also carry an `environment` provenance record: a full git SHA and
-dirty flag, UTC capture time, host OS/earlier design notes, CPU model/count, the
-Rust toolchain, the optional benchmark Python interpreter, and exact Python
-package versions for Optuna, SciPy, cmaes, NumPy, and kurobako. A fact that could
-not be collected is stored as `null`; renderers label it `unavailable`. Replaying
-an existing summary never replaces its captured environment with the machine
-doing the replay. The committed 2026-08-26 summary predates this record, so its
-generated harness header is explicitly `(unavailable)`; the `0.2.10` pin above
-is the historical reproduction recipe, not a value recovered from that summary.
+**Provenance.** `run_suite.sh` stamps the run date and measured commit (with
+`+dirty` for an uncommitted worktree) into `summary.json` and the `run:` line of
+`RESULTS.md`, plus an `environment` record (git SHA, UTC time, host, CPU, Rust
+toolchain, Python interpreter, and exact package versions; uncollectable facts
+are `null`, rendered `unavailable`). A `--summary` replay keeps the original
+stamp and environment. The committed summary predates the environment record,
+so its harness header reads `(unavailable)`.
 
 ## What the suite measures — and what it does not
 
@@ -103,7 +87,8 @@ problem and a log-uniform one so the protocol's discrete and log domains are
 exercised at suite scale.
 
 It does **not** measure the multi-fidelity path: no pruning, no scheduler, no
-RL workload. atune's schedulers (ASHA, median, DEHB, PBT, PB2, FreezeThaw) are
+RL workload. atune's multi-fidelity samplers and schedulers (ASHA, median, DEHB,
+PBT, PB2, FreezeThaw) are
 guarded by the in-repo oracles in `crates/atune_bench/tests/` and by the oniro
 payoff study, not here. Solver wall-clock is reported per arm but never ranked
 on: the reference arm pays a Python round-trip per protocol message that the
@@ -118,10 +103,10 @@ counterpart in the table; read it against `optuna-tpe` and `optuna-cmaes`.
 Three scale-free statistics, because raw values are incomparable across problems
 (Sphere lives near 0, Rastrigin in the tens). Each has a different failure mode,
 so a claim that survives all three is not a normalization artifact. The rules
-that matter, all of which were wrong in the first draft and moved the table:
+that matter:
 
-- **Repeats are aligned by seed**, never by arrival order (see the kurobako fact
-  above). Every per-repeat value is carried as a `(seed, value)` pair.
+- **Repeats are aligned by seed**, never by arrival order (see the kurobako facts
+  below). Every per-repeat value is carried as a `(seed, value)` pair.
 - **The baseline column is `kurobako-random`**, not atune's own random arm: a
   baseline supplied by the project being measured is a weak one to beat, and
   that arm shares no code with atune.
@@ -145,10 +130,6 @@ that matter, all of which were wrong in the first draft and moved the table:
 
 Learned by running it, each one having cost a failed run:
 
-- **Recipes need `--` before the program path**: `kurobako solver --name x command -- /path/to/solver --flag` — without it kurobako's own parser claims
-  the solver's flags.
-- **Multi-value flags swallow subcommands**: `kurobako problem sigopt --dim 3 --int 0 1 2 sphere` silently consumes `sphere` as an `--int` value and prints
-  help. Use the `--int=0 --int=1 …` form.
 - **Several evalset functions are defined at one canonical dimension only**, and
   the problem side *asserts* when `--dim` disagrees: Rastrigin is 8, RosenbrockLog
   is 11, Shekel05 is 4. The assertion aborts the run, not the study.
@@ -168,21 +149,5 @@ Learned by running it, each one having cost a failed run:
 - **`kurobako plot` needs gnuplot**, which is not assumed here; `summarize.py`
   draws the curves itself as inline SVG.
 
-## Why this repository carries its own Optuna adapter
-
-kurobako ships an Optuna solver recipe (`kurobako solver optuna`) that embeds
-the `kurobako` PyPI package's bridge. That bridge is from 2021 and calls
-Optuna's private `Study._log_completed_trial(frozen_trial)`, which gained two
-required arguments in Optuna 4:
-
-```
-TypeError: Study._log_completed_trial() missing 2 required positional
-arguments: 'number' and 'params'
-```
-
-Everything else in it is public Optuna API and is the reference translation of
-kurobako's parameter domains — the code the comparison *should* run. So
-`optuna_solver.py` keeps that bridge verbatim and neutralizes the one stale
-call, which is a logging side effect. The alternative — pinning an old Optuna —
-would benchmark against a version nobody runs, and against a different version
-than the one atune's `optuna-rdb`/`optuna_compat` interop targets.
+The bundled Optuna adapter documents the compatibility patch needed by
+kurobako's built-in bridge in `optuna_solver.py`.

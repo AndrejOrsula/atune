@@ -1,6 +1,6 @@
-//! Growth measurement and policy vocabulary covers open-range declarations,
-//! validation, and the growth rule; see [open search
-//! spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/).
+//! Growth measurement and policy vocabulary for [open search
+//! spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/):
+//! declaration, validation and the growth rule.
 //!
 //! This module provides the complete open-range vocabulary and engine. It
 //! measures evidence (`top_set`, `band`, `pressure`), validates declarations,
@@ -31,18 +31,13 @@
 //! # The active half
 //!
 //! [`widen`] and [`widen_with`] are what actually move a bound:
-//! [`GrowthReplay`] replays the growth rule — the formulas, the cooldown,
-//! the failure veto and sign barrier — deterministically over a study
-//! view, and the ask path interposes the result between space inference
-//! and sampling. Persisting a policy, the write-once seed
-//! check, the DSL and derive spellings and the
-//! `suggest_open_*` methods live with the study handle and its callers;
-//! what is *here* is everything that computes, and nothing that stores.
-
-// (declaration, // (validation, (the growth rule,
-// (the veto, (replay and its cache) and (platform
-// exactness).
-
+//! [`GrowthReplay`] replays the growth rule — the expansion formulas, the
+//! cooldown, the failure veto and the sign barrier — deterministically over
+//! a study view, and the ask path interposes the result between space
+//! inference and sampling. Persisting a policy, the write-once seed check,
+//! the DSL and derive spellings and the `suggest_open_*` methods live with
+//! the study handle and its callers; what is *here* is everything that
+//! computes, and nothing that stores.
 use crate::error::{Error, Result};
 use crate::pareto::{
     Point, constraint_front_indices, crowding_distance, pareto_front_indices, quality_cmp,
@@ -104,7 +99,7 @@ const MAX_TOP_SET: usize = 64;
 // -------------------------------------------------------------- top set
 
 /// The completed trials that vote on where a study's optimum is — the
-/// candidate and top-set construction. Reused across every parameter: the
+/// growth rule's candidate and top-set construction. Reused across every parameter: the
 /// same top set is what [`pressure`] measures crowding against for each open
 /// parameter in turn, so a caller builds it once per decision point rather
 /// than once per parameter.
@@ -202,7 +197,7 @@ fn best_quartile(mut candidates: Vec<&FrozenTrial>, direction: Direction) -> Vec
     candidates
 }
 
-/// `clamp(ceil(0.25 * n, 4, 64)`, capped at `n` itself — the top-set size
+/// `clamp(ceil(0.25 * n), 4, 64)`, capped at `n` itself — the top-set size
 /// for the single-objective branch.
 ///
 /// The floor of 4 is a target, not a guarantee: with fewer than 4 candidates
@@ -302,10 +297,11 @@ fn pareto_capped<'a>(
 /// Both branches above compute the same magnitude regardless of which side
 /// is asked about, so this function ignores `side` today and returns the
 /// same [`Band`] for [`Side::Low`] and [`Side::High`] alike. It is still a
-/// parameter because spells `band(dist, side)`, while the growth engine
-/// already treats the sides independently: clamps only the low side of a
-/// linear range at zero, and the `limit` can itself be one-sided. Keeping
-/// `side` in this measurement signature preserves that distinction for callers.
+/// parameter because the growth rule is stated per side, `band(dist, side)`,
+/// and the growth engine already treats the sides independently: the sign
+/// barrier clamps only the low side of a linear range at zero, and a `limit`
+/// can itself be one-sided. Keeping `side` in this measurement signature
+/// preserves that distinction for callers.
 ///
 /// # Errors
 ///
@@ -332,9 +328,9 @@ fn pareto_capped<'a>(
 /// ```
 #[allow(
     unused_variables,
-    reason = "the band's magnitude is symmetric today; `side` is accepted because the API spells \
-              `band(dist, side)` and the growth engine's asymmetric rules \
-              (the zero clamp, the `limit` behavior) should change this function's body, not every \
+    reason = "the band's magnitude is symmetric today; `side` is accepted because the growth \
+              rule is stated per side and the growth engine's asymmetric rules \
+              (the zero clamp, a one-sided `limit`) should change this function's body, not every \
               caller's signature -- see \
               the doc comment above"
 )]
@@ -382,7 +378,7 @@ fn discrete_band_count(cardinality: u64) -> u64 {
 // -------------------------------------------------------------- pressure
 
 /// The crowding fraction on `side`: the share of the top set that [`band`]
-/// counts as "at the bound" there — the
+/// counts as "at the bound" there —
 /// `pressure(side S) = |{ t in top set : t is in band(dist, S) }| / |top set|`.
 ///
 /// # `values` and `top_set_len` count two different things, on purpose
@@ -392,7 +388,7 @@ fn discrete_band_count(cardinality: u64) -> u64 {
 /// ones that did not record it (a trial that never took a conditional branch
 /// simply contributes no entry). `top_set_len` is `|top set|`: the size of
 /// the whole top set [`top_set`] produced, regardless of how many of its
-/// trials happen to carry this particular parameter. the formula divides by
+/// trials happen to carry this particular parameter. The formula divides by
 /// the *second* number, never the first; the two coincide only when every
 /// top-set trial recorded the parameter, which is not true for one reached
 /// through a conditional branch.
@@ -407,7 +403,7 @@ fn discrete_band_count(cardinality: u64) -> u64 {
 /// global, not per-parameter: there is no separate, smaller warmup for a
 /// branch most trials never take. atune documents conditional parameters as
 /// a supported pattern, so a reader of this function will meet this case —
-/// it is the formula's own reading, not a gap in it.
+/// it is what the formula itself says, not a gap in it.
 ///
 /// # Out-of-range values are the strongest evidence, not an error
 ///
@@ -539,7 +535,7 @@ fn value_in_band(dist: &Distribution, crowding_band: Band, side: Side, value: &P
 /// [`Distribution::to_unit`].
 ///
 /// A value at or beyond a bound is in that bound's band without ever calling
-/// `to_unit` — the growth rule requires this, and `to_unit` itself errors on an
+/// `to_unit` — [`pressure`] requires this, and `to_unit` itself errors on an
 /// out-of-range value rather than clamping it. Only a value strictly inside
 /// `(low, high)` needs the transform, and at that point `to_unit` cannot fail
 /// (the distribution was already validated, and the value is in range and
@@ -632,7 +628,7 @@ fn int_membership(v: i64, low: i64, step: i64, count: u64, cardinality: u64, sid
 /// A deliberately different vocabulary from [`Side`]: [`Side`] names which
 /// *bound* a measurement is about (`Low`/`High`); `Sides` names which
 /// *direction(s)* a policy lets grow, matching how a user writes the
-/// declaration.
+/// declaration (`open=up` / `open=down` / bare `open` for both).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -646,7 +642,7 @@ pub enum Sides {
     Both,
 }
 
-/// How [`Open::around`]'s seed is derived from a center value -- the
+/// How [`Open::around`]'s seed is derived from a center value -- the DSL's
 /// `around`, one function name covering both scales via which keyword it is
 /// given.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -659,8 +655,8 @@ pub enum Spread {
     Plus(f64),
 }
 
-/// Why a growth decision was taken or refused -- the brakes and the two
-/// outcomes of its failure veto.
+/// Why a growth decision was taken or refused -- the growth brakes and the
+/// two outcomes of the failure veto.
 ///
 /// Declared here because replay, widening, and study events share this stable
 /// policy vocabulary.
@@ -753,7 +749,7 @@ impl From<RangeToInclusive<f64>> for LimitBound {
 /// `limit` (a named `{"low": ..., "high": ...}` pair, never a bare tuple),
 /// `factor` and `max_expansions` -- and compares with [`PartialEq`], not
 /// [`Eq`]: it holds `f64` fields, and every one of them is validated finite
-/// so [`PartialEq`] already behaves as a total equality in
+/// by [`Open::validate`], so [`PartialEq`] already behaves as a total equality in
 /// practice without claiming the stronger trait for a type that holds a
 /// float (matching [`crate::space::Assignment`]'s own reasoning).
 ///
@@ -847,8 +843,8 @@ impl SpacePolicy {
         Self(BTreeMap::new())
     }
 
-    /// Declares `name` open under `open`, validating it first
-    /// -- see [`Open::validate`]. Chainable; a later call for the
+    /// Declares `name` open under `open`, validating it first (see
+    /// [`Open::validate`]). Chainable; a later call for the
     /// same name replaces the earlier one.
     ///
     /// # Errors
@@ -939,7 +935,7 @@ impl Open {
         })
     }
 
-    /// An open seed centered at `center`, spread by `spread` -- the
+    /// An open seed centered at `center`, spread by `spread` -- the DSL's
     /// `around`, the "no idea at all" declaration. [`Spread::Times`] is
     /// multiplicative and samples logarithmically:
     /// `[center / f, center * f]`. [`Spread::Plus`] is additive and samples
@@ -1045,7 +1041,7 @@ impl Open {
 
     /// Sets a hard bound on one side, merging with whatever the other side
     /// already had. Spelled with `..=`/`..` on the standard range types --
-    /// settles `.=` as the one spelling for a limit, because a limit
+    /// `..=` is the one spelling for a limit, because a limit
     /// is *attainable*: `..=1.0` sets the upper bound at `1.0`, `1e-8..`
     /// sets the lower bound at `1e-8`. Calling this twice, once per side,
     /// sets both.
@@ -1060,7 +1056,7 @@ impl Open {
 
     /// Overrides the default growth factor (`2.0`): the span is multiplied
     /// by this on each growth step. Validated by [`Open::validate`], not
-    /// here -.
+    /// here.
     #[must_use]
     pub fn factor(mut self, factor: f64) -> Self {
         self.factor = factor;
@@ -1068,7 +1064,7 @@ impl Open {
     }
 
     /// Overrides the default expansion cap (`8`, counted per side).
-    /// Validated by [`Open::validate`], not here -.
+    /// Validated by [`Open::validate`], not here.
     #[must_use]
     pub fn max_expansions(mut self, max_expansions: u32) -> Self {
         self.max_expansions = max_expansions;
@@ -1076,7 +1072,7 @@ impl Open {
     }
 
     /// Checks this policy's own declaration-time invariants.
-    /// This is the single function that owns policy
+    /// **This is the single function that owns policy
     /// validation.** `#[derive(Space)]` rejects malformed attribute
     /// combinations at compile time, while its generated policy construction
     /// routes values through this runtime validation. The rules below remain
@@ -1089,7 +1085,7 @@ impl Open {
     ///   [`Spread`] is caught: [`Open::around`] bakes `Spread`'s value into
     ///   the seed's bounds before `Open` ever stores it, so an infinite or
     ///   `NaN` `Spread` surfaces here as a non-finite seed bound, not as a
-    /// separate rule;
+    ///   separate rule ([`Error::InvalidSpace`]);
     /// - the seed is an ordered distribution -- [`Distribution::Float`] or
     ///   [`Distribution::Int`] ([`Error::Unsupported`] otherwise: a
     ///   categorical or boolean parameter has no bound to grow);
@@ -1098,7 +1094,7 @@ impl Open {
     /// - `max_expansions` is at most `64`;
     /// - every bound of `limit` is finite, when set;
     /// - no bound of `limit` excludes the seed's own range;
-    /// - no bound of `limit` sits on a side `sides` does not permit to move
+    /// - no bound of `limit` sits on a side `sides` does not permit to move.
     ///
     /// # Errors
     ///
@@ -1242,7 +1238,7 @@ impl Open {
 /// [`Distribution::int_step`] -- and that value would then fail to equal
 /// itself across a serde round trip: serialize keeps the off-grid `high`
 /// verbatim, deserialize snaps it onto the grid via `Distribution`'s own
-/// repr. the write-once resume comparison would then report a policy
+/// repr. The write-once resume comparison would then report a policy
 /// changed when the user never touched it.
 ///
 /// An already-invalid seed (non-finite, `low > high`, …) is returned
@@ -1346,19 +1342,19 @@ mod tests {
     const STUDY: StudyId = StudyId::new(1);
 
     /// The tripwire for the recorded two-copy seam: the doctor's
-    /// `rules::widened` renders **fixed ×2** advice
-    /// in the `atune` facade, agreeing with this engine only because the
-    /// default factor is 2.0. Its own half of the coupling is pinned there
+    /// `rules::widened` renders **fixed ×2** advice in the `atune` facade,
+    /// agreeing with this engine only because the default factor is 2.0. Its
+    /// own half of the coupling is pinned there
     /// (`widened_doubles_the_span_in_the_right_coordinates`); this half pins
     /// the factor. If this test reds, do not just edit the number: the advice
-    /// and the growth rule are about to drift; that is the
-    /// moment the dedup stops being optional.
+    /// and the growth rule are about to drift, and that is the moment the
+    /// dedup stops being optional.
     #[test]
     fn the_default_factor_is_the_one_the_doctors_advice_hardcodes() {
         assert!(
             (super::DEFAULT_FACTOR - 2.0).abs() < f64::EPSILON,
             "DEFAULT_FACTOR moved from 2.0: dedup `rules::widened` with `widen` \
-             per spec \u{a7}18 row 41 before shipping the new factor"
+             before shipping the new factor"
         );
     }
 
@@ -1391,7 +1387,7 @@ mod tests {
             Band::Continuous { width: 0.02 },
             "log scaling does not change the band shape, only what pressure does with it"
         );
-        // int(1, 4): cardinality 4, ceil(0.02 * 4) = 1 -- the spec's own example.
+        // int(1, 4): cardinality 4, ceil(0.02 * 4) = 1 -- the example in `band`'s own doc.
         assert_eq!(
             band(&Distribution::int(1, 4).unwrap(), Side::High).unwrap(),
             Band::Discrete { count: 1 }
@@ -1479,8 +1475,8 @@ mod tests {
     }
 
     /// A value linearly close to `low` can sit nowhere near it in log space,
-    /// and `pressure` must follow the transformed coordinate ("band is a
-    /// band in the transformed coordinate, not in the value").
+    /// and `pressure` must follow the transformed coordinate: the band is a
+    /// band in the transformed coordinate, not in the value.
     #[test]
     fn pressure_on_a_log_parameter_uses_the_transformed_coordinate() {
         let linear = Distribution::float(1.0, 1000.0).unwrap();
@@ -1493,7 +1489,7 @@ mod tests {
         assert_eq!(pressure(&log, Side::Low, &top, top.len()).unwrap(), 0.0);
     }
 
-    /// the formula divides by `|top set|`, not by how many of its trials
+    /// The pressure formula divides by `|top set|`, not by how many of its trials
     /// happened to record this parameter -- a conditional (define-by-run)
     /// branch that only 3 of a 16-member top set ever took cannot reach the
     /// `pressure >= 0.5` firing threshold on its own, even when every one of
@@ -1524,7 +1520,7 @@ mod tests {
         assert_eq!(pressure(&d, Side::High, &[], 4).unwrap(), 0.0);
     }
 
-    /// the formula has `|top set|` in the denominator: an empty top set has
+    /// The pressure formula has `|top set|` in the denominator: an empty top set has
     /// no evidence to measure crowding against, so this is refused rather
     /// than answering `0.0` for a `0 / 0`.
     #[test]
@@ -1603,7 +1599,7 @@ mod tests {
         );
     }
 
-    /// a value outside the current range is the strongest evidence of
+    /// A value outside the current range is the strongest evidence of
     /// crowding, not an error and not dropped.
     #[test]
     fn pressure_clamps_out_of_range_values_instead_of_erroring() {
@@ -1882,7 +1878,7 @@ mod tests {
         ));
     }
 
-    /// `self.seed.validate?` (bullet 0) is what catches a malformed
+    /// `self.seed.validate()?` (bullet 0) is what catches a malformed
     /// seed -- a non-finite bound, an inverted range, a non-positive `log`
     /// low -- and it is also where a non-finite [`Spread`] surfaces, since
     /// [`Open::around`] bakes `Spread`'s value into the seed's bounds
@@ -1900,8 +1896,8 @@ mod tests {
             Err(Error::InvalidSpace(_))
         ));
         // A non-finite bound reached through `Spread`, not written directly
-        // -- the validation rule ("every float in a policy must be finite,
-        // `limit` **and** `Spread` included").
+        // -- every float in a policy must be finite, `limit` **and**
+        // `Spread` included.
         assert!(matches!(
             Open::around(1.0, Spread::Times(f64::INFINITY)).validate(),
             Err(Error::InvalidSpace(_))
@@ -1918,8 +1914,8 @@ mod tests {
         ));
     }
 
-    /// a degenerate seed cannot grow. All three shapes the section
-    /// names -- a zero-span linear float, a zero-span stepped float, and a
+    /// A degenerate seed cannot grow. All three zero-span shapes
+    /// -- a zero-span linear float, a zero-span stepped float, and a
     /// zero-span int -- must be refused alike.
     #[test]
     fn open_validate_rejects_zero_span_seeds() {
@@ -1991,7 +1987,7 @@ mod tests {
         ));
     }
 
-    /// every float in a policy must be finite, `limit` included -- an
+    /// Every float in a policy must be finite, `limit` included -- an
     /// unbounded side is spelled by omitting the limit, never by `inf`.
     ///
     /// `+inf` as a low limit and `-inf` as a high limit both *also* satisfy
@@ -2003,9 +1999,9 @@ mod tests {
     /// "excludes the seed" does *not* coincidentally catch: `-inf` as a low
     /// limit and `+inf` as a high limit are each *more permissive* than any
     /// finite seed bound, so only the finiteness check can refuse them --
-    /// and `.=f64::INFINITY` is exactly the spelling exists for
-    /// ("an unbounded side is spelled by omitting the limit, never by
-    /// `inf`").
+    /// and `..=f64::INFINITY` is exactly the spelling the finiteness rule
+    /// exists for (an unbounded side is spelled by omitting the limit, never
+    /// by `inf`).
     #[test]
     fn open_validate_rejects_a_non_finite_limit() {
         fn invalid_space_message(open: &Open) -> String {
@@ -2031,12 +2027,12 @@ mod tests {
         }
     }
 
-    /// a limit whose side excludes its own seed is refused -- a
+    /// A limit whose side excludes its own seed is refused -- a
     /// ceiling below the seed's own high, or a floor above the seed's own
     /// low.
     #[test]
     fn open_validate_rejects_a_limit_that_excludes_the_seed() {
-        // loguniform(1e-5, 1e-2, open, limit=..=1e-3): the spec's own example.
+        // loguniform(1e-5, 1e-2, open, limit=..=1e-3): `Open::validate`'s own example.
         assert!(matches!(
             Open::log(1e-5..=1e-2).limit(..=1e-3).validate(),
             Err(Error::InvalidSpace(_))
@@ -2047,12 +2043,12 @@ mod tests {
             Err(Error::InvalidSpace(_))
         ));
         // A limit that sits exactly on the seed's own bound is attainable,
-        // not excluding -- `.=` means the limit is reachable.
+        // not excluding -- `..=` means the limit is reachable.
         assert!(Open::log(1e-5..=1e-2).limit(..=1e-2).validate().is_ok());
         assert!(Open::linear(1.0..=10.0).limit(1.0..).validate().is_ok());
     }
 
-    /// a limit whose side contradicts the declared `Sides` is
+    /// A limit whose side contradicts the declared `Sides` is
     /// refused -- a limit on a side that can never move.
     #[test]
     fn open_validate_rejects_a_limit_that_contradicts_sides() {
@@ -2095,7 +2091,7 @@ mod tests {
         );
     }
 
-    /// Defaults match the data model: `Sides::Both`, no limit on either
+    /// The documented defaults: `Sides::Both`, no limit on either
     /// side, `factor = 2.0`, `max_expansions = 8`.
     #[test]
     fn open_defaults_match_the_spec() {
@@ -2153,7 +2149,7 @@ mod tests {
         );
     }
 
-    /// the own worked examples for `around`: `times` is multiplicative
+    /// The worked examples for `around`: `times` is multiplicative
     /// and logarithmic, `plus` is additive and linear.
     #[test]
     fn open_around_matches_the_spec_worked_examples() {
@@ -2222,7 +2218,7 @@ mod tests {
         }
     }
 
-    /// the write-once resume comparison depends on equality being exact,
+    /// The write-once resume comparison depends on equality being exact,
     /// which depends on every valid `Open` surviving a serde round trip --
     /// including one built from a hand-built, off-grid stepped
     /// `Distribution`. `Distribution::validate` does not check grid
@@ -2350,7 +2346,7 @@ mod tests {
         assert!(value.get("momentum").is_some());
     }
 
-    /// /, and the precedent [`Distribution`]'s own `DistributionRepr`
+    /// The precedent [`Distribution`]'s own `DistributionRepr`
     /// sets (`space/distribution.rs`): deserialization must run the same
     /// validation the constructors do, so a hand-edited state blob cannot
     /// introduce what [`Open::validate`] would refuse and have it reload
@@ -2360,7 +2356,7 @@ mod tests {
     #[test]
     fn open_deserialize_runs_validate() {
         // `max_expansions` above the cap -- exactly the ask-path
-        // denial-of-service exists to bound; `u32::MAX` parses as a
+        // denial-of-service the cap exists to bound; `u32::MAX` parses as a
         // `u32` without incident, so only `Open::validate` stops it.
         let too_many_expansions = format!(
             r#"{{"seed":{{"Float":{{"low":1e-5,"high":1e-2,"log":true,"step":null}}}},
@@ -2373,7 +2369,7 @@ mod tests {
             "max_expansions above the cap must not reload silently"
         );
 
-        // `factor == 1.0`: the exact no-op policy refuses.
+        // `factor == 1.0`: the exact no-op policy validation refuses.
         let no_op_factor = r#"{"seed":{"Float":{"low":0.0,"high":1.0,"log":false,"step":null}},
             "sides":"Both","limit":{"low":null,"high":null},"factor":1.0,"max_expansions":8}"#;
         assert!(
@@ -2382,7 +2378,7 @@ mod tests {
         );
 
         // A `limit` that excludes the seed's own high bound -- the
-        // spec's own `loguniform(1e-5,1e-2,limit=..=1e-3)` example.
+        // same `loguniform(1e-5,1e-2,limit=..=1e-3)` example.
         let excludes_seed = r#"{"seed":{"Float":{"low":1e-5,"high":1e-2,"log":true,"step":null}},
             "sides":"Both","limit":{"low":null,"high":1e-3},"factor":2.0,"max_expansions":8}"#;
         assert!(
@@ -2684,7 +2680,7 @@ mod tests {
                 log: false,
                 step: None
             }),
-            "The policy is a partial declared space, injected live"
+            "the policy is a partial declared space, injected live"
         );
     }
 
@@ -2727,7 +2723,7 @@ mod tests {
 
     #[test]
     fn stepped_growth_keeps_every_recorded_grid_point_supported() {
-        // the grid closure: int_step(0, 10, 3) supports {0, 3, 6, 9};
+        // Grid closure: int_step(0, 10, 3) supports {0, 3, 6, 9};
         // growth by whole steps keeps each supported after the move.
         let seed = Distribution::int_step(0, 10, 3).unwrap();
         let policy = SpacePolicy::new()
@@ -2784,7 +2780,7 @@ mod tests {
 /// One growth decision the replay took, in the order it took them — the
 /// record the study loop turns into a `StudyEvent` and an `atune run`
 /// line, and the doctor turns into a finding. Carries the parameter *name*
-/// (this is an in-process record, not the `Copy` event; the name-sorted
+/// (this is an in-process record, not the `Copy` event; the event's name-sorted
 /// index is derived by the emitter).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrowthDecision {
@@ -2794,7 +2790,7 @@ pub struct GrowthDecision {
     pub name: String,
     /// The side it concerns.
     pub side: Side,
-    /// What was decided.
+    /// What was decided (any of the seven `GrowthReason`s).
     pub reason: GrowthReason,
     /// The live distribution *after* the decision — what a terminal line
     /// renders. Bounds stay out of the `StudyEvent`; a decision
@@ -2805,7 +2801,7 @@ pub struct GrowthDecision {
 /// One side's replay state.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct SideState {
-    /// Expansions taken.
+    /// Expansions taken (the expansion cap counts per side).
     expansions: u32,
     /// The brake that froze this side, if any. A frozen side never moves
     /// again — including by rollback, which freezes as it moves.
@@ -2816,10 +2812,10 @@ struct SideState {
     last_moved_at: Option<u64>,
     /// The band the most recent expansion added — `(inner, outer]` in raw
     /// coordinates, `inner` being the pre-expansion bound. `None` before
-    /// the first expansion.
+    /// the first expansion (the first step is unprotected).
     band: Option<(f64, f64)>,
     /// Veto bookkeeping for [`band`](SideState::band): per configuration,
-    /// whether **every** terminal trial of it failed.
+    /// whether **every** terminal trial of it failed (the veto counts configurations, not trials).
     configs: BTreeMap<ConfigKey, bool>,
 }
 
@@ -2910,8 +2906,8 @@ struct Candidate {
     open_values: BTreeMap<String, ParamValue>,
 }
 
-/// The growth rule replayed from the seed — the derived-by-replay state,
-/// advanced incrementally per the two cache rules (evaluate every
+/// The growth rule replayed from the seed — derived by replay, never stored,
+/// and advanced incrementally per two cache rules (evaluate every
 /// decision point in an interval; roll back and re-advance when a gap fills
 /// below the watermark). Pure over the finished prefix it has consumed:
 /// advancing twice over the same view is a no-op, and a cold replay of the
@@ -3018,7 +3014,7 @@ impl GrowthReplay {
 
     /// Advances over every finished trial the view holds that this replay
     /// has not consumed, evaluating the rule at each decision point in
-    /// order. A finished trial arriving **below** the
+    /// order, reusing prior decisions. A finished trial arriving **below** the
     /// watermark — a filled gap, a resumed `Paused` trial — resets the
     /// replay to the seed and re-consumes everything: rare
     /// by construction, and what makes `warm == cold` unconditional.
@@ -3145,7 +3141,7 @@ impl GrowthReplay {
         }
     }
 
-    /// One decision point, after a completed trial.
+    /// One decision point (the firing rule), after a completed trial.
     fn evaluate(&mut self, view: &StudyView) {
         let Some(direction) = self.direction else {
             return;
@@ -3191,7 +3187,7 @@ impl GrowthReplay {
         }
     }
 
-    /// the per-side guards, then the brakes, then the move.
+    /// The per-side guards, then the brakes, then the move.
     fn evaluate_side(
         &mut self,
         name: &str,
@@ -3228,7 +3224,7 @@ impl GrowthReplay {
             return;
         };
         // Pressure over the top set, counting only members that recorded
-        // the parameter, against the whole top-set size.
+        // the parameter, against the whole top-set size (out-of-range values clamp).
         let values: Vec<ParamValue> = top
             .iter()
             .filter_map(|&index| self.candidates[index].open_values.get(name).copied())
@@ -3261,7 +3257,7 @@ impl GrowthReplay {
         self.fire(name, side);
     }
 
-    /// the two-tier failure veto over the side's active band. Returns
+    /// The two-tier failure veto over the side's active band. Returns
     /// `true` if it decided anything (the side is then frozen either way).
     fn apply_veto(&mut self, name: &str, side: Side, view: &StudyView) -> bool {
         let Some(param) = self.params.get(name) else {
@@ -3284,7 +3280,7 @@ impl GrowthReplay {
             return false; // no majority failed.
         }
         let all_failed = failed == total;
-        // the guard: a running (or paused) trial with a value in the
+        // The rollback guard: a running (or paused) trial with a value in the
         // band blocks the rollback tier, never the freeze tier.
         let running_in_band = view.running().any(|trial| {
             trial
@@ -3333,7 +3329,7 @@ impl GrowthReplay {
         true
     }
 
-    /// The move itself: propose, brake, or grow.
+    /// The move itself: propose (the growth formulas), brake (brakes 1–4), or grow.
     fn fire(&mut self, name: &str, side: Side) {
         let completed = self.completed;
         let Some(param) = self.params.get_mut(name) else {
@@ -3353,7 +3349,7 @@ impl GrowthReplay {
         match propose(&param.live, side, param.open.factor_value()) {
             Proposal::Grow(live, inner_edge) => {
                 // Brake 1: a proposal past the limit lands exactly ON the
-                // limit and freezes.
+                // limit (a limit is attainable) and freezes.
                 let limit = match side {
                     Side::Low => param.open.limit_low(),
                     Side::High => param.open.limit_high(),
@@ -3436,20 +3432,20 @@ enum Proposal {
     /// Grow to this distribution; the second field is the pre-move bound in
     /// raw coordinates (the new band's inner edge).
     Grow(Distribution, f64),
-    /// a linear side reached zero without crossing it — the move
+    /// The sign barrier: a linear side reached zero without crossing it — the move
     /// lands exactly at zero and the side freezes.
     AtSignBarrier(Distribution),
-    /// the brakes 3–4: the proposal left its own type.
+    /// Brakes 3–4: the proposal left its own type.
     Brake(GrowthReason),
 }
 
-/// the growth formulas with the four `NotRepresentable` clauses as a
+/// The growth formulas with their four `NotRepresentable` clauses as a
 /// **pre-check**: no constructor is ever handed a bound to reject, because
 /// `validate`, `StateBlob` and the remote wire all trust the invariant that
 /// a built distribution's bounds are finite.
 #[allow(
     clippy::too_many_lines,
-    reason = "one arm per support shape, each carrying its clauses inline"
+    reason = "one arm per support shape, each carrying its `NotRepresentable` clauses inline"
 )]
 fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
     match *live {
@@ -3466,7 +3462,7 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
             }
             let mut delta = span * (factor - 1.0);
             if let Some(grid) = step {
-                // a whole number of steps, rounded away, at least one.
+                // A whole number of steps, rounded away, at least one.
                 delta = (delta / grid).ceil().max(1.0) * grid;
             }
             // Clause 2: the proposed bound must stay finite.
@@ -3477,7 +3473,7 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
             if !delta.is_finite() || !proposed.is_finite() {
                 return Proposal::Brake(GrowthReason::NotRepresentable);
             }
-            // a seed on one side of zero clamps at zero. Stepped
+            // Sign barrier: a seed on one side of zero clamps at zero. Stepped
             // supports keep their grid, so the clamp snaps to the last
             // whole step above zero instead of exactly zero.
             let crosses_zero = match side {
@@ -3560,7 +3556,7 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
                 Side::Low => low / multiplier,
                 Side::High => high * multiplier,
             };
-            // Clause 2 (finite) and clause 4 (: a log `low` must stay
+            // Clause 2 (finite) and clause 4 (a log `low` must stay
             // strictly positive and normal — division underflows to +0.0
             // within the permitted cap).
             if !proposed.is_finite() {
@@ -3589,13 +3585,13 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
             log: false,
             step,
         } => {
-            // span, delta and bound in `i128`, narrowed checked —
+            // Span, delta and bound in `i128`, narrowed checked —
             // `contains` and `normalized` already widen the same way.
             let span = i128::from(high) - i128::from(low);
             let grid = i128::from(step.max(1));
             let delta = if factor.fract() == 0.0 && (2.0..=8.0).contains(&factor) {
-                // Exact integer arithmetic for the integral factors
-                // makes platform-exact.
+                // Exact integer arithmetic for the integral factors, which
+                // keeps them platform-exact.
                 #[allow(clippy::cast_possible_truncation, reason = "guarded integral in 2..=8")]
                 let factor = factor as i128;
                 span.saturating_mul(factor - 1)
@@ -3647,6 +3643,7 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
             ..
         } => {
             // A log int narrows from `f64` by a checked conversion
+            // (the last `NotRepresentable` clause; `suggest_cat` spells the idiom).
             let (Some(low_f), Some(high_f)) = (exact_window_f64(low), exact_window_f64(high))
             else {
                 return Proposal::Brake(GrowthReason::NotRepresentable);
@@ -3686,7 +3683,7 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
                 inner,
             )
         }
-        // Unreachable by policy validation;
+        // Unreachable by policy validation (categoricals cannot grow);
         // braked defensively rather than panicking.
         Distribution::Cat { .. } | Distribution::Bool => {
             Proposal::Brake(GrowthReason::NotRepresentable)
@@ -3695,7 +3692,7 @@ fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
 }
 
 /// `ratio^exponent`, as repeated multiplication for the integral exponents
-/// `1.=7` (: `powf` carries no correctly-rounded guarantee, so the
+/// `1..=7` (`powf` carries no correctly-rounded guarantee, so the
 /// default `factor = 2.0` — exponent 1 — never crosses libm at all).
 fn ratio_power(ratio: f64, exponent: f64) -> f64 {
     if exponent.fract() == 0.0 && (1.0..=7.0).contains(&exponent) {
@@ -3901,24 +3898,25 @@ fn clamp_to_limit(grown: &Distribution, side: Side, limit: Option<f64>) -> Optio
 
 // ====================================================================== widen
 
-/// the interposition: the ask-time space with every policy-open
+/// The ask-path interposition: the ask-time space with every policy-open
 /// parameter's live (replayed) range in place of its seed — plus the
 /// injection, which adds a policy-declared parameter the inferred space does
 /// not carry (the define-by-run bootstrap: the policy is a partial declared
 /// space).
 ///
 /// Pure over its inputs, and **returns `space` untouched when there is
-/// nothing to change** — the steady state costs exactly what it costs today
-///; it rebuilds by iterating `specs` in declaration order,
+/// nothing to change** — the steady state costs exactly what it costs today.
+/// Rebuilds by iterating `specs` in declaration order,
 /// never the name index (`determinism.md`'s ordering promise; the
-/// `dim_k` needs it), with injected parameters appended after every declared
+/// prefix-local `dim_k` needs it), with injected parameters appended after every declared
 /// one, in policy (name) order.
 ///
 /// # Errors
 ///
 /// [`Error::InvalidSpace`] only for the structurally-impossible rebuild
 /// failures (a duplicate or empty name from a schema that already refused
-/// both) — typed per safety rule rather than unwrapped.
+/// both) — typed, because library paths return `Result`, rather than
+/// unwrapped.
 pub fn widen(policy: &SpacePolicy, view: &StudyView, space: SpaceSchema) -> Result<SpaceSchema> {
     if policy.is_empty() {
         return Ok(space);

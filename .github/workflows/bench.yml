@@ -1,6 +1,6 @@
 name: Benchmark
 
-# The sampler-quality gate.
+# The sampler-quality gate (see docs/explanation/benchmarks.md).
 #
 # Benchmarks are slow and noisy, so this workflow runs on a **schedule** and on
 # **manual dispatch only** — never on push or pull_request, mirroring how oniro
@@ -20,7 +20,7 @@ on:
     # budget the protocol check above uses. A nightly run at the publishing
     # budget would spend hours a day re-measuring code that did not change; a
     # nightly run at the smoke budget would replace a good measurement with a
-    # worse one, which is the opposite of what asks for.
+    # worse one.
     - cron: "17 3 * * 0"
   workflow_dispatch:
 
@@ -96,8 +96,8 @@ jobs:
   # toolchain, so the *install* is continue-on-error and the job never gates the
   # workflow — the in-repo `regression` job above is the gate. But once kurobako
   # IS installed, the run itself is allowed to fail: a job that cannot go red is
-  # a job nobody reads, and that is precisely how the protocol bugs fixed in
-  # the adapter survived here unseen.
+  # a job nobody reads, and that is precisely how the adapter's protocol bugs
+  # once survived here unseen.
   # ---------------------------------------------------------------------------
   kurobako:
     # Same reason as `regression`: this is the nightly protocol smoke test at
@@ -111,7 +111,7 @@ jobs:
     # NOT `continue-on-error` at the job level. That setting lets the workflow
     # run conclude green while this job fails, and a scheduled workflow only
     # notifies on the run's conclusion — so the failure reaches nobody, which is
-    # the state the bugs survived in. The install step below is still
+    # the state the protocol bugs survived in. The install step below is still
     # best-effort (kurobako is an external crate that may stop building), and
     # every later step is gated on it, so an unbuildable kurobako skips the job
     # rather than reddening it. Anything after a successful install is a real
@@ -183,19 +183,23 @@ jobs:
         if: steps.install.outputs.installed == 'true'
         run: |
           set -euxo pipefail
-          python -m venv "$RUNNER_TEMP/bench-venv"
-          "$RUNNER_TEMP/bench-venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: \
+          test -n "${RUNNER_TEMP:-}"
+          test -d "$RUNNER_TEMP"
+          atune_bench_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-bench-venv.XXXXXXXX")"
+          bench_venv="$atune_bench_venv_parent/venv"
+          python -m venv "$bench_venv"
+          "$bench_venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-benchmark-requirements.txt
-          "$RUNNER_TEMP/bench-venv/bin/python" -c "import optuna, kurobako, cmaes, scipy, numpy"
-          echo "python=$RUNNER_TEMP/bench-venv/bin/python" >> "$GITHUB_OUTPUT"
+          "$bench_venv/bin/python" -c "import optuna, kurobako, cmaes, scipy, numpy"
+          echo "python=$bench_venv/bin/python" >> "$GITHUB_OUTPUT"
 
       # Deliberately NOT continue-on-error: once kurobako is actually installed,
       # a failure here is a real finding and must be visible. The previous
       # version of this step hand-rolled its own recipe commands AND swallowed
       # every error — so three wrong invocations (a missing `--`, `--dim` after
       # the subcommand, and Rastrigin at a dimension it is not defined at) sat
-      # here failing silently, which is exactly why the adapter shipped
-      # having never met a real kurobako. Call the suite script instead: one
+      # here failing silently, which is exactly why the adapter went so long
+      # without meeting a real kurobako. Call the suite script instead: one
       # source of truth for how the harness is invoked, so CI cannot drift from
       # the run that produces the published page.
       # The script distils its own run, so the artifact pipeline is guarded too:
@@ -225,8 +229,7 @@ jobs:
           if-no-files-found: warn
 
   # ---------------------------------------------------------------------------
-  # Regenerate the PUBLISHED benchmark page ("CI produces the
-  # published output").
+  # Regenerate the PUBLISHED benchmark page.
   #
   # `/<version>/bench/` is deployed by `docs.yml` from the committed
   # `crates/atune_bench/bench/benchmark.html`, so what a reader sees is only as
@@ -236,7 +239,7 @@ jobs:
   # **The gap, stated rather than papered over.** This job does not publish. It
   # cannot: publishing means replacing a committed file, and a CI job that commits
   # to `main` is a change to the repository's trust model, not a documentation
-  # decision — that is the author's call. So that rule is kept as far as a
+  # decision — that is the author's call. So the page is kept as current as a
   # documentation change can keep it: the page is regenerated on a schedule, the
   # candidate and a comparison against every committed generated output are
   # published as artefacts, and refreshing what readers see is a reviewed copy
@@ -255,6 +258,8 @@ jobs:
     # reporting steps below carry `if: always`: without them a timeout would
     # discard a partial run *and* the summary explaining why, which is the
     # opposite of a useful failure mode. The committed page stands either way.
+    # (Corrected after a review pointed out that the comment here claimed a
+    # behaviour GitHub does not have.)
     timeout-minutes: 330
 
     steps:
@@ -301,16 +306,20 @@ jobs:
       # The Optuna reference arm is part of the published comparison, so its
       # absence changes what the page says. Also not best-effort: a suite run
       # without a Python silently drops those arms, and a published page that
-      # quietly lost its reference arm is exactly the false-provenance failure.
+      # quietly lost its reference arm states a false comparison.
       - name: install the Optuna reference arm
         id: optuna
         run: |
           set -euxo pipefail
-          python -m venv "$RUNNER_TEMP/bench-venv"
-          "$RUNNER_TEMP/bench-venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: \
+          test -n "${RUNNER_TEMP:-}"
+          test -d "$RUNNER_TEMP"
+          atune_bench_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-bench-venv.XXXXXXXX")"
+          bench_venv="$atune_bench_venv_parent/venv"
+          python -m venv "$bench_venv"
+          "$bench_venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-benchmark-requirements.txt
-          "$RUNNER_TEMP/bench-venv/bin/python" -c "import optuna, kurobako, cmaes, scipy, numpy"
-          echo "python=$RUNNER_TEMP/bench-venv/bin/python" >> "$GITHUB_OUTPUT"
+          "$bench_venv/bin/python" -c "import optuna, kurobako, cmaes, scipy, numpy"
+          echo "python=$bench_venv/bin/python" >> "$GITHUB_OUTPUT"
 
       # No BUDGET/REPEATS override: the script's own defaults are the publishing
       # budget, and naming them here would be a second place for them to drift
@@ -335,8 +344,7 @@ jobs:
       # at all. The first version compared anyway: `cmp` against a missing file is
       # non-zero, so it took the "Differs" branch and told the reader to `cp` a file
       # that does not exist, at exit 0, in precisely the situation the `always`
-      # exists for. The absent case is now its
-      # own branch and says what happened.
+      # exists for. The absent case is now its own branch and says what happened.
       - name: compare generated outputs against the committed set
         if: always()
         run: |

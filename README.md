@@ -28,8 +28,8 @@ command-line tool that can tune a program it knows nothing about.
   trial *n* are a pure function of the study seed, *n* and the search space, so
   changing the thread count changes the wall clock and nothing else. That is a
   [contract](docs/concepts/determinism.md) with tests behind it.
-- **Interop, not isolation.** A Python package via PyO3, Optuna journal and
-  RDB-SQLite import/export so existing dashboards keep working, and a CLI that
+- **Interop, not isolation.** A Python package via PyO3, Optuna journal
+  import/export and RDB-SQLite export so existing dashboards keep working, and a CLI that
   tunes any program that prints a number.
 
 [Why atune](docs/explanation/why-atune.md) argues it at length,
@@ -89,16 +89,6 @@ thermostat rather than a neural network, and which
 the command above is one that has run, not one that ought to work.
 
 ## Documentation
-
-The guide is written; it is not deployed yet, so read it here —
-[`docs/`](docs/index.md) is the landing page, and it is organised by what you
-are trying to do: [Tutorial](docs/tutorial/install.md) to learn in order,
-[How-to](docs/howto/tune-any-program.md) for one job at a time,
-[Concepts](docs/concepts/study-and-trial.md) for the vocabulary,
-[Extending](docs/extending/sampler.md) to plug in your own sampler, scheduler or
-storage, and [Reference](docs/reference/cli.md) — flags, features, errors and
-formats, generated from the code, so it cannot describe something that no longer
-exists.
 
 ## Repository layout
 

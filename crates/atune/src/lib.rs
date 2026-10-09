@@ -141,31 +141,32 @@
 //!   the facade is what lets `atune_core` stay tiny and `wasm32`-green in every
 //!   feature combination.
 //!
-//! The following name is reserved and currently a no-op (see `Cargo.toml`):
-//! `async` (later).
+//! The following name is reserved and currently a no-op until an adapter exists
+//! `async`.
 //!
 //! # Status
 //!
-//! Implemented so far: atune is RL-first. What exists is
-//! what is exported: the domain model; [`MemStorage`], the flagship
-//! [`JournalStorage`](storage::JournalStorage) (resume-by-replay, shared-fs
-//! safe), the `SqliteStorage` backend and (`remote`) the
-//! network [`RemoteStorage`](storage) + `atune serve`; the [`Random`], [`Grid`],
-//! [`Tpe`], [`Qmc`], the stateful differential-evolution-Hyperband
-//! [`Dehb`], the in-house `Cmaes` and the multi-objective
-//! [`Nsga2`] samplers with the [`pareto`] comparison layer; the
+//! atune is RL-first. What exists is what is exported: the domain model;
+//! [`MemStorage`], the flagship [`JournalStorage`](storage::JournalStorage)
+//! (resume-by-replay, shared-fs safe), the `SqliteStorage` backend and
+//! the network [`RemoteStorage`](storage) + `atune serve`; the
+//! [`Random`], [`Grid`], [`Tpe`], [`Qmc`], the stateful
+//! differential-evolution-Hyperband [`Dehb`], the in-house `Cmaes` and
+//! the multi-objective [`Nsga2`] samplers with the [`pareto`] comparison layer; the
 //! [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
 //! [`scheduler::HyperbandPruner`] schedulers and the
 //! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
 //! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
 //! `#[derive(Space)]` and the string DSL; the ask/tell study loop and subprocess
-//! executor; Optuna journal import + journal
-//! and RDB-sqlite export; in-house PED-ANOVA
-//! [`param_importances`]; the in-loop real-time
-//! [`OnlineTuner`]; the [`open_storage`] spec front door
+//! executor; Optuna journal import + journal and
+//! RDB-sqlite export; in-house PED-ANOVA [`param_importances`]; the
+//! in-loop real-time [`OnlineTuner`]; the [`open_storage`] spec front door
 //! (`:memory:`/`*.atj`/`*.db`/`atune://`); the `run`/`ask`/`tell`/`best`/`trials`/
 //! `export`/`import`/`serve`/`importance`/`doctor`/`top`/`report` CLI; and a Python
-//! package (`atune_py`). The public API may still evolve.
+//! package (`atune_py`). No API is stable yet, except the cross-repository
+//! subset the [stability
+//! page](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/)
+//! declares and `tests/facade_contract.rs` pins.
 
 pub use atune_core;
 
@@ -179,6 +180,7 @@ pub use atune_core::scheduler::{
     AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler,
     Patient, Pbt, Scheduler, WilcoxonPruner,
 };
+pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
 pub use atune_core::seed::Stream;
 pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
@@ -237,7 +239,7 @@ pub use atune_derive::Space;
 
 // The shared "open a backend by spec string" front door. A private module with
 // a single re-export: the CLI, the Python bindings and `atune serve` all route
-// through it, so lists it as a facade helper.
+// through it, so it is a facade helper.
 mod open_storage;
 
 /// Open a storage backend named by a spec string.
@@ -309,6 +311,7 @@ pub mod prelude {
         AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
         NopScheduler, Patient, Pbt, Scheduler, WilcoxonPruner,
     };
+    pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
     pub use atune_core::seed::Stream;
     pub use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
     pub use atune_core::space::{Distribution, ParamSpec, ParamValue, Scale, Space, SpaceSchema};
@@ -413,8 +416,9 @@ pub mod scheduler {
     // whole group included. That group used to be missing here while
     // `FreezeThaw` was exported at the crate root and from the prelude, so
     // `atune::FreezeThaw` resolved and `atune::scheduler::FreezeThaw` did not
-    // generator now fails on that shape of divergence rather than documenting
-    // whichever list happens to be longer, so it cannot come back silently.
+    // either. The `catalog` generator now fails on that shape of divergence rather
+    // than documenting whichever list happens to be longer, so it cannot come
+    // back silently.
     pub use atune_core::scheduler::{
         AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_FREEZE_FACTOR,
         DEFAULT_KAPPA, DEFAULT_MIN_PAIRS, DEFAULT_MIN_POINTS, DEFAULT_PERTURB_DOWN,
@@ -425,6 +429,7 @@ pub mod scheduler {
         SchedulerState, WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3,
         is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
     };
+    pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
 }
 
 /// Seed derivation and the pinned RNG.
@@ -538,9 +543,10 @@ pub mod storage {
 pub mod exec {
     #[cfg(feature = "system")]
     pub use atune_core::exec::{
-        CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED, ENV_STUDY,
-        ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, PRUNE_EXIT_CODE,
-        Subprocess, SubprocessError, run_capped, run_capped_in_parent_group,
+        CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED,
+        ENV_SPACEDECK_CLI, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER,
+        ENV_TRIAL_WORKER, PRUNE_EXIT_CODE, SpacedeckExecutor, Subprocess, SubprocessError,
+        run_capped, run_capped_in_parent_group,
     };
 }
 
@@ -623,7 +629,7 @@ pub mod remote;
 
 /// Optuna interoperability (the `optuna-compat` feature).
 ///
-/// The GUI strategy that needs zero GUI code: [`export_study`] writes an
+/// The GUI strategy with zero GUI code: [`export_study`] writes an
 /// atune study as an Optuna journal-file op log, so an existing `optuna-dashboard`
 /// (or `optuna.load_study`, the whole Optuna viz stack) reads atune studies
 /// directly ([interoperate with

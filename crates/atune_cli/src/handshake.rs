@@ -12,6 +12,7 @@
 //! `ATUNE_STUDY`, `ATUNE_TRIAL`, `ATUNE_TRIAL_WORKER`,
 //! `ATUNE_TRIAL_EPOCH`, and `ATUNE_SAMPLER`. Partial handoffs fail loudly;
 //! `ATUNE_TRIAL` alone never falls back to raw storage writes.
+
 use atune::atune_core::scheduler::ScriptedSchedulerCapability;
 use atune::atune_core::storage::{
     FencedMutation, FencedMutationRequest, RenewRequest, TerminalOutcome, TrialLifecycleStorage,
@@ -195,8 +196,8 @@ fn join_and_sample(
 
     let view = study.view()?;
     let meta = frozen.meta(study.config().seed());
-    // the second trap, fixed at its own door: this path has no lease to
-    // interpose on, so it widens here — sampling from, recording, and
+    // Fixed at its own door: this path has no lease to interpose on, so it
+    // widens here — sampling from, recording, and
     // rendering against the **live** range, never the caller's seed.
     let dist = study.live_distribution(name, dist)?;
     let value = sampler.sample_independent(&view, &meta, name, &dist)?;
@@ -257,8 +258,9 @@ fn create_and_sample(
     //
     // An open spec resolves through the study-owned spelling — the study
     // declared the parameter at create, and a caller-owned range on a
-    // policy-open parameter is exactly what refuses. A closed spec
-    // keeps the caller-owned range it always had.
+    // policy-open parameter is exactly what the study refuses. A closed spec
+    // keeps the caller-owned range it always had: a study `atune ask` creates
+    // declares no space, so the caller's spec is the only source of bounds.
     let value = if declared_open {
         ctx.suggest_declared(name)?
     } else {

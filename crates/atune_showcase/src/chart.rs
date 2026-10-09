@@ -1,0 +1,407 @@
+//! The demo's own charts beside `atune_gui`'s history chart: each
+//! trial's gap to the reference minimum on a log scale, and each parameter
+//! per trial. Painting only; the numbers come from the controller's records.
+
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+
+use crate::controller::{Controller, TrialOutcome, TrialRecord};
+
+/// The smallest gap the log-scale chart resolves; smaller gaps (and a custom
+/// function's values below its grid's lowest point) sit on this floor.
+pub const GAP_FLOOR: f64 = 1e-6;
+
+/// Which chart the page shows beside the maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChartKind {
+    /// `atune_gui`'s history: each value and the best so far (CARBS: value
+    /// against cost with its Pareto front).
+    Values,
+    /// Each trial's gap to the reference minimum, log scale.
+    Gap,
+    /// Each parameter per trial.
+    Params,
+}
+
+impl ChartKind {
+    /// Every choice, in display order.
+    pub const ALL: [Self; 3] = [Self::Values, Self::Gap, Self::Params];
+
+    /// The stable identifier used in URLs and form values.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Values => "values",
+            Self::Gap => "gap",
+            Self::Params => "params",
+        }
+    }
+
+    /// Parses a [`Self::slug`].
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.slug() == slug)
+    }
+}
+
+/// The colors a chart paints with, from the canvas theme.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    /// Labels and the best-so-far line's caption.
+    pub text: Color32,
+    /// Axis labels and frames.
+    pub weak: Color32,
+    /// Faint grid lines.
+    pub grid: Color32,
+    /// Completed trials.
+    pub point: Color32,
+    /// The best-so-far line.
+    pub line: Color32,
+    /// The lowest completed value's ring.
+    pub best: Color32,
+    /// Reference lines (the minimizers' coordinates).
+    pub reference: Color32,
+}
+
+/// Paints each trial's gap `value − reference` on a log scale, with the
+/// best-so-far gap as a step line. Pruned and paused trials are hollow: their
+/// value is a partial report. Returns the plot rectangle, if it fits.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "chart coordinates fit f32 screen space"
+)]
+pub fn paint_gap(
+    painter: &Painter,
+    area: Rect,
+    controller: &Controller,
+    reference: f64,
+    palette: Palette,
+) -> Option<Rect> {
+    let plot = inner(area, 46.0)?;
+    let records = controller.records();
+    let gap = |value: f64| (value - reference).max(GAP_FLOOR);
+    let gaps = records.iter().map(|record| gap(record.value));
+    let (lo, hi) = gaps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), g| {
+        (lo.min(g), hi.max(g))
+    });
+    let (mut low, mut high) = if lo <= hi {
+        (lo.log10().floor(), hi.log10().ceil())
+    } else {
+        (-2.0, 2.0)
+    };
+    if high - low < 2.0 {
+        high = low + 2.0;
+    }
+    low = low.max(GAP_FLOOR.log10());
+    let y = |g: f64| {
+        let t = ((g.log10() - low) / (high - low)).clamp(0.0, 1.0);
+        plot.bottom() - plot.height() * t as f32
+    };
+    let x = trial_axis(controller, plot);
+    // Decade grid lines, labelled sparsely enough to stay legible.
+    let decades = (high - low).round().max(1.0);
+    let every = (decades / 6.0).ceil().max(1.0);
+    let mut decade = low;
+    while decade <= high + 0.5 {
+        let at = y(10_f64.powf(decade));
+        painter.line_segment(
+            [pos2(plot.left(), at), pos2(plot.right(), at)],
+            Stroke::new(1.0, palette.grid),
+        );
+        if ((decade - low) / every).fract().abs() < 1e-9 {
+            let label = if (decade - GAP_FLOOR.log10()).abs() < 1e-9 && lo <= GAP_FLOOR {
+                format!("≤{}", decade_label(decade))
+            } else {
+                decade_label(decade)
+            };
+            painter.text(
+                pos2(plot.left() - 4.0, at),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                palette.weak,
+            );
+        }
+        decade += 1.0;
+    }
+    frame(painter, plot, controller, palette);
+    let mut best: Option<f64> = None;
+    let mut line: Vec<Pos2> = Vec::new();
+    for record in records {
+        let at = pos2(x(record), y(gap(record.value)));
+        if record.outcome == TrialOutcome::Complete {
+            painter.circle_filled(at, 2.5, palette.point);
+            if best.is_none_or(|b| record.value < b) {
+                if let Some(last) = line.last().copied() {
+                    line.push(pos2(at.x, last.y));
+                }
+                best = Some(record.value);
+                line.push(pos2(at.x, y(gap(record.value))));
+            }
+        } else {
+            painter.circle_stroke(at, 2.5, Stroke::new(1.0, palette.point));
+        }
+    }
+    if let (Some(last), Some(best)) = (line.last().copied(), best) {
+        line.push(pos2(plot.right(), last.y));
+        painter.add(Shape::line(line, Stroke::new(2.0, palette.line)));
+        painter.text(
+            pos2(plot.right() - 2.0, y(gap(best)) - 3.0),
+            Align2::RIGHT_BOTTOM,
+            format!("best gap {}", short_gap(gap(best))),
+            FontId::proportional(11.0),
+            palette.text,
+        );
+    }
+    Some(plot)
+}
+
+/// Paints each parameter against the trial number, one strip per parameter,
+/// with dashed lines at the minimizers' coordinates. Returns the strips.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "chart coordinates fit f32 screen space"
+)]
+pub fn paint_params(
+    painter: &Painter,
+    area: Rect,
+    controller: &Controller,
+    minimizers: &[[f64; 2]],
+    palette: Palette,
+) -> Vec<Rect> {
+    let bounds = controller.config().problem.bounds();
+    let Some(plot) = inner(area, 40.0) else {
+        return Vec::new();
+    };
+    let count = bounds.len().max(1) as f32;
+    let gap = 14.0;
+    let strip_height = (plot.height() - gap * (count - 1.0)) / count;
+    if strip_height < 30.0 {
+        return Vec::new();
+    }
+    let x = trial_axis(controller, plot);
+    let best = controller.best().map(|best| best.number);
+    let mut strips = Vec::new();
+    for (index, bound) in bounds.iter().enumerate() {
+        let top = plot.top() + (strip_height + gap) * index as f32;
+        let strip = Rect::from_min_size(pos2(plot.left(), top), vec2(plot.width(), strip_height));
+        let y = |value: f64| {
+            let t = ((value - bound.low) / (bound.high - bound.low)).clamp(0.0, 1.0);
+            strip.bottom() - strip.height() * t as f32
+        };
+        painter.rect_stroke(
+            strip,
+            0.0,
+            Stroke::new(1.0, palette.grid),
+            egui::StrokeKind::Inside,
+        );
+        for (value, align) in [
+            (bound.high, Align2::RIGHT_TOP),
+            (bound.low, Align2::RIGHT_BOTTOM),
+        ] {
+            painter.text(
+                pos2(strip.left() - 4.0, y(value)),
+                align,
+                format!("{value}"),
+                FontId::proportional(11.0),
+                palette.weak,
+            );
+        }
+        painter.text(
+            pos2(strip.left() - 22.0, strip.center().y),
+            Align2::CENTER_CENTER,
+            bound.name,
+            FontId::proportional(13.0),
+            palette.text,
+        );
+        for minimizer in minimizers {
+            if let Some(value) = minimizer.get(index) {
+                let at = y(*value);
+                painter.add(Shape::dashed_line(
+                    &[pos2(strip.left(), at), pos2(strip.right(), at)],
+                    Stroke::new(1.0, palette.reference),
+                    5.0,
+                    4.0,
+                ));
+            }
+        }
+        for record in controller.records() {
+            let Some(value) = record.params.get(index) else {
+                continue;
+            };
+            let at = pos2(x(record), y(*value));
+            if record.outcome == TrialOutcome::Complete {
+                painter.circle_filled(at, 2.5, palette.point);
+            } else {
+                painter.circle_stroke(at, 2.5, Stroke::new(1.0, palette.point));
+            }
+            if Some(record.number) == best && record.outcome == TrialOutcome::Complete {
+                painter.circle_stroke(at, 5.5, Stroke::new(2.0, palette.best));
+            }
+        }
+        strips.push(strip);
+    }
+    if let Some(last) = strips.last() {
+        trial_ticks(painter, *last, controller, palette);
+    }
+    strips
+}
+
+/// The plot inside a chart area, leaving `left` points for the y labels and
+/// room for the trial axis below.
+fn inner(area: Rect, left: f32) -> Option<Rect> {
+    let plot = Rect::from_min_max(
+        pos2(area.left() + left, area.top() + 8.0),
+        pos2(area.right() - 10.0, area.bottom() - 30.0),
+    );
+    (plot.width() >= 60.0 && plot.height() >= 40.0).then_some(plot)
+}
+
+/// Maps a record to its x position: trial numbers from 0 to the budget.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "trial numbers are at most a few hundred"
+)]
+fn trial_axis(controller: &Controller, plot: Rect) -> impl Fn(&TrialRecord) -> f32 {
+    let span = controller
+        .config()
+        .budget
+        .max(controller.trials_created())
+        .saturating_sub(1)
+        .max(1) as f32;
+    move |record: &TrialRecord| plot.left() + plot.width() * (record.number as f32 / span).min(1.0)
+}
+
+/// The frame and trial axis under a single plot.
+fn frame(painter: &Painter, plot: Rect, controller: &Controller, palette: Palette) {
+    painter.rect_stroke(
+        plot,
+        0.0,
+        Stroke::new(1.0, palette.grid),
+        egui::StrokeKind::Inside,
+    );
+    trial_ticks(painter, plot, controller, palette);
+}
+
+/// Trial-number ticks at the start, middle, and end of the budget.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "trial numbers are at most a few hundred"
+)]
+fn trial_ticks(painter: &Painter, plot: Rect, controller: &Controller, palette: Palette) {
+    let last = controller
+        .config()
+        .budget
+        .max(controller.trials_created())
+        .saturating_sub(1)
+        .max(1);
+    for (number, align) in [
+        (0, Align2::LEFT_TOP),
+        (last / 2, Align2::CENTER_TOP),
+        (last, Align2::RIGHT_TOP),
+    ] {
+        let at = plot.left() + plot.width() * (number as f32 / last as f32);
+        painter.text(
+            pos2(at, plot.bottom() + 4.0),
+            align,
+            number.to_string(),
+            FontId::proportional(11.0),
+            palette.weak,
+        );
+    }
+    painter.text(
+        pos2(plot.center().x, plot.bottom() + 16.0),
+        Align2::CENTER_TOP,
+        "trial",
+        FontId::proportional(11.0),
+        palette.weak,
+    );
+}
+
+/// A decade's label: `0.01`, `1`, `100`, or `1e-5` and `1e5` beyond.
+fn decade_label(decade: f64) -> String {
+    match decade.round() {
+        d if (-3.0..=3.0).contains(&d) => format!("{}", 10_f64.powf(d)),
+        d => format!("1e{d}"),
+    }
+}
+
+/// A gap to three significant digits.
+fn short_gap(gap: f64) -> String {
+    if gap <= GAP_FLOOR {
+        format!("≤{}", decade_label(GAP_FLOOR.log10()))
+    } else if (0.01..1e4).contains(&gap) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the gap is in [0.01, 1e4), so its decade is in [-2, 3]"
+        )]
+        let digits = (2 - gap.log10().floor() as i32).max(0);
+        format!("{gap:.*}", usize::try_from(digits).unwrap_or(0))
+    } else {
+        format!("{gap:.2e}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Context, RawInput, Rect, pos2, vec2};
+
+    use super::{ChartKind, Palette, decade_label, paint_gap, paint_params, short_gap};
+    use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
+    use crate::problem::Problem;
+
+    #[test]
+    fn chart_slugs_round_trip() {
+        for kind in ChartKind::ALL {
+            assert_eq!(ChartKind::from_slug(kind.slug()), Some(kind));
+        }
+        assert_eq!(ChartKind::from_slug("pie"), None);
+    }
+
+    #[test]
+    fn labels_read_naturally() {
+        assert_eq!(decade_label(-2.0), "0.01");
+        assert_eq!(decade_label(0.0), "1");
+        assert_eq!(decade_label(3.0), "1000");
+        assert_eq!(decade_label(-6.0), "1e-6");
+        assert_eq!(short_gap(1e-9), "≤1e-6");
+        assert_eq!(short_gap(0.012_34), "0.0123");
+        assert_eq!(short_gap(1.5), "1.50");
+        assert_eq!(short_gap(123.456), "123");
+        assert_eq!(short_gap(2e-4), "2.00e-4");
+    }
+
+    #[test]
+    fn both_charts_paint_a_scheduled_run() {
+        let mut controller = Controller::new(RunConfig::demo(
+            Problem::Rosenbrock,
+            SamplerChoice::Tpe,
+            SchedulerChoice::Asha,
+        ))
+        .unwrap();
+        let palette = Palette {
+            text: egui::Color32::WHITE,
+            weak: egui::Color32::GRAY,
+            grid: egui::Color32::DARK_GRAY,
+            point: egui::Color32::LIGHT_GRAY,
+            line: egui::Color32::LIGHT_BLUE,
+            best: egui::Color32::RED,
+            reference: egui::Color32::WHITE,
+        };
+        for trials in [0, 1, 64] {
+            controller.start();
+            while controller.records().len() < trials && controller.tick() {}
+            let ctx = Context::default();
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 300.0));
+            let output = ctx.run_ui(RawInput::default(), |ui| {
+                let painter = ui.painter().clone();
+                assert!(paint_gap(&painter, area, &controller, 0.0, palette).is_some());
+                let strips = paint_params(&painter, area, &controller, &[[1.0, 1.0]], palette);
+                assert_eq!(strips.len(), 2);
+                assert!(strips[0].bottom() < strips[1].top());
+            });
+            assert!(output.shapes.len() > 10, "{trials} trials");
+        }
+    }
+}

@@ -28,9 +28,10 @@ when the page was written.
 
 Everything above is the shell. When the next question is one only a table can
 answer — a groupby, a join against your own run log, a plot — read the study from
-Python instead: `study.trials_dataframe()` hands back one `numpy` column per
-field, keyed by name (`number`, `state`, `value` or `values_0`…, and one
-`param_<name>` per parameter).
+Python instead: `study.trials_dataframe()` hands back columns keyed by name
+(`number`, `state`, `value` or `values_0`…, and one `param_<name>` per
+parameter). Numeric columns are NumPy arrays; state and categorical columns are
+Python lists.
 
 That dict is not a `pandas.DataFrame`, because atune does not depend on pandas —
 but it is exactly what the `DataFrame` constructor takes, so the conversion is

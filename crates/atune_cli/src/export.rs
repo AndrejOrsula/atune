@@ -1,9 +1,9 @@
 //! `atune export --optuna` — write a study as an Optuna journal file.
 //!
-//! The dashboard on-ramp: read
-//! the atune study out of its journal and emit an Optuna journal-file op log, so
-//! an existing `optuna-dashboard` (or `optuna.load_study`, the whole Optuna viz
-//! stack) opens it with zero atune GUI code. The heavy lifting — the exact
+//! The dashboard on-ramp: read the atune study out of its journal and emit
+//! an Optuna journal-file op log, so an existing `optuna-dashboard` (or
+//! `optuna.load_study`, the whole Optuna viz stack) opens it with zero atune GUI
+//! code. The heavy lifting — the exact
 //! distribution/state/intermediate/attr mapping — lives in
 //! [`atune::optuna_compat`]; this module is the CLI shell around it.
 use std::io::{self, BufWriter, Write as _};

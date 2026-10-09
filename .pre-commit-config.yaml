@@ -33,9 +33,10 @@ repos:
       - id: mixed-line-ending
       - id: name-tests-test
         # This repository follows pytest's `test_*.py` convention. The typing
-        # consumer is executable fixture input, not a collected test module.
+        # consumer and lifecycle probe are executable fixture inputs, not
+        # collected test modules.
         args: [--pytest-test-first]
-        exclude: ^crates/atune_py/tests/typing/consumer\.py$
+        exclude: ^crates/atune_py/tests/(?:typing/consumer|safety/lifecycle)\.py$
       - id: requirements-txt-fixer
       - id: sort-simple-yaml
       - id: trailing-whitespace
@@ -132,8 +133,7 @@ repos:
         args: ["--workspace", "--no-deps"]
       - id: cargo-miri-test
         name: cargo miri snapshot risks
-        # one concrete target, pinned interpreter, explicit memory-model
-        # mode. A missing target fails instead of producing a zero-test pass.
+        # One concrete target, pinned interpreter, explicit memory-model mode. A missing target fails instead of producing a zero-test pass.
         entry: env MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-07-26 miri test
         args: ["--locked", "-p", "atune_core", "--no-default-features", "--test", "snapshot"]
         files: ^(?:Cargo\.toml|crates/atune_core/)

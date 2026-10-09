@@ -153,6 +153,29 @@ def test_real_mike_redirect_aliases_export_all_versions(tmp_path: Path) -> None:
     assert "latest" in (destination / "index.html").read_text()
 
 
+def test_export_adds_the_root_404_only_when_the_commit_has_none(tmp_path: Path) -> None:
+    repository = site_repository(tmp_path)
+    page = PAGES["not_found_page"]("https://example.github.io/atune/")
+    assert 'var base = "/atune/";' in page
+    assert 'href="/atune/"' in page
+    assert "known.latest" in page, "redirect only to an alias that exists"
+    PAGES["export_tree"](repository, tmp_path / "generated", page)
+    assert (tmp_path / "generated/404.html").read_text() == page
+    PAGES["export_tree"](repository, tmp_path / "plain")
+    assert not (tmp_path / "plain/404.html").exists()
+    (repository / "404.html").write_text("committed", encoding="utf-8")
+    commit_site(repository)
+    PAGES["export_tree"](repository, tmp_path / "committed", page)
+    assert (tmp_path / "committed/404.html").read_text() == "committed"
+
+
+def test_the_root_404_base_tolerates_a_missing_trailing_slash() -> None:
+    assert 'var base = "/atune/";' in PAGES["not_found_page"](
+        "https://example.github.io/atune"
+    )
+    assert 'var base = "/";' in PAGES["not_found_page"]("https://example.github.io")
+
+
 @pytest.mark.parametrize("defect", ["symlink", "source", "missing-index"])
 def test_export_rejects_unsafe_or_incomplete_tree(tmp_path: Path, defect: str) -> None:
     repository = site_repository(tmp_path)

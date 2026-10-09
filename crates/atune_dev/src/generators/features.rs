@@ -2,17 +2,17 @@
 //!
 //! The source of truth is the `[features]` table of `atune` and `atune_core`,
 //! and — this is the point — **the comment block above each feature is its
-//! description**. Those comments
-//! already exist, are already reviewed with the code that reads the feature, and
-//! are already the first thing a maintainer updates; a second description in a
-//! documentation page would be the copy that rots.
+//! description**. Those comments already exist, are already reviewed with
+//! the code that reads the feature, and are already the first thing a
+//! maintainer updates; a second description in a documentation page would be
+//! the copy that rots.
 //!
 //! That requirement decides the parser. A serde-shaped `toml` parse produces a
 //! value tree, and a comment is not a value: it is discarded before the
 //! generator could see it. `toml_edit` keeps it as the key's *leaf decoration*,
 //! which is the only way to read what the manifests already say.
 //!
-//! Fail-closed: a feature with no comment block above it is an error
+//! Fail-closed, like every generator: a feature with no comment block above it is an error
 //! naming the feature and the manifest, never a page entry with an empty
 //! description.
 
@@ -240,9 +240,10 @@ fn is_rule(line: &str) -> bool {
 /// The comment block above a feature, as prose — the part above the split marker.
 ///
 /// A feature's comment is written for whoever maintains the flag, and
-/// caught the consequence on a user-facing page: 19 internal shorthands
-
-/// note about its own comment's history. The comment is still the right source —
+/// a review caught the consequence on a user-facing page: 19 internal shorthands
+/// (design-document section numbers, plan labels, decision ids) and one
+/// description that was a note about its own comment's history. The comment is
+/// still the right source —
 /// it sits next to the code that reads the flag and cannot drift from it — so the
 /// fix is a split rather than a second file: everything above a line that is
 /// exactly `# --` is published, everything below it is a maintainer note this
@@ -252,7 +253,7 @@ fn is_rule(line: &str) -> bool {
 ///
 /// [`Error::Unclassifiable`] when nothing publishable remains — no comment block
 /// at all, or a marker with nothing above it. Fail-closed for the same reason
-/// measured biting: an undescribed feature is a page that lies by omission.
+/// a bite test measured: an undescribed feature is a page that lies by omission.
 fn description(features: &Table, feature: &str, manifest: &str) -> Result<String> {
     let prefix = features
         .key(feature)

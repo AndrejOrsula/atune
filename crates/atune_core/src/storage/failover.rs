@@ -644,15 +644,13 @@ mod tests {
 
         let policy = FailoverPolicy::new(1_000, WorkerId::new(7));
         let backend: &dyn Storage = &storage;
-        assert!(
-            fail_over_stale(backend, study, 1_000, &policy)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            fail_over_stale(backend, study, 1_000, &policy).unwrap(),
+            [] as [crate::storage::failover::FailedOver; 0]
         );
-        assert!(
-            fail_over_stale(backend, study, 1_999, &policy)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            fail_over_stale(backend, study, 1_999, &policy).unwrap(),
+            [] as [crate::storage::failover::FailedOver; 0]
         );
 
         let failed = fail_over_stale(backend, study, 2_000, &policy).unwrap();
@@ -755,7 +753,7 @@ mod tests {
         assert_eq!(storage.get_trial(raw).unwrap().state, TrialState::Running);
         let outboxes = storage.trial_lifecycle().unwrap().list_outbox().unwrap();
         assert_eq!(outboxes.len(), 1);
-        assert!(outboxes[0].completed_effects.is_empty());
+        assert_eq!(outboxes[0].completed_effects, [] as [OutboxEffectKey; 0]);
         assert_eq!(
             storage
                 .sync(study, crate::storage::Cursor::BEGIN)
@@ -780,10 +778,9 @@ mod tests {
             TrialOwnerToken::from_parts(healthy, healthy_worker, healthy_observation.epoch());
         let policy = FailoverPolicy::new(10, WorkerId::new(7));
 
-        assert!(
-            fail_over_stale(&storage, study, 1_000, &policy)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            fail_over_stale(&storage, study, 1_000, &policy).unwrap(),
+            [] as [crate::storage::failover::FailedOver; 0]
         );
         lifecycle
             .renew(RenewRequest::new(healthy_token, 1))
@@ -818,10 +815,9 @@ mod tests {
         let observation = storage.trial_lifecycle().unwrap().observe(trial).unwrap();
 
         let policy = FailoverPolicy::new(1_000, WorkerId::new(3)).with_requeue(true);
-        assert!(
-            fail_over_stale(&storage, study, 0, &policy)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            fail_over_stale(&storage, study, 0, &policy).unwrap(),
+            [] as [crate::storage::failover::FailedOver; 0]
         );
         let failed = fail_over_stale(&storage, study, 1_000, &policy).unwrap();
         assert_eq!(failed.len(), 1);
@@ -852,10 +848,9 @@ mod tests {
                 .completed_effects
                 .contains(&OutboxEffectKey::new(key, 0))
         );
-        assert!(
-            fail_over_stale(&storage, study, 2_000, &policy)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            fail_over_stale(&storage, study, 2_000, &policy).unwrap(),
+            [] as [crate::storage::failover::FailedOver; 0]
         );
     }
 }

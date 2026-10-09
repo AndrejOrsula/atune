@@ -1,6 +1,6 @@
 //! Fidelity tests for `atune import` and `atune::optuna_compat::import_journal`.
 //!
-//! Three layers, mirroring the slice's honesty requirement:
+//! Three layers, from exact fixtures to a live Optuna cross-check:
 //!
 //! - **Committed-fixture import** (always runs, no Python): replay the Optuna
 //!   4.9.0 journals under `tests/fixtures/` — the granular `optimize` form, the
@@ -13,7 +13,7 @@
 //!   storage, and assert the reconstruction matches — including a pruned trial,
 //!   an intermediate curve, a categorical, a bool, and non-finite (`+inf`, `NaN`,
 //!   `-inf`) objective values.
-//! - **Real-Optuna round-trip** (gated, probe-and-skip): if
+//! - **Real-Optuna round-trip** (gated, probe-and-skip like the export round-trip): if
 //!   `python3 -c "import optuna"` succeeds, generate a fresh journal with
 //!   `optuna.optimize`, import it, and spot-check trial count and a param/value.
 

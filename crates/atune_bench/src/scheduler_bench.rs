@@ -1,20 +1,20 @@
 //! The scheduler oracle's driver: run a real [`Study`] with a scheduler over
 //! synthetic curves and record exactly what it pruned.
 //!
-//! This is the other half of the gate.
-//! Where [`harness`](crate::harness) drives the *sampler* seam, this drives the
-//! **whole study loop** — because a scheduler is only ever consulted through
+//! This is the other half of the scheduler gate. Where
+//! [`harness`](crate::harness) drives the *sampler* seam, this drives the **whole
+//! study loop** — because a scheduler is only ever consulted through
 //! [`TrialCtx::report`](atune_core::objective::TrialCtx::report), inside the
-//! objective's inner loop. So the oracle must
-//! run the real loop, let the objective stream a
-//! [`LearningCurve`](crate::synthetic::LearningCurve) step by step,
-//! and honour the prune signal the loop returns.
+//! objective's inner loop. So the oracle
+//! must run the real loop, let the objective stream a
+//! [`LearningCurve`](crate::synthetic::LearningCurve) step by step, and honour
+//! the prune signal the loop returns.
 //!
 //! # Why the study loop works here without the `system` feature
 //!
 //! [`Study::optimize`](atune_core::study::Study::optimize) at the default
-//! `parallelism(1)` spawns no threads and catches no panics — the wasm-clean
-//! path — so the whole driver runs against
+//! `parallelism(1)` spawns no threads and catches no panics — the wasm-clean path
+//!; the whole driver runs against
 //! `atune_core` with default features off, exactly like the rest of this crate.
 //! Single-worker is also what makes the pruning **deterministic**: a scheduled
 //! study is *replayable, not pre-determined* under parallelism (its prunes depend
@@ -40,8 +40,8 @@ use std::sync::Arc;
 /// What one trial did under the scheduler.
 ///
 /// The record the oracle asserts against: not just *that* pruning happened, but
-/// which trial, at what step, and with what value — the whole point of the scheduler's acceptance
-/// gate.
+/// which trial, at what step, and with what value — the whole point of the
+/// scheduler gate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrialOutcome {
     /// The trial's per-study number (and its index into the scenario).

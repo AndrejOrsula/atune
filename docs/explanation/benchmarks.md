@@ -38,65 +38,43 @@ growth policy at a matched budget (primary metric: trials to reach a
 threshold), and `crates/atune_bench/tests/calibration.rs` measures the
 margins of the [open-space](../concepts/search-spaces.md#open-search-spaces)
 detection constants. Their current numbers are printed by the tests
-themselves and recorded in the feature's spec.
-
-No RL benchmark has been run in this repository. The reasoning behind the
-RL-oriented features, and the published literature it rests on, is on
-[RL evidence](rl-evidence.md) — which is argument and citation, not measurement.
+themselves.
 
 ## The kurobako suite
 
-**Provenance**, as recorded by the committed summary rather than by a flag:
-the native kurobako version is unavailable in this historical artifact;
-problems `kurobako_problems=0.1.14`, and solver arms stamped
-`atune_bench=0.1.0` (six arms), `kurobako_solvers=0.2.2` (one arm) and
-`optuna=4.9.0, kurobako-py=0.2.1` (four arms). 11 arms, 13 problems, budget 100
-trials per study, 20 repeats, seeds 20260725–20260744, 2840 studies. The
-artifacts stamp their own run date and measured commit (the `run:` line in
-`RESULTS.md` and `summary.json`'s provenance; a `+dirty` suffix would mean
-the worktree carried uncommitted changes when the suite ran). The committed
-artifacts are from the 2026-08-26 run at the clean `an earlier source revision` — re-run twice
-that day, the second time purely to stamp a clean tree, with every value cell
-byte-identical between the two runs.
+**Provenance**, as recorded by the committed summary: problems
+`kurobako_problems=0.1.14`; solver arms `atune_bench=0.1.0` (six arms),
+`kurobako_solvers=0.2.2` (one arm) and `optuna=4.9.0, kurobako-py=0.2.1` (four
+arms). 11 arms, 13 problems, budget 100 trials per study, 20 repeats, seeds
+20260725–20260744, 2840 studies, run on 2026-08-26 at the clean commit
+`an earlier source revision`. The artifacts stamp their own run
+date and commit (the `run:` line in `RESULTS.md` and `summary.json`'s
+provenance; a `+dirty` suffix would mark uncommitted changes). That summary
+predates the full environment record, so the generated headers say
+`(unavailable)` for the kurobako binary, host, and toolchain versions.
 
-The tables below are committed-artifact evidence, not a fresh checkout
-measurement. Command 3 writes a candidate artifact but does not update this
-page. The benchmark workflow may run the same script on scheduled or manual
-jobs; its output remains a candidate until a reviewed change replaces the
-committed artifact.
+The tables below are committed-artifact evidence, not a fresh measurement.
+Scheduled or manual benchmark jobs produce candidates; only a reviewed change
+replaces the committed artifact.
 
-**Reproduce the recipe** — three commands, in order:
-
-Use a clean checkout at the artifact's recorded commit, `an earlier source revision`.
-Before running the commands, verify that `git status --porcelain` is empty and
-that `git rev-parse HEAD` prints that commit. The Python command consumes the
-checked-in universal hash lock; `--require-hashes` rejects an artifact not
-listed there, so do not replace it with an unpinned install. That lock was added
-after the 2026-08-26 run: it makes a future candidate refresh's dependency
-closure exact, but cannot recover package bytes or tool versions absent from the
-historical summary. Run the commands from a clean checkout of the revision that
-contains this lock; the historical checkout is provenance evidence and predates
-the lock.
+**Reproduce the recipe** from a clean checkout that contains the hash lock
+below; `--require-hashes` rejects anything not listed, so do not substitute an
+unpinned install:
 
 1. `cargo install kurobako --version 0.2.10 --locked`
 1. `python3 -m venv .venv && .venv/bin/pip install --require-hashes --only-binary=:all: -r .github/release/python-benchmark-requirements.txt`
 1. `BUDGET=100 REPEATS=20 SEED=20260725 PYTHON=$PWD/.venv/bin/python ARTIFACTS=crates/atune_bench/bench crates/atune_bench/bench/run_suite.sh ~/kurobako-out`
 
-Every number in this section is quoted from the committed artifacts
-(`summary.json` is the machine-readable source for the generated aggregate and
-Ackley tables below; `RESULTS.md` carries the same rendered values). The recipe
-pins a future candidate refresh, but the historical summary did not record the
-full dependency closure or host/toolchain versions, so it is not a claim that a
-fresh run will reproduce the committed cells byte-for-byte.
-
-The committed summary also predates the full environment record. Its generated
-headers therefore say `(unavailable)` for metadata it does not contain; the
-`0.2.10` harness pin above is the documented reproduction recipe, not a value
-recovered from `summary.json`.
+Command 3 writes a candidate artifact and does not update this page. Every
+number here is quoted from the committed artifacts (`summary.json` feeds the
+generated tables; `RESULTS.md` carries the same values). Because the historical
+summary lacks the full dependency closure, a fresh run is not claimed to
+reproduce its cells byte for byte.
 
 ### Cross-problem aggregate
 
-Over the 11 problems every arm ran; every cell below is from command 3 above.
+Over the 11 problems every arm ran; every cell below is from the committed
+`summary.json`.
 `normalized` is 0 for the best arm in a cell and 1 for the worst; `mean rank`
 averages tied arms rather than ordering them by name; win rates are paired by
 seed, with a tie counting as half.
@@ -136,8 +114,8 @@ structural rather than chosen after seeing the result:
 
 ### One problem in full
 
-`sigopt/evalset/Ackley(dim=6)`, final best value, lower is better, again from
-command 3 above. It is here because it is a problem where atune's arms lose:
+`sigopt/evalset/Ackley(dim=6)`, final best value, lower is better, again from the
+committed `summary.json`. It is here because it is a problem where atune's arms lose:
 `atune-tpe` is behind `optuna-tpe`, `atune-cmaes` behind `optuna-cmaes`, and
 `atune-random` behind `optuna-random`.
 
@@ -236,9 +214,10 @@ Both are stated; neither is a verdict.
   depends on an external agent implementation among them.
 - **The artifact is regenerated; the narrative stays hand-authored.** The
   marked aggregate and Ackley tables are rendered from committed `summary.json`
-  (stamped with its run date and commit), and the oracle tables from the committed
-  `bench/oracle.json` the same command writes under `ATUNE_BENCH_JSON`. A
-  re-run refreshes the artifacts, and this page is edited to follow them.
+  (stamped with its run date and commit). The oracle tables are copied by hand
+  from the committed `bench/oracle.json` the same command writes under
+  `ATUNE_BENCH_JSON`, and no check compares them. A re-run refreshes the
+  artifacts, and this page is edited to follow them.
 - **A correction is visible.** A number found to be wrong is corrected with a
   note saying so, not silently replaced.
 

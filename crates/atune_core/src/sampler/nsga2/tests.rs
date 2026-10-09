@@ -479,9 +479,8 @@ fn the_tournament_prefers_lower_rank_then_larger_crowding() {
 ///
 /// **Injected-error check** — this is the golden that catches measuring crowding
 /// over the pooled population instead of per front. That defect shipped in this
-/// module's first draft and **every other test stayed green**, exactly the silent
-/// failure mode; it is caught here and
-/// nowhere else.
+/// sampler's first draft and **every other test stayed green**, the failure mode
+/// only an exact golden catches; it is caught here and nowhere else.
 #[test]
 fn crowding_is_measured_within_each_front_not_over_the_pool() {
     let values = [
@@ -532,9 +531,9 @@ fn crowding_is_measured_within_each_front_not_over_the_pool() {
 /// RNG stream replayed by hand, and the child re-derived from the published
 /// formulas — tournament selection, SBX and polynomial mutation composed.
 ///
-/// This is the multi-step golden asks for: it pins not only each operator
-/// but *which* population statistic feeds selection and *in what order* the
-/// draws are consumed.
+/// This is the multi-step golden the exact-golden discipline asks for: it pins
+/// not only each operator but *which* population statistic feeds selection and
+/// *in what order* the draws are consumed.
 ///
 /// **Injected-error check** — fails when crowding is measured over the pool
 /// instead of per front, when either tournament comparison is flipped, when
@@ -726,7 +725,7 @@ fn elitist_survival_is_the_hand_worked_truncation() {
         "the hand-worked survivors, in pool order"
     );
     assert_eq!(state.generation, 8);
-    assert!(state.offspring.is_empty());
+    assert_eq!(state.offspring, [] as [Individual; 0]);
 }
 
 /// The splitting front's **tie-break direction**, pinned — the one operator the
@@ -994,7 +993,7 @@ fn construction_validates_the_population_size() {
     assert_eq!(Nsga2::new().crossover_eta(), DEFAULT_CROSSOVER_ETA);
     assert_eq!(Nsga2::new().mutation_eta(), DEFAULT_MUTATION_ETA);
     assert_eq!(Nsga2::new().generation(), 0);
-    assert!(Nsga2::new().elite_values().is_empty());
+    assert_eq!(Nsga2::new().elite_values(), [] as [Vec<f64>; 0]);
 
     assert!(Nsga2::with_population_size(MIN_POPULATION_SIZE).is_ok());
     assert!(Nsga2::with_population_size(MAX_POPULATION_SIZE).is_ok());
@@ -1145,7 +1144,7 @@ fn the_bred_config_guard_rejects_a_template_trial() {
 }
 
 /// A trial whose parameters were fixed by a template must not be recorded as
-/// the fitness of the genome the sampler bred — the interaction bug,
+/// the fitness of the genome the sampler bred — the interaction bug first found in DEHB,
 /// checked end to end through the real seam.
 #[test]
 fn a_template_trial_never_poisons_the_population() {
@@ -1176,7 +1175,7 @@ fn a_template_trial_never_poisons_the_population() {
         0,
         "a template's objectives must not be recorded against the bred genome"
     );
-    assert!(poisoned.elite_values().is_empty());
+    assert_eq!(poisoned.elite_values(), [] as [Vec<f64>; 0]);
 
     // The same two trials, evaluated at the points that *were* bred: both are
     // admitted and the generation closes — so the guard discriminates rather
@@ -1250,7 +1249,7 @@ fn only_well_formed_finished_trials_are_admitted() {
     trial.values = Some(vec![1.0, 1.0]);
     sampler.after_trial(&view, &trial).unwrap();
     let state: Nsga2State = sampler.state().unwrap().unwrap().decode().unwrap();
-    assert!(state.offspring.is_empty());
+    assert_eq!(state.offspring, [] as [Individual; 0]);
     assert_eq!(sampler.generation(), 0);
 
     // A trial that never finished with a value (failed / still running) also
@@ -1261,7 +1260,7 @@ fn only_well_formed_finished_trials_are_admitted() {
     sampler.after_trial(&view, &failed).unwrap();
     let state: Nsga2State = sampler.state().unwrap().unwrap().decode().unwrap();
     assert!(state.pending.is_empty());
-    assert!(state.offspring.is_empty());
+    assert_eq!(state.offspring, [] as [Individual; 0]);
 }
 
 /// Two generations of a real study, sampled deterministically from a fixed
@@ -1305,8 +1304,8 @@ fn sampling_is_deterministic_for_a_fixed_seed() {
 // State persistence
 // =========================================================================
 
-/// A torn-down-and-resumed sampler continues **identically** — the state
-/// seam's whole point, checked with a fresh instance.
+/// A torn-down-and-resumed sampler continues **identically** — the
+/// sampler-state seam's whole point, checked with a fresh instance.
 #[test]
 fn a_restored_sampler_continues_identically() {
     let space = unit_square();

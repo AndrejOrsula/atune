@@ -1,4 +1,4 @@
-//! Tunes the 2-D Rastrigin function — the public behavior criterion, as a program.
+//! Tunes the 2-D Rastrigin function, as a program.
 //!
 //! Rastrigin is the standard multimodal benchmark: a quadratic bowl with a
 //! cosine ripple laid over it, minimised at the origin with `f(0, 0) = 0` and

@@ -42,6 +42,71 @@ def test_lock_parser_rejects_a_package_without_a_hash() -> None:
         lock.lock_requirements("example==1.0\n")
 
 
+def test_lock_parser_keeps_marker_qualified_versions_for_one_package() -> None:
+    lock_text = """\
+markdown==3.10.3 ; python_full_version < '3.11' \\
+    --hash=sha256:aaaaaaaa
+markdown==3.11 ; python_full_version >= '3.11' \\
+    --hash=sha256:bbbbbbbb
+"""
+    parsed = lock.lock_requirements(lock_text)
+
+    assert parsed == {"markdown": {"3.10.3", "3.11"}}
+
+
+def test_lock_parser_rejects_unqualified_duplicate_packages() -> None:
+    lock_text = """\
+example==1.0 \\
+    --hash=sha256:aaaaaaaa
+example==2.0 \\
+    --hash=sha256:bbbbbbbb
+"""
+
+    with pytest.raises(ValueError, match="duplicate package 'example'"):
+        lock.lock_requirements(lock_text)
+
+
+def test_lock_parser_rejects_identical_marker_qualified_duplicates() -> None:
+    lock_text = """\
+example==1.0 ; python_version < '3.11' \\
+    --hash=sha256:aaaaaaaa
+example==2.0 ; python_version < '3.11' \\
+    --hash=sha256:bbbbbbbb
+"""
+
+    with pytest.raises(ValueError, match="duplicate package 'example'"):
+        lock.lock_requirements(lock_text)
+
+
+def test_shape_rejects_extra_version_on_another_marker_for_direct_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    direct = lock.direct_requirements(lock.INPUT.read_text(encoding="utf-8"))
+    lock_path = tmp_path / "requirements.txt"
+    lock_lines = ["# Generated with --universal"]
+    for name, version in direct.items():
+        if name == "mkdocs-material":
+            lock_lines.extend(
+                [
+                    f"{name}=={version} ; python_full_version < '3.11' \\",
+                    "    --hash=sha256:aaaaaaaa",
+                    f"{name}==0.0.0 ; python_full_version >= '3.11' \\",
+                    "    --hash=sha256:bbbbbbbb",
+                ]
+            )
+        else:
+            lock_lines.extend([f"{name}=={version} \\", "    --hash=sha256:aaaaaaaa"])
+    lock_path.write_text("\n".join(lock_lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(lock, "LOCK", lock_path)
+
+    failures = lock.check_shape()
+
+    assert any(
+        "mkdocs-material direct pin '9.7.7' does not match locked versions" in failure
+        for failure in failures
+    )
+
+
 def test_freshness_rejects_a_stale_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

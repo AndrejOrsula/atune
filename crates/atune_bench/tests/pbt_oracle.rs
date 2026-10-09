@@ -1,14 +1,13 @@
 //! The PBT oracle: prove [`Pbt`](atune_core::scheduler::Pbt) discovers a
 //! hyperparameter **schedule** and beats the best fixed hyperparameter and random
-//! search — the way the oracle proved the pruners
+//! search — the way the scheduler oracle proved the pruners.
 //!
 //! PBT only earns its complexity when the best hyperparameter *changes over
-//! training*. The
-//! [`ScheduleProblem`](atune_bench::pbt_bench::ScheduleProblem) is deliberately
-//! nonstationary: the optimal learning rate falls over the run, so no single
-//! fixed value can reach the optimum but a decreasing **schedule** can. Every
-//! assertion here drives the **real study loop** with the real `Pbt` scheduler —
-//! the [`Fork`](atune_core::scheduler::Decision::Fork) path, the
+//! training*. The [`ScheduleProblem`](atune_bench::pbt_bench::ScheduleProblem) is
+//! deliberately nonstationary: the optimal learning rate falls over the run, so
+//! no single fixed value can reach the optimum but a decreasing **schedule** can.
+//! Every assertion here drives the **real study loop** with the real `Pbt`
+//! scheduler — the [`Fork`](atune_core::scheduler::Decision::Fork) path, the
 //! checkpoint-reference hand-off and the recorded lineage — so a broken PBT (one
 //! that stops exploiting, or explores the wrong way) fails a specific assertion,
 //! not a vague one.
@@ -19,8 +18,7 @@
 //! trajectory, the winner and its lineage are **reproducible bit-for-bit on a
 //! given platform** ([`pbt_is_deterministic_same_seed_same_population`]). The
 //! reward and the log-scaled sampler use `libm` transcendentals (`log10`,
-//! `powf`, `ln`/`exp`), which are **not** the pure-Rust arithmetic path the
-//! cross-platform bit-identity promise covers
+//! `powf`, `ln`/`exp`), and bit-exactness is a per-platform property
 //! — so the *headline* claims below are asserted
 //! as **margins and directions with tolerance**, robust to a last-ULP wobble,
 //! rather than as exact goldens. That is the same tolerance stance the design

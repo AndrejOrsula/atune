@@ -99,6 +99,10 @@ jobs:
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
@@ -144,7 +148,7 @@ jobs:
       # so it links `libpython` for EVERY workspace build — `cargo clippy
       # --workspace`, `cargo test --workspace` and `cargo doc --workspace` all
       # now hard-require a discoverable Python with a SHARED libpython. This is a
-      # link-time requirement the probe-and-skip pattern cannot soften.
+      # link-time requirement a probe-and-skip pattern cannot soften.
       # `setup-python`'s CPython is built `--enable-shared`, which is exactly
       # what pyo3 needs; the hash-locked runtime input supplies the `numpy`
       # dependency that `atune_py`'s `trials_dataframe` test exercises (it
@@ -213,14 +217,14 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      # This step is also ****, the CLI-documentation gate: `--all-targets`
-      # builds and runs `crates/atune_cli/tests/cli_docs.rs`, the `trycmd` suite
-      # whose cases are the `examples/cli/*.md` how-to pages themselves. Measured
-      # rather than assumed — the target is in the run list — so the
-      # proposed separate `cargo test -p atune_cli --test cli_docs` step would
-      # have been a second compile of a suite this one already executes. If this
-      # ever loses `--all-targets`, goes with it (along with 57 other test
-      # targets).
+      # This step is also gate 12 of `docs/project/contributing.md`, the
+      # CLI-documentation gate: `--all-targets` builds and runs
+      # `crates/atune_cli/tests/cli_docs.rs`, the `trycmd` suite whose cases are
+      # the `examples/cli/*.md` how-to pages themselves. Measured rather than
+      # assumed — the target is in the run list — so a separate `cargo test -p
+      # atune_cli --test cli_docs` step would have been a second compile of a
+      # suite this one already executes. If this ever loses `--all-targets`,
+      # gate 12 goes with it (along with 57 other test targets).
       - name: cargo test
         run: cargo test --locked --workspace --all-targets
 
@@ -321,9 +325,8 @@ jobs:
       # `remote` above rather than the six features just above it, earns both
       # a solo `--all-targets` run and a solo `--doc` run: it is `atune
       # doctor`'s entire advisory engine and the stable `--format json`
-      # contract it renders, which is worth
-      # checking on its own rather than only through the unified workspace
-      # build.
+      # contract it renders, which is worth checking on its own rather than
+      # only through the unified workspace build.
       - name: cargo test -p atune --features diagnose
         run: cargo test --locked -p atune --features diagnose --all-targets
 
@@ -347,33 +350,33 @@ jobs:
         run: cargo check --locked -p atune --all-targets --no-default-features
 
       # ---------------------------------------------------------------------
-      # Documentation gates that need nothing but the workspace. Anything needing a
-      # wheel, a wasm bundle or a built rustdoc tree lives in `docs.yml`
+      # Documentation gates that need nothing but the workspace. Everything that
+      # needs a wheel, a wasm bundle or a built rustdoc tree lives in `docs.yml`
       # instead. These belong here because they are cheap and they belong with
-      # the code: measured, given that this job already builds
-      # `atune_cli`'s library for clippy and tests, the marginal cost of the
-      # drift check is 0.63 s to compile `toml_edit` + `atune_dev` and ~0.05 s
-      # to run the generators.
+      # the code: measured when they were added, given that this job already
+      # builds `atune_cli`'s library for clippy and tests, the marginal cost of
+      # the drift check is 0.63 s to compile `toml_edit` + `atune_dev` and
+      # ~0.05 s to run the generators.
       # ---------------------------------------------------------------------
 
       # `cargo dev` is the repository's custom cargo subcommand; its CLI does
       # not accept Cargo's `--locked` flag, and these checks do not resolve the
       # dependency graph themselves.
 
-      # +. All NINE generators, not eight: `api-links` needs no built
-      # wheel either, measured under `env -i`, so the whole set is
-      # checkable in the fast per-push gate.
-      - name: generated pages are current
+      # Gate 9, the Python stub included. All NINE generators, not eight:
+      # `api-links` needs no built wheel either, measured under `env -i`, so the
+      # whole set is checkable in the fast per-push gate.
+      - name: gate 9 — generated pages are current
         run: cargo dev generate-all --mode check
 
-      # `cargo test --all-targets` above *compiles* every example but runs
+      # Gate 10. `cargo test --all-targets` above *compiles* every example but runs
       # none of them, and running only the `parity.toml` pairs would leave the
       # unpaired ones — `custom_sampler.rs` among them — compiled but never
       # executed.
-      - name: every Rust example runs
+      - name: gate 10 — every Rust example runs
         run: cargo dev run-examples
 
-      # Parity, Rust half. Each Rust arm's parity block against a committed golden,
+      # Gate 13, Rust half. Each Rust arm's parity block against a committed golden,
       # which needs no wheel — so a change in optimiser behaviour reddens this
       # gate on the push that causes it rather than waiting for the docs job.
       # The cross-language comparison itself needs both arms and lives in
@@ -386,19 +389,20 @@ jobs:
       #
       # **This step has never run on a runner.** If it reddens on a float bit on
       # the first CI run, that is this and not a regression: compare the header's
-      # `Blessed on:` line with the runner's and re-bless there. Raised in
-      # review. `docs.yml`'s plain `check-parity` is unaffected —
-      # it compares two arms on one machine.
+      # `Blessed on:` line with the runner's and re-bless there. Raised in review.
+      # `docs.yml`'s plain `check-parity` is unaffected — it compares two arms on
+      # one machine.
       #
       # If this job ever gains a second OS the choice is per-platform goldens or
       # dropping the value line — not an approximate comparison.
-      - name: parity, Rust arms against their goldens
+      - name: gate 13 — parity, Rust arms against their goldens
         run: cargo dev check-parity --rust-golden
 
-      # Every de-internalised guide link in the published rustdoc names a
-      # page that exists, and the `blob/main` form cannot come back. It catches
-      # a guide page that has been renamed: rustdoc cannot, `mkdocs --strict`
-      # never sees the doc comment, and checks the API map rather than prose.
+      # Every de-internalised guide link in the published rustdoc names a page
+      # that exists, and the `blob/main` form cannot come back. Nothing else in
+      # the tree notices when a doc comment links to a guide page that has been
+      # renamed: rustdoc cannot, `mkdocs --strict` never sees the doc comment,
+      # and `check-api-links` checks the API map rather than prose.
       - name: every guide link resolves
         run: cargo dev check-guide-links
 
@@ -426,11 +430,11 @@ jobs:
 
       # The step above uses DEFAULT features, so it compiles *nothing* of a
       # feature-gated module — and a rustdoc error inside one is therefore
-      # invisible. The all-features doc gate catches exactly that: `atune::sqlite`'s module docs
-      # carried a `redundant_explicit_links` error for a whole slice while the
-      # mandated doc gate stayed green. This is the guard; it covers `sqlite`,
-      # `cmaes` and every feature added after them, which a `--features sqlite`
-      # step would not.
+      # invisible. The SQLite backend once shipped exactly that:
+      # `atune::sqlite`'s module docs carried a `redundant_explicit_links` error
+      # while the mandated doc gate stayed green. This is the guard; it covers
+      # `sqlite`, `cmaes` and every feature added after them, which a
+      # `--features sqlite` step would not.
       - name: cargo doc --all-features
         run: cargo doc --locked --workspace --no-deps --all-features
         env:
@@ -447,8 +451,8 @@ jobs:
       # `LICENSE-MIT`/`LICENSE-APACHE` symlinks resolve to regular files in the
       # tarball, `crates/atune/examples -> ../../examples/rust` publishes the
       # examples the guide cites, and `readme`/`license-file`/`include` name
-      # paths that exist. All three were verified by hand once, in
-      # over the result.
+      # paths that exist. All three were verified by hand once, and then nothing
+      # stood over the result.
       #
       # The `grep` is the half `--list` alone would not catch: the command
       # succeeds on a crate that silently ships no licence at all.
@@ -469,8 +473,8 @@ jobs:
 
   wasm:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # `atune_core` must stay `wasm32-unknown-unknown`-green: no `std::time`,
-    # no fs, no threads in core.
+    # `atune_core` must stay `wasm32-unknown-unknown`-green: no
+    # `std::time`, no fs, no threads in core.
     # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
     # a GitHub-hosted runner even when a self-hosted one carries that label, so
     # naming `self-hosted` is what routes here. No job here needs the
@@ -484,10 +488,15 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
+          components: clippy
 
       - name: enforce the selected Rust toolchain
         shell: bash
@@ -522,13 +531,25 @@ jobs:
       - name: cargo check (wasm32-unknown-unknown)
         run: cargo check --locked -p atune_core --target wasm32-unknown-unknown --no-default-features
 
-      # The GUI ships its OWN wasm target: the browser build is a `cdylib`
-      # that mounts eframe on glow → WebGL2 and reads the embedded demo study,
-      # depending on `atune_core` + the facade's wasm-clean `importance` feature
-      # only (no `system`, no `faer`, no `rusqlite`). The `atune_core`-only check
-      # above never compiles it, so `atune_gui` needs a gate of its own.
+      # The GUI ships its OWN wasm target: the `atune_gui_gallery` browser
+      # binary mounts eframe on glow → WebGL2 and reads the embedded fixture
+      # studies, depending on `atune_core` + the facade's wasm-clean
+      # `importance` feature only (no `system`, no `faer`, no `rusqlite`). The
+      # `atune_core`-only check above never compiles it, so `atune_gui` needs a
+      # gate of its own.
       - name: cargo check atune_gui (wasm32-unknown-unknown)
         run: cargo check --locked -p atune_gui --target wasm32-unknown-unknown --no-default-features
+
+      # The live demo is a third wasm target: the GUI's charts plus the
+      # facade's CMA-ES (`faer`). Its browser shell (`src/web.rs`) and the
+      # gallery's start function compile only for wasm32, so the workspace
+      # Clippy gate never sees them; lint both here.
+      - name: cargo check + clippy atune_showcase (wasm32-unknown-unknown)
+        run: |
+          set -euxo pipefail
+          cargo check --locked -p atune_showcase --target wasm32-unknown-unknown --all-targets
+          cargo clippy --locked -p atune_showcase -p atune_gui --target wasm32-unknown-unknown \
+            --no-default-features --all-targets -- -D warnings
 
   # ---------------------------------------------------------------- slow tier
   #
@@ -547,6 +568,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
@@ -611,6 +636,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
@@ -714,11 +743,16 @@ jobs:
     runs-on: [self-hosted, Linux, X64]
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
-    # the other bounds because this job now builds its own pinned tool.
+    # so it fires on a hang rather than on a slow runner. Larger than the other
+    # bounds because this job now builds its own pinned tool.
     timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:

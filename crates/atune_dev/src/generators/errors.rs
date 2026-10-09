@@ -1,11 +1,11 @@
 //! The `errors` generator: `docs/reference/errors.md` from the `Error` enum.
 //!
 //! The source of truth is `crates/atune_core/src/error.rs` — the enum itself,
-//! its `thiserror` messages and its doc comments. It is `atune_core::Error`, and
-//! `atune::Error` is a re-export of it, so the published surface has exactly one
-//! error type and this page documents it. `atune_cli`'s `CliError` is deliberately
-//! absent: it is `pub(crate)`, not API, and the user-visible half of it is the exit
-//! code, which belongs to the CLI reference.
+//! its `thiserror` messages and its doc comments. It is `atune_core::Error`,
+//! and `atune::Error` is a re-export of it, so the published surface has exactly
+//! one error type and this page documents it. `atune_cli`'s `CliError` is
+//! deliberately absent: it is `pub(crate)`, not API, and the user-visible half of
+//! it is the exit code, which belongs to the CLI reference.
 //!
 //! **Why a source parse and not reflection.** A `#[error("…")]` message is a
 //! compile-time template. At runtime only its *rendered* form exists, and only for
@@ -14,7 +14,7 @@
 //! placeholder still in it, which is what a catalog must print. `syn` reads the
 //! registry the code already keeps, the same way `atune_derive` reads a struct.
 //!
-//! Fail-closed: a variant whose message is not a literal template, or
+//! Fail-closed, like every generator: a variant whose message is not a literal template, or
 //! that is gated by a `#[cfg]` this generator has no rule for, stops the run.
 
 use crate::error::{Error, Result};

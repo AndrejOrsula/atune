@@ -1,4 +1,4 @@
-# Which environment variables `docs/reference/environment.md` publishes
+# Which environment variables `docs/reference/environment.md` publishes.
 #
 # The `environment` generator collects every environment variable the workspace
 # declares as a constant, reads with `env::var`/`env::var_os`, or sets on a child
@@ -36,6 +36,7 @@ internal = [
     "ATUNE_BENCH_HITS",
     "ATUNE_BENCH_JSON",
     "ATUNE_BLESS_CANONICAL_FIXTURES",
+    "ATUNE_BLESS_FACADE_CONTRACT",
     "ATUNE_BLESS_JOURNAL_GOLDEN",
     "ATUNE_BLESS_PARITY",
     "ATUNE_CATEGORICAL_SCHEMA_INCOMPATIBLE",
@@ -49,6 +50,10 @@ internal = [
     # to prove ordinary runs ignore ambient opt-in state.
     "ATUNE_EXEC_PARENT_GROUP",
     "ATUNE_EXEC_RESOURCE_PROBE",
+    # Owned Journal crash-recovery fixture inputs, not study configuration.
+    "ATUNE_FINALIZATION_CHILD_BLOCK",
+    "ATUNE_FINALIZATION_JOURNAL",
+    "ATUNE_FINALIZATION_STUDY",
     "ATUNE_GUI_VISUAL_FIXTURE",
     "EFRAME_SCREENSHOT_TO",
     "ATUNE_JOURNAL_KILL9_GRACE",
@@ -63,6 +68,7 @@ internal = [
     "ATUNE_NFS_PER",
     "ATUNE_NFS_ROLE",
     "ATUNE_NFS_WORKER",
+    "ATUNE_PY_PARKED_CLOSE_CHILD",
     "ATUNE_SQLITE_BUDGET_PATH",
     "ATUNE_SQLITE_BUDGET_WORKER",
     "ATUNE_SQLITE_CATALOG_PATH",
@@ -80,6 +86,7 @@ internal = [
     "CHILD_ECHO_ENV",
     "CHILD_EXIT",
     "CHILD_RECORD_DIR",
+    "CHILD_RUN_ROOT",
     "CHILD_SLEEP_MS",
     "CHILD_STDERR",
     "CHILD_STDOUT",
@@ -156,6 +163,9 @@ name = "ATUNE_CHECKPOINT"
 
 [[public]]
 name = "ATUNE_PARAM_"
+
+[[public]]
+name = "SPACEDECK_CLI"
 
 [[public]]
 name = "ATUNE_JOURNAL"

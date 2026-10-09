@@ -124,8 +124,8 @@ than guessed, while the other applicable findings are unaffected.
 
 ## No declared space required
 
-`atune doctor` reads only the study's recorded trials, so it works exactly the
-same on a define-by-run study, a declared one, or a study with no atune-native
+`atune doctor` needs only the study's recorded trials (plus any persisted growth
+policy), so it works the same on a define-by-run study, a declared one, or a study with no atune-native
 declaration at all — including one you have just imported from Optuna:
 
 ```console
@@ -142,10 +142,8 @@ $ atune doctor --study imported.atj
   Try:  x=uniform(0, 200)
 ```
 
-No flags beyond `--study`, and no `--sampler` either, because an imported study
-genuinely has no recorded answer to "which sampler made this" — sampler
-mismatch and budget starved simply do not appear, and the boundary finding is
-unaffected. Two commands after leaving Optuna, you have actionable output.
+An imported study records no sampler, so sampler-mismatch and budget-starved
+findings do not appear; the boundary finding is unaffected.
 
 ## What doctor does not do
 

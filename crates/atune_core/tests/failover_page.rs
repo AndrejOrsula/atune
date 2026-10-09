@@ -243,7 +243,7 @@ fn assert_no_replay(
         .into_iter()
         .find(|record| record.key.trial_id() == source)
         .expect("source outbox");
-    assert!(outbox.completed_effects.is_empty());
+    assert_eq!(outbox.completed_effects, [] as [OutboxEffectKey; 0]);
 }
 
 #[test]
@@ -665,15 +665,15 @@ fn foreign_record_in_a_page_is_excluded_from_replay() {
     )
     .expect("foreign records are ignored");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(
+    assert_eq!(
         inner
             .trial_lifecycle()
             .expect("memory lifecycle capability")
             .get_outbox(foreign_key)
             .expect("foreign outbox")
             .unwrap()
-            .completed_effects
-            .is_empty()
+            .completed_effects,
+        [] as [OutboxEffectKey; 0]
     );
     assert_eq!(inner.trial_count().expect("trial count"), 1);
     assert_eq!(foreign_source, foreign_key.trial_id());

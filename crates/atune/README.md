@@ -33,10 +33,6 @@ Storage is in memory by default — call `.storage(..)` for anything durable —
 and the closure needs no type annotation, because `optimize` is bound by a
 function trait. `optimize_with(&dyn Objective)` is the general form.
 
-That listing is this crate's own `//!` quickstart, so `cargo test --workspace --doc` compiles and runs it; the repository `README.md` shows the same fifteen
-lines, which is as close to one shared source as Markdown on crates.io and GitHub
-allows.
-
 The same study as a runnable file, with its output printed, is
 `cargo run -p atune --example rastrigin`.
 
@@ -72,10 +68,11 @@ The same study as a runnable file, with its output printed, is
   stage), PBT/PB2 fork lineages, and an in-loop `online` tuner.
 - **Interoperability** — Optuna journal import and export plus RDB-SQLite export
   (`optuna-compat` / `optuna-rdb`), so an atune study opens in
-  optuna-dashboard and an Optuna study imports into any atune backend; a Python
-  package built from the `atune_py` crate; `transfer` to warm-start a study from
-  a previous one; and PED-ANOVA hyperparameter importance (`importance`),
-  deterministic and closed-form.
+  optuna-dashboard and an Optuna study imports into a backend that supports
+  atomic imports (`AtomicImportStorage`); a Python package built from the
+  `atune_py` crate; `transfer` to warm-start a study from a previous one; and
+  PED-ANOVA hyperparameter importance (`importance`), deterministic and
+  closed-form.
 - **Runs that reproduce from a fixed seed** — trial-number-indexed for the
   stateless samplers on any number of threads, and single-worker-plus-replayable
   for the history-dependent ones (TPE, DEHB, CMA-ES, NSGA-II, GP-EI, CARBS).
@@ -95,6 +92,7 @@ something the facade does not export.
 | `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
 | `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | the feature-gated algorithms and backends, one module each, present only with the feature named after it |
 | `atune::{transfer, auto_sampler}` | warm-starting a study from a previous one, and the rule-based sampler picker |
+| `atune::output` | staged, identity-checked file publication for exporters (`system`) |
 | `atune::atune_core` | the escape hatch — everything, uncurated |
 
 ## Features
@@ -109,11 +107,10 @@ which is generated from the manifests and so cannot drift from them. Only
 Without `system` the facade is `wasm32`-compatible, and `optimize` refuses a
 `parallelism` above 1 rather than silently running sequentially.
 
+## Compatibility
 
-**Pre-release.** No version has been published to crates.io and no API is
-stable; a minor bump before 1.0 may break any of it. The guide, the API
-reference and the changelog live in the
-[atune repository](https://github.com/AndrejOrsula/atune).
+Pre-release; APIs may change before 1.0. See the
+[versioning and stability guide](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/).
 
 ## License
 

@@ -2,7 +2,7 @@
 //!
 //! Both [`AshaPruner`](super::AshaPruner) and
 //! [`HyperbandPruner`](super::HyperbandPruner) are thin policies over the two
-//! pieces here, and the DEHB will reuse them unchanged:
+//! pieces here, and DEHB reuses them unchanged:
 //!
 //! - a [`RungLadder`] — the geometric ladder of resource levels
 //!   `min · η⁰, min · η¹, …` a trial is gated at, derived once from
@@ -29,6 +29,7 @@
 //! *store* it (round-trips through a [`StateBlob`](crate::storage::StateBlob) on
 //! [`Scope::Scheduler`](crate::storage::Scope::Scheduler)) — see
 //! [`AshaPruner::rung_table`](super::AshaPruner::rung_table).
+
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
 use crate::study::{Direction, StudyView};

@@ -1,13 +1,14 @@
 //! NSGA-II — the elitist non-dominated sorting genetic algorithm, and atune's
 //! multi-objective sampler.
 //!
-//! Multi-objective is the one part of this design that was prepared from the outset and
-//! never filled: a trial's [`values`](crate::trial::FrozenTrial::values) is a
-//! `Vec<f64>`, [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report)
-//! takes a values **slice** so pruning is multi-objective-aware from day one,
-//! and [`StudyView::best`](crate::study::StudyView::best) deliberately answers
-//! `None` for a multi-objective study because a Pareto front has no total order.
-//! [`Nsga2`] and the [`pareto`](crate::pareto) module are what fill it.
+//! Multi-objective is the one part of this design that was prepared from the
+//! start and never filled: a trial's
+//! [`values`](crate::trial::FrozenTrial::values) is a `Vec<f64>`,
+//! [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report) takes a
+//! values **slice** so pruning is multi-objective-aware from day one, and
+//! [`StudyView::best`](crate::study::StudyView::best) deliberately answers
+//! `None` for a multi-objective study because a Pareto front has no total
+//! order. [`Nsga2`] and the [`pareto`](crate::pareto) module are what fill it.
 //!
 //! # The algorithm, precisely
 //!
@@ -55,7 +56,7 @@
 //! The values reach this sampler through
 //! [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints), which
 //! the study loop fills at trial end from the trial's typed constraint blob —
-//! the same channel opened for the per-seed replicate fan (typed state,
+//! the same channel the per-seed replicate fan uses (typed state,
 //! never an attribute junk drawer). See [`crate::pareto::constraint`] for the
 //! full recording mechanism.
 //!
@@ -65,7 +66,7 @@
 //! because which of two mutually non-dominated solutions survived a truncation
 //! depends on crowding distances computed against a population that no longer
 //! exists. So [`Nsga2`] carries its elite, its part-filled offspring buffer and
-//! its in-flight jobs through the state seam
+//! its in-flight jobs through the sampler-state seam
 //! ([`state`](Sampler::state)/[`restore_state`](Sampler::restore_state)), and a
 //! study torn down and reopened continues with the exact population it left.
 //!
@@ -150,8 +151,8 @@ pub const MIN_POPULATION_SIZE: usize = 2;
 /// re-serializes after **every** trial, so its size is a per-trial cost, not a
 /// one-off. `1024` is far above any practical NSGA-II population (the literature
 /// runs 50–200) while bounding the blob at `1024 × d` coordinates plus their
-/// objective vectors — the no-unbounded-allocation rule
-/// count", applied to state as well as to memory.
+/// objective vectors — the "no allocation sized by an unbounded count" rule,
+/// applied to state as well as to memory.
 pub const MAX_POPULATION_SIZE: usize = 1024;
 
 /// The cap on in-flight jobs the sampler remembers.
@@ -378,7 +379,7 @@ impl Nsga2 {
     }
 
     /// Locks the interior state, mapping a poisoned lock to a sampler error
-    /// rather than panicking.
+    /// rather than panicking (the no-panic rule).
     fn lock_state(&self) -> Result<MutexGuard<'_, Nsga2State>> {
         self.state
             .lock()
@@ -647,9 +648,9 @@ fn gene_kinds(space: &SpaceSchema) -> Vec<GeneKind> {
 /// parameter is missing from the record, its distribution cannot map the
 /// coordinate, or any value differs. All four mean the trial evaluated something
 /// other than the bred configuration. This is the guard
-/// [`Dehb`](crate::sampler::Dehb) also carries; the two samplers own disjoint
-/// file sets in this slice, so it is implemented here rather than shared — a
-/// follow-up should lift one copy into [`sampler`](crate::sampler).
+/// [`Dehb`](crate::sampler::Dehb) also carries; it is duplicated here rather
+/// than shared — a follow-up should lift one copy into
+/// [`sampler`](crate::sampler).
 fn evaluated_the_bred_config(space: &SpaceSchema, params: &Assignment, genes: &[f64]) -> bool {
     if space.len() != genes.len() {
         return false;
@@ -665,7 +666,7 @@ fn evaluated_the_bred_config(space: &SpaceSchema, params: &Assignment, genes: &[
 }
 
 // =========================================================================
-// The evolving state (serialized through the seam)
+// The evolving state (serialized through the sampler-state seam)
 // =========================================================================
 
 /// One member of the population: its genome and what it scored.

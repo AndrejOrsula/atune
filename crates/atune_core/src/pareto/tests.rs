@@ -229,9 +229,9 @@ fn sorting_handles_ties_nans_and_the_empty_population() {
         "equal vectors tie on front 0; the NaN point is last"
     );
 
-    assert!(fast_non_dominated_sort(&[], &dirs).is_empty());
-    assert!(pareto_front_indices(&[], &dirs).is_empty());
-    assert!(non_domination_ranks(&[], &dirs).is_empty());
+    assert_eq!(fast_non_dominated_sort(&[], &dirs), [] as [Vec<usize>; 0]);
+    assert_eq!(pareto_front_indices(&[], &dirs), [] as [usize; 0]);
+    assert_eq!(non_domination_ranks(&[], &dirs), [] as [usize; 0]);
 }
 
 /// A single-objective population sorts into value-ordered fronts — the
@@ -276,7 +276,7 @@ fn feasibility_and_violation_follow_the_documented_convention() {
 /// The rule a multi-seed trial's one constraint vector is built with. The
 /// alternatives it rules out are each a real bug: keeping the **last** replicate
 /// makes feasibility depend on replicate order (a configuration violating on two
-/// of three seeds reads as feasible — the interaction defect), and
+/// of three seeds reads as feasible — the fan-constraint interaction defect), and
 /// **averaging** lets two comfortable replicates pay for one violation.
 #[test]
 fn a_fans_constraints_aggregate_to_the_worst_replicate() {
@@ -350,9 +350,9 @@ fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
 
     // No fan and an all-empty fan both mean that no constraint schema was
     // declared, so they remain the unconstrained empty aggregate.
-    assert!(worst_constraints::<Vec<f64>>(&[]).is_empty());
+    assert_eq!(worst_constraints::<Vec<f64>>(&[]), [] as [f64; 0]);
     let all_empty = vec![Vec::<f64>::new(), Vec::new(), Vec::new()];
-    assert!(worst_constraints(&all_empty).is_empty());
+    assert_eq!(worst_constraints(&all_empty), [] as [f64; 0]);
 
     // Once width two is declared, an empty replicate is missing the whole
     // declaration and cannot be treated as contributing no violations.

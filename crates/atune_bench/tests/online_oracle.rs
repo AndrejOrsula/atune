@@ -1,24 +1,24 @@
-//! The online-tuner ablation — an honest evaluation
+//! The online-tuner ablation — the honest evaluation.
 //!
 //! The in-loop [`OnlineTuner`](atune_core::online::OnlineTuner) exists to solve a
 //! problem a study-loop tuner cannot: a reward whose optimum **moves during a
 //! single run**, where no fixed hyperparameter is right the whole way
-//! ([`online_bench`](atune_bench::online_bench) builds exactly that — a knob whose
-//! ideal value drifts across three regimes). This oracle drives three strategies
-//! over the same reward realizations and makes two kinds of claim, in the /
-//! discipline:
+//! ([`online_bench`](atune_bench::online_bench) builds exactly that — a knob
+//! whose ideal value drifts across three regimes). This oracle drives three
+//! strategies over the same reward realizations and makes two kinds of claim, in
+//! the bench's verification discipline:
 //!
 //! 1. **A mechanical, seed-free claim, asserted HARD.** On the *noise-free*
 //!    instance the online UCB tuner tracks each regime's optimum and therefore
 //!    beats the best fixed arm **in hindsight** — a deterministic fact that holds
-//! with no randomness at all (the "lead with the structural property"
+//!    with no randomness at all (the "lead with the structural property"
 //!    lesson). It selects all three optima; a fixed choice, by definition, one.
 //! 2. **A quality claim, asserted only in the form that survives a sweep.** Over
 //!    64 noisy seeds the online tuner's total return beats static's on the
 //!    overwhelming majority of seeds — asserted as a *rate with headroom* below
 //!    the measured value, never per-seed dominance — with the margins measured
-//!  and the full ablation table printed. The
-//!    PBT-lite baseline rides along, reported honestly whichever way it falls.
+//!    and the full ablation table printed. The PBT-lite baseline rides along,
+//!    reported honestly whichever way it falls.
 //!
 //! The pinned configuration (window 14, `c = 0.4`, noise 0.25, PBT period 6) was
 //! chosen from a measured grid; the numbers quoted in the asserts are what that
@@ -47,8 +47,8 @@ const NOISE: f64 = 0.25;
 /// The sweep width.
 const N_SEEDS: u64 = 64;
 
-/// lead — the mechanical, **seed-free** claim: on the noise-free problem the
-/// online tuner tracks the drifting optimum and beats the best fixed arm.
+/// The lead claim — the mechanical, **seed-free** one: on the noise-free problem
+/// the online tuner tracks the drifting optimum and beats the best fixed arm.
 ///
 /// Measured: online total 80.25 vs static 75.00 (margin +5.25); three distinct
 /// arms selected; per-regime optimal-arm fraction ≈ [0.73, 0.63, 0.73].
@@ -84,12 +84,12 @@ fn online_tracks_the_drift_and_beats_the_best_fixed_arm_noise_free() {
     );
 }
 
-/// — the quality claim as a distribution, plus the printed ablation table
+/// The quality claim as a distribution, plus the printed ablation table
 /// (the in-repo artifact).
 ///
 /// Measured over 64 seeds at noise 0.25: online beats static on **64/64** seeds
 /// (worst per-seed margin +3.25); mean totals online 80.12 / static 74.93 /
-/// pbt-lite 69.35. The assertions leave ample headroom below those results.
+/// pbt-lite 69.35. The asserts sit well below those numbers.
 #[test]
 fn online_beats_static_over_a_seed_sweep_with_the_table_printed() {
     let mut rows = Vec::with_capacity(usize::try_from(N_SEEDS).unwrap());
@@ -145,7 +145,7 @@ fn online_beats_static_over_a_seed_sweep_with_the_table_printed() {
          online>pbt-lite on {wins_over_pbt}/{N_SEEDS} seeds"
     );
 
-    // ---- the asserted, sweep-surviving properties -------------------
+    // ---- the asserted, sweep-surviving properties --------------------------
     // HARD, aggregate: the mean online return beats the mean static return.
     assert!(
         mean_online > mean_static,

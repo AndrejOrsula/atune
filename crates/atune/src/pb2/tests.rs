@@ -15,7 +15,9 @@
 )]
 
 use super::Pb2;
-use crate::scheduler::{Decision, FanReportMode, Scheduler};
+use crate::scheduler::{
+    Decision, FanReportMode, PopulationReport, PopulationReportMode, Scheduler,
+};
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::objective::{Outcome, TrialCtx};
@@ -471,6 +473,7 @@ fn a_zero_interval_is_rejected_and_config_is_exposed() {
         .with_candidates(9000)
         .with_beta(1.5);
     assert_eq!(pb2.fan_report_mode(), FanReportMode::AlignedAggregate);
+    assert_eq!(pb2.population_report_mode(), PopulationReportMode::Batched);
     assert_eq!(pb2.interval(), 5);
     assert_eq!(
         pb2.bottom_fraction(),
@@ -487,6 +490,39 @@ fn a_zero_interval_is_rejected_and_config_is_exposed() {
         pb2.state().unwrap().is_none(),
         "PB2 recomputes from the view — no persistent state"
     );
+}
+
+#[test]
+fn pb2_accepts_a_population_batch_and_returns_exploit_explore_decisions() {
+    let scheduler = Pb2::new(2).unwrap().with_gp_exploit(false);
+    let mut study = view(Direction::Minimize);
+    let values = [10.0, 20.0, 30.0, 40.0, 99.0];
+    let reports: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(number, value)| {
+            let mut trial = member(number as u64, 2, *value, 0.1 * (number as f64 + 1.0), None);
+            trial.state = TrialState::Running;
+            let meta = trial.meta(42);
+            study.upsert(trial);
+            PopulationReport::new(meta, 2, vec![*value])
+        })
+        .collect();
+
+    let decisions = scheduler.on_population_report(&study, &reports).unwrap();
+    assert_eq!(decisions.len(), 5);
+    for (index, decision) in decisions.iter().enumerate() {
+        assert_eq!(decision.trial, reports[index].trial.id);
+        if index == 4 {
+            let Decision::Fork { parent, mutation } = &decision.decision else {
+                panic!("the synthetic bottom member must exploit and explore");
+            };
+            assert_eq!(*parent, reports[0].trial.id);
+            assert!(mutation.get("lr").is_some());
+        } else {
+            assert_eq!(decision.decision, Decision::Continue);
+        }
+    }
 }
 
 #[test]
@@ -559,4 +595,40 @@ fn a_field_with_no_improvements_falls_back_and_forks() {
     };
     let lr = mutation.get("lr").unwrap().as_f64().unwrap();
     assert!((1e-4..=1.0).contains(&lr));
+}
+
+/// Finite extreme improvements reach PB2's TV-GP fit. If normalization refuses
+/// their unrepresentable variance, the scheduler follows its existing random
+/// perturbation fallback exactly.
+#[test]
+fn extreme_finite_improvements_use_the_gp_fit_fallback() {
+    let mut v = view(Direction::Minimize);
+    for (n, lr) in [(0_u64, 0.05), (1, 0.10), (2, 0.20)] {
+        v.upsert(member(n, 1, 0.0, lr, None));
+    }
+    for (n, (value, lr, parent)) in [
+        (-1e308, 0.04, 0_u64),
+        (1e308, 0.08, 1),
+        (-1e308, 0.15, 2),
+        (1e308, 0.30, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        v.upsert(member(3 + n as u64, 2, value, lr, Some(parent)));
+    }
+
+    let fitted_path = Pb2::new(2)
+        .unwrap()
+        .on_report(&v, &reporter(9), 2, &[f64::MAX])
+        .unwrap();
+    let random_path = Pb2::new(2)
+        .unwrap()
+        .with_gp_exploit(false)
+        .on_report(&v, &reporter(9), 2, &[f64::MAX])
+        .unwrap();
+    assert_eq!(
+        fitted_path, random_path,
+        "an unrepresentable TV-GP fit uses the existing random perturbation"
+    );
 }

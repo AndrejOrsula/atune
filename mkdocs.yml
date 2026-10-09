@@ -1,25 +1,12 @@
 # The atune documentation site.
-# Build it without installing anything system-wide:
-#     uv run --with-requirements docs/requirements.txt mkdocs build --strict
-# That command needs the `atune` wheel importable, because `docs/api/python.md`
+# Build: uv run --with-requirements docs/requirements.txt mkdocs build --strict
+# The build needs the `atune` wheel importable, because `docs/api/python.md`
 # carries `::: atune` and `--strict` fails on a directive that cannot resolve
-# From a clean checkout it stops at `Could not collect 'atune'`; add
-# `--with <path to a maturin-built wheel>`, or run it inside an environment where
-# `pip install -e crates/atune_py` has been done. `docs.yml` builds a real wheel
-# and installs it into the one virtualenv the whole job uses.
-# Every option below is here for a stated reason. A maximal Material config is
-# a liability: each feature is a rendering behaviour someone must understand
-# before they can trust a page.
+# (`Could not collect 'atune'`): add `--with <maturin-built wheel>` or run in an
+# environment with `pip install -e crates/atune_py`. `docs.yml` installs a real
+# wheel into its job's virtualenv.
 
 site_name: atune
-# `mike` deploys under /atune/<version>/, and this is the base it
-# composes those URLs from. Canonical links use the version selected by
-# `mike`; it overwrites this value with
-# `urljoin(site_url, canonical_version or version)` before the build, and
-# `canonical_version: latest` is set below — so every version's canonical link and
-# every entry of every version's `sitemap.xml` reads `/atune/latest/…`,
-# whichever version is being built. See the `mike` plugin block for why that is
-# the intended answer for canonical links and an accepted cost for sitemaps.
 site_url: https://andrejorsula.github.io/atune/
 site_description: >-
   Rust-native hyperparameter optimization built for reinforcement learning:
@@ -30,9 +17,7 @@ repo_name: AndrejOrsula/atune
 # Enables the per-page "edit" pencil (theme feature `content.action.edit`).
 edit_uri: edit/main/docs/
 
-# CI runs `mkdocs build --strict`, so make strictness the file's default rather
-# than a flag someone can forget. `mkdocs serve --no-strict` still exists for
-# the write-a-page loop.
+# The documentation build is `mkdocs build --strict`; strictness is the file's default.
 strict: true
 
 exclude_docs: |
@@ -44,18 +29,18 @@ exclude_docs: |
   !assets/stylesheets/main.ec1eaa64.min.css
   !assets/stylesheets/palette.ab4e12ef.min.css
   design/**
-  superpowers/**
   _build/**
 
-# Five of the seven below default to `info`, i.e. invisible; `nav.not_found` and
-# `links.not_found` already default to `warn` in mkdocs 1.6 and are named anyway,
-# so the list reads as the whole policy rather than as a diff against a default
-# that can change. `strict: true` turns each into a build failure.
+# External URLs and raw HTML `href`/`src` are lychee's job
+# (`docs.yml`), which matters because the links to `/demo/` and `/bench/` are
+# raw HTML. Every setting is named so the list reads as the whole policy;
+# `strict: true` turns each into a build failure.
 validation:
   nav:
     # A nav line pointing at a file that does not exist.
     not_found: warn
-    # The other half of the page validation policy: a page added to `docs/` and *not* to `nav`
+    # The documentation policy also covers this case (`docs/project/contributing.md`):
+    # a page added to `docs/` and *not* to `nav`
     # is as broken as a nav line with no page, and silent by default.
     omitted_files: warn
     # A nav entry written as a site-absolute path. It resolves under `mkdocs
@@ -78,8 +63,7 @@ validation:
 theme:
   name: material
   palette:
-    # Follow the reader's OS preference first, with a manual toggle for both
-    # directions. A documentation site is read at 2am as often as at noon.
+    # Follow the reader's OS preference, with a manual toggle.
     - media: "(prefers-color-scheme: light)"
       scheme: default
       primary: deep orange
@@ -95,30 +79,22 @@ theme:
         icon: material/weather-sunny
         name: Switch to light mode
   features:
-    # A reader who chooses "Python" on the landing page gets that choice on
-    # every other page. Without it the whole
-    # dual-language premise degrades to clicking a tab thirty times. Requires
-    # `pymdownx.tabbed` with `alternate_style: true`.
+    # Load-bearing: a language tab chosen once applies on every page.
+    # Requires `pymdownx.tabbed` with `alternate_style: true`.
     - content.tabs.link
     # Every code block on this site is a real, runnable file; copying it is the
     # point.
     - content.code.copy
-    # Pairs with `edit_uri`. A typo found by a reader should cost them one
-    # click, not a bug report.
+    # Pairs with `edit_uri`.
     - content.action.edit
-    # Nine top-level sections. As a sidebar they are a 40-entry
-    # accordion; as header tabs the sidebar only ever shows the section you are
-    # in.
+    # Top-level sections as header tabs keep the sidebar to one section.
     - navigation.tabs
     # `tutorial/` is explicitly *ordered*, so previous/next at the foot of
     # a page is navigation, not decoration.
     - navigation.footer
-    # The generated reference pages are long by nature (`reference/cli.md` is
-    # 387 lines today) even though prose pages are capped at 200.
+    # The generated reference pages are long by nature.
     - navigation.top
-    # Pairs with the above: on a 387-line reference page the sidebar's table of
-    # contents scrolls to follow the section being read, so "where am I" has an
-    # answer without scrolling back.
+    # On a long reference page the table of contents follows the section read.
     - toc.follow
     # Search is the primary way anyone uses a reference section.
     - search.highlight
@@ -128,12 +104,9 @@ plugins:
   # Listing `plugins` at all overrides mkdocs' default of `[search]`, so search
   # has to be named again or it disappears.
   - search
-  # Hand-written pages contain no code, only `{{ code_block(...) }}`
-  # calls. The rule is scoped to hand-written directories and the generated
-  # reference pages are exempt by construction — `reference/cli.md` carries 13
-  # literal fences and `catalog.md`, `features.md` and `journal-format.md` one
-  # each, all emitted by `cargo dev` from the live API, which is a stronger
-  # guarantee than an example file, not a weaker one.
+  # Hand-written examples come through
+  # `{{ code_block(...) }}` calls (shell sessions may be fenced); generated
+  # reference pages are emitted by `cargo dev` from the live API.
   - macros:
       module_name: docs/_build/macros
       # Fail the build on a macro error instead of rendering the traceback into
@@ -144,11 +117,9 @@ plugins:
       # `{{ typo }}` in the output verbatim.
       on_undefined: strict
   # the Python API reference lives *inside* this site rather than in a
-  # second one. It is enabled once
-  # `import atune` works; `--strict` fails on a directive that cannot resolve
-  # Live in the docs: `docs/api/python.md` carries `::: atune`
-  # which is why this job needs the wheel installed in the environment it runs
-  # in.
+  # second one. `--strict` fails on a directive that cannot resolve, and
+  # `docs/api/python.md` carries `::: atune`, which is why this job needs the
+  # wheel installed in the environment it runs in.
   - mkdocstrings:
       default_handler: python
       handlers:
@@ -166,21 +137,11 @@ plugins:
             # A reference is read by name. Alphabetical also makes the page
             # independent of whatever order the `pystub` generator emits.
             members_order: alphabetical
-  # Versioned from the first commit, because retrofitting `mike` later
-  # rewrites every published URL. Inert during a plain `mkdocs build`; it is
-  # `mike deploy` that uses it.
+  # versioned from the first commit; used by `mike deploy` only.
   - mike:
-      # Every version's `<link rel="canonical">` points at `latest`, which is the
-      # reason this option exists: without it, N published versions of the same
-      # page are N competing URLs for one piece of content, and a search engine
-      # picks. With it they all name the copy a reader should land on.
-      # The cost, measured rather than assumed: `mike` applies this by rewriting
-      # `site_url` itself, so it also lands in the **sitemap** — `/atune/0.1/`
-      # will ship a `sitemap.xml` whose 40 entries all read `/atune/latest/…`,
-      # describing a different site than the one serving it. Accepted, because
-      # the alternative is competing canonicals; a per-version sitemap that
-      # disagrees with a per-version canonical would be worse. If this ever needs
-      # both, it is a `mike` upstream change, not a config one.
+      # Every version's canonical link names `latest`, so versions do not
+      # compete for one page. Accepted cost: `mike` rewrites `site_url`, so each
+      # version's sitemap also lists `/atune/latest/…` URLs.
       canonical_version: latest
 
 # `/api/rust/`, `/demo/` and `/bench/` are built by cargo, trunk and the
@@ -198,7 +159,7 @@ extra:
     alias: true
 
 markdown_extensions:
-  # The stub pages and any pre-1.0 banner.
+  # The stub pages, and any pre-1.0 banner.
   - admonition
   # Stable heading anchors, and the `¶` a reader copies to link a section.
   # `validation.links.anchors` above only has something to check because of it.
@@ -223,15 +184,13 @@ markdown_extensions:
       # catches what this cannot see: an empty file, and a `:region` suffix
       # naming a region the file does not contain.
       check_paths: true
-      # Region markers mostly sit inside function
-      # bodies. Set here rather than in the generator because it does not own this
-      # file, and without it every extracted region renders with its original
-      # indentation baked in.
+      # Region markers mostly sit inside function bodies; without this, every
+      # extracted region renders with its original indentation baked in.
       dedent_subsections: true
 
-# Adding a page is one file plus one line here. Entries are bare
-# paths — the title comes from the page's own `#` heading, so it has one home,
-# not two. Navigation order is listed below.
+# Adding a page is one
+# file plus one line here. Entries are bare paths — the title comes from the
+# page's own `#` heading, so it has one home, not two.
 nav:
   - index.md
   - Tutorial:

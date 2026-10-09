@@ -106,5 +106,5 @@ def Wilcoxon(*, alpha: float = 0.05, min_pairs: int = 5) -> Scheduler:
     observations, which is not the same quantity as a number of startup steps —
     two trials can exchange many steps and few pairs. Spelling them alike would
     be a silent semantic mismatch under a compatibility banner, so they keep
-    atune's names; these options are not aliased.
+    atune's names (the Optuna migration guide marks them as not aliased).
     """

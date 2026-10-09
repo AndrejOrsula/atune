@@ -112,11 +112,12 @@ The contract the child honours has two halves:
 | **Output** | The objective is the **last non-empty line** of standard output: a bare number, or JSON with a `value` or `values` field. The same line may carry a checkpoint reference and a step. |
 | **Exit status** | `0` completes the trial with the parsed value; `42` (configurable) prunes it; anything else, or a fatal signal, fails it with stderr kept in the record. A `0` exit whose output carries no readable objective is a clean failure — a program that succeeded and printed garbage is a bug in the program, recorded as a failed trial, never a crash in the tuner. |
 
-Each child is also given its trial id, trial number and objective seed in the
-environment; the study id when the executor is driving the study itself; and, for a
-forked or resumed trial, a checkpoint reference to restore from. Optionally every sampled parameter is exported too, so a
-program that prefers to read its configuration from the environment can. The
-variable names are on the
+Each child receives its trial id, trial number and objective seed in the
+environment. `ATUNE_STUDY` is set when the executor's study-driving `run` method
+launches it; an executor used as a plain `Objective` has no study id to pass.
+Forked or resumed trials also receive a checkpoint reference. Optionally every
+sampled parameter is exported for programs that read their configuration from
+the environment. Variable names are on the
 [environment reference](../reference/environment.md); the handshake is the
 subject of [Tune any program](../howto/tune-any-program.md).
 

@@ -3,7 +3,7 @@
 //!
 //! # Why this command exists
 //!
-//! Safety rule forbids `unsafe` workspace-wide, and `atune_py` is the single
+//! The workspace forbids `unsafe` everywhere, and `atune_py` is the single
 //! documented relaxation: its `PyO3` bridge needs the hand-written lifetime and
 //! pointer operations enumerated in [`OPERATIONS`], and pyo3's own proc-macros
 //! expand to `unsafe` that a crate-level `forbid`
@@ -482,7 +482,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     // One hook for every `fn` shape — free, inherent, trait and foreign all
     // carry the same `Signature`.
     fn visit_signature(&mut self, node: &'ast syn::Signature) {
-        if node.unsafety.is_some() {
+        if matches!(node.safety, syn::Safety::Unsafe(_)) {
             self.record(Kind::Fn, format!("fn {}", node.ident));
         }
         syn::visit::visit_signature(self, node);
@@ -535,10 +535,10 @@ fn normalize_text(text: &str) -> String {
 
 /// Stable identity for an `unsafe impl`, retaining both sides of the promise.
 fn impl_identity(node: &syn::ItemImpl) -> String {
-    let trait_name = node.trait_.as_ref().map_or_else(
-        || "<inherent>".to_owned(),
-        |(_, path, _)| path_identity(path),
-    );
+    let trait_name = node
+        .trait_
+        .as_ref()
+        .map_or_else(|| "<inherent>".to_owned(), |(path, _)| path_identity(path));
     format!("impl {trait_name} for {}", type_identity(&node.self_ty))
 }
 
@@ -632,7 +632,7 @@ fn type_identity(ty: &syn::Type) -> String {
         // These variants are not part of the recorded operation identities.
         // A stable kind marker still prevents them from matching a path.
         syn::Type::Array(_) => "<array>".to_owned(),
-        syn::Type::BareFn(_) => "<fn>".to_owned(),
+        syn::Type::FnPtr(_) => "<fn>".to_owned(),
         syn::Type::Group(group) => type_identity(&group.elem),
         syn::Type::ImplTrait(_) => "<impl-trait>".to_owned(),
         syn::Type::Macro(_) => "<macro-type>".to_owned(),

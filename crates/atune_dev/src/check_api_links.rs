@@ -23,13 +23,14 @@
 //! 3. **Anchors, Python and CLI.** Every `python:`/`cli:` target's anchor appears
 //!    as an `id="…"` on the page it names. `mkdocs build --strict` validates only
 //!    the anchors a page actually *names*, so two dead ones sat in the map until
-//! this check found them.
+//!    this check found them.
 //!
 //! # Fail-closed on a missing input
 //!
 //! A missing rustdoc tree or a missing `site/` is an **error**, never a skipped
-//! check: a green `check-api-links` that ran none of its checks would be a
-//! check that passed because it had nothing to look at.
+//! check. Four earlier defects were checks that passed because they had nothing
+//! to look at, and a green `check-api-links` that ran none of its checks would be
+//! the fifth.
 //!
 //! # What this command does *not* check
 //!
@@ -39,7 +40,7 @@
 //! is deliberate, and it is sound only as a **pair**: `generate-all --mode check`
 //! is what proves the file equals `map()`'s output, and this command is what proves
 //! `map()`'s output resolves. Run one without the other and a hand-edited map slips
-//! through — which is why puts both in the same job.
+//! through — which is why `.github/workflows/docs.yml` runs both in the same job.
 //!
 //! The alternative, parsing the YAML back, was rejected: it adds a parser to a tool
 //! that has deliberately avoided one, and it lets the checker and the generator
@@ -50,6 +51,7 @@ use crate::error::{Error, Result};
 use crate::generated_doc::repo_root;
 use crate::generators::api_links;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -61,7 +63,7 @@ const CHECKER: &str = "check-api-links";
 /// The facade, and only the facade. The map's Rust half is the facade's own
 /// re-export lists, so it is the one crate whose coverage is answerable: demanding
 /// that every page of `atune_core`'s tree be claimed would demand a map of a crate
-/// the guide deliberately does not document symbol by symbol (: each API
+/// the guide deliberately does not document symbol by symbol (each API
 /// reference stays in its idiomatic home).
 const FACADE_TREE: &str = "atune";
 
@@ -161,9 +163,9 @@ pub fn check(
 /// The rustdoc output directory, read from cargo rather than assumed.
 ///
 /// `target/doc` is wrong on this workspace: `CARGO_TARGET_DIR` points elsewhere,
-/// which is the same trap found in the copy step, where
-/// `cp -r $CARGO_TARGET_DIR/doc` read `cp -r /doc` because the variable was never
-/// exported.
+/// which is the same trap an early sketch of the docs workflow's copy step fell
+/// into, where `cp -r $CARGO_TARGET_DIR/doc` read `cp -r /doc` because the
+/// variable was never exported.
 fn rustdoc_tree() -> Result<PathBuf> {
     let output = std::process::Command::new(cargo())
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -277,9 +279,19 @@ fn check_rust_forward(map: &api_links::ApiMap, doc: &Path) -> Vec<Error> {
 
 /// Every item page in the facade's subtree is claimed by some `rust:` value.
 fn check_rust_reverse(map: &api_links::ApiMap, doc: &Path) -> Vec<Error> {
+    check_rust_reverse_with(map, doc, &FsPageTree)
+}
+
+fn check_rust_reverse_with(
+    map: &api_links::ApiMap,
+    doc: &Path,
+    tree: &impl PageTree,
+) -> Vec<Error> {
     let claimed: BTreeSet<&str> = map.rust.values().map(String::as_str).collect();
     let mut unclaimed: Vec<String> = Vec::new();
-    collect_pages(&doc.join(FACADE_TREE), doc, &mut unclaimed);
+    if let Err(error) = collect_pages_with(tree, &doc.join(FACADE_TREE), doc, &mut unclaimed) {
+        return vec![error];
+    }
     unclaimed.sort();
     unclaimed
         .into_iter()
@@ -312,34 +324,316 @@ fn check_rust_reverse(map: &api_links::ApiMap, doc: &Path) -> Vec<Error> {
 /// under `atune/open_storage/`, `atune/carbs/acquisition/`, `atune/gp/logei/`,
 /// `atune/gp/erfcx/` and `atune/gp/mle/`, are that artefact. Demanding a key for
 /// them would demand a key for a path nobody can write.
-fn collect_pages(directory: &Path, doc: &Path, into: &mut Vec<String>) {
-    if directory != doc.join(FACADE_TREE) && !directory.join("index.html").is_file() {
-        return;
+#[cfg(test)]
+fn collect_pages(directory: &Path, doc: &Path, into: &mut Vec<String>) -> Result<()> {
+    collect_pages_with(&FsPageTree, directory, doc, into)
+}
+
+trait PageTree {
+    type Entries: Iterator<Item = io::Result<PathBuf>>;
+
+    fn read_dir(&self, path: &Path) -> io::Result<Self::Entries>;
+    fn is_dir(&self, path: &Path) -> io::Result<bool>;
+    fn has_index(&self, path: &Path) -> io::Result<bool>;
+}
+
+struct FsPageTree;
+
+impl PageTree for FsPageTree {
+    type Entries = Box<dyn Iterator<Item = io::Result<PathBuf>>>;
+
+    fn read_dir(&self, path: &Path) -> io::Result<Self::Entries> {
+        std::fs::read_dir(path).map(|entries| {
+            Box::new(entries.map(|entry| entry.map(|entry| entry.path()))) as Self::Entries
+        })
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_pages(&path, doc, into);
+
+    fn is_dir(&self, path: &Path) -> io::Result<bool> {
+        std::fs::metadata(path).map(|metadata| metadata.is_dir())
+    }
+
+    fn has_index(&self, path: &Path) -> io::Result<bool> {
+        let index = path.join("index.html");
+        match std::fs::symlink_metadata(&index) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                std::fs::metadata(&index).and_then(|metadata| index_is_file(&index, &metadata))
+            }
+            Ok(metadata) => index_is_file(&index, &metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn index_is_file(path: &Path, metadata: &std::fs::Metadata) -> io::Result<bool> {
+    if metadata.is_file() {
+        Ok(true)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exists but is not a file", path.display()),
+        ))
+    }
+}
+
+fn collect_pages_with(
+    tree: &impl PageTree,
+    directory: &Path,
+    doc: &Path,
+    into: &mut Vec<String>,
+) -> Result<()> {
+    let facade_root = doc.join(FACADE_TREE);
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        if directory != facade_root
+            && !tree
+                .has_index(&directory)
+                .map_err(|error| page_tree_error(&directory.join("index.html"), error))?
+        {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let entries = tree
+            .read_dir(&directory)
+            .map_err(|error| page_tree_error(&directory, error))?;
+        for entry in entries {
+            let path = entry.map_err(|error| page_tree_error(&directory, error))?;
+            if tree
+                .is_dir(&path)
+                .map_err(|error| page_tree_error(&path, error))?
+            {
+                pending.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let is_html = path
+                .extension()
+                .is_some_and(|extension| extension == "html");
+            let is_page = is_html
+                && (name == "index.html"
+                    || ITEM_PREFIXES.iter().any(|kind| name.starts_with(kind)));
+            if !is_page {
+                continue;
+            }
+            if let Ok(relative) = path.strip_prefix(doc) {
+                into.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn page_tree_error(path: &Path, error: io::Error) -> Error {
+    Error::io(
+        format!(
+            "reading rustdoc tree at {} (built by `{DOC_COMMAND}`)",
+            path.display()
+        ),
+        error,
+    )
+}
+
+/*
+ * The checker consumes HTML emitted by MkDocs and mkdocstrings. This small
+ * scanner recognizes the HTML attribute subset those tools emit without
+ * treating comments, script text, or attribute values as markup.
+ */
+fn html_identifiers(text: &str) -> BTreeSet<String> {
+    let bytes = text.as_bytes();
+    let mut identifiers = BTreeSet::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor..].starts_with(b"<!--") {
+            cursor = find_bytes(bytes, cursor + 4, b"-->").map_or(bytes.len(), |end| end + 3);
+            continue;
+        }
+        if bytes[cursor] != b'<' {
+            cursor += 1;
+            continue;
+        }
+        let Some((end, name, is_end, id)) = parse_html_tag(text, cursor) else {
+            if looks_like_html_tag(bytes, cursor) {
+                cursor = find_markup_tag_end(bytes, cursor + 1).map_or(bytes.len(), |end| end + 1);
+            } else {
+                cursor += 1;
+            }
             continue;
         };
-        let is_html = path
-            .extension()
-            .is_some_and(|extension| extension == "html");
-        let is_page = is_html
-            && (name == "index.html" || ITEM_PREFIXES.iter().any(|kind| name.starts_with(kind)));
-        if !is_page {
-            continue;
+        if let Some(id) = id {
+            identifiers.insert(id);
         }
-        if let Ok(relative) = path.strip_prefix(doc) {
-            into.push(relative.to_string_lossy().replace('\\', "/"));
+        cursor = end + 1;
+        if !is_end && name.eq_ignore_ascii_case("plaintext") {
+            cursor = bytes.len();
+        } else if !is_end && is_raw_text_element(name) {
+            cursor = find_raw_text_end(bytes, cursor, name).unwrap_or(bytes.len());
         }
     }
+    identifiers
+}
+
+fn parse_html_tag(text: &str, start: usize) -> Option<(usize, &str, bool, Option<String>)> {
+    let bytes = text.as_bytes();
+    let mut cursor = start.checked_add(1)?;
+    let is_end = bytes.get(cursor) == Some(&b'/');
+    if is_end {
+        cursor += 1;
+    }
+    let name_start = cursor;
+    while bytes.get(cursor).is_some_and(u8::is_ascii_alphanumeric)
+        || bytes.get(cursor) == Some(&b'-')
+    {
+        cursor += 1;
+    }
+    if cursor == name_start {
+        return None;
+    }
+    let name = &text[name_start..cursor];
+    if is_end {
+        return find_tag_close(bytes, cursor).map(|end| (end, name, true, None));
+    }
+
+    let mut id = None;
+    let mut id_seen = false;
+    loop {
+        skip_html_space(bytes, &mut cursor);
+        match bytes.get(cursor) {
+            Some(b'>') => return Some((cursor, name, false, id)),
+            None => return None,
+            Some(b'/') => {
+                cursor += 1;
+            }
+            _ => {
+                let attr_start = cursor;
+                while bytes.get(cursor).is_some_and(|byte| {
+                    !byte.is_ascii_whitespace() && !matches!(*byte, b'=' | b'>' | b'/')
+                }) {
+                    cursor += 1;
+                }
+                if cursor == attr_start {
+                    cursor += 1;
+                    continue;
+                }
+                let is_id = text[attr_start..cursor].eq_ignore_ascii_case("id");
+                skip_html_space(bytes, &mut cursor);
+                let value = if bytes.get(cursor) == Some(&b'=') {
+                    cursor += 1;
+                    skip_html_space(bytes, &mut cursor);
+                    parse_html_attribute_value(text, &mut cursor)
+                } else {
+                    None
+                };
+                if is_id && !id_seen {
+                    id_seen = true;
+                    id = value;
+                }
+            }
+        }
+    }
+}
+
+fn parse_html_attribute_value(text: &str, cursor: &mut usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    match bytes.get(*cursor) {
+        Some(b'\"' | b'\'') => {
+            let quote = bytes[*cursor];
+            *cursor += 1;
+            let start = *cursor;
+            while bytes.get(*cursor) != Some(&quote) {
+                *cursor = cursor.checked_add(1)?;
+                if *cursor >= bytes.len() {
+                    return None;
+                }
+            }
+            let value = text[start..*cursor].to_owned();
+            *cursor += 1;
+            Some(value)
+        }
+        Some(_) => {
+            let start = *cursor;
+            while bytes
+                .get(*cursor)
+                .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(*byte, b'>'))
+            {
+                *cursor += 1;
+            }
+            (start < *cursor).then(|| text[start..*cursor].to_owned())
+        }
+        None => None,
+    }
+}
+
+fn skip_html_space(bytes: &[u8], cursor: &mut usize) {
+    while bytes.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
+        *cursor += 1;
+    }
+}
+
+fn find_tag_close(bytes: &[u8], mut cursor: usize) -> Option<usize> {
+    while let Some(byte) = bytes.get(cursor) {
+        if *byte == b'>' {
+            return Some(cursor);
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn looks_like_html_tag(bytes: &[u8], start: usize) -> bool {
+    let mut cursor = start.checked_add(1).unwrap_or(bytes.len());
+    if bytes.get(cursor) == Some(&b'/') {
+        cursor += 1;
+    }
+    bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic)
+}
+
+fn find_markup_tag_end(bytes: &[u8], mut cursor: usize) -> Option<usize> {
+    let mut quote = None;
+    while let Some(byte) = bytes.get(cursor) {
+        match (quote, *byte) {
+            (Some(delimiter), byte) if delimiter == byte => quote = None,
+            (None, b'\"' | b'\'') => quote = Some(*byte),
+            (None, b'>') => return Some(cursor),
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn find_bytes(bytes: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    bytes
+        .get(start..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| start + offset)
+}
+
+fn is_raw_text_element(name: &str) -> bool {
+    [
+        "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes",
+    ]
+    .iter()
+    .any(|element| name.eq_ignore_ascii_case(element))
+}
+
+fn find_raw_text_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<usize> {
+    while let Some(start) = find_bytes(bytes, cursor, b"</") {
+        let name_start = start + 2;
+        let name_end = name_start + name.len();
+        if bytes
+            .get(name_start..name_end)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
+            && bytes
+                .get(name_end)
+                .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'>' | b'/'))
+        {
+            return Some(start);
+        }
+        cursor = start + 2;
+    }
+    None
 }
 
 /// Every `python:`/`cli:` anchor appears as an `id="…"` on the page it names.
@@ -374,7 +668,7 @@ fn check_anchors(map: &api_links::ApiMap, site: &Path) -> Vec<Error> {
                     "`{symbol}` maps to `{target}`, and the built `{page}` carries no \
                      `id=\"{anchor}\"`. `mkdocs build --strict` validates only the anchors a page \
                      actually names, so this one would stay dead until some page happened to name \
-                     it."
+                     it"
                 )));
             }
         }
@@ -397,13 +691,7 @@ fn read_identifiers(site: &Path, page: &str) -> Result<BTreeSet<String>> {
             io,
         )
     })?;
-    let mut identifiers = BTreeSet::new();
-    for candidate in text.split("id=\"").skip(1) {
-        if let Some(value) = candidate.split('"').next() {
-            identifiers.insert(value.to_owned());
-        }
-    }
-    Ok(identifiers)
+    Ok(html_identifiers(&text))
 }
 
 /// Wraps a message as this command's fail-closed error.
@@ -421,12 +709,14 @@ fn unclassifiable(detail: String) -> Error {
 )]
 mod tests {
     use super::{
-        ITEM_PREFIXES, UNCLAIMABLE, check, check_anchors, collect_pages, parse_cargo_metadata,
+        FsPageTree, ITEM_PREFIXES, PageTree, UNCLAIMABLE, check, check_anchors,
+        check_rust_reverse_with, collect_pages, parse_cargo_metadata, read_identifiers,
         rustdoc_tree,
     };
     use crate::generators::api_links;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -449,7 +739,7 @@ mod tests {
                 ));
                 match std::fs::create_dir(&path) {
                     Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("failed to create {}: {error}", path.display()),
                 }
             }
@@ -472,6 +762,74 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum WalkFailure {
+        ReadDirectory,
+        Entry,
+        Metadata,
+        IndexMetadata,
+    }
+
+    struct FailingPageTree {
+        root: PathBuf,
+        failure: WalkFailure,
+    }
+
+    impl PageTree for FailingPageTree {
+        type Entries = std::vec::IntoIter<io::Result<PathBuf>>;
+
+        fn read_dir(&self, path: &Path) -> io::Result<Self::Entries> {
+            let entries = if matches!(self.failure, WalkFailure::ReadDirectory) {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected read_dir error",
+                ))
+            } else if matches!(self.failure, WalkFailure::Entry) {
+                Ok(vec![Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected entry error",
+                ))])
+            } else if matches!(self.failure, WalkFailure::Metadata) {
+                Ok(vec![Ok(path.join("struct.Inaccessible.html"))])
+            } else if matches!(self.failure, WalkFailure::IndexMetadata) {
+                Ok(vec![Ok(path.join("module"))])
+            } else {
+                Ok(Vec::new())
+            }?;
+            Ok(entries.into_iter())
+        }
+
+        fn is_dir(&self, path: &Path) -> io::Result<bool> {
+            if matches!(self.failure, WalkFailure::Metadata)
+                && path == self.root.join("struct.Inaccessible.html")
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected metadata error",
+                ))
+            } else if matches!(self.failure, WalkFailure::IndexMetadata)
+                && path == self.root.join("module")
+            {
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        fn has_index(&self, path: &Path) -> io::Result<bool> {
+            if matches!(self.failure, WalkFailure::IndexMetadata)
+                && path == self.root.join("module")
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected index metadata error",
+                ))
+            } else {
+                Ok(true)
+            }
+        }
     }
 
     fn write_complete_fixture(map: &api_links::ApiMap, doc: &Path, site: &Path) {
@@ -561,7 +919,7 @@ mod tests {
         );
 
         let mut pages = Vec::new();
-        collect_pages(&doc.join("atune"), &doc, &mut pages);
+        collect_pages(&doc.join("atune"), &doc, &mut pages).unwrap();
         pages.sort_unstable();
         assert_eq!(
             pages,
@@ -635,6 +993,166 @@ mod tests {
         assert!(report.contains("python.malformed"), "{report}");
         assert!(report.contains("api/absent.md"), "{report}");
         assert!(report.contains("python.no_anchor"), "{report}");
+    }
+
+    #[test]
+    fn anchor_reader_accepts_only_actual_id_attributes() {
+        let fixture = TempDir::new("html-ids");
+        let site = fixture.path().join("site");
+        write_file(
+            &site.join("api/page/index.html"),
+            br#"<div data-id="false" title='id="embedded"'></div>
+<!-- <div id="comment"> -->
+<script>const example = '<div id="script">';</script>
+<style><div id="style"></style>
+<textarea><div id="textarea"></textarea><title><div id="title"></title>
+<xmp><div id="xmp"></xmp><iframe><div id="iframe"></iframe>
+<noembed><div id="noembed"></noembed><noframes><div id="noframes"></noframes>
+<div id="double"></div><div id='single'></div><div id=unquoted></div>
+<div id=phantom/><div id id=duplicate></div>
+<plaintext><div id="plaintext">"#,
+        );
+
+        let ids = read_identifiers(&site, "api/page.md").unwrap();
+        assert_eq!(
+            ids,
+            BTreeSet::from(["double", "single", "unquoted", "phantom/"].map(str::to_owned))
+        );
+        assert!(!ids.contains("phantom"));
+
+        write_file(
+            &site.join("api/malformed/index.html"),
+            b"<div title='unterminated <span id=phantom></span>",
+        );
+        let ids = read_identifiers(&site, "api/malformed.md").unwrap();
+        assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    #[test]
+    fn reverse_page_walk_fails_closed_on_read_entry_and_metadata_errors() {
+        let fixture = TempDir::new("walk-errors");
+        let doc = fixture.path().join("doc");
+        let root = doc.join("atune");
+        let map = api_links::ApiMap {
+            crates: BTreeMap::new(),
+            rust: BTreeMap::new(),
+            python: BTreeMap::new(),
+            cli: BTreeMap::new(),
+        };
+
+        for failure in [
+            WalkFailure::ReadDirectory,
+            WalkFailure::Entry,
+            WalkFailure::Metadata,
+            WalkFailure::IndexMetadata,
+        ] {
+            let tree = FailingPageTree {
+                root: root.clone(),
+                failure,
+            };
+            let failures = check_rust_reverse_with(&map, &doc, &tree);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert!(
+                failures[0].to_string().contains("injected"),
+                "{}",
+                failures[0]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverse_page_walk_fails_closed_on_directory_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = TempDir::new("walk-symlink-cycle");
+        let doc = fixture.path().join("doc");
+        let root = doc.join("atune");
+        write_file(&root.join("index.html"), b"module");
+        symlink(&root, root.join("loop")).unwrap();
+        let map = api_links::ApiMap {
+            crates: BTreeMap::new(),
+            rust: BTreeMap::new(),
+            python: BTreeMap::new(),
+            cli: BTreeMap::new(),
+        };
+
+        let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].to_string().contains("rustdoc tree at"),
+            "{}",
+            failures[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverse_page_walk_fails_closed_on_dangling_module_index_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = TempDir::new("walk-dangling-index");
+        let doc = fixture.path().join("doc");
+        let root = doc.join("atune");
+        let module = root.join("module");
+        write_file(&root.join("index.html"), b"module");
+        write_file(&module.join("struct.Ghost.html"), b"unclaimed ghost page");
+        symlink(
+            module.join("missing-index-target"),
+            module.join("index.html"),
+        )
+        .unwrap();
+        let map = api_links::ApiMap {
+            crates: BTreeMap::new(),
+            rust: BTreeMap::new(),
+            python: BTreeMap::new(),
+            cli: BTreeMap::new(),
+        };
+
+        let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].to_string().contains("index.html"),
+            "{}",
+            failures[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverse_page_walk_fails_closed_on_nonfile_module_index_nodes() {
+        use std::os::unix::fs::symlink;
+
+        for use_symlink in [false, true] {
+            let fixture = TempDir::new("walk-nonfile-index");
+            let doc = fixture.path().join("doc");
+            let root = doc.join("atune");
+            let module = root.join("module");
+            write_file(&root.join("index.html"), b"module");
+            write_file(&module.join("struct.Ghost.html"), b"unclaimed ghost page");
+            let index = module.join("index.html");
+            if use_symlink {
+                let target = module.join("index-target");
+                std::fs::create_dir(&target).unwrap();
+                symlink(target, &index).unwrap();
+            } else {
+                std::fs::create_dir(&index).unwrap();
+            }
+            let map = api_links::ApiMap {
+                crates: BTreeMap::new(),
+                rust: BTreeMap::new(),
+                python: BTreeMap::new(),
+                cli: BTreeMap::new(),
+            };
+
+            let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
+            assert_eq!(failures.len(), 1, "symlink={use_symlink}: {failures:?}");
+            assert!(
+                failures[0].to_string().contains("index.html"),
+                "{}",
+                failures[0]
+            );
+        }
     }
 
     #[test]

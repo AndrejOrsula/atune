@@ -10,6 +10,7 @@ import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -711,3 +712,141 @@ def test_release_staging_runs_packaged_core_plugin_build_and_tests() -> None:
         'plugin["tests_passed"] = True',
     ):
         assert required in script
+
+
+def test_docs_lifecycle_checks_select_the_installed_wheel_interpreter(
+    tmp_path: Path,
+) -> None:
+    parsed = yaml.safe_load((ROOT / ".github/workflows/docs.yml").read_text())
+    script = next(
+        step["run"]
+        for step in parsed["jobs"]["build"]["steps"]
+        if step.get("name") == "the resolver's and the hook's tests"
+    )
+    fake_bin = tmp_path / "tools with spaces"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text('#!/bin/sh\nprintf "%s\\n" "$ATUNE_TEST_PYTHON"\n')
+    fake_uv.chmod(0o755)
+    wheel_venv = tmp_path / "wheel environment"
+    env = dict(os.environ)
+    env.pop("ATUNE_TEST_PYTHON", None)
+    env.pop("LD_PRELOAD", None)
+    env.update(PATH=f"{fake_bin}{os.pathsep}{env['PATH']}", VIRTUAL_ENV=str(wheel_venv))
+    result = subprocess.run(
+        ["bash", "-eu", "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(wheel_venv / "bin/python")
+    assert "pytest docs/_build -q" in script
+
+
+def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
+    tmp_path: Path,
+) -> None:
+    parsed = yaml.safe_load((ROOT / ".github/workflows/docs.yml").read_text())
+    build_steps = parsed["jobs"]["build"]["steps"]
+    deploy_steps = parsed["jobs"]["deploy"]["steps"]
+    build = next(
+        step["run"]
+        for step in build_steps
+        if step.get("name") == "one virtualenv, on PATH for every later step"
+    )
+    deploy = next(
+        step["run"]
+        for step in deploy_steps
+        if step.get("name")
+        == "install the wheel and the documentation build's Python tools"
+    )
+    python_version = parsed["env"]["PYTHON_VERSION"]
+    assert python_version == "3.10.12"
+    test_python = sys.executable
+    test_python_version = sys.version.split()[0]
+
+    # The deploy step installs dependencies after creating the environment.
+    # Run its actual setup prefix so this regression never resolves or fetches
+    # the workflow's global documentation dependencies.
+    deploy_lines = deploy.splitlines()
+    install_line = next(
+        index for index, line in enumerate(deploy_lines) if "uv pip install" in line
+    )
+    setup_scripts = [
+        build.replace("${{ env.PYTHON_VERSION }}", "$ATUNE_TEST_PYTHON"),
+        "\n".join(deploy_lines[:install_line]).replace(
+            "${{ env.PYTHON_VERSION }}", "$ATUNE_TEST_PYTHON"
+        ),
+    ]
+    for script in (build, deploy):
+        assert 'export VIRTUAL_ENV="$docs_venv"' in script
+        assert 'echo "$docs_venv/bin" >> "$GITHUB_PATH"' in script
+    assert deploy.count("uv pip install") == 2
+    assert deploy.index('export VIRTUAL_ENV="$docs_venv"') < deploy.index(
+        "uv pip install"
+    )
+    assert 'VIRTUAL_ENV="$RUNNER_TEMP/venv"' not in deploy
+
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    old_venv = runner_temp / "venv"
+    old_venv.mkdir()
+    sentinel = old_venv / "sentinel"
+    sentinel.write_text("preserve me", encoding="utf-8")
+    github_env = tmp_path / "github env"
+    github_path = tmp_path / "github path"
+    github_env.write_text("", encoding="utf-8")
+    github_path.write_text("", encoding="utf-8")
+
+    allocated: list[str] = []
+    for script in setup_scripts:
+        environment = os.environ.copy()
+        environment.pop("LD_PRELOAD", None)
+        environment.pop("VIRTUAL_ENV", None)
+        environment.pop("UV_VENV_CLEAR", None)
+        environment.update(
+            RUNNER_TEMP=str(runner_temp),
+            GITHUB_ENV=str(github_env),
+            GITHUB_PATH=str(github_path),
+            ATUNE_TEST_PYTHON=test_python,
+            UV_PYTHON_DOWNLOADS="never",
+        )
+        result = subprocess.run(
+            ["bash", "-eu", "-c", script],
+            env=environment,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"Python {test_python_version}" in result.stdout
+
+    assert sentinel.read_text(encoding="utf-8") == "preserve me"
+    for line in github_env.read_text(encoding="utf-8").splitlines():
+        if line.startswith("VIRTUAL_ENV="):
+            allocated.append(line.partition("=")[2])
+    assert len(allocated) == 2
+    assert allocated[0] != allocated[1]
+    assert all(Path(path).is_absolute() for path in allocated)
+    assert all((Path(path) / "bin/python").is_file() for path in allocated)
+    for path in allocated:
+        interpreter = Path(path) / "bin/python"
+        result = subprocess.run(
+            [
+                str(interpreter),
+                "-c",
+                "import sys; print(sys.prefix); print(sys.version.split()[0])",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [path, test_python_version]
+    assert github_path.read_text(encoding="utf-8").splitlines() == [
+        f"{path}/bin" for path in allocated
+    ]

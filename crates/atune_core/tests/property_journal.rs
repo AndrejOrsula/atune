@@ -781,6 +781,138 @@ fn reopen(path: &Path, clock: &Arc<ManualClock>) -> Result<JournalStorage, Error
     JournalStorage::with_options(path, options(clock))
 }
 
+#[test]
+fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> Result<(), Error> {
+    const FIELD: &str = "\"worker\":0";
+    const CORRUPTED_FIELD: &str = "\"worher\":0";
+
+    let dir = TempDir::new("snapshot-worker-key");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+
+    let journal = JournalStorage::with_options(&path, options(&clock))?;
+    let study = journal.create_study(StudyConfig::new("snapshot-worker-key"))?;
+    let lifecycle = journal
+        .trial_lifecycle()
+        .expect("Journal exposes lifecycle storage");
+    let reservation =
+        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded reservation must be created"),
+        };
+    let worker = WorkerId::new(0);
+    let token = lifecycle.claim(ClaimRequest::new(
+        ClaimTarget::Reservation(reservation),
+        worker,
+        1_000,
+    ))?;
+    let trial = token.trial_id();
+    journal.snapshot()?;
+    let snapshot_path = journal.snapshot_path().to_path_buf();
+    drop(journal);
+
+    // The unmodified sidecar is the legitimate matching-worker control at the
+    // same public open seam used below.
+    let reopened = reopen(&path, &clock)?;
+    let observed = reopened
+        .trial_lifecycle()
+        .expect("Journal exposes lifecycle storage")
+        .observe(trial)?;
+    assert_eq!(observed.owner(), Some(worker));
+    assert_eq!(reopened.get_trial(trial)?.worker, Some(worker));
+    drop(reopened);
+
+    let original = std::fs::read(&snapshot_path).expect("read snapshot for corruption");
+    let original_text = String::from_utf8(original).expect("snapshot is UTF-8 JSON");
+    assert_eq!(
+        original_text.matches(FIELD).count(),
+        1,
+        "the fixture must have exactly one worker-zero trial field"
+    );
+    let field_offset = original_text.find(FIELD).expect("unique worker field");
+    assert_eq!(original_text.as_bytes()[field_offset + 4], b'k');
+    let corrupted_text = original_text.replacen(FIELD, CORRUPTED_FIELD, 1);
+    assert_ne!(
+        corrupted_text, original_text,
+        "the byte mutation must occur"
+    );
+    assert_eq!(corrupted_text.as_bytes()[field_offset + 4], b'h');
+    assert_eq!(
+        original_text
+            .as_bytes()
+            .iter()
+            .zip(corrupted_text.as_bytes())
+            .filter(|(original, corrupted)| original != corrupted)
+            .count(),
+        1,
+        "the corrupted snapshot must differ by exactly one byte"
+    );
+    std::fs::write(&snapshot_path, corrupted_text.as_bytes()).expect("write corrupted snapshot");
+
+    match reopen(&path, &clock) {
+        Err(Error::Storage(_)) => {}
+        Err(error) => panic!("corrupt snapshot must be rejected as storage error: {error}"),
+        Ok(_) => panic!("corrupt snapshot opened with a lease owner and no trial worker"),
+    }
+    assert_eq!(
+        std::fs::read(&snapshot_path).expect("read refused snapshot"),
+        corrupted_text.as_bytes(),
+        "a refused open must preserve the damaged snapshot for repair"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_preserves_worker_provenance_without_a_lease_owner() -> Result<(), Error> {
+    let dir = TempDir::new("snapshot-owner-none");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let journal = JournalStorage::with_options(&path, options(&clock))?;
+    let study = journal.create_study(StudyConfig::new("snapshot-owner-none"))?;
+
+    // Raw CRUD may mark a trial Running and record its worker without creating
+    // lifecycle ownership metadata.
+    let raw = journal.create_trial(study, None)?;
+    assert!(journal.try_transition(raw.id, TrialState::Waiting, TrialState::Running)?);
+
+    // A managed terminal record clears its lease owner but retains the worker
+    // as provenance for who last ran it.
+    let lifecycle = journal
+        .trial_lifecycle()
+        .expect("Journal exposes lifecycle storage");
+    let reservation =
+        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded reservation must be created"),
+        };
+    let worker = WorkerId::new(0);
+    let token = lifecycle.claim(ClaimRequest::new(
+        ClaimTarget::Reservation(reservation),
+        worker,
+        1_000,
+    ))?;
+    let terminal = token.trial_id();
+    lifecycle.terminal(TerminalRequest::new(
+        token,
+        TerminalOutcome::Complete(vec![0.25]),
+    ))?;
+
+    journal.snapshot()?;
+    drop(journal);
+
+    let reopened = reopen(&path, &clock)?;
+    let lifecycle = reopened
+        .trial_lifecycle()
+        .expect("Journal exposes lifecycle storage");
+    assert_eq!(reopened.get_trial(raw.id)?.state, TrialState::Running);
+    assert_eq!(reopened.get_trial(raw.id)?.worker, Some(worker));
+    assert_eq!(lifecycle.observe(raw.id)?.owner(), None);
+    assert_eq!(reopened.get_trial(terminal)?.state, TrialState::Complete);
+    assert_eq!(reopened.get_trial(terminal)?.worker, Some(worker));
+    assert_eq!(lifecycle.observe(terminal)?.owner(), None);
+    Ok(())
+}
+
 // =========================================================================
 // the properties
 // =========================================================================

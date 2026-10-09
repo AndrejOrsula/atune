@@ -16,7 +16,7 @@
 //! full generations checked entry by entry against the update equations
 //! recomputed longhand here. Everything else in the file tests one generation
 //! (where `C = I` makes half the algorithm invisible) or an aggregate, and the
-//! review demonstrated that a suite of those alone lets genuine equation
+//! CMA-ES review demonstrated that a suite of those alone lets genuine equation
 //! errors through — see that test's own documentation for which ones, and for
 //! the injection results that show it catches them.
 
@@ -992,7 +992,7 @@ fn the_closed_form_inverse_square_root_is_the_real_one() {
 /// | `y_i` recomputed against the **new** mean instead of the old one | `generation 0: C[0][0]` | 36/36 green | 10/11 |
 /// | the offspring ranking deleted (arrival order kept) | `generation 0: sigma` | 34/36 | — |
 ///
-/// The first is the one the review found, and the first two rows are the
+/// The first is the one the CMA-ES review found, and the first two rows are the
 /// whole argument for this test's existence: they are genuine algorithmic
 /// errors — the first deletes the entire metric of cumulative step-size
 /// adaptation — and the complete pre-existing suite, unit tests *and* all eleven
@@ -1517,7 +1517,7 @@ fn a_define_by_run_study_falls_back_to_independent_draws() {
 /// An infinite or `NaN` objective is refused and the **decoded** state stays
 /// finite and structurally sane.
 ///
-/// This is the trap in its sharpest form: a non-finite `f64` serializes to
+/// This is the DEHB-review trap in its sharpest form: a non-finite `f64` serializes to
 /// JSON `null`, so a single `±∞` reaching the covariance would come back from a
 /// reopen as a decode failure or a silently different search. The assertion is
 /// on the decoded state, not on the absence of a substring.
@@ -1903,7 +1903,7 @@ fn a_trial_that_evaluated_other_parameters_is_not_scored() {
     }
     assert_eq!(cmaes.generation(), 0, "no offspring may be scored");
     let state = cmaes.state.lock().unwrap();
-    assert!(state.population.is_empty());
+    assert_eq!(state.population, [] as [crate::cmaes::Scored; 0]);
     assert!(state.pending.is_empty(), "every job is still released");
 }
 
@@ -1923,7 +1923,7 @@ fn an_unusable_trial_still_releases_its_offspring() {
     }
     let state = cmaes.state.lock().unwrap();
     assert!(state.pending.is_empty(), "{} leaked", state.pending.len());
-    assert!(state.population.is_empty());
+    assert_eq!(state.population, [] as [crate::cmaes::Scored; 0]);
 }
 
 /// At the in-flight cap the sampler refuses the draw rather than forgetting an
@@ -2127,13 +2127,13 @@ fn a_single_worker_run_is_reproducible_and_non_constant() {
     );
 }
 
-// ---- a sanity guard on quality (the oracle is a later slice) --------------
+// ---- a sanity guard on quality (the full oracle is in atune_bench) --------
 
 /// CMA-ES beats uniform random search on a smooth 5-D bowl, at matched budget,
 /// on **every** seed of a sweep — and by a wide margin.
 ///
-/// This is a sanity guard, not the benchmark oracle (the nightly curve is its
-/// own artifact): its job is to catch an implementation that runs, stays finite,
+/// This is a sanity guard, not the benchmark oracle (the scheduled kurobako
+/// suite is its own artifact): its job is to catch an implementation that runs, stays finite,
 /// persists correctly and optimizes nothing.
 ///
 /// # The thresholds, and the sweep they come from

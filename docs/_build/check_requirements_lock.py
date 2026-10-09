@@ -54,10 +54,11 @@ def direct_requirements(text: str) -> dict[str, str]:
     return result
 
 
-def lock_requirements(text: str) -> dict[str, str]:
+def lock_requirements(text: str) -> dict[str, set[str]]:
     """Read package pins from a generated requirements lock."""
 
-    result: dict[str, str] = {}
+    result: dict[str, set[str]] = {}
+    markers: dict[str, set[str | None]] = {}
     blocks = re.split(r"(?m)(?=^[A-Za-z0-9][A-Za-z0-9_.-]*==)", text)
     for block in blocks:
         first = block.splitlines()[0].strip() if block.splitlines() else ""
@@ -67,11 +68,17 @@ def lock_requirements(text: str) -> dict[str, str]:
         if match is None:
             raise ValueError(f"{LOCK}: malformed requirement line: {first!r}")
         name = _name(match.group(1))
-        if name in result:
+        record = " ".join(first.removesuffix("\\").split())
+        marker = " ".join(record.split(";", 1)[1].split()) if ";" in record else None
+        if name in markers and (
+            marker is None or None in markers[name] or marker in markers[name]
+        ):
             raise ValueError(f"{LOCK}: duplicate package {name!r}")
         if "--hash=sha256:" not in block:
             raise ValueError(f"{LOCK}: {name} has no sha256 distribution hash")
-        result[name] = first.split("==", 1)[1].split(";", 1)[0].rstrip(" \\")
+        version = first.split("==", 1)[1].split(";", 1)[0].rstrip(" \\")
+        result.setdefault(name, set()).add(version)
+        markers.setdefault(name, set()).add(marker)
     return result
 
 
@@ -98,10 +105,10 @@ def check_shape() -> list[str]:
             f"{INPUT} must contain exactly four direct pins, found {len(direct)}"
         )
     for name, version in direct.items():
-        if locked.get(name) != version:
+        if locked.get(name, set()) != {version}:
             failures.append(
-                f"{name} direct pin {version!r} is not selected by {LOCK} "
-                f"({locked.get(name)!r})"
+                f"{name} direct pin {version!r} does not match locked versions in "
+                f"{LOCK} ({locked.get(name)!r})"
             )
     if (
         "--universal"

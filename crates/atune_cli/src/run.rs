@@ -91,9 +91,9 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     };
 
     let sampler = build_sampler(args.sampler, Some(&exec_schema))?;
-    // a person watching this terminal must see a range move (and,
+    // A person watching this terminal must see a range move (and,
     // more importantly, hear a brake — a brake moves no bound and is silent
-    // by construction. The event deliberately carries no bounds,
+    // by construction). The event deliberately carries no bounds,
     // so the line names the parameter, side and reason; the trial record and
     // `atune doctor` carry the ranges.
     // No `.seed_protocol(..)` on the builder: the protocol now rides inside the
@@ -450,11 +450,11 @@ fn validate_prune_code(code: Option<i32>) -> CliResult<Option<i32>> {
     }
 }
 
-/// Open search space policy support for `run`. On create the
+/// The open-search-space policy half of `run`. On create the
 /// parsed policy is registered into its per-parameter slots; on a resume that
 /// passed `--param`, the parsed policy must equal the stored slots exactly —
 /// the schema comparison in `run` is structurally blind to it, because
-/// the run-line printer as a study observer: a person watching this
+/// The run-line printer as a study observer: a person watching this
 /// terminal must see a range move (and, more importantly, hear a brake — a
 /// brake moves no bound and is silent by construction). The event
 /// deliberately carries no bounds, so the line names the parameter,

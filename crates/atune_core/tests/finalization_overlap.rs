@@ -19,9 +19,9 @@ use atune_core::sampler::Sampler;
 use atune_core::scheduler::{Command, Decision, NopScheduler, Scheduler};
 use atune_core::space::{Assignment, Distribution, ParamValue, Scale, SpaceSchema};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutationRequest,
-    FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
-    FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
+    AbandonRequest, ClaimRequest, ClaimTarget, DEFAULT_OUTBOX_PAGE_MAX_BYTES, FailStaleRequest,
+    FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
+    FinalizationToken, FinalizedStateRequest, LeaseObservation, MemStorage, OutboxAdvanceRequest,
     OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage,
     OutboxPageRequest, OutboxPhase, RenewRequest, ReplacementOutcome, ReplacementSpec,
     ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, TerminalOutcome,
@@ -41,6 +41,13 @@ const SAMPLER_KIND: &str = "finalization-overlap.sampler";
 const SCHEDULER_KIND: &str = "finalization-overlap.scheduler";
 const STATE_VERSION: u32 = 1;
 const GATE_TIMEOUT: Duration = Duration::from_secs(2);
+const ACTIVE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+const CALLBACK_HOLD_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(feature = "system")]
+const HELD_RECOVERY_BACKPRESSURE_REASON: &str = "ownership changed during recovery grace";
+#[cfg(not(feature = "system"))]
+const HELD_RECOVERY_BACKPRESSURE_REASON: &str =
+    "automatic recovery reclaim requires the system feature";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -120,7 +127,7 @@ impl BoundedGate {
 
 struct Probe {
     events: Mutex<Vec<Event>>,
-    finalization_acquires: Option<BoundedGate>,
+    callback_hold: Option<Arc<CallbackHold>>,
     sampler_callbacks: BoundedGate,
     sampler_states: BoundedGate,
     scheduler_callbacks: BoundedGate,
@@ -134,12 +141,66 @@ struct PageSpy {
     unbounded_lists: AtomicUsize,
 }
 
+struct CallbackHold {
+    armed: AtomicBool,
+    entered: std::sync::mpsc::SyncSender<()>,
+    entered_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    release: std::sync::mpsc::SyncSender<()>,
+    release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum PageFailure {
+    Unsupported,
+    ResourceLimitAtCall(usize),
+}
+
 impl PageSpy {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             pages: AtomicUsize::new(0),
             unbounded_lists: AtomicUsize::new(0),
         })
+    }
+}
+
+impl CallbackHold {
+    fn new() -> Arc<Self> {
+        let (entered, entered_result) = std::sync::mpsc::sync_channel(1);
+        let (release, release_result) = std::sync::mpsc::sync_channel(1);
+        Arc::new(Self {
+            armed: AtomicBool::new(true),
+            entered,
+            entered_result: Mutex::new(entered_result),
+            release,
+            release_result: Mutex::new(release_result),
+        })
+    }
+
+    fn hold_once(&self) -> Result<()> {
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.entered
+            .send(())
+            .map_err(|error| Error::Sampler(format!("callback entry signal failed: {error}")))?;
+        self.release_result
+            .lock()
+            .expect("callback release receiver lock")
+            .recv_timeout(CALLBACK_HOLD_TIMEOUT)
+            .map_err(|error| Error::Sampler(format!("callback hold release timed out: {error}")))?;
+        Ok(())
+    }
+
+    fn wait_for_entry(&self) -> std::result::Result<(), std::sync::mpsc::RecvTimeoutError> {
+        self.entered_result
+            .lock()
+            .expect("callback entry receiver lock")
+            .recv_timeout(ACTIVE_RECOVERY_TIMEOUT)
+    }
+
+    fn release(&self) {
+        let _ = self.release.send(());
     }
 }
 
@@ -152,7 +213,7 @@ impl Probe {
         let scheduler_expected = if sync_scheduler { 2 } else { 1 };
         Self {
             events: Mutex::new(Vec::new()),
-            finalization_acquires: None,
+            callback_hold: None,
             sampler_callbacks: BoundedGate::new(recovery_expected),
             sampler_states: BoundedGate::new(recovery_expected),
             scheduler_callbacks: BoundedGate::new(scheduler_expected),
@@ -162,9 +223,13 @@ impl Probe {
         }
     }
 
-    fn with_acquire_barrier(sync_recovery: bool, sync_scheduler: bool) -> Self {
+    fn with_callback_hold(
+        sync_recovery: bool,
+        sync_scheduler: bool,
+        callback_hold: Arc<CallbackHold>,
+    ) -> Self {
         let mut probe = Self::new(sync_recovery, sync_scheduler);
-        probe.finalization_acquires = Some(BoundedGate::new(2));
+        probe.callback_hold = Some(callback_hold);
         probe
     }
 
@@ -177,10 +242,7 @@ impl Probe {
     }
 
     fn timed_out(&self) -> bool {
-        self.finalization_acquires
-            .as_ref()
-            .is_some_and(BoundedGate::timed_out)
-            || self.sampler_callbacks.timed_out()
+        self.sampler_callbacks.timed_out()
             || self.sampler_states.timed_out()
             || self.scheduler_callbacks.timed_out()
             || self.scheduler_states.timed_out()
@@ -367,6 +429,9 @@ impl Sampler for ProbeSampler {
     fn after_trial(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<()> {
         self.probe.event(Event::SamplerCallback(trial.id));
         self.probe.sampler_callbacks.arrive();
+        if let Some(hold) = &self.probe.callback_hold {
+            hold.hold_once()?;
+        }
         *self.count.lock().expect("sampler state lock") += 1;
         if let Some(reentry) = &self.reentry {
             reentry.run_once();
@@ -878,6 +943,7 @@ impl ScopedStorage {
                 all_outboxes: false,
                 rescan_gate: None,
                 page_spy: None,
+                page_failure: None,
             },
             inner,
         }
@@ -893,6 +959,7 @@ impl ScopedStorage {
                 all_outboxes: true,
                 rescan_gate: Some(gate),
                 page_spy: None,
+                page_failure: None,
             },
             inner,
         }
@@ -908,6 +975,27 @@ impl ScopedStorage {
                 all_outboxes: true,
                 rescan_gate: None,
                 page_spy: Some(page_spy),
+                page_failure: None,
+            },
+            inner,
+        }
+    }
+
+    fn new_page_failure(
+        inner: Arc<MemStorage>,
+        page_spy: Arc<PageSpy>,
+        page_failure: PageFailure,
+    ) -> Self {
+        let key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(u64::MAX), u64::MAX);
+        Self {
+            lifecycle: ScopedLifecycle {
+                inner: Arc::clone(&inner),
+                key,
+                probe: Arc::new(Probe::new(false, false)),
+                all_outboxes: true,
+                rescan_gate: None,
+                page_spy: Some(page_spy),
+                page_failure: Some(page_failure),
             },
             inner,
         }
@@ -987,6 +1075,7 @@ struct ScopedLifecycle {
     all_outboxes: bool,
     rescan_gate: Option<Arc<RescanRaceGate>>,
     page_spy: Option<Arc<PageSpy>>,
+    page_failure: Option<PageFailure>,
 }
 
 impl ScopedLifecycle {
@@ -1038,15 +1127,7 @@ impl TrialLifecycleStorage for ScopedLifecycle {
         &self,
         request: FinalizationAcquireRequest,
     ) -> Result<FinalizationToken> {
-        let result = self.delegate().acquire_finalization(request);
-        if let Some(gate) = &self.probe.finalization_acquires {
-            // Hold a successful owner before returning it until the competing
-            // call has observed the durable claim. This makes the expected
-            // backpressure assertion deterministic without holding a backend
-            // lock around user callbacks.
-            gate.arrive();
-        }
-        result
+        self.delegate().acquire_finalization(request)
     }
 
     fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
@@ -1173,11 +1254,61 @@ impl TrialLifecycleStorage for ScopedLifecycle {
     }
 
     fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
-        let Some(spy) = &self.page_spy else {
-            return Err(Error::Unsupported("bounded outbox page capability".into()));
-        };
-        spy.pages.fetch_add(1, Ordering::SeqCst);
-        self.delegate().list_outbox_page(request)
+        let call = self
+            .page_spy
+            .as_ref()
+            .map(|spy| spy.pages.fetch_add(1, Ordering::SeqCst) + 1);
+        if let Some(failure) = self.page_failure {
+            match failure {
+                PageFailure::Unsupported => {
+                    return Err(Error::Unsupported("bounded outbox page capability".into()));
+                }
+                PageFailure::ResourceLimitAtCall(failed_call) if call == Some(failed_call) => {
+                    return Err(Error::ResourceLimit {
+                        resource: "injected later outbox page".into(),
+                        limit: 1,
+                    });
+                }
+                PageFailure::ResourceLimitAtCall(_) => {}
+            }
+        }
+
+        let mut request = request;
+        loop {
+            let page = self.delegate().list_outbox_page(request.clone())?;
+            if self.all_outboxes {
+                return Ok(page);
+            }
+            if let Some(index) = page
+                .items
+                .iter()
+                .position(|item| item.record.key == self.key)
+            {
+                let cursor = page.items[index].cursor;
+                let has_later_items = index + 1 < page.items.len();
+                let more = has_later_items || page.more;
+                return Ok(OutboxPage::new(
+                    vec![
+                        page.items
+                            .into_iter()
+                            .nth(index)
+                            .expect("selected page item"),
+                    ],
+                    more.then_some(cursor),
+                    page.horizon,
+                    more,
+                ));
+            }
+            if !page.more {
+                return Ok(OutboxPage::new(Vec::new(), None, page.horizon, false));
+            }
+            let Some(next) = page.next else {
+                return Err(Error::Conflict(
+                    "scoped test page omitted its continuation".into(),
+                ));
+            };
+            request = request.with_after(next);
+        }
     }
 
     fn complete_outbox_effect(&self, request: OutboxEffectCompletion) -> Result<()> {
@@ -1268,6 +1399,41 @@ fn add_state_free_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKey
         .expect("commit terminal outbox")
 }
 
+fn add_oversized_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKey {
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability");
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .expect("reserve oversized outbox trial")
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded study exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(503),
+            1,
+        ))
+        .expect("claim oversized outbox trial");
+    let oversized_state = StateBlob::new(
+        SAMPLER_KIND,
+        STATE_VERSION,
+        serde_json::json!({
+            "count": 0,
+            "padding": "x".repeat(DEFAULT_OUTBOX_PAGE_MAX_BYTES + 1),
+        }),
+    );
+    lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Complete(vec![0.0])),
+            FinalizationIntent::new().with_sampler_state(oversized_state),
+        )
+        .expect("commit oversized outbox");
+    OutboxKey::from_token(token)
+}
+
 fn add_done_effect_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKey {
     let lifecycle = storage
         .trial_lifecycle()
@@ -1312,34 +1478,77 @@ fn add_done_effect_outbox(storage: &Arc<MemStorage>, study: StudyId) -> OutboxKe
     key
 }
 
-fn load_recoverers(
+fn spawn_recoverer(
+    storage: &Arc<MemStorage>,
+    study: StudyId,
+    key: OutboxKey,
+    probe: &Arc<Probe>,
+    worker: u64,
+) -> (
+    thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<Result<Study>>,
+) {
+    let scoped = Arc::new(ScopedStorage::new(
+        Arc::clone(storage),
+        key,
+        Arc::clone(probe),
+    ));
+    let sampler = Arc::new(ProbeSampler::new(Arc::clone(probe), None));
+    let scheduler = Arc::new(ProbeScheduler::new(Arc::clone(probe), None));
+    let (completed, result) = std::sync::mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let result = Study::builder()
+            .storage(scoped)
+            .sampler(sampler)
+            .scheduler(scheduler)
+            .worker(WorkerId::new(worker))
+            .load(study);
+        let _ = completed.send(result);
+    });
+    (handle, result)
+}
+
+fn load_recoverers_with_live_owner(
     storage: &Arc<MemStorage>,
     study: StudyId,
     keys: &[OutboxKey],
     probe: &Arc<Probe>,
 ) -> Vec<Result<Study>> {
-    let mut handles = Vec::new();
-    for (index, key) in keys.iter().copied().enumerate() {
-        let scoped = Arc::new(ScopedStorage::new(
-            Arc::clone(storage),
-            key,
-            Arc::clone(probe),
-        ));
-        let sampler = Arc::new(ProbeSampler::new(Arc::clone(probe), None));
-        let scheduler = Arc::new(ProbeScheduler::new(Arc::clone(probe), None));
-        handles.push(thread::spawn(move || {
-            Study::builder()
-                .storage(scoped)
-                .sampler(sampler)
-                .scheduler(scheduler)
-                .worker(WorkerId::new((100 + index) as u64))
-                .load(study)
-        }));
+    assert_eq!(keys.len(), 2, "the overlap probe needs two recoverers");
+    let hold = probe
+        .callback_hold
+        .as_ref()
+        .expect("live-owner overlap probe has a callback hold");
+    let (owner, owner_result) = spawn_recoverer(storage, study, keys[0], probe, 100);
+    if hold.wait_for_entry().is_err() {
+        hold.release();
+        let _ = owner.join();
+        panic!("the recovery owner never entered its sampler callback");
     }
-    handles
-        .into_iter()
-        .map(|handle| handle.join().expect("recoverer thread"))
-        .collect()
+
+    let (competitor, competitor_result) = spawn_recoverer(storage, study, keys[1], probe, 101);
+    let competitor_while_held = competitor_result.recv_timeout(ACTIVE_RECOVERY_TIMEOUT);
+    let competitor_returned_while_held = competitor_while_held.is_ok();
+
+    // The owner remains inside user callback code until after the contender
+    // has rejected reclaiming the currently held durable claim.
+    hold.release();
+    let owner_result = owner_result
+        .recv_timeout(CALLBACK_HOLD_TIMEOUT)
+        .expect("recovery owner result");
+    let competitor_result = match competitor_while_held {
+        Ok(result) => result,
+        Err(_) => competitor_result
+            .recv_timeout(CALLBACK_HOLD_TIMEOUT)
+            .expect("competitor result after releasing owner"),
+    };
+    owner.join().expect("recovery owner thread");
+    competitor.join().expect("competing recoverer thread");
+    assert!(
+        competitor_returned_while_held,
+        "active owner did not return contention before release"
+    );
+    vec![owner_result, competitor_result]
 }
 
 fn load_one_recoverer(
@@ -1493,9 +1702,9 @@ fn assert_done(storage: &MemStorage, expected: usize) {
 fn same_study_different_outboxes_serialize_stateful_callbacks() {
     let (storage, study) = new_study();
     let keys = add_outboxes(&storage, study, 2);
-    let probe = Arc::new(Probe::with_acquire_barrier(false, false));
+    let probe = Arc::new(Probe::with_callback_hold(false, false, CallbackHold::new()));
 
-    let results = load_recoverers(&storage, study, &keys, &probe);
+    let results = load_recoverers_with_live_owner(&storage, study, &keys, &probe);
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         1,
@@ -1504,10 +1713,20 @@ fn same_study_different_outboxes_serialize_stateful_callbacks() {
     assert_eq!(
         results
             .iter()
-            .filter(|result| matches!(result, Err(Error::Backpressure(_))))
+            .filter(|result| {
+                matches!(
+                    result,
+                    Err(Error::Backpressure(message))
+                        if message.contains(HELD_RECOVERY_BACKPRESSURE_REASON)
+                )
+            })
             .count(),
         1,
-        "the competing recoverer gets typed backpressure"
+        "the competing recoverer gets typed backpressure; errors: {:?}",
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .collect::<Vec<_>>()
     );
     let failed_index = results
         .iter()
@@ -1538,9 +1757,9 @@ fn same_study_different_outboxes_serialize_stateful_callbacks() {
 fn same_study_same_outbox_serializes_callbacks_and_replays_idempotently() {
     let (storage, study) = new_study();
     let keys = add_outboxes(&storage, study, 1);
-    let probe = Arc::new(Probe::with_acquire_barrier(false, false));
+    let probe = Arc::new(Probe::with_callback_hold(false, false, CallbackHold::new()));
 
-    let results = load_recoverers(&storage, study, &[keys[0], keys[0]], &probe);
+    let results = load_recoverers_with_live_owner(&storage, study, &[keys[0], keys[0]], &probe);
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         1,
@@ -1549,12 +1768,26 @@ fn same_study_same_outbox_serializes_callbacks_and_replays_idempotently() {
     assert_eq!(
         results
             .iter()
-            .filter(|result| matches!(result, Err(Error::Backpressure(_))))
+            .filter(|result| {
+                matches!(
+                    result,
+                    Err(Error::Backpressure(message))
+                        if message.contains(HELD_RECOVERY_BACKPRESSURE_REASON)
+                )
+            })
             .count(),
         1,
-        "the competing recoverer gets typed backpressure"
+        "the competing recoverer gets typed backpressure; errors: {:?}",
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .collect::<Vec<_>>()
     );
     drop(results);
+
+    // Retry the contender only after the owner has released its durable claim.
+    load_one_recoverer(&storage, study, keys[0], &probe, 302)
+        .expect("retry same-outbox recovery after release");
 
     assert_serialized_order(&probe, &keys);
     assert_done(&storage, 1);
@@ -1647,6 +1880,188 @@ fn recovery_pages_large_history_without_unbounded_listing() {
             .phase,
         OutboxPhase::Initial,
         "foreign-study history is excluded from target recovery"
+    );
+}
+
+#[test]
+fn unsupported_recovery_paging_fails_closed_without_full_listing() {
+    let storage = Arc::new(MemStorage::new());
+    let study = storage
+        .create_study(StudyConfig::new("unsupported-paged-recovery"))
+        .expect("create unsupported-paging study");
+    let key = add_state_free_outbox(&storage, study);
+    let spy = PageSpy::new();
+    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_page_failure(
+        Arc::clone(&storage),
+        Arc::clone(&spy),
+        PageFailure::Unsupported,
+    ));
+    let probe = Arc::new(Probe::new(false, false));
+
+    let result = Study::builder()
+        .storage(scoped)
+        .sampler(Arc::new(ProbeSampler::new(Arc::clone(&probe), None)))
+        .scheduler(Arc::new(ProbeScheduler::new(Arc::clone(&probe), None)))
+        .worker(WorkerId::new(504))
+        .load(study);
+
+    assert!(
+        matches!(result, Err(Error::Unsupported(_))),
+        "recovery must preserve the bounded-page capability error: {result:?}"
+    );
+    assert_eq!(spy.pages.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        spy.unbounded_lists.load(Ordering::SeqCst),
+        0,
+        "unsupported bounded recovery must not fall back to list_outbox"
+    );
+    assert!(
+        probe.events().iter().all(|event| !matches!(
+            event,
+            Event::SamplerCallback(_) | Event::SchedulerCallback(_)
+        )),
+        "unsupported paging invokes no terminal callbacks"
+    );
+    assert_eq!(
+        storage
+            .trial_lifecycle()
+            .expect("memory lifecycle capability")
+            .get_outbox(key)
+            .expect("read unsupported outbox")
+            .expect("unsupported outbox remains durable")
+            .phase,
+        OutboxPhase::Initial,
+        "unsupported recovery leaves the outbox unchanged"
+    );
+}
+
+#[test]
+fn oversized_recovery_record_fails_closed_without_full_listing() {
+    let storage = Arc::new(MemStorage::new());
+    let study = storage
+        .create_study(StudyConfig::new("oversized-paged-recovery"))
+        .expect("create oversized-paging study");
+    let key = add_oversized_outbox(&storage, study);
+    let spy = PageSpy::new();
+    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_paged(
+        Arc::clone(&storage),
+        Arc::clone(&spy),
+    ));
+    let probe = Arc::new(Probe::new(false, false));
+
+    let result = Study::builder()
+        .storage(scoped)
+        .sampler(Arc::new(ProbeSampler::new(Arc::clone(&probe), None)))
+        .scheduler(Arc::new(ProbeScheduler::new(Arc::clone(&probe), None)))
+        .worker(WorkerId::new(505))
+        .load(study);
+
+    assert!(
+        matches!(result, Err(Error::ResourceLimit { .. })),
+        "recovery must preserve the oversized-record limit: {result:?}"
+    );
+    assert_eq!(spy.pages.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        spy.unbounded_lists.load(Ordering::SeqCst),
+        0,
+        "an oversized bounded page must not fall back to list_outbox"
+    );
+    assert!(
+        probe.events().iter().all(|event| !matches!(
+            event,
+            Event::SamplerCallback(_) | Event::SchedulerCallback(_)
+        )),
+        "an oversized page invokes no terminal callbacks"
+    );
+    assert_eq!(
+        storage
+            .trial_lifecycle()
+            .expect("memory lifecycle capability")
+            .get_outbox(key)
+            .expect("read oversized outbox")
+            .expect("oversized outbox remains durable")
+            .phase,
+        OutboxPhase::Initial,
+        "oversized recovery leaves the outbox unchanged"
+    );
+}
+
+#[test]
+fn later_page_resource_limit_preserves_prior_progress_and_stops_before_failed_page() {
+    let storage = Arc::new(MemStorage::new());
+    let study = storage
+        .create_study(StudyConfig::new("later-page-resource-limit"))
+        .expect("create later-page recovery study");
+    let keys = add_outboxes(&storage, study, 513);
+    let spy = PageSpy::new();
+    let scoped: Arc<dyn Storage> = Arc::new(ScopedStorage::new_page_failure(
+        Arc::clone(&storage),
+        Arc::clone(&spy),
+        PageFailure::ResourceLimitAtCall(2),
+    ));
+    let probe = Arc::new(Probe::new(false, false));
+
+    let result = Study::builder()
+        .storage(scoped)
+        .sampler(Arc::new(ProbeSampler::new(Arc::clone(&probe), None)))
+        .scheduler(Arc::new(ProbeScheduler::new(Arc::clone(&probe), None)))
+        .worker(WorkerId::new(506))
+        .load(study);
+
+    assert!(
+        matches!(
+            result,
+            Err(Error::ResourceLimit { ref resource, limit: 1 })
+                if resource == "injected later outbox page"
+        ),
+        "recovery propagates the later page error unchanged: {result:?}"
+    );
+    assert_eq!(spy.pages.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        spy.unbounded_lists.load(Ordering::SeqCst),
+        0,
+        "a later page failure never requests the unbounded listing"
+    );
+
+    let lifecycle = storage
+        .trial_lifecycle()
+        .expect("memory lifecycle capability");
+    for key in &keys[..512] {
+        assert_eq!(
+            lifecycle
+                .get_outbox(*key)
+                .expect("read completed prior-page outbox")
+                .expect("prior-page outbox remains durable")
+                .phase,
+            OutboxPhase::Done,
+            "recovery keeps completed progress from earlier pages"
+        );
+    }
+    assert_eq!(
+        lifecycle
+            .get_outbox(keys[512])
+            .expect("read failed-page outbox")
+            .expect("failed-page outbox remains durable")
+            .phase,
+        OutboxPhase::Initial,
+        "recovery does not process records from the failed page"
+    );
+    let events = probe.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::SamplerCallback(_)))
+            .count(),
+        512,
+        "callbacks run only for the successfully fetched page"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::SchedulerCallback(_)))
+            .count(),
+        512,
+        "scheduler callbacks run only for the successfully fetched page"
     );
 }
 

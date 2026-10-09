@@ -1,9 +1,9 @@
 //! Marginal-likelihood hyperparameter fitting for the GP.
 //!
-//! The original fit uses **heuristic** hyperparameters — a median-pairwise
+//! `Gp::fit` uses **heuristic** hyperparameters — a median-pairwise
 //! lengthscale, `σ_f² = 1`, a fixed `σ_n² = 1e-6` — which are cheap and
 //! deterministic but data-*ignorant*: the same lengthscale is used whether the
-//! objective surface is smooth or jagged. Marginal-likelihood fitting replaces them with the values
+//! objective surface is smooth or jagged. This fit replaces them with the values
 //! that **maximize the log marginal likelihood** (LML) of the observed data, the
 //! standard type-II-maximum-likelihood ("empirical Bayes") fit, while keeping the
 //! whole procedure deterministic.
@@ -46,7 +46,7 @@
 //! [`seed_for_name`] — the same discipline the acquisition search uses, never
 //! ambient entropy. **The
 //! median-heuristic point is always one of the starts**, and its LML is taken as
-//! the floor of the search, so the fit can never return a *worse* LML than the closed-form
+//! the floor of the search, so the fit can never return a *worse* LML than the
 //! heuristic — an exact monotonic guarantee, tested.
 use super::kernel::{euclidean_distance, matern52, matern52_dlengthscale};
 use super::linalg::Cholesky;
@@ -99,7 +99,7 @@ const LN_NOISE_MAX: f64 = 0.0;
 /// from.
 ///
 /// The default is [`Mle`](HyperFit::Mle); [`MedianHeuristic`](HyperFit::MedianHeuristic)
-/// keeps the exact behavior for an A/B comparison and as the fallback when a
+/// keeps the exact heuristic behavior for an A/B comparison and as the fallback when a
 /// fit degenerates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HyperFit {
@@ -258,7 +258,7 @@ fn lml_grad_dists(
 /// The log marginal likelihood of `targets` under a GP with the given
 /// hyperparameters over `inputs` (both in the standardized/unit frame).
 ///
-/// The golden and the monotonic-improvement check drive this directly.
+/// The exact golden and the monotonic-improvement check drive this directly.
 /// `None` on a shape mismatch or a non-factorable `K`.
 #[cfg(test)]
 pub(crate) fn log_marginal_likelihood(
@@ -276,7 +276,7 @@ pub(crate) fn log_marginal_likelihood(
     lml_value_dists(&dists, targets, n, l, sf2, sn2)
 }
 
-/// The log marginal likelihood and its log-hyperparameter gradient (the
+/// The log marginal likelihood and its log-hyperparameter gradient (the exact
 /// gradient golden's entry point). `None` as `log_marginal_likelihood`.
 #[cfg(test)]
 pub(crate) fn lml_and_gradient(
@@ -416,7 +416,7 @@ pub(crate) fn fit_hyperparameters(
     let n = targets.len();
     let dists = pairwise_distances(inputs, n);
 
-    // The exact median-heuristic point — the guaranteed floor for "MLE ≥ heuristic".
+    // The exact heuristic point — the guaranteed floor for "MLE ≥ heuristic".
     // `best` is held in LINEAR (not log) space, seeded with the heuristic triple
     // VERBATIM, so if no start strictly beats the floor the fit returns exactly
     // `(median_l, 1, 1e-6)` — bit-identical to `Gp::fit`'s hyperparameters, not a
@@ -514,7 +514,7 @@ mod tests {
         close(lml, -4.051_919_403_325_333_1, 1e-9, "LML");
     }
 
-    /// THE GRADIENT GOLDEN plus a finite-difference cross-check.
+    /// THE GRADIENT GOLDEN (exact) plus a finite-difference cross-check.
     ///
     /// The analytic log-hyperparameter gradient at the golden point against the
     /// same 60-dps `mpmath` reference (which forms `∂K/∂θ` and the trace
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(HyperFit::default(), HyperFit::Mle);
     }
 
-    /// THE FALLBACK IDENTITY (fallback review: when no start strictly beats the
+    /// THE FALLBACK IDENTITY: when no start strictly beats the
     /// floor, `fit_hyperparameters` returns the heuristic triple **verbatim**, not
     /// a `exp(ln(x))` round-trip.
     ///

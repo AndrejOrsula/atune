@@ -19,8 +19,8 @@
 //! - the study loop copies the values onto the finishing trial's
 //!   [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints) before
 //!   [`after_trial`](crate::sampler::Sampler::after_trial), which is how
-//!  [`Nsga2`](crate::sampler::Nsga2) sees them (the same channel opened for
-//!   the per-seed replicate fan);
+//!   [`Nsga2`](crate::sampler::Nsga2) sees them (the same channel the per-seed
+//!   replicate fan uses);
 //! - [`Study::trial_constraints`](crate::study::Study::trial_constraints) reads
 //!   them back for a report, a dashboard or
 //!   [`Study::pareto_front`](crate::study::Study::pareto_front).

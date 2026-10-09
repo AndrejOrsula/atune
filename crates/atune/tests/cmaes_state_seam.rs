@@ -1,4 +1,4 @@
-//! The state-seam acceptance test, driven by a real stateful sampler.
+//! The sampler state-seam acceptance test, driven by a real stateful sampler.
 //!
 //! CMA-ES is the sharpest test the seam can be given: its covariance matrix and
 //! its two evolution paths are accumulated history that **cannot** be recomputed
@@ -278,7 +278,7 @@ fn a_hostile_sampler_blob_is_a_typed_error_on_reopen() {
 
 /// The same acceptance test through the journal — the on-disk path, where a
 /// covariance matrix is written as JSON, read back by a second handle and has to
-/// return bit-identical (the `float_roundtrip` fix.
+/// return bit-identical (the journal `float_roundtrip` fix).
 #[cfg(feature = "system")]
 #[test]
 fn a_reopened_cmaes_study_continues_identically_over_a_journal() {

@@ -213,14 +213,10 @@ an open space safe to hand to an overnight run:
   event; `atune run` prints one line per decision as it happens, and
   `atune doctor` explains after the fact why a side stopped.
 
-Two sampler families cannot follow a moving bound — one enumerates a
-snapshot (`Grid`), the others keep their model in coordinates relative to a
-fixed box (`Cmaes`, `Dehb`, `Nsga2`) — so a study that declares an open
-space refuses them at `create` and the automatic choice simply never picks
-them. A **multi-objective** study is refused with any open policy for the
-same reason one step removed: `Nsga2` is the only front-ranking built-in,
-and it is one of the fixed-box samplers. `Random`, `Qmc`, `Tpe`, `GpEi` and
-`Carbs` all recompute from history and work unchanged. One honest caveat: a bound only grows when the *best*
+An open space refuses the fixed-box and snapshot samplers listed under
+[Samplers and schedulers](samplers-and-schedulers.md), and therefore any
+multi-objective study, because `Nsga2` is the only front-ranking built-in.
+One honest caveat: a bound only grows when the *best*
 trials crowd it, and a pure `Random` sampler rarely concentrates its best
 trials anywhere — under `Random` an open declaration is mostly dormant, and
 a learning sampler such as `Tpe` is what makes it earn its keep. Under

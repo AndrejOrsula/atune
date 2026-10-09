@@ -6,7 +6,7 @@
 //! that mean nothing outside rustdoc. Both conversions live here so that all
 //! three generators do them the same way.
 //!
-//! A third conversion joined them, and it is the mirror image of the
+//! A third conversion joined them later, and it is the mirror image of the
 //! first two: a doc comment that cites the guide must spell an **absolute** site
 //! URL, because `docs.rs` renders the same text and a relative path there means
 //! nothing — but a *page on this site* republishing that URL would send a reader
@@ -171,7 +171,7 @@ fn definition(line: &str) -> Option<(String, String)> {
 /// here would be inventing structure the repository does not yet have.
 ///
 /// Both rustdoc spellings are understood — `` [`Item`](path) `` and the
-/// prose-labelled `[what it is](path)`, which appears in
+/// prose-labelled `[what it is](path)`, which the generators met in
 /// `atune_core::space::dsl`'s grammar documentation. An *ordinary* Markdown link,
 /// whose target is a page or an anchor rather than a Rust path, is left exactly
 /// as written.
@@ -401,7 +401,8 @@ pub fn site_links_page_relative(generator: &'static str, page: &str, text: &str)
                      `{segment}` and not `{SITE_VERSION}`. A doc comment cites the guide \
                      absolutely because `docs.rs` renders the same text, and `{SITE_VERSION}` is \
                      the one alias that exists in every state of the project — before the first \
-                     release it aliases `dev`, and after it follows the newest release. Naming any other segment pins prose to a version the release train \
+                     release it aliases `dev`, and after it follows the newest release. \
+                     Naming any other segment pins prose to a version the release train \
                      has not chosen, and rewriting it page-relative here would silently retarget \
                      it at whichever version this page is published under. Spell the citation \
                      `{SITE_PAGE_PREFIX}…` in the doc comment it comes from",
@@ -711,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_docs_rs_url_is_left_absolute() {
-        // the rule is about *this site's* pages. `atune_derive`'s `Space::schema`
+        // The relative-link rule is about *this site's* pages. `atune_derive`'s `Space::schema`
         // link reaches `docs/reference/space-dsl.md` through the reference-link
         // resolver, names another host, and must survive untouched.
         let text = "from [`Space::schema`](https://docs.rs/atune/latest/atune/trait.Space.html#tymethod.schema), because";
@@ -805,7 +806,7 @@ mod tests {
 
     #[test]
     fn the_rewrite_refuses_a_version_segment_that_is_not_latest() {
-        // the rewrite matched the whole `…/latest/` literal, so a citation
+        // Once, the rewrite matched the whole `…/latest/` literal, so a citation
         // of any other segment was not a site URL to it — copied onto the generated
         // page verbatim, where a reader of a different version follows it out of the
         // documentation they are reading. It is *found* now, and refused rather than

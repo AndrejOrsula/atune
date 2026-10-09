@@ -28,7 +28,8 @@ itself is stateless.
 Two things the contract deliberately does not say. It does not say the trials
 **finish** in the same order — they do not, and that is fine. And it does not
 say the best value at any given instant is the same — only that the same
-configurations get evaluated, so the best value at the *end* is.
+configurations get evaluated, so for a deterministic objective the best value
+at the *end* is.
 
 This is a test, not an aspiration. The library's determinism test builds the
 same 64-trial study at one, four and eight workers, collects the whole
@@ -106,8 +107,8 @@ reopen path is upstream of every compared field.
 Two examples are unpaired, and the manifest records *why* for each:
 `custom_sampler` is Rust by nature — a Python object cannot implement the
 sampler trait, so there is nothing to compare against and never will be — and
-`migrate.py` is an Optuna-import walkthrough whose input is a Python-made
-journal, so it has no Rust twin either.
+`migrate.py` exercises the Python-only Optuna source mapping, so it has no Rust
+twin either.
 
 ### Two preconditions, both found by running the gate
 
@@ -127,9 +128,10 @@ journal, so it has no Rust twin either.
 
 ## Where determinism stops
 
-The contract above is about *stateless* samplers. Everything else in atune is
-**replayable** rather than **pre-determined** — its recorded history explains it
-completely, but it is not computable from the seed in advance. The distinction
+The contract above is about *stateless* samplers over a fixed space. The
+components below are not **pre-determined**; where a row says **replayable**,
+the recorded history explains the run completely, but it is not computable from
+the seed in advance. The distinction
 is worth keeping, and every affected component states its own standing:
 
 | What | Standing |
@@ -166,8 +168,8 @@ derived it from. A script that reaches for the clock instead has opted out of
 everything on this page, and nothing downstream can tell that it did — the study
 will look perfectly reproducible and will not be.
 
-Do that, in either shape, and a trial is reproducible from the study seed and its
-number alone — the property everything else on this page is built on.
+Do that, in either shape, and with a stateless sampler over a fixed space a trial
+is reproducible from the study seed and its number alone — the property everything else on this page is built on.
 
 ## Where to go next
 

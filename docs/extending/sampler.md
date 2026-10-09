@@ -113,7 +113,7 @@ because a user cannot infer it from the outside:
 | Grade | The promise | Yours if |
 |---|---|---|
 | **Stateless** | The assignment for trial *n* is a pure function of `(study seed, n, space)`. A 16-worker study evaluates exactly the configuration set a 1-worker study does. | You read only the trial's metadata and the space. `Stratified`, `Random`, `Grid` and `Qmc` are here. |
-| **History-dependent** | Single worker, fixed seed: reproducible. Several workers: *replayable* — the recorded history explains every draw, but a rerun may differ, because which trials had finished when you were asked is thread scheduling. | You read the study view. `Tpe` is here. |
+| **History-dependent** | Single worker, fixed seed: reproducible. Several workers: *replayable* — the recorded history explains every draw, but a rerun may differ because which trials had finished when you were asked is thread scheduling. | You read the study view. `Tpe`, `GpEi` and `Carbs` are here. |
 | **Stateful** | The same as history-dependent, plus: a study torn down and resumed must reproduce, bit for bit, what a never-closed study would have sampled next. | You carry something that cannot be recomputed from history. `Dehb`, `Nsga2` and `Cmaes` are here. |
 
 The boundary is not a formality — [Determinism](../concepts/determinism.md) is
@@ -134,17 +134,8 @@ half-restored population is worse than one that refuses to resume.
 
 ## Where your sampler is allowed to live
 
-`atune_core` is `wasm32`-clean, and a gate proves it in every feature
-combination. A sampler that reaches for the wall clock, the filesystem, threads
-or a heavy numerical dependency therefore does not belong in the core — that is
-exactly why `cmaes`, `gp` and `carbs` are *facade* features rather than core
-modules.
-
-For your own crate the rule reads: depend on `atune_core` if you need only the
-traits, keep anything OS-shaped or dependency-heavy behind a cargo feature of
-your own, and your sampler stays usable in a wasm build.
-[Publish a plugin crate](publishing-a-plugin-crate.md) is the packaging half of
-this.
+For dependency and feature choices that keep a plugin usable in wasm builds, see
+[Publish a plugin crate](publishing-a-plugin-crate.md).
 
 ## Errors, and what they mean to the loop
 

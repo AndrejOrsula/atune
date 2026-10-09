@@ -30,6 +30,9 @@ declaration order), `decode(&Assignment)`, `encode(&self)` and `policy()` —
 the growth policy the struct declares, empty unless a field opts in with
 `open` or `around`.
 
+On the struct, `#[space(crate = path)]` overrides the generated code's default
+`::atune` path, for renamed dependencies or code inside the facade itself.
+
 The full `#[space(...)]` grammar, the field-type mapping and the list of things
 that are a *compile* error rather than a runtime one are on the
 [search-space reference](https://andrejorsula.github.io/atune/latest/reference/space-dsl/),
@@ -41,11 +44,10 @@ The facade re-exports the derive (and the `Space` trait); the generated code
 names `::atune::…`, so a `#[derive(Space)]` user depends on `atune`, not on
 `atune_derive`.
 
-## Status
+## Compatibility
 
-**Pre-release.** No version has been published to crates.io and no API is
-stable. The guide, the reference and the changelog live in the
-[atune repository](https://github.com/AndrejOrsula/atune).
+Pre-release; APIs may change before 1.0. See the
+[versioning and stability guide](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/).
 
 ## License
 

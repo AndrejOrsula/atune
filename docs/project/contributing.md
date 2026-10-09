@@ -74,6 +74,11 @@ order that fails fastest.
 | 14 | The site builds with no warning | `uv run --with-requirements docs/requirements.txt mkdocs build --strict` |
 | 15 | The `docs.rs` build succeeds | `CARGO_TARGET_DIR=target/docsrs RUSTDOCFLAGS='--cfg docsrs' cargo +nightly doc -p <crate> --all-features --no-deps`, once per published crate (`atune_core`, `atune_derive`, `atune`, `atune_cli`) — **one invocation each, not one over four**: docs.rs builds crates alone, and a unified build is strictly weaker than the thing this gate predicts |
 
+Also run `cargo check --workspace --all-targets --all-features` as the
+workspace-wide all-feature compilation check. Do not run
+`cargo test --workspace --all-features`: `atune_py/extension-module` makes the
+test binary un-linkable; Clippy and this check cover all-feature compilation.
+
 Four traps in that list, each of which has cost this project a bug:
 
 - **`--all-targets` excludes doctests.** Gates 3 and 4 are two commands because
@@ -87,13 +92,46 @@ Four traps in that list, each of which has cost this project a bug:
   solo-feature test runs today — and so should you if you touched feature-gated
   code.
 
-The fast tier is slightly wider than the table: CI's per-push jobs also run
-`cargo dev check-api-links` (after a fresh `cargo doc`), `cargo dev
-check-lints`, `cargo dev check-guide-links`, `cargo deny check advisories bans
-licenses sources` (pinned `cargo-deny`), the facade's no-default leg, and the
-GUI's `wasm32` check. Every one is an ordinary local command; they sit outside
-the table only because the fifteen above are the ones every change owes, while
-these fire on the subsystems they guard.
+### Numerical validation
+
+For numerical work, pin each non-trivial algorithm with a multi-step exact
+golden computed independently in the test body, and inject equation errors to
+prove the test catches them. A quality claim needs a 64-or-more seed sweep with
+headroom below the measured rate; lead ignored demonstrations with a
+seed-independent structural claim. Put a compared optimum off every warmup or
+QMC point, and give each “beats baseline” oracle a differential arm and a
+regression bite. Test sign invariance by comparing `Maximize(v)` with
+`Minimize(-v)` for bit-identical decisions. Study harnesses must call
+`Sampler::after_trial` for complete, failed, and pruned trials. Pair benchmark
+tables by seed, compare only problems every arm ran, share ranks on ties, and
+exclude reparameterized duplicates. Preserve valid evaluation order and RNG
+draws; a changed seeded trajectory needs review, and regenerating a golden is
+not a repair.
+
+When fixing a lint, check Clippy on stable, 1.98.0, and the 1.92 MSRV. A stable
+suggestion may exceed the MSRV, and a lint expectation may stop firing on one
+toolchain; restructure the code when the fix is not portable.
+
+### Command environment
+
+Three command-use traps apply across local runs:
+
+- If an ambient `LD_PRELOAD` interferes with a command, run it with
+  `env -u LD_PRELOAD`.
+- Give concurrent Cargo sweeps separate `CARGO_TARGET_DIR` values.
+- Read the test summary for filtered or ignored runs and confirm the expected
+  cases actually ran; zero matching tests can still exit successfully.
+
+### CI and hooks
+
+The Rust workflow's `release_gate` and `wasm` jobs run the Rust checks, including
+the per-push extras `cargo dev check-lints`, `cargo dev check-guide-links`, the
+facade's no-default leg, and the GUI's `wasm32` check; its `deny` job runs
+`cargo deny check advisories bans licenses sources` (pinned `cargo-deny`). The
+documentation workflow owns Python examples, both arms of parity,
+`cargo dev check-api-links` (after a fresh `cargo doc`), the strict site build,
+and the per-crate `docs.rs` builds. Run the full gate list locally; CI jobs split those checks
+across their required build artifacts.
 
 One more layer exists beside the gates: **pre-commit hooks**
 (`.pre-commit-config.yaml` is the authority; `pre-commit install` turns them
@@ -135,27 +173,23 @@ interpreter:
 
 `PYTHONPATH= python -m pytest crates/atune_py/tests/test_installed_wheel.py crates/atune_py/tests/test_canonical_analysis.py -q`
 
-`python -m pytest` keeps collection and the ownership tests' child processes on
-the wheel interpreter. `PYTHONPATH=` removes explicit path injection, but is
-not by itself a complete shadowing check: the child processes use isolated
-`-I` mode from temporary directories outside the checkout, and an explicit
-package-location assertion rejects a source-tree import. The canonical-analysis
-tests copy their immutable journal fixtures before opening them, so the source
-fixtures remain unchanged.
+`python -m pytest` keeps collection and the tests' isolated child processes on
+the wheel interpreter, and a package-location assertion rejects a source-tree
+import.
 
 ### Python ownership safety runtimes
 
-These checks complement the installed-wheel gate; they do not replace it or
-add a supported release wheel. Record the source identity, interpreter and
-toolchain versions, exact command, test count and diagnostics. A successful
-`--no-run` build is preparation, not safety execution evidence. The current
-execution results and missing prerequisites belong in
-a separate run record that is not published on this site.
+Release evidence only: these runs complement the installed-wheel gate and add
+no supported wheel. Record the source identity, interpreter and toolchain
+versions, exact command, test count, and diagnostics; keep evidence outside the
+checkout. A successful `--no-run` build is preparation, not evidence. Never set
+`LSAN_OPTIONS=exitcode=0` (with this runtime it also makes an address error exit
+zero), never suppress a whole library, and never subtract aggregate leak totals.
 
-For Linux x86_64 AddressSanitizer, use pinned `nightly-2026-07-26` with
-`rust-src`, and a CPython interpreter with its development library and the
-declared NumPy dependency. Replace the interpreter placeholder with that
-environment's lexical executable path:
+**Embedded Rust tests under AddressSanitizer** (Linux x86_64; pinned
+`nightly-2026-07-26` with `rust-src`; a CPython with its development library and
+the declared NumPy). This instruments Rust only, not CPython or NumPy, so it is
+complementary evidence, not whole-process proof; keep `extension-module` off:
 
 ```sh
 env -u LD_PRELOAD CARGO_TARGET_DIR=target/python-asan CARGO_BUILD_JOBS=2 \
@@ -164,17 +198,56 @@ env -u LD_PRELOAD CARGO_TARGET_DIR=target/python-asan CARGO_BUILD_JOBS=2 \
   --target x86_64-unknown-linux-gnu -p atune_py --lib -- --test-threads=1
 ```
 
-Keep `extension-module` off: this builds a Rust test executable that embeds
-Python and links Rust's matching sanitizer runtime. The explicit target keeps
-host build scripts and procedural macros separate; `-Zbuild-std` instruments
-the Rust standard library. CPython, NumPy and other native dependencies are
-not instrumented by this command, so it is not whole-process memory-safety
-proof. Preserve sanitizer reports; do not silently suppress a failure or turn
-off leak detection to obtain a green result. See the
-[Rust sanitizer guide](https://doc.rust-lang.org/unstable-book/compiler-flags/sanitizer.html).
+**Installed-wheel lifecycle probe**
+(`crates/atune_py/tests/safety/lifecycle.py`): fixed-work create/run/drop
+cycles covering callback and objective failures, stop, abandoned trials, queue
+ownership, parallel workers, and NumPy exports, with bounded post-warmup growth.
+Run it from a disposable directory with absolute paths:
 
-For the separate Linux free-threaded safety runtime, build a local wheel with the
-installed Maturin and an explicitly selected free-threaded CPython interpreter:
+```sh
+env -u LD_PRELOAD -u PYTHONHOME -u PYTHONPATH -u PYTHONMALLOC \
+  OPENBLAS_NUM_THREADS=1 timeout 120 /absolute/path/to/wheel-venv/bin/python -I \
+  /absolute/path/to/atune/crates/atune_py/tests/safety/lifecycle.py --allocator pymalloc --cycles 64 --warmup 8 \
+  --output /absolute/path/to/evidence/lifecycle.json
+```
+
+Keep both `--negative-control` and `--negative-growth-control` results; each
+must exit nonzero for its own reason. Repeat with `PYTHONMALLOC=malloc`,
+`--allocator malloc`, and `-s` instead of `-I` (isolated mode ignores
+`PYTHONMALLOC`). Under the sanitizer interpreter use `--allocator sanitizer
+--memory-observer none`; traced growth is then unavailable, so both traced runs
+stay required.
+
+**Sanitizer interpreter.** `.github/release/build_python_safety_runtime.sh`
+builds an isolated ASan CPython (`--without-pymalloc`) without touching the host
+Python. Select a matching Clang with `--cc`/`--cxx`, a dedicated compiler library
+directory with `--compiler-library-path` (not `LD_LIBRARY_PATH`), and an absent
+or empty `--output`. Its exit proves preparation and native controls only.
+`--disable-float-freelist` is for allocation-origin investigation and needs
+fresh captures and controls.
+
+**Classify captures** with the actual captured exit status:
+
+```sh
+python .github/release/check_python_safety.py \
+  --log /absolute/path/to/evidence/raw.stderr --exit-status 1 \
+  --identity /absolute/path/to/evidence/identity.json \
+  --baseline /absolute/path/to/evidence/reviewed-baseline.json \
+  --completion /absolute/path/to/evidence/completion.json \
+  --stdout /absolute/path/to/evidence/raw.stdout
+```
+
+A clean report needs status zero. A leak-only report may keep status one only
+with a reviewed exact-stack baseline and identity-bound completion evidence; the
+checker never writes a baseline, and an empty one accepts no leaks. Acceptance
+runs use
+`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=0:fast_unwind_on_malloc=0`
+with `LSAN_OPTIONS` unset (record `null` in `runtime.options`); slow unwinding
+is required to resolve frames through NumPy. Unresolved signatures cannot enter
+a baseline.
+
+**Free-threaded ownership run.** Build a `cp314-cp314t-*` safety wheel (not
+`cp310-abi3-*`; this does not change the release matrix):
 
 ```sh
 env -u LD_PRELOAD CARGO_BUILD_JOBS=2 maturin build --locked --manifest-path crates/atune_py/Cargo.toml \
@@ -182,45 +255,39 @@ env -u LD_PRELOAD CARGO_BUILD_JOBS=2 maturin build --locked --manifest-path crat
   --out /absolute/path/to/empty-wheel-output
 ```
 
-Inspect the wheel's `WHEEL` metadata: the safety artifact must be
-`cp314-cp314t-*`, not `cp310-abi3-*`. PyO3 ignores the limited-API setting for
-this interpreter and builds a version-specific extension; this does not change
-atune's release matrix. See the
-[PyO3 free-threading guide](https://pyo3.rs/main/free-threading).
-
-Install that exact artifact with `--no-deps` into a disposable free-threaded
-environment outside the checkout. Verify its interpreter version,
-`sysconfig.get_config_var("Py_GIL_DISABLED") == 1`, installed package path,
-and `not sys._is_gil_enabled()` after importing `atune`.
-[CPython documents the runtime GIL check](https://docs.python.org/3/library/sys.html#sys._is_gil_enabled).
-An existing pytest environment may orchestrate the ownership scenarios even
-when pytest is unavailable for the free-threaded interpreter:
+Confirm `cp314-cp314t-*` in the wheel's `WHEEL` metadata, install that exact
+artifact with `--no-deps` into a disposable free-threaded environment, and check
+`sysconfig.get_config_var("Py_GIL_DISABLED") == 1`, that `atune` imports from
+inside that environment, and, after the import, `not sys._is_gil_enabled()`.
+Then run the ownership scenarios (no
+NumPy) from any pytest environment:
 
 ```sh
 env -u LD_PRELOAD PYTHONPATH= ATUNE_TEST_PYTHON=/absolute/path/to/free-threaded-venv/bin/python \
   /absolute/path/to/pytest-venv/bin/python -m pytest crates/atune_py/tests/test_installed_wheel.py -q
 ```
 
-Each scenario runs in a fresh isolated child using `ATUNE_TEST_PYTHON` and
-checks package origin and that the free-threaded GIL stays disabled on import.
-This suite exercises queue/session ownership, exceptions and object release;
-it does not exercise NumPy. Missing free-threaded NumPy blocks its own runtime
-coverage, not these dependency-independent ownership scenarios.
-
 ### Three tiers, and which one you owe
 
-The fifteen gates above are the **fast tier**: everything a change is expected
-to pass before it is proposed, on any machine, with no special hardware. Two
-more tiers exist, and confusing them is how a suite ends up either
-untrustworthy or unrunnable.
+The fifteen numbered gates above are the **fast tier**: what every change passes
+before it is proposed, on any machine, with no special hardware. The additional
+workspace-wide all-feature check is also required.
 
 | Tier | What is in it | Who runs it, and when | What a failure means |
 |---|---|---|---|
-| **fast** | the fifteen gates above, plus the CI extras listed after the traps | every change, locally and in the `release_gate` and `wasm` CI jobs | a regression; fix before proposing |
-| **slow** | the `#[ignore]`d GP sweep and the heavy benchmark oracles — kept out of the fast loop by their *cost*, not by their prerequisites | the `slow` CI job, on every push to `main` and on demand; locally with `cargo test -p atune_bench --release -- --ignored` | a real regression: nothing here depends on a machine outside the runner |
+| **fast** | the fifteen numbered gates above, the all-feature compilation check, and the CI extras above | locally for every change; Rust checks in `release_gate`/`wasm` and Python, parity, site, and `docs.rs` checks in the documentation workflow | a regression; fix before proposing |
+| **slow** | the `#[ignore]`d GP sweep and the heavy benchmark oracles — kept out of the fast loop by their *cost*, not by their prerequisites | the `slow` CI job on every non-PR Rust workflow event (pushes to `main` and `dev`, and manual dispatch); locally with `cargo test -p atune_bench --release -- --ignored` | a real regression: nothing here depends on a machine outside the runner |
 | **live** | the environment-gated suites — the journal's real shared filesystem case (`ATUNE_NFS_DIR`) and the four real-Oniro cases (`ONIRO_CLI`) | the `live` CI job, dispatched manually onto a runner that actually has both; never on a schedule | either a real regression *or* a changed external contract — read the retained logs before deciding which |
 
-The live tier is manual because its external prerequisites are not always available. Run it only when the required services and binaries are ready; retain the environment manifest, exit codes, logs, and test inputs. Local substitutes do not close these evidence rows.
+The live tier is manual on purpose: a scheduled run on a runner without those
+prerequisites would fail for the wrong reason. The job refuses to start without
+a Linux `nfs`/`nfs4` mount and clean Oniro and gymnasium_rs trees at the
+dispatched commits, and retains manifests, exit codes, logs, and run roots for
+ninety days. The commands are `ATUNE_NFS_DIR=/absolute/nfs/scratch cargo test
+--locked -p atune_core --test journal_nfs -- --ignored --nocapture` and
+`ONIRO_CLI=/absolute/oniro cargo test --locked -p atune_oniro --test
+oniro_spike -- --ignored --nocapture`; local substitutes do not close these
+evidence rows.
 
 ## Evidence outside local gates
 
@@ -245,12 +312,10 @@ and a successful Docker preflight. Fork pull requests cannot execute on these
 persistent runners. Canonical Pages deployment still requires an eligible
 runner and workflow in the canonical repository.
 
-Gate 15 needs a nightly toolchain at or above the workspace's Rust version,
-and runs **without** `-D warnings` deliberately (decided 2026-08-26): docs.rs
-reports warnings and publishes anyway, so the gate asserts what docs.rs will
-actually do — the build succeeds — and adding the flag would couple it to
-nightly's evolving lint set. Lint enforcement lives in gate 8, whose stable
-rustdoc runs `-D warnings` on both feature sets.
+Gate 15 needs a nightly toolchain at or above the workspace's Rust version and
+runs **without** `-D warnings` on purpose: docs.rs publishes despite warnings,
+so the gate asserts only that the build succeeds. Gate 8 enforces rustdoc lints
+on stable.
 
 ## The parity gate
 
@@ -277,24 +342,24 @@ point.
 
 The guide is held to five rules, and they are what keep it from rotting:
 
-1. **No page over 200 lines of hand-written source.** A page that outgrows it
-   splits, or delegates to a reference page.
-1. **No code block in a page.** Every fenced block is a macro call that pulls a
-   real file out of `examples/`, so a page cannot contain code that CI does not
-   run. Short literals — `cargo add atune`, a manifest line — go in a code span
-   instead.
+1. **Guide pages stay short.** Aim for 200 lines of hand-written source; a page
+   that grows well past it splits, or delegates to a reference page.
+1. **No hand-written program code in a guide page.** Every code example is a
+   macro call that pulls a real file out of `examples/`, so a page cannot
+   contain code that CI does not run. Short literals — `cargo add atune`, a
+   manifest line — go in a code span; shell sessions may be fenced.
 1. **Adding a page is one file plus one `nav:` line** in `mkdocs.yml`. A page
    that is not in the nav fails the build, and so does a nav entry with no page.
 1. **Adding an example is one file per language**, plus its `parity.toml` entry.
-1. **`docs/requirements.txt` names four direct dependencies, and that is a cap.**
+1. **`docs/requirements.in` names four direct dependencies, and that is a cap.**
    Every addition is a maintenance liability and a supply-chain edge.
 
 Build the site with `uv run --with-requirements docs/requirements.txt mkdocs serve` from an environment that has the wheel installed. Internal design notes are excluded from the site. Published guides should link only to sources readers can access.
 
 A crate's `README.md` and its `//!` header are different documents on purpose.
 The README is the crate's shop window on crates.io; the `//!` header is the entry
-point to its API reference. The one part that would drift — the quickstart — is a
-shared snippet included by both.
+point to its API reference. The one part they share — the quickstart — is two copies
+kept in sync by hand.
 
 ## Commits, and reporting things
 

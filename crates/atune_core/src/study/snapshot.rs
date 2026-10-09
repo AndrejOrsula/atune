@@ -443,7 +443,7 @@ mod tests {
             .expect("malformed objective width is a stored observation");
         assert_eq!(hydrated.view().all().next(), Some(&trial));
         assert!(hydrated.best_trial().is_none());
-        assert!(hydrated.pareto_front().is_empty());
+        assert_eq!(hydrated.pareto_front(), [] as [&FrozenTrial; 0]);
     }
 
     fn trial(
@@ -602,7 +602,7 @@ mod tests {
                 trial(1, TrialState::Complete, Some(vec![1.0, 2.0]), Vec::new()),
             ],
         );
-        assert!(invalid.pareto_front().is_empty());
+        assert_eq!(invalid.pareto_front(), [] as [&FrozenTrial; 0]);
     }
 
     #[test]

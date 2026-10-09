@@ -1285,14 +1285,24 @@ impl PageSessionCache {
         })?;
         record.touched = Instant::now();
         let session = Arc::clone(&record.session);
-        session
-            .borrowers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                count.checked_add(1)
-            })
-            .map_err(|_| {
+        // A checked increment, spelled as a compare-exchange loop because
+        // `fetch_update` is deprecated and its replacement, `try_update`, is
+        // newer than the 1.92 MSRV.
+        let mut count = session.borrowers.load(Ordering::SeqCst);
+        loop {
+            let next = count.checked_add(1).ok_or_else(|| {
                 Error::Backpressure("remote page session borrower count is exhausted".to_owned())
             })?;
+            match session.borrowers.compare_exchange_weak(
+                count,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => count = actual,
+            }
+        }
         Ok(PageSessionBorrow { session })
     }
 

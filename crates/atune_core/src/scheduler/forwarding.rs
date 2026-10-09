@@ -1,6 +1,9 @@
 //! Private forwarding support for scheduler decorators.
 
-use super::{Command, Decision, FanReportMode, Scheduler, SchedulerState};
+use super::{
+    Command, Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
+    Scheduler, SchedulerState,
+};
 use crate::error::Result;
 use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta};
@@ -20,6 +23,20 @@ impl SchedulerForwarder {
     /// Forwards the fan-report declaration.
     pub(super) fn fan_report_mode(&self) -> FanReportMode {
         self.inner.fan_report_mode()
+    }
+
+    /// Forwards the population-report declaration.
+    pub(super) fn population_report_mode(&self) -> PopulationReportMode {
+        self.inner.population_report_mode()
+    }
+
+    /// Forwards a shared population boundary.
+    pub(super) fn on_population_report(
+        &self,
+        study: &StudyView,
+        reports: &[PopulationReport],
+    ) -> Result<Vec<PopulationDecision>> {
+        self.inner.on_population_report(study, reports)
     }
 
     /// Forwards an intermediate report.

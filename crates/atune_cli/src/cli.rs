@@ -1,14 +1,13 @@
 //! The command-line surface, as `clap` derive types.
 //!
 //! The subcommands ([CLI reference](https://andrejorsula.github.io/atune/latest/reference/cli/)):
-//! `run` (the headline
-//! one-shot tuner), the scripted `ask`/`tell` handshake, the `best`/`trials`
-//! porcelain, `export` (the Optuna-journal writer — the
-//! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal
-//! reader), the viewers `top` (a live terminal view) and `report` (a
-//! self-contained static HTML report), `importance` (PED-ANOVA parameter
-//! ranking), `doctor` (budget diagnostics), and `serve` (expose a study
-//! over TCP so remote workers can share it through `RemoteStorage`).
+//! `run` (the headline one-shot tuner), the scripted `ask`/`tell` handshake, the
+//! `best`/`trials` porcelain, `export` (the Optuna-journal writer — the
+//! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal reader),
+//! the viewers `top` (a live terminal view) and `report` (a self-contained
+//! static HTML report), `importance` (PED-ANOVA parameter ranking), `doctor`
+//! (budget diagnostics), and `serve` (expose a study over TCP so remote workers
+//! can share it through `RemoteStorage`).
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -219,7 +218,7 @@ pub struct TellArgs {
 
 /// `atune export --optuna` — write a study as an Optuna journal file.
 ///
-/// The dashboard entry point, with zero GUI code: the exported file is an Optuna
+/// A GUI with zero GUI code: the exported file is an Optuna
 /// journal-file op log, so `optuna-dashboard <out.log>` — or
 /// `optuna.load_study(storage=JournalStorage(JournalFileBackend("<out.log>")))`
 /// — opens the atune study directly. See

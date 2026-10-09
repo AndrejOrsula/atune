@@ -47,7 +47,7 @@ pub fn walk(generator: &'static str, directory: &str) -> Result<Vec<SourceFile>>
 ///
 /// What the `environment` generator needs: the harness switches it has to classify
 /// live in exactly the files [`walk`] skips, and a variable it cannot see is a
-/// variable cannot classify.
+/// variable the allow-list cannot classify.
 ///
 /// # Errors
 ///
@@ -159,8 +159,8 @@ pub fn is_test_gated(attrs: &[Attribute]) -> bool {
 /// Only the single-feature form is understood. Anything else — an `all(…)`, an
 /// `any(…)`, a `not(…)`, a `target_os` — returns `Ok(None)` with the attribute
 /// still present, which the caller must treat as unclassifiable rather than as
-/// "no gate": publishing a conditional item as unconditional is exactly the
-/// invention constraint 3 forbids.
+/// "no gate": publishing a conditional item as unconditional is exactly the kind
+/// of invented structure a generator must never emit.
 #[must_use]
 pub fn cfg_feature(attrs: &[Attribute]) -> Option<String> {
     attrs.iter().find_map(|attr| {

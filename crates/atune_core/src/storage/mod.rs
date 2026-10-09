@@ -1,7 +1,7 @@
 //! The storage seam: the only thing workers coordinate through.
 //!
 //! There is no coordinator process in `atune`. Every worker — a thread, a
-//! process launched by `atune worker`, a SLURM array task — talks to one
+//! process running `atune run`, a SLURM array task — talks to one
 //! [`Storage`] and to nothing else. Everything that makes that safe is a
 //! property of this trait — the guide's [Storage](https://andrejorsula.github.io/atune/latest/concepts/storage/)
 //! is the prose version:
@@ -864,9 +864,8 @@ pub trait Storage: Send + Sync {
     /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
     /// not exist; a backend-specific
     /// [`Error::Storage`](crate::error::Error::Storage) otherwise. A `parent`
-    /// naming a trial that does not exist is **not** validated yet — the
-    /// reference falls back to recording it verbatim, since forks are a later
-    /// feature and nothing resolves the link yet.
+    /// naming a trial that does not exist is **not** validated — the
+    /// reference is recorded verbatim, since storage never resolves the link.
     fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord>;
 
     /// Atomically moves a trial from `from` to `to`.

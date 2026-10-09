@@ -6,6 +6,7 @@
 //! and hands off to the `RemoteStorage` accept loop — which never returns. The
 //! security posture is deliberate: no auth, no TLS; identity and access
 //! control belong to an outer VPN/firewall/ACL or layer-4 mTLS proxy.
+
 use std::net::TcpListener;
 
 use crate::cli::ServeArgs;

@@ -2,16 +2,15 @@
 //! than random search **per resource unit spent**, not per trial.
 //!
 //! This is to DEHB what [`pbt_bench`](crate::pbt_bench) is to PBT and
-//! [`scheduler_bench`](crate::scheduler_bench) is to the pruners
-//! — DEHB is a **multi-fidelity** optimizer: its
-//! claim is not "better points per trial" — it is "better points per *env-step*",
-//! earned by evaluating most configurations at a cheap low fidelity and spending
-//! the expensive full budget only on the survivors.
-//! So every
-//! comparison here is at a matched **total resource budget**
-//! ([`Budget::with_fidelity_units`]), never at a matched trial count — at a
-//! matched trial count DEHB would silently be handed `max/min` times the compute
-//! (9× on the default ladder, 27× on the wide one), which would prove nothing.
+//! [`scheduler_bench`](crate::scheduler_bench) is to the pruners. DEHB is a
+//! **multi-fidelity** optimizer: its claim is not "better points per trial" — it
+//! is "better points per *env-step*", earned by evaluating most configurations at
+//! a cheap low fidelity and spending the expensive full budget only on the
+//! survivors. So every comparison here is
+//! at a matched **total resource budget** ([`Budget::with_fidelity_units`]),
+//! never at a matched trial count — at a matched trial count DEHB would silently
+//! be handed `max/min` times the compute (9× on the default ladder, 27× on the
+//! wide one), which would prove nothing.
 //!
 //! # The multi-fidelity problem
 //!
@@ -73,7 +72,7 @@
 //!
 //! # Why DEHB is not a [`SamplerKind`]
 //!
-//! The sampler gate ([`harness`](crate::harness), [`SamplerKind`],
+//! The sampler-quality gate ([`harness`](crate::harness), [`SamplerKind`],
 //! `tests/regression.rs`) compares samplers at a matched **trial count**. Adding
 //! `Dehb` there would hand it `max_fidelity / min_fidelity` times the compute of
 //! every other sampler and call the result a win — the exact mistake this module
@@ -83,13 +82,13 @@
 //! # Determinism
 //!
 //! Every run is single-worker (`parallelism(1)`) with a fixed study seed, a
-//! [`ManualClock`], and a pure objective (the proxy wobble is a seeded hash of the
-//! configuration, the fidelity and the seed), so a whole run — trial order,
+//! [`ManualClock`], and a pure objective (the proxy wobble is a seeded hash of
+//! the configuration, the fidelity and the seed), so a whole run — trial order,
 //! fidelity schedule, incumbent and unit curve — is reproducible. DEHB is
 //! history-dependent and stateful, so it gets single-worker determinism plus
 //! replayability, never trial-number-indexed determinism
-//! the oracle pins the single-worker property
-//! and says nothing stronger.
+//! the oracle pins the single-worker
+//! property and says nothing stronger.
 
 use crate::problem::Problem;
 use crate::sampler::SamplerKind;

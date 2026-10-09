@@ -43,16 +43,13 @@ limits.
   released around the Rust ask/tell bookkeeping and re-taken only for each
   objective call, so `n_jobs` gives real parallel bookkeeping with objectives
   serialized on the GIL.
-- **The run loop**: `optimize(objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None)` — Optuna's signature and positional order.
-  `n_trials=None` runs until something else stops the study; `timeout` is a
-  wall-clock budget in seconds meaning "start no new trial after the deadline"
-  (a trial in flight always finishes); `Study.stop()` is the same request made
-  by hand, from an objective or a callback; `callbacks` are Optuna's
-  `callback(study, frozen_trial)`, one call per finished trial. `catch` is
-  accepted and validated, and all it can change is the silence at the end: a
-  raising trial is recorded `failed` and the run completes either way, which is
-  already stronger than Optuna's fail-fast default. `gc_after_trial` and
-  `show_progress_bar` are deliberately absent.
+- **Run-loop behavior**: `n_trials=None` runs until something else stops the
+  study; `timeout` means start no new trial after the deadline, while any
+  in-flight trial finishes. `Study.stop()` makes the same request from an
+  objective or callback. Callbacks run once per finished trial. `catch` is
+  accepted and validated, but a raising trial is still recorded `failed` and
+  the run completes either way. `gc_after_trial` and `show_progress_bar` are
+  absent.
 - **Samplers** (`atune.samplers`): `Random`, `Grid` (exhaustive over a
   `search_space` dict), `Tpe`, `Qmc`, `Dehb`, `Nsga2` (multi-objective) and
   `CmaEs`. Every sampler is seedless — determinism is the

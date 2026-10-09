@@ -1,7 +1,7 @@
 //! `SqliteStorage` against the shared [`Storage`] contract, plus the
 //! properties the trait cannot express.
 //!
-//! The **acceptance criterion** is the module below:
+//! The **acceptance criterion for this backend** is the module below: the
 //! storage conformance suite, unchanged, run through the exported
 //! `storage_conformance_tests!` macro exactly the way an out-of-tree backend
 //! would run it. It is the same battery `MemStorage` (the oracle) and
@@ -257,10 +257,9 @@ fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
         .unwrap();
 
     let policy = FailoverPolicy::new(1, atune::id::WorkerId::new(7)).with_requeue(true);
-    assert!(
-        atune::storage::fail_over_stale(&storage, study, 100, &policy)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        atune::storage::fail_over_stale(&storage, study, 100, &policy).unwrap(),
+        [] as [atune::storage::FailedOver; 0]
     );
     let failed = atune::storage::fail_over_stale(&storage, study, 101, &policy).unwrap();
     assert_eq!(failed.len(), 1);
@@ -277,15 +276,15 @@ fn generic_lifecycle_failover_requeues_through_the_durable_outbox() {
     assert_eq!(records[0].completed_effects.len(), 1);
 
     // The next sweep replays the effect key but creates no second trial.
-    assert!(
+    assert_eq!(
         atune::storage::fail_over_stale(
             &storage,
             study,
             100,
             &FailoverPolicy::new(1, atune::id::WorkerId::new(7)).with_requeue(true),
         )
-        .unwrap()
-        .is_empty()
+        .unwrap(),
+        [] as [atune::storage::FailedOver; 0]
     );
 }
 
@@ -884,7 +883,7 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
 // =========================================================================
 
 /// Every float a study can produce round-trips **bit for bit** through the
-/// database, non-finite ones included — the journal shipped a 1-ULP bug
+/// database, non-finite ones included — the journal once shipped a 1-ULP bug
 /// exactly here, found only by a second handle reading the file back.
 #[test]
 fn floats_round_trip_bit_for_bit_through_the_file() {
@@ -1354,7 +1353,7 @@ fn set_mode(path: &Path, mode: u32) -> u32 {
 
 /// A **read-only** study file must be readable.
 ///
-/// This is the same class of bug fixed for the journal's read commands
+/// This is the same class of bug already fixed for the journal's read commands
 /// (`best`/`trials`/`export`/`top` must not need write access): the migration
 /// ladder used to re-stamp `created_by` on *every* open, so a `chmod 444` study
 /// — a finished run archived read-only, a file owned by another user, a study

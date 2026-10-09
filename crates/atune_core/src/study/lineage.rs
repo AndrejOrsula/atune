@@ -1,6 +1,6 @@
 //! Fork genealogy — reconstructing the population tree from storage.
 //!
-//! A forking scheduler (such as [`Pbt`](crate::scheduler::Pbt)) records lineage
+//! A forking scheduler ([`Pbt`](crate::scheduler::Pbt)) records lineage
 //! *implicitly*: each fork child carries its parent on
 //! [`FrozenTrial::parent`](crate::trial::FrozenTrial::parent) and its inherited
 //! configuration in [`FrozenTrial::params`](crate::trial::FrozenTrial::params).

@@ -6,6 +6,7 @@
 //! convenience loop over [`ask`](Study::ask) and [`tell`](Study::tell), which
 //! is what keeps in-process threads, CLI workers and (later) remote workers on
 //! one code path.
+
 use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
@@ -29,7 +30,7 @@ use crate::storage::{
     ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Scope, Storage, TerminalOutcome,
     TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
-use crate::study::finalization::{FinalizationLease, FinalizationRuntime};
+use crate::study::finalization::{Finalization, FinalizationLease, FinalizationRuntime};
 use crate::study::observer::{StudyEvent, StudyObserver, emit as emit_event};
 use crate::study::runtime::{LeaseGuard, TrialRuntime, WriteScope, sole_value};
 use crate::study::space_policy;
@@ -58,10 +59,11 @@ const MAX_CONSECUTIVE_LOST_RACES: u32 = 64;
 /// `test_seeds` is an unbounded user `u32` (`--test-seeds`, `with_test_seeds`),
 /// and sizing a [`Vec::with_capacity`] by it directly lets an absurd value abort
 /// the process on the speculative reservation *before a single evaluation runs*
-/// — the [`Vec::with_capacity`] allocation limit names by hand. The
-/// vector still grows past this cap to hold every replicate as the loop fills it
-/// (each element is one real, expensive evaluation); the cap only bounds the
-/// up-front hint, so realistic counts (a handful of seeds) are unaffected.
+/// — exactly the allocation sized by an unbounded input that library paths must
+/// not make. The vector still grows past this cap to hold every replicate as
+/// the loop fills it (each element is one real, expensive evaluation); the cap
+/// only bounds the up-front hint, so realistic counts (a handful of seeds) are
+/// unaffected.
 const TEST_SEED_PREALLOC_CAP: usize = 1024;
 
 /// Keeps both the operation's cause and its recovery failure visible.
@@ -312,10 +314,9 @@ pub struct Study {
     protocol: SeedProtocol,
     /// The incrementally maintained snapshot; one sync per decision point.
     view: Mutex<StudyView>,
-    /// The growth state: the on-demand
-    /// per-parameter policy reads, memoised, and the replayed growth cache —
-    /// a sibling of [`view`](Study::view) under the same one-lock-per-
-    /// decision-point discipline.
+    /// The growth state: the on-demand per-parameter policy reads, memoised,
+    /// and the replayed growth cache — a sibling of [`view`](Study::view)
+    /// under the same one-lock-per-decision-point discipline.
     growth: Mutex<GrowthCache>,
     /// Trials waiting to be created, with the attempt number each carries.
     queue: Arc<Mutex<VecDeque<Queued>>>,
@@ -524,6 +525,23 @@ impl Study {
         FinalizationLease::start(local, Arc::clone(&self.storage), token)
     }
 
+    /// Starts recovery admission after proving any held durable claim stayed
+    /// unchanged for the local recovery grace period.
+    pub(super) fn enter_finalization_for_recovery(&self) -> Result<FinalizationLease<'_>> {
+        let local = self.finalization.enter_finalization()?;
+        self.start_finalization_recovery(local)
+    }
+
+    fn start_finalization_recovery<'a>(
+        &'a self,
+        local: Finalization<'a>,
+    ) -> Result<FinalizationLease<'a>> {
+        let lifecycle = self.lifecycle()?;
+        let token =
+            crate::study::finalization::acquire_finalization_for_recovery(lifecycle, self.id)?;
+        FinalizationLease::start(local, Arc::clone(&self.storage), token)
+    }
+
     /// Tries to start recovery after a state-free terminal commit. Local
     /// contention is a normal handoff to another same-handle drainer and is
     /// reported as `None`; durable ownership contention remains a typed error
@@ -536,13 +554,7 @@ impl Study {
             Err(Error::Backpressure(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let lifecycle = self.lifecycle()?;
-        let token = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(self.id))?;
-        Ok(Some(FinalizationLease::start(
-            local,
-            Arc::clone(&self.storage),
-            token,
-        )?))
+        Ok(Some(self.start_finalization_recovery(local)?))
     }
 
     /// Requests that the currently active finalization drainer rescan durable
@@ -641,14 +653,15 @@ impl Study {
     }
 
     /// Persists `policy` into this study's per-parameter slots — the
-    /// create-time half of declaring open parameters, shared by [`StudyBuilder::policy`] and every surface that
-    /// creates its study through
+    /// create-time half of declaring open parameters, shared by
+    /// [`StudyBuilder::policy`] and every surface that creates its study through
     /// [`StudyLocator`](crate::study::StudyLocator) rather than
     /// [`StudyBuilder::create`] (the CLI does).
     ///
-    /// Each [`Open`](crate::space::Open) is validated,
-    /// and a policy naming a *declared* parameter must seed exactly the
-    /// declared distribution — the range has one home, not two. Writing is
+    /// Each [`Open`](crate::space::Open) is validated
+    /// ([`Open::validate`](crate::space::Open::validate)), and a policy naming
+    /// a *declared* parameter must seed exactly the declared distribution — the
+    /// range has one home, not two. Writing is
     /// per-parameter and replace-on-write, so re-registering an **equal**
     /// policy is idempotent; refusing a *disagreement* with an already-stored
     /// slot is the suggest-time and resume-time comparison's job, not
@@ -686,7 +699,7 @@ impl Study {
         Ok(())
     }
 
-    /// Open search spaces: a bound-coupled sampler cannot honour a
+    /// A bound-coupled sampler cannot honour a
     /// growing space, so a study that has (or is registering) a policy
     /// refuses it — clause 1 for a sampler that enumerates a construction
     /// snapshot (`Grid`), clause 2 for one that persists bound-relative
@@ -713,8 +726,8 @@ impl Study {
         Ok(())
     }
 
-    /// The ask-time space with growth applied (the one new line, seen
-    /// from the handle): consults the per-parameter policy slots on demand,
+    /// The ask-time space with growth applied (the ask path's interposition,
+    /// seen from the handle): consults the per-parameter policy slots on demand,
     /// advances the replayed growth cache over the view, emits a
     /// [`StudyEvent::SpaceGrowthDecided`] per new decision, and returns the
     /// widened space — or `space` untouched when no parameter is open.
@@ -723,11 +736,11 @@ impl Study {
     ///
     /// [`Error::Unsupported`] when a policy exists and either the study is
     /// multi-objective or the sampler persists bound-relative state
-    /// (the mechanical clause — a fail-closed default for any future
+    /// (a mechanical check — a fail-closed default for any future
     /// stateful sampler); otherwise storage faults from the slot reads.
     /// The distribution `name` would be asked under **right now**: `seed`
     /// widened by the replayed growth rule, or `seed` itself when no policy
-    /// names `name` — the scripted `join_and_sample` has no lease to
+    /// names `name` (the scripted path — `join_and_sample` has no lease to
     /// interpose on, so it asks the handle
     /// directly and must record the widened range, not the caller's seed).
     ///
@@ -763,7 +776,7 @@ impl Study {
         if cache.policy.is_empty() {
             return Ok(space);
         }
-        // the two clauses, fail-closed — also asserted at `create` by
+        // Both refusals, fail-closed — also asserted at `create` by
         // `register_policy`; re-checked here because a policy can be born
         // mid-study by a define-by-run first use, which has no create moment.
         self.refuse_bound_coupled_sampler()?;
@@ -797,7 +810,7 @@ impl Study {
         replay.advance(snapshot.view());
 
         let widened = crate::space::widen_with(&replay, &policy, space)?;
-        // one event per new decision, the parameter as an index into
+        // One event per new decision, the parameter as an index into
         // the widened space's name-sorted list.
         let mut sorted: Vec<&str> = widened.names().collect();
         sorted.sort_unstable();
@@ -1256,8 +1269,8 @@ pub struct StudyBuilder {
     /// the stored config's protocol, so the config is the single source of truth.
     protocol: Option<SeedProtocol>,
     /// The growth policy to persist for a **newly created** study — one
-    /// [`Scope::Named`](crate::storage::Scope::Named) slot per parameter
-    /// and is consulted only by [`create`](StudyBuilder::create);
+    /// [`Scope::Named`](crate::storage::Scope::Named) slot per parameter.
+    /// Consulted only by [`create`](StudyBuilder::create);
     /// [`load`](StudyBuilder::load) reads slots on demand, never this field.
     policy: SpacePolicy,
     /// A queue borrowed from an existing study for a compatible load.
@@ -1507,10 +1520,9 @@ impl StudyBuilder {
     /// single source of truth. [`StudyConfig`] is untouched.
     ///
     /// Every [`Open`](crate::space::Open) is validated at
-    /// [`create`](StudyBuilder::create)
-    /// and a policy naming a *declared* parameter must
-    /// seed exactly the declared distribution — the range has one home, not
-    /// two.
+    /// [`create`](StudyBuilder::create), and a policy naming a *declared*
+    /// parameter must seed exactly the declared distribution — the range has
+    /// one home, not two.
     #[must_use]
     pub fn policy(mut self, policy: SpacePolicy) -> Self {
         self.policy = policy;
@@ -1576,10 +1588,25 @@ impl StudyBuilder {
     /// ignored. Trial numbering continues where storage left it, and the trial
     /// budget counts the trials already in the study.
     ///
+    /// Writable load also recovers durable finalization outboxes before it
+    /// returns. If another owner holds the study-wide finalization claim, a
+    /// `system` build reclaims it only after the complete claim observation
+    /// stays unchanged for three seconds of local monotonic time, using
+    /// nominal 100 ms polling. Without `system`, held ownership fails immediately
+    /// with backpressure. This recovery grace is independent of the Journal's
+    /// append-lock policy.
+    ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] if the study does not exist; [`Error::Storage`] on
-    /// a backend fault.
+    /// [`Error::NotFound`] if the study does not exist; [`Error::Backpressure`]
+    /// for same-handle admission or an active durable finalization owner;
+    /// [`Error::Unsupported`] if the backend lacks finalization ownership or
+    /// bounded outbox paging;
+    /// [`Error::ResourceLimit`] if recovery cannot traverse its outbox within
+    /// the backend's supported bounds; [`Error::Conflict`] or
+    /// [`Error::Incompatible`] for invalid persisted state; [`Error::LeaseLost`]
+    /// if the exact acquisition observation loses a race; or [`Error::Storage`]
+    /// on a backend fault.
     pub fn load(mut self, id: StudyId) -> Result<Study> {
         let storage = self.backend();
         if let Some(shared) = self.shared_queue.as_ref() {
@@ -1704,7 +1731,8 @@ impl StudyBuilder {
     }
 }
 
-/// The handle's growth state.
+/// The handle's growth state: memoised policy reads and the replayed growth
+/// cache.
 #[derive(Debug, Default)]
 struct GrowthCache {
     /// Every policy slot read so far.
@@ -1723,7 +1751,7 @@ struct GrowthCache {
 }
 
 impl GrowthCache {
-    /// the on-demand reads: consult the slot of every name this worker
+    /// On-demand policy reads: consult the slot of every name this worker
     /// can currently see — the declared space, the policy already known,
     /// and every name any visible trial records — memoising both presence
     /// and absence.

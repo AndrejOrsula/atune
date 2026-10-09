@@ -1,7 +1,7 @@
 # Cargo configuration for this workspace.
 #
 # The `dev` alias is the whole entry point to `crates/atune_dev`, the crate that
-# writes and drift-checks the generated reference pages (
+# writes and drift-checks the generated reference pages:
 #
 #   cargo dev generate-all --mode write     # regenerate (developer)
 #   cargo dev generate-all --mode check     # fail on drift (CI)

@@ -17,9 +17,9 @@
 //!
 //! - `--sampler <random|sobol|qmc|tpe|gp|cmaes|auto>` (default `tpe`) — which
 //!   sampler every session runs. `qmc` is an alias of `sobol`; `gp` is the
-//!   GP-EI sampler, `cmaes` the CMA-ES one, and `auto` the rule-based
-//!   picker (which can resolve to an exhaustive `Grid` — see
-//!   [`atune_bench::kurobako`] for what the adapter does when a grid runs out).
+//!   GP-EI sampler, `cmaes` the CMA-ES one, and `auto` the rule-based picker
+//!   (which can resolve to an exhaustive `Grid` — see [`atune_bench::kurobako`]
+//!   for what the adapter does when a grid runs out).
 //! - `--budget <trials>` (default [`DEFAULT_BUDGET_TRIALS`]) — the trial budget
 //!   the recipe will actually run. **kurobako never transmits its budget to a
 //!   solver**, so it cannot be discovered; only `--sampler auto` reads it (its

@@ -4,7 +4,7 @@
 //!
 //! - **The gate kinds** ([`SamplerKind::ALL`]) — the uniform [`Random`]
 //!   baseline, the quasi-random Sobol [`Qmc`], and the learning [`Tpe`]. This
-//!  array *is* the matrix: the quality oracle iterates it and pins a
+//!   array *is* the gate matrix: the quality oracle iterates it and pins a
 //!   golden curve against it, so it is a contract rather than a convenience.
 //!   Adding a kind to it silently changes what the gate measures.
 //! - **The frontier kinds** ([`SamplerKind::FRONTIER`]) — the facade
@@ -14,7 +14,7 @@
 //!   benchmark's axes (kurobako, next to Optuna's own solvers), and they stay
 //!   out of the in-tree gate on purpose: each already has a dedicated oracle
 //!   with a differential and a regression bite (`tests/gp_oracle.rs`,
-//!   `tests/cmaes_oracle.rs`), which pins far more than a curve in the
+//!   `tests/cmaes_oracle.rs`), which pins far more than a curve in the gate
 //!   matrix would, and [`Auto`](SamplerKind::Auto) is not a sampler at all —
 //!   it is a *pick*, so it has no behaviour of its own to pin.
 //!
@@ -23,8 +23,8 @@
 //!
 //! # Why CARBS is not a kind
 //!
-//! [`Carbs`](atune::carbs::Carbs) is the one sampler deliberately left out,
-//! and the omission is load-bearing rather than an oversight. CARBS is
+//! [`Carbs`](atune::carbs::Carbs) is the one facade sampler deliberately left
+//! out, and the omission is load-bearing rather than an oversight. CARBS is
 //! *cost-aware*: it requires a two-objective study whose second declared
 //! objective is a [`Minimize`](Direction::Minimize) **cost** dimension, and it
 //! refuses any other shape in `infer_relative_space` instead of silently
@@ -110,7 +110,7 @@ pub enum SamplerKind {
 }
 
 impl SamplerKind {
-    /// The **gate** kinds, in a fixed order — the quality matrix.
+    /// The **gate** kinds, in a fixed order — the sampler-quality matrix.
     ///
     /// The quality oracle iterates exactly this array and the pinned TPE
     /// baseline golden is measured over it, so its contents are part of what
@@ -118,7 +118,7 @@ impl SamplerKind {
     /// here; use [`ALL_KINDS`](Self::ALL_KINDS) to iterate everything.
     pub const ALL: [Self; 3] = [Self::Random, Self::Sobol, Self::Tpe];
 
-    /// The **frontier** kinds, in a fixed order — the frontier arms reachable from
+    /// The **frontier** kinds, in a fixed order — the facade arms reachable from
     /// `atune-solver --sampler` but outside the in-tree quality gate (see the
     /// [module docs](self) for why).
     pub const FRONTIER: [Self; 3] = [Self::Gp, Self::Cmaes, Self::Auto];
@@ -309,8 +309,8 @@ mod tests {
         }
     }
 
-    /// The gate matrix is the first three kinds of the exhaustive list, and
-    /// the frontier arms are the rest — i.e. the split is a partition, not two
+    /// The gate matrix is the first three kinds of the exhaustive list, and the
+    /// frontier arms are the rest — i.e. the split is a partition, not two
     /// overlapping hand-maintained lists.
     #[test]
     fn the_gate_matrix_and_the_frontier_partition_every_kind() {

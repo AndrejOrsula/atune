@@ -60,10 +60,13 @@ In the browser, with [trunk](https://trunkrs.dev/) installed
 cd crates/atune_gui && trunk serve
 ```
 
-That compiles the crate's `cdylib` for `wasm32-unknown-unknown`, runs
-`wasm-bindgen`, and serves `index.html`, whose `#egui_canvas` element the
-library's `start` function mounts the app onto. The browser build has no
-filesystem, so it renders the embedded demo study only.
+That compiles the `atune_gui_gallery` binary for `wasm32-unknown-unknown`,
+runs `wasm-bindgen`, and serves `index.html`, whose `#egui_canvas` element the
+binary's `main` mounts the app onto. The browser build has no filesystem, so it
+renders the embedded demo studies only. The published docs serve it at
+`demo/gallery/`; the live optimization demo at `demo/` is
+[`atune_showcase`](../atune_showcase/README.md), which reuses this crate's
+history chart through `StudyObservation`.
 
 ## The demo study
 
@@ -80,91 +83,40 @@ interface labels it as a demo.
 
 Every chart's data-to-geometry step is a **pure function** that returns
 coordinates in a normalised plot box; the app shell only maps that box onto the
-screen. So the charts are unit-tested with no window and no GPU, which is where
-the correctness of a viewer actually lives: whether the geometry faithfully
-represents the data, not whether it looks right.
-
-`egui` and `eframe` are confined to this crate and never reach `atune_core`. The
-browser build depends on the model layer plus two WebAssembly-clean features of
-the facade (`importance` and `diagnose`) — no operating-system code, no
-linear-algebra backend, no SQLite — and CI compiles it for
-`wasm32-unknown-unknown` on every change.
+screen. The charts are unit-tested without a window or GPU.
 
 ## Deterministic visual evidence
 
-The scoped harness captures all nine views through both the native Glow/OpenGL
-path and the browser Glow/WebGL2 path:
+The scoped harness captures all nine views through both the native
+Glow/OpenGL path and the browser Glow/WebGL2 path:
 
 ```sh
 bash crates/atune_gui/scripts/visual_evidence.sh --iteration 1
 ```
 
-It uses a private Xvfb display, a fixed 1280×800 viewport at 1 pixel per point,
-dark visuals, default eframe fonts, disabled animations and dithering, and a
-fresh Chrome profile for each route. Evidence, route metadata, console logs,
-PNG dimensions, source/diff and complete untracked-tree binding hashes, and a
-dirty-tree marker land under `target/visual/<commit>/iteration-N/`. Use
-`--iteration 2` or `--iteration 3` only when a visual fix needs another
-inspected run. Iterations are integer, one-based attempts; an existing
-`iteration-N` directory is refused, and failed attempts remain evidence and
-consume that slot. There are at most three attempts per commit; after all three
-attempt slots are consumed, a fresh run requires a new committed HEAD. Never
-reuse or delete an earlier failed iteration. In particular, a fresh
-`--iteration 1` run for a HEAD with all three slots consumed requires that new
-committed HEAD. The source hash includes `index.html`, so evidence is bound to
-the exact entrypoint tree it served and does not prove a later edit. Attempt
-reservation is strictly sequential: a later slot requires a valid terminal
-`manifest.json` in every earlier slot. The JSON must parse and carry the exact
-HEAD, iteration number, and terminal status (`failed` or `passed`); empty,
-partial, or mismatched manifests block later attempts. The slot directory is
-claimed with an atomic `mkdir`, and final manifests are written to a
-same-directory temporary file, `fsync`ed, atomically replaced, and followed by
-a directory `fsync` where supported. An incomplete reservation blocks later
-attempts.
+It fixes a private Xvfb display, a 1280×800 viewport at 1 pixel per point, dark
+visuals, default fonts, disabled animations and dithering, and a fresh,
+credential-free Chrome profile per route (`--password-store=basic`, loopback
+only, sandboxes on). The native pass adds four `edge_captures` (Slice and
+Growth over running-only and policy-only studies). Evidence, logs, and a
+`manifest.json` binding the commit, source and untracked-tree hashes, the
+producing Python's identity, and each capture's measured renderer land in
+`target/visual/<commit>/iteration-N/`.
 
-The native pass also records four extra `edge_captures`: Slice and Growth over
-fixed running-only and policy-only studies. They are selected only by the
-harness, while the nine-route browser matrix remains the ordinary embedded demo.
+- **Attempts:** at most three per commit, strictly sequential; an existing or
+  failed `iteration-N` is never reused or deleted, and a fourth run needs a new
+  committed HEAD.
+- **Acceptance:** a PNG counts only if a strict decoder finds rendered pixels
+  over the fixed background and it matches its capture record; any missing or
+  changing renderer identity fails the attempt.
+- **Renderer:** requested SwiftShader flags do not decide the driver (Chrome has
+  chosen NVIDIA/ANGLE despite them), so trust the identity in the manifest.
+  Browser captures use WASM/WebGL2, not WebGPU.
 
-Browser capture requests ANGLE's full SwiftShader driver; an earlier Chrome 150
-headless run created WebGL2 but produced only the CSS background with the
-fallback-only `swiftshader-webgl` mode. Chromium requires an explicit unsafe
-SwiftShader opt-in for that software renderer; the harness therefore loads only
-the repository-built page from its literal loopback origin, disables proxying
-and background networking, and keeps Chrome's browser, renderer, GPU, and
-network sandboxes enabled. Requested flags do not establish the selected driver:
-the September 8 capture reported NVIDIA/ANGLE despite these flags, with no
-launcher override or diagnostic explaining the selection. Use the measured
-application-context identity in each manifest, not an assumed SwiftShader or
-hardware backend. This is WASM/WebGL2 runtime evidence, not WebGPU evidence.
-
-Native capture queries the selected Xvfb display and requires its server to be
-alive, owned by the harness, and free of startup errors before launching the
-viewer. Browser capture accepts readiness only after a `Page.captureScreenshot`
-from the compositor contains rendered pixels; the DOM marker and canvas size
-alone are insufficient. Each readiness record also echoes the validated trial
-and parameter substate. Blank or malformed PNGs fail the attempt and retain
-their diagnostics. PNG acceptance uses a strict decoder (chunk CRCs, zlib end
-and trailing-data checks, all row filters, and `IEND`) and counts visible RGB
-after compositing transparency onto the fixed dark background; transparent
-metadata variation cannot satisfy the rendered-content check. The manifest
-re-decodes every PNG and reconciles its result with the capture record.
-
-Renderer identity is measured from the application context: native captures
-consume the version, renderer, and vendor diagnostics emitted by
-`egui_glow::Painter`, while browser captures query the same eframe-owned
-WebGL2 canvas with `getParameter` (using `WEBGL_debug_renderer_info` when
-available). The manifest records these values per capture and rejects a run
-with missing or changing identity; backend labels alone do not satisfy this
-check. `glxinfo` or another unrelated display probe is not application
-renderer evidence.
-
-The route slugs are `history`, `bands`, `parallel`, `importance`, `pareto`,
-`lineage`, `slice`, `growth`, and `findings`. Native capture accepts the
-visual-only `ATUNE_GUI_VIEW`, `ATUNE_GUI_STUDY`, `ATUNE_GUI_TRIAL`, and
-`ATUNE_GUI_PARAM` variables; browser capture uses matching `view`, `study`,
-`trial`, and `param` query keys. Without those selectors, normal startup
-defaults remain unchanged.
+Route slugs: `history`, `bands`, `parallel`, `importance`, `pareto`, `lineage`,
+`slice`, `growth`, `findings`. Native capture reads `ATUNE_GUI_VIEW`,
+`ATUNE_GUI_STUDY`, `ATUNE_GUI_TRIAL`, and `ATUNE_GUI_PARAM`; the browser uses
+the matching `view`, `study`, `trial`, and `param` query keys.
 
 ## License
 

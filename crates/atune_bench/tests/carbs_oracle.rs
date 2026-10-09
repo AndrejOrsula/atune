@@ -9,12 +9,12 @@
 //!   EI chain are pinned to an INDEPENDENT 60-dps `mpmath` reference (the Cholesky
 //!   solve done in `mpmath`). A wrong `z`, a dropped `σφ(z)` term, or a Cholesky
 //!   misuse reddens one.
-//! - **Quality is a distribution, not a seed.** "CARBS beats a cost-blind
-//!   baseline" is a **mean margin and a win-rate** over a wide seed sweep, on a
-//!   problem where **cost varies across the space and cost-awareness pays** — a bowl
-//!   whose loss is bought down by a resource knob that also makes each evaluation
-//!   more expensive, so the global optimum is the *most expensive* corner. The
-//!   metric is the best loss reached **within a cost cap** (performance-per-cost).
+//! - **Quality is a distribution, not a seed.** "CARBS beats a cost-blind baseline"
+//!   is a **mean margin and a win-rate** over a wide seed sweep, on a problem where
+//!   **cost varies across the space and cost-awareness pays** — a bowl whose loss
+//!   is bought down by a resource knob that also makes each evaluation more
+//!   expensive, so the global optimum is the *most expensive* corner. The metric is
+//!   the best loss reached **within a cost cap** (performance-per-cost).
 //!   The **regression-bite** — turn cost-awareness off
 //!   ([`Carbs::with_cost_aware`]`(false)`) and the advantage collapses to the
 //!   cost-blind level — proves the win is the cost model's doing, not the GP's.
@@ -68,7 +68,7 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
     );
 }
 
-// ======================================================= 1. exact goldens
+// ============================================================== 1. exact goldens
 
 /// THE ANALYTIC EI GOLDEN: `σ·(φ(z) + z·Φ(z))` against a 60-dps `mpmath`
 /// reference. A wrong `z` or a dropped `σφ(z)` term reddens it.
@@ -198,7 +198,7 @@ fn run_two_obj(
 /// Runs a **single-objective** sampler on performance only (cost-blind by
 /// construction — the study never sees the cost), reconstructing each trial's cost
 /// from its parameters for the metric. This is the "plain GP-EI on perf only"
-/// baseline the mandate names.
+/// baseline the ablation compares against.
 fn run_perf_only(
     sampler: &dyn Sampler,
     problem: &CostProblem,
@@ -246,7 +246,7 @@ fn sweep(problem: &CostProblem, run: impl Fn(u64) -> Vec<(f64, f64)>) -> (f64, V
     (mean, values)
 }
 
-// ======================================================= 2. the ablation
+// ============================================================== 2. the ablation
 
 /// THE HEADLINE. On the cost-varying resource bowl, cost-aware CARBS reaches
 /// a materially better performance-per-cost (best loss under the cost cap) than the
@@ -254,8 +254,8 @@ fn sweep(problem: &CostProblem, run: impl Fn(u64) -> Vec<(f64, f64)>) -> (f64, V
 /// regression-bite: turning cost-awareness off collapses CARBS to the cost-blind
 /// GP-EI level.
 ///
-/// Both arms' true means are reported (the mandate: quality is a
-/// distribution); the win is asserted with headroom below the measured value.
+/// Both arms' true means are reported (quality is a distribution); the win is
+/// asserted with headroom below the measured value.
 #[test]
 fn carbs_beats_the_cost_blind_baseline_because_of_cost_awareness() {
     let problem = CostProblem::resource_bowl(2);

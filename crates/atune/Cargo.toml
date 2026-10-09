@@ -154,8 +154,8 @@ faer = { version = "0.24.4", optional = true, default-features = false }
 # resolved graph; `importance`/`gp`-gated, so a default build never compiles it.
 libm = { version = "0.2", optional = true }
 # The pinned RNG for the CMA-ES offspring draws and the GP-EI acquisition
-# candidate set (the determinism contract). Same workspace pins
-# `atune_core` uses; `cmaes`/`gp`-gated.
+# candidate set. Same workspace pins `atune_core` uses;.
+# `cmaes`/`gp`-gated.
 rand = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }
 # `#[derive(Serialize, Deserialize)]` on the CMA-ES state blob and the GP-EI
@@ -173,11 +173,7 @@ serde_json = { workspace = true, optional = true }
 # `bundled` compiles the SQLite amalgamation from source, so a build needs a C
 # compiler but NOT a system libsqlite3, and every machine gets the same SQLite.
 #
-# Pinned to the 0.39 line on purpose: 0.40 requires `libsqlite3-sys` 0.38.1,
-# whose build script uses the still-unstable `cfg_select!` macro and therefore
-# does not compile on the workspace MSRV (1.92) — nor, as it happens, on the
-# newer local toolchain. Revisit when that lands on stable.
-rusqlite = { version = "0.39.0", optional = true, default-features = false, features = [
+rusqlite = { version = "0.40.0", optional = true, default-features = false, features = [
     "bundled",
 ] }
 

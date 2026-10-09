@@ -7,7 +7,7 @@
 )]
 //! End-to-end tests for the `atune` binary.
 //!
-//! These are the public behavior criterion made executable: shell-tune a toy script end
+//! These are the CLI's acceptance criterion made executable: shell-tune a toy script end
 //! to end with TPE + journal, kill/fail a worker, and resume cleanly. Every test
 //! drives the *real* `atune` binary (via [`assert_cmd`]) against a *real* child
 //! process — a ~15-line Rust program compiled once with `rustc` into the crate's
@@ -397,7 +397,7 @@ fn scripted_cli_rejects_an_external_scheduler_before_trial_creation() {
         .assert()
         .code(2)
         .stderr(predicates::str::contains("cannot reconstruct"));
-    assert!(trials_json(&study).is_empty());
+    assert_eq!(trials_json(&study), [] as [Value; 0]);
 }
 
 /// A study written directly to storage has no exact scheduler marker and is
@@ -416,7 +416,7 @@ fn scripted_cli_rejects_a_legacy_ambiguous_scheduler() {
         .assert()
         .code(2)
         .stderr(predicates::str::contains("legacy or ambiguous"));
-    assert!(trials_json(&study).is_empty());
+    assert_eq!(trials_json(&study), [] as [Value; 0]);
 }
 
 /// A torn/malformed pointer fails before a study or trial can be created.
@@ -1139,7 +1139,7 @@ fn tell_without_a_current_trial_is_a_usage_error() {
         .stderr(predicates::str::contains("no current trial"));
 }
 
-/// The open search spaces declaration surface on the flagship path:
+/// The open-search-space declaration surface on the flagship path:
 /// `--param 'x=…, open'` parses, registers the per-parameter policy slot,
 /// prints the open-parameters notice, and a resume passing a
 /// **contradicting** policy is refused while an equal one — or
@@ -1174,7 +1174,7 @@ fn an_open_param_records_its_policy_and_a_disagreeing_resume_is_refused() {
         .assert()
         .success();
 
-    // Disagreeing policy (a different limit: the refusal, naming it.
+    // Disagreeing policy (a different limit): the refusal, naming it.
     let assert = atune()
         .args(["run", "--study"])
         .arg(&study)
@@ -1208,8 +1208,8 @@ fn an_open_param_records_its_policy_and_a_disagreeing_resume_is_refused() {
         .success();
 }
 
-/// through the flagship binary: a bound-coupled sampler and an open
-/// declaration refuse together at create, before a single trial spawns —
+/// The open-space sampler refusal through the flagship binary: a bound-coupled
+/// sampler and an open declaration refuse together at create, before a single trial spawns —
 /// `Grid` is the CLI-reachable one (clause 1: it enumerates a construction
 /// snapshot, so its `state()` is `None` and only the sampler's own
 /// declaration can catch it).
@@ -1242,10 +1242,10 @@ fn an_open_param_with_the_grid_sampler_is_refused_at_create() {
     );
 }
 
-/// The scripted handshake's open surface: an `open`
-/// spec on a fresh `ask` declares a one-parameter space plus its policy and
-/// resolves through the study-owned spelling; a later closed spelling for
-/// the same name is the refusal, surfaced through the CLI.
+/// The scripted handshake's open surface: an `open` spec on a fresh `ask`
+/// declares a one-parameter space plus its policy and resolves through the
+/// study-owned spelling; a later closed spelling for the same name is
+/// refused, surfaced through the CLI.
 #[test]
 fn an_open_ask_declares_and_a_closed_respelling_is_refused() {
     let dir = TempDir::new().expect("temp dir");

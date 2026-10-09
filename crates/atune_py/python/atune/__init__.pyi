@@ -893,8 +893,8 @@ class Trial:
 
     def suggest_open_float(self, name: str, low: float | None = None, high: float | None = None, *, log: bool = False, around: float | None = None, times: float | None = None, plus: float | None = None, sides: str | None = None, limit: tuple[float | None, float | None] | None = None) -> float:
         """Suggests a float whose range **may exceed the seed you pass** — the
-        define-by-run declaration of an open parameter.
-        Exactly one seed form must be given:
+        define-by-run declaration of an open parameter. Exactly one seed form
+        must be given:
 
         - `(low, high)`, with `log=True` for a logarithmic seed; or
         - `around=` with exactly one of `times=` (multiplicative, log-scaled)
@@ -906,8 +906,8 @@ class Trial:
 
         The first call for `name` registers the policy write-once; a later
         call must pass an equal one. On a replay the recorded value is
-        returned unchanged. Growth itself activates with the study loop's
-        active slice; until then every draw stays inside the seed.
+        returned unchanged. The value is drawn from the live range: the seed
+        on first use, then the widened range once growth has moved it.
         """
 
     def suggest_open_int(self, name: str, low: int | None = None, high: int | None = None, *, log: bool = False, around: int | None = None, times: float | None = None, plus: float | None = None, sides: str | None = None, limit: tuple[float | None, float | None] | None = None) -> int:

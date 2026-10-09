@@ -1,7 +1,7 @@
-//! The PB2 oracle's driver: prove [`Pb2`] — the
-//! time-varying **GP-bandit** variant of PBT — beats a **random-perturbation** PBT
-//! on a non-stationary problem where modelling `(time, hyperparameter) →
-//! improvement` genuinely pays.
+//! The PB2 oracle's driver: prove [`Pb2`] — the time-varying **GP-bandit**
+//! variant of PBT — beats a **random-perturbation** PBT on a non-stationary
+//! problem where modelling `(time, hyperparameter) → improvement` genuinely
+//! pays.
 //!
 //! This is the sibling of [`pbt_bench`](crate::pbt_bench): it drives the **real
 //! study loop** with the real `Pb2` scheduler over the same
@@ -29,11 +29,12 @@
 //!
 //! # Determinism
 //!
-//! Single-worker with a fixed seed, so the whole population trajectory, the winner
-//! and its lineage replay bit-for-bit on a given platform
-//!; the reward path uses `libm` transcendentals
-//! (`log10`/`powf`), so the *headline margins* are asserted with tolerance, not as
-//! exact goldens — the same stance [`pbt_bench`](crate::pbt_bench) takes.
+//! Single-worker with a fixed seed, so the whole population trajectory, the
+//! winner and its lineage replay bit-for-bit on a given platform
+//!; the reward path uses `libm`
+//! transcendentals (`log10`/`powf`), so the *headline margins* are asserted with
+//! tolerance, not as exact goldens — the same stance
+//! [`pbt_bench`](crate::pbt_bench) takes.
 
 use crate::pbt_bench::{LR, PbtReport, ScheduleProblem, report_from_study};
 use atune::scheduler::Pb2;

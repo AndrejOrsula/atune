@@ -325,7 +325,7 @@ impl Study {
                 ));
             }
         };
-        // the one new line: the ask-time space with growth applied — a
+        // The ask-time space with growth applied — a
         // no-op returning `space` untouched for every study without an open
         // parameter.
         let space = match self.widened_space(&view, space, operation) {

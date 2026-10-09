@@ -306,8 +306,8 @@ fn directory_snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 // =========================================================================
 
 mod conformance {
-    //! The storage conformance suite, unchanged, against a fresh journal in
-    //! a temp directory. This is the acceptance test for the whole slice: the
+    //! The shared storage conformance suite, unchanged, against a fresh journal in
+    //! a temp directory. This is the acceptance test for the whole backend: the
     //! journal is a [`Storage`], so it must pass every check
     //! [`MemStorage`](crate::storage::MemStorage) passes.
 
@@ -1806,7 +1806,10 @@ fn a_stale_trial_is_failed_over() {
         .unwrap();
 
     // The first sighting starts the local unchanged-observation grace.
-    assert!(storage.fail_over_stale(study, 2_000).unwrap().is_empty());
+    assert_eq!(
+        storage.fail_over_stale(study, 2_000).unwrap(),
+        [] as [FailedOver; 0]
+    );
 
     // Past that local grace: any worker may fail it over.
     let failed = storage.fail_over_stale(study, 5_000).unwrap();
@@ -1819,7 +1822,10 @@ fn a_stale_trial_is_failed_over() {
     assert!(frozen.error.as_deref().unwrap().contains("failed over"));
 
     // Idempotent: a failed trial is finished, so a second sweep finds nothing.
-    assert!(storage.fail_over_stale(study, 9_000).unwrap().is_empty());
+    assert_eq!(
+        storage.fail_over_stale(study, 9_000).unwrap(),
+        [] as [FailedOver; 0]
+    );
 }
 
 #[test]
@@ -1849,7 +1855,10 @@ fn fail_over_can_re_enqueue_the_configuration() {
         ))
         .unwrap();
 
-    assert!(storage.fail_over_stale(study, 8_000).unwrap().is_empty());
+    assert_eq!(
+        storage.fail_over_stale(study, 8_000).unwrap(),
+        [] as [FailedOver; 0]
+    );
     let failed = storage.fail_over_stale(study, 10_000).unwrap();
     assert_eq!(failed.len(), 1);
     let FailedOver { replacement, .. } = failed[0];
@@ -1886,7 +1895,10 @@ fn an_unchanged_claimed_lease_is_failed_after_the_local_grace() {
             0,
         ))
         .unwrap();
-    assert!(storage.fail_over_stale(study, 8_000).unwrap().is_empty());
+    assert_eq!(
+        storage.fail_over_stale(study, 8_000).unwrap(),
+        [] as [FailedOver; 0]
+    );
     let failed = storage.fail_over_stale(study, 10_000).unwrap();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].trial, reservation.trial_id());
@@ -2194,8 +2206,8 @@ fn two_handles_race_a_fail_over_and_one_wins() {
         ))
         .unwrap();
 
-    assert!(a.fail_over_stale(study, 0).unwrap().is_empty());
-    assert!(b.fail_over_stale(study, 0).unwrap().is_empty());
+    assert_eq!(a.fail_over_stale(study, 0).unwrap(), [] as [FailedOver; 0]);
+    assert_eq!(b.fail_over_stale(study, 0).unwrap(), [] as [FailedOver; 0]);
 
     let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();

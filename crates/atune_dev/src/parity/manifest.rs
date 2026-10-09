@@ -1,9 +1,9 @@
 //! `examples/parity.toml` — the single source of what must agree.
 //!
-//! Every rule in the grammar
-//! is a rejection here, because the manifest's job is to make **silent exclusion
-//! impossible**: an example that is in neither a `pair` nor an `unpaired`
-//! entry is a parse error, so adding an example forces a decision about it.
+//! Every rule of the grammar is a rejection here, because the manifest's job is
+//! to make **silent exclusion impossible**: an example that is in
+//! neither a `pair` nor an `unpaired` entry is a parse error, so adding an
+//! example forces a decision about it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// [`Error::Manifest`] for every violation of the manifest grammar, and [`Error::Io`] if the
+    /// [`Error::Manifest`] for every violation of the grammar, and [`Error::Io`] if the
     /// file cannot be read. The validation is deliberately total: a manifest that
     /// parses but does not describe the examples on disk is worse than no
     /// manifest, because it reads as coverage.
@@ -156,9 +156,9 @@ impl Manifest {
                     return Err(Error::manifest(
                         MANIFEST,
                         format!(
-                            "pair `{name}` is `params-only` and needs a `reason`; it is rendered \
-                             on the example's page, because a weakened gate that does not say \
-                             why reads as a strong one"
+                            "pair `{name}` is `params-only` and needs a `reason` recorded in the \
+                             manifest, because a weakened gate that does not say why reads as \
+                             a strong one"
                         ),
                     ));
                 }
@@ -231,7 +231,8 @@ impl Manifest {
             return Err(Error::manifest(
                 MANIFEST,
                 format!(
-                    "unpaired `{file}` needs a `reason`; entries must not be excluded silently."
+                    "unpaired `{file}` needs a `reason`; silent exclusion is forbidden (a gate \
+                     that cannot go red is a gate nobody reads)"
                 ),
             ));
         }
@@ -280,14 +281,14 @@ fn string_value(item: &toml_edit::Item, key: &str, context: &str) -> Result<Stri
 
 /// Fails when a paired Rust arm computes with a fused multiply-add.
 ///
-/// Parity rule 1: a parity objective must be arithmetically identical in both arms,
-/// and `f64::mul_add` has no counterpart before Python 3.13. **This check exists
-/// because the gate itself cannot catch it.** Measured: restoring
-/// `x.mul_add(x, -10.0 * cos(τx))` in the rastrigin arm leaves the comparison
-/// green, because at *these* parameters the fused and unfused spellings agree to
+/// Rule 1 of `examples/parity.toml`: a parity objective must be arithmetically
+/// identical in both arms, and `f64::mul_add` has no counterpart before Python
+/// 3.13. **This check exists because the gate itself cannot catch it.**
+/// Measured when it was added: restoring `x.mul_add(x, -10.0 * cos(τx))` in the
+/// rastrigin arm leaves the comparison green, because at *these* parameters the fused and unfused spellings agree to
 /// the bit. That agreement is a property of the inputs, not of the expression — so
 /// without this check the rule would be advice in a document, and the next parity
-/// example could adopt the fused spelling and pass here while being wrong
+/// example could adopt the fused spelling and pass here while being wrong.
 ///
 /// Comment lines are skipped, so the examples can — and do — explain *why* the
 /// fused form is avoided.
@@ -307,7 +308,7 @@ fn forbid_fused_multiply_add(root: &Path, pair: &Pair) -> Result<()> {
                  objective must be spelled identically in both arms, and Python before 3.13 has \
                  no `math.fma` — write `x * x + c` rather than `x.mul_add(x, c)`. The comparison \
                  cannot catch this for you: at some inputs the two spellings agree bit-for-bit, \
-                 which is coincidence, not equivalence.",
+                 which is luck rather than equivalence (rule 1 in `examples/parity.toml`).",
                 number + 1,
                 name = pair.name,
             ),
@@ -352,10 +353,10 @@ pub fn rust_sources(root: &Path) -> Result<Vec<String>> {
 /// **Recursive, which the listing it replaced was not.** `read_dir` on the top level
 /// alone meant a `.rs` or `.py` one directory down was in no `pair`, in no
 /// `unpaired`, and invisible to the rule that makes silent exclusion impossible —
-/// so the one way to add an unexamined example was to put it in a subdirectory
-/// of `examples/`. It is now claimed by its path, `sub/example.rs`, which a `pair` can
-/// name and which cargo cannot run without an explicit `[[example]] path`: either
-/// way the decision is forced rather than skipped.
+/// so the one way to add an unexamined example was to put it in a subdirectory.
+/// It is now claimed by its path, `sub/example.rs`, which a `pair` can name and
+/// which cargo cannot run without an explicit `[[example]] path`: either way the
+/// decision is forced rather than skipped.
 fn sources(
     path: &Path,
     origin: &str,
@@ -389,7 +390,7 @@ fn sources(
 
 /// Fails when a file on disk appears in no entry.
 ///
-/// This is the last rejection rule, and the reason the manifest is worth
+/// This is the grammar's last rejection rule, and the reason the manifest is worth
 /// having: adding an example forces a decision about whether it is paired.
 fn unclaimed(
     root: &Path,
@@ -465,9 +466,9 @@ mod tests {
 
     #[test]
     fn the_tree_gives_both_gates_something_to_do() {
-        // Both gates used to report "0 …" at exit 0 when they found nothing,
-        // which reads in a CI log exactly like the gate having held.
-        // Both refuse the empty case now; this is the measurement that
+        // `run-examples` and `check-parity` both used to report "0 …" at exit 0
+        // when they found nothing, which reads in a CI log exactly like the gate
+        // having held. Both refuse the empty case now; this is the measurement that
         // the case is not the one the repository is in.
         let root = repo_root();
         assert!(

@@ -3,13 +3,9 @@
 Real messages sent **by kurobako to `atune-solver`**, byte-verbatim, captured on
 **2026-07-25** from **kurobako 0.2.10** (`kurobako_problems=0.1.14`) on Linux.
 
-They exist because — *a doc about another
-repository decays silently*. Nothing in this repository keeps the `kurobako`
-module's description of kurobako's wire format true; CI has no kurobako binary,
-and the adapter went its whole life without meeting one. These files are the
-protocol as it actually arrived, pinned so a future change to the mirror types
-has to face the real bytes. `tests/kurobako_wire.rs` replays them through the
-real binary.
+The ordinary test gate has no kurobako binary, so these files preserve the
+protocol bytes the adapter actually receives. `tests/kurobako_wire.rs` replays
+them through the real binary to check the mirror types against that traffic.
 
 | File | Problem | What it pins |
 |---|---|---|
@@ -76,12 +72,14 @@ points *this solver* suggested — follows from that seed.
 ## Not captured here
 
 Three of the translation table's five rows are above. The two that are not —
-plus two whole capability classes outside the table — and why none could be:
+plus two whole capability classes outside the table — and why none could be
+captured from a built-in problem:
 
 - **`CATEGORICAL`.** No kurobako *built-in* problem has a categorical domain
-  without a multi-gigabyte dataset download (`nasbench`, `hpobench`), so the
-  categorical row of the translation table is covered by the in-tree protocol
-  tests only.
+  without a multi-gigabyte dataset download (`nasbench`, `hpobench`). The row
+  passed one bounded live check through a temporary external problem on
+  2026-09-19 (see the `kurobako` module docs); the in-tree protocol tests hold
+  it otherwise.
 
 - **`DISCRETE` + `LOG_UNIFORM`.** No built-in *emits* this pair. The obvious
   candidate is the `ln` wrapper that produced `ln.jsonl`, but it only converts
@@ -95,8 +93,8 @@ plus two whole capability classes outside the table — and why none could be:
   still transmits `DISCRETE` + `UNIFORM` (checked against kurobako 0.2.10 on
   2026-07-25). The adapter implements the row because the wire format allows it
   — `Range::Discrete` and `LOG_UNIFORM` are independent fields, so a third-party
-  problem can pair them — but it is covered by the in-tree tests only, exactly
-  like `CATEGORICAL`.
+  problem can pair them — and, like `CATEGORICAL`, it passed the 2026-09-19
+  bounded live check but has no fixture.
 
 - **Multi-objective.** kurobako refuses to start the study, which is the point:
   `Error: Incapable (cause; assertion failed: incapables=[MultiObjective])` on

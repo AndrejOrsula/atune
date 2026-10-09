@@ -336,7 +336,7 @@ mod tests {
         let picked = sample_distinct(&mut rng, 2, 3);
         assert_eq!(picked.len(), 2);
         assert_ne!(picked[0], picked[1]);
-        assert!(sample_distinct(&mut rng, 0, 3).is_empty());
+        assert_eq!(sample_distinct(&mut rng, 0, 3), [] as [usize; 0]);
     }
 
     #[test]

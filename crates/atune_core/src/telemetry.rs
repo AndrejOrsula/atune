@@ -74,12 +74,8 @@ impl ActiveTrialLeaseGauge {
                 .transition
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous = self
-                .count
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                    count.checked_add(1)
-                })
-                .unwrap_or(u64::MAX);
+            let previous =
+                update_count(&self.count, |count| count.checked_add(1)).unwrap_or(u64::MAX);
             let active = previous.saturating_add(1);
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 record(
@@ -114,12 +110,8 @@ impl ActiveTrialLeaseGauge {
         if !registered.swap(false, Ordering::SeqCst) {
             return self.count.load(Ordering::SeqCst);
         }
-        let previous = self
-            .count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                Some(count.saturating_sub(1))
-            })
-            .unwrap_or(u64::MAX);
+        let previous =
+            update_count(&self.count, |count| Some(count.saturating_sub(1))).unwrap_or(u64::MAX);
         let active = previous.saturating_sub(1);
         let _ = catch_unwind(AssertUnwindSafe(|| {
             record(
@@ -138,6 +130,22 @@ impl ActiveTrialLeaseGauge {
     pub(crate) fn current(&self) -> u64 {
         self.count.load(Ordering::SeqCst)
     }
+}
+
+/// Applies `next` to `count` with `SeqCst` compare-exchange retries and returns
+/// the previous value, or `None` (leaving `count` unchanged) when `next` refuses.
+///
+/// This is `AtomicU64::fetch_update`'s contract, spelled out because that
+/// method is deprecated in favour of `try_update`, which the 1.92 MSRV lacks.
+fn update_count(count: &AtomicU64, mut next: impl FnMut(u64) -> Option<u64>) -> Option<u64> {
+    let mut current = count.load(Ordering::SeqCst);
+    while let Some(value) = next(current) {
+        match count.compare_exchange_weak(current, value, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(previous) => return Some(previous),
+            Err(actual) => current = actual,
+        }
+    }
+    None
 }
 
 static ACTIVE_TRIAL_LEASES: ActiveTrialLeaseGauge = ActiveTrialLeaseGauge::new();

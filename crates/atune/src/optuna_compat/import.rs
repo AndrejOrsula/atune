@@ -68,7 +68,7 @@
 //!   `Storage` writer (they are reserved on [`FrozenTrial`](atune_core::trial::FrozenTrial))
 //!   and are dropped, as is the multi-seed replicate fan
 //!   (`atune:tune_replicates` / `atune:test_replicates`), which is a per-trial
-//!   state-blob side channel out of scope for this slice. Constraint vectors
+//!   state-blob side channel out of scope for this import. Constraint vectors
 //!   (`atune:constraints`) are restored as typed constraint state.
 //! - **User attrs** round-trip as portable JSON at study and trial scope.
 //!   `atune:` is reserved for bridge-generated provenance; known keys are

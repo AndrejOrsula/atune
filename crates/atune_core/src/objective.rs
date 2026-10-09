@@ -1,12 +1,9 @@
 //! The objective seam: the user's code, and the handle it talks to.
 //!
-//! # Status
-//!
-//! Complete. [`TrialCtx`]'s signatures were frozen in so that samplers,
-//! schedulers and storage could be written against them; slice filled the
-//! bodies against the study loop. The plumbing a context needs lives in
-//! [`study::runtime`](crate::study) and is deliberately not public, so it can
-//! keep growing without touching the methods an objective calls.
+//! [`TrialCtx`]'s method signatures are the frozen contract samplers,
+//! schedulers and storage are written against. The plumbing a context needs
+//! lives in [`study::runtime`](crate::study) and is deliberately not public, so
+//! it can keep growing without touching the methods an objective calls.
 
 use crate::attrs::validate_user_attr_key;
 use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
@@ -140,9 +137,9 @@ where
     }
 }
 
-/// Who supplied the range a suggest resolves under — the refusal's
-/// discriminant. Three spellings, one rule each: a
-/// caller-owned range is refused on a policy-open parameter; a study-owned
+/// Who supplied the range a suggest resolves under — the closed-suggest
+/// refusal's discriminant. Three spellings, one rule each: a caller-owned
+/// range is refused on a policy-open parameter; a study-owned
 /// range *is* the policy's live answer and cannot contradict it.
 #[derive(Clone, Copy)]
 enum RangeOwner {
@@ -219,7 +216,7 @@ impl<'a> TrialCtx<'a> {
     /// Builds a context.
     ///
     /// **Crate-internal on purpose.** The study loop constructs contexts; user
-    /// code receives one. Keeping it unexported is what let slice grow
+    /// code receives one. Keeping it unexported is what lets the loop grow
     /// the parameter list (storage, sampler, scheduler and clock handles all
     /// arrive through [`TrialRuntime`]) without a breaking change — the frozen
     /// public contract is the *methods* below, which is what objectives
@@ -974,7 +971,7 @@ impl<'a> TrialCtx<'a> {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`]/[`Error::Unsupported`] if `open` fails its own
-    /// declaration-time validation, or its seed is not a
+    /// declaration-time validation ([`Open::validate`]), or its seed is not a
     /// float distribution;
     /// [`Error::Incompatible`] if `name` was already declared with a
     /// different policy, naming both;
@@ -1019,7 +1016,7 @@ impl<'a> TrialCtx<'a> {
         value.as_i64().ok_or_else(|| wrong_kind(name, "int", value))
     }
 
-    /// the resolution for an open parameter, shared by both typed
+    /// The live-range resolution for an open parameter, shared by both typed
     /// spellings.
     fn suggest_open(&mut self, name: &str, open: Open) -> Result<ParamValue> {
         if self.run.pruned {
@@ -1027,7 +1024,7 @@ impl<'a> TrialCtx<'a> {
         }
         // Replay first, exactly as every suggest does: a name resolved this
         // trial keeps its value, and a settled record answers from itself
-        // with no registration attempted against the immutable trial
+        // with no registration attempted against the immutable trial.
         if let Some(&value) = self.run.resolved.get(name) {
             return Ok(value);
         }
@@ -1059,15 +1056,15 @@ impl<'a> TrialCtx<'a> {
             }
         } else {
             // First use: this call IS the declaration. Write-once per
-            // the independent slots — two workers racing the same name
-            // with the same seed write the same bytes.
+            // independent per-parameter slot — two workers racing the same
+            // name with the same seed write the same bytes.
             space_policy::write(self.run.storage, self.run.study, name, &open)?;
         }
 
         // The live range: the ask-time space where it carries the name
         // (under active growth that is the widened range), else the seed —
-        // the two branches, and the trial-0 bootstrap. Computed
-        // before the memo consumes the policy.
+        // which is also the trial-0 bootstrap. Computed before the memo
+        // consumes the policy.
         let dist = self
             .run
             .space
@@ -1105,8 +1102,8 @@ impl<'a> TrialCtx<'a> {
         self.suggest_inner(name, dist, RangeOwner::Caller)
     }
 
-    /// [`suggest`](TrialCtx::suggest, with the refusal keyed on who
-    /// owns the range. The refusal fires only for [`RangeOwner::Caller`]: a
+    /// [`suggest`](TrialCtx::suggest), with the closed-suggest refusal keyed on
+    /// who owns the range. The refusal fires only for [`RangeOwner::Caller`]: a
     /// caller-supplied range on a policy-open parameter is the contradiction
     /// the error names, while [`suggest_declared`](TrialCtx::suggest_declared)
     /// and [`suggest_open_f64`](TrialCtx::suggest_open_f64)/`_int` resolve the
@@ -1136,7 +1133,7 @@ impl<'a> TrialCtx<'a> {
             }
         }
 
-        // a closed suggest on an open parameter is refused, and the
+        // A closed suggest on an open parameter is refused, and the
         // error names the fix. Live asks only — a settled replay answers from
         // the trial's own record and never consults the registry —
         // and only for a caller-owned range: `suggest_declared` and
@@ -1268,10 +1265,10 @@ impl<'a> TrialCtx<'a> {
     /// ([`Decision::Fork`] is PBT's
     /// exploit-and-explore, which spawns a *sibling*): it is recorded on the
     /// context and the study loop materializes a child trial from it once this
-    /// trial ends. No built-in scheduler produces either
-    /// ([`NopScheduler`](crate::scheduler::NopScheduler) and the pruners
-    /// answer only `Continue`/`Prune`), so both fire only for a population
-    /// scheduler.
+    /// trial ends. [`NopScheduler`](crate::scheduler::NopScheduler) and the
+    /// pruners answer only `Continue`/`Prune`, so both fire only for a
+    /// population scheduler ([`Pbt`](crate::scheduler::Pbt) forks,
+    /// [`FreezeThaw`](crate::scheduler::FreezeThaw) pauses).
     ///
     /// A scheduler that **fails** is treated as "no decision" and the trial
     /// continues, exactly as
@@ -1365,7 +1362,8 @@ impl<'a> TrialCtx<'a> {
 ///
 /// Unreachable through the public API — storage's compatibility gate refuses a
 /// distribution-kind change for a name — but the helpers convert rather than
-/// assume, because unchecked casts are avoided on library paths.
+/// assume: a library path returns `Result` and never relies on an unchecked
+/// cast.
 fn wrong_kind(name: &str, expected: &str, value: ParamValue) -> Error {
     Error::OutOfRange {
         param: name.to_owned(),
@@ -1612,7 +1610,7 @@ mod tests {
         );
     }
 
-    /// A live ask must not treat "fixed" as license to
+    /// The other half: a **live** ask must not treat "fixed" as license to
     /// skip needing a declared distribution. `suggest_declared`'s contract is
     /// resolving from the study's declared space; a live ask's space missing
     /// `name` is not the deliberate absence a replay's is, so this must refuse

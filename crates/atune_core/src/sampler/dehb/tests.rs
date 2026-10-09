@@ -3,8 +3,9 @@
 //! The DE *operators* are tested on hand-computed vectors in [`super::de`]; what
 //! is tested here is the sampler around them — the schedule, the per-fidelity
 //! population flow, the validity of every generated configuration, the state
-//! round-trip through the seam, single-worker determinism, and the
+//! round-trip through the sampler-state seam, single-worker determinism, and the
 //! degenerate cases.
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -488,7 +489,7 @@ fn a_higher_budget_population_is_grown_from_the_one_below() {
             .map(|(_, v)| v.clone())
             .collect()
     };
-    assert!(!bottom.is_empty());
+    assert_ne!(bottom, [] as [Vec<f64>; 0]);
 
     // The next jobs step up to fidelity 1 (value 3) — the promotion rung.
     let promoted_vectors: Vec<Vec<f64>> = (9..12_u64)
@@ -942,7 +943,7 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
         "a matched-ladder resume continues with the identical next configuration"
     );
 
-    // Belt and braces: even a state whose *shape* does not fit
+    // Belt and braces (the no-panic rule): even a state whose *shape* does not fit
     // the schedule — which `restore_state` no longer lets anyone build, so this
     // stands in for a future format drift — makes the ask path return an error
     // rather than index out of bounds.
@@ -1245,10 +1246,10 @@ fn dehb_runs_through_the_loop_and_is_deterministic_single_worker() {
     );
 }
 
-/// The reopen oracle (the stateful-sampler test, applied to a real
+/// The reopen oracle (the study loop's stateful-sampler test, applied to a real
 /// stateful sampler): a study torn down half-way and resumed through storage —
 /// with a **fresh** `Dehb` instance, so the state can only travel through the
-/// state seam — reproduces exactly what a never-closed study would have sampled.
+/// sampler-state seam — reproduces exactly what a never-closed study would have sampled.
 #[test]
 fn a_reopened_dehb_study_continues_identically() {
     const HALF: usize = 12;

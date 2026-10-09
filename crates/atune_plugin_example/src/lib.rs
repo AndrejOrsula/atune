@@ -3,10 +3,15 @@
 //!
 //! # Why this crate exists
 //!
-//! This out-of-tree sampler example compiles against the frozen traits.
-//! Unlike `examples/rust/custom_sampler.rs`, a workspace example binary
-//! compiled with the facade's features, it exercises a plugin author's
-//! separate-dependency setup. The workspace gate compiles it on each run.
+//! A release criterion asks that "the guide's example plugin crate compiles
+//! against the frozen traits". Nothing in the repository provisioned such a
+//! crate: `examples/rust/custom_sampler.rs` is a workspace *example binary*,
+//! compiled as part of `atune` with the facade and all its features in scope,
+//! which is not the situation a plugin author is in. An earlier audit tested
+//! the criterion by writing a crate outside the repository — it compiled, its
+//! property test passed, and then it was gone, leaving nothing that keeps the
+//! criterion met. This crate is that check, made standing: the workspace gate
+//! compiles it on every run.
 //!
 //! It is deliberately *not* a copy of `custom_sampler.rs`. A second copy of the
 //! same sampler would prove only that the same code still compiles; a different

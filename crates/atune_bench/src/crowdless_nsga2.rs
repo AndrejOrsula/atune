@@ -56,10 +56,11 @@
 //!
 //! Identical to the real sampler's: every draw comes from a `ChaCha8Rng` keyed on
 //! the trial's `sampler_seed`, never ambient entropy, so a single-worker run with
-//! a fixed study seed is fully reproducible.
-//! Like every population-based sampler it is history-dependent, so it
-//! does not get trial-number determinism under parallelism — and, being a bench fixture, it
-//! never persists state at all ([`state`](Sampler::state) returns `None`).
+//! a fixed study seed is fully reproducible
+//! under the determinism contract. Like every population-based sampler it
+//! is history-dependent, so it does not get trial-number-indexed determinism
+//! under parallelism — and, being a bench fixture, it never persists state at all
+//! ([`state`](Sampler::state) returns `None`).
 //!
 //! [`Nsga2`]: atune_core::sampler::Nsga2
 //! [`fast_non_dominated_sort`]: atune_core::pareto::fast_non_dominated_sort
@@ -133,7 +134,7 @@ impl CrowdlessNsga2 {
     }
 
     /// Locks the interior state, mapping a poisoned lock to a sampler error
-    /// rather than panicking.
+    /// rather than panicking (library paths return `Result`).
     fn lock_state(&self) -> Result<MutexGuard<'_, Population>> {
         self.state
             .lock()
@@ -237,9 +238,9 @@ impl Sampler for CrowdlessNsga2 {
         let Some(space) = study.space() else {
             return Ok(());
         };
-        // The interaction lesson: the loop
-        // samples for every trial and then lets a template's fixed values win, so
-        // a cached proposal must be checked against what was actually evaluated.
+        // A seam interaction: the loop samples for every trial and then lets a
+        // template's fixed values win, so a cached proposal must be checked
+        // against what was actually evaluated.
         if !evaluated_the_bred_config(space, &trial.params, &genes) {
             return Ok(());
         }

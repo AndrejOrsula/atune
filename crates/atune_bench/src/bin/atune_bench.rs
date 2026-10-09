@@ -13,9 +13,9 @@
 //! ```
 //!
 //! A second section prints the **multi-fidelity** curve: DEHB against
-//! full-fidelity baselines on the *resource-unit* axis, because a multi-fidelity
-//! sampler compared at a matched trial count is being handed `max/min` times the
-//! compute (`atune_bench::dehb_bench`).
+//! full-fidelity baselines on the *resource-unit* axis, because a
+//! multi-fidelity sampler compared at a matched trial count is being handed
+//! `max/min` times the compute (`atune_bench::dehb_bench`).
 //!
 //! With `ATUNE_BENCH_JSON=<path>` set, the same numbers are additionally
 //! written as a JSON artifact — final gaps per (problem, sampler) and the

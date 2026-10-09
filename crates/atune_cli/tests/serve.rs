@@ -16,7 +16,7 @@
 //!   `:memory:` study through the server; numbering stays contiguous across the
 //!   two connections and every trial is visible to a third reader;
 //! - **cold start**: N clients race one study on a not-yet-created `.atj` file
-//!  the server creates lazily (the lesson at the serve layer);
+//!   the server creates lazily (the `SQLite` fresh-file creation race, at the serve layer);
 //! - **version handshake**: a client announcing the wrong wire version is
 //!   cleanly refused;
 //! - **hostile frame**: a malformed request line gets a clean error response and

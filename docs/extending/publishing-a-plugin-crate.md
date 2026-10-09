@@ -12,13 +12,10 @@ depend on, what its manifest should declare, and what a user does to reach it.
     a path or a git revision. [Install](../tutorial/install.md) says which routes
     work today.
 
-The repository does test the package boundary before publication. Its
-dispatch-only staging workflow copies the checked-in `atune_plugin_example`
-source unchanged into an isolated workspace, resolves only an extracted
-`atune_core` crate archive with default features off, and runs the plugin's build
-and tests. The retained evidence identifies exactly what passed: commit plus
-source-tree hash, the complete consumer lockfile, archive hashes, and the resolved
-feature set. This proves the staged bytes; it is not a crates.io receipt.
+The release-staging rehearsal builds `atune_plugin_example` against an extracted
+`atune_core` archive alone, with default features off. Its evidence records the commit and source-tree hash, the consumer
+lockfile, archive hashes, and the resolved feature set: proof of the staged
+bytes, not a crates.io receipt.
 
 ## Depend on the traits, not on the world
 
@@ -31,7 +28,7 @@ There are two crates you could point at, and the choice is not a matter of taste
 
 The reason the first row is the default is the same reason `cmaes`, `gp`, `carbs`
 and `sqlite` are facade features rather than core modules: **`atune_core` is
-`wasm32`-clean and a gate proves it in every feature combination.** A plugin that
+`wasm32`-clean, and a CI gate checks it with default features off.** A plugin that
 depends only on the core inherits that property; one that depends on the facade
 hands the decision to whatever the facade's features pull in.
 
@@ -62,7 +59,7 @@ Beyond the usual name, description and license:
   simply does not show the thing you gated.
 - **A version bound you can defend.** The traits are the contract, and the shape
   of that contract is that new capability arrives as a **defaulted** method — the
-  sampler trait carries four of them and the scheduler trait six, and most
+  sampler trait carries four of them and the scheduler trait eight, and most
   built-ins inherit those defaults untouched. Adding a defaulted method does not
   break an implementer; adding a required one does.
   [Versioning and stability](../project/versioning-and-stability.md) is where the
@@ -85,8 +82,10 @@ own:
 
 ## How a user reaches your crate
 
-`cargo add` your crate, then one line at the study builder — the same line a
-built-in occupies, because the builder takes an `Arc<dyn Sampler>`,
+Once both your crate and its atune dependency are published, add it to an
+application with `cargo add`; before then, use a path or git dependency as
+[Install](../tutorial/install.md) explains. Pass it at the study builder — the
+same line a built-in occupies, because the builder takes an `Arc<dyn Sampler>`,
 `Arc<dyn Scheduler>` or `Arc<dyn Storage>` and does not care where the
 implementation came from. There is no registry to enrol in, no plugin directory to
 drop a file into, and no dynamic loading anywhere in the system.
@@ -99,25 +98,18 @@ extension mechanism, and today that price is visible in two places:
 - **Python takes handles, not implementations.** `atune.samplers` factories return
   opaque objects wrapping an `Arc<dyn Sampler>` built in Rust, so a Python user
   cannot select your sampler.
-- **The CLI takes storage spec strings.** `:memory:`, `*.atj`, `*.db`/`*.sqlite`
-  and `atune://host:port` are matched by a closed function, so a third-party
+- **The CLI takes storage spec strings.** `:memory:`, `*.atj`,
+  `*.db`/`*.sqlite`/`*.sqlite3` and `atune://host:port` are matched by a closed function, so a third-party
   backend is not nameable from `--study` either.
 
 Know that before promising a Python or CLI audience. Everything a Rust user does
 with `Tpe`, they can do with yours.
 
-## The registry page
+## Listing your crate
 
-A listing is planned rather than open: an index of third-party crates, in the shape
-of [OptunaHub](https://hub.optuna.org/) — a page that *points at* packages rather
-than a repository that absorbs them. When it opens, a listing will want roughly
-what such an index always wants: a human-readable title, a one-sentence
-description, what kind of extension it is, the licence, and where the crate lives.
-
-Nothing about your crate needs to wait for it. A published crate against the
-frozen traits already works, and a link in your README to
-[Write a sampler](sampler.md) tells your users everything they need about the seam
-you implemented.
+There is no index of third-party crates; a link in your README to
+[Write a sampler](sampler.md) tells your users everything they need about the
+seam you implemented.
 
 ## Where to go next
 

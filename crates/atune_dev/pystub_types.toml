@@ -1,11 +1,11 @@
 # The type annotations pyo3 cannot supply, for the generated stubs under
 # `crates/atune_py/python/atune/`.
 #
-# the *live* `atune` module for the symbol set, the parameter names and defaults
-# (pyo3's derived `__text_signature__`) and the docstrings (pyo3's `__doc__`,
-# from the `///` comments). It cannot read types — the Rust signature says
-# `Option<u64>`, and only a human knows that is `int | None` rather than, say, a
-# seed newtype. That is what this file is.
+# the `pystub` generator reads the *live* `atune` module for the symbol
+# set, the parameter names and defaults (pyo3's derived `__text_signature__`)
+# and the docstrings (pyo3's `__doc__`, from the `///` comments). It cannot read
+# types — the Rust signature says `Option<u64>`, and only a human knows that is
+# `int | None` rather than, say, a seed newtype. That is what this file is.
 #
 # **Fail-closed, both ways.** A binding with no entry here fails
 # `cargo dev generate-all` with a message naming the symbol and this file; it is
@@ -343,12 +343,12 @@ returns = "float | None"
 # ---------------------------------------------------------------------------
 # atune.samplers
 #
-# Rendered into `samplers.pyi` and checked on every run. `Random`'s
-# and `Tpe`'s `seed` keeps its `int | None` annotation because the keyword is
-# still *in* the signature — but passing it raises because determinism is
-# the *study* seed, and a keyword that was accepted and ignored made
-# every `TPESampler(seed=7)` line quietly mean something else. The docstrings
-# pyo3 lifts from the `///` comments say so.
+# Rendered into `samplers.pyi` and checked on every run. `Random`'s and `Tpe`'s
+# `seed` keeps its `int | None` annotation because the keyword is still *in* the
+# signature — but passing it raises: determinism is the *study* seed,
+# and a keyword that was accepted and ignored made every `TPESampler(seed=7)`
+# line quietly mean something else. The docstrings pyo3 lifts from the `///`
+# comments say so.
 # ---------------------------------------------------------------------------
 
 [symbols."atune.samplers.CmaEs"]

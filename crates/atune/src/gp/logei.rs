@@ -259,7 +259,7 @@ mod tests {
         close(lei, -500_014.734_452_091_16, 1e-9, "log_ei(-1000)");
     }
 
-    /// The classic errors each redden the golden — the discipline.
+    /// The classic errors each redden the golden — the exact-golden discipline.
     #[test]
     fn injected_errors_break_the_golden() {
         // Correct: maximizing, μ=1, best=0, σ=1 → u=+1 → log_ei = ln(1)+log_h(1).

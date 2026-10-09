@@ -48,10 +48,10 @@ both values with their bit patterns. Work through these in order:
    it.
 
 **What you may not do.** Do not add a tolerance to make a comparison pass. Do not
-delete a pair to make the gate quiet: every example under `examples/` must appear
+delete a pair to make the gate quiet: every Rust and Python example under
+`examples/` must appear
 in `examples/parity.toml`, either as a `[[pair]]` or as an `[[unpaired]]` entry
 **with a reason**, and a file in neither is a parse error. If an objective
 genuinely cannot be spelled identically in both languages, the pair downgrades to
 `compare = "params-only"` — parameters and trial number still bit-equal, the value
-to a declared tolerance — and that mode requires a reason too, which is rendered
-on the example's own page.
+to a declared tolerance — and that mode requires a recorded reason too.

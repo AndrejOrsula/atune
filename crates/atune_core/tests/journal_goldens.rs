@@ -2,7 +2,7 @@
 // whole file compiles away; keep the empty crate documentation-clean.
 #![allow(missing_docs)]
 #![cfg(feature = "system")]
-//! Journal byte goldens for a representative full study.
+//! Byte-level goldens for a full study.
 //!
 //! Fixed public Storage/lifecycle operations with a [`ManualClock`] produce a
 //! **byte-identical** journal every time. Background runtime renewal is not
@@ -510,12 +510,12 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
     assert!(deltas.iter().all(|delta| delta.trial.user_attrs.is_empty()));
 }
 
-/// The policy-bearing golden: a study whose
-/// growth policy writes one `atune.space_policy.*` blob per open parameter,
-/// pinned byte for byte in its own fixture so the blob's on-disk encoding —
-/// kind, version, and `Open`'s serde shape — cannot drift silently. A study
-/// with no open parameter writes no blob at all, which is why the ordinary
-/// v5 golden above is unchanged and needs no serde guard.
+/// The policy-bearing golden: a study whose growth policy writes one
+/// `atune.space_policy.*` blob per open parameter, pinned byte for byte in its
+/// own fixture so the blob's on-disk encoding — kind, version, and `Open`'s
+/// serde shape — cannot drift silently. A study with no open parameter writes
+/// no blob at all, which is why the ordinary v5 golden above is unchanged and
+/// needs no serde guard.
 fn policy_golden_path() -> PathBuf {
     goldens_dir().join("journal_policy_v5.jsonl")
 }
@@ -670,7 +670,7 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
 }
 
 /// The policy golden replays: a fresh handle on the same journal reads both
-/// slots back equal to what was declared — the on-demand read, across a
+/// slots back equal to what was declared — the on-demand policy read, across a
 /// process boundary in miniature.
 #[test]
 fn the_policy_golden_journal_replays_its_policy() {

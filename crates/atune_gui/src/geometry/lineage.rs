@@ -184,7 +184,7 @@ mod tests {
         view.upsert(trial(1, None, 2.0));
         let tree = lineage_tree(&fork_lineage(&view));
         assert_eq!(tree.max_depth, 0);
-        assert!(tree.edges.is_empty());
+        assert_eq!(tree.edges, [] as [(usize, usize); 0]);
         assert!(tree.nodes.iter().all(|n| n.pos.y == 0.5));
     }
 

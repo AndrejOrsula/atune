@@ -201,7 +201,7 @@ mod tests {
             pc.axes.len() >= 3,
             "several hyperparameters plus the objective"
         );
-        assert!(!pc.lines.is_empty());
+        assert_ne!(pc.lines, [] as [crate::geometry::parallel::ParallelLine; 0]);
     }
 
     #[test]

@@ -82,9 +82,9 @@ serde_json = { workspace = true }
 # The feature matrix documents each feature with the comment block above it in
 # `Cargo.toml`, and a serde-shaped `toml` parse DISCARDS comments — they are not
 # data. `toml_edit` keeps them as key decoration, which is the only way to read
-# the descriptions that already exist in the manifests. Already in the lockfile
-
-# neither a new licence nor a new build to `cargo deny`.
+# the descriptions that already exist in the manifests. It is already a direct
+# dependency here (0.25.13), MIT OR Apache-2.0, so it adds neither a new licence
+# nor a new build to `cargo deny`.
 toml_edit = "0.25"
 
 [lints]

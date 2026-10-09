@@ -4,10 +4,10 @@
 //! proves it speaks the one kurobako 0.2.10 actually spoke: the fixtures in
 //! `tests/fixtures/kurobako-0.2.10/` are the exact bytes kurobako sent during a
 //! live benchmark run on 2026-07-25 (that directory's `README.md` records the
-//! version, the recipes and the invariants). That record is
-//! the reason they exist — a description of *another repository's* behaviour
-//! decays silently, and CI has no kurobako binary to contradict it, so the wire
-//! format is pinned as data instead of prose.
+//! version, the recipes and the invariants). They exist because a description
+//! of *another repository's* behaviour decays silently, and CI has no kurobako
+//! binary to contradict it, so the wire format is pinned as data instead of
+//! prose.
 //!
 //! The three claims the live run established, and where each is asserted here:
 //!
@@ -136,8 +136,9 @@ fn create_cast(range_and_distribution: &str) -> String {
 
 /// The `random_seed` kurobako 0.2.10 transmitted in every captured session
 /// (study `--seed 3`). Reused by the synthetic sessions so nothing in this file
-/// invents a seed — atune forbids seeding from ambient entropy, and using the real
-/// one keeps the synthetic cases on the same footing as the captured ones.
+/// invents a seed — every seed derives from the study seed, never ambient entropy
+/// and using the real one keeps the
+/// synthetic cases on the same footing as the captured ones.
 const CAPTURED_SEED: u64 = 15_502_951_449_190_938_183;
 
 /// A synthetic session over one variable: the create cast, then `count`
@@ -282,10 +283,10 @@ fn continuous_box(dim: usize) -> String {
 /// The **shifted** sphere `Σ (xᵢ − cᵢ)²`, with the same alternating
 /// `+1.234 / −2.345` offsets [`atune_bench::Problem::shifted_sphere`] uses.
 ///
-/// Shifted, never centered: records that a
-/// centered bowl on `[-5, 5]` puts its optimum exactly on a Sobol warmup node,
-/// so *every* QMC-warmed sampler hits the optimum before any model fits and a
-/// "beats random" claim measures the warmup instead of the sampler.
+/// Shifted, never centered: a centered bowl on
+/// `[-5, 5]` puts its optimum exactly on a Sobol warmup node, so *every*
+/// QMC-warmed sampler hits the optimum before any model fits and a "beats
+/// random" claim measures the warmup instead of the sampler.
 fn shifted_sphere(point: &[f64]) -> f64 {
     point
         .iter()
@@ -350,8 +351,8 @@ fn a_stateful_sampler_actually_learns_from_what_it_is_told() {
     /// Twenty CMA-ES generations on a 2-D bowl (its default population there is
     /// six), and a budget a real benchmark would use.
     const ROUNDS: u64 = 120;
-    /// Measured 3199×; asserted a factor of 32 lower (: a threshold sitting
-    /// on the population value is a latent failure).
+    /// Measured 3199×; asserted a factor of 32 lower (a threshold sitting on the
+    /// population value is a latent failure).
     const MARGIN: f64 = 100.0;
 
     let space = continuous_box(2);
@@ -524,10 +525,10 @@ fn every_captured_session_is_answered_message_for_message() {
 /// Replaying a captured session twice produces byte-identical output — for
 /// **every** `--sampler` arm, not just the default.
 ///
-/// The determinism contract as kurobako sees it: everything the solver does
-/// is derived from the `random_seed` on the wire, so nothing — no clock, no
-/// address, no ambient entropy — can move a suggestion between two runs of the
-/// same session.
+/// The determinism contract as kurobako
+/// sees it: everything the solver does is derived from the `random_seed` on the
+/// wire, so nothing — no clock, no address, no ambient entropy — can move a
+/// suggestion between two runs of the same session.
 ///
 /// Driving one arm would state the property for the solver while testing a
 /// third of it. The arms that need it most are the newest: GP-EI's hyperparameter

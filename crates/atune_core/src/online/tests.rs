@@ -1,4 +1,4 @@
-//! Unit tests for the online tuner: the UCB golden (with error injection,
+//! Unit tests for the online tuner: the exact UCB golden (with error injection),
 //! determinism, the allocation-free hot path, snapshot/restore round-trips and
 //! the `drive_round` callback shape.
 #![allow(
@@ -10,14 +10,15 @@
 
 use super::{Mabc, OnlineTuner, PbtLite};
 use crate::study::Direction;
+use rand::RngExt;
 
 // ---------------------------------------------------------------------------
-// — the exact UCB golden, checked against an independent reimplementation
+// The exact UCB golden, checked against an independent reimplementation
 // ---------------------------------------------------------------------------
 
 /// The documented UCB rule, reimplemented **in the test body** from the
 /// equations in `bandit.rs` — never calling the production selector. This is the
-/// independent oracle requires.
+/// independent oracle the exact-golden discipline requires.
 fn ref_ucb_select(counts: &[u32], sums: &[f64], c: f64) -> usize {
     let total: u32 = counts.iter().sum();
     let ln_t = f64::from(total.max(1)).ln();
@@ -86,7 +87,7 @@ fn production_sequence(rounds: usize) -> Vec<usize> {
     seq
 }
 
-/// — the exact UCB1 selection sequence, hand-derived and machine-checked.
+/// The exact UCB1 selection sequence, hand-derived and machine-checked.
 ///
 /// With rewards `[1.0, 0.6, 0.2]`, `c = 2`, and a window larger than the run (so
 /// this is plain UCB1, no eviction), the longhand derivation is:
@@ -121,7 +122,7 @@ fn ucb_selection_matches_the_hand_derived_golden() {
     );
 }
 
-/// — the golden **bites**: three classic errors each change the sequence, so
+/// The golden **bites**: three classic errors each change the sequence, so
 /// a subtly-wrong bandit could not pass `ucb_selection_matches_the_hand_derived_golden`.
 #[test]
 fn the_golden_bites_the_classic_ucb_errors() {
@@ -286,7 +287,7 @@ fn the_hot_path_reallocates_nothing() {
         sink += p;
 
         // The combined callback shape too.
-        mabc.drive_round(|c| c.value_at(2).unwrap_or(0.0));
+        mabc.drive_round(|c, _rng| c.value_at(2).unwrap_or(0.0));
     }
 
     assert_eq!(
@@ -473,7 +474,7 @@ fn drive_round_equals_manual_suggest_observe() {
         manual.observe(reward);
 
         let mut driven_value = 0.0;
-        driven.drive_round(|choice| {
+        driven.drive_round(|choice, _rng| {
             driven_value = choice.value_at(0).unwrap();
             reward
         });
@@ -483,6 +484,148 @@ fn drive_round_equals_manual_suggest_observe() {
         );
     }
     assert_eq!(manual.rounds(), driven.rounds());
+}
+
+#[test]
+fn online_callback_rng_is_golden_and_stable_by_seed_and_round() {
+    let mut tuner = OnlineTuner::builder()
+        .cluster("x", &[1.0])
+        .seed(42)
+        .build()
+        .unwrap();
+    let mut draws = Vec::new();
+    for _ in 0..3 {
+        tuner.drive_round(|_, rng| {
+            draws.push([rng.random::<u64>(), rng.random::<u64>()]);
+            0.0
+        });
+    }
+    let actual: Vec<Vec<String>> = draws
+        .iter()
+        .map(|round| round.iter().map(|draw| format!("{draw:016x}")).collect())
+        .collect();
+    let fixture: Vec<Vec<String>> =
+        serde_json::from_str(include_str!("../../tests/fixtures/online-rng-v1.json")).unwrap();
+    assert_eq!(actual, fixture, "Oniro online-RNG contract golden");
+
+    let trace = |seed| {
+        let mut tuner = OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .seed(seed)
+            .build()
+            .unwrap();
+        let mut trace = Vec::new();
+        for _ in 0..4 {
+            tuner.drive_round(|_, rng| {
+                trace.push(rng.random::<u64>());
+                0.0
+            });
+        }
+        trace
+    };
+    assert_eq!(trace(42), trace(42), "same seed replays callback draws");
+    assert_ne!(trace(42), trace(43), "base seed selects another stream");
+    assert_ne!(
+        trace(42)[..3],
+        trace(42)[1..],
+        "rounds use distinct streams"
+    );
+
+    let second_round_draw = |first_round_draws| {
+        let mut tuner = OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .seed(99)
+            .build()
+            .unwrap();
+        tuner.drive_round(|_, rng| {
+            for _ in 0..first_round_draws {
+                let _ = rng.random::<u64>();
+            }
+            0.0
+        });
+        let mut draw = 0;
+        tuner.drive_round(|_, rng| {
+            draw = rng.random::<u64>();
+            0.0
+        });
+        draw
+    };
+    assert_eq!(
+        second_round_draw(1),
+        second_round_draw(7),
+        "one round's draw count cannot shift the next round's stream"
+    );
+}
+
+#[test]
+fn callback_rng_snapshot_restore_replays_the_next_round() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("x", &[1.0, 2.0])
+            .seed(0x1234_5678_9abc_def0)
+            .policy(Mabc::ucb(8))
+            .build()
+            .unwrap()
+    };
+    let mut reference = build();
+    for _ in 0..5 {
+        reference.drive_round(|_, rng| {
+            let _ = rng.random::<u64>();
+            0.5
+        });
+    }
+    let snapshot = reference.snapshot().unwrap();
+    let mut expected = 0;
+    reference.drive_round(|_, rng| {
+        expected = rng.random::<u64>();
+        0.5
+    });
+
+    let mut restored = OnlineTuner::builder()
+        .cluster("x", &[1.0, 2.0])
+        .seed(123)
+        .policy(Mabc::ucb(8))
+        .build()
+        .unwrap();
+    restored.restore(&snapshot).unwrap();
+    let mut actual = 0;
+    restored.drive_round(|_, rng| {
+        actual = rng.random::<u64>();
+        0.5
+    });
+    assert_eq!(actual, expected, "restored callback stream resumes exactly");
+}
+
+#[test]
+fn callback_rng_restore_defaults_missing_snapshot_seed_to_zero() {
+    let build = |seed| {
+        OnlineTuner::builder()
+            .cluster("x", &[1.0, 2.0])
+            .seed(seed)
+            .policy(Mabc::ucb(8))
+            .build()
+            .unwrap()
+    };
+    let mut old = build(7);
+    old.drive_round(|_, _rng| 0.5);
+    let mut snapshot = old.snapshot().unwrap();
+    snapshot.data.as_object_mut().unwrap().remove("seed");
+
+    let mut restored = build(99);
+    restored.restore(&snapshot).unwrap();
+    let mut default_seed = build(0);
+    default_seed.drive_round(|_, _rng| 0.5);
+    let mut actual = 0;
+    let mut expected = 0;
+    restored.drive_round(|_, rng| {
+        actual = rng.random::<u64>();
+        0.5
+    });
+    default_seed.drive_round(|_, rng| {
+        expected = rng.random::<u64>();
+        0.5
+    });
+    assert_eq!(actual, expected, "older snapshots use seed zero");
 }
 
 /// A `PbtLite` cluster seeded at exactly `0.0` (its first value) is rejected at
@@ -529,4 +672,27 @@ fn pbt_lite_rejects_a_zero_start() {
         "a strictly-positive PbtLite knob must move, saw {} distinct values",
         seen.len()
     );
+}
+
+#[test]
+fn round_rng_is_the_stream_drive_round_hands_its_callback() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .seed(7)
+            .build()
+            .unwrap()
+    };
+    let (mut driven, mut manual) = (build(), build());
+    for _ in 0..3 {
+        let mut seen = 0;
+        driven.drive_round(|_, rng| {
+            seen = rng.random::<u64>();
+            0.0
+        });
+        let expected = manual.round_rng().random::<u64>();
+        let _ = manual.suggest();
+        manual.observe(0.0);
+        assert_eq!(seen, expected);
+    }
 }

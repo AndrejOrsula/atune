@@ -21,7 +21,7 @@
 //! Two constructors:
 //!
 //! - [`TvGp::with_hyperparameters`] — explicit `(ε, ℓ, σ_f², σ_n²)` and **no**
-//! standardization (targets used verbatim. This is the seam the exact
+//!   standardization (targets used verbatim). This is the seam the exact
 //!   goldens pin.
 //! - [`TvGp::fit`] — the deterministic heuristic fit the scheduler uses:
 //!   standardize `y` to zero mean / unit variance, take `ℓ` as the **median
@@ -73,10 +73,12 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// Standardizes `targets` to zero mean and unit variance, returning
-/// `(mean, std, standardized)`; a flat/non-finite spread falls back to `std = 1`.
+/// `(mean, std, standardized)`; a flat spread falls back to `std = 1`, while
+/// overflowing finite inputs use a scaled frame or fail if the result is not
+/// representable.
 /// The same transform [`Gp`](crate::gp::Gp) uses, re-implemented so PB2 does not
 /// have to widen a private helper.
-fn standardize(targets: &[f64]) -> (f64, f64, Vec<f64>) {
+fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
     let n = targets.len();
     let mean = targets.iter().sum::<f64>() / count_as_f64(n);
     let variance = targets
@@ -93,8 +95,73 @@ fn standardize(targets: &[f64]) -> (f64, f64, Vec<f64>) {
     } else {
         1.0
     };
-    let standardized = targets.iter().map(|t| (t - mean) / std).collect();
-    (mean, std, standardized)
+    let standardized: Vec<f64> = targets.iter().map(|t| (t - mean) / std).collect();
+    // Retain the original operations and rounding for ordinary target ranges.
+    // Switch to a max-absolute-value frame only when they overflow or poison data.
+    let standardized_finite = standardized.iter().all(|value| value.is_finite());
+    if mean.is_finite()
+        && variance.is_finite()
+        && std.is_finite()
+        && (std * std).is_finite()
+        && standardized_finite
+    {
+        return Ok((mean, std, standardized));
+    }
+
+    if targets.iter().any(|target| !target.is_finite()) {
+        return Err(Error::Sampler(
+            "pb2 tv-gp targets must be finite to standardize".into(),
+        ));
+    }
+    let scale = targets
+        .iter()
+        .map(|target| target.abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok((0.0, 1.0, vec![0.0; n]));
+    }
+
+    let scaled_mean = targets.iter().map(|target| target / scale).sum::<f64>() / count_as_f64(n);
+    let scaled_variance = targets
+        .iter()
+        .map(|target| {
+            let centered = target / scale - scaled_mean;
+            centered * centered
+        })
+        .sum::<f64>()
+        / count_as_f64(n);
+    let scaled_std = scaled_variance.sqrt();
+    let mean = scaled_mean * scale;
+    if !mean.is_finite() || !scaled_std.is_finite() {
+        return Err(Error::Sampler(
+            "pb2 tv-gp target mean or spread cannot be represented".into(),
+        ));
+    }
+    if scaled_std == 0.0 || scaled_std * scale <= STD_FLOOR {
+        let standardized: Vec<f64> = targets.iter().map(|target| target - mean).collect();
+        if standardized.iter().all(|value| value.is_finite()) {
+            return Ok((mean, 1.0, standardized));
+        }
+        return Err(Error::Sampler(
+            "pb2 tv-gp standardized targets cannot be represented".into(),
+        ));
+    }
+    let std = scaled_std * scale;
+    if !std.is_finite() || !(std * std).is_finite() {
+        return Err(Error::Sampler(
+            "pb2 tv-gp target variance cannot be represented".into(),
+        ));
+    }
+    let standardized: Vec<f64> = targets
+        .iter()
+        .map(|target| (target / scale - scaled_mean) / scaled_std)
+        .collect();
+    if standardized.iter().any(|value| !value.is_finite()) {
+        return Err(Error::Sampler(
+            "pb2 tv-gp standardized targets cannot be represented".into(),
+        ));
+    }
+    Ok((mean, std, standardized))
 }
 
 /// The median-heuristic lengthscale over the `θ` (spatial) inputs, with the
@@ -203,7 +270,7 @@ impl TvGp {
         if targets.is_empty() {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
-        let (mean, std, standardized) = standardize(targets);
+        let (mean, std, standardized) = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(thetas);
         let epsilon = Self::select_epsilon(times, thetas, &standardized, lengthscale);
         Self::build(
@@ -261,11 +328,25 @@ impl TvGp {
                 "pb2 tv-gp times, thetas and targets disagree in length".into(),
             ));
         }
+        if std_targets.iter().any(|target| !target.is_finite())
+            || !target_mean.is_finite()
+            || !target_std.is_finite()
+            || !(target_std * target_std).is_finite()
+        {
+            return Err(Error::Sampler(
+                "pb2 tv-gp targets or inverse scaling are not finite".into(),
+            ));
+        }
         let covariance = covariance_matrix(&times, &thetas, &kernel, noise_variance);
         let chol = Cholesky::factor(&covariance, n, 0.0).ok_or_else(|| {
             Error::Sampler("pb2 tv-gp covariance is not positive definite even after jitter".into())
         })?;
         let alpha = chol.solve(&std_targets);
+        if alpha.iter().any(|weight| !weight.is_finite()) {
+            return Err(Error::Sampler(
+                "pb2 tv-gp posterior weights are not finite".into(),
+            ));
+        }
         Ok(Self {
             times,
             thetas,
@@ -584,6 +665,44 @@ mod tests {
         );
         // ε is one of the grid points.
         assert!(super::EPSILON_GRID.contains(&a.epsilon()));
+    }
+
+    /// Finite targets with an unrepresentable squared spread must not produce an
+    /// accepted TV-GP with poisoned standardized data or posterior values.
+    #[test]
+    fn extreme_target_spread_is_finite_or_refused() {
+        let times = [0.0, 1.0];
+        let thetas = [vec![0.5], vec![0.5]];
+        let targets = [-1e308, 1e308];
+
+        if let Ok(gp) = TvGp::fit(&times, &thetas, &targets) {
+            assert!(gp.std_targets.iter().all(|value| value.is_finite()));
+            assert!(gp.alpha.iter().all(|value| value.is_finite()));
+            let (mean, variance) = gp.posterior(0.5, &[0.5]);
+            assert!(mean.is_finite(), "accepted TV-GP has finite mean: {mean}");
+            assert!(
+                variance.is_finite(),
+                "accepted TV-GP has finite variance: {variance}"
+            );
+        }
+    }
+
+    /// Large finite constants have representable zero variance and must keep
+    /// their objective scale through standardization and inverse scaling.
+    #[test]
+    fn large_constant_targets_remain_finite() {
+        let times = [0.0, 1.0];
+        let thetas = [vec![0.25], vec![0.75]];
+        let targets = [1e308, 1e308];
+        let gp = TvGp::fit(&times, &thetas, &targets)
+            .expect("a finite constant target has representable variance");
+        let (mean, variance) = gp.posterior(0.5, &[0.5]);
+        assert!(mean.is_finite(), "accepted TV-GP has finite mean: {mean}");
+        assert!(
+            variance.is_finite(),
+            "accepted TV-GP has finite variance: {variance}"
+        );
+        assert_eq!(mean, 1e308, "constant objective scale is preserved");
     }
 
     /// Degenerate inputs are refused cleanly, never a panic.

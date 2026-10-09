@@ -86,7 +86,10 @@ pub use kernel::{MAX_EPSILON, TvKernel, temporal_factor};
 
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
-use atune_core::scheduler::{Decision, FanReportMode, Scheduler, SchedulerState};
+use atune_core::scheduler::{
+    Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
+    SchedulerState, population_view,
+};
 use atune_core::seed::{Stream, rng_from_seed, seed_for};
 use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::study::{Direction, StudyView};
@@ -695,6 +698,28 @@ impl Pb2 {
 impl Scheduler for Pb2 {
     fn fan_report_mode(&self) -> FanReportMode {
         FanReportMode::AlignedAggregate
+    }
+
+    fn population_report_mode(&self) -> PopulationReportMode {
+        PopulationReportMode::Batched
+    }
+
+    fn on_population_report(
+        &self,
+        study: &StudyView,
+        reports: &[PopulationReport],
+    ) -> Result<Vec<PopulationDecision>> {
+        let view = population_view(study, reports)?;
+        reports
+            .iter()
+            .map(|report| {
+                self.on_report(&view, &report.trial, report.step, &report.values)
+                    .map(|decision| PopulationDecision {
+                        trial: report.trial.id,
+                        decision,
+                    })
+            })
+            .collect()
     }
 
     /// Exploits-and-explores at each interval with the GP-UCB explore step; see the

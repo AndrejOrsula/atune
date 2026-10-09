@@ -19,7 +19,7 @@
 //! reimplementation is faithful: on a freshly generated mixed-kind study it runs
 //! both `atune`'s evaluator and Optuna's `PedAnovaImportanceEvaluator` on the
 //! *same* trials and asserts agreement. It is skipped (with a notice) when
-//! Optuna is not importable, exactly like the export round-trip.
+//! Optuna is not importable, exactly like the Optuna export round-trip.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -905,7 +905,7 @@ fn few_trials_are_all_zero() {
         let raw = param_importances(&view_of(trials), 0).unwrap();
         // 0 trials -> no intersection -> empty; 1-2 trials -> the one param at 0.0.
         if count == 0 {
-            assert!(raw.is_empty());
+            assert_eq!(raw, [] as [(String, f64); 0]);
         } else {
             assert_eq!(raw, vec![("x".to_owned(), 0.0)]);
         }
@@ -1113,7 +1113,7 @@ fn a_float_range_wider_than_f64_max_still_resolves_importance() {
 // ----------------------------------------- 4. live-Optuna cross-check
 
 /// `true` if `python3 -c "import optuna"` succeeds — the gate for the
-/// cross-check, matching the export round-trip's probe-and-skip.
+/// cross-check, matching the Optuna export round-trip's probe-and-skip.
 fn optuna_importable() -> bool {
     std::process::Command::new("python3")
         .args(["-c", "import optuna"])

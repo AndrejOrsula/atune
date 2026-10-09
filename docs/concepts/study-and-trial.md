@@ -92,11 +92,12 @@ it keeps, and writing onto a trial you know to be finished is refused as a
 thing and is not an error at all — a worker that still believed the trial was
 running is simply told it did not win, because two workers reaching for the same
 trial is ordinary rather than exceptional. `Waiting` and `Running` are the
-ordinary path; `Running` can also go back to `Waiting`, which is how a worker that
-dies mid-trial returns its work to the pool rather than losing it.
+ordinary path. `Running` may legally go back to `Waiting`, but no built-in path
+uses it: fail-over marks a dead worker's trial `Failed` and may enqueue a
+`Waiting` replacement, so the work returns to the pool without rewriting history.
 
-Every one of those moves is a durable record rather than a field someone
-overwrites. On a journal backend a state change is
+Every one of those moves is a recorded state change rather than a field someone
+overwrites; it is durable on a durable backend. On a journal backend a state change is
 [one `transition` line](../reference/journal-format.md#kind-transition) carrying
 the state it came from and the state it went to, appended only by the worker that
 won the change. That is what makes a trial's history auditable, and it is why
@@ -109,8 +110,7 @@ all three are load-bearing:
   discarded and it is not treated as infinitely bad. This is what makes
   successive-halving schedulers correct, and it is why a pruning example's
   learning curve must *fall* with the resource — a rising curve would make being
-  pruned early look like winning. [Samplers and schedulers](samplers-and-schedulers.md)
-  returns to this.
+  pruned early look like winning.
 - **A failed trial keeps its record and disappears from the search.** The
   parameters, the error text and the timestamps all survive, so you can go and
   read what happened; but samplers do not learn from a failure, because a crash

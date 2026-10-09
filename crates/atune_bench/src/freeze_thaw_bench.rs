@@ -2,14 +2,13 @@
 //! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) over synthetic curves and
 //! record the **exact** set of trials it pauses and the exact set it resumes.
 //!
-//! This is the gate. Where
+//! This is the `FreezeThaw` gate. Where
 //! [`scheduler_bench`](crate::scheduler_bench) records what a *pruner* pruned,
 //! this records what the freeze-thaw scheduler **froze and thawed** — because
-//! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) is the first scheduler that
-//! emits [`Decision::Pause`] and
-//! [`Command::ResumeTrial`], and the
-//! whole point of this bench is that those two, wired but previously unused,
-//! actually execute end to end.
+//! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) is the first scheduler
+//! that emits [`Decision::Pause`] and [`Command::ResumeTrial`], and the whole
+//! point of the gate is that those two, long wired into the study loop but
+//! unused by any built-in scheduler, actually execute end to end.
 //!
 //! # How pause and resume are driven and observed
 //!
@@ -25,7 +24,7 @@
 //!
 //! Everything is single-worker (`parallelism(1)`, the wasm-clean path) with a
 //! fixed seed, so the whole pause/resume trajectory — and therefore the exact
-//! paused and resumed sets — is reproducible.
+//! paused and resumed sets — is reproducible
 
 use crate::synthetic::{LabeledCurve, noise_seed};
 use atune_core::id::TrialId;
@@ -361,8 +360,8 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(report.paused_numbers().is_empty());
-        assert!(report.resumed_numbers().is_empty());
+        assert_eq!(report.paused_numbers(), [] as [u64; 0]);
+        assert_eq!(report.resumed_numbers(), [] as [u64; 0]);
         assert_eq!(report.total_steps, 16, "both trials ran to step 8");
     }
 

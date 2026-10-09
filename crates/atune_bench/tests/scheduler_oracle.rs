@@ -1,15 +1,15 @@
-//! The scheduler oracle: validate the pruners on **simulated learning
-//! curves**, asserting *which* trials were pruned and *why* — not merely that
-//! pruning happened.
+//! The scheduler oracle: validate the pruners on **simulated learning curves**,
+//! asserting *which* trials were pruned and *why* — not merely that pruning
+//! happened.
 //!
 //! A pruner that stops a would-have-won trial still "runs"; the whole point of
 //! this gate is to catch that. Every scenario here is a hand-constructed set of
 //! [`LearningCurve`]s whose outcome is *knowable*: the curves and the sequential
 //! (single-worker) completion order fix the competitor set the scheduler sees at
 //! each decision point, so the pruned set is exact and reproducible
-//! — this is **not** oniro: oniro cannot stream
-//! intermediate values, so the schedulers are validated on synthetic
-//! curves here and go live on oniro.
+//! — this is **not** oniro: the schedulers
+//! are validated on synthetic curves here, so the gate needs no live training
+//! run.
 //!
 //! The curves are **maximization** return curves (values climb), so every study
 //! below is `Maximize` unless noted; the Wilcoxon case minimizes, to exercise the
@@ -305,9 +305,9 @@ fn pruning_saves_budget_without_regressing_the_best() {
 
 /// On curves that differ **only by noise**, a plain percentile prunes trials that
 /// are merely momentarily behind, while the variance-aware median declines to
-/// prune within a dispersion of the median. The
-/// contrast is the assertion: the plain pruner cuts many, the variance-aware one
-/// cuts far fewer, on the identical noisy population.
+/// prune within a dispersion of the median. The contrast is the assertion: the
+/// plain pruner cuts many, the variance-aware one cuts far fewer, on the
+/// identical noisy population.
 #[test]
 fn variance_aware_median_ignores_the_noise_a_plain_percentile_prunes() {
     // Thirty trials, all the SAME flat trend at 50 with ±8 noise; only the
@@ -460,10 +460,10 @@ fn hyperband_prunes_deterministically_and_saves_budget() {
 // ================================================== 9. Wilcoxon (its contract)
 
 /// The Wilcoxon pruner's honest use: each report is an **independent, comparable
-/// sub-evaluation**, not a point on a learning curve (
-/// and the pruner's own docs. A consistently-worse trial is pruned versus
-/// the incumbent; a statistically-equal one is not. Minimizing, to exercise the
-/// opposite direction.
+/// sub-evaluation**, not a point on a learning curve (see the pruner's own docs).
+/// A consistently-worse trial is pruned versus the incumbent; a
+/// statistically-equal one is not. Minimizing, to exercise the opposite
+/// direction.
 #[test]
 fn wilcoxon_prunes_a_consistently_worse_trial_but_not_an_equal_one() {
     let per_step = |values: [f64; 8]| {
@@ -547,8 +547,7 @@ fn patient_suppresses_early_prunes_that_a_bare_pruner_would_make() {
 
 /// A compact regression baseline: the total resource each scheduler spends on one
 /// shared scenario. Pinning these exact numbers means a change that makes a pruner
-/// stop pruning (ASHA's total creeping back toward the no-op's) fails the build —
-/// the "stored baseline of steps consumed per scheduler" the slice calls for.
+/// stop pruning (ASHA's total creeping back toward the no-op's) fails the build.
 #[test]
 fn steps_consumed_per_scheduler_is_pinned() {
     let mut scenario = vec![

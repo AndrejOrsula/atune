@@ -130,8 +130,8 @@ def test_the_optional_path_never_logs_at_warning(monkeypatch, artefacts, caplog)
     preference: at WARNING, every `mkdocs build --strict` without a 41 MB rustdoc
     tree fails — which is every contributor's, and the exact case the test above
     exists to protect. The invariant is stated at the top of `assemble.py` and was
-    pinned by nothing until the infrastructure review; flipping the one call to
-    `log.warning` left the whole suite green.
+    once pinned by nothing; flipping the one call to `log.warning` left the whole
+    suite green.
     """
     site = artefacts["site"]
     _set(monkeypatch, artefacts, ATUNE_DOCS_RUSTDOC=None, ATUNE_DOCS_DEMO=None)
@@ -201,7 +201,7 @@ def test_an_artefact_of_the_wrong_kind_is_reported_rather_than_thrown(
 def test_only_the_literal_1_makes_the_artefacts_required(monkeypatch, artefacts):
     """`ATUNE_DOCS_REQUIRE_ARTEFACTS=0` must mean off, not "set, therefore on".
 
-    Untested until the infrastructure review, and a plausible way to break it —
+    Once untested, and a plausible way to break it —
     `is not None` instead of `== "1"` — left the suite green while turning the
     obvious way to disable the flag into the way to enable it.
     """
@@ -270,13 +270,30 @@ def test_a_named_but_absent_path_is_reported_as_such(monkeypatch, artefacts):
 
 
 def test_every_artefact_the_guide_links_to_is_in_the_table(monkeypatch, artefacts):
-    """ lists three published non-markdown paths; the hook must carry all three.
+    """The site publishes three non-markdown paths; the hook must carry all three.
 
     A one-directional drift test, and the direction is worth being honest about:
     it compares `ARTEFACTS` against a literal in this file, so it fires when the
-    table is edited without the test, and it *cannot* fire when the site gains a fourth
-    path — it has no other source to compare against. What it buys is that the table cannot be
-    changed silently; noticing a new path is a reader's job.
+    table is edited without the test, and it *cannot* fire when a fourth path is
+    published. What it buys is that the table cannot be changed silently;
+    noticing a new published path is a reader's job.
     """
     destinations = {destination for _, _, destination, _ in assemble.ARTEFACTS}
     assert destinations == {"api/rust", "demo", "bench/index.html"}
+
+
+def test_dead_rustdoc_source_links_are_dropped_and_live_ones_kept(
+    monkeypatch, artefacts
+):
+    """`--html-no-source` still leaves "Source" anchors on inlined items."""
+    doc = artefacts["doc"]
+    (doc / "src" / "atune").mkdir(parents=True)
+    (doc / "src" / "atune" / "lib.rs.html").write_text("a source page")
+    live = '<a class="src" href="../src/atune/lib.rs.html#1-9">Source</a>'
+    dead = '<a class="src rightside" href="../src/atune_core/seed.rs.html#4">Source</a>'
+    external = '<a class="src" href="https://docs.rs/x/src/lib.rs.html">Source</a>'
+    (doc / "atune" / "fn.f.html").write_text(f"<h1>f</h1>{live}{dead}{external}")
+    _set(monkeypatch, artefacts)
+    assemble.on_post_build(_config(artefacts["site"]))
+    page = (artefacts["site"] / "api" / "rust" / "atune" / "fn.f.html").read_text()
+    assert page == f"<h1>f</h1>{live}{external}"

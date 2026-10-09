@@ -15,10 +15,9 @@
 //! A `dim × dim` matrix is a `Vec<f64>` in **row-major** order: entry `(i, j)`
 //! lives at `i * dim + j`. Every function here takes the dimension explicitly
 //! and reads through [`slice::get`], so a slice whose length disagrees with
-//! `dim` produces a wrong number, never an out-of-bounds panic.
-//! The callers construct every matrix at
-//! `dim * dim`, and the state validator re-checks that on restore, so the
-//! disagreement is unreachable — this is the belt, not the braces.
+//! `dim` produces a wrong number, never an out-of-bounds panic. The callers
+//! construct every matrix at `dim * dim`, and the state validator re-checks
+//! that on restore, so the disagreement is unreachable — this is the belt, not the braces.
 //!
 //! # Determinism
 //!
@@ -30,6 +29,7 @@
 //! build**, which is exactly the scope of the CMA-ES reopen guarantee (a study
 //! torn down and resumed continues bit for bit). Cross-architecture bit
 //! equality is not promised by `faer` and is not promised here.
+
 use faer::{Mat, Side};
 
 /// The largest condition number `κ = λ_max / λ_min` the covariance may carry.

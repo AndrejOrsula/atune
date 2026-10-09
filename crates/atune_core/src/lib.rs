@@ -60,34 +60,18 @@
 //! # Portability
 //!
 //! `atune_core` stays green on `wasm32-unknown-unknown`. Everything that needs
-//! an operating system — the system clock, thread-parallel `optimize`, and
-//! later filesystem-backed storage — sits behind the [`system`](self#features)
-//! feature. The feature is deliberately *not* named `std`: the crate always
-//! links `std`; what the flag gates is the OS surface that
-//! `wasm32-unknown-unknown` does not provide.
+//! an operating system — the system clock, thread-parallel `optimize`,
+//! filesystem-backed storage, and the subprocess executor — sits behind the
+//! [`system`](self#features) feature. The feature is deliberately *not* named
+//! `std`: the crate always links `std`; what the flag gates is the OS surface
+//! that `wasm32-unknown-unknown` does not provide.
 //!
 //! # Features
 //!
 //! - **`system`** *(default)* — OS facilities: system clock, thread-parallel
-//!   `optimize`.
+//!   `optimize`, `JournalStorage`, and the `exec` subprocess executor.
 //! - **`conformance`** — exports the storage conformance suite so out-of-tree
 //!   storage backends can run it against their own implementations.
-//!
-//! # Status
-//!
-//! Implemented so far: the RL-first core includes the leaf model
-//! (errors, ids, seeds, clocks, spaces, trials, study config,
-//! [`StudyView`](study::StudyView)); the reference storage backends
-//! ([`MemStorage`](storage::MemStorage) and the flagship
-//! [`JournalStorage`](storage::JournalStorage)); the samplers
-//! [`sampler::Random`]/[`sampler::Grid`]/[`sampler::Tpe`]/[`sampler::Qmc`];
-//! the schedulers [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
-//! [`scheduler::HyperbandPruner`] and the
-//! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers (plus
-//! [`scheduler::NopScheduler`]); the study loop ([`study::Study`], ask/tell,
-//! [`objective::TrialCtx`], `optimize`); the [`Subprocess`](exec) executor; and
-//! the multi-seed protocol [`seed_protocol::SeedProtocol`] (CRN fans,
-//! aggregation, tune/test split).
 
 pub mod checkpoint;
 pub mod clock;
@@ -143,7 +127,10 @@ pub mod prelude {
     pub use crate::objective::{Objective, Outcome, TrialCtx};
     pub use crate::online::{Choice, Mabc, OnlineTuner, PbtLite};
     pub use crate::sampler::{Sampler, SamplerState};
-    pub use crate::scheduler::{Command, Decision, FanReportMode, Scheduler, SchedulerState};
+    pub use crate::scheduler::{
+        Command, Decision, FanReportMode, PopulationDecision, PopulationReport,
+        PopulationReportMode, Scheduler, SchedulerState,
+    };
     pub use crate::seed::{Stream, rng_for, rng_from_seed, seed_for};
     pub use crate::seed_protocol::{
         Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol,

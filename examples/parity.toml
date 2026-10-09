@@ -4,11 +4,12 @@
 # `atune-parity/1` blocks to match **bit for bit**: the same keys in the same
 # order, string fields byte-equal, float fields equal as `f64::to_bits` after
 # parsing. That is atune's determinism contract, asserted across the binding
+# boundary.
 #
 # Every example under examples/rust/ and examples/python/ must appear here, in a
 # `[[pair]]` or an `[[unpaired]]` entry with a reason. A file in neither is a
-# parse error — silent exclusion is forbidden: an incomplete gate must go
-# red visibly.
+# parse error — silent exclusion is forbidden (a gate that cannot go red is a
+# gate nobody reads).
 #
 # Two rules a parity objective must obey:
 #

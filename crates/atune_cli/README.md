@@ -5,12 +5,13 @@ knobs as command-line flags or environment variables and prints a number.
 
 ## What this crate is
 
-A thin shell over the [`atune`](https://crates.io/crates/atune) library. A study
-lives in a single append-only journal file (the `--study` path): the read and
-porcelain commands open that file directly, so the file *is* the coordination
-point between however many workers you start, with no daemon in the middle.
-(`import` and `serve` are the two commands that take a `--storage` spec instead
-— `:memory:`, a journal, or a SQLite database.)
+A thin shell over the [`atune`](https://crates.io/crates/atune) library.
+`run`, `ask` and `tell` work on an append-only journal file (the `--study`
+path), so the file *is* the coordination point between however many workers you
+start, with no daemon in the middle. The read commands (`best`, `trials`, `top`,
+`report`, `importance`, `doctor`, `export`) open that path read-only and also
+accept a SQLite file or an `atune://host:port` server. `import` and `serve` take
+a `--storage` spec instead — `:memory:`, a journal, or a SQLite database.
 
 ```console
 # Tune any program through its flags: 30 subprocess trials, 2 at a time, TPE.
@@ -33,8 +34,9 @@ pruned; other nonzero → failed). `--seed`,
 the core policies through, and `--seeds`/`--test-seeds`/`--aggregate`/`--pairing`
 wire the multi-seed protocol. A `--param` range may end in the growth grammar —
 `uniform(0, 10, open=up, limit=..=200)` — declaring a bound that grows while
-the run goes, one printed line per decision. A `--timeout` kills the child's
-whole process group, so a wrapper script's grandchildren die with it.
+the run goes, one printed line per decision. On Unix, `--timeout` kills the
+child's whole process group, so a wrapper script's grandchildren die with it.
+On other platforms, timeout cleanup kills only the direct child.
 
 ## Subcommands
 
@@ -50,18 +52,17 @@ Twelve, paired below where they are two halves of one job:
 | `importance` | rank the parameters by PED-ANOVA importance |
 | `doctor` | report findings that likely cost you budget, each with a fix — `--format json` for scripts, exit `3` on findings so CI can gate on it |
 | `export` | export to an Optuna journal or RDB-SQLite (for optuna-dashboard) |
-| `import` | import an Optuna journal into any atune backend |
+| `import` | import an Optuna journal into a backend that supports atomic imports |
 | `serve` | expose a study to remote workers over the network |
 
 Every flag of every one of them, with its default and its allowed values, is on
 the [CLI reference](https://andrejorsula.github.io/atune/latest/reference/cli/),
 which is generated from the argument parser and so cannot fall behind it.
 
-## Status
+## Compatibility
 
-**Pre-release.** No version has been published to crates.io and no interface is
-stable. The guide, the reference and the changelog live in the
-[atune repository](https://github.com/AndrejOrsula/atune).
+Pre-release; the CLI may change before 1.0. See the
+[versioning and stability guide](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/).
 
 ## License
 

@@ -187,7 +187,7 @@ attribute is a compile error, so nothing is silently dropped). The forms:
   `#[space(choices = [Enum::A, Enum::B])]`. `encode` finds a value's index
   with `==`, so a choice field's type must be `PartialEq`. Automatic
   enumeration of a bare enum field's variants (the companion
-  `#[derive(Categorical)]`) is a later slice.
+  `#[derive(Categorical)]`) is not implemented.
 - **`fixed`** is a field that is present on the decoded value but **not
   tuned**: it is excluded from the schema and never appears in an encoded
   point. On `decode` a bare `#[space(fixed)]` takes the field from the

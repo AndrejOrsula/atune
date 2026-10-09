@@ -551,7 +551,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
     }
     for number in &expectation.explicit_empty {
         let trial = reader.view().get((*number).into()).unwrap();
-        assert!(trial.constraints.is_empty());
+        assert_eq!(trial.constraints, [] as [f64; 0]);
         assert!(
             raw.state(&constraint_scope(
                 StudyId::new(expectation.study_id),
@@ -562,7 +562,7 @@ fn assert_fixture_matches_manifest(expectation: &StudyExpectation) {
     }
     for number in &expectation.undeclared {
         let trial = reader.view().get((*number).into()).unwrap();
-        assert!(trial.constraints.is_empty());
+        assert_eq!(trial.constraints, [] as [f64; 0]);
         assert!(
             raw.state(&constraint_scope(
                 StudyId::new(expectation.study_id),

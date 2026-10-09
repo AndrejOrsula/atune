@@ -60,9 +60,9 @@ perturbing its parameters, which effectively learns a schedule that no
 static-configuration search can express. That is why atune's scheduler seam has
 pause, resume and fork semantics rather than only "prune", and why
 [population-based training](../howto/population-based-training.md) is a
-first-class path. The PBT-Zoo comparison (TMLR) is also where the critique of
-greedy exploitation comes from, which is why a variance-aware exploit option
-exists at all.
+first-class path. FIRE-PBT (Dalibard & Jaderberg, 2021) critiques greedy
+exploitation, which is why `Pb2::with_variance_aware` offers a variance-aware
+exploit.
 
 **Early stopping works when the curve is informative, and misfires when it is
 not.** The successive-halving line (Li et al., 2020, on ASHA and massively

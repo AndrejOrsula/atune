@@ -287,7 +287,10 @@ mod tests {
             .expect("the demo bundles a multi-seed fan for the band view");
         let curves = seed_curves(with_fan, 0);
         assert!(curves.len() >= 2, "several seeds to draw a band across");
-        assert!(!band_envelope(&curves).is_empty());
+        assert_ne!(
+            band_envelope(&curves),
+            [] as [crate::geometry::bands::BandStat; 0]
+        );
     }
 
     #[test]

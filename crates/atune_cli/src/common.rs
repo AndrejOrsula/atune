@@ -27,7 +27,7 @@ pub(crate) const ENV_SAMPLER: &str = "ATUNE_SAMPLER";
 /// [`Usage`](CliError::Usage) is a mistake in how the command was invoked (a
 /// missing study, a malformed value) and exits `2`; everything else is a
 /// runtime fault and exits `1`. No variant is ever a panic — a bad argument or
-/// a failed child is a value, per documented safety rules.
+/// a failed child is a value.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliError {
     /// The command was invoked wrongly (bad or missing argument).

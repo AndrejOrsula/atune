@@ -1,12 +1,12 @@
 //! The DEHB oracle: prove [`Dehb`](atune_core::sampler::Dehb) finds better
-//! configurations **per resource unit** than random search — the way the scheduler
-//! oracle proved the pruners and the PBT oracle proved PBT.
+//! configurations **per resource unit** than random search — the way the
+//! scheduler oracle proved the pruners and the PBT oracle proved PBT.
 //!
 //! DEHB is a *multi-fidelity* optimizer, so the only comparison that means
 //! anything is at a **matched total resource budget**: it wins by evaluating far
 //! more configurations at a fraction of the full budget each and paying full
-//! price only for the survivors.
-//! Every run below is capped by
+//! price only for the survivors. Every
+//! run below is capped by
 //! [`Budget::with_fidelity_units`](atune_core::study::Budget::with_fidelity_units),
 //! and every assertion first checks that the baseline was not handed *more*
 //! units than DEHB.
@@ -63,8 +63,8 @@ use atune_bench::dehb_bench::{
 use atune_bench::sampler::SamplerKind;
 
 /// The seeds every headline claim is checked over — a margin that only holds for
-/// one seed is not a result (the lesson), and neither is one that only holds
-/// for eight.
+/// one seed is not a result, and neither is one
+/// that only holds for eight.
 const SEEDS: std::ops::Range<u64> = 0..32;
 
 /// The seeds the (more expensive) wide-ladder cross-check runs over.
@@ -438,9 +438,9 @@ fn a_crippled_de_loses_the_margin_the_schedule_does_not() {
 /// multimodal case (4/8) called it a coin flip; the wider sweep says it is not,
 /// and the oracle now says what the data says. DEHB's slot in `atune` is earned
 /// where a full-budget evaluation is an RL training run and only a handful fit in
-/// the budget; claiming it dominates a strong
-/// model-based sampler on a cheap synthetic surface would be false, and this test
-/// is what keeps the claim from drifting there.
+/// the budget; claiming it dominates a strong model-based sampler on a cheap
+/// synthetic surface would be false, and this test is what keeps the claim from
+/// drifting there.
 #[test]
 fn a_full_fidelity_tpe_is_the_stronger_searcher_on_these_cheap_surfaces() {
     let bowl = MultiFidelity::bowl().unwrap();

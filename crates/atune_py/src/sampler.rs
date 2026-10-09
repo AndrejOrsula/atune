@@ -2,8 +2,8 @@
 //!
 //! `create_study(sampler=...)` takes an opaque [`Sampler`] handle. The
 //! define-by-run samplers are here:
-//! `Random`/`Tpe` plus `Qmc`/`Dehb`/`Nsga2`/`CmaEs` each a
-//! factory returning the same handle type.
+//! `Random`/`Tpe` plus `Qmc`/`Dehb`/`Nsga2`/`CmaEs`, each a factory returning
+//! the same handle type.
 //!
 //! [`Grid`](grid) is the one exception to define-by-run, because
 //! [`Grid::new`](atune_facade::Grid) needs the whole space up front to enumerate
@@ -21,8 +21,8 @@
 //! [raises](reject_sampler_seed) and says where determinism actually lives.
 //! `TPESampler(seed=7)` is a line thousands of Optuna scripts contain, and
 //! accepting it while ignoring it made every one of those scripts quietly mean
-//! something else here. The factories omit the keyword entirely (they have
-//! no per-sampler knob it could mean).
+//! something else here. The `Qmc`/`Dehb`/`Nsga2`/`CmaEs` factories omit the
+//! keyword entirely (they have no per-sampler knob it could mean).
 
 use std::sync::Arc;
 

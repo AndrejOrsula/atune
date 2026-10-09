@@ -1,21 +1,21 @@
-//! The `FreezeThaw` oracle — the acceptance that the Pause/Resume seam
-//! executes end to end.
+//! The `FreezeThaw` oracle — the acceptance that the study loop's Pause/Resume
+//! seam executes end to end.
 //!
 //! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) is the first scheduler that
 //! emits [`Decision::Pause`](atune_core::scheduler::Decision::Pause) and
 //! [`Command::ResumeTrial`](atune_core::scheduler::Command::ResumeTrial), both
-//! wired into the study loop since but never before produced by a built-in
+//! long wired into the study loop but never before produced by a built-in
 //! scheduler. This oracle drives the **real** [`Study`](atune_core::study::Study)
 //! loop over synthetic learning curves and asserts three things:
 //!
-//! 1. **The exact frozen and thawed sets** (/: "the exact set, not just
-//!    'it paused'"). Over a hand-designed scenario — a deceptive fast-starter, a
-//!    noisy slow-blooming winner and moderate anchors — the scheduler must pause
-//!    exactly the trials whose extrapolated asymptote is not competitive, resume
-//!    exactly the promising frozen one, and let it reach the top from its
-//!    checkpoint. A paused trial ends `Paused` keeping its checkpoint; the
+//! 1. **The exact frozen and thawed sets** ("the exact set, not just 'it
+//!    paused'"). Over a hand-designed scenario — a deceptive fast-starter, a
+//!    noisy slow-blooming winner and moderate anchors — the scheduler must
+//!    pause exactly the trials whose extrapolated asymptote is not competitive,
+//!    resume exactly the promising frozen one, and let it reach the top from
+//!    its checkpoint. A paused trial ends `Paused` keeping its checkpoint; the
 //!    resumed trial continues past its pause step rather than restarting.
-//! 2. **Budget saving over a seed sweep**.
+//! 2. **Budget saving over a seed sweep** (a claim is a distribution).
 //!    Freeze-thaw spends fewer resource-units than running every trial to
 //!    completion, asserted over a wide seed sweep with the quality margin
 //!    measured and printed — never a single lucky seed.
@@ -68,7 +68,7 @@ fn run_seam() -> FreezeThawReport {
     .unwrap()
 }
 
-/// / — the exact frozen and thawed sets through the real loop.
+/// The exact frozen and thawed sets through the real loop.
 #[test]
 fn freeze_thaw_freezes_and_thaws_the_exact_sets() {
     let report = run_seam();
@@ -139,7 +139,7 @@ fn freeze_thaw_freezes_and_thaws_the_exact_sets() {
     );
 }
 
-/// error-injection — the exact-set assertion must *bite*. A scheduler that
+/// Error injection — the exact-set assertion must *bite*. A scheduler that
 /// froze nothing (the no-op) fails it, so the test is not vacuously green.
 #[test]
 fn a_scheduler_that_freezes_nothing_fails_the_exact_set() {
@@ -187,7 +187,7 @@ fn sweep_curves() -> Vec<LabeledCurve> {
         .collect()
 }
 
-/// — budget saving is a distribution, not a seed.
+/// Budget saving is a distribution, not a seed.
 ///
 /// The headline claim freeze-thaw actually earns is **budget**: it reaches a
 /// comparable best while spending fewer resource-units than running every trial
@@ -253,7 +253,7 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
         "freeze-thaw never spends more resource than the no-op baseline"
     );
     // Strict saving on the overwhelming majority (measured 64/64) — a threshold
-    // with headroom below the observed rate.
+    // with headroom below the population.
     assert!(
         strict_savings >= (n_seeds * 9) / 10,
         "freeze-thaw strictly saves budget on ≥90% of seeds (measured {strict_savings}/{n_seeds})"
@@ -289,8 +289,8 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
 /// slot-driven resume must preserve.
 ///
 /// The whole scenario is noise-free (a table winner, smooth anchors), so it is
-/// deterministic independent of the seed — a -style exact-set assertion, not a
-/// lucky realization.
+/// deterministic independent of the seed — an exact-set assertion, not a lucky
+/// realization.
 #[test]
 fn freeze_thaw_resumes_a_stranded_winner_on_a_freed_slot() {
     // Frozen by the pessimistic 4-point fit (ĉ ≈ 0.64 < 0.75), resumable by its

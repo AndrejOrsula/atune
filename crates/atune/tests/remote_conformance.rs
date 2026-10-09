@@ -1,5 +1,5 @@
 //! `RemoteStorage` against the shared [`Storage`] conformance suite, over a real
-//! loopback TCP connection — the backend's acceptance test.
+//! loopback TCP connection — the backend's acceptance criterion.
 //!
 //! This is the same battery `MemStorage` (the oracle), `JournalStorage` and
 //! `SqliteStorage` pass, run **unchanged** through the exported
@@ -163,7 +163,7 @@ fn canonical_snapshot_round_trips_deltas_state_and_consistency() {
     assert_eq!(snapshot.consistency(), SnapshotConsistency::Atomic);
     assert_eq!(snapshot.deltas().len(), 520);
     assert_eq!(snapshot.state(&scope), Some(&blob));
-    assert!(snapshot.outboxes().is_empty());
+    assert_eq!(snapshot.outboxes(), []);
 }
 
 /// Explicit state selectors are a raw storage contract: a caller may ask for

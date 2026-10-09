@@ -507,7 +507,7 @@ mod tests {
         single.upsert(wrong_arity);
 
         assert!(single.best().is_none());
-        assert!(single.pareto_front().is_empty());
+        assert_eq!(single.pareto_front(), [] as [&FrozenTrial; 0]);
         assert!(single.nadir_point().is_none());
 
         let mut multi = empty_view(vec![Direction::Minimize, Direction::Maximize]);
@@ -518,7 +518,7 @@ mod tests {
         wrong_arity.values = Some(vec![0.0]);
         multi.upsert(wrong_arity);
 
-        assert!(multi.pareto_front().is_empty());
+        assert_eq!(multi.pareto_front(), [] as [&FrozenTrial; 0]);
         assert!(multi.nadir_point().is_none());
     }
 

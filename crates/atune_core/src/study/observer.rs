@@ -52,9 +52,8 @@ pub enum StudyEvent {
         /// The `load` call this event belongs to.
         operation: OperationId,
     },
-    /// The growth rule took a decision for one side of one open parameter
-    /// — a movement (`Crowding`,
-    /// `VetoRolledBack`) or a brake, one variant for all seven
+    /// The growth rule took a decision for one side of one open parameter —
+    /// a movement (`Crowding`, `VetoRolledBack`) or a brake, one variant for all seven
     /// [`GrowthReason`](crate::space::GrowthReason)s, so a live consumer can tell "not crowded" from
     /// "crowded and braked".
     ///

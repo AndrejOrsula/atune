@@ -120,7 +120,7 @@ fn insufficient_data_below_the_trial_floor() {
     let diagnosis = Diagnosis::compute(&view, None);
     assert_eq!(diagnosis.completed, 5);
     assert!(diagnosis.insufficient_data);
-    assert!(diagnosis.findings.is_empty());
+    assert_eq!(diagnosis.findings, [] as [Finding; 0]);
 }
 
 // -------------------------------------------------------------- empty study
@@ -261,7 +261,7 @@ fn boundary_pressure_fires_when_the_top_set_crowds_the_upper_bound() {
     assert_eq!(
         finding.fix.param_line.as_deref(),
         Some("lr=uniform(0, 200)"),
-        "the paste-ready fix doubles the span on the crowded side (the Try line)"
+        "the paste-ready fix doubles the span on the crowded side (the finding's Try line)"
     );
 }
 
@@ -307,8 +307,8 @@ fn boundary_pressure_fires_for_a_multi_objective_study_without_a_best_trial() {
 /// `v >= high`, and both hold when they are equal), so without the
 /// `is_pinned` guard this fixture would draw two self-contradicting
 /// findings ("widen the lower bound" and "widen the upper bound" for the
-/// same already-fixed value) -- and the spec's own worked example
-/// (`--param 'gae_lambda=0.95'`, `Inert`'s fix) is exactly how a pin gets
+/// same already-fixed value) -- and the `Inert` fix's own worked example
+/// (`--param 'gae_lambda=0.95'`) is exactly how a pin gets
 /// created in practice, so this closes a loop the module could otherwise
 /// draw against its own advice.
 ///
@@ -498,7 +498,7 @@ fn interior_requires_at_least_half_the_top_set_to_have_recorded_the_parameter() 
 /// alongside `ScaleMismatch` -- an artifact of measuring a log-shaped
 /// parameter on its declared linear scale, which is exactly what
 /// `ScaleMismatch` itself is reporting. The controller's ruling on that
-/// finding was not to change the rule (the `pressure` is defined on the
+/// finding was not to change the rule (`pressure` is defined on the
 /// declared coordinate; suppressing it would need its own justification) but
 /// to make the test assert the *complete* set of findings rather than
 /// silently tolerating the extra one, so a future change that removes or
@@ -617,7 +617,7 @@ fn scale_mismatch_advises_linear_when_a_wide_log_range_is_actually_narrow() {
     );
 }
 
-/// the stepped-support guard: a stepped float can never legally be
+/// The stepped-support guard: a stepped float can never legally be
 /// logarithmic (`validate` rejects it), so `ScaleMismatch` must not advise
 /// `log` even though the top set otherwise qualifies.
 #[test]
@@ -653,7 +653,7 @@ fn scale_mismatch_suppresses_log_advice_on_a_stepped_float() {
     );
 }
 
-/// the stepped-support guard, integer case: a logarithmic int is forced
+/// The stepped-support guard, integer case: a logarithmic int is forced
 /// to step 1, so advising `log` on `int_step(.., 5)` would silently discard
 /// the user's step. Suppressed even though the top set spans exactly the
 /// qualifying ratio.
@@ -776,7 +776,7 @@ fn inert_fires_for_a_parameter_that_never_mattered() {
     );
 }
 
-/// the sharpest defence: a parameter some trials never suggested is
+/// The importance rule's sharpest defence: a parameter some trials never suggested is
 /// *absent* from `param_importances`'s output, not present with a low score.
 /// Absence must never be read as inert, however unimportant the parameter
 /// looks on the trials that did record it.
@@ -1037,7 +1037,7 @@ fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
 
 // `BudgetStarved`'s generic floor (`MIN_MODEL_TRIALS = 8`, for `Tpe`,
 // `Nsga2` and an unknown sampler) coincides exactly with the module's own
-// `MIN_TRIALS_TO_DIAGNOSE` gate -- sets both to 8 -- so by the time any
+// `MIN_TRIALS_TO_DIAGNOSE` gate -- both are 8 -- so by the time any
 // rule runs at all, `completed >= 8` already, and the generic floor can
 // never be crossed (see `budget_starved_is_silent_once_the_generic_floor_is_cleared`
 // above). `Random`/`Grid`/`Qmc` have no floor at all.
@@ -1211,7 +1211,7 @@ fn widened_doubles_the_span_in_the_right_coordinates() {
         Distribution::float(-100.0, 100.0).unwrap()
     );
 
-    // Log float: the *ratio* doubles, not the span.
+    // Log float: the *ratio* doubles, not the span (the big-step caveat).
     // Compared with a relative tolerance: the doubled bound is a product of
     // inexact decimals, so bit-exactness would pin `0.01 * 1000`'s rounding.
     let log = Distribution::float_log(1e-5, 1e-2).unwrap();
@@ -1242,6 +1242,7 @@ fn widened_doubles_the_span_in_the_right_coordinates() {
     }
 
     // Stepped float: the delta is whole steps, so the grid keeps its anchor
+    // (a fractional delta would re-anchor it under recorded values).
     let stepped = Distribution::float_step(0.0, 1.0, 0.25).unwrap();
     assert_eq!(
         widen(&stepped, Side::High),

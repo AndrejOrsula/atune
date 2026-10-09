@@ -33,11 +33,10 @@ seeds, in parentheses):
 | Sobol beats Random | sphere-2D, shifted-sphere-2D | ≥ 0.05 / 0.03 (measured ~0.30 / 0.25) |
 | TPE beats Sobol | shifted-sphere-2D, Branin | > 0 (measured ~0.08 / 0.25) |
 
-The claims are **scoped to where they are genuinely true**. Sobol's
-low-discrepancy advantage is a coverage property that weakens with dimension:
-it loses to Random on the 5-D sphere and is only marginal on Branin, so the gate
-does not assert it there. Asserting a false ordering would reproduce the failure mode this oracle is
-designed to catch.
+The claims are **scoped to the comparisons the gate establishes**. Sobol's
+low-discrepancy advantage is a coverage property that weakens with dimension;
+the ordering gate asserts it only on the 2-D smooth problems.
+A false ordering would be wrong in a way that looks right.
 
 ### Regenerating the pinned baseline
 
@@ -55,8 +54,7 @@ Review the diff; that file is the record of the sampler's quality.
 ## 2. One oracle per algorithm (also in the normal test gate)
 
 The ordering gate above covers `Random`/`Sobol`/`Tpe` and deliberately nothing
-else. Every algorithm added after it brought its own oracle instead of being
-folded in, because "TPE beats Random on a bowl" cannot say whether a *scheduler*
+else. Every other algorithm has its own oracle instead, because "TPE beats Random on a bowl" cannot say whether a *scheduler*
 prunes the right trials or whether a **cost-aware** sampler is actually using the
 cost:
 
@@ -76,19 +74,15 @@ Two rules they share, and they are the point of the file count:
   An advantage that appears on every problem is a bug in the oracle, so where the
   advantage genuinely vanishes the test says so instead of hiding it.
 
-One more benchmark rides in the same gate but answers a *product* question
-rather than an algorithm one: `tests/open_range.rs`, which compares the
-manual diagnose → widen → warm-start loop with a fixed range on misplaced-optimum
-and control problems (including a
-log-scaled arm — the one shape `Var` grew its `log` flag for) and reports the
-gap to each problem's known optimum. Its third arm drives the
-same problems with the *automatic* growth policy, so the manual loop and the
-policy are compared on trials-to-threshold under one harness.
-`cargo test --locked -p atune_bench --test open_range -- --nocapture` prints the table.
-Its sibling `tests/calibration.rs` is a calibration sweep: it measures
-the pressure-threshold's detection and false-fire margins per problem and
-sampler, printing medians and asserting only the established facts (`Tpe`
-detects a misplaced bound, `Random` never does, smooth controls stay silent).
+One more benchmark in the same gate answers a product question:
+`tests/open_range.rs` compares the manual diagnose → widen → warm-start loop,
+a fixed range, and the automatic growth policy on misplaced-optimum and control
+problems (one log-scaled), and asserts the outcomes that would falsify open
+spaces. `cargo test --locked -p atune_bench --test open_range -- --nocapture`
+prints the table. Its sibling `tests/calibration.rs` measures the pressure
+threshold's detection and false-fire margins per problem and sampler, asserting
+only established facts (`Tpe` detects a misplaced bound, `Random` never does,
+smooth controls stay silent).
 
 ## 3. The kurobako solver adapter (`atune-solver`)
 
@@ -103,11 +97,9 @@ layer (`CONTINUOUS`/`DISCRETE`/`CATEGORICAL`, `UNIFORM`/`LOG_UNIFORM`). See the
 ### Flags
 
 - `--sampler <random|sobol|qmc|tpe|gp|cmaes|auto>` (default `tpe`; `qmc` is an
-  alias of `sobol`). `gp` is the GP-EI sampler, `cmaes` the CMA-ES one,
-  and `auto` the rule-based picker — three newer algorithm choices, reachable
-  here so an *external* benchmark can rank them next to Optuna's own solvers.
-  They are deliberately not part of the in-tree quality gate above, which keeps
-  measuring exactly `Random`/`Sobol`/`Tpe`. `auto` can resolve to a sampler with
+  alias of `sobol`). `gp` (GP-EI), `cmaes`, and `auto` (the rule-based picker)
+  are reachable here so an external benchmark can rank them next to Optuna's
+  solvers; the in-tree quality gate measures only `Random`/`Sobol`/`Tpe`. `auto` can resolve to a sampler with
   no flag of its own; see *Reading an `auto` result* below.
 - `--budget <trials>` (default 100). kurobako **never transmits its budget to a
   solver** — the protocol has no field for it; kurobako simply stops calling
@@ -144,81 +136,29 @@ search past that trial, and the stderr line is where the boundary is recorded.
 The substitution deliberately happens *at exhaustion*, never at construction:
 swapping `Grid` out up front would benchmark a sampler `auto` did not choose.
 
-### Verified against kurobako 0.2.10 (2026-07-25)
+### Verified against kurobako 0.2.10
 
-This adapter has been run end to end against the real binary. `atune-tpe`
-reached best **2.941616 ± 0.155291** against kurobako's own `random` at
-**9.592990 ± 2.185300** on `sigopt` Ackley(dim=2), budget 40 × 3 repeats,
-**`--seed 7`** — the exact invocation is in *Reproducing the live run* below.
-The seed is part of the claim: every arm is reseeded from it, so seeds 3 and
-20260725 give different (still TPE-favouring) numbers. What that run
-established:
+Live runs against the real binary (invocation under *Reproducing the live
+run*) cover continuous `UNIFORM`, `LOG_UNIFORM` (the exact inverse of
+kurobako's `problem ln` wrapper), `DISCRETE` (half-open `[low, high)` maps to
+`Int(low, high - 1)`), and, through temporary external problems, `CATEGORICAL`
+and `DISCRETE` + `LOG_UNIFORM` (protocol coverage only; no fixture). kurobako
+itself refuses multi-objective problems. The adapter runs `after_trial` where
+the study loop does, so stateful arms such as CMA-ES adapt, and an exhausted
+search space does not abort the run.
 
-- **Continuous `UNIFORM`**, the create/ask/tell/drop flow, the id counter and
-  the line framing — a full session runs and optimizes.
-- **`LOG_UNIFORM` is exactly right.** kurobako's `problem ln` wrapper converts a
-  `UNIFORM [a, b]` domain into `LOG_UNIFORM [eᵃ, eᵇ]` and evaluates `f(ln x)`.
-  Running the same solver and seed on the plain and the wrapped problem produced
-  **byte-identical objective values for every trial**, with the suggested
-  parameters differing by exactly `exp` (`3.974182045260828` ↔
-  `53.20657852888938`). Only a log transform that is the exact inverse of
-  kurobako's does that.
-- **`DISCRETE` is translated with the right off-by-one.** kurobako sends
-  `{"type":"DISCRETE","low":-5,"high":2}` (half-open) and the adapter maps it to
-  `Int(low, high - 1)`; the live session stayed in `[-5, 1]` and reached both
-  ends.
-- **Multi-objective is refused by kurobako itself** — `Error: Incapable (cause; assertion failed: incapables=[MultiObjective])` — because the solver spec does
-  not advertise the capability. That refusal is the protection: a capability
-  advertised without being implemented would not fail, it would report plausible
-  wrong numbers.
-- **The stateful arm adapts.** `atune-cmaes` reached **0.001012 ± 0.000584**
-  against `atune-random` at **0.155862 ± 0.208828** on `sigopt` Sphere(dim=2),
-  budget 100 × 3 repeats, `--seed 7`. The adapter runs the sampler's
-  `after_trial` callback exactly where the real study loop does; without it
-  CMA-ES's covariance never adapts and the same comparison is a tie (measured
-  0.132 vs 0.161 before the callback was wired).
-- **An exhausted search space does not abort the run** — see the substitution
-  note under *Flags*. `--sampler auto --budget 100` on the 49-point
-  `sigopt` Sphere(dim=2, int=\[0,1\]) completes, where it previously ended the
-  whole recipe with `Error: Other (cause; search space exhausted)`.
+Not covered: concurrency (the adapter does not advertise `CONCURRENT`),
+conditionals (`CONDITIONAL`), and multi-step/pruning problems; the solver always
+asks for evaluation to the last step.
 
-**Not covered by that July 25 live run**:
-
-- **`CATEGORICAL`.** No kurobako *built-in* problem offers a categorical domain
-  without a multi-gigabyte dataset (`nasbench`, `hpobench`), so this row of the
-  translation table then rested on the in-tree protocol tests alone.
-- **`DISCRETE` + `LOG_UNIFORM`.** No built-in emits the pair either. The `ln`
-  wrapper looks like the way to get one, but it converts only *continuous*
-  variables: `kurobako problem ln "$(kurobako problem sigopt --dim 3 --int=0 --int=1 --int=2 sphere)"` still transmits `DISCRETE` + `UNIFORM`. The row is
-  implemented because the wire format allows a third-party problem to pair them,
-  not because that live run exercised it.
-- **Concurrency** (the adapter does not advertise `CONCURRENT`), **conditionals**
-  (`CONDITIONAL`), and **multi-step / pruning problems** — the solver always asks
-  for evaluation to the last step.
-
-On 2026-09-19, bounded live checks with real kurobako 0.2.10 and the `an earlier source revision`
-TPE solver exercised both missing domain combinations through temporary external
-problems: three categorical choices and discrete `[1,9)` with `LOG_UNIFORM`.
-Each completed ten evaluations, one repeat and concurrency one, with in-domain
-integer parameters and no protocol errors; the run recorded its commands, retained
-study inputs, wire logs and result hashes. These twenty evaluations establish
-the named protocol coverage, not comparative performance or full benchmark
-certification. Concurrency, conditionals and multi-step/pruning remain outside
-the live acceptance scope above; no published measurements changed.
-
-The ordinary atune_bench test gate has no kurobako binary; the scheduled
-benchmark job installs one separately. What the live run proved is held in
-place by data rather than prose: `tests/fixtures/kurobako-0.2.10/` stores the
-exact bytes kurobako sent (its `README.md` records the version, recipes and date), and
-`--test kurobako_wire` replays them through the real binary — asserting the
-message-for-message answers, the `exp` invariance between the plain and
-`ln`-wrapped captures, the half-open discrete boundary, and byte-identical
-replay for every `--sampler` arm. The same file also **closes the loop**
-(ask → evaluate the point that came back → tell), which a replayed capture
-cannot do and which is the only way to see a stateful sampler learn: it pins
-CMA-ES's dependence on the values it is told and the exhausted-space
-substitution above. `--test solver_cli` covers the binary's own argument
-handling and framing.
+The ordinary test gate has no kurobako binary. `tests/fixtures/kurobako-0.2.10/`
+stores the exact bytes kurobako sent (its `README.md` records version, recipes,
+and date), and `--test kurobako_wire` replays them through the real binary,
+asserting the answers, the `exp` invariance, the half-open discrete boundary,
+and byte-identical replay for every `--sampler` arm. It also closes the loop
+(ask → evaluate → tell) to pin CMA-ES's dependence on told values and the
+exhausted-space substitution. `--test solver_cli` covers argument handling and
+framing.
 
 ### Reproducing the live run
 
@@ -254,10 +194,5 @@ discrete runs; `kurobako problem zdt 1` is the multi-objective refusal.
 The single-solver invocation above is the adapter's own smoke test. The *full*
 matrix — every atune arm against an Optuna reference arm on the same problems,
 budget and seeds, distilled into the candidate benchmark page — lives in
-[`bench/`](bench/README.md), with its own README, its reproduction script, and
-the committed `summary.json` / `RESULTS.md` / `benchmark.html` of the last run.
-Nothing in `bench/` is compiled into any crate. The scheduled and manually
-dispatched benchmark workflow runs it when the external harness is available;
-the resulting artifact is a candidate until a reviewed change replaces the
-committed `summary.json`, `RESULTS.md`, `benchmark.html`, and generated docs
-blocks. It can also be run on demand from the binary this crate builds.
+[`bench/`](bench/README.md), whose README owns its reproduction, committed
+artifacts, and candidate-review rule.

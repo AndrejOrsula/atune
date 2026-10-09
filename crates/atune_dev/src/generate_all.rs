@@ -1,9 +1,8 @@
 //! `generate-all`: the list of generated pages, and the driver over it.
 //!
 //! Adding a page is one `GeneratedDoc` implementation plus one line in
-//!
-//! the only place that knows how many pages exist, so `--mode check` cannot
-//! silently stop covering one.
+//! [`generators()`]. The list is the only place that knows how many pages
+//! exist, so `--mode check` cannot silently stop covering one.
 
 use crate::error::Error;
 use crate::generated_doc::{GeneratedDoc, Mode, Outcome, run_one};
@@ -11,14 +10,13 @@ use crate::generators;
 
 /// Every generated page, in the order they are processed.
 ///
-/// The generator handles the first three, it added the three Python stubs.
-///The generator also adds the five after them. **All eleven need nothing but the workspace.** the
-/// *Needs* column says
-/// `api-links` needs a built wheel and therefore waits for `docs.yml`; measured at
-/// it does not — the Python half of its map is the live module's own
-/// symbol set, which `append_to_inittab!` delivers in-process exactly as it does
-/// for `pystub`. So `--mode check` covers all eleven in the fast
-/// per-push gate.
+/// The first three are the original reference pages, the next three are the
+/// Python stubs, and the five after them came later. **All eleven need nothing
+/// but the workspace.** `api-links` was once recorded as needing a built wheel
+/// and therefore waiting for `docs.yml`; measured, it does not — the Python half
+/// of its map is the live module's own symbol set, which `append_to_inittab!`
+/// delivers in-process exactly as it does for `pystub`. So `--mode check` covers
+/// all eleven in the fast per-push gate.
 ///
 /// `api-links` is processed last on purpose: it reads the same live module the
 /// Python stubs do, and running after them means a `--mode write` cannot leave

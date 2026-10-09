@@ -2,7 +2,7 @@
 // whole file compiles away; keep the empty crate documentation-clean.
 #![allow(missing_docs)]
 #![cfg(feature = "system")]
-//! Journal concurrency and locking across real processes.
+//! Concurrency and locking, across **real processes**.
 //!
 //! The journal's headline use is a SLURM array of workers against one file on a
 //! shared filesystem, with no coordinator.

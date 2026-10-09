@@ -1,6 +1,6 @@
 //! Fidelity tests for `atune export --optuna` and `atune::optuna_compat`.
 //!
-//! Two layers, mirroring the slice's honesty requirement:
+//! Two layers:
 //!
 //! - **Always-run, pure-Rust structural checks**: build a nontrivial atune
 //!   study, export it, and re-parse the op log with `serde_json` — so the format

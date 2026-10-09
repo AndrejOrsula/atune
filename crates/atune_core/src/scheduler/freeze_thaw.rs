@@ -326,12 +326,12 @@ pub fn fit_pow3(points: &[(f64, f64)]) -> Option<Pow3Fit> {
         return None;
     }
 
-    // The extrapolation fail-safe: a fit that
-    // converged is not automatically evidence. Reject an **unsupported
-    // extrapolation** — a mirage asymptote on a still-rising curve — so the
-    // scheduler never freezes a genuinely-good decelerating trial because a worse
-    // still-rising one projects above it. Both guards work in the fit's rising
-    // frame (larger is better; the minimize negation is already applied upstream).
+    // The extrapolation fail-safe: a fit that converged is not automatically
+    // evidence. Reject an **unsupported extrapolation** — a mirage asymptote on
+    // a still-rising curve — so the scheduler never freezes a genuinely-good
+    // decelerating trial because a worse still-rising one projects above it.
+    // Both guards work in the fit's rising frame (larger is better; the
+    // minimize negation is already applied upstream).
     //
     // (1) Shape: a near-linear fit (`α` below the floor) is still rising, with no
     //     asymptote to extrapolate — see [`MIN_ALPHA`].
@@ -761,7 +761,8 @@ impl Scheduler for FreezeThaw {
     ///
     /// # Errors
     ///
-    /// Never — the decision is total.
+    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if the selected
+    /// objective is not present in the study.
     fn on_report(
         &self,
         study: &StudyView,
@@ -769,6 +770,13 @@ impl Scheduler for FreezeThaw {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
+        if self.obj >= study.directions().len() {
+            return Err(crate::error::Error::InvalidSpace(format!(
+                "FreezeThaw objective index {} is outside the study's {} objective(s)",
+                self.obj,
+                study.directions().len()
+            )));
+        }
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };
@@ -930,11 +938,40 @@ mod tests {
         TrialMeta::derive(TrialId::new(id), TrialNumber::new(number), 0)
     }
 
-    // ---- the pow-3 least-squares fit: the exact golden -----------------
+    /// An out-of-range objective selector is rejected at the report boundary,
+    /// before the report can be accumulated in the scheduler's curve store.
+    #[test]
+    fn invalid_objective_selector_is_rejected_before_recording() {
+        let ft = FreezeThaw::new(1).unwrap().with_objective(1);
+        let v = view(Direction::Maximize);
+        let reporter = meta(9, 9);
+
+        assert!(matches!(
+            Scheduler::on_report(&ft, &v, &reporter, 1, &[0.5]),
+            Err(crate::error::Error::InvalidSpace(_))
+        ));
+        assert!(ft.state().unwrap().is_none());
+    }
+
+    /// A short report for a valid selector retains the existing continue behavior.
+    #[test]
+    fn valid_objective_selector_continues_on_a_short_report() {
+        let ft = FreezeThaw::new(1).unwrap().with_objective(0);
+        let v = view(Direction::Maximize);
+        let reporter = meta(9, 9);
+
+        assert_eq!(
+            Scheduler::on_report(&ft, &v, &reporter, 1, &[]).unwrap(),
+            Decision::Continue
+        );
+        assert!(ft.state().unwrap().is_none());
+    }
+
+    // ---- the pow-3 least-squares fit: the exact golden ----------------------
 
     /// A noise-free curve generated from a **known** `(a, α, c)` is recovered by
     /// the fit to a tight tolerance — the multi-point exact golden the
-    /// discipline demands. The math the test
+    /// exact-golden discipline demands. The math the test
     /// asserts against is derived independently in the fit's own doc comment
     /// (residual `r = y − (c − a·t^(−α))`, Jacobian `[t^(−α), −a·t^(−α)·ln t, −1]`).
     #[test]
@@ -977,7 +1014,7 @@ mod tests {
         );
     }
 
-    /// error injection — the fit must *bite*. A classic mistake is to read
+    /// Error injection — the fit must *bite*. A classic mistake is to read
     /// the asymptote off the **last observed value** instead of extrapolating;
     /// for a curve still far from its limit the two differ by a wide margin, so a
     /// test that confused them would be provably wrong.
@@ -994,7 +1031,7 @@ mod tests {
         assert!(fit.c - last_value > 0.15, "and the gap is not negligible");
     }
 
-    /// error injection — fitting the **wrong sign** (a falling model to a
+    /// Error injection — fitting the **wrong sign** (a falling model to a
     /// rising curve, i.e. forgetting the minimize/maximize negation) does not
     /// recover the true asymptote. Here a rising curve fed as if it were a
     /// minimize curve (negated) must *not* reproduce the maximize asymptote.
@@ -1034,7 +1071,7 @@ mod tests {
     /// FIX A — the extrapolation fail-safe: a **still-rising** early-window curve
     /// declines to fit (its inflated asymptote is a mirage that would freeze a
     /// genuinely-better plateaued trial), while a genuine decelerating plateau, a
-    /// flat plateau, and the golden all still fit to the right asymptote.
+    /// flat plateau, and the exact golden all still fit to the right asymptote.
     #[test]
     fn a_still_rising_curve_declines_to_fit() {
         // (1) A straight line has no asymptote to extrapolate (α → 0): rejected.
@@ -1070,13 +1107,13 @@ mod tests {
             "a slow saturating early window mirages a high asymptote"
         );
 
-        // (3) The golden still fits, recovering (a, α, c) — the mirage guards
+        // (3) The exact golden still fits, recovering (a, α, c) — the mirage guards
         // must not touch a genuine multi-point plateau.
         let golden: Vec<(f64, f64)> = pow3_curve(2.0, 0.5, 1.0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
             .iter()
             .map(|&(s, v)| (s as f64, v))
             .collect();
-        let gf = fit_pow3(&golden).expect("the golden pow-3 still fits");
+        let gf = fit_pow3(&golden).expect("the exact golden pow-3 still fits");
         assert!(
             (gf.c - 1.0).abs() < 1e-3,
             "golden asymptote recovered: {}",
@@ -1334,7 +1371,7 @@ mod tests {
             &pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3, 4]),
         ));
         let finished = completed(1, 0.5, &pow3_curve(0.5, 1.0, 0.5, &[1, 2, 3, 4]));
-        assert!(ft.on_trial_end(&v, &finished).unwrap().is_empty());
+        assert_eq!(ft.on_trial_end(&v, &finished).unwrap(), [] as [Command; 0]);
     }
 
     // ---- state persistence --------------------------------------------------
@@ -1469,7 +1506,7 @@ mod tests {
             0.95,
             &pow3_curve(0.9, 1.0, 0.95, &[1, 2, 3, 4]),
         ));
-        assert!(ft.resume_candidates(&empty).unwrap().is_empty());
+        assert_eq!(ft.resume_candidates(&empty).unwrap(), [] as [Command; 0]);
     }
 
     /// The pause decision is a pure function of its inputs: identical calls decide
