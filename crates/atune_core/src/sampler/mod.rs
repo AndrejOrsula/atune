@@ -201,6 +201,22 @@ pub trait Sampler: Send + Sync {
         false
     }
 
+    /// Whether this sampler reads [`FrozenTrial::constraints`] on the views it
+    /// is asked with.
+    ///
+    /// Constraint values live in a per-trial state blob, not on the trial
+    /// record, so a view synced from storage carries none. A sampler that
+    /// returns `true` has the study attach them to every completed and pruned
+    /// trial of its ask-time view, at the cost of one state read per newly
+    /// synced finished trial. The default is `false`: the view stays raw and
+    /// the sampler pays nothing. [`after_trial`](Sampler::after_trial) receives
+    /// the finishing trial's constraints either way.
+    ///
+    /// [`FrozenTrial::constraints`]: crate::trial::FrozenTrial::constraints
+    fn reads_constraints(&self) -> bool {
+        false
+    }
+
     /// Restores a sampler from a previously [persisted](Sampler::state) blob.
     ///
     /// The framework calls this **once**, when a study is constructed or

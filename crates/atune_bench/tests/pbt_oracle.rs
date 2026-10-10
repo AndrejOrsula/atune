@@ -19,7 +19,7 @@
 //! given platform** ([`pbt_is_deterministic_same_seed_same_population`]). The
 //! reward and the log-scaled sampler use `libm` transcendentals (`log10`,
 //! `powf`, `ln`/`exp`), and bit-exactness is a per-platform property
-//! — so the *headline* claims below are asserted
+//! (`docs/concepts/determinism.md`) — so the *headline* claims below are asserted
 //! as **margins and directions with tolerance**, robust to a last-ULP wobble,
 //! rather than as exact goldens. That is the same tolerance stance the design
 //! reserves for the faer-backed numeric paths.

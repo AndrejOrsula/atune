@@ -7,7 +7,7 @@
 //! [`LearningCurve`]s whose outcome is *knowable*: the curves and the sequential
 //! (single-worker) completion order fix the competitor set the scheduler sees at
 //! each decision point, so the pruned set is exact and reproducible
-//! — this is **not** oniro: the schedulers
+//! (`docs/concepts/determinism.md`). This is **not** oniro: the schedulers
 //! are validated on synthetic curves here, so the gate needs no live training
 //! run.
 //!
@@ -383,7 +383,7 @@ fn scheduling_is_deterministic_same_seed_same_pruned_set() {
 
 // ======================== 7. pruned objective = last intermediate, end to end
 
-/// The pruned-adopts-last-intermediate rule,
+/// The pruned-adopts-last-intermediate rule (`docs/concepts/study-and-trial.md`),
 /// verified through the whole study — the value is read back from storage, not
 /// asserted on a hand-built trial.
 #[test]

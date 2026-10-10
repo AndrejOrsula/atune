@@ -20,6 +20,8 @@
 //!    add one prior kernel for regularization.
 //! 3. The evaluator reads `pdf(x)` at every grid point `x` and forms the
 //!    Pearson divergence between the top-set and region densities.
+// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 use atune_core::space::{Distribution, ParamValue};
 
 /// The numeric grid resolution, `n_steps` in the paper. Overridden downwards

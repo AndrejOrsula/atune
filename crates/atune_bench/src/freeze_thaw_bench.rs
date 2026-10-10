@@ -25,6 +25,7 @@
 //! Everything is single-worker (`parallelism(1)`, the wasm-clean path) with a
 //! fixed seed, so the whole pause/resume trajectory — and therefore the exact
 //! paused and resumed sets — is reproducible
+//! (`docs/concepts/determinism.md`).
 
 use crate::synthetic::{LabeledCurve, noise_seed};
 use atune_core::id::TrialId;
@@ -160,7 +161,7 @@ pub struct TrialOutcome {
     pub resumed: bool,
     /// The step of the trial's most advanced recorded checkpoint reference, if
     /// any — proof that a paused trial *keeps* its checkpoint (atune moves the
-    /// reference, never the bytes).
+    /// reference, never the bytes, `docs/extending/objective-and-executor.md`).
     pub latest_checkpoint_step: Option<u64>,
 }
 
@@ -263,7 +264,7 @@ pub fn run(
         let trial_seed = noise_seed(seed, number);
         let id = ctx.meta().id.get();
         // Continue from the checkpoint a resume handed us, so a thawed trial
-        // advances rather than replays.
+        // advances rather than replays (`docs/extending/objective-and-executor.md`).
         let start = ctx.parent_step().unwrap_or(0);
         for step in (start + 1)..=final_step {
             ctx.record_checkpoint(step, format!("ckpt/{id}/{step}"))?;

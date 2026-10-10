@@ -22,7 +22,7 @@
 //! tested with no window and no GPU (the `atune report` inline-SVG and
 //! `atune top` `render_into` precedent); the app shell only maps that geometry
 //! onto the screen. `egui`/`eframe` are confined entirely to this crate and
-//! never reach `atune_core`.
+//! never reach `atune_core`, keeping browser-specific dependencies out of the core.
 //!
 //! The views, in priority order: optimization history +
 //! running trials; per-seed band curves (the unique multi-seed view); parallel

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 
-use crate::errors::err_to_py;
+use crate::errors::{AtuneError, err_to_py};
 
 /// An opaque, immutable handle to a configured core scheduler.
 ///
@@ -261,8 +261,12 @@ pub(crate) fn wilcoxon(
 /// explores by perturbing its scalar hyperparameters by `perturb_down`/
 /// `perturb_up`. `frozen` names scalar *shape* parameters (an integer network
 /// width) the explore step must never perturb, so a fork child inherits them
-/// verbatim and the parent checkpoint still loads. A zero interval surfaces the
-/// core error.
+/// verbatim and the parent checkpoint still loads. `horizon` declares the
+/// final report step: a report at or past it is recorded but never forks.
+/// `tie_break` is `"strict"` (default: members tied with the reporter never
+/// count against it, so a fully tied population never exploits) or `"seeded"`
+/// (the reporter takes a reproducible random place among its ties). A zero
+/// interval or horizon raises.
 #[pyfunction]
 #[pyo3(
     name = "Pbt",
@@ -274,11 +278,17 @@ pub(crate) fn wilcoxon(
         perturb_down=0.8,
         perturb_up=1.2,
         frozen=None,
+        horizon=None,
+        tie_break="strict",
     )
 )]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "pyo3 extracts the frozen names into an owned Vec"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one keyword of the Python factory"
 )]
 pub(crate) fn pbt(
     interval: u64,
@@ -287,14 +297,35 @@ pub(crate) fn pbt(
     perturb_down: f64,
     perturb_up: f64,
     frozen: Option<Vec<String>>,
+    horizon: Option<u64>,
+    tie_break: &str,
 ) -> PyResult<Scheduler> {
-    use atune_facade::scheduler::{Pbt, Perturb};
+    use atune_facade::scheduler::{Pbt, Perturb, TieBreak};
+
+    let ties = match tie_break {
+        "strict" => TieBreak::Strict,
+        "seeded" => TieBreak::Seeded,
+        other => {
+            return Err(AtuneError::new_err(format!(
+                "tie_break must be \"strict\" or \"seeded\", got {other:?}"
+            )));
+        }
+    };
 
     let mut scheduler = Pbt::new(interval)
         .map_err(err_to_py)?
         .with_bottom_fraction(bottom_fraction)
         .with_top_fraction(top_fraction)
-        .with_perturb(Perturb::factors(perturb_down, perturb_up));
+        .with_perturb(Perturb::factors(perturb_down, perturb_up))
+        .with_tie_break(ties);
+    if let Some(final_step) = horizon {
+        if final_step == 0 {
+            return Err(AtuneError::new_err(
+                "a PBT horizon must be at least 1: step 0 is the start line, not a final report",
+            ));
+        }
+        scheduler = scheduler.with_horizon(final_step);
+    }
     if let Some(names) = frozen {
         scheduler = scheduler.with_frozen(names);
     }

@@ -43,6 +43,31 @@ them as `create_study` keywords with lowercase string values:
 Your objective does not change shape. It is called once per replicate and returns
 one number; the fan and the aggregation happen around it.
 
+## Prune a fan at its rungs
+
+A pruner sees a fan's per-step aggregate only once every replicate has reported
+that step. By default the replicates run one after another, so that happens when
+the last replicate finishes: every replicate trains to the end before the pruner
+can cut the trial. `StudyBuilder::fan_sync_steps` in Rust, or
+`create_study(..., fan_sync_steps=[...])` in Python, runs the fan in segments
+instead. Each replicate runs to the first sync step, the pruner decides
+on the aggregates reported so far, and only then do the replicates continue to
+the next step. Pass the pruner's rung steps, for example
+`.fan_sync_steps(asha.ladder().rungs().to_vec())`.
+
+A replicate stops at a sync step when its `report` returns the pause error, so
+the objective must be resumable. Record a checkpoint before reporting, return
+the error (in Python, let `atune.Paused` propagate), and start the next run from
+`ctx.parent_checkpoint()` at `ctx.parent_step()` (`trial.parent_checkpoint` and
+`trial.parent_step` in Python). Inside a fan each replicate keeps its own checkpoint
+references, so `parent_checkpoint()` is always that replicate's latest. An
+objective without checkpoints still gets the same reports, but repeats its
+earlier work in each segment, and a fidelity budget counts only each
+replicate's highest step, not the repeated work. An objective that never
+reports, such as a `Subprocess` objective, runs each replicate to completion in
+its first segment, exactly as without sync steps. The sync steps belong to the handle and are not
+stored, so a resumed study must pass them again, to `load_study` in Python.
+
 ## Re-evaluate on validation seeds
 
 Tuning-set performance is optimistic by construction — you selected on it.
@@ -53,7 +78,12 @@ selection. The listing above ends with the call:
 `reevaluate` takes the top *k* trials by tuning score, runs them on the validation
 seeds, and reports both aggregates and their **gap**. Treat the gap as a
 diagnostic, not a guarantee that the ranking generalises. The test replicates
-are stored on the trials while their tuning objectives remain unchanged.
+are stored on the trials while their tuning objectives remain unchanged. A later
+`reevaluate` reuses a candidate's complete stored test set instead of rerunning
+it, and reruns any set left partial or failed by an interruption. Candidates
+are ranked feasibility-first on the constraints their test replicates record,
+so a configuration that is feasible while tuning but violates on validation
+seeds is not reported as the validation winner.
 
 The validation ranking can differ from the tuning ranking. If you use it to
 choose a winner, report that choice as validation-selected; do not present the
@@ -91,12 +121,7 @@ Multiplicatively more compute: `n_seeds` replicates per trial, plus
 `n_test_seeds × k` for the re-evaluation. Three tuning seeds turn a 100-trial study
 into 300 evaluations.
 
-Choose the seed count against both noise and compute cost. Three seeds improve
-replication over a single seed, but atune's IQM is the arithmetic mean at that
-count, so it does not trim outliers. More seeds increase evaluation cost and
-allow the IQM's trimming rule to take effect; fewer trials may then fit the same
-budget. Report the count and per-seed variation so readers can interpret the
-aggregate.
+Report the seed count and per-seed variation with the aggregate.
 
 ## Next
 

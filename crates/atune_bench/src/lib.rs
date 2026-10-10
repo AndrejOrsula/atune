@@ -26,7 +26,7 @@
 //!   protocol-shape and message-cycle tests.
 //!
 //! Both faces drive the real `atune_core` samplers at the sampler seam
-//! nothing here re-implements a sampler, and
+//! (`docs/extending/sampler.md`); nothing here re-implements a sampler, and
 //! everything is deterministic given `(sampler, problem, seed, budget)`
 //! ([`harness`]).
 //!

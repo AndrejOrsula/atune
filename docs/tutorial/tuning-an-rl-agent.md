@@ -41,13 +41,8 @@ around it. A study can declare:
 |---|---|
 | **Tune seeds**, *k* | Each trial is evaluated *k* times, once per seed. The trial's objective — the one number the sampler ranks — is an aggregate over those *k* results. Per-seed results are kept, never lost to the aggregate. |
 | **Test seeds**, *m* | A disjoint set, used by nothing during the search. They exist for the final stage only, so a configuration is never tested on a seed it was tuned on. |
-| **Pairing** | `paired` (the default) uses the *same* tune seeds for every trial — common random numbers, which removes seed luck from the comparison between trials. `independent` gives each trial its own. |
-| **Aggregate** | `mean`, `median`, `iqm` (the interquartile mean, robust to one lucky or unlucky seed) or a mean penalised by the spread. |
-
-One detail about the interquartile mean that is easy to trip over: it trims
-`floor(k/4)` results from each end, so for *k* of 3 or fewer it trims nothing and
-is exactly the mean. Asking for `iqm` with three tune seeds is not wrong, but it
-is not yet robust either.
+| **Pairing** | `paired` (the default) uses the *same* tune seeds for every trial — common random numbers, which controls shared seed effects (configuration-by-seed interactions remain). `independent` gives each trial its own. |
+| **Aggregate** | `mean`, `median`, `iqm` (the interquartile mean, which trims outliers once there are enough seeds) or a mean penalised by the spread. |
 
 Then, after the search, a **re-evaluation** stage takes the best few trials by
 their tune score and runs them again on the held-out seeds. Here is a study with
@@ -131,10 +126,7 @@ The protocol is the same. Three things around it are different:
   away good configurations. The remedies in the catalogue are a patience
   decorator that suppresses pruning until a trial has genuinely stopped
   improving, and a median pruner that only prunes when the gap exceeds the
-  spread of its competitors. Pruning saves no compute inside a multi-seed
-  fan: every replicate runs first, then atune reports the per-step aggregate of
-  the steps all replicates reached, and the scheduler's decision applies to the
-  whole trial.
+  spread of its competitors.
 
 ## Where to go next
 

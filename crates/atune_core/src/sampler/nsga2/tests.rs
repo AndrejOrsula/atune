@@ -6,6 +6,9 @@
 //! replays the *same* `ChaCha8Rng` stream (there is no closed form for `ChaCha`)
 //! but applies the formula to it independently, which is what the CMA-ES golden
 //! does and what makes an equation error visible.
+// Design provenance:
+// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::float_cmp,

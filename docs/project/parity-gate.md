@@ -19,7 +19,6 @@ contract, asserted across the binding boundary.
 - `cargo dev check-parity --rust-golden` runs only the Rust arms and compares
   each against a committed golden file. No Python needed, which is why this half
   runs in the fast per-push gate.
-- `cargo dev run-examples` runs every example, paired or not.
 
 **When it reddens.** The failure names the pair, the first differing key, and
 both values with their bit patterns. Work through these in order:

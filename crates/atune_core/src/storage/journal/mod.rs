@@ -132,6 +132,9 @@
 //! renaming that ticket over the journal. A stale writer paused after its final
 //! identity/epoch check cannot recreate its removed ticket, so its attempted
 //! publication fails after takeover instead of poisoning replay.
+// Design provenance:
+// the storage seam and the trial lifecycle —
+// `docs/concepts/storage.md`, `docs/concepts/study-and-trial.md`.
 
 mod admission;
 mod durable_dir;

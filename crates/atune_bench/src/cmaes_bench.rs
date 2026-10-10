@@ -44,7 +44,7 @@
 //! # How the claims are stated
 //!
 //! Win-**rates** over a seed set, with thresholds taken from a measured 64-seed
-//! sweep, never per-seed universals — the DEHB
+//! sweep, never per-seed universals (`docs/project/contributing.md#numerical-validation`) — the DEHB
 //! oracle once asserted a ~94 %-true property as universal. Structural
 //! properties of the fixtures (the condition number, the orthogonality of the
 //! rotation, the location of the optimum) stay hard assertions, because those
@@ -57,7 +57,7 @@
 //! run is reproducible ([`run`] is a pure function of
 //! `(searcher, landscape, budget, seed)`). CMA-ES is stateful and
 //! history-dependent, so that is single-worker determinism plus replayability,
-//! never trial-number-indexed determinism.
+//! never trial-number-indexed determinism (`docs/concepts/determinism.md`).
 //!
 //! [`Cmaes`]: atune::cmaes::Cmaes
 

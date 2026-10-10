@@ -8,7 +8,7 @@
 //! **byte-identical** journal every time. Background runtime renewal is not
 //! part of this fixed schedule; it is covered by runtime integration tests.
 //! This is the golden-trace
-//! discipline used across the `shared Rust` ecosystem (
+//! discipline used across the `shared Rust` ecosystem (`docs/concepts/determinism.md`:
 //! *"golden tests replay full studies byte-for-byte"*), and it is what makes an
 //! accidental change to the on-disk format impossible to land: any drift in the
 //! record layout, the field order, the float spelling or the map ordering

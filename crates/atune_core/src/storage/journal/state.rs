@@ -24,6 +24,9 @@
 //! and replay checks it — a mismatch means the file was edited or interleaved
 //! by something that was not holding the lock, and is reported rather than
 //! papered over.
+// Design provenance:
+// the trial lifecycle and fail-over — `docs/concepts/study-and-trial.md`.
+
 use super::admission::{self, JournalLimits};
 use super::record::{
     AssignmentRepr, FencedMutationOp, JsonF64, LifecycleStateWrite, Op, OutboxEffectKeyRepr,

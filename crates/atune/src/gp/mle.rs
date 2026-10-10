@@ -48,6 +48,9 @@
 //! median-heuristic point is always one of the starts**, and its LML is taken as
 //! the floor of the search, so the fit can never return a *worse* LML than the
 //! heuristic — an exact monotonic guarantee, tested.
+// Design provenance: the determinism contract — `docs/concepts/determinism.md`;
+// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 use super::kernel::{euclidean_distance, matern52, matern52_dlengthscale};
 use super::linalg::Cholesky;
 use super::logei::HALF_LN_2PI;

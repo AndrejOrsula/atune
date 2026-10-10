@@ -154,7 +154,7 @@ faer = { version = "0.24.4", optional = true, default-features = false }
 # resolved graph; `importance`/`gp`-gated, so a default build never compiles it.
 libm = { version = "0.2", optional = true }
 # The pinned RNG for the CMA-ES offspring draws and the GP-EI acquisition
-# candidate set. Same workspace pins `atune_core` uses;.
+# candidate set (`docs/concepts/determinism.md`). Same workspace pins `atune_core` uses;
 # `cmaes`/`gp`-gated.
 rand = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }

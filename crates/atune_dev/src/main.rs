@@ -106,10 +106,10 @@ enum Task {
     /// The other half of `check-api-links`: that command resolves the
     /// links a *page* makes through `docs/api_links.yml`, this one resolves the
     /// links *prose* makes to the guide itself — a doc comment, a README, a
-    /// runtime message. Three checks: no `blob/main` repository link survives
-    /// outside the configured exclusion directory, every site-absolute citation names a real
-    /// `docs/**.md`, and no generated page republishes a site-absolute URL where
-    /// a page-relative one is verifiable. Needs no build artefact, so it belongs
+    /// runtime message. Three checks: no `blob/main` repository link survives,
+    /// every site-absolute citation names a real `docs/**.md`, and no generated
+    /// page republishes a site-absolute URL where a page-relative one is
+    /// verifiable. Needs no build artefact, so it belongs
     /// in the fast per-push gate.
     CheckGuideLinks,
     /// Assert that `atune_py`'s hand-copied lint table still mirrors the

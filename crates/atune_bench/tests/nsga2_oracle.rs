@@ -118,7 +118,7 @@ use atune_bench::nsga2_bench::{MoProblem, MoReport, MoSearcher, POPULATION, run_
 /// The seeds every quality claim is checked over.
 ///
 /// A margin that holds for one seed is not a result, and neither is one that
-/// holds for eight. Thresholds come from a
+/// holds for eight (`docs/project/contributing.md#numerical-validation`). Thresholds come from a
 /// 256-seed sweep; the gate runs an eighth of it.
 const SEEDS: std::ops::Range<u64> = 0..32;
 
@@ -174,7 +174,7 @@ const IGD_RATE: f64 = 0.70;
 ///
 /// Measured `1.000` on all three two-objective fixtures (256/256, every prefix).
 /// Stated as a rate rather than as "always" precisely because a quality claim
-/// is a distribution: the two-objective
+/// is a distribution (`docs/project/contributing.md#numerical-validation`): the two-objective
 /// fixtures happen to be unanimous over the seeds measured, and this is the
 /// threshold that stays honest if a wider sweep finds the seed that is not. It
 /// also floors the front-size win rate, measured `0.996` / `0.992` / `1.000`
@@ -222,7 +222,7 @@ const MIN_SPREAD: f64 = 0.4;
 /// well inside the `0..64` range this file's own "Reproducing a row"
 /// instructions point a reader at), 1st percentile 15, median 72 — so the old
 /// per-seed `smallest >= 8` was a gate a wider sweep turns red with no
-/// regression. CONSTR's minimum is 60.
+/// regression (`docs/project/contributing.md#numerical-validation`). CONSTR's minimum is 60.
 const RICH_FRONT: usize = 8;
 
 /// The floor the fraction of seeds reaching [`RICH_FRONT`] trade-offs must
@@ -281,7 +281,7 @@ fn median(values: &[f64]) -> f64 {
 /// measured rate either way.
 ///
 /// Stated as a *rate* and not a count so that widening the seed set cannot flip
-/// a gate on its own.
+/// a gate on its own (`docs/project/contributing.md#numerical-validation`).
 fn assert_win_rate(wins: usize, n: usize, min_rate: f64, claim: &str) {
     let rate = wins as f64 / n as f64;
     assert!(
@@ -525,7 +525,7 @@ fn nsga2_covers_the_concave_front_of_zdt2() {
 /// per-seed universal `smallest >= 8`, and the minimum over 256 seeds is `5`
 /// (ZDT1, seed 144). So the claim is now a rate at [`RICH_FRONT`] plus a hard
 /// per-seed floor at [`MIN_FRONT`], which sits *below* the measured minimum
-/// rather than on it. CONSTR's minimum is 60,
+/// rather than on it (`docs/project/contributing.md#numerical-validation`). CONSTR's minimum is 60,
 /// so the tail is a ZDT1 phenomenon: its front is a curve whose extremes a
 /// 16-member population occasionally leaves thin.
 ///
@@ -728,7 +728,7 @@ fn a_three_objective_front_is_a_surface_and_the_population_converges() {
     // range this file tells a reader to reproduce with — so the per-seed
     // `> 0.9` it used to carry was a gate a wider sweep turns red with no
     // regression at all. It is a rate at `DTLZ2_SPREAD` plus a per-seed floor
-    // below the measured minimum.
+    // below the measured minimum (`docs/project/contributing.md#numerical-validation`).
     let mut spread_wins = 0;
     for report in &evolved {
         let hv = report.hypervolume(problem.reference()).unwrap();
@@ -866,7 +866,7 @@ fn constraints_are_feasibility_first() {
 
 /// **Same seed, same front.** NSGA-II is population-based and therefore
 /// history-dependent, so it does not get trial-number-indexed determinism
-/// — but a single-worker run with a fixed
+/// (`docs/concepts/determinism.md`) — but a single-worker run with a fixed
 /// study seed is fully reproducible, and that is what a benchmark result rests
 /// on.
 ///

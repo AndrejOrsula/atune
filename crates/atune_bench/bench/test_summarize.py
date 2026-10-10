@@ -371,7 +371,6 @@ class PublicBenchmarkTableTests(unittest.TestCase):
             artifact_dir.mkdir()
             shutil.copy2(self.summary_path, summary_path)
             shutil.copy2(summary_path, artifact_dir / "summary.json")
-            shutil.copy2(HERE / "RESULTS.md", artifact_dir / "RESULTS.md")
             shutil.copy2(HERE / "benchmark.html", artifact_dir / "benchmark.html")
             shutil.copy2(self.docs_path, docs_path)
 
@@ -383,14 +382,13 @@ class PublicBenchmarkTableTests(unittest.TestCase):
             )
 
             (artifact_dir / "summary.json").write_text("stale")
-            (artifact_dir / "RESULTS.md").write_text("stale")
             (artifact_dir / "benchmark.html").write_text("stale")
             docs_path.write_text(docs_path.read_text().replace("15.2465", "15.2466"))
             self.assertEqual(
                 SUMMARIZE.generated_output_mismatches(
                     summary_path, artifact_dir, docs_path
                 ),
-                ["summary.json", "RESULTS.md", "benchmark.html", "benchmarks.md"],
+                ["summary.json", "benchmark.html", "benchmarks.md"],
             )
 
 
@@ -408,7 +406,7 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
         self.assertIn('ARTIFACTS="$RUNNER_TEMP/kurobako-out"', workflow)
         self.assertIn('ARTIFACTS="$RUNNER_TEMP/atune-benchmark-page"', workflow)
         self.assertIn("${{ runner.temp }}/atune-benchmark-docs.md", workflow)
-        for output in ("summary.json", "RESULTS.md", "benchmark.html"):
+        for output in ("summary.json", "benchmark.html"):
             self.assertIn(output, workflow)
             self.assertIn(f'cp \\"$candidate_dir/{output}\\"', workflow)
         self.assertIn(

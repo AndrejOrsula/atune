@@ -48,8 +48,7 @@ themselves.
 arms). 11 arms, 13 problems, budget 100 trials per study, 20 repeats, seeds
 20260725–20260744, 2840 studies, run on 2026-08-26 at the clean commit
 `an earlier source revision`. The artifacts stamp their own run
-date and commit (the `run:` line in `RESULTS.md` and `summary.json`'s
-provenance; a `+dirty` suffix would mark uncommitted changes). That summary
+date and commit (`summary.json`'s provenance; a `+dirty` suffix would mark uncommitted changes). That summary
 predates the full environment record, so the generated headers say
 `(unavailable)` for the kurobako binary, host, and toolchain versions.
 
@@ -67,7 +66,7 @@ unpinned install:
 
 Command 3 writes a candidate artifact and does not update this page. Every
 number here is quoted from the committed artifacts (`summary.json` feeds the
-generated tables; `RESULTS.md` carries the same values). Because the historical
+generated tables). Because the historical
 summary lacks the full dependency closure, a fresh run is not claimed to
 reproduce its cells byte for byte.
 

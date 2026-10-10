@@ -33,9 +33,9 @@ real threads rather than under a global lock.
 
 ### Determinism is a contract, not a best effort
 
-With a stateless sampler, the parameters of trial *n* are a pure function of the
-study seed, *n* and the search space. Changing the thread count changes the wall
-clock and nothing else. [Determinism](../concepts/determinism.md) states the
+With a stateless sampler over a fixed search space, the parameters of trial *n*
+are a pure function of the study seed and *n*, so the thread count changes only
+the wall clock. [Determinism](../concepts/determinism.md) states the
 contract exactly, including where it stops holding.
 
 What makes it more than a promise is how it is checked. The library's own tests

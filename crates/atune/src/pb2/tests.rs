@@ -16,7 +16,7 @@
 
 use super::Pb2;
 use crate::scheduler::{
-    Decision, FanReportMode, PopulationReport, PopulationReportMode, Scheduler,
+    Decision, FanReportMode, PopulationReport, PopulationReportMode, Scheduler, TieBreak,
 };
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -104,6 +104,85 @@ fn an_underperformer_forks_with_a_scalar_mutation() {
         "child lr {lr} within declared bounds"
     );
     assert!(lr.is_finite());
+}
+
+/// A report at or past the declared horizon never forks; an interior
+/// boundary still does, and a zero horizon is rejected.
+#[test]
+fn a_terminal_report_is_recorded_but_never_forks() {
+    let v = lineage_population(Direction::Minimize);
+    assert!(matches!(
+        Pb2::new(2)
+            .unwrap()
+            .on_report(&v, &reporter(9), 2, &[99.0])
+            .unwrap(),
+        Decision::Fork { .. }
+    ));
+    let terminal = Pb2::new(2).unwrap().with_horizon(2);
+    assert_eq!(terminal.horizon(), Some(2));
+    assert_eq!(
+        terminal.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
+        Decision::Continue
+    );
+    let interior = Pb2::new(2).unwrap().with_horizon(4);
+    assert_eq!(
+        interior.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
+        Pb2::new(2)
+            .unwrap()
+            .on_report(&v, &reporter(9), 2, &[99.0])
+            .unwrap()
+    );
+    assert!(
+        Pb2::new(2)
+            .unwrap()
+            .with_horizon(0)
+            .on_report(&v, &reporter(9), 2, &[99.0])
+            .is_err()
+    );
+}
+
+/// A fully tied population never exploits under the strict default; the
+/// seeded policy exploits about its bottom quantile, reproducibly, and
+/// decides exactly as the strict one without ties.
+#[test]
+fn a_seeded_tie_break_lets_a_tied_population_exploit() {
+    let mut tied = view(Direction::Maximize);
+    for n in 0..9 {
+        tied.upsert(member(n, 2, 0.0, 0.1 * (n as f64 + 1.0), None));
+    }
+    let strict = Pb2::new(2).unwrap();
+    let seeded = Pb2::new(2).unwrap().with_tie_break(TieBreak::Seeded);
+    assert_eq!(strict.tie_break(), TieBreak::Strict);
+    assert_eq!(seeded.tie_break(), TieBreak::Seeded);
+    let mut forks = 0;
+    for number in 0..400 {
+        let meta = reporter(number);
+        assert_eq!(
+            strict.on_report(&tied, &meta, 2, &[0.0]).unwrap(),
+            Decision::Continue
+        );
+        let decision = seeded.on_report(&tied, &meta, 2, &[0.0]).unwrap();
+        assert_eq!(decision, seeded.on_report(&tied, &meta, 2, &[0.0]).unwrap());
+        if matches!(decision, Decision::Fork { .. }) {
+            forks += 1;
+        }
+    }
+    // n = 10: n_bottom = 2, so the expected exploit rate is 2/10.
+    assert!(
+        (50..=110).contains(&forks),
+        "{forks}/400 tied reporters forked"
+    );
+
+    let v = lineage_population(Direction::Minimize);
+    for value in [5.0, 25.0, 99.0] {
+        for number in 0..16 {
+            let meta = reporter(number);
+            assert_eq!(
+                seeded.on_report(&v, &meta, 2, &[value]).unwrap(),
+                strict.on_report(&v, &meta, 2, &[value]).unwrap()
+            );
+        }
+    }
 }
 
 /// A trial above the exploit quantile just continues.

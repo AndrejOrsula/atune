@@ -57,6 +57,9 @@
 //!
 //! Either way the lock is advisory: it only excludes other `atune` writers.
 //! Nothing stops `echo >> study.jsonl`, and nothing is meant to.
+// Design provenance:
+// the storage seam — `docs/concepts/storage.md`.
+
 use super::durable_dir;
 use crate::clock::Clock;
 use crate::error::{Error, Result};

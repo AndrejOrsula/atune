@@ -72,7 +72,7 @@ def Patient(patience: int, scheduler: Scheduler) -> Scheduler:
     `Arc<dyn Scheduler>` is shared into the decorator.
     """
 
-def Pbt(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.2, perturb_down: float = 0.8, perturb_up: float = 1.2, frozen: Sequence[str] | None = None) -> Scheduler:
+def Pbt(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.2, perturb_down: float = 0.8, perturb_up: float = 1.2, frozen: Sequence[str] | None = None, horizon: int | None = None, tie_break: str = "strict") -> Scheduler:
     """Population-based training (`atune.schedulers.Pbt`).
 
     At every `interval` resource units, an underperformer (worst
@@ -80,8 +80,12 @@ def Pbt(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.
     explores by perturbing its scalar hyperparameters by `perturb_down`/
     `perturb_up`. `frozen` names scalar *shape* parameters (an integer network
     width) the explore step must never perturb, so a fork child inherits them
-    verbatim and the parent checkpoint still loads. A zero interval surfaces the
-    core error.
+    verbatim and the parent checkpoint still loads. `horizon` declares the
+    final report step: a report at or past it is recorded but never forks.
+    `tie_break` is `"strict"` (default: members tied with the reporter never
+    count against it, so a fully tied population never exploits) or `"seeded"`
+    (the reporter takes a reproducible random place among its ties). A zero
+    interval or horizon raises.
     """
 
 def Percentile(percentile: float, *, n_startup_trials: int = 5, n_warmup_steps: int = 0, n_min_trials: int = 1, variance_aware: bool = False, kappa: float = 1.0) -> Scheduler:

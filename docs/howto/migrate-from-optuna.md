@@ -182,17 +182,9 @@ Optuna's is — two reads of one trial compare equal, hash alike, and work as a
 
 ## What you gain by moving
 
-These have no Optuna counterpart and no Optuna name to match, and they are why the
-project exists: the **multi-seed CRN protocol**, whose
-{{ api("atune.Study.reevaluate") }} re-runs the best configurations on *held-out*
-seeds ([multi-seed RL protocol](multi-seed-rl-protocol.md)); schedulers that
-**pause and fork** rather than only stopping, with the lineage recorded
-([population-based training](population-based-training.md));
-**open search spaces** — `trial.suggest_open_float(...)` declares a bound as a
-guess and the range *grows during the study* when the evidence crowds it
-([open search spaces](../concepts/search-spaces.md#open-search-spaces)); and a
-[determinism contract](../concepts/determinism.md) that is asserted across both
-language bindings by the parity gate.
+The capabilities with no Optuna counterpart (the multi-seed protocol with
+held-out re-evaluation, pause-and-fork schedulers, open search spaces, and the
+determinism contract) are in [Why atune](../explanation/why-atune.md).
 
 ## Next
 

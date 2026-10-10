@@ -13,8 +13,8 @@ harness, against an Optuna reference arm on the same problems, budget and seeds.
 |---|---|
 | `run_suite.sh` | The reproduction script: builds `atune-solver`, assembles the arms and problems, preflights the matrix, runs it, writes `result.json` + kurobako's `report.md` |
 | `optuna_solver.py` | The Optuna reference arm — a kurobako solver adapter for a *current* Optuna (see below) |
-| `summarize.py` | Distils a run into `summary.json`, `RESULTS.md` and the self-contained `benchmark.html` |
-| `summary.json`, `RESULTS.md`, `benchmark.html` | The committed artifacts of the last reviewed run |
+| `summarize.py` | Distils a run into `summary.json` and the self-contained `benchmark.html` |
+| `summary.json`, `benchmark.html` | The committed artifacts of the last reviewed run |
 | `oracle.json` | The in-repo oracle's committed numbers (`ATUNE_BENCH_JSON=… cargo run --locked --release -p atune_bench --bin atune-bench -- 120 8`) — the file the guide's oracle tables cite; deterministic for fixed source, lockfile and toolchain |
 
 The raw `result.json` is **not** committed: it is tens of megabytes and fully
@@ -23,22 +23,10 @@ finals), and it alone is enough to redraw the page.
 
 ## Running it
 
-The committed artifacts were measured at commit
-`an earlier source revision`, before the hash lock below existed;
-run the recipe from a clean checkout that contains the lock.
-
-```console
-$ cargo install kurobako --version 0.2.10 --locked   # documented candidate recipe pin
-$ python3 -m venv .venv
-$ .venv/bin/pip install --require-hashes --only-binary=:all: \
-    -r .github/release/python-benchmark-requirements.txt
-$ BUDGET=100 REPEATS=20 PYTHON=$PWD/.venv/bin/python \
-    ARTIFACTS=crates/atune_bench/bench \
-    crates/atune_bench/bench/run_suite.sh ~/kurobako-out
-```
-
-The script distils its own run — `summary.json`, `RESULTS.md` and
-`benchmark.html` land in `$ARTIFACTS` (default: the output directory). Running
+The three-command recipe and the committed run's provenance are on
+[Benchmarks](../../../docs/explanation/benchmarks.md#the-kurobako-suite). The
+script distils its own run — `summary.json` and `benchmark.html`
+land in `$ARTIFACTS` (default: the output directory). Running
 the two halves by hand is how a page ends up captioned with default version
 strings instead of the ones that ran, so they are one command.
 
@@ -53,7 +41,7 @@ $ python3 crates/atune_bench/bench/summarize.py \
     --summary crates/atune_bench/bench/summary.json --write
 ```
 
-`--check` is read-only and checks `summary.json`, `RESULTS.md`,
+`--check` is read-only and checks `summary.json`,
 `benchmark.html`, and every marked generated block on the explanation page.
 `--write` regenerates those outputs from the summary, preserving the
 surrounding narrative. The block records the summary's SHA-256 and run stamp so
@@ -68,8 +56,7 @@ the script warn if the installed harness version differs; otherwise it records
 the installed version without asserting a historical one.
 
 **Provenance.** `run_suite.sh` stamps the run date and measured commit (with
-`+dirty` for an uncommitted worktree) into `summary.json` and the `run:` line of
-`RESULTS.md`, plus an `environment` record (git SHA, UTC time, host, CPU, Rust
+`+dirty` for an uncommitted worktree) into `summary.json`, plus an `environment` record (git SHA, UTC time, host, CPU, Rust
 toolchain, Python interpreter, and exact package versions; uncollectable facts
 are `null`, rendered `unavailable`). A `--summary` replay keeps the original
 stamp and environment. The committed summary predates the environment record,
@@ -86,17 +73,10 @@ benchmarks (Branin02, Hartmann6) — at 2 to 11 dimensions, plus an all-integer
 problem and a log-uniform one so the protocol's discrete and log domains are
 exercised at suite scale.
 
-It does **not** measure the multi-fidelity path: no pruning, no scheduler, no
-RL workload. atune's multi-fidelity samplers and schedulers (ASHA, median, DEHB,
-PBT, PB2, FreezeThaw) are
-guarded by the in-repo oracles in `crates/atune_bench/tests/` and by the oniro
-payoff study, not here. Solver wall-clock is reported per arm but never ranked
-on: the reference arm pays a Python round-trip per protocol message that the
-native arms do not.
-
-Optuna's `GPSampler` is not an arm — it requires `torch`, which the benchmark
-environment does not carry. atune's GP arm therefore has no direct Optuna
-counterpart in the table; read it against `optuna-tpe` and `optuna-cmaes`.
+What it does not measure, and how to read solver time and the missing
+`GPSampler` arm, is on [Benchmarks](../../../docs/explanation/benchmarks.md);
+the multi-fidelity path is guarded by the per-algorithm oracles in
+[`../README.md`](../README.md).
 
 ## How the cross-problem aggregate is computed
 

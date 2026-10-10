@@ -3,13 +3,12 @@
 
 `kurobako run` emits one JSON record per study with every trial in it, which at
 suite scale is tens of megabytes — regenerable, so not something to keep in git.
-This script reduces it to three things that are worth keeping:
+This script reduces it to two things that are worth keeping:
 
 * `summary.json` — per (solver, problem): the mean best-so-far curve and the
   per-repeat final values **keyed by seed**, plus the provenance (versions,
   seed, repeats, and measured environment) the page cites. A few hundred
   kilobytes, and enough to redraw the page without the raw run.
-* `RESULTS.md`   — the human-readable tables.
 * `benchmark.html` — a self-contained page (inline SVG, no scripts, no fonts,
   no network) for publishing. The explanation page's marked aggregate and
   Ackley tables are rendered from the same summary by `--write`.
@@ -741,95 +740,6 @@ def ordered_solvers(summary, agg):
     )
 
 
-def render_markdown(summary, agg, common, omitted, tied, meta) -> str:
-    base = baseline_arm(summary)
-    lines = [
-        "# atune benchmark results (kurobako)",
-        "",
-        f"- harness: kurobako {meta['kurobako_version']}, problems {meta['problem_versions']}",
-        f"- budget: {meta['budget']} trials per study; repeats: {meta['repeats']}; "
-        f"seeds: {meta['seed_range']}",
-        f"- arms: {len(summary['solvers'])}; problems: {len(summary['problems'])} "
-        f"({len(common)} used for the cross-problem aggregate)",
-        *(
-            [
-                "- run: "
-                + " at commit ".join(
-                    p for p in (meta["run_date"], meta["run_commit"]) if p
-                )
-            ]
-            if meta["run_date"] or meta["run_commit"]
-            else []
-        ),
-        "",
-        "## Cross-problem aggregate",
-        "",
-        f"Over the **{len(common)} problems every arm ran**. `normalized` is 0 for the best arm "
-        f"in a cell and 1 for the worst; `mean rank` averages tied arms rather than ordering "
-        f"them by name; win rates are paired by seed (a tie counts as half).",
-        "",
-        f"| Arm | normalized (0 = best) | mean rank | win rate vs `{base}` | "
-        f"win rate vs `{REFERENCE}` | note |",
-        "|---|---:|---:|---:|---:|---|",
-    ]
-    for solver in ordered_solvers(summary, agg):
-        a = agg[solver]
-        norm = "—" if a["normalized"] is None else f"{a['normalized']:.3f}"
-        rank = "—" if a["mean_rank"] is None else f"{a['mean_rank']:.2f}"
-        vs_base = a["win_rate"].get(base)
-        vs_ref = a["win_rate"].get(REFERENCE)
-        note = "deterministic (ignores the seed)" if a["deterministic"] else ""
-        note_cell = f" {note}" if note else ""
-        lines.append(
-            f"| `{solver}` | {norm} | {rank} | "
-            f"{'—' if vs_base is None else f'{vs_base:.0%}'} | "
-            f"{'—' if vs_ref is None else f'{vs_ref:.0%}'} |{note_cell} |"
-        )
-
-    if omitted:
-        lines += ["", "### Left out of the aggregate", ""]
-        for problem, why in sorted(omitted.items()):
-            reason = (
-                f"not run by {', '.join(f'`{s}`' for s in why)}"
-                if isinstance(why, list)
-                else why
-            )
-            lines.append(f"- `{problem}` — {reason}")
-    if tied:
-        lines += [
-            "",
-            f"{tied} (problem, repeat) cell(s) were an exact tie across every arm and are "
-            "excluded from the normalized score (they order nothing).",
-        ]
-
-    lines += ["", "## Per problem — final best value (mean ± sd over repeats)", ""]
-    for problem in sorted(summary["problems"]):
-        cells = sorted(
-            (c for c in summary["cells"].values() if c["problem"] == problem),
-            key=lambda c: c["mean_final"],
-        )
-        if not cells:
-            continue
-        tag = (
-            ""
-            if summary["problems"][problem].get("aggregate", True)
-            else " *(not aggregated)*"
-        )
-        lines += [
-            f"### {problem}{tag}",
-            "",
-            "| Arm | best (mean ± sd) | repeats | solver time / study |",
-            "|---|---:|---:|---:|",
-        ]
-        for cell in cells:
-            lines.append(
-                f"| `{cell['solver']}` | {cell['mean_final']:.6g} ± {cell['sd_final']:.3g} "
-                f"| {cell['repeats']} | {cell['mean_solver_seconds'] * 1000:.1f} ms |"
-            )
-        lines.append("")
-    return "\n".join(lines)
-
-
 def _public_provenance_lines(summary, source_digest, source_path):
     provenance = summary.get("provenance", {})
     provenance = provenance if isinstance(provenance, dict) else {}
@@ -1184,7 +1094,6 @@ def render_generated_outputs(summary: dict) -> dict:
     )
     meta = build_meta(summary, replay_args)
     return {
-        "RESULTS.md": render_markdown(summary, agg, common, omitted, tied, meta),
         "benchmark.html": render_html(summary, agg, common, omitted, tied, meta),
     }
 
@@ -1238,7 +1147,7 @@ def write_generated_outputs(
     artifact_dir: Path,
     docs_path: Path,
 ) -> None:
-    """Write generated RESULTS/HTML and every generated documentation block."""
+    """Write the generated HTML page and every generated documentation block."""
     source_bytes = summary_path.read_bytes()
     summary = json.loads(source_bytes)
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -1541,7 +1450,7 @@ def main() -> None:
     if not args.result and not args.summary:
         parser.error("pass --result or --summary")
 
-    written = ["RESULTS.md", "benchmark.html"]
+    written = ["benchmark.html"]
     if args.result:
         summary = distil(args.result)
         source_git_dirty = _UNSET
@@ -1583,9 +1492,6 @@ def main() -> None:
 
     agg, common, omitted, tied = aggregate(summary)
     meta = build_meta(summary, args)
-    (args.out / "RESULTS.md").write_text(
-        render_markdown(summary, agg, common, omitted, tied, meta)
-    )
     (args.out / "benchmark.html").write_text(
         render_html(summary, agg, common, omitted, tied, meta)
     )

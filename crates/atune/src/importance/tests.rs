@@ -20,6 +20,8 @@
 //! both `atune`'s evaluator and Optuna's `PedAnovaImportanceEvaluator` on the
 //! *same* trials and asserts agreement. It is skipped (with a notice) when
 //! Optuna is not importable, exactly like the Optuna export round-trip.
+// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

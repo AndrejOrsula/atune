@@ -23,7 +23,7 @@ it yourself with `cargo run -p atune --example custom_sampler`.
 
 ## What the trait asks for
 
-Eight methods, of which **four you must write** and four have defaults that are
+Nine methods, of which **four you must write** and five have defaults that are
 already correct for a stateless sampler:
 
 | Method | Required | What it does |
@@ -35,6 +35,7 @@ already correct for a stateless sampler:
 | `after_trial` | no | Called once a trial reaches a terminal state. Where a history-dependent sampler updates its model. An error here does not fail the trial. |
 | `state` | no | The sampler's persistable state, or `None`. The framework writes it to storage so another process can pick the study up. |
 | `snapshots_space` | no | Answers whether the sampler takes a one-time snapshot of the space at construction, as `Grid` does. The default `false` is correct unless yours enumerates a fixed set up front — a study that declares an [open search space](../concepts/search-spaces.md#open-search-spaces) refuses a snapshotting sampler at `create`, exactly as it refuses one whose `state()` is `Some` (a model in fixed-box coordinates cannot follow a growing bound). |
+| `reads_constraints` | no | Answers whether the sampler reads `FrozenTrial::constraints` on the views it is asked with. Constraint values live in typed per-trial state rather than on the trial record, so a synced view carries none; returning `true` makes the study attach them to every completed and pruned trial, one state read per newly synced trial. The default `false` keeps the view raw. `after_trial` receives the finishing trial's constraints either way, which is how `Nsga2` gets them. |
 | `restore_state` | no | Called **once**, before any sampling, when a study is created or resumed. |
 
 The trait is object-safe and `Send + Sync`: a study holds one `Arc<dyn Sampler>`

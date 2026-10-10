@@ -163,6 +163,9 @@
 //! populations stay consistent and an orphaned job is simply ignored by
 //! [`after_trial`](Sampler::after_trial) — but the trace is then the replayable,
 //! not the pre-determined, one.
+// Design provenance:
+// the scheduler seam — `docs/extending/scheduler.md`.
+
 pub mod de;
 
 use crate::error::{Error, Result};

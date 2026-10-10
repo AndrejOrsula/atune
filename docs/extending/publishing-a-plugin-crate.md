@@ -59,7 +59,7 @@ Beyond the usual name, description and license:
   simply does not show the thing you gated.
 - **A version bound you can defend.** The traits are the contract, and the shape
   of that contract is that new capability arrives as a **defaulted** method — the
-  sampler trait carries four of them and the scheduler trait eight, and most
+  sampler trait carries five of them and the scheduler trait eight, and most
   built-ins inherit those defaults untouched. Adding a defaulted method does not
   break an implementer; adding a required one does.
   [Versioning and stability](../project/versioning-and-stability.md) is where the
@@ -70,15 +70,13 @@ Beyond the usual name, description and license:
 Three claims a user cannot check from the outside, and every built-in states its
 own:
 
-- **Your determinism grade.** Stateless, history-dependent, or stateful — the
-  three rows in [Write a sampler](sampler.md), and the difference between them is
-  whether a user may parallelise your component and still expect the same study.
-  Say it in the type's own documentation, not only in a README.
+- **Your determinism grade**, from
+  [Write a sampler](sampler.md#say-which-determinism-grade-you-are), in the
+  type's own documentation, not only in a README.
 - **Which cargo features change behaviour**, and which of them are on by default.
-- **For a storage backend, that it passes the conformance suite** — the same
-  thirty-four checks the in-memory, journal, SQLite and TCP backends pass. That is
-  the single most useful sentence such a crate can contain, and
-  [Write a storage backend](storage.md) is how you earn it.
+- **For a storage backend, that it passes the conformance suite** the built-in
+  backends pass ([Write a storage backend](storage.md)). That is the single most
+  useful sentence such a crate can contain.
 
 ## How a user reaches your crate
 
@@ -93,14 +91,9 @@ drop a file into, and no dynamic loading anywhere in the system.
 That is a deliberate trade, and it is worth being explicit about both halves.
 Compiled registration means a plugin is type-checked, versioned and reproducible
 like any other dependency; the price is that plugins are a **Rust-side**
-extension mechanism, and today that price is visible in two places:
-
-- **Python takes handles, not implementations.** `atune.samplers` factories return
-  opaque objects wrapping an `Arc<dyn Sampler>` built in Rust, so a Python user
-  cannot select your sampler.
-- **The CLI takes storage spec strings.** `:memory:`, `*.atj`,
-  `*.db`/`*.sqlite`/`*.sqlite3` and `atune://host:port` are matched by a closed function, so a third-party
-  backend is not nameable from `--study` either.
+extension mechanism: Python cannot select a third-party sampler
+([Write a sampler](sampler.md)), and CLI storage specs cannot name a
+third-party backend ([Write a storage backend](storage.md)).
 
 Know that before promising a Python or CLI audience. Everything a Rust user does
 with `Tpe`, they can do with yours.

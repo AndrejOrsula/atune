@@ -53,6 +53,8 @@
 //! errors — the wrong sign of `u`, a dropped `ln σ`, or `ln(naive EI)` — reddens
 //! it, and the golden confirms `EI` underflows to exactly `0` at `u ≈ -1000`
 //! while `log_h` stays finite.
+// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 use super::erfcx::erfcx;
 use atune_core::study::Direction;
 

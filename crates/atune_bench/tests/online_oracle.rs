@@ -6,7 +6,7 @@
 //! ([`online_bench`](atune_bench::online_bench) builds exactly that — a knob
 //! whose ideal value drifts across three regimes). This oracle drives three
 //! strategies over the same reward realizations and makes two kinds of claim, in
-//! the bench's verification discipline:
+//! the verification discipline of `docs/project/contributing.md#numerical-validation`:
 //!
 //! 1. **A mechanical, seed-free claim, asserted HARD.** On the *noise-free*
 //!    instance the online UCB tuner tracks each regime's optimum and therefore

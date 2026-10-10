@@ -95,6 +95,9 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
 - `--retry <N>` — Re-run a failed configuration up to this many extra times
 
     Default: `0`.
+- `--target-value <VALUE>` — Start no further trials once the study's best value is at least this good (single-objective studies only).
+
+    A best trial that declares constraints must also be feasible. Running children finish. The target is not stored with the study: pass it again on resume, where a study that already meets it starts no trial.
 - `--seeds <K>` — Evaluate each trial under this many tune seeds (a multi-seed fan).
 
     `1` (the default) is single-seed: no fan, one evaluation per trial. `>=2` turns a trial into `K` replicates of the same configuration, aggregated (see `--aggregate`) into the objective the sampler ranks.

@@ -473,7 +473,7 @@ jobs:
 
   wasm:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # `atune_core` must stay `wasm32-unknown-unknown`-green: no
+
     # `std::time`, no fs, no threads in core.
     # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
     # a GitHub-hosted runner even when a self-hosted one carries that label, so

@@ -4,8 +4,7 @@
 #![cfg(feature = "system")]
 //! The NFS / shared-filesystem profile.
 //!
-//! The journal's flagship deployment is a SLURM array of workers against one
-//! file on a shared filesystem, and shared
+//! Workers can share a journal on NFS (see `docs/concepts/storage.md`).
 //! Local tests simulate hazards including partial appends, stale metadata,
 //! and interrupted snapshot publication.
 //!

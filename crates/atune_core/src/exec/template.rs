@@ -15,6 +15,9 @@
 //! A literal brace is written doubled: `{{` renders `{` and `}}` renders `}`.
 //! An unbalanced or unterminated brace is a parse error, never a silent
 //! truncation — the parse is total.
+// Design provenance:
+// the execution model — `docs/extending/objective-and-executor.md`.
+
 use crate::error::{Error, Result};
 use crate::space::{Distribution, ParamValue};
 use std::collections::BTreeMap;

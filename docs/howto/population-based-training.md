@@ -77,6 +77,19 @@ trials report at the *same* aligned steps: with only a handful having reached
 a step, "the bottom 20%" is less than one trial and no exploit fires there
 yet.
 
+**Declare where trials end.** Without a horizon PBT cannot tell a trial's final
+report from an interior one, so a worst-ranked final report forks a child with
+nothing left to train. `Pbt::with_horizon(final_step)` makes a report at or past
+that step terminal: it is recorded and ranked by the members that report there,
+but never forks. Python passes `Pbt(interval, horizon=final_step)`.
+
+**Ties never count against a trial by default.** A population that reports one
+shared value — a sparse reward still at zero — has no underperformer, so it does
+not exploit. `Pbt::with_tie_break(TieBreak::Seeded)` places each reporter at a
+reproducible random position inside its tie group, so a tied population exploits
+its bottom fifth in expectation. Python passes `tie_break="seeded"`. `Pb2` takes
+the same `with_horizon` and `with_tie_break`.
+
 ## PB2, and when to reach for it
 
 `Pb2` replaces PBT's random perturbation with one chosen by a time-varying

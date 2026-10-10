@@ -22,15 +22,10 @@ backend, a sampler, a scheduler — and want the smallest possible dependency.
   pressure measurement, and the deterministic growth replay that widens a
   declared-open bound while a study runs), the trial life cycle, and the
   ask/tell study loop with budgets, retries and thread-parallel `optimize`.
-- **Samplers** — `Random` and `Grid` (stateless), `Qmc` (Sobol), `Tpe`, `Dehb`
-  and `Nsga2`.
-- **Schedulers** — `NopScheduler`, `MedianPruner` (with a variance-aware
-  variant), `AshaPruner`, `HyperbandPruner`, `WilcoxonPruner`, the `Patient`
-  decorator, `Pbt` and `FreezeThaw`. They prune, and they also **pause, resume
-  and fork**: `Decision::Pause` and `Decision::Fork` are executed by the study
-  loop, not merely declared.
-- **Storage** — `MemStorage`, the append-only `JournalStorage`, and the
-  backend-agnostic conformance suite every backend must pass.
+- **The lightweight samplers, the schedulers, and the in-memory and journal
+  storage**, plus the conformance suite every backend must pass. Schedulers
+  prune and also pause, resume, and fork; the study loop executes those
+  decisions.
 - **Beyond one trial at a time** — multi-objective studies (`pareto`:
   dominance, non-dominated sorting, crowding distance, typed constraints,
   exact 2-D/3-D hypervolume), the multi-seed `SeedProtocol`, trial checkpoints,

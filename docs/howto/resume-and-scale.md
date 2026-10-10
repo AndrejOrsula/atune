@@ -3,11 +3,9 @@
 **Goal: survive an interrupted run, and add workers — threads, processes or
 machines — without a coordinator.**
 
-Both halves of this page are the same idea: a study lives in *storage*, not in the
-handle that created it. Point a study at a file and it outlives the process. Point
-several workers at the same storage and they are the same study. There is no
-scheduler daemon, and on one machine or a shared filesystem no server to stand up
-— [storage](../concepts/storage.md) is the only thing workers coordinate through.
+Both halves follow from one idea, explained in [Storage](../concepts/storage.md):
+a study lives in storage, so a file outlives the process and workers sharing it
+are one study.
 
 ## Give the study a file
 
@@ -59,9 +57,8 @@ resume-equals-uninterrupted check is a small sanity assertion on top of it.
 Three levels, in increasing order of how much can go wrong:
 
 **Threads in one process.** `parallelism(n)` on the builder. Same storage, same
-process, `n` objectives evaluated at once. For a stateless sampler over a fixed space
-with no enqueued trials the study is still reproducible trial-for-trial: the worker count is not an input to which
-configurations get evaluated.
+process, `n` objectives evaluated at once; [Determinism](../concepts/determinism.md)
+says when the result is still reproducible trial for trial.
 
 **Processes on one machine.** Point each at the same journal file. Trial numbers
 are assigned race-safely by storage, so two workers never claim the same number.

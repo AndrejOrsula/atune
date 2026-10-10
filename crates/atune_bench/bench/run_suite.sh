@@ -5,7 +5,7 @@
 # benchmark harness (kurobako) on a spread of standard problems, and writes the
 # raw results plus kurobako's report.
 #
-# This is the reproduction script for the numbers in `bench/RESULTS.md`. It is
+# This is the reproduction script for the committed benchmark summary. It is
 # off the shipped crate path: nothing in the compiled surface depends on it.
 # Scheduled and manually dispatched benchmark CI runs it when kurobako and the
 # Optuna Python environment are available; run it locally when samplers change.
@@ -227,4 +227,4 @@ echo "done:"
 echo "  $OUT/result.json  ($(du -h "$OUT/result.json" | cut -f1))"
 echo "  $OUT/report.md    (kurobako's own report)"
 echo "  $OUT/run.err      (kurobako + Optuna diagnostics)"
-echo "  ${ARTIFACTS:-$OUT}/{summary.json,RESULTS.md,benchmark.html}"
+echo "  ${ARTIFACTS:-$OUT}/{summary.json,benchmark.html}"

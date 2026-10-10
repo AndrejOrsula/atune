@@ -23,7 +23,7 @@
 //!
 //! Everything is a pure function of `(seed, noise)`; on the noise-free instance
 //! it is a pure function of nothing, so the mechanical claims are seed-free
-//!; the `online_oracle` integration test
+//! (`docs/concepts/determinism.md`). The `online_oracle` integration test
 //! turns these reports into the seed-sweep ablation.
 
 use atune_core::online::{Mabc, OnlineTuner, PbtLite};

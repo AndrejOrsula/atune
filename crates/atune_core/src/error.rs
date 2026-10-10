@@ -19,6 +19,9 @@
 //!   this variant exists for the paths where the loss is not expressible as a
 //!   boolean.
 
+// Library failures use the `Result` alias; the immutable-finished-trial rule
+// is documented in `docs/concepts/storage.md`.
+
 /// The crate-wide result alias.
 pub type Result<T> = core::result::Result<T, Error>;
 

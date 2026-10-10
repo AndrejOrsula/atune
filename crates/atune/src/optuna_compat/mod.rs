@@ -11,9 +11,10 @@
 //!   `optuna.load_study`, the whole Optuna viz stack) opens an atune study
 //!   directly — the first real study is viewable without atune shipping a single
 //!   line of dashboard code.
-//! - [`import_journal`](crate::optuna_compat::import_journal) is the **reader**
-//!   half: it replays an Optuna journal op log into an atune
-//!   [`Storage`] backend with the additive atomic-import capability, so a
+//! - The **reader** half is [the `import_journal`
+//!   function](crate::optuna_compat::import_journal): it replays an Optuna
+//!   journal op log into an atune [storage backend](crate::Storage) with the
+//!   additive atomic-import capability, so a
 //!   study produced by `optuna.optimize` (or `study.add_trial`) can be read,
 //!   resumed and tuned by atune (`atune import`). Backends without that
 //!  capability are rejected before mutation. It closes.

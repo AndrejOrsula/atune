@@ -5,7 +5,7 @@
 //! Concurrency and locking, across **real processes**.
 //!
 //! The journal's headline use is a SLURM array of workers against one file on a
-//! shared filesystem, with no coordinator.
+//! shared filesystem, with no coordinator (`docs/concepts/storage.md`).
 //! Separate processes coordinate through nothing but the file and its advisory
 //! lock, so the honest test is separate processes — not threads, which also
 //! share the in-process mutex (`JournalStorage::inner`) and therefore never

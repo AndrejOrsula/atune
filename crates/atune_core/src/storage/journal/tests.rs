@@ -6,6 +6,9 @@
 //! the trait cannot express — durability, resume-by-replay, `kill -9`
 //! recovery, snapshots, cross-handle visibility and fail-over — which the
 //! module docs put on the journal itself.
+// Design provenance:
+// the storage seam — `docs/concepts/storage.md`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

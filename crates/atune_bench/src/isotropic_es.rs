@@ -47,7 +47,7 @@
 //! Identical to the real sampler's: every draw comes from a `ChaCha8Rng` keyed
 //! on the trial's `sampler_seed`, never ambient entropy, so a single-worker run
 //! with a fixed study seed is fully reproducible
-//! under the determinism contract. Like every stateful sampler it is
+//! (`docs/concepts/determinism.md`). Like every stateful sampler it is
 //! history-dependent, so it does not get trial-number-indexed determinism under
 //! parallelism — and, being a bench fixture, it never persists state at all
 //! ([`state`](Sampler::state) returns `None`).

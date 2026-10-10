@@ -63,14 +63,14 @@ returns = "Study"
 # `atune.schedulers` produce. The package stub imports those typed siblings, so
 # the annotations preserve the actual handle classes instead of falling back to
 # `Any`.
-params = { direction = "str | Sequence[str] | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float" }
+params = { direction = "str | Sequence[str] | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float", fan_sync_steps = "Sequence[int] | None", target_value = "float | None" }
 
 # The reopen half of one-study-per-storage-spec. The recorded knobs (`direction`,
 # `seed`, `metric_names`, the multi-seed group) are deliberately absent from the
 # signature, because they come back out of storage.
 [symbols."atune.load_study"]
 returns = "Study"
-params = { storage = "str", name = "str | None", study_name = "str | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None" }
+params = { storage = "str", name = "str | None", study_name = "str | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", fan_sync_steps = "Sequence[int] | None", target_value = "float | None" }
 
 # --- atune.Study -----------------------------------------------------------
 
@@ -403,7 +403,7 @@ params = { patience = "int", scheduler = "Scheduler" }
 
 [symbols."atune.schedulers.Pbt"]
 returns = "Scheduler"
-params = { interval = "int", bottom_fraction = "float", top_fraction = "float", perturb_down = "float", perturb_up = "float", frozen = "Sequence[str] | None" }
+params = { interval = "int", bottom_fraction = "float", top_fraction = "float", perturb_down = "float", perturb_up = "float", frozen = "Sequence[str] | None", horizon = "int | None", tie_break = "str" }
 
 [symbols."atune.schedulers.Percentile"]
 returns = "Scheduler"

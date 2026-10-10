@@ -1,6 +1,7 @@
 //! The PB2 oracle: prove [`Pb2`](atune::scheduler::Pb2) is a correct
 //! time-varying GP-bandit, and prove it **genuinely beats a random-perturbation
 //! PBT** where its time-awareness pays — not by the population machinery alone
+//! (`docs/project/contributing.md#numerical-validation`).
 //!
 //! # The two kinds of claim
 //!
@@ -34,7 +35,7 @@
 //!
 //! Single-worker + fixed seed → the whole run replays bit-for-bit on a platform.
 //! The reward and log-scaled sampler use `libm` transcendentals, and bit-exactness
-//! is a per-platform property, so the headline
+//! is a per-platform property (`docs/concepts/determinism.md`), so the headline
 //! quality claims are asserted as **margins and win-rates with tolerance**, robust
 //! to a last-ULP wobble — the same stance the PBT oracle takes.
 

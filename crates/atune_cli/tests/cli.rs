@@ -199,6 +199,61 @@ fn run_tunes_a_toy_objective_over_parallel_trials_and_writes_a_journal() {
     assert!(best < 0.02, "best objective {best} is not near the minimum");
 }
 
+/// `--target-value` stops starting trials once the best value meets it, and a
+/// resume whose study already meets it starts none.
+#[test]
+fn run_stops_at_the_target_value() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "study.atj");
+    // Every x in [0, 1] scores (x - 0.3)^2 <= 0.49, so the first trial meets
+    // a 0.5 target.
+    let run = || {
+        atune()
+            .args([
+                "run",
+                "--study",
+                &study,
+                "--trials",
+                "48",
+                "--target-value",
+                "0.5",
+                "--param",
+                "x=uniform(0,1)",
+                "--",
+                &child(),
+                "--x={x}",
+            ])
+            .assert()
+            .success();
+    };
+    run();
+    assert_eq!(trials_json(&study).len(), 1);
+    run();
+    assert_eq!(trials_json(&study).len(), 1, "a met target starts no trial");
+
+    // A non-finite target is refused before any study file is written.
+    let refused = journal(&dir, "refused.atj");
+    atune()
+        .args([
+            "run",
+            "--study",
+            &refused,
+            "--trials",
+            "1",
+            "--target-value",
+            "nan",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &child(),
+            "--x={x}",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--target-value must be finite"));
+    assert!(!Path::new(&refused).exists());
+}
+
 /// `best` reads the journal back and reports the best trial.
 #[test]
 fn best_reads_the_best_trial_back_from_the_journal() {

@@ -42,6 +42,13 @@ struct FailoverProbe {
 /// The worker is used in the explanatory error, and `requeue` controls whether
 /// the failed configuration is created again as a waiting trial.
 ///
+/// A sweeper that holds exclusive ownership of the study by some external
+/// means — a lock file, a job scheduler's single-instance guarantee — can opt
+/// out of the second observation with
+/// [`with_exclusive_owner`](FailoverPolicy::with_exclusive_owner): no other
+/// live worker can hold a lease then, so every running trial it observes is
+/// stale and is reclaimed on the first sweep.
+///
 /// ```
 /// use atune_core::id::WorkerId;
 /// use atune_core::storage::FailoverPolicy;
@@ -56,6 +63,7 @@ pub struct FailoverPolicy {
     grace_millis: u64,
     worker: WorkerId,
     requeue: bool,
+    exclusive_owner: bool,
     probes: Mutex<BTreeMap<(StudyId, TrialId), FailoverProbe>>,
 }
 
@@ -67,8 +75,31 @@ impl FailoverPolicy {
             grace_millis,
             worker,
             requeue: false,
+            exclusive_owner: false,
             probes: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Declares that the sweeper exclusively owns the study, so one complete
+    /// lease observation proves a running trial stale and the grace interval
+    /// is not waited out.
+    ///
+    /// Only set this while holding an exclusive lock that every worker of the
+    /// study also takes: the policy trusts the claim and fails over a healthy
+    /// owner's trial if it is false. The commit still compares the observed
+    /// lease atomically, so a renewal or terminal write between observation
+    /// and commit wins intact. The default (`false`) keeps the two-observation
+    /// rule.
+    #[must_use]
+    pub const fn with_exclusive_owner(mut self, exclusive: bool) -> Self {
+        self.exclusive_owner = exclusive;
+        self
+    }
+
+    /// Returns whether the sweeper declared exclusive ownership.
+    #[must_use]
+    pub const fn exclusive_owner(&self) -> bool {
+        self.exclusive_owner
     }
 
     /// Sets whether successfully failed-over configurations are re-enqueued.
@@ -110,6 +141,9 @@ impl FailoverPolicy {
         observation: LeaseObservation,
         observed_at_millis: u64,
     ) -> Result<bool> {
+        if self.exclusive_owner {
+            return Ok(true);
+        }
         let key = (study, observation.trial_id());
         let mut probes = self
             .probes
@@ -153,7 +187,8 @@ impl FailoverPolicy {
 ///
 /// Reuse `policy` across calls and supply a monotonic, process-local
 /// `now_millis`. The first unchanged observation starts the grace interval; a
-/// later call may fail the trial only after that interval. Heartbeat wall-clock
+/// later call may fail the trial only after that interval, unless the policy
+/// declares [exclusive ownership](FailoverPolicy::with_exclusive_owner). Heartbeat wall-clock
 /// values are diagnostic data and are never compared across nodes.
 ///
 /// Two callers may inspect the same stale trial, but `fail_stale` compares the
@@ -666,6 +701,37 @@ mod tests {
                 .as_deref()
                 .is_some_and(|message| message.contains("worker#7"))
         );
+    }
+
+    #[test]
+    fn an_exclusive_owner_reclaims_on_the_first_observation() {
+        let storage = MemStorage::new();
+        let study = storage.create_study(StudyConfig::new("exclusive")).unwrap();
+        let first = running(&storage, study, None, WorkerId::new(4), 1_000);
+        let backend: &dyn Storage = &storage;
+
+        // The conservative default needs two observations even at zero grace.
+        let shared = FailoverPolicy::new(0, WorkerId::new(7));
+        assert!(!shared.exclusive_owner());
+        assert_eq!(
+            fail_over_stale(backend, study, 5, &shared).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            fail_over_stale(backend, study, 5, &shared).unwrap().len(),
+            1
+        );
+
+        let second = running(&storage, study, None, WorkerId::new(5), 1_000);
+        let exclusive = FailoverPolicy::new(60_000, WorkerId::new(7)).with_exclusive_owner(true);
+        assert!(exclusive.exclusive_owner());
+        let failed = fail_over_stale(backend, study, 5, &exclusive).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].trial, second);
+        assert_eq!(failed[0].previous_owner, Some(WorkerId::new(5)));
+        for trial in [first, second] {
+            assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);
+        }
     }
 
     #[test]

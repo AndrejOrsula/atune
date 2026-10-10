@@ -1,5 +1,5 @@
 # A raw kurobako run: tens of megabytes, fully regenerable from `run_suite.sh`.
-# The committed record of a run is `summary.json` (+ RESULTS.md, benchmark.html).
+# The committed record of a run is `summary.json` (+ benchmark.html).
 kurobako-out/
 result.json
 studies.json

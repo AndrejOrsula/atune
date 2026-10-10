@@ -137,6 +137,18 @@ The deadline is compared against the study's clock, never read from the
 operating system directly — which is what lets a test drive a deadline-bounded
 study deterministically.
 
+Two further stops belong to one handle rather than to the budget, and
+neither is persisted. `study.stop_handle()` returns a flag that an objective,
+a signal handler or a monitor can set; the handle's next ask then starts no
+work (Python's `study.stop()` does the same for its running `optimize`).
+`StudyBuilder::target_value(v)` ends a single-objective search once a feasible
+best trial is at least as good as `v`, so a resumed study that already met it
+starts no trial. Python passes `target_value=v` to `create_study` or
+`load_study`, and `atune run --target-value v` does the same from the command
+line. Every limit here, budget or stop, is checked when a
+trial is asked for: a running trial finishes unless its objective checks
+`ctx.budget()` or the stop flag itself.
+
 ## Reading a study back
 
 | You want | Rust | Python |

@@ -1,10 +1,8 @@
 # Versioning and stability
 
 !!! warning "Nothing is published"
-    No version of atune exists on crates.io or PyPI. Every manifest in the
-    repository reads `0.1.0`, and that number describes the tree, not a release.
-    This page therefore states what a version number *will* mean and what is
-    true today, and marks which is which.
+    No version is on crates.io or PyPI; the manifests' `0.1.0` describes the
+    tree, not a release.
 
 ## What a version number means
 
@@ -56,17 +54,12 @@ of the Rust facade. That part is covered by the **Oniro facade contract, version
 paths below keep resolving under the named features, and the calls a downstream
 crate makes with them keep compiling, for as long as version 1 is supported.
 
-| Area | Pinned facade paths | Feature |
-|---|---|---|
-| Study builder and handle | `atune::study::Study` (`builder`, `id`, `optimize`, `optimize_with`, `reevaluate`, `reevaluate_with`, `best_trial`, `trial_count`, `trial_fan`, `trial_checkpoints`, `latest_checkpoint`); `StudyBuilder` (`parallelism`, `budget`, `storage`, `sampler`, `scheduler`, `seed_protocol`, `create`, `load`); `StudyConfig` (`new`, `with_seed`, `with_directions`, `with_space`, `with_seed_protocol`); `Budget::trials`; `Direction` (`Minimize`, `Maximize`); `FinalReport`; `atune::id::StudyId`; `atune::trial::{FrozenTrial, TrialMeta, TrialState}` (`Complete`, `Pruned`, `Failed`); `atune::Error` | none |
-| Objective and reporting | `atune::objective::Objective`; `Outcome` (`new`); `TrialCtx` (`suggest`, `suggest_declared`, `report`, `record_checkpoint`, `parent_checkpoint`, `parent_step`, `replicate_seed`, `replicate_index`, `meta`) | none |
-| Multi-seed protocol | `atune::seed_protocol::SeedProtocol` (`new`, `with_tune_seeds`, `with_test_seeds`, `with_pairing`, `with_aggregate`); `Pairing` (`Paired`, `Independent`); `Aggregate` (`Mean`, `Median`, `Iqm`, `MeanMinusStd`); `ReplicateFan` | none |
-| Search spaces | `atune::space::{SpaceSchema, Distribution, ParamValue}`, `ParamValue::as_f64`; `atune::space::dsl::{parse, parse_schema}` | none |
-| Samplers and schedulers | `atune::sampler::{Sampler, Tpe}` (`Tpe::new`); `atune::scheduler::{Scheduler, AshaPruner, Pbt}` (`AshaPruner::new`, `Pbt::new`, `with_bottom_fraction`, `with_top_fraction`) | none |
-| Storage | `atune::storage::Storage`; `atune::open_storage` | none |
-| | `atune::storage::JournalStorage::open` | `system` |
-| | `atune::storage::SqliteStorage::open` | `sqlite` |
-| Subprocess executor | `atune::exec::Subprocess` (`new`, `timeout`, `prune_exit_code`, `export_params`, `env`, `deadline_env`, `working_dir`, `run`, and its `Objective` implementation); `CommandTemplate::new`; the constants `DEFAULT_PARAM_PREFIX`, `ENV_STUDY`, `ENV_TRIAL`, `ENV_TRIAL_NUMBER`, `ENV_SEED`, `ENV_CHECKPOINT` and `PRUNE_EXIT_CODE` | `system` |
+The checked-in list `crates/atune/tests/fixtures/oniro-facade-v1.txt` names
+every pinned path, one per line with the feature it needs. It covers the study
+builder and handle, the objective and reporting context, the multi-seed
+protocol, search spaces and the DSL parsers, the TPE, Random, and DEHB samplers
+with the ASHA and PBT schedulers, storage (the journal under `system`, SQLite
+under `sqlite`), and the subprocess executor and its constants (`system`).
 
 Within version 1 the contract only grows: a new pinned item, or a signature
 that accepts more than it did, is an ordinary change. Removing, renaming or
@@ -77,9 +70,9 @@ to* version 1, with the old path kept, deprecated, until Oniro has migrated.
 The contract is narrower than it may look:
 
 - It is still a pre-1.0 promise between two repositories with one owner, not
-  the semantic-versioning guarantee 1.0 will make. Everything outside the table
+  the semantic-versioning guarantee 1.0 will make. Everything outside the list
   may change with a minor bump.
-- Only the module paths above are pinned. The crate-root and prelude aliases
+- Only the listed module paths are pinned. The crate-root and prelude aliases
   (`atune::Study`, `atune::Tpe`, `use atune::prelude::*`) are conveniences and
   may move.
 - Pinned enums can grow variants within version 1; match on them with a
@@ -91,14 +84,11 @@ The contract is narrower than it may look:
   code, 42, are part of the contract. Its stdout protocol is the one described
   in [tune any program](../howto/tune-any-program.md).
 
-The contract is checked, not just written down. `crates/atune/tests/facade_contract.rs`
-resolves every pinned path at compile time and renders the list, which must
-equal the checked-in `crates/atune/tests/fixtures/oniro-facade-v1.txt` byte for
-byte. The same file drives each area end to end through these paths only, as a
-dependent crate would: an in-memory study under ASHA, PBT and a multi-seed fan;
-a journal study and an SQLite study that are reopened by spec string and
-resumed; and a subprocess objective on a journal. The SQLite case needs
-`--features sqlite`, and the subprocess case runs only on Unix.
+The contract is checked, not just written down:
+`crates/atune/tests/facade_contract.rs` resolves every pinned path at compile
+time, requires the rendered list to equal the checked-in file byte for byte,
+and drives each area end to end through those paths only, as a dependent crate
+would.
 
 ## Determinism is a within-version promise
 
@@ -134,14 +124,8 @@ than corrupting.
 | Cargo features | Part of the public API | Adding one is additive; removing or renaming one is breaking. The [feature reference](../reference/features.md) is generated from the manifests |
 | The journal file | The on-disk study | Versioned, with the compatibility rule above |
 
-Two details of the Python surface that are deliberate and will not surprise you
-twice:
+Python wheel support:
 
-- **Sampler `seed=` arguments raise.** They exist in the signature for
-  familiarity with Optuna's spelling, and passing one is answered with a message
-  pointing at `create_study(seed=…)`, because determinism belongs to the study
-  seed. Keeping the keyword and rejecting its value is the loud version of a
-  divergence; accepting and ignoring it would be a silent one.
 - **The wheels are `abi3-py310` for GIL-enabled CPython**, so one wheel per
   platform serves every GIL-enabled CPython from 3.10 upward. Free-threaded
   builds, including `cp314t`, are not shipped. Raising that floor is a breaking

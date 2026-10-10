@@ -40,17 +40,10 @@ The same study as a runnable file, with its output printed, is
 
 - **Studies** — ask/tell, a thread-parallel `optimize` loop, budgets, bounded
   retries, and resume from durable storage.
-- **Nine samplers** — `Random`, `Grid`, `Qmc` (Sobol), `Tpe`, `Dehb` and `Nsga2`
-  always; `Cmaes`, `GpEi` (Gaussian process with the numerically-stable logEI
-  acquisition) and `Carbs` (cost-aware) behind their features. `auto_sampler`
-  picks one from the space, the budget and the directions when you would rather
-  not.
-- **Nine schedulers** that prune, pause, resume *and* fork — `MedianPruner`,
-  `AshaPruner`, `HyperbandPruner`, `WilcoxonPruner`, the `Patient` decorator,
-  `Pbt`, `FreezeThaw` and `NopScheduler`, plus `Pb2` behind its feature.
-- **Four storage backends**, all passing the same conformance suite:
-  `MemStorage`, the append-only `JournalStorage`, `SqliteStorage` (`sqlite`), and
-  the network `RemoteStorage` + `atune serve` (`remote`).
+- **Nine samplers** (TPE, CMA-ES, GP-EI, DEHB, NSGA-II, CARBS, and more, with
+  `auto_sampler` to pick one), **nine schedulers** that prune, pause, resume,
+  and fork, and **four storage backends** passing one conformance suite; the
+  catalog below lists each with its feature.
 - **Multi-objective studies** — `atune::pareto` (dominance, non-dominated
   sorting, crowding distance, feasibility-first typed constraints, exact
   2-D/3-D hypervolume) and `Study::pareto_front`, the answer `best_trial`

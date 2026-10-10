@@ -74,7 +74,7 @@ use convert::direction_from_str;
 use errors::{AtuneError, Paused, Pruned, err_to_py};
 use sampler::Sampler;
 use scheduler::Scheduler;
-use study::Study;
+use study::{HandleSettings, Study};
 
 /// Creates a study.
 ///
@@ -95,6 +95,17 @@ use study::Study;
 /// `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
 /// `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
 /// leaves the study single-seed, byte-for-byte as before.
+///
+/// Two settings belong to the handle rather than to the stored study, so
+/// [`load_study`] accepts them too and a reopened study needs them again.
+/// `fan_sync_steps` makes a multi-seed fan rung-synchronous: every replicate
+/// runs to each listed step before the scheduler decides on the aggregate, so
+/// a pruner can cut the fan there (pass the pruner's rung steps). The objective
+/// must then be resumable: record a checkpoint before `report`, let the
+/// `atune.Paused` it raises at a sync step propagate, and continue from
+/// `trial.parent_checkpoint` at `trial.parent_step`. `target_value` ends
+/// `optimize` (and makes `ask` refuse) once a feasible best trial is at least
+/// as good as it; it needs a single-objective study.
 ///
 /// **One storage spec holds exactly one study.** Creating a study in a storage
 /// that already holds one is an error, because a second study would renumber its
@@ -130,6 +141,8 @@ use study::Study;
     aggregate="mean",
     pairing="paired",
     risk_lambda=1.0,
+    fan_sync_steps=None,
+    target_value=None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -151,7 +164,13 @@ fn create_study(
     aggregate: &str,
     pairing: &str,
     risk_lambda: f64,
+    fan_sync_steps: Option<Vec<u64>>,
+    target_value: Option<f64>,
 ) -> PyResult<Study> {
+    let settings = HandleSettings {
+        fan_sync_steps: fan_sync_steps.unwrap_or_default(),
+        target_value,
+    };
     let scheduler = one_spelling("scheduler", scheduler, "pruner", pruner)?;
     // The default lives here rather than in the signature, so that "neither was
     // given" is distinguishable from "one was given" and the both-given case can
@@ -181,6 +200,7 @@ fn create_study(
         }
     };
 
+    settings.validate(n_seeds, directions.len())?;
     let spec = storage.unwrap_or(":memory:");
     let backend = atune_facade::open_storage(spec).map_err(err_to_py)?;
     let sampler = sampler_or_default(sampler);
@@ -209,7 +229,7 @@ fn create_study(
         StudyCreateOutcome::Created(id) => id,
         StudyCreateOutcome::Occupied if load_if_exists => {
             let id = resolve_load(locator, spec, Some(name))?;
-            return load_resolved(spec, backend, id, Some(name), sampler, scheduler);
+            return load_resolved(spec, backend, id, Some(name), sampler, scheduler, settings);
         }
         StudyCreateOutcome::Occupied => {
             return Err(AtuneError::new_err(format!(
@@ -225,7 +245,8 @@ fn create_study(
     // Build the study unbounded and single-worker (`optimize` sets budget and
     // parallelism *per call* by resuming this study), and retain clones of the
     // three seams so `optimize` can rebuild a bounded, parallel resuming handle.
-    let study = atune_facade::Study::builder()
+    let study = settings
+        .apply(atune_facade::Study::builder())
         .storage(Arc::clone(&backend))
         .sampler(Arc::clone(&sampler))
         .scheduler(Arc::clone(&scheduler))
@@ -233,7 +254,7 @@ fn create_study(
         .parallelism(1)
         .load(id)
         .map_err(err_to_py)?;
-    Ok(Study::new(study, backend, sampler, scheduler))
+    Ok(Study::new(study, backend, sampler, scheduler, settings))
 }
 
 /// Loads the one study `storage` holds.
@@ -254,7 +275,9 @@ fn create_study(
 /// `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
 /// the stored configuration; a `load_study(direction=...)` could only either be
 /// ignored or contradict the study on disk, and both are worse than not offering
-/// it. `sampler=` and `scheduler=` *are* accepted, and default exactly as
+/// it. `fan_sync_steps=` and `target_value=` are accepted as [`create_study`]
+/// accepts them, because the study does not record them. `sampler=` and
+/// `scheduler=` *are* accepted, and default exactly as
 /// [`create_study`]'s do (uniform `Random`, prune nothing), because a sampler is
 /// a live object rather than something the study records — its persisted
 /// *state* is restored regardless, so a `Tpe` handed to a loaded study continues
@@ -272,7 +295,21 @@ fn create_study(
 /// take the same keywords deliberately — a `study_name=` that worked on one and
 /// not the other would be worse than not offering it at all.
 #[pyfunction]
-#[pyo3(signature = (storage, *, name=None, study_name=None, sampler=None, scheduler=None, pruner=None))]
+#[pyo3(signature = (
+    storage,
+    *,
+    name=None,
+    study_name=None,
+    sampler=None,
+    scheduler=None,
+    pruner=None,
+    fan_sync_steps=None,
+    target_value=None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the reopen entry point mirrors create_study's keywords"
+)]
 fn load_study(
     storage: &str,
     name: Option<&str>,
@@ -280,6 +317,8 @@ fn load_study(
     sampler: Option<PyRef<'_, Sampler>>,
     scheduler: Option<PyRef<'_, Scheduler>>,
     pruner: Option<PyRef<'_, Scheduler>>,
+    fan_sync_steps: Option<Vec<u64>>,
+    target_value: Option<f64>,
 ) -> PyResult<Study> {
     let name = one_spelling("name", name, "study_name", study_name)?;
     let scheduler = one_spelling("scheduler", scheduler, "pruner", pruner)?;
@@ -293,6 +332,10 @@ fn load_study(
         name,
         sampler_or_default(sampler),
         scheduler_or_default(scheduler),
+        HandleSettings {
+            fan_sync_steps: fan_sync_steps.unwrap_or_default(),
+            target_value,
+        },
     )
 }
 
@@ -318,6 +361,7 @@ fn load_resolved(
     expected: Option<&str>,
     sampler: Arc<dyn atune_facade::sampler::Sampler>,
     scheduler: Arc<dyn atune_facade::scheduler::Scheduler>,
+    settings: HandleSettings,
 ) -> PyResult<Study> {
     if let Some(expected) = expected {
         let stored = backend.study_config(id).map_err(err_to_py)?;
@@ -330,7 +374,8 @@ fn load_resolved(
             )));
         }
     }
-    let study = atune_facade::Study::builder()
+    let study = settings
+        .apply(atune_facade::Study::builder())
         .storage(Arc::clone(&backend))
         .sampler(Arc::clone(&sampler))
         .scheduler(Arc::clone(&scheduler))
@@ -338,7 +383,7 @@ fn load_resolved(
         .parallelism(1)
         .load(id)
         .map_err(err_to_py)?;
-    Ok(Study::new(study, backend, sampler, scheduler))
+    Ok(Study::new(study, backend, sampler, scheduler, settings))
 }
 
 /// Resolves atune's spelling of an argument and Optuna's accepted alias to one

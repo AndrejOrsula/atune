@@ -9,6 +9,8 @@
 //! public contract — the algorithm, the checkpoint contract the objective must
 //! honour, the execution model and its one honestly-reported seam limitation, the
 //! single-seed scope, and the determinism statement — lives on the [`Pbt`] type.
+// Design provenance:
+// the scheduler and execution models — `docs/extending/scheduler.md`, `docs/extending/objective-and-executor.md`.
 
 use super::rung::value_at_step;
 use super::{
@@ -37,6 +39,28 @@ pub const DEFAULT_PERTURB_DOWN: f64 = 0.8;
 
 /// The default multiplicative perturbation applied when exploring *up*.
 pub const DEFAULT_PERTURB_UP: f64 = 1.2;
+
+/// How [`Pbt`] ranks a reporter against population members that reported
+/// exactly the same value at the same interval.
+///
+/// The default, [`Strict`](TieBreak::Strict), is the historical behavior and
+/// changing it needs a version decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TieBreak {
+    /// Only **strictly** better members count against the reporter, so a trial
+    /// tied with the field is never an underperformer. A population that
+    /// reports one shared value — a sparse reward still at zero — never
+    /// exploits.
+    #[default]
+    Strict,
+    /// The reporter takes a uniformly drawn position inside its tie group, so
+    /// a fully tied population exploits its bottom quantile in expectation.
+    /// The draw comes from a stream derived from the reporting trial's seed and
+    /// the step, separate from the parent and perturbation draws, so it is
+    /// reproducible single-worker and leaves those draws unchanged.
+    Seeded,
+}
 
 /// How a scalar hyperparameter is perturbed during the **explore** step.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -337,8 +361,12 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// and streams a value per [`report`](crate::objective::TrialCtx::report). A
 /// *fanned* population receives deterministic aligned aggregates only after all
 /// replicates finish a fan. PBT can therefore fork at aggregate report
-/// intervals, but cannot make a per-replicate or partially evaluated mid-fan
-/// decision.
+/// intervals, but cannot make a per-replicate decision. With
+/// [`fan_sync_steps`](crate::study::StudyBuilder::fan_sync_steps) at its
+/// interval boundaries it receives each boundary's aggregate before any
+/// replicate trains past it, so it can fork there; the child resolves the
+/// parent's per-replicate checkpoints when it is claimed, as a single-seed
+/// child does.
 ///
 /// # Determinism
 ///
@@ -383,6 +411,11 @@ pub struct Pbt {
     frozen: BTreeSet<String>,
     /// Which objective dimension to rank by.
     obj: usize,
+    /// The trials' final report step, if declared: a report at or past it is
+    /// terminal and never forks.
+    horizon: Option<u64>,
+    /// How a reporter ranks against members with exactly its value.
+    ties: TieBreak,
 }
 
 impl Pbt {
@@ -410,6 +443,8 @@ impl Pbt {
             perturb: Perturb::default(),
             frozen: BTreeSet::new(),
             obj: 0,
+            horizon: None,
+            ties: TieBreak::Strict,
         })
     }
 
@@ -490,6 +525,43 @@ impl Pbt {
         self
     }
 
+    /// Declares `final_step`, the resource step at which every trial ends.
+    ///
+    /// A report at or past it is **terminal**: the study records it like any
+    /// other report, and other members still rank against its value, but the
+    /// reporter is never forked — a child forked there would have nothing left
+    /// to train. That lets an objective report its final segment instead of
+    /// leaving it unreported to avoid a useless fork. Without a horizon (the
+    /// default) PBT cannot tell a final report from an interior one and treats
+    /// every interval boundary alike. A `final_step` of `0` is rejected when a
+    /// report uses the scheduler.
+    #[must_use]
+    pub const fn with_horizon(mut self, final_step: u64) -> Self {
+        self.horizon = Some(final_step);
+        self
+    }
+
+    /// Sets how a reporter ranks against members tied with its value (default
+    /// [`TieBreak::Strict`]).
+    #[must_use]
+    pub const fn with_tie_break(mut self, ties: TieBreak) -> Self {
+        self.ties = ties;
+        self
+    }
+
+    /// The declared final report step, if any (see
+    /// [`with_horizon`](Pbt::with_horizon)).
+    #[must_use]
+    pub const fn horizon(&self) -> Option<u64> {
+        self.horizon
+    }
+
+    /// The tie policy (see [`with_tie_break`](Pbt::with_tie_break)).
+    #[must_use]
+    pub const fn tie_break(&self) -> TieBreak {
+        self.ties
+    }
+
     /// Checks configuration at the fallible scheduler boundary.
     ///
     /// The public builders stay infallible for compatibility: finite fractions
@@ -500,6 +572,12 @@ impl Pbt {
         if self.interval == 0 {
             return Err(Error::InvalidSpace(
                 "a PBT interval must be at least 1".into(),
+            ));
+        }
+        if self.horizon == Some(0) {
+            return Err(Error::InvalidSpace(
+                "a PBT horizon must be at least 1: step 0 is the start line, not a final report"
+                    .into(),
             ));
         }
         if !self.bottom_fraction.is_finite() || !(0.0..=1.0).contains(&self.bottom_fraction) {
@@ -564,6 +642,11 @@ impl Pbt {
         if step == 0 || !step.is_multiple_of(self.interval) {
             return Ok(Decision::Continue);
         }
+        // A terminal report is recorded by the study loop and ranked by the
+        // members that report after it; it never forks.
+        if self.horizon.is_some_and(|horizon| step >= horizon) {
+            return Ok(Decision::Continue);
+        }
 
         // The population that reached this interval: every occupant with a value
         // at exactly this step. The reporting trial is normally not in the view
@@ -585,15 +668,38 @@ impl Pbt {
             return Ok(Decision::Continue);
         }
 
-        // The reporter underperforms when at least `n - n_bottom` members are
-        // *strictly* better than it — i.e. it is among the worst `n_bottom`. Ties
-        // never count as "better", so a trial tied with the field is never an
-        // underperformer. A NaN (diverged) reporter is always an underperformer.
+        // The reporter underperforms when at least `n - n_bottom` members rank
+        // above it — i.e. it is among the worst `n_bottom`. Under
+        // `TieBreak::Strict` ties never count as "better", so a trial tied with
+        // the field is never an underperformer; `TieBreak::Seeded` places the
+        // reporter uniformly inside its tie group. A NaN (diverged) reporter is
+        // always an underperformer.
         let strictly_better = members
             .iter()
             .filter(|(_, other)| direction.is_better(*other, value))
             .count();
-        let is_underperformer = value.is_nan() || strictly_better >= n - n_bottom;
+        let tied_above = match self.ties {
+            TieBreak::Strict => 0,
+            TieBreak::Seeded => {
+                // Tied: neither ranks above the other, and both are numbers.
+                let tied = members
+                    .iter()
+                    .filter(|(_, other)| {
+                        !other.is_nan()
+                            && !direction.is_better(*other, value)
+                            && !direction.is_better(value, *other)
+                    })
+                    .count();
+                if tied == 0 {
+                    0
+                } else {
+                    let decision_seed = seed_for(reporter.sampler_seed, step, Stream::Scheduler);
+                    let mut draw = rng_from_seed(seed_for(decision_seed, 1, Stream::Scheduler));
+                    draw.random_range(0..=tied)
+                }
+            }
+        };
+        let is_underperformer = value.is_nan() || strictly_better + tied_above >= n - n_bottom;
         if !is_underperformer {
             return Ok(Decision::Continue);
         }
@@ -622,7 +728,7 @@ impl Pbt {
         // Exploit: choose a top performer, and explore: perturb it. Both draw
         // from an RNG seeded from the reporting trial's derived seed and the step,
         // so the choice is reproducible single-worker and never uses ambient
-        // entropy.
+        // entropy (`docs/concepts/determinism.md`).
         let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
         let parent = top[rng.random_range(0..top.len())];
         let mutation = self.perturb.mutate(parent, &self.frozen, &mut rng)?;
@@ -735,7 +841,7 @@ fn quantile_count(fraction: f64, n: usize) -> usize {
     reason = "tests may panic, compare exact constants, and cast small counts"
 )]
 mod tests {
-    use super::{DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, Pbt, Perturb};
+    use super::{DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, Pbt, Perturb, TieBreak};
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{Decision, PopulationReport, PopulationReportMode, Scheduler};
@@ -1541,6 +1647,126 @@ mod tests {
             "population-report fixture drifted; a compatible change pastes this into \
              crates/atune_core/tests/fixtures/population-v1.json:\n{generated}"
         );
+    }
+
+    /// Population-report terminal coverage: the same batch at a declared horizon records
+    /// every member and forks none.
+    #[test]
+    fn the_population_terminal_fixture_is_regenerated_from_pbt() {
+        let pbt = Pbt::new(10).unwrap().with_horizon(10);
+        let (study, reports) = running_batch(Direction::Minimize, 1.0);
+        let decisions = pbt.on_population_report(&study, &reports).unwrap();
+        assert!(
+            decisions
+                .iter()
+                .all(|decision| decision.decision == Decision::Continue)
+        );
+        let generated = serde_json::to_string_pretty(&serde_json::json!({
+            "request": reports,
+            "response": decisions,
+        }))
+        .unwrap()
+            + "\n";
+        let committed = include_str!("../../tests/fixtures/population-v1-terminal.json");
+        assert!(
+            generated == committed,
+            "Population-report terminal fixture drifted; a compatible change pastes this into \
+             crates/atune_core/tests/fixtures/population-v1-terminal.json:\n{generated}"
+        );
+    }
+
+    /// A report at or past the declared horizon is terminal: it never forks,
+    /// while an interior boundary of the same study still does.
+    #[test]
+    fn a_terminal_report_is_recorded_but_never_forks() {
+        let v = population(Direction::Minimize);
+        let worst = reporter(5);
+        assert!(matches!(
+            Pbt::new(10)
+                .unwrap()
+                .on_report(&v, &worst, 10, &[99.0])
+                .unwrap(),
+            Decision::Fork { .. }
+        ));
+        let terminal = Pbt::new(10).unwrap().with_horizon(10);
+        assert_eq!(terminal.horizon(), Some(10));
+        assert_eq!(
+            terminal.on_report(&v, &worst, 10, &[99.0]).unwrap(),
+            Decision::Continue
+        );
+        // Past the horizon (an overshooting final report) is terminal too.
+        let mut late = population(Direction::Minimize);
+        for n in 0..5 {
+            late.upsert(member(n, 20, 10.0 * (n as f64 + 1.0), 0.1));
+        }
+        assert_eq!(
+            terminal.on_report(&late, &worst, 20, &[99.0]).unwrap(),
+            Decision::Continue
+        );
+        // An interior boundary below the horizon is unaffected.
+        let interior = Pbt::new(10).unwrap().with_horizon(20);
+        assert_eq!(
+            interior.on_report(&v, &worst, 10, &[99.0]).unwrap(),
+            Pbt::new(10)
+                .unwrap()
+                .on_report(&v, &worst, 10, &[99.0])
+                .unwrap()
+        );
+        // Step 0 is the start line, never a final report.
+        assert!(matches!(
+            Pbt::new(10)
+                .unwrap()
+                .with_horizon(0)
+                .on_report(&v, &worst, 10, &[99.0]),
+            Err(Error::InvalidSpace(_))
+        ));
+    }
+
+    /// A fully tied population never exploits under the strict default; the
+    /// seeded policy exploits about its bottom quantile, reproducibly.
+    #[test]
+    fn a_seeded_tie_break_lets_a_tied_population_exploit() {
+        let mut tied = view(Direction::Maximize);
+        for n in 0..9 {
+            tied.upsert(member(n, 10, 0.0, 0.1 * (n as f64 + 1.0)));
+        }
+        // n = 10: n_bottom = 2, so the expected exploit rate is 2/10.
+        let strict = Pbt::new(10).unwrap();
+        let seeded = Pbt::new(10).unwrap().with_tie_break(TieBreak::Seeded);
+        assert_eq!(strict.tie_break(), TieBreak::Strict);
+        let mut forks = 0;
+        for number in 0..400 {
+            let meta = TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 42);
+            assert_eq!(
+                strict.on_report(&tied, &meta, 10, &[0.0]).unwrap(),
+                Decision::Continue
+            );
+            let decision = seeded.on_report(&tied, &meta, 10, &[0.0]).unwrap();
+            assert_eq!(
+                decision,
+                seeded.on_report(&tied, &meta, 10, &[0.0]).unwrap()
+            );
+            if matches!(decision, Decision::Fork { .. }) {
+                forks += 1;
+            }
+        }
+        assert!(
+            (50..=110).contains(&forks),
+            "{forks}/400 tied reporters forked"
+        );
+
+        // Without ties the seeded policy decides exactly as the strict one,
+        // parent and mutation included.
+        let v = population(Direction::Minimize);
+        for value in [5.0, 25.0, 99.0] {
+            for number in 0..16 {
+                let meta = reporter(number);
+                assert_eq!(
+                    seeded.on_report(&v, &meta, 10, &[value]).unwrap(),
+                    strict.on_report(&v, &meta, 10, &[value]).unwrap()
+                );
+            }
+        }
     }
 
     /// The synthetic-population oracle: eight members train in lockstep on a

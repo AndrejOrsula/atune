@@ -31,6 +31,8 @@
 //!
 //! Cross-checked against `scipy.special.erfcx` / `mpmath` in the `gp` golden
 //! injecting a wrong branch cutoff reddens it.
+// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 /// The argument above which `exp(x²)·erfc(x)` is replaced by the asymptotic
 /// series.
 ///

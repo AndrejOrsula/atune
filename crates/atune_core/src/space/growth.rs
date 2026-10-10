@@ -38,6 +38,8 @@
 //! the DSL and derive spellings and the `suggest_open_*` methods live with
 //! the study handle and its callers; what is *here* is everything that
 //! computes, and nothing that stores.
+// Design provenance: open spaces — `docs/concepts/search-spaces.md`.
+
 use crate::error::{Error, Result};
 use crate::pareto::{
     Point, constraint_front_indices, crowding_distance, pareto_front_indices, quality_cmp,

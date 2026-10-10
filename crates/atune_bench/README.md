@@ -151,9 +151,8 @@ Not covered: concurrency (the adapter does not advertise `CONCURRENT`),
 conditionals (`CONDITIONAL`), and multi-step/pruning problems; the solver always
 asks for evaluation to the last step.
 
-The ordinary test gate has no kurobako binary. `tests/fixtures/kurobako-0.2.10/`
-stores the exact bytes kurobako sent (its `README.md` records version, recipes,
-and date), and `--test kurobako_wire` replays them through the real binary,
+The ordinary test gate has no kurobako binary, so `--test kurobako_wire` replays
+the bytes captured in `tests/fixtures/kurobako-0.2.10/` through the real binary,
 asserting the answers, the `exp` invariance, the half-open discrete boundary,
 and byte-identical replay for every `--sampler` arm. It also closes the loop
 (ask → evaluate → tell) to pin CMA-ES's dependence on told values and the

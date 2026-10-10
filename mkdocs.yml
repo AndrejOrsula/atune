@@ -20,6 +20,14 @@ edit_uri: edit/main/docs/
 # The documentation build is `mkdocs build --strict`; strictness is the file's default.
 strict: true
 
+# An allow-list: `docs/` also holds the build machinery and build inputs such
+# as `requirements.txt` and `api_links.yml`, none of which is a page.
+# Everything is excluded and markdown is added back, so a new non-markdown file
+# is never published silently (`validation.nav.omitted_files` only sees `.md`).
+# The theme assets that Material's HTML references are named exactly; a locked
+# theme update must update them. Directory rules use `_build/**`, not
+# `_build/`: under `pathspec`'s gitignore matching, a trailing-slash pattern
+# after a negation does not exclude the directory again.
 exclude_docs: |
   *
   !*.md
@@ -28,7 +36,6 @@ exclude_docs: |
   !assets/javascripts/workers/search.2c215733.min.js
   !assets/stylesheets/main.ec1eaa64.min.css
   !assets/stylesheets/palette.ab4e12ef.min.css
-  design/**
   _build/**
 
 # External URLs and raw HTML `href`/`src` are lychee's job
@@ -237,6 +244,7 @@ nav:
       - project/changelog.md
       - project/versioning-and-stability.md
       - project/contributing.md
+      - project/release-evidence.md
       - project/parity-gate.md
   - API:
       - api/python.md

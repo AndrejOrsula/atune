@@ -1,6 +1,10 @@
 //! Unit tests for the online tuner: the exact UCB golden (with error injection),
 //! determinism, the allocation-free hot path, snapshot/restore round-trips and
 //! the `drive_round` callback shape.
+// Design provenance:
+// the golden discipline — `docs/project/contributing.md#numerical-validation`;
+// the determinism contract — `docs/concepts/determinism.md`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

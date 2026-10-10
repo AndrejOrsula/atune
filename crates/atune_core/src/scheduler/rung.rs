@@ -29,6 +29,9 @@
 //! *store* it (round-trips through a [`StateBlob`](crate::storage::StateBlob) on
 //! [`Scope::Scheduler`](crate::storage::Scope::Scheduler)) — see
 //! [`AshaPruner::rung_table`](super::AshaPruner::rung_table).
+// Design provenance:
+// the scheduler seam, typed state and the bracket rule —
+// `docs/extending/scheduler.md`.
 
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};

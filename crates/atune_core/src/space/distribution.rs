@@ -13,6 +13,9 @@
 //! a schema entry. Errors raised here use the placeholder name `<unnamed>`;
 //! callers that know the name (the suggest API, the schema) are expected to
 //! re-map them.
+// Design provenance:
+// values, distributions and the single transform layer —
+// `docs/concepts/search-spaces.md`.
 
 use crate::error::{Error, Result};
 use crate::space::value::{CatChoices, ParamValue, ValueKind};

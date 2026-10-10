@@ -5,6 +5,9 @@
 //! here — rather than in [`objective`](crate::objective) — is what lets the
 //! study loop grow its plumbing without touching the frozen public method
 //! signatures an objective calls.
+// Design provenance:
+// immutable finished trials and the sampling priority chain —
+// `docs/concepts/study-and-trial.md`, `docs/concepts/search-spaces.md`.
 
 use crate::clock::Clock;
 use crate::error::{Error, Result};
@@ -433,6 +436,14 @@ pub(crate) struct TrialRuntime<'a> {
     /// cohort it has already outgrown — through
     /// [`TrialCtx::parent_step`](crate::objective::TrialCtx::parent_step).
     pub(crate) parent_step: Option<u64>,
+    /// Each fan replicate's own latest `(step, reference)` in the trial the
+    /// [`parent_checkpoint`](Self::parent_checkpoint) came from, resolved at
+    /// the same time.
+    ///
+    /// Empty unless that trial recorded references inside a fan. A replicate
+    /// with an entry starts from it; one without falls back to the trial-level
+    /// pair above.
+    pub(crate) replicate_parents: BTreeMap<u32, (u64, String)>,
     /// The current replicate of a multi-seed fan, if the study loop is driving
     /// one.
     ///
@@ -621,6 +632,17 @@ pub(crate) struct FanContext {
     /// ([`worst_constraints`](crate::pareto::worst_constraints)) as the trial's
     /// values, keeping the per-replicate vectors on the fan.
     pub(crate) constraints: Option<Vec<f64>>,
+    /// The `(step, reference)` this replicate starts from, exposed through
+    /// [`TrialCtx::parent_checkpoint`](crate::objective::TrialCtx::parent_checkpoint)
+    /// and [`TrialCtx::parent_step`](crate::objective::TrialCtx::parent_step).
+    pub(crate) parent: Option<(u64, String)>,
+    /// The most advanced reference this replicate recorded during this run.
+    pub(crate) checkpoint: Option<(u64, String)>,
+    /// The resource step at which a rung-synchronous fan yields this replicate
+    /// back to the study loop, or `None` to run it to completion.
+    pub(crate) sync_at: Option<u64>,
+    /// Whether this replicate reached [`sync_at`](Self::sync_at) and yielded.
+    pub(crate) yielded: bool,
 }
 
 /// A [`Fork`](crate::scheduler::Decision::Fork) a scheduler requested while a

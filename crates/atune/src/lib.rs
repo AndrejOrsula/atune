@@ -426,7 +426,7 @@ pub mod scheduler {
         FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FanReportMode, FreezeThaw,
         HyperbandPruner, MIN_ALPHA, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient, Pbt,
         Perturb, Pow3Fit, REMAINING_FACTOR, RungLadder, RungOccupancy, RungTable, Scheduler,
-        SchedulerState, WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3,
+        SchedulerState, TieBreak, WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3,
         is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
     };
     pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
@@ -568,7 +568,7 @@ pub mod checkpoint {
 pub mod study {
     pub use atune_core::study::{
         Budget, Cursor, Direction, FinalReport, LineageEntry, ReevalEntry, ResourceUnit,
-        RetryPolicy, RetryRecord, Study, StudyBuilder, StudyCatalog, StudyConfig,
+        RetryPolicy, RetryRecord, StopHandle, Study, StudyBuilder, StudyCatalog, StudyConfig,
         StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator, StudyObserver, StudyReader,
         StudySnapshot, StudySummary, StudyView, TracingObserver, fork_lineage,
     };

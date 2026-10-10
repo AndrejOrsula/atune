@@ -8,6 +8,9 @@
 //! **deterministically and without any shared state** by
 //! `crc32(study, trial) mod n_brackets`, and it
 //! only ever competes against the other trials in its own bracket.
+// Design provenance:
+// the scheduler seam and the bracket rule — `docs/extending/scheduler.md`.
+
 use super::asha::AshaPruner;
 use super::rung::{RungLadder, bracket_of};
 use super::{Decision, Scheduler, SchedulerState};

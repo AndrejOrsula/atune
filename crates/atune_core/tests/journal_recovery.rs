@@ -4,8 +4,7 @@
 #![cfg(feature = "system")]
 //! Crash recovery.
 //!
-//! A journal is crash-tolerant *by construction* (
-//! a worker killed mid-write leaves an unterminated final line, which is
+//! A journal is crash-tolerant *by construction* (`docs/concepts/storage.md`): a worker killed mid-write leaves an unterminated final line, which is
 //! discarded on read and truncated away before the next append, because a
 //! record that was never finished is a record that never happened. This file
 //! proves that end to end, three ways:

@@ -5,7 +5,7 @@
 //! DEHB is a *multi-fidelity* optimizer, so the only comparison that means
 //! anything is at a **matched total resource budget**: it wins by evaluating far
 //! more configurations at a fraction of the full budget each and paying full
-//! price only for the survivors. Every
+//! price only for the survivors (`docs/extending/sampler.md`). Every
 //! run below is capped by
 //! [`Budget::with_fidelity_units`](atune_core::study::Budget::with_fidelity_units),
 //! and every assertion first checks that the baseline was not handed *more*
@@ -43,7 +43,7 @@
 //! reproducible ([`the_same_seed_reproduces_the_whole_run`]). DEHB is stateful
 //! and history-dependent, so that is single-worker determinism plus
 //! replayability, never trial-number-indexed determinism
-//!; the objective uses `f64` transcendentals
+//! (`docs/concepts/determinism.md`). The objective uses `f64` transcendentals
 //! only through the problems' own arithmetic, and the headline claims are
 //! asserted as **margins and rates**, not as exact goldens, so a last-ULP wobble
 //! cannot flake the gate.
@@ -63,7 +63,7 @@ use atune_bench::dehb_bench::{
 use atune_bench::sampler::SamplerKind;
 
 /// The seeds every headline claim is checked over — a margin that only holds for
-/// one seed is not a result, and neither is one
+/// one seed is not a result (`docs/project/contributing.md#numerical-validation`), and neither is one
 /// that only holds for eight.
 const SEEDS: std::ops::Range<u64> = 0..32;
 
@@ -561,7 +561,7 @@ fn the_fixture_is_multi_fidelity_and_not_rigged() {
 /// A different seed moves it.
 ///
 /// This is the honest promise for a stateful, history-dependent sampler
-///, not trial-number-indexed determinism.
+/// (`docs/concepts/determinism.md`) — not trial-number-indexed determinism.
 #[test]
 fn the_same_seed_reproduces_the_whole_run() {
     let problem = MultiFidelity::bowl().unwrap();

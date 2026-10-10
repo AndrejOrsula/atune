@@ -2,7 +2,7 @@
 //! model-based optimizer, and prove the numerically-hard pieces it rests on —
 //! the in-house [`erfcx`](atune::gp::erfcx), the stable
 //! [`logEI`](atune::gp::log_h), and the [Cholesky](atune::gp::Gp) posterior —
-//! against exact references.
+//! against exact references (`docs/project/contributing.md#numerical-validation`).
 //!
 //! # The two kinds of claim
 //!

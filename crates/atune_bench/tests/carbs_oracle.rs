@@ -1,6 +1,7 @@
 //! The CARBS oracle: prove [`Carbs`](atune::sampler::Carbs) is a correct
 //! cost-aware Bayesian optimizer, and prove it **genuinely beats a cost-blind
 //! baseline** where cost-awareness pays — not by the GP alone
+//! (`docs/project/contributing.md#numerical-validation`).
 //!
 //! # The two kinds of claim
 //!

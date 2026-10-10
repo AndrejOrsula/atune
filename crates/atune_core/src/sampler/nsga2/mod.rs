@@ -102,6 +102,9 @@
 //! As with DEHB, a resume is exact when the previous handle stopped on a **trial
 //! boundary** (the loop persists seam state at trial end, not at ask); a handle
 //! torn down between an ask and its tell simply re-issues that job.
+// Design provenance:
+// typed state, not an attribute junk drawer — `docs/concepts/storage.md`.
+
 pub mod variation;
 
 use crate::error::{Error, Result};

@@ -29,6 +29,8 @@
 //! the analytic smoothness a squared-exponential does). Everything else — the
 //! product structure, the `(1 − ε)^(|Δt|/2)` forgetting factor, `θ` in the
 //! `[0, 1]^d` unit hypercube — follows the reference.
+// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 use crate::gp::{euclidean_distance, matern52};
 
 /// The largest forgetting factor PB2 admits — its `kernel.py` clamps `ε` here so

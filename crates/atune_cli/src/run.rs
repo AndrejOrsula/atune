@@ -36,6 +36,15 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     let template = build_template(&args.command)?;
     let timeout = validate_timeout(args.timeout)?;
     let prune_code = validate_prune_code(args.prune_exit_code)?;
+    // The core refuses a non-finite target only when the handle is built,
+    // after a first run has created the study; refuse it before that.
+    if let Some(target) = args.target_value
+        && !target.is_finite()
+    {
+        return Err(CliError::usage(format!(
+            "--target-value must be finite, got {target}"
+        )));
+    }
     // Validate supplied DSL before opening the journal. Besides avoiding a
     // duplicate parse on resume, this keeps an invalid invocation from leaving
     // behind an empty-but-real storage file that read commands could mistake
@@ -98,7 +107,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     // `atune doctor` carry the ranges.
     // No `.seed_protocol(..)` on the builder: the protocol now rides inside the
     // config on `create`, and on `load` comes from the stored config.
-    let builder = Study::builder()
+    let mut builder = Study::builder()
         .storage(storage.clone())
         .observer(growth_printer(
             &exec_schema,
@@ -108,6 +117,9 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
         .parallelism(args.parallel)
         .budget(Budget::trials(args.trials))
         .retry_policy(RetryPolicy::times(args.retry));
+    if let Some(target) = args.target_value {
+        builder = builder.target_value(target);
+    }
     let study = match config {
         Some(cfg) => match StudyLocator::new(&*storage).create_if_empty(cfg)? {
             StudyCreateOutcome::Created(id) => builder.load(id)?,

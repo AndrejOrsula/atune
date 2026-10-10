@@ -73,7 +73,7 @@ pub fn check(rust_golden: bool) -> core::result::Result<(), Vec<Error>> {
         return Err(vec![Error::manifest(
             manifest::MANIFEST,
             "declares no `[[pair]]`, so the cross-language gate has nothing to compare and \
-             would pass by having no work. The parity gate's whole claim is that the Rust and Python arms \
+             would pass by having no work. The gate's whole claim is that the Rust and Python arms \
              agree bit for bit; a manifest with no pairs cannot make it."
                 .to_owned(),
         )]);

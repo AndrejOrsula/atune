@@ -16,8 +16,8 @@
 //! bounded, parallel handle — which also restores sampler/scheduler state from
 //! storage (the sampler/scheduler state seam), so DEHB/CMA-ES/PBT resume correctly. The
 //! bound is `base + n_trials` trials, where `base` is the study's current trial
-//! count; a fanned trial is **one** trial (its `k` replicates are sub-results,
-//! not separate trials), so exactly `n_trials` new trials run regardless of fan width. With
+//! count; a fanned trial is **one** trial (its `k` replicates are sub-results),
+//! so exactly `n_trials` new trials run regardless of fan width. With
 //! `n_trials=None` there is no trial bound at all, and the run ends on
 //! `timeout=`, on [`Study::stop`] or when an exhaustive sampler runs out.
 //!
@@ -95,6 +95,69 @@ pub(crate) struct Study {
     storage: Arc<dyn atune_facade::storage::Storage>,
     sampler: Arc<dyn atune_facade::sampler::Sampler>,
     scheduler: Arc<dyn Scheduler>,
+    /// The handle-local settings `inner` was built with, re-applied to every
+    /// handle `optimize` rebuilds.
+    settings: HandleSettings,
+}
+
+/// Handle-local study settings: they shape how this handle runs the study
+/// but are not stored with it, so every handle over the study applies them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HandleSettings {
+    /// The rung-synchronous fan steps
+    /// ([`fan_sync_steps`](atune_facade::study::StudyBuilder::fan_sync_steps)).
+    pub(crate) fan_sync_steps: Vec<u64>,
+    /// The stop target
+    /// ([`target_value`](atune_facade::study::StudyBuilder::target_value)).
+    pub(crate) target_value: Option<f64>,
+}
+
+impl HandleSettings {
+    /// Refuses what the core would refuse when the handle is built, so
+    /// `create_study` raises before it persists a study it cannot open.
+    ///
+    /// # Errors
+    ///
+    /// [`AtuneError`] for a zero sync step, sync steps without a fan of at
+    /// least two seeds, or a non-finite target or one on a multi-objective
+    /// study.
+    pub(crate) fn validate(&self, tune_seeds: u32, objectives: usize) -> PyResult<()> {
+        if self.fan_sync_steps.contains(&0) {
+            return Err(AtuneError::new_err(
+                "fan_sync_steps must be positive: step 0 is where every replicate starts",
+            ));
+        }
+        if !self.fan_sync_steps.is_empty() && tune_seeds <= 1 {
+            return Err(AtuneError::new_err(
+                "fan_sync_steps needs a multi-seed fan: pass n_seeds of at least 2",
+            ));
+        }
+        if let Some(target) = self.target_value {
+            if !target.is_finite() {
+                return Err(AtuneError::new_err(format!(
+                    "target_value must be finite, got {target}"
+                )));
+            }
+            if objectives != 1 {
+                return Err(AtuneError::new_err(
+                    "target_value needs a single-objective study",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies these settings to a core study builder.
+    pub(crate) fn apply(
+        &self,
+        builder: atune_facade::study::StudyBuilder,
+    ) -> atune_facade::study::StudyBuilder {
+        let builder = builder.fan_sync_steps(self.fan_sync_steps.iter().copied());
+        match self.target_value {
+            Some(target) => builder.target_value(target),
+            None => builder,
+        }
+    }
 }
 
 impl std::fmt::Debug for Study {
@@ -109,13 +172,14 @@ impl std::fmt::Debug for Study {
 }
 
 impl Study {
-    /// Wraps a freshly built core study, retaining the seams it was built from
-    /// so `optimize` can rebuild a resuming handle.
+    /// Wraps a freshly built core study, retaining the seams and settings it
+    /// was built from so `optimize` can rebuild a resuming handle.
     pub(crate) fn new(
         inner: atune_facade::Study,
         storage: Arc<dyn atune_facade::storage::Storage>,
         sampler: Arc<dyn atune_facade::sampler::Sampler>,
         scheduler: Arc<dyn Scheduler>,
+        settings: HandleSettings,
     ) -> Self {
         Self {
             owner_thread: thread::current().id(),
@@ -125,6 +189,7 @@ impl Study {
             storage,
             sampler,
             scheduler,
+            settings,
         }
     }
 
@@ -440,7 +505,9 @@ impl Study {
         // the persisted sampler/scheduler state, so a stateful seam (DEHB/CMA-ES/
         // PBT) continues rather than restarts; the seams are the *same* `Arc`s
         // `create_study` built.
-        let handle = atune_facade::Study::builder()
+        let handle = me
+            .settings
+            .apply(atune_facade::Study::builder())
             .storage(Arc::clone(&me.storage))
             .sampler(Arc::clone(&me.sampler))
             .scheduler(scheduler)
@@ -539,7 +606,7 @@ impl Study {
         self.inner.recover_finalizations().map_err(err_to_py)?;
         let Some(ctx) = self.inner.ask().map_err(err_to_py)? else {
             return Err(AtuneError::new_err(
-                "no trial is available (the study budget is exhausted)",
+                "no trial is available (the study budget is exhausted or its target value is met)",
             ));
         };
         let owner = ParkedTrial::new(ctx, Arc::clone(&self.inner)).map_err(err_to_py)?;
@@ -1040,7 +1107,7 @@ impl Study {
         // numpy's `from_vec` `.expect()`s the C-API capsule, so a missing numpy
         // would panic *across the FFI* (a `BaseException` that escapes
         // `except atune.AtuneError`). Probe first and surface a clean
-        // `AtuneError` instead — library paths never panic
+        // `AtuneError` instead; the import failure returns as a Python error.
         // numpy is a declared wheel dependency (`pyproject.toml`), so this only
         // bites in a hand-assembled environment without it.
         py.import("numpy").map_err(|_| {

@@ -10,8 +10,8 @@
 //!
 //! # Where it lives, and why
 //!
-//! In the **facade**, behind the `gp` feature — not in `atune_core` — exactly as
-//! [`Cmaes`](crate::cmaes::Cmaes) is. The Cholesky
+//! The GP-EI sampler lives in the facade behind the `gp` feature, alongside
+//! [`Cmaes`](crate::cmaes::Cmaes). Its Cholesky
 //! factorization pulls [`faer`], the heaviest edge in the graph, so keeping GP-EI
 //! here is what lets `atune_core` stay tiny and `wasm32`-green in **every**
 //! feature combination — the wasm gate

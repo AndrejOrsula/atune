@@ -5,7 +5,7 @@
 //! [`dehb_bench`](crate::dehb_bench) is to DEHB, with one difference that changes
 //! everything about how quality is measured: a multi-objective study has **no
 //! best value**. [`StudyView::best`](atune_core::study::StudyView::best)
-//! deliberately answers `None`, so the
+//! deliberately answers `None` (`docs/extending/sampler.md`), so the
 //! best-so-far [`Curve`](crate::problem::Curve) every other oracle here compares
 //! does not exist. What is compared instead is the *front*, along the three axes
 //! the multi-objective literature separates on purpose:
@@ -39,7 +39,7 @@
 //! # How the claims are stated
 //!
 //! Win-**rates** over a seed set with thresholds taken from a measured 64-seed
-//! sweep, never per-seed universals. The
+//! sweep, never per-seed universals (`docs/project/contributing.md#numerical-validation`). The
 //! measured numbers live in the `nsga2_oracle` integration test's doc comments,
 //! next to the thresholds they justify.
 //!
@@ -50,6 +50,7 @@
 //! `(searcher, problem, budget, population, seed)`. NSGA-II is population-based
 //! and therefore history-dependent: that is single-worker determinism plus
 //! replayability, never trial-number-indexed determinism
+//! (`docs/concepts/determinism.md`).
 //!
 //! [`Nsga2`]: atune_core::sampler::Nsga2
 

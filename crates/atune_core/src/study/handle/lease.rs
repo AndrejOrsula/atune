@@ -25,7 +25,10 @@ impl Study {
     /// 6. persist the whole sample as **one** batch write;
     /// 7. transition `Waiting -> Running` and hand back the context.
     ///
-    /// `Ok(None)` means the budget is spent — a normal stop, not a failure.
+    /// `Ok(None)` means the budget is spent, the handle's
+    /// [`StopHandle`](crate::study::StopHandle) was stopped, or its
+    /// [`target_value`](crate::study::StudyBuilder::target_value) is met — a
+    /// normal stop, not a failure.
     ///
     /// # Budgets under parallelism
     ///
@@ -72,9 +75,17 @@ impl Study {
     /// lost race, a backend fault or an exhausted sampler and is used by the
     /// next successful `ask`.
     pub fn ask(&self) -> Result<Option<TrialCtx<'_>>> {
+        // ---- 0. a cooperative stop outranks every kind of new work ----------
+        if self.stop.is_stopped() {
+            return Ok(None);
+        }
         // ---- 1a. deadline: the cheapest check, and it needs no storage -----
         let now = self.clock.now_millis();
         if self.budget.deadline_millis.is_some_and(|at| now >= at) {
+            return Ok(None);
+        }
+        // ---- 1a‴. an opt-in target value, met by a feasible best -----------
+        if self.target_reached()? {
             return Ok(None);
         }
         // Keep finalization from starting between a durable reservation and
@@ -287,28 +298,32 @@ impl Study {
         let meta = TrialMeta::derive(trial, record.number, self.config.seed());
 
         // A forked child starts from its parent's latest checkpoint reference
-        // resolve it now so the objective (and the subprocess it
+        // (`docs/extending/objective-and-executor.md`): resolve it now so the objective (and the subprocess it
         // launches) can restore from it, and keep the *step* it was recorded at
         // so a resuming objective can continue the resource axis rather than
         // restart it at zero (`TrialCtx::parent_step`). Both `None` for an
         // ordinary trial.
-        let (parent_checkpoint, parent_step) = match template.as_ref().and_then(|t| t.parent) {
-            Some(parent) => match self.latest_checkpoint_at(parent) {
-                Ok(Some((step, reference))) => (Some(reference), Some(step)),
-                Ok(None) => (None, None),
-                Err(error) => {
-                    return Err(self.reservation_failure(
-                        lifecycle,
-                        reservation,
-                        Some(record.number),
-                        error,
-                        durable_replacement,
-                        operation,
-                    ));
-                }
-            },
-            None => (None, None),
-        };
+        // A fanned parent also hands each replicate its own latest reference.
+        let (parent_checkpoint, parent_step, replicate_parents) =
+            match template.as_ref().and_then(|t| t.parent) {
+                Some(parent) => match self.checkpoint_origin(parent) {
+                    Ok((Some((step, reference)), replicates)) => {
+                        (Some(reference), Some(step), replicates)
+                    }
+                    Ok((None, replicates)) => (None, None, replicates),
+                    Err(error) => {
+                        return Err(self.reservation_failure(
+                            lifecycle,
+                            reservation,
+                            Some(record.number),
+                            error,
+                            durable_replacement,
+                            operation,
+                        ));
+                    }
+                },
+                None => (None, None, BTreeMap::new()),
+            };
 
         // ---- 5. infer and sample the relative space ------------------------
         let fixed = template.map(|t| t.fixed).unwrap_or_default();
@@ -496,6 +511,7 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint,
                 parent_step,
+                replicate_parents,
                 fan: None,
                 writes: WriteScope::Full,
             },
@@ -793,7 +809,8 @@ impl Study {
         let target = record.id;
         let view = self.view()?;
         let meta = record.meta(self.config.seed());
-        let (checkpoint, checkpoint_step) = match self.latest_checkpoint_at(target)? {
+        let (latest, replicate_parents) = self.checkpoint_origin(target)?;
+        let (checkpoint, checkpoint_step) = match latest {
             Some((step, reference)) => (Some(reference), Some(step)),
             None => (None, None),
         };
@@ -827,6 +844,7 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint: checkpoint,
                 parent_step: checkpoint_step,
+                replicate_parents,
                 fan: None,
                 // A resumed trial is live, not finished: only its *parameters*
                 // are settled, and it may still record constraints and

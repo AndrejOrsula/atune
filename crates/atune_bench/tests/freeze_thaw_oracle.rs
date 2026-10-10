@@ -194,7 +194,7 @@ fn sweep_curves() -> Vec<LabeledCurve> {
 /// to completion. That is a *mechanical* property (a frozen trial reports fewer
 /// steps, and a resume never re-runs steps it already did), so it holds on every
 /// seed; the quality is asserted only in the form that survives the sweep, with
-/// the margin measured and printed.
+/// the margin measured and printed (`docs/project/contributing.md#numerical-validation`).
 #[test]
 fn freeze_thaw_saves_budget_over_a_seed_sweep() {
     let curves = sweep_curves();
@@ -253,7 +253,7 @@ fn freeze_thaw_saves_budget_over_a_seed_sweep() {
         "freeze-thaw never spends more resource than the no-op baseline"
     );
     // Strict saving on the overwhelming majority (measured 64/64) — a threshold
-    // with headroom below the population.
+    // with headroom below the population (`docs/project/contributing.md#numerical-validation`).
     assert!(
         strict_savings >= (n_seeds * 9) / 10,
         "freeze-thaw strictly saves budget on ≥90% of seeds (measured {strict_savings}/{n_seeds})"

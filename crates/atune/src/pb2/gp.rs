@@ -31,6 +31,9 @@
 //!   marginal likelihood** — the deterministic stand-in for PB2's
 //!   `m.optimize()` (which fits `ε` by marginal likelihood too), with no ambient
 //!   entropy and no seed.
+// Design provenance: the determinism contract — `docs/concepts/determinism.md`;
+// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 use super::kernel::{MAX_EPSILON, TvKernel};
 use crate::gp::linalg::Cholesky;
 use crate::gp::{HALF_LN_2PI, euclidean_distance};

@@ -8,6 +8,8 @@
 //! kernel-algebra reference, and the
 //! **sampler behaviour** (determinism, the warmup fallback, define-by-run, and
 //! `contains` for every kind).
+// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

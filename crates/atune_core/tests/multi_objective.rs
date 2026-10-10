@@ -124,7 +124,7 @@ fn a_multi_objective_study_reports_a_pareto_front() {
 /// quarter** of each run — where the population is, not where a single lucky
 /// draw landed.
 ///
-/// # A distribution, not a seed
+/// # A distribution, not a seed (`docs/project/contributing.md#numerical-validation`)
 ///
 /// Measured over **64 seeds** at this budget NSGA-II wins **64/64**, with mean
 /// `g` **3.76** against random search's **5.50** (its worst seed, 4.79, still
@@ -501,7 +501,7 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
 /// the per-seed win rate is `128/128`. The gate therefore asserts a per-seed
 /// floor of `0.10` (5× above the measured worst case) and the per-seed win,
 /// both with real headroom below the measurement
-///; under the all-`Minimize` injection the
+/// (`docs/project/contributing.md#numerical-validation`). Under the all-`Minimize` injection the
 /// same quantity is `0.98` — the opposite edge.
 #[test]
 fn a_maximized_objective_reaches_the_population() {
@@ -830,7 +830,7 @@ fn a_fan_carries_the_worst_replicates_constraints() {
 /// to ignore that flag and write anyway, so a constrained objective's test
 /// replicates overwrote the trial's **tune-stage** constraints with the last test
 /// replicate's, changing which trials `pareto_front` reports and breaking
-/// finished-trial immutability.
+/// finished-trial immutability (`docs/concepts/study-and-trial.md`).
 ///
 /// The fixture makes the two stages disagree on purpose: every configuration is
 /// feasible on the tune seeds and violating on the test seeds, so a leaked write
@@ -929,4 +929,87 @@ fn the_test_stage_does_not_overwrite_the_tune_stage_constraints() {
     let fan = study.trial_fan(some_trial).unwrap().unwrap();
     assert_eq!(fan.tune.len(), 2);
     assert_eq!(fan.test.len(), 2);
+}
+
+/// **The held-out test stage ranks feasibility-first on its own constraints.**
+///
+/// A configuration that is feasible on every tune seed can still violate its
+/// constraints on the held-out seeds. The test stage must capture those
+/// test-replicate constraints (on the fan's `test` rows, without touching the
+/// trial's tune-stage state) and must not report such a configuration as
+/// [`FinalReport::best`](atune_core::study::FinalReport::best) over a feasible
+/// one, however good its test value.
+#[test]
+fn the_test_stage_ranks_test_infeasible_candidates_last() {
+    use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
+
+    let protocol = SeedProtocol::new()
+        .with_tune_seeds(2)
+        .with_test_seeds(3)
+        .with_pairing(Pairing::Paired)
+        .with_aggregate(Aggregate::Mean);
+    let test_seeds: Vec<u64> = (0..3).map(|j| protocol.test_seed(5, 0, j)).collect();
+
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(8))
+        .seed_protocol(protocol)
+        .create(StudyConfig::new("test-stage-feasibility").with_seed(5))
+        .unwrap();
+
+    // Minimise x. Every configuration is feasible while tuning; on the
+    // held-out seeds those with x < 0.5 violate on one replicate only, so the
+    // componentwise worst over replicates is what makes them infeasible.
+    let objective = move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+        let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+        let seed = ctx.replicate_seed();
+        let violates = seed == test_seeds[1] && x < 0.5;
+        ctx.record_constraints(&[if violates { 0.5 - x } else { -1.0 }])?;
+        Ok(x.into())
+    };
+    study.optimize_with(&objective).unwrap();
+
+    let completed: Vec<_> = study.view().unwrap().completed().cloned().collect();
+    let tune_best = study.best_trial().unwrap().unwrap();
+    let tune_best_x = tune_best.params.get("x").unwrap().as_f64().unwrap();
+    assert!(
+        tune_best_x < 0.5,
+        "fixture precondition: the tune best must be test-infeasible (x = {tune_best_x})"
+    );
+    assert!(
+        completed
+            .iter()
+            .any(|trial| trial.params.get("x").unwrap().as_f64().unwrap() >= 0.5),
+        "fixture precondition: some candidate must stay feasible on test seeds"
+    );
+
+    let report = study.reevaluate_with(&objective, completed.len()).unwrap();
+    let best = report.best_entry().expect("a feasible candidate exists");
+    let best_trial = completed
+        .iter()
+        .find(|trial| trial.number == best.number)
+        .unwrap();
+    let best_x = best_trial.params.get("x").unwrap().as_f64().unwrap();
+    assert!(
+        best_x >= 0.5,
+        "a test-infeasible candidate must not be the test best (x = {best_x})"
+    );
+    // Among the feasible candidates, the test value still decides.
+    let feasible_min = completed
+        .iter()
+        .map(|trial| trial.params.get("x").unwrap().as_f64().unwrap())
+        .filter(|x| *x >= 0.5)
+        .fold(f64::INFINITY, f64::min);
+    assert_eq!(best_x.to_bits(), feasible_min.to_bits());
+    assert!(report.best_changed_under_test());
+
+    // The test replicates carry their constraints; the tune state is untouched.
+    let fan = study.trial_fan(tune_best.id).unwrap().unwrap();
+    assert_eq!(fan.test.len(), 3);
+    assert_eq!(fan.test[0].constraints, [-1.0]);
+    assert!(fan.test[1].constraints[0] > 0.0);
+    assert_eq!(
+        study.trial_constraints(tune_best.id).unwrap().as_deref(),
+        Some(&[-1.0][..])
+    );
 }

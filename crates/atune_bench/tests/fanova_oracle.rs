@@ -12,7 +12,7 @@
 //! Each scenario is a fully deterministic, ~200-trial study sampled from a
 //! fixed seed with an additive objective `y = a·p1 + b·p2 + c·p3`, `a ≫ b ≫ c`,
 //! so the true importance ordering is `p1 ≫ p2 ≫ p3`. Following
-//! the bench's rule (a quality claim is a distribution, not a seed
+//! `docs/project/contributing.md#numerical-validation` (a quality claim is a distribution, not a seed
 //! — do not over-assert a noisy tail) the **asserted** claim is the robust one
 //! both estimators must satisfy: the **dominant** parameter ranks first in
 //! each, well ahead of the rest, and the two agree on it. The ordering of the

@@ -5,6 +5,9 @@
 //! lives in [`study::runtime`](crate::study) and is deliberately not public, so
 //! it can keep growing without touching the methods an objective calls.
 
+// Design provenance: the sampling priority chain and the checkpoint contract
+// are `docs/concepts/search-spaces.md`, `docs/extending/objective-and-executor.md`.
+
 use crate::attrs::validate_user_attr_key;
 use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
 use crate::error::{Error, Result};
@@ -478,9 +481,18 @@ impl<'a> TrialCtx<'a> {
     /// [`Subprocess`](crate::exec::Subprocess) trial the same reference is handed
     /// to the child as the [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT)
     /// environment variable.
+    ///
+    /// Inside a multi-seed fan the reference is per replicate: the source
+    /// trial's latest reference for this replicate when it recorded one there,
+    /// and its trial-level latest otherwise. Between the segments of a
+    /// rung-synchronous fan it is the replicate's own latest reference (see
+    /// [`StudyBuilder::fan_sync_steps`](crate::study::StudyBuilder::fan_sync_steps)).
     #[must_use]
     pub fn parent_checkpoint(&self) -> Option<&str> {
-        self.run.parent_checkpoint.as_deref()
+        match self.run.fan.as_ref() {
+            Some(fan) => fan.parent.as_ref().map(|(_, reference)| reference.as_str()),
+            None => self.run.parent_checkpoint.as_deref(),
+        }
     }
 
     /// The resource **step** the [`parent_checkpoint`](TrialCtx::parent_checkpoint)
@@ -502,9 +514,15 @@ impl<'a> TrialCtx<'a> {
     /// would rank it against a rung cohort it has already outgrown (the PBT
     /// depth contract). An ordinary trial reads `None` and reports from zero,
     /// exactly as before.
+    ///
+    /// Inside a multi-seed fan it is the step of the replicate's own
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint).
     #[must_use]
     pub fn parent_step(&self) -> Option<u64> {
-        self.run.parent_step
+        match self.run.fan.as_ref() {
+            Some(fan) => fan.parent.as_ref().map(|(step, _)| *step),
+            None => self.run.parent_step,
+        }
     }
 
     /// Inserts or replaces one JSON user attribute on this trial.
@@ -549,12 +567,15 @@ impl<'a> TrialCtx<'a> {
     /// ([`Scope::Named`], keyed by the trial), so
     /// it survives a resume and is readable through
     /// [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints). A
-    /// study that never calls this writes no checkpoint state.
+    /// study that never calls this writes no checkpoint state. Inside a
+    /// multi-seed fan the reference is also kept under the replicate's index
+    /// ([`TrialCheckpoints::replicates`]), so replicates never replace each
+    /// other's references.
     ///
     /// # It is a no-op on a read-only replay
     ///
-    /// Like [`record_constraints`](TrialCtx::record_constraints), and for the
-    /// same reason: the held-out re-evaluation stage
+    /// For the reason [`record_constraints`](TrialCtx::record_constraints)
+    /// never writes canonical state there: the held-out re-evaluation stage
     /// ([`Study::reevaluate`](crate::study::Study::reevaluate)) replays a
     /// **finished** trial's configuration under the test seeds, and a finished
     /// trial is immutable. A reference recorded there would replace the trial's
@@ -571,10 +592,23 @@ impl<'a> TrialCtx<'a> {
         if self.run.trial_is_immutable() {
             return Ok(());
         }
+        let reference = reference.into();
         let mut checkpoints = CHECKPOINT_STATE
             .read(self.run.storage, self.run.study, self.meta.id)?
             .unwrap_or_else(TrialCheckpoints::default);
-        checkpoints.record(step, reference);
+        match self.run.fan.as_mut() {
+            Some(fan) => {
+                checkpoints.record_replicate(fan.replicate, step, reference.clone());
+                if fan
+                    .checkpoint
+                    .as_ref()
+                    .is_none_or(|(latest, _)| step >= *latest)
+                {
+                    fan.checkpoint = Some((step, reference));
+                }
+            }
+            None => checkpoints.record(step, reference),
+        }
         let (scope, blob) = CHECKPOINT_STATE.prepare_write(
             self.run.storage,
             self.run.study,
@@ -633,16 +667,19 @@ impl<'a> TrialCtx<'a> {
     /// conservative reading and the only one that makes the fan's aggregate
     /// objective trustworthy.
     ///
-    /// # It is a no-op on a read-only replay
+    /// # A read-only replay keeps them on its test replicates
     ///
     /// [`Study::reevaluate`](crate::study::Study::reevaluate) replays a
     /// **finished** trial's fixed configuration under the held-out test seeds. A
     /// finished trial is immutable, so that
     /// context resolves parameters without writing them — and this method
-    /// likewise records nothing and returns `Ok(())`. Its arguments are still
-    /// validated, so a non-finite value is still an error wherever it is called.
-    /// Without the gate the test stage would overwrite the trial's *tune-stage*
-    /// constraints with the last test replicate's, silently changing which trials
+    /// never writes the trial's canonical constraint state there. Each test
+    /// replicate's vector is kept on its
+    /// [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints)
+    /// in the fan's `test` rows, and their componentwise worst ranks the
+    /// [`FinalReport`](crate::study::FinalReport) feasibility-first. Without the
+    /// gate the test stage would overwrite the trial's *tune-stage* constraints
+    /// with the last test replicate's, silently changing which trials
     /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports.
     ///
     /// A **resumed** trial is deliberately *not* covered: it is live rather than
@@ -686,17 +723,19 @@ impl<'a> TrialCtx<'a> {
         if values.is_empty() {
             return Ok(());
         }
+        // Inside a fan the values belong to *this replicate*, not to the shared
+        // trial: the study loop drains them per replicate. A tune fan stores
+        // their componentwise worst as the trial's own vector; the held-out
+        // replay keeps them on its test replicates only. Capturing writes
+        // nothing, so it is safe on a finished trial too.
+        if let Some(fan) = self.run.fan.as_mut() {
+            fan.constraints = Some(values.to_vec());
+            return Ok(());
+        }
         // A replay of a finished trial must not touch it — the same rule
         // `suggest` follows for parameters, applied to the side-table this
         // method writes.
         if self.run.trial_is_immutable() {
-            return Ok(());
-        }
-        // Inside a fan the values belong to *this replicate*, not to the shared
-        // trial: the study loop drains them per replicate and stores their
-        // componentwise worst as the trial's own vector.
-        if let Some(fan) = self.run.fan.as_mut() {
-            fan.constraints = Some(values.to_vec());
             return Ok(());
         }
         let arity = u32::try_from(values.len()).map_err(|_| Error::OutOfRange {
@@ -717,12 +756,34 @@ impl<'a> TrialCtx<'a> {
 
     /// Begins a replicate: routes the objective's seed and captured reports to
     /// this replicate. Study-loop internal.
-    pub(crate) fn begin_replicate(&mut self, replicate: u32, seed: u64) {
+    ///
+    /// `resume` overrides the replicate's starting checkpoint (a later segment
+    /// of a rung-synchronous fan resumes from what the replicate itself
+    /// recorded); `None` resolves it from the source trial. `sync_at` is the
+    /// step at which the replicate yields, or `None` to run it to completion.
+    pub(crate) fn begin_replicate(
+        &mut self,
+        replicate: u32,
+        seed: u64,
+        resume: Option<(u64, String)>,
+        sync_at: Option<u64>,
+    ) {
+        let parent = resume.or_else(|| {
+            self.run
+                .replicate_parents
+                .get(&replicate)
+                .cloned()
+                .or_else(|| self.run.parent_step.zip(self.run.parent_checkpoint.clone()))
+        });
         self.run.fan = Some(FanContext {
             replicate,
             seed,
             captured: Vec::new(),
             constraints: None,
+            parent,
+            checkpoint: None,
+            sync_at,
+            yielded: false,
         });
         // A replicate is a fresh evaluation: it must not inherit a prior
         // replicate's prune signal.
@@ -742,6 +803,14 @@ impl<'a> TrialCtx<'a> {
     /// Study-loop internal.
     pub(crate) fn take_replicate_constraints(&mut self) -> Option<Vec<f64>> {
         self.run.fan.as_mut().and_then(|fan| fan.constraints.take())
+    }
+
+    /// Takes whether this replicate yielded at its sync step, and the latest
+    /// checkpoint it recorded. Study-loop internal.
+    pub(crate) fn take_replicate_progress(&mut self) -> (bool, Option<(u64, String)>) {
+        self.run.fan.as_mut().map_or((false, None), |fan| {
+            (core::mem::take(&mut fan.yielded), fan.checkpoint.take())
+        })
     }
 
     /// Suggests a float in `range`.
@@ -1215,6 +1284,7 @@ impl<'a> TrialCtx<'a> {
             // `parallelism(n)` is empty for the first `n` trials and populated
             // afterwards — so the value of trial `n` would depend on thread
             // interleaving, breaking the determinism contract
+            // (`docs/concepts/determinism.md`).
             //
             // Everything else falls through to step 5, which is keyed on
             // `(sampler seed, name, dist)` and is therefore a pure function of
@@ -1280,7 +1350,9 @@ impl<'a> TrialCtx<'a> {
     /// # Errors
     ///
     /// [`Error::TrialPruned`] if the scheduler pruned the trial;
-    /// [`Error::TrialPaused`] if the scheduler paused the trial;
+    /// [`Error::TrialPaused`] if the scheduler paused the trial, or if this
+    /// replicate of a rung-synchronous fan reached its sync step
+    /// ([`StudyBuilder::fan_sync_steps`](crate::study::StudyBuilder::fan_sync_steps));
     /// [`Error::Conflict`] if the trial has already finished;
     /// [`Error::Storage`] on a backend fault.
     pub fn report(&mut self, step: u64, values: &[f64]) -> Result<()> {
@@ -1297,6 +1369,14 @@ impl<'a> TrialCtx<'a> {
                 slot.1 = values.to_vec();
             } else {
                 fan.captured.push((step, values.to_vec()));
+            }
+            // A rung-synchronous fan stops each replicate at the sync step so
+            // the loop can decide on the aligned aggregate before any
+            // replicate trains past it. The sentinel is the pause one, which a
+            // resumable objective already handles by returning.
+            if fan.sync_at.is_some_and(|sync| step >= sync) {
+                fan.yielded = true;
+                return Err(Error::TrialPaused);
             }
             return Ok(());
         }
@@ -1351,7 +1431,7 @@ impl<'a> TrialCtx<'a> {
         if self.run.pruned {
             return Err(Error::TrialPruned);
         }
-        if self.run.paused {
+        if self.run.paused || self.run.fan.as_ref().is_some_and(|fan| fan.yielded) {
             return Err(Error::TrialPaused);
         }
         Ok(())

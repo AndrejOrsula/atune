@@ -89,7 +89,13 @@ fn optimize_reuses_the_poisoned_seam_runtime() {
             .unwrap();
         let study = Bound::new(
             py,
-            crate::study::Study::new(inner, storage, sampler, scheduler),
+            crate::study::Study::new(
+                inner,
+                storage,
+                sampler,
+                scheduler,
+                crate::study::HandleSettings::default(),
+            ),
         )
         .unwrap();
         let objective = py.eval(c"lambda trial: 0.0", None, None).unwrap();
@@ -1127,8 +1133,17 @@ fn constrained_python_analysis_uses_the_snapshot_population() {
     let expected = write_constrained_python_analysis_study(&path);
 
     Python::attach(|py| {
-        let loaded =
-            crate::load_study(path.to_str().unwrap(), None, None, None, None, None).unwrap();
+        let loaded = crate::load_study(
+            path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let study = Bound::new(py, loaded).unwrap();
         let best_number: u64 = study
             .getattr("best_trial")
@@ -4452,5 +4467,158 @@ changed = mid_flight != finished
             ordered.contains("not supported"),
             "`<` on two trials must refuse rather than invent an order; got {ordered:?}"
         );
+    });
+}
+
+/// Where one replicate segment started: `(trial, replicate, parent step,
+/// parent reference)`.
+type SegmentStart = (u64, Option<u32>, Option<u64>, Option<String>);
+
+/// `fan_sync_steps` runs a Python fan in segments: each replicate resumes from
+/// its own checkpoint after every sync step, and the study reaches the same
+/// values as an unsynced one. `load_study` accepts the setting too, and a
+/// single-seed study refuses it.
+#[test]
+fn fan_sync_steps_resume_each_python_replicate_from_its_checkpoint() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"fan_sync",
+            cr#"
+import os, tempfile
+import atune
+
+def make_objective(starts):
+    def objective(trial):
+        x = trial.suggest_float("x", 0.0, 1.0)
+        step = trial.parent_step or 0
+        starts.append((trial.number, trial.replicate_index, trial.parent_step,
+                       trial.parent_checkpoint))
+        while step < 30:
+            step += 5
+            trial.record_checkpoint(step, f"t{trial.number}/r{trial.replicate_index}/s{step}")
+            trial.report(x + step, step)
+        return x
+    return objective
+
+plain_starts, synced_starts = [], []
+plain = atune.create_study(n_seeds=3, seed=7)
+plain.optimize(make_objective(plain_starts), n_trials=2)
+synced = atune.create_study(n_seeds=3, seed=7, fan_sync_steps=[20, 10])
+synced.optimize(make_objective(synced_starts), n_trials=2)
+same_values = [t.values for t in plain.trials] == [t.values for t in synced.trials]
+plain_segments = len(plain_starts)
+synced_segments = len(synced_starts)
+trial_zero = [s for s in synced_starts if s[0] == 0]
+
+path = os.path.join(tempfile.mkdtemp(), "sync.atj")
+atune.create_study(storage=path, n_seeds=2, seed=1)
+reopened = atune.load_study(path, fan_sync_steps=[10])
+reopened_starts = []
+reopened.optimize(make_objective(reopened_starts), n_trials=1)
+reopened_segments = len(reopened_starts)
+
+try:
+    atune.create_study(fan_sync_steps=[10])
+    single_seed = "accepted"
+except atune.AtuneError as error:
+    single_seed = str(error)
+
+# A refused setting persists no study, so the file stays usable.
+refused = os.path.join(tempfile.mkdtemp(), "refused.atj")
+try:
+    atune.create_study(storage=refused, fan_sync_steps=[10])
+except atune.AtuneError:
+    pass
+atune.create_study(storage=refused, n_seeds=2, fan_sync_steps=[10])
+"#,
+        );
+        let get = |name: &str| module.getattr(name).unwrap();
+        assert!(get("same_values").extract::<bool>().unwrap());
+        assert_eq!(get("plain_segments").extract::<usize>().unwrap(), 6);
+        assert_eq!(get("synced_segments").extract::<usize>().unwrap(), 18);
+        let trial_zero: Vec<SegmentStart> = get("trial_zero").extract().unwrap();
+        let expected: Vec<_> = [None, Some(10_u64), Some(20)]
+            .into_iter()
+            .flat_map(|step| {
+                (0..3_u32).map(move |replicate| {
+                    (
+                        0,
+                        Some(replicate),
+                        step,
+                        step.map(|step| format!("t0/r{replicate}/s{step}")),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(trial_zero, expected);
+        assert_eq!(get("reopened_segments").extract::<usize>().unwrap(), 4);
+        let single_seed: String = get("single_seed").extract().unwrap();
+        assert!(single_seed.contains("fan"), "{single_seed}");
+    });
+}
+
+/// `target_value` ends `optimize` once the best trial meets it, and `ask`
+/// then refuses a new trial.
+#[test]
+fn target_value_stops_a_python_study() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"target_value",
+            cr#"
+import atune
+study = atune.create_study(target_value=0.3)
+study.optimize(lambda trial: 1.0 / (trial.number + 1), n_trials=100)
+n_trials = len(study.trials)
+try:
+    study.ask()
+    asked = "accepted"
+except atune.AtuneError as error:
+    asked = str(error)
+refusals = []
+for kwargs in ({"direction": ["minimize", "maximize"]}, {}):
+    try:
+        atune.create_study(target_value=float("nan") if not kwargs else 1.0, **kwargs)
+        refusals.append("accepted")
+    except atune.AtuneError as error:
+        refusals.append(str(error))
+"#,
+        );
+        let n_trials: usize = module.getattr("n_trials").unwrap().extract().unwrap();
+        assert_eq!(n_trials, 4, "1.0, 0.5, 0.33 then 0.25 meets the target");
+        let asked: String = module.getattr("asked").unwrap().extract().unwrap();
+        assert!(asked.contains("target value"), "{asked}");
+        let refusals: Vec<String> = module.getattr("refusals").unwrap().extract().unwrap();
+        assert!(refusals[0].contains("single-objective"), "{refusals:?}");
+        assert!(refusals[1].contains("finite"), "{refusals:?}");
+    });
+}
+
+/// `Pbt` accepts a horizon and a tie policy and rejects invalid values.
+#[test]
+fn pbt_accepts_a_horizon_and_a_tie_policy() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"pbt_knobs",
+            cr#"
+import atune
+atune.schedulers.Pbt(10, horizon=100, tie_break="seeded")
+errors = []
+for kwargs in ({"horizon": 0}, {"tie_break": "random"}):
+    try:
+        atune.schedulers.Pbt(10, **kwargs)
+        errors.append("accepted")
+    except atune.AtuneError as error:
+        errors.append(str(error))
+"#,
+        );
+        let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
+        assert!(errors[0].contains("horizon"), "{errors:?}");
+        assert!(errors[1].contains("tie_break"), "{errors:?}");
     });
 }

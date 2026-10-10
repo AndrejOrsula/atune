@@ -224,7 +224,6 @@ jobs:
           path: |
             ${{ runner.temp }}/kurobako-out/report.md
             ${{ runner.temp }}/kurobako-out/summary.json
-            ${{ runner.temp }}/kurobako-out/RESULTS.md
             ${{ runner.temp }}/kurobako-out/benchmark.html
           if-no-files-found: warn
 
@@ -323,7 +322,7 @@ jobs:
 
       # No BUDGET/REPEATS override: the script's own defaults are the publishing
       # budget, and naming them here would be a second place for them to drift
-      # from `bench/RESULTS.md`'s reproduction command.
+      # from the reproduction command in `docs/explanation/benchmarks.md`.
       - name: run the kurobako suite (publishing budget)
         run: |
           set -euxo pipefail
@@ -364,7 +363,7 @@ jobs:
               echo "| output | committed | regenerated | status |"
               echo "|---|---:|---:|---|"
               differs=0
-              for output in summary.json RESULTS.md benchmark.html; do
+              for output in summary.json benchmark.html; do
                 committed_output="$committed_dir/$output"
                 candidate_output="$candidate_dir/$output"
                 if [ -f "$committed_output" ] && [ -f "$candidate_output" ]; then
@@ -401,7 +400,6 @@ jobs:
                 echo
                 echo '```'
                 echo "cp \"$candidate_dir/summary.json\" crates/atune_bench/bench/summary.json"
-                echo "cp \"$candidate_dir/RESULTS.md\" crates/atune_bench/bench/RESULTS.md"
                 echo "cp \"$candidate_dir/benchmark.html\" crates/atune_bench/bench/benchmark.html"
                 echo "cp \"$candidate_docs\" docs/explanation/benchmarks.md"
                 echo '```'
@@ -416,7 +414,6 @@ jobs:
           name: atune-benchmark-page
           path: |
             ${{ runner.temp }}/atune-benchmark-page/benchmark.html
-            ${{ runner.temp }}/atune-benchmark-page/RESULTS.md
             ${{ runner.temp }}/atune-benchmark-page/summary.json
             ${{ runner.temp }}/atune-benchmark-page/report.md
             ${{ runner.temp }}/atune-benchmark-docs.md

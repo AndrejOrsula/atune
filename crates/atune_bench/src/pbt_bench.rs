@@ -54,7 +54,7 @@
 //! [`replicate_seed`](atune_core::objective::TrialCtx::replicate_seed)), the
 //! sampler and PBT draw only seeded randomness, and the loop runs single-worker
 //! (`parallelism(1)`), so the whole population trajectory, the winner and its
-//! lineage replay bit-for-bit.
+//! lineage replay bit-for-bit (`docs/concepts/determinism.md`).
 
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
@@ -214,7 +214,7 @@ pub const LR: &str = "lr";
 ///
 /// This is the "progress" a PBT exploit copies: how many segments the lineage has
 /// trained and the reward it has accumulated. atune stores only the *reference*
-/// string; this driver keeps the referenced state
+/// string (`docs/extending/objective-and-executor.md`); this driver keeps the referenced state
 /// in an in-process [`CheckpointStore`], exactly as oniro keeps it in a run
 /// directory the reference names.
 #[derive(Debug, Clone, Copy, PartialEq)]

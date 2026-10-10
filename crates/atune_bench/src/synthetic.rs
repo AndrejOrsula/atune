@@ -1,11 +1,11 @@
 //! Synthetic learning curves — the raw material of the scheduler oracle.
 //!
 //! A scheduler (a pruner is the degenerate case,
-//! in that sense) decides a running trial's fate from the
+//! `docs/extending/scheduler.md`) decides a running trial's fate from the
 //! intermediate values it streams. To test that decision *without* an actual
 //! training run, this module fabricates those streams: a [`LearningCurve`] is a
 //! deterministic function of `(kind, seed, step)`, so a whole benchmark is
-//! reproducible from one study seed.
+//! reproducible from one study seed (`docs/concepts/determinism.md`).
 //!
 //! The families mirror the shapes RL curves actually take:
 //!

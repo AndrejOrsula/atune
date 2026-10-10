@@ -31,7 +31,7 @@
 //!
 //! Single-worker with a fixed seed, so the whole population trajectory, the
 //! winner and its lineage replay bit-for-bit on a given platform
-//!; the reward path uses `libm`
+//! (`docs/concepts/determinism.md`). The reward path uses `libm`
 //! transcendentals (`log10`/`powf`), so the *headline margins* are asserted with
 //! tolerance, not as exact goldens — the same stance
 //! [`pbt_bench`](crate::pbt_bench) takes.

@@ -1,13 +1,9 @@
 # Search spaces
 
-A **search space** is the set of configurations a study is allowed to consider:
-one entry per parameter, each saying what values that parameter may take. It is
-the most consequential thing you write. A sampler can only be as good as the
-space it searches, and the two most common ways to get a bad result out of an
-optimiser are a bound that excludes the answer and a scale that hides it.
-
-This page is language-neutral: it names each concept and then how each language
-spells it.
+A **search space** lists each parameter and the values it may take. A sampler
+is only as good as its space: a bound that excludes the answer or a scale that
+hides it is the most common cause of a bad result. This page names each concept,
+then its Rust and Python spellings.
 
 ## The four kinds of parameter
 
@@ -94,11 +90,8 @@ what the CLI's [`--param`](../reference/cli.md#atune-run) flag and
 that implements it, so what is written down and what is accepted cannot drift
 apart.
 
-All three routes lower to the same distributions, and none of them is a second
-implementation — which is what makes them interchangeable rather than merely
-similar. A space is not a second-class citizen for having arrived as text, and the
-choice between the three is about where the space is *written*: in the objective
-that consumes it, in a type you already have, or in a file someone else edits.
+All three routes lower to the same distributions; the choice is only where the
+space is written.
 
 ## Conditional parameters
 
@@ -113,26 +106,10 @@ parameters are a subset of what other trials suggested. This is less expressive
 than a declared conditional space — a sampler cannot reason about a branch it
 only learns about after the fact — and it is the honest state of things today.
 
-## What a trial's parameters actually are
-
-The parameters of one trial are a map from name to typed value, and the map is
-**always iterated in sorted name order**. That is not a formatting preference:
-several things downstream — the printed parity block, the derived
-per-parameter seeds, the on-disk record — would otherwise depend on the order a
-hash map happened to produce, which is exactly the kind of dependency that makes
-a "reproducible" run irreproducible. See [Determinism](determinism.md).
-
-Each value carries its kind with it, so a boolean `true` is never confused with
-the integer `1`, and a categorical index is never read as a number to do
-arithmetic on.
-
 ## When a space is wrong
 
-Every route into a space validates it, and the validation happens in the
-distribution constructors rather than in any one route — which is why a space
-written as text, as attributes or by `suggest_*` is held to exactly the same
-standard. What is worth carrying in your head is that a space can be wrong in
-three *distinguishable* ways, and which error you get says where to look:
+Every route is validated by the same distribution constructors, and the error
+says where to look:
 
 - **The space itself is malformed** — a bound that cannot be satisfied, a name
   used twice, a scale that contradicts a bound. That is
@@ -142,43 +119,28 @@ three *distinguishable* ways, and which error you get says where to look:
   [`Error::OutOfRange`](../reference/errors.md#erroroutofrange), naming the
   parameter. The space is fine; something handed it a value it cannot hold.
 - **A parameter contradicts what the study already recorded** under that name:
-  [`Error::Incompatible`](../reference/errors.md#errorincompatible). Fewer edits
-  trigger it than you might expect: a numeric parameter's bounds **and its
-  step may drift freely** between trials, because a define-by-run objective is
-  allowed to widen or narrow a range as it goes, and a value recorded under an
-  earlier range stays valid even once it falls outside the current one. What
-  is actually frozen is the parameter's *kind* (float, integer, categorical,
-  boolean), its log flag, and — for a categorical — its exact choice list;
-  change any of those under the same name and this is the error you get. The
-  reference says exactly which edits survive and which do not.
+  [`Error::Incompatible`](../reference/errors.md#errorincompatible). Numeric
+  bounds and step may drift between trials; the kind, log flag, and categorical
+  choice list are frozen under a name.
 
-A fourth case never becomes an error at all: a malformed `#[space(...)]`
-*attribute* is [a compile error](../reference/space-dsl.md#what-is-a-compile-error)
-with a span, so the derive route rules out at build time what the other two can
-only reject at run time.
+A malformed `#[space(...)]` attribute is
+[a compile error](../reference/space-dsl.md#what-is-a-compile-error) instead.
 
 ## Reading a boundary finding
 
-A space can also be wrong in a fifth way that is never an error: every bound
-is satisfiable and every trial is valid, but the range you picked was too
-tight, and the sampler has been quietly telling you so one trial at a time.
+A valid range can still be too tight.
 [`atune doctor`](../reference/cli.md#atune-doctor) reads a study's completed
 trials and reports this as a **boundary finding**, its most common one: the
 good trials keep landing at one edge of a declared range, which usually means
 the edge was guessed too tight rather than that the true optimum sits exactly
 on it.
 
-The finding names the crowded side — rendered `lower` or `upper` — and a
-*pressure*: the fraction of the top trials sitting in the outer band on that
-side, measured on the parameter's own scale (logarithmic for a `log`
-parameter, linear otherwise). A pressure at or above one half is what gets
-reported, and only when the best trial found so far itself sits in the band —
-crowding without the leader is noise, not evidence; `1.0` means every one of
-the top trials is in the band. For a plain range the fix is yours to make — `atune doctor` names the
-parameter and the direction, and widening the range is an edit you make and
-re-run, exactly like any other change to a search space, which numeric bound
-drift already supports (see [above](#when-a-space-is-wrong)). A range you
-*declared* [open](#open-search-spaces) closes that loop itself. [Read a
+The finding names the crowded side (`lower` or `upper`) and a *pressure*: the
+fraction of the top trials in that side's outer band, on the parameter's own
+scale. A pressure of at least one half is reported; in a single-objective study
+the best trial must also sit in the band. Widen a plain range yourself (bound
+drift is allowed, see [above](#when-a-space-is-wrong)); a range
+[declared open](#open-search-spaces) widens itself. [Read a
 doctor report](../howto/read-a-doctor-report.md) walks through a full example
 and the other findings alongside it.
 

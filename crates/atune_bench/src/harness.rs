@@ -26,7 +26,7 @@
 //! ([`TrialMeta::derive`](atune_core::trial::TrialMeta::derive)), the problem
 //! objectives are pure, and the history is folded in trial-number order. Run it
 //! twice and the curve is byte-identical (a property the regression test
-//! asserts). That identity is per platform:
+//! asserts). That identity is per platform (`docs/concepts/determinism.md`):
 //! samplers such as [`Tpe`](atune_core::sampler::Tpe) use `f64`
 //! transcendentals, so a committed curve is pinned with a tolerance rather than
 //! bit-for-bit.

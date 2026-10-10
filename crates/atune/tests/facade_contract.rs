@@ -730,6 +730,9 @@ mod oniro_facade {
         (@kind fn [$($path:tt)+] as $sig:ty) => { let _: $sig = $($path)+; };
         (@kind fn [$($path:tt)+]) => { let _ = $($path)+; };
         (@kind const [$($path:tt)+]) => { let _ = $($path)+; };
+        (@kind variant [$($path:tt)+] as $ty:ty) => {
+            let _ = |value: &$ty| matches!(value, $($path)+ { .. });
+        };
         (@kind variant [$($path:tt)+]) => { let _ = $($path)+; };
         ($($gate:ident $kind:ident $head:ident $(:: $tail:ident)* $(as $sig:ty)?;)*) => {
             /// The rendered `<gate> <kind> <path>` lines, in declaration order.
@@ -774,6 +777,12 @@ mod oniro_facade {
         base fn atune::study::Study::trial_fan;
         base fn atune::study::Study::trial_checkpoints;
         base fn atune::study::Study::latest_checkpoint;
+        base type atune::checkpoint::TrialCheckpoints;
+        base fn atune::checkpoint::TrialCheckpoints::latest_for;
+        base fn atune::study::Study::view;
+        base fn atune::study::Study::seed_protocol;
+        base fn atune::study::Study::trial_constraints;
+        base fn atune::study::Study::stop_handle;
         base type atune::study::StudyBuilder;
         base fn atune::study::StudyBuilder::parallelism;
         base fn atune::study::StudyBuilder::budget;
@@ -783,6 +792,12 @@ mod oniro_facade {
         base fn atune::study::StudyBuilder::seed_protocol;
         base fn atune::study::StudyBuilder::create;
         base fn atune::study::StudyBuilder::load;
+        base fn atune::study::StudyBuilder::policy;
+        base fn atune::study::StudyBuilder::target_value;
+        base fn atune::study::StudyBuilder::fan_sync_steps as fn(
+            atune::study::StudyBuilder,
+            [u64; 1],
+        ) -> atune::study::StudyBuilder;
         base type atune::study::StudyConfig;
         base fn atune::study::StudyConfig::new as fn(&'static str) -> atune::study::StudyConfig;
         base fn atune::study::StudyConfig::with_seed;
@@ -794,18 +809,48 @@ mod oniro_facade {
         base fn atune::study::StudyConfig::with_seed_protocol;
         base type atune::study::Budget;
         base fn atune::study::Budget::trials;
+        base fn atune::study::Budget::with_fidelity_units;
+        base fn atune::study::Budget::with_deadline_millis;
         base type atune::study::Direction;
         base variant atune::study::Direction::Minimize;
         base variant atune::study::Direction::Maximize;
         base type atune::study::FinalReport;
+        base fn atune::study::FinalReport::best_changed_under_test;
+        base type atune::study::ReevalEntry;
+        base type atune::study::StudyView;
+        base fn atune::study::StudyView::all;
+        base fn atune::study::StudyView::completed;
+        base type atune::study::StudyLocator;
+        base fn atune::study::StudyLocator::new;
+        base fn atune::study::StudyLocator::find_by_name;
+        base type atune::study::StudyLoadOutcome;
+        base variant atune::study::StudyLoadOutcome::Loaded;
+        base variant atune::study::StudyLoadOutcome::NotFound;
+        base variant atune::study::StudyLoadOutcome::Conflict;
+        base type atune::study::StopHandle;
+        base fn atune::study::StopHandle::new;
+        base fn atune::study::StopHandle::stop;
+        base fn atune::study::StopHandle::is_stopped;
         base type atune::id::StudyId;
+        base type atune::id::TrialId;
+        base type atune::id::TrialNumber;
+        base fn atune::id::TrialNumber::get;
+        base type atune::id::WorkerId;
+        base fn atune::id::WorkerId::new;
         base type atune::trial::FrozenTrial;
         base type atune::trial::TrialMeta;
         base type atune::trial::TrialState;
         base variant atune::trial::TrialState::Complete;
         base variant atune::trial::TrialState::Pruned;
         base variant atune::trial::TrialState::Failed;
+        base variant atune::trial::TrialState::Waiting;
+        base variant atune::trial::TrialState::Running;
+        base variant atune::trial::TrialState::Paused;
         base type atune::Error;
+        base fn atune::Error::objective as fn(std::io::Error) -> atune::Error;
+        base variant atune::Error::Incompatible as atune::Error;
+        base variant atune::Error::SpaceExhausted;
+        base variant atune::Error::Unsupported;
 
         // The objective seam and in-trial reporting.
         base trait atune::objective::Objective;
@@ -825,6 +870,12 @@ mod oniro_facade {
         base fn atune::objective::TrialCtx::replicate_seed;
         base fn atune::objective::TrialCtx::replicate_index;
         base fn atune::objective::TrialCtx::meta;
+        base fn atune::objective::TrialCtx::distribution;
+        base fn atune::objective::TrialCtx::record_constraints;
+        base fn atune::objective::Objective::evaluate as fn(
+            &'static dyn atune::objective::Objective,
+            &mut atune::objective::TrialCtx<'static>,
+        ) -> atune::Result<atune::objective::Outcome>;
 
         // The multi-seed protocol.
         base type atune::seed_protocol::SeedProtocol;
@@ -841,6 +892,10 @@ mod oniro_facade {
         base variant atune::seed_protocol::Aggregate::Median;
         base variant atune::seed_protocol::Aggregate::Iqm;
         base variant atune::seed_protocol::Aggregate::MeanMinusStd;
+        base fn atune::seed_protocol::SeedProtocol::test_seeds;
+        base fn atune::seed_protocol::SeedProtocol::test_seed;
+        base fn atune::seed_protocol::SeedProtocol::aggregate;
+        base fn atune::seed_protocol::Aggregate::apply;
         base type atune::seed_protocol::ReplicateFan;
 
         // Search spaces.
@@ -852,23 +907,105 @@ mod oniro_facade {
         base fn atune::space::dsl::parse_schema as fn(
             [(&'static str, &'static str); 1],
         ) -> atune::Result<atune::space::SpaceSchema>;
+        base fn atune::space::dsl::parse_schema_growing as fn(
+            [(&'static str, &'static str); 1],
+        ) -> crate::GrowingSchema;
+        base fn atune::space::SpaceSchema::names;
+        base fn atune::space::SpaceSchema::contains;
+        base fn atune::space::SpaceSchema::distribution;
+        base type atune::space::ParamSpec;
+        base fn atune::space::ParamSpec::name;
+        base fn atune::space::ParamSpec::distribution;
+        base type atune::space::SpacePolicy;
+        base fn atune::space::SpacePolicy::is_empty;
+        base type atune::space::Assignment;
+        base fn atune::space::Distribution::is_single_valued;
+        base variant atune::space::Distribution::Float as atune::space::Distribution;
+        base variant atune::space::Distribution::Int as atune::space::Distribution;
+        base variant atune::space::Distribution::Cat as atune::space::Distribution;
+        base variant atune::space::Distribution::Bool;
+        base type atune::space::CatChoices;
+        base fn atune::space::CatChoices::label;
+        base variant atune::space::ParamValue::F64;
+        base variant atune::space::ParamValue::I64;
+        base variant atune::space::ParamValue::Cat;
+        base variant atune::space::ParamValue::Bool;
 
         // TPE, ASHA and PBT behind their seams.
         base trait atune::sampler::Sampler;
         base type atune::sampler::Tpe;
         base fn atune::sampler::Tpe::new;
+        base fn atune::sampler::Tpe::with_constraints;
+        base type atune::sampler::Random;
+        base fn atune::sampler::Random::new;
+        base type atune::sampler::Dehb;
+        base fn atune::sampler::Dehb::with_eta;
+        base fn atune::sampler::Dehb::target_fidelity;
+        base type atune::sampler::SamplerState;
+        base fn atune::sampler::Sampler::infer_relative_space as fn(
+            &'static dyn atune::sampler::Sampler,
+            &atune::study::StudyView,
+        ) -> atune::Result<atune::space::SpaceSchema>;
+        base fn atune::sampler::Sampler::sample_relative as fn(
+            &'static dyn atune::sampler::Sampler,
+            &atune::study::StudyView,
+            &atune::trial::TrialMeta,
+            &atune::space::SpaceSchema,
+        ) -> atune::Result<atune::space::Assignment>;
+        base fn atune::sampler::Sampler::sample_independent as fn(
+            &'static dyn atune::sampler::Sampler,
+            &atune::study::StudyView,
+            &atune::trial::TrialMeta,
+            &str,
+            &atune::space::Distribution,
+        ) -> atune::Result<atune::space::ParamValue>;
+        base fn atune::sampler::Sampler::after_trial as fn(
+            &'static dyn atune::sampler::Sampler,
+            &atune::study::StudyView,
+            &atune::trial::FrozenTrial,
+        ) -> atune::Result<()>;
+        base fn atune::sampler::Sampler::state as fn(
+            &'static dyn atune::sampler::Sampler,
+        ) -> atune::Result<Option<atune::sampler::SamplerState>>;
+        base fn atune::sampler::Sampler::snapshots_space as fn(
+            &'static dyn atune::sampler::Sampler,
+        ) -> bool;
+        base fn atune::sampler::Sampler::reads_constraints as fn(
+            &'static dyn atune::sampler::Sampler,
+        ) -> bool;
+        base fn atune::sampler::Sampler::restore_state as fn(
+            &'static dyn atune::sampler::Sampler,
+            &atune::sampler::SamplerState,
+        ) -> atune::Result<()>;
+        base fn atune::sampler::Sampler::reseed as fn(&'static dyn atune::sampler::Sampler, u64);
         base trait atune::scheduler::Scheduler;
         base type atune::scheduler::AshaPruner;
         base fn atune::scheduler::AshaPruner::new;
+        base fn atune::scheduler::AshaPruner::ladder;
+        base type atune::scheduler::RungLadder;
+        base fn atune::scheduler::RungLadder::rungs;
         base type atune::scheduler::Pbt;
         base fn atune::scheduler::Pbt::new;
         base fn atune::scheduler::Pbt::with_bottom_fraction;
         base fn atune::scheduler::Pbt::with_top_fraction;
+        base fn atune::scheduler::Pbt::with_frozen as fn(
+            atune::scheduler::Pbt,
+            [&'static str; 1],
+        ) -> atune::scheduler::Pbt;
+        base fn atune::scheduler::Pbt::with_horizon;
+        base fn atune::scheduler::Pbt::with_tie_break;
+        base type atune::scheduler::TieBreak;
+        base variant atune::scheduler::TieBreak::Strict;
+        base variant atune::scheduler::TieBreak::Seeded;
 
         // Storage: the seam, the spec-string front door and the two durable
         // backends.
         base trait atune::storage::Storage;
         base fn atune::open_storage;
+        base type atune::storage::FailoverPolicy;
+        base fn atune::storage::FailoverPolicy::new;
+        base fn atune::storage::FailoverPolicy::with_exclusive_owner;
+        base fn atune::storage::fail_over_stale;
         system type atune::storage::JournalStorage;
         system fn atune::storage::JournalStorage::open as fn(
             &'static std::path::Path,
@@ -964,4 +1101,280 @@ fn the_oniro_facade_v1_items_resolve_and_match_the_checked_in_fixture() {
          produced:\n{produced}\ngolden:\n{golden}",
         path.display()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Oniro facade contract v1 additions: drive the paths oniro_tuning adopted after the first
+// fixture — locator-based create-or-load, growing spaces, constraints, the
+// forwarding sampler shape, failover, and the reevaluation report — through
+// the facade only.
+// ---------------------------------------------------------------------------
+
+/// A sampler that forwards every method, as a consumer's cancellable wrapper
+/// does; it pins the `Sampler` method shapes by implementing them.
+struct Forward(Arc<dyn Sampler>);
+
+impl Sampler for Forward {
+    fn infer_relative_space(&self, study: &atune::study::StudyView) -> atune::Result<SpaceSchema> {
+        self.0.infer_relative_space(study)
+    }
+    fn sample_relative(
+        &self,
+        study: &atune::study::StudyView,
+        trial: &atune::trial::TrialMeta,
+        space: &SpaceSchema,
+    ) -> atune::Result<atune::space::Assignment> {
+        self.0.sample_relative(study, trial, space)
+    }
+    fn sample_independent(
+        &self,
+        study: &atune::study::StudyView,
+        trial: &atune::trial::TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> atune::Result<atune::space::ParamValue> {
+        self.0.sample_independent(study, trial, name, dist)
+    }
+    fn after_trial(
+        &self,
+        study: &atune::study::StudyView,
+        trial: &atune::trial::FrozenTrial,
+    ) -> atune::Result<()> {
+        self.0.after_trial(study, trial)
+    }
+    fn state(&self) -> atune::Result<Option<atune::sampler::SamplerState>> {
+        self.0.state()
+    }
+    fn snapshots_space(&self) -> bool {
+        self.0.snapshots_space()
+    }
+    fn reads_constraints(&self) -> bool {
+        self.0.reads_constraints()
+    }
+    fn restore_state(&self, blob: &atune::sampler::SamplerState) -> atune::Result<()> {
+        self.0.restore_state(blob)
+    }
+    fn reseed(&self, seed: u64) {
+        self.0.reseed(seed);
+    }
+}
+
+/// What `parse_schema_growing` returns: the schema and its open-bound policy.
+type GrowingSchema = atune::Result<(SpaceSchema, atune::space::SpacePolicy)>;
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end walk through every v1 addition reads best in order"
+)]
+fn the_oniro_facade_v1_additions_drive_a_located_constrained_study() {
+    use atune::id::WorkerId;
+    use atune::space::{ParamValue, SpacePolicy};
+    use atune::storage::{FailoverPolicy, fail_over_stale};
+    use atune::study::{StudyLoadOutcome, StudyLocator};
+
+    let (schema, policy): (SpaceSchema, SpacePolicy) = dsl::parse_schema_growing([
+        ("lr", "loguniform(1e-4, 1e-1, open=up)"),
+        ("opt", "choice(adam, sgd)"),
+        ("fixed", "int(3, 3)"),
+    ])
+    .unwrap();
+    assert!(!policy.is_empty());
+    assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "opt", "fixed"]);
+    assert!(schema.contains("lr") && !schema.contains("missing"));
+    for spec in &schema {
+        let single = spec.distribution().is_single_valued();
+        assert_eq!(single, spec.name() == "fixed", "{}", spec.name());
+    }
+    let opt = schema.distribution("opt").unwrap();
+    let Distribution::Cat { choices } = opt else {
+        panic!("choice() is categorical, got {opt:?}");
+    };
+    assert_eq!(choices.label(1), Some("sgd"));
+    assert!(matches!(
+        schema.distribution("lr"),
+        Some(Distribution::Float { .. })
+    ));
+    assert!(matches!(
+        schema.distribution("fixed"),
+        Some(Distribution::Int { low: 3, .. })
+    ));
+
+    let protocol = SeedProtocol::new()
+        .with_tune_seeds(2)
+        .with_test_seeds(2)
+        .with_pairing(Pairing::Paired)
+        .with_aggregate(Aggregate::Mean);
+    assert_eq!(protocol.test_seeds(), 2);
+    assert_eq!(protocol.aggregate().apply(&[1.0, 3.0]).unwrap(), 2.0);
+    let held_out = protocol.test_seed(3, 0, 1);
+
+    let storage: Arc<dyn Storage> = atune::open_storage(":memory:").unwrap();
+    let builder = || {
+        Study::builder()
+            .parallelism(1)
+            .budget(
+                Budget::trials(4)
+                    .with_fidelity_units(1_000)
+                    .with_deadline_millis(u64::MAX),
+            )
+            .storage(Arc::clone(&storage))
+            .sampler(Arc::new(Forward(Arc::new(Random::new()))))
+            .policy(policy.clone())
+    };
+    let study = match StudyLocator::new(&*storage)
+        .find_by_name("oniro-additions")
+        .unwrap()
+    {
+        StudyLoadOutcome::NotFound => builder()
+            .create(
+                StudyConfig::new("oniro-additions")
+                    .with_seed(3)
+                    .with_directions([Direction::Maximize])
+                    .unwrap()
+                    .with_space(schema.clone())
+                    .with_seed_protocol(protocol),
+            )
+            .unwrap(),
+        other => panic!("a fresh storage has no study, got {other:?}"),
+    };
+    assert_eq!(study.seed_protocol(), protocol);
+
+    let objective = move |ctx: &mut TrialCtx<'_>| -> atune::Result<Outcome> {
+        // An open parameter's range lives in the policy, so it is suggested
+        // by name.
+        let lr = ctx.suggest_declared("lr")?.as_f64().unwrap();
+        // The distribution the value was drawn under is now on record.
+        ctx.distribution("lr")
+            .ok_or_else(|| atune::Error::Incompatible {
+                param: "lr".into(),
+                reason: "no recorded distribution".into(),
+            })?;
+        let on_test = ctx.replicate_seed() == held_out;
+        ctx.record_constraints(&[if on_test { 1.0 } else { -1.0 }])?;
+        Ok(bowl(lr).into())
+    };
+    study.optimize(objective).unwrap();
+
+    // Create-or-load finds the study by name and resumes it.
+    let StudyLoadOutcome::Loaded(id) = StudyLocator::new(&*storage)
+        .find_by_name("oniro-additions")
+        .unwrap()
+    else {
+        panic!("the study is now catalogued");
+    };
+    assert_eq!(id, study.id());
+    let resumed = builder().load(id).unwrap();
+    let view = resumed.view().unwrap();
+    assert_eq!(view.all().count(), 4);
+    assert_eq!(view.completed().count(), 4);
+    for trial in view.completed() {
+        assert_eq!(trial.state, TrialState::Complete);
+        assert!(trial.number.get() < 4);
+        assert!(matches!(trial.params.get("lr"), Some(ParamValue::F64(_))));
+        assert!(trial.distributions.contains_key("lr"));
+        assert_eq!(trial.values.as_ref().map(Vec::len), Some(1));
+        assert_eq!(trial.intermediates, Vec::<(u64, Vec<f64>)>::new());
+        assert_eq!(
+            resumed.trial_constraints(trial.id).unwrap().as_deref(),
+            Some(&[-1.0][..])
+        );
+    }
+
+    // The held-out stage reranks on test constraints and reports per entry.
+    let report = resumed.reevaluate(objective, 4).unwrap();
+    assert_eq!(report.entries.len(), 4);
+    for entry in &report.entries {
+        assert!(entry.number.get() < 4);
+        assert!(entry.tune_value.is_finite() && entry.test_value.is_finite());
+        assert!(entry.overfit_gap.is_finite());
+    }
+    // Every candidate violates on a held-out seed and ties on violation, so
+    // the earliest tune-ranked entry stays the best.
+    assert_eq!(report.best, Some(report.entries[0].number));
+    assert!(!report.best_changed_under_test());
+
+    // Failover runs, or reports a typed capability gap.
+    let failover = FailoverPolicy::new(1, WorkerId::new(u64::MAX));
+    match fail_over_stale(&*storage, id, 0, &failover) {
+        Ok(_) | Err(atune::Error::Unsupported(_)) => {}
+        Err(other) => panic!("unexpected failover error: {other}"),
+    }
+
+    // The other adopted constructors, error paths, and accessors.
+    let dehb = Dehb::with_eta(1, 9, 3).unwrap();
+    // Nothing has been sampled, so no trial has a pending job.
+    assert_eq!(dehb.target_fidelity(0), None);
+    let asha = AshaPruner::new(4, 16, 2).unwrap();
+    assert_eq!(asha.ladder().rungs(), [4, 8]);
+    let _ = Pbt::new(5).unwrap().with_frozen(["width"]);
+    // Constraint-aware TPE asks for hydrated views, and a forwarder passes
+    // the request on.
+    assert!(Forward(Arc::new(Tpe::new().with_constraints(true))).reads_constraints());
+    assert!(!Forward(Arc::new(Tpe::new())).reads_constraints());
+    let failed = atune::Error::objective(std::io::Error::other("boom"));
+    assert!(failed.to_string().contains("boom"));
+    assert!(matches!(
+        atune::Error::SpaceExhausted,
+        atune::Error::SpaceExhausted
+    ));
+    let _ = (
+        TrialState::Waiting,
+        TrialState::Running,
+        TrialState::Paused,
+        ParamValue::I64(1),
+        ParamValue::Cat(0),
+        ParamValue::Bool(true),
+        Distribution::Bool,
+    );
+}
+
+// The v1 additions from the later producer-queue rows: stop handle, target
+// value, PBT horizon and seeded ties, exclusive-owner failover, and fan sync
+// steps.
+#[test]
+fn the_oniro_facade_v1_later_additions_are_usable() {
+    use atune::scheduler::TieBreak;
+    use atune::storage::FailoverPolicy;
+    use atune::study::StopHandle;
+
+    let study = Study::builder()
+        .target_value(0.5)
+        .budget(Budget::trials(50))
+        .create(StudyConfig::new("later-additions").with_seed(1))
+        .unwrap();
+    study
+        .optimize(|ctx| {
+            Ok(ctx
+                .suggest_f64("x", 0.0..=1.0, atune::space::Scale::Linear)?
+                .into())
+        })
+        .unwrap();
+    // The target stopped the search early, at a best value of at most 0.5.
+    let best = study.best_trial().unwrap().unwrap();
+    assert!(best.single_objective_value().unwrap() <= 0.5);
+    assert!(study.trial_count().unwrap() < 50);
+
+    let stop = study.stop_handle();
+    stop.stop();
+    assert!(stop.is_stopped());
+    assert!(study.ask().unwrap().is_none());
+    assert!(!StopHandle::new().is_stopped());
+
+    let pbt = Pbt::new(4)
+        .unwrap()
+        .with_horizon(12)
+        .with_tie_break(TieBreak::Seeded);
+    assert_eq!(pbt.horizon(), Some(12));
+    assert_eq!(pbt.tie_break(), TieBreak::Seeded);
+    assert_eq!(TieBreak::default(), TieBreak::Strict);
+
+    let policy = FailoverPolicy::new(0, atune::id::WorkerId::new(1)).with_exclusive_owner(true);
+    assert!(policy.exclusive_owner());
+
+    // Fan sync steps need a fan wider than one seed.
+    let narrow = Study::builder()
+        .fan_sync_steps([10])
+        .create(StudyConfig::new("narrow"));
+    assert!(matches!(narrow, Err(atune::Error::Conflict(_))));
 }

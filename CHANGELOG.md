@@ -60,11 +60,7 @@ before 1.0 means that a **minor** bump may break any API.
 - **A study viewer** (`atune_gui`), native and in the browser, with per-seed band
   curves and a population-based-training lineage tree among its views.
 - **A live browser demo** (`atune_showcase`) on the documentation site: seeded
-  runs of every sampler under every scheduler, on the Rastrigin, Ackley,
-  Rosenbrock and Himmelblau functions, one trial at a time, with the sampled
-  points, the best-so-far curve (the Pareto front for the cost-aware sampler),
-  and every trial and its outcome — complete, pruned, forked, paused or
-  resumed — listed.
+  runs of every sampler under every scheduler on four standard functions.
 - **Determinism as a tested contract**: identical results across thread counts,
   and identical results across the Rust and Python surfaces, compared as raw
   `f64` bits by a cross-language parity gate.
@@ -74,9 +70,13 @@ before 1.0 means that a **minor** bump may break any API.
 - **A spacedeck executor** (`SpacedeckExecutor`) that runs each trial's program
   on a host spacedeck places, with the same parameter handshake, prune exit and
   objective parsing as a local subprocess.
-- **Versioned contracts for sibling projects**: a pinned subset of the facade
-  that Oniro builds on, and fixtures for the in-loop tuner's random stream, the
-  population report and the remote-storage handshake, each regenerated and
-  compared by a test.
+- **Run controls and refinements for RL loops**: a cooperative stop handle and
+  an optional target value, both checked before every ask; constraint-aware
+  TPE; rung-synchronous multi-seed fans whose replicates keep their own
+  checkpoints; a final-step horizon and an opt-in seeded tie policy for PBT
+  and PB2; held-out re-evaluation that ranks feasibility first and reuses a
+  matching stored test set; and exclusive-owner failover. Python takes
+  `Pbt(horizon=, tie_break=)` and `fan_sync_steps=`/`target_value=` on
+  `create_study` and `load_study`; `atune run` takes `--target-value`.
 
 <!-- --8<-- [end:body] -->

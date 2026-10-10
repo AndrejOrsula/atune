@@ -70,7 +70,7 @@ pub use median::{Dispersion, MedianPruner};
 pub use nop::NopScheduler;
 pub use pbt::{
     DEFAULT_BOTTOM_FRACTION, DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_TOP_FRACTION, Pbt,
-    Perturb,
+    Perturb, TieBreak,
 };
 pub use rung::{
     MIN_REDUCTION_FACTOR, RungLadder, RungOccupancy, RungTable, bracket_of, crc32_ieee,

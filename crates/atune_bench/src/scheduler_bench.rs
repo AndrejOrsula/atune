@@ -5,7 +5,7 @@
 //! [`harness`](crate::harness) drives the *sampler* seam, this drives the **whole
 //! study loop** — because a scheduler is only ever consulted through
 //! [`TrialCtx::report`](atune_core::objective::TrialCtx::report), inside the
-//! objective's inner loop. So the oracle
+//! objective's inner loop (`docs/extending/scheduler.md`). So the oracle
 //! must run the real loop, let the objective stream a
 //! [`LearningCurve`](crate::synthetic::LearningCurve) step by step, and honour
 //! the prune signal the loop returns.
@@ -14,12 +14,13 @@
 //!
 //! [`Study::optimize`](atune_core::study::Study::optimize) at the default
 //! `parallelism(1)` spawns no threads and catches no panics — the wasm-clean path
-//!; the whole driver runs against
+//! (`docs/extending/objective-and-executor.md`) — so the whole driver runs against
 //! `atune_core` with default features off, exactly like the rest of this crate.
 //! Single-worker is also what makes the pruning **deterministic**: a scheduled
 //! study is *replayable, not pre-determined* under parallelism (its prunes depend
 //! on completion order), but under one worker with a fixed seed the completion
 //! order is fixed, so the whole pruned set is reproducible
+//! (`docs/concepts/determinism.md`).
 //!
 //! # How a trial is bound to a curve
 //!
@@ -54,7 +55,7 @@ pub struct TrialOutcome {
     /// completed.
     pub pruned_at_step: Option<u64>,
     /// The objective value the study ranks it by. For a pruned trial this is its
-    /// **last intermediate value**, read back
+    /// **last intermediate value** (`docs/concepts/study-and-trial.md`), read back
     /// from storage end-to-end — the rule ASHA's correctness depends on.
     pub objective_value: Option<f64>,
     /// The value the curve *would* have reached at the scenario's final step, had

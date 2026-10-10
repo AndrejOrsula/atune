@@ -6,6 +6,8 @@
 //! and hands off to the `RemoteStorage` accept loop — which never returns. The
 //! security posture is deliberate: no auth, no TLS; identity and access
 //! control belong to an outer VPN/firewall/ACL or layer-4 mTLS proxy.
+// Design provenance: the storage seam and its threat model —
+// `docs/concepts/storage.md`.
 
 use std::net::TcpListener;
 

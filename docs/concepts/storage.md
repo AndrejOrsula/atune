@@ -49,20 +49,12 @@ Storage also cannot promise durability beyond what the chosen backend provides.
 
 ## One storage spec, one study
 
-**A storage spec names exactly one study.** That is the rule the CLI and the Python
-binding hold you to, and it is worth stating on its own because a reader arriving
-from a tool whose storage is a *registry* of studies will otherwise assume the wrong
-model and find out by miscounting trials.
+**A storage spec names exactly one study** in the CLI and the Python binding;
+there is no study registry, so `atune run --study s.atj` needs no
+`--study-name`. Four consequences:
 
-There is no registry because nothing needs one. A study's identity is the spec you
-opened, so `atune run --study s.atj` needs no `--study-name`, an
-`atune://host:port` worker needs no lookup step, and there is no name to collide
-over. Four things follow, and each is a promise rather than a limitation:
-
-- **Creating a study in a non-empty storage is an error**, not a second study.
-  The empty check and the insertion are one atomic operation, so two processes
-  racing to create cannot both win — and neither gets a study that renumbers its
-  trials from zero while looking like a resume.
+- **Creating a study in a non-empty storage is an error**, atomically, so two
+  racing creators cannot both win.
 - **Reopening is a separate verb**: `atune.load_study(spec)` from Python,
   `create_study(..., load_if_exists=True)` for a script that both creates and
   resumes, `StudyLocator` plus `builder().load(id)` from Rust.
@@ -72,14 +64,10 @@ over. Four things follow, and each is a promise rather than a limitation:
   nothing to enumerate and the file is the study. Removing a study is removing its
   storage.
 
-**What is true one layer down**, since the two are easy to conflate: the `Storage`
-trait itself is a **multi-study** CRUD seam and always was — a `StudyId` addresses a
-study, and a backend may hold several. The one-study rule is an *adapter* policy
-layered on the optional `StudyCatalog` capability described above, which is what
-makes the empty check atomic and the name lookup exact. A backend that holds several
-studies is legal, and the Python binding refuses it explicitly rather than choosing
-one; a backend that omits the catalog fails with a typed unsupported error rather
-than probing `StudyId(0)`. Migrating from a tool with a study registry starts at
+One layer down, the `Storage` trait is multi-study (a `StudyId` addresses a
+study); the one-study rule is an adapter policy over the optional
+`StudyCatalog` capability. Python refuses a multi-study backend, and a backend
+without the catalog fails with a typed unsupported error. Migrating from a tool with a study registry starts at
 [Migrate from Optuna](../howto/migrate-from-optuna.md).
 
 ## The backends
@@ -106,10 +94,6 @@ Observers (`StudyReader::refresh`, `atune top`) rehydrate the full snapshot on
 every refresh. The `atune_core::storage::journal` module documentation owns the
 lease cadence; `atune_core::telemetry::Metric` documents the journal metrics.
 
-The remote backend wrapping any other is worth a second look: remote-over-journal
-and remote-over-SQLite are both valid stacks, so "which backend" and "how do
-workers reach it" are independent choices.
-
 ## Naming one
 
 The Rust facade and CLI name each backend with a single string. Python's
@@ -133,21 +117,8 @@ Because the study is in storage, stopping is not losing. A later handle opens
 the same file, loads the study by id, and continues: the trial numbering carries
 on where it left off, the seed and the space come back out of storage, and
 whatever state the sampler or scheduler persisted is restored.
-
-The example below does exactly that, and then proves it. It runs one study in
-two halves across two handles on a journal file, runs the same study once
-uninterrupted in memory as a control, and requires the two to agree on the best
-trial's number, its value **and every parameter, to the bit**. "Resume works" is
-easy to demonstrate and easy to get subtly wrong — a resumed study that quietly
-restarts its seed still *looks* right — so the example asserts rather than
-prints:
-
-{{ code_block("resume", section="resume") }}
-
-Both tabs do the same thing, and neither supplies an id it had to look up: the
-Rust arm passes the constant id `0` that a single-study journal always has, the
-Python arm passes none at all — the spec is the identity, exactly as
-[above](#one-storage-spec-one-study).
+[Resume and scale](../howto/resume-and-scale.md) shows the code and checks the
+resumed study against an uninterrupted one, bit for bit.
 
 ## Several workers, one study
 
@@ -189,7 +160,10 @@ Whichever you pick, running trials write **heartbeats**. Failover requires the
 same owner/epoch/heartbeat observation to remain unchanged for one sweeper-local
 grace period, then atomically records one failed outcome and durable replacement
 intent when requeue is enabled. A renewal racing that commit leaves either the
-live owner intact or exactly one complete stale failure.
+live owner intact or exactly one complete stale failure. A sweeper that holds an
+exclusive lock every worker of the study also takes may declare it
+(`FailoverPolicy::with_exclusive_owner`): no other live owner can exist, so one
+observation suffices and the grace period is skipped.
 
 Built-in backends read a `StudySnapshot` from one backend read epoch; remote
 storage may page that immutable result. A custom backend using the default

@@ -104,7 +104,7 @@
 //!
 //! A completed child may also carry a **checkpoint reference** on that same JSON
 //! line — `{"value": 0.37, "checkpoint": "runs/ppo/3", "step": 30000}` — which
-//! atune records so a later
+//! atune records (a reference, never bytes, `docs/extending/objective-and-executor.md`) so a later
 //! [`Fork`](crate::scheduler::Decision::Fork) or resume can hand it back through
 //! [`ENV_CHECKPOINT`].
 //!
@@ -971,7 +971,7 @@ impl Subprocess {
         // byte-for-byte unchanged.
         command.env(ENV_SEED, ctx.replicate_seed().to_string());
         // A forked or resumed trial hands the child its checkpoint reference to
-        // restore from — a reference, never bytes. Ordinary trials have
+        // restore from (`docs/extending/objective-and-executor.md`) — a reference, never bytes. Ordinary trials have
         // none, so the variable is simply absent for them.
         if let Some(reference) = ctx.parent_checkpoint() {
             command.env(ENV_CHECKPOINT, reference);
@@ -1033,7 +1033,7 @@ fn finish_exited(
 ) -> Result<Outcome> {
     let outcome = interpreted?;
     // A child that reported a checkpoint reference has it recorded so a later
-    // fork or resume of this trial can hand it back. Only a completed
+    // fork or resume of this trial can hand it back (`docs/extending/objective-and-executor.md`). Only a completed
     // trial reaches here (a prune or failure returns above), and the reference
     // is stored, never read.
     if let Some((step, reference)) = result::parse_checkpoint(stdout) {

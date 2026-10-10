@@ -166,7 +166,3 @@ best trial #[..]: f = [..]
   kp = [..]
 
 ```
-
-The choice is therefore explicit rather than accidental: a stateless sampler buys
-exact reproducibility across any number of workers, TPE adapts each proposal to
-the trials that have completed, and TPE on one worker gets both.

@@ -24,6 +24,7 @@
 //! | multivariate | joint split, product of per-parameter marginals, joint candidate score | Optuna `multivariate=True` |
 //! | group decomposition | parameters partitioned by which trials recorded them | Optuna `group=True` |
 //! | pending awareness | **constant liar**: running trials imputed with the worst objective | Optuna `constant_liar=True` |
+//! | constraints | opt-in [`with_constraints`](Tpe::with_constraints): feasible trials first by objective, infeasible ones after by total violation | Optuna `constraints_func` |
 //!
 //! ## Why the sub-linear split
 //!
@@ -64,6 +65,24 @@
 //! conservative choice — it never makes an in-flight region look *attractive*,
 //! only unattractive — which is exactly the repulsion a parallel sweep wants.
 //!
+//! # Constraints, when asked to read them
+//!
+//! By default TPE models the objective alone, so a region that scores well
+//! but violates its constraints attracts the search as strongly as any other.
+//! [`with_constraints(true)`](Tpe::with_constraints) makes the split
+//! feasibility-first: trials whose recorded constraints
+//! ([`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints),
+//! **`≤ 0` satisfied**) all hold are ordered by objective ahead of every
+//! violating trial, and violating trials are ordered by
+//! [`total_violation`](crate::pareto::total_violation). The good set `l(x)` is
+//! therefore drawn from feasible trials while any exist, and from the least
+//! violating ones otherwise. A trial that recorded no constraints counts as
+//! feasible, so a study that records none samples exactly as before. Pending
+//! trials take the worst observed violation along with the worst objective.
+//! The setting opts the sampler into
+//! [`reads_constraints`](crate::sampler::Sampler::reads_constraints), which is what makes the
+//! study attach constraint values to its ask-time view.
+//!
 //! # State is data, not object innards
 //!
 //! TPE keeps **no hidden mutable state**. Every decision is recomputed from the
@@ -93,10 +112,14 @@
 //!   none.
 //!
 //! Both are asserted by this module's tests.
+// Design provenance:
+// the determinism contract — `docs/concepts/determinism.md`.
+
 mod math;
 mod parzen;
 
 use crate::error::{Error, Result};
+use crate::pareto::total_violation;
 use crate::sampler::Random;
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -168,6 +191,8 @@ pub struct Tpe {
     prior_weight: f64,
     /// Whether running trials are imputed with the worst objective (the liar).
     constant_liar: bool,
+    /// Whether the split is feasibility-first over recorded constraints.
+    constraints: bool,
 }
 
 impl Default for Tpe {
@@ -180,7 +205,7 @@ impl Tpe {
     /// A TPE sampler with Optuna-matching defaults.
     ///
     /// `n_startup_trials = 10`, `n_ei_candidates = 24`, `gamma = 0.25`,
-    /// `prior_weight = 1.0`, constant liar **on**.
+    /// `prior_weight = 1.0`, constant liar **on**, constraints **off**.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -189,6 +214,7 @@ impl Tpe {
             gamma: DEFAULT_GAMMA,
             prior_weight: DEFAULT_PRIOR_WEIGHT,
             constant_liar: true,
+            constraints: false,
         }
     }
 
@@ -239,6 +265,30 @@ impl Tpe {
         self
     }
 
+    /// Turns the feasibility-first split over recorded constraints on or off.
+    ///
+    /// Off by default, which keeps the objective-only split and a raw ask-time
+    /// view. On, trials whose recorded constraints all hold (**`≤ 0`
+    /// satisfied**) are ordered by objective ahead of every violating trial,
+    /// and violating trials are ordered by
+    /// [`total_violation`](crate::pareto::total_violation), so the good set
+    /// `l(x)` comes from feasible trials while any exist. A trial that recorded
+    /// no constraints counts as feasible. The study then attaches constraint
+    /// values to the ask-time view
+    /// ([`reads_constraints`](crate::sampler::Sampler::reads_constraints)), at
+    /// the cost of one state read per newly synced finished trial.
+    #[must_use]
+    pub const fn with_constraints(mut self, on: bool) -> Self {
+        self.constraints = on;
+        self
+    }
+
+    /// Whether the split is feasibility-first over recorded constraints.
+    #[must_use]
+    pub const fn constraints(&self) -> bool {
+        self.constraints
+    }
+
     /// Checks the configuration at the fallible sampler boundary.
     ///
     /// The public builders remain infallible for compatibility, so malformed
@@ -281,10 +331,13 @@ impl Tpe {
     /// Completed and pruned trials contribute their objective; running and
     /// paused trials contribute the **worst observed objective** (the constant
     /// liar) when it is enabled. A trial that recorded none of `params`, or
-    /// whose objective is not finite, is skipped.
+    /// whose objective is not finite, is skipped. With constraints on, each
+    /// observation carries its total violation and pending ones the worst
+    /// observed; otherwise every violation is zero.
     fn gather(&self, study: &StudyView, direction: Direction, params: &[Param<'_>]) -> Vec<Obs> {
         let mut observations = Vec::new();
         let mut worst_loss = f64::NEG_INFINITY;
+        let mut worst_violation = 0.0_f64;
 
         for trial in study.visible() {
             let Some(value) = trial.single_objective_value() else {
@@ -295,9 +348,16 @@ impl Tpe {
             }
             let loss = normalize_loss(value, direction);
             worst_loss = worst_loss.max(loss);
+            let violation = if self.constraints {
+                total_violation(&trial.constraints)
+            } else {
+                0.0
+            };
+            worst_violation = worst_violation.max(violation);
             observations.push(Obs {
                 number: trial.number.get(),
                 loss,
+                violation,
                 coords: coords_of(trial, params),
                 pending: false,
             });
@@ -308,6 +368,7 @@ impl Tpe {
                 observations.push(Obs {
                     number: trial.number.get(),
                     loss: worst_loss,
+                    violation: worst_violation,
                     coords: coords_of(trial, params),
                     pending: true,
                 });
@@ -328,8 +389,14 @@ impl Tpe {
         mut group_obs: Vec<Obs>,
         meta: &TrialMeta,
     ) -> Result<Vec<(String, ParamValue)>> {
-        // Split by objective: the best `n_good` are "good", the rest "bad".
-        group_obs.sort_by(|a, b| a.loss.total_cmp(&b.loss));
+        // Split by violation, then objective: the best `n_good` are "good",
+        // the rest "bad". Every violation is zero unless constraints are on,
+        // which leaves the plain objective order.
+        group_obs.sort_by(|a, b| {
+            a.violation
+                .total_cmp(&b.violation)
+                .then(a.loss.total_cmp(&b.loss))
+        });
         let n_good = split_point(group_obs.len(), self.gamma);
         let (good, bad) = group_obs.split_at(n_good);
 
@@ -404,6 +471,9 @@ struct Obs {
     /// Direction-normalized objective (smaller is better); the liar's is the
     /// worst observed.
     loss: f64,
+    /// Total constraint violation, `0` when feasible or not modelled; the
+    /// liar's is the worst observed.
+    violation: f64,
     /// This trial's coordinate for each modelled parameter, in the internal
     /// representation.
     coords: BTreeMap<String, Draw>,
@@ -510,6 +580,12 @@ impl ParamEstimator {
 }
 
 impl super::Sampler for Tpe {
+    /// [`with_constraints`](Tpe::with_constraints): only a feasibility-first
+    /// split needs the recorded constraint values on its view.
+    fn reads_constraints(&self) -> bool {
+        self.constraints
+    }
+
     /// The study's declared space, or the intersection of the visible trials'
     /// parameters for a define-by-run study.
     ///

@@ -20,9 +20,9 @@
 //! # Where it lives, and why
 //!
 //! In the **facade**, behind the `cmaes` feature — not in `atune_core`.
-//! `atune_core` is the wasm-clean, tiny-floor crate (
-//! "heavy/optional pieces live behind features of the `atune` facade, not in
-//! core: `gp` and `cmaes` … gated because they pull `faer`"). Putting CMA-ES
+//! `atune_core` keeps a small, browser-compatible dependency set, while
+//! heavy optional pieces such as `gp` and `cmaes` live behind facade features
+//! because they pull `faer`. Putting CMA-ES
 //! here means `atune_core` never gains a `faer` edge in any feature
 //! combination, so the wasm gate
 //! (`cargo check -p atune_core --target wasm32-unknown-unknown

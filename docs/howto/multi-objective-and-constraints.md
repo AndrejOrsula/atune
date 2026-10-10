@@ -61,6 +61,13 @@ does not treat an undeclared trial as proof of feasibility. A multi-seed fan
 records one vector per replicate and carries the componentwise worst vector, so
 feasibility must hold for every seed.
 
+Which samplers act on those values is a separate question. `Nsga2` always ranks
+feasibility-first. A single-objective study using `Tpe::new().with_constraints(true)`
+builds TPE's good set from feasible trials while any exist, and from the least
+violating trials otherwise, so the search moves toward the best feasible region
+rather than the best region overall. Every other sampler, and `Tpe` by default,
+models the objective alone; `best_trial()` still ranks feasibility-first.
+
 The Python binding has no `Trial.record_constraints`; it can only read canonical
 values another producer wrote, through `FrozenTrial.constraints` (`None` means no
 declaration). Without it, fail the trial for a hard limit or report the violation

@@ -3,6 +3,9 @@
 //! Each test pins one invariant the study loop is judged on
 //! the doc comment on each says
 //! which.
+// Design provenance:
+// the determinism contract and the cursor/read-model design —
+// `docs/concepts/determinism.md`, `docs/extending/sampler.md`.
 
 #![allow(
     clippy::expect_used,
@@ -2258,7 +2261,7 @@ lifecycle_proxy!(
 //
 // The acceptance oracle stateful samplers such as CMA-ES rely on: a study torn
 // down and resumed must reproduce, bit for bit, what a never-closed study would
-// sample next. Proven with a deliberately
+// sample next (`docs/concepts/determinism.md`). Proven with a deliberately
 // *stateful* sampler whose next draw is a pure function of internal state that
 // cannot be recomputed from the StudyView — over both MemStorage and (behind
 // `system`) a JournalStorage reopened from disk, so the journal's

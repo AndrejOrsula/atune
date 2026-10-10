@@ -1,5 +1,4 @@
 //! The reference in-memory [`Storage`] backend — see [`MemStorage`].
-
 use crate::attrs::{UserAttrs, validate_user_attr_key};
 use crate::clock::{Clock, ManualClock};
 use crate::error::{Error, Result};

@@ -6,6 +6,10 @@
 //! convenience loop over [`ask`](Study::ask) and [`tell`](Study::tell), which
 //! is what keeps in-process threads, CLI workers and (later) remote workers on
 //! one code path.
+// Design provenance:
+// the execution model, the storage seam and the trial lifecycle —
+// `docs/extending/objective-and-executor.md`, `docs/concepts/storage.md`, `docs/concepts/study-and-trial.md`;
+// the determinism contract — `docs/concepts/determinism.md`.
 
 use crate::checkpoint::{CHECKPOINT_STATE, TrialCheckpoints};
 use crate::clock::Clock;
@@ -36,7 +40,7 @@ use crate::study::runtime::{LeaseGuard, TrialRuntime, WriteScope, sole_value};
 use crate::study::space_policy;
 use crate::study::{Budget, StudyConfig, StudySnapshot, StudyView};
 use crate::telemetry::OperationId;
-use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
+use crate::trial::{FrozenTrial, TrialDelta, TrialMeta, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,7 +212,10 @@ pub struct FinalReport {
     /// The study's single objective direction (the stage is single-objective).
     pub direction: crate::study::Direction,
     /// The **test-seed-ranked** best trial, by its per-study number; `None` if
-    /// nothing was re-evaluated or every candidate was ineligible.
+    /// nothing was re-evaluated or every candidate was ineligible. Ranking is
+    /// feasibility-first on the componentwise worst of each candidate's
+    /// test-replicate constraints (stored on the fan's `test` rows), then by
+    /// test value; an exact tie keeps the earlier tune-ranked entry.
     pub best: Option<TrialNumber>,
     /// One entry per re-evaluated configuration, in tune-ranked order.
     pub entries: Vec<ReevalEntry>,
@@ -347,6 +354,14 @@ pub struct Study {
     operations: Mutex<BTreeMap<TrialId, OperationId>>,
     /// Local admission for shared sampler/scheduler seams and finalization.
     finalization: Arc<FinalizationRuntime>,
+    /// This handle's cooperative stop flag, checked first by every `ask`.
+    stop: super::StopHandle,
+    /// The objective value that ends this handle's search once a feasible
+    /// best trial reaches it.
+    target: Option<f64>,
+    /// The resource steps at which a multi-seed fan synchronizes its
+    /// replicates, ascending and distinct; empty for a sequential fan.
+    fan_sync: Vec<u64>,
 }
 
 impl core::fmt::Debug for Study {
@@ -360,6 +375,8 @@ impl core::fmt::Debug for Study {
             .field("parallelism", &self.parallelism)
             .field("retry", &self.retry)
             .field("protocol", &self.protocol)
+            .field("target", &self.target)
+            .field("fan_sync", &self.fan_sync)
             .finish_non_exhaustive()
     }
 }
@@ -870,7 +887,10 @@ impl Study {
     /// folded view. This is the read path every convenience method below goes
     /// through, and the one a caller should use too: re-reading the whole
     /// study per question is exactly the chattiness the cursor exists to
-    /// kill.
+    /// kill. When the sampler
+    /// [`reads_constraints`](crate::sampler::Sampler::reads_constraints), each
+    /// newly synced completed or pruned trial also carries its recorded
+    /// constraint values.
     ///
     /// # Errors
     ///
@@ -878,7 +898,10 @@ impl Study {
     /// [`Error::Storage`] on a backend fault or a poisoned internal lock.
     pub fn view(&self) -> Result<StudyView> {
         let mut guard = self.lock_view()?;
-        let (deltas, cursor) = self.storage.sync(self.id, guard.cursor())?;
+        let (mut deltas, cursor) = self.storage.sync(self.id, guard.cursor())?;
+        if self.sampler.reads_constraints() {
+            attach_finished_constraints(self.storage.as_ref(), self.id, &mut deltas)?;
+        }
         guard.apply(deltas, cursor)?;
         Ok(guard.clone())
     }
@@ -924,6 +947,35 @@ impl Study {
     /// cannot be decoded.
     pub fn best_trial(&self) -> Result<Option<FrozenTrial>> {
         Ok(self.snapshot()?.best_trial().cloned())
+    }
+
+    /// This handle's cooperative stop flag; see [`StopHandle`](super::StopHandle).
+    ///
+    /// Every clone shares the flag, so an objective, a signal handler or a
+    /// monitoring thread can stop the search while
+    /// [`optimize`](Study::optimize) runs.
+    #[must_use]
+    pub fn stop_handle(&self) -> super::StopHandle {
+        self.stop.clone()
+    }
+
+    /// Whether this handle's [`target_value`](StudyBuilder::target_value) is
+    /// met by a feasible best trial.
+    fn target_reached(&self) -> Result<bool> {
+        let Some(target) = self.target else {
+            return Ok(false);
+        };
+        let [direction] = *self.config.directions() else {
+            return Ok(false);
+        };
+        let snapshot = self.snapshot()?;
+        Ok(snapshot.best_trial().is_some_and(|best| {
+            best.declared_constraints()
+                .is_none_or(crate::pareto::is_feasible)
+                && best
+                    .single_objective_value()
+                    .is_some_and(|value| !value.is_nan() && !direction.is_better(target, value))
+        }))
     }
 
     /// How many trials the study has, in any state.
@@ -985,6 +1037,36 @@ impl Study {
                 .latest()
                 .map(|(step, reference)| (step, reference.to_owned()))
         }))
+    }
+
+    /// Where a trial starting from `trial`'s checkpoints starts: the
+    /// trial-level latest `(step, reference)`, and each fan replicate's own
+    /// latest, from one read.
+    ///
+    /// The replicate map is empty unless `trial` recorded references inside a
+    /// multi-seed fan; a replicate without an entry starts from the trial-level
+    /// pair.
+    ///
+    /// # Errors
+    ///
+    /// As [`trial_checkpoints`](Study::trial_checkpoints).
+    pub(crate) fn checkpoint_origin(&self, trial: TrialId) -> Result<CheckpointOrigin> {
+        let Some(checkpoints) = self.trial_checkpoints(trial)? else {
+            return Ok((None, BTreeMap::new()));
+        };
+        let latest = checkpoints
+            .latest()
+            .map(|(step, reference)| (step, reference.to_owned()));
+        let replicates = checkpoints
+            .replicates
+            .keys()
+            .filter_map(|&replicate| {
+                checkpoints
+                    .latest_for(replicate)
+                    .map(|(step, reference)| (replicate, (step, reference.to_owned())))
+            })
+            .collect();
+        Ok((latest, replicates))
     }
 
     /// The constraint values a trial recorded, if it recorded any.
@@ -1207,6 +1289,36 @@ fn fidelity_used(view: &StudyView) -> u64 {
         .fold(0_u64, u64::saturating_add)
 }
 
+/// A checkpoint source's trial-level latest `(step, reference)` and each fan
+/// replicate's own latest ([`Study::checkpoint_origin`]).
+pub(crate) type CheckpointOrigin = (Option<(u64, String)>, BTreeMap<u32, (u64, String)>);
+
+/// Copies each completed or pruned delta's recorded constraint values onto it.
+///
+/// The ask-time hydration a [`Sampler::reads_constraints`] sampler opts into.
+/// A finished trial's constraints are immutable, so hydrating each delta once,
+/// as it is synced, keeps the handle's cached view hydrated without re-reading
+/// trials it already holds. Running trials have no settled values yet and
+/// failed ones carry no objective, so neither is read.
+fn attach_finished_constraints(
+    storage: &dyn Storage,
+    study: StudyId,
+    deltas: &mut [TrialDelta],
+) -> Result<()> {
+    for delta in deltas {
+        let trial = &mut delta.trial;
+        if !matches!(trial.state, TrialState::Complete | TrialState::Pruned) {
+            continue;
+        }
+        if let Some(recorded) =
+            CONSTRAINT_STATE.read::<TrialConstraints>(storage, study, trial.id)?
+        {
+            trial.constraints = recorded.values;
+        }
+    }
+    Ok(())
+}
+
 /// Builds a [`Study`], injecting the handles it drives.
 ///
 /// Every seam is injected and every default is stated: a study never
@@ -1280,6 +1392,10 @@ pub struct StudyBuilder {
     /// sharing alone must not imply that opaque sampler/scheduler state is
     /// shared safely.
     shared_finalization: Option<SharedFinalization>,
+    /// The handle's target objective value, if any.
+    target: Option<f64>,
+    /// The handle's fan synchronization steps, as given.
+    fan_sync: Vec<u64>,
 }
 
 /// The narrow state a builder needs to share template ownership with a study.
@@ -1311,6 +1427,8 @@ impl core::fmt::Debug for StudyBuilder {
             .field("retry", &self.retry)
             .field("protocol", &self.protocol)
             .field("policy", &self.policy)
+            .field("target", &self.target)
+            .field("fan_sync", &self.fan_sync)
             .finish_non_exhaustive()
     }
 }
@@ -1340,7 +1458,106 @@ impl StudyBuilder {
             policy: SpacePolicy::new(),
             shared_queue: None,
             shared_finalization: None,
+            target: None,
+            fan_sync: Vec::new(),
         }
+    }
+
+    /// Stops this handle's search once the study's best trial reaches
+    /// `value`.
+    ///
+    /// Before each [`ask`](Study::ask) the handle reads the canonical
+    /// constraint-aware [`best_trial`](Study::best_trial); when that trial is
+    /// feasible (or declares no constraints) and its value is at least as good
+    /// as `value` in the study's direction, `ask` returns `Ok(None)` and
+    /// [`optimize`](Study::optimize) ends normally. A resumed study whose best
+    /// already meets the target therefore starts no trial. The check costs one
+    /// extra snapshot read per `ask`, and only when a target is set.
+    ///
+    /// The target belongs to this handle and is not persisted. It needs a
+    /// single-objective study and a finite value;
+    /// [`create`](StudyBuilder::create) and [`load`](StudyBuilder::load) refuse
+    /// anything else.
+    #[must_use]
+    pub const fn target_value(mut self, value: f64) -> Self {
+        self.target = Some(value);
+        self
+    }
+
+    /// Makes a multi-seed fan **rung-synchronous** at `steps`.
+    ///
+    /// A fan normally runs each replicate to completion before the scheduler
+    /// sees any aggregate, so a pruner can only cut a fan after all of its
+    /// replicates have finished. With sync steps, the study runs every
+    /// replicate up to the first step, hands the scheduler the aggregate of
+    /// each aligned step reported so far, and only then runs the replicates on
+    /// to the next step. A [`Decision::Prune`](crate::scheduler::Decision::Prune)
+    /// or [`Decision::Pause`](crate::scheduler::Decision::Pause) at a sync step
+    /// therefore stops every replicate there. Pass a scheduler's rung steps,
+    /// such as [`RungLadder::rungs`](crate::scheduler::RungLadder::rungs).
+    ///
+    /// A replicate yields on its first [`report`](TrialCtx::report) at or past
+    /// a sync step: that call returns [`Error::TrialPaused`], and
+    /// [`should_stop`](TrialCtx::should_stop) does too. The objective must be
+    /// resumable: record a checkpoint with
+    /// [`record_checkpoint`](TrialCtx::record_checkpoint) before reporting,
+    /// return the error, and on its next run continue from
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint) and
+    /// [`parent_step`](TrialCtx::parent_step), which hold that replicate's own
+    /// latest reference. An objective that keeps no checkpoint restarts and
+    /// reaches the same reports, at the cost of repeated work.
+    ///
+    /// The steps belong to this handle and are not persisted. Duplicates are
+    /// ignored and order does not matter. [`create`](StudyBuilder::create) and
+    /// [`load`](StudyBuilder::load) refuse a zero step, and any step on a study
+    /// whose fan is not wider than one seed.
+    #[must_use]
+    pub fn fan_sync_steps(mut self, steps: impl IntoIterator<Item = u64>) -> Self {
+        self.fan_sync = steps.into_iter().collect();
+        self
+    }
+
+    /// Rejects fan sync steps the study cannot honour, and normalizes the
+    /// rest to ascending distinct order.
+    fn validate_fan_sync(&mut self, cfg: &StudyConfig) -> Result<()> {
+        if self.fan_sync.is_empty() {
+            return Ok(());
+        }
+        if self.fan_sync.contains(&0) {
+            return Err(Error::OutOfRange {
+                param: "fan_sync_steps".into(),
+                detail: "a fan sync step must be positive; step 0 precedes every report".into(),
+            });
+        }
+        if !cfg.seed_protocol().fans() {
+            return Err(Error::Conflict(
+                "fan sync steps need a seed protocol with more than one tune seed".into(),
+            ));
+        }
+        self.fan_sync.sort_unstable();
+        self.fan_sync.dedup();
+        Ok(())
+    }
+
+    /// Rejects a target the study cannot rank against.
+    fn validate_target(&self, cfg: &StudyConfig) -> Result<()> {
+        let Some(target) = self.target else {
+            return Ok(());
+        };
+        if !target.is_finite() {
+            return Err(Error::OutOfRange {
+                param: "target_value".into(),
+                detail: format!("a target objective value must be finite, got {target}"),
+            });
+        }
+        if cfg.directions().len() != 1 {
+            return Err(Error::Conflict(
+                "a target objective value needs a single-objective study; a multi-objective \
+                 study has no total order to compare its best against"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Uses `storage` as the study's backend.
@@ -1563,6 +1780,8 @@ impl StudyBuilder {
         );
         let cfg = cfg.with_scheduler_capability(capability);
         self.validate_fan_scheduler(&cfg)?;
+        self.validate_fan_sync(&cfg)?;
+        self.validate_target(&cfg)?;
         let storage = self.backend();
         let policy = core::mem::take(&mut self.policy);
         let id = storage.create_study(cfg.clone())?;
@@ -1637,8 +1856,17 @@ impl StudyBuilder {
         }
         let cfg = storage.study_config(id)?;
         self.validate_fan_scheduler(&cfg)?;
+        self.validate_fan_sync(&cfg)?;
+        self.validate_target(&cfg)?;
         let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
-        let (deltas, cursor) = storage.sync(id, crate::storage::Cursor::BEGIN)?;
+        let (mut deltas, cursor) = storage.sync(id, crate::storage::Cursor::BEGIN)?;
+        if self
+            .sampler
+            .as_ref()
+            .is_some_and(|sampler| sampler.reads_constraints())
+        {
+            attach_finished_constraints(storage.as_ref(), id, &mut deltas)?;
+        }
         // Fold complete snapshots into the warm view. From BEGIN the resolved
         // sync contract yields one latest snapshot per trial, while later
         // cursors may return only the changed subset.
@@ -1727,6 +1955,9 @@ impl StudyBuilder {
                 || Arc::new(FinalizationRuntime::new()),
                 |shared| shared.runtime,
             ),
+            stop: super::StopHandle::new(),
+            target: self.target,
+            fan_sync: self.fan_sync,
         }
     }
 }

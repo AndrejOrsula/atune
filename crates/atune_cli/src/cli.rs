@@ -89,6 +89,15 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub retry: u32,
 
+    /// Start no further trials once the study's best value is at least this
+    /// good (single-objective studies only).
+    ///
+    /// A best trial that declares constraints must also be feasible. Running
+    /// children finish. The target is not stored with the study: pass it again
+    /// on resume, where a study that already meets it starts no trial.
+    #[arg(long, value_name = "VALUE")]
+    pub target_value: Option<f64>,
+
     /// Evaluate each trial under this many tune seeds (a multi-seed fan).
     ///
     /// `1` (the default) is single-seed: no fan, one evaluation per trial. `>=2`

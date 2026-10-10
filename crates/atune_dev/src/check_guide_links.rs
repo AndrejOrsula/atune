@@ -19,7 +19,7 @@
 //!
 //! # The four checks
 //!
-//! 1. **No repository form survives.** No file outside `internal design directory/` spells any of
+//! 1. **No repository form survives.** No file spells any of
 //!    [`REPOSITORY_DOCS_PREFIXES`] — both of GitHub's, the file form and the
 //!    directory form. The sweep stays swept: a doc comment written next year cannot
 //!    quietly reintroduce a repository link, which is how the first 131 accumulated.
@@ -58,6 +58,11 @@
 //! breadth is the point: the 131 occurrences the sweep found lived in `.rs`, `.md`
 //! and `.pyi` files, and two of them were `format!` strings a reader sees at run
 //! time rather than doc comments at all.
+//!
+//! **Nothing is exempt.** The internal plan at the repository root is kept off the
+//! site by `mkdocs.yml`, which publishes only `docs/`, but it obeys the same four
+//! rules: a decision about links names the rule rather than quoting a form the
+//! checks reject.
 //!
 //! A site URL under one of [`NOT_A_PAGE`] is skipped by check 2, and that is a
 //! genuine gap rather than a tidy exclusion — see the constant.
@@ -142,29 +147,13 @@ const VERSION_EXEMPT: [(&str, &str); 1] = [(
      version segments — a test of the rule cannot be bound by the rule",
 )];
 
-/// The crates whose doc comments may not cite the internal corpus, and the crates
-/// whose doc comments still do.
+/// The crates whose doc comments may not cite the internal plan.
 ///
-/// An earlier sweep took the internal `repository-only` citations out of the five
-/// crates that reach a *package registry* — the four published to crates.io plus
-/// `atune_py`, whose docstrings become the `PyPI` page — and left 118 lines in
-
-/// crates are `publish = false` and "never reach `docs.rs`". Nothing stood guard
-/// over the result, so the invariant held only until somebody edited a doc comment.
-/// This is that guard, and it is the half that can be enforced today: the five must
-/// stay at zero, which they are.
-///
-/// **The premise is no longer true.** gives
-/// every crate a published reference at `/atune/<version>/api/rust/` *because* it
-/// never reaches docs.rs, so the same fact that excused those crates is what
-/// publishes them. Measured against the real `cargo doc --workspace` tree: 54 pages
-
-/// `atune_gui` 1 — which is the violation the sweep exists to prevent (no published
-/// doc comment may cite the corpus), on the pages created. `atune_dev` was not
-/// even in the sweep's count; it postdates it. Repairing them is prose work with a
-/// per-citation judgement (a user-relevant fact becomes a guide link, a build note
-/// moves to a plain `//`), so the counts are printed on every green run rather than
-/// gated: a number that shows up on every run is a debt somebody can watch shrink.
+/// The four crates published to crates.io plus `atune_py`, whose docstrings become
+/// the `PyPI` page: a reader of `docs.rs` or `PyPI` cannot open a repository file.
+/// The other crates' doc comments are counted rather than gated. publishes
+/// every crate's reference at `/atune/<version>/api/rust/`, so a nonzero count is
+/// debt that shows up on every green run.
 const REGISTRY_CRATES: [&str; 5] = [
     "crates/atune_core/src",
     "crates/atune/src",
@@ -173,11 +162,11 @@ const REGISTRY_CRATES: [&str; 5] = [
     "crates/atune_py/src",
 ];
 
-/// The internal corpus, as a doc comment would spell it.
+/// The internal plan's file name, as a doc comment would spell it.
 ///
 /// Two halves, for the reason [`REPOSITORY_DOCS_PREFIXES`] is: this file's own
-/// module documentation has to name the directory it exempts.
-const INTERNAL_CORPUS: &str = concat!("docs/", "design/");
+/// source must not match the scan it implements.
+const INTERNAL_CORPUS: &str = concat!("repository-only ", "document");
 
 /// Where a guide page lives, for turning a site URL back into a file.
 const DOCS_DIR: &str = "docs";
@@ -415,7 +404,7 @@ fn report_internal_corpus(debt: &BTreeMap<String, usize>) {
 
 /// Check 4: no doc comment of a registry crate cites the internal corpus.
 ///
-/// A `///` or `//!` line only. A plain `//` was never in scope — draws the
+/// A `///` or `//!` line only. A plain `//` was never in scope — the house rule draws the
 /// boundary at what the comment is *about* and who can act on it, and a comment
 /// rustdoc does not render reaches nobody who cannot open the file it cites.
 fn check_internal_corpus(relative: &str, line: usize, text: &str) -> Option<Error> {
@@ -685,7 +674,7 @@ mod tests {
         // A sweep took 341 lines out of these five crates and nothing has stood
         // guard over the result since; the invariant held only until somebody edited
         // a doc comment.
-        let corpus = format!("{}sample.md", super::INTERNAL_CORPUS);
+        let corpus = format!("{}.md", super::INTERNAL_CORPUS);
         let doc = format!("/// The seeding contract (`{corpus}`).");
         let error = super::check_internal_corpus("crates/atune_core/src/lib.rs", 4, &doc).unwrap();
         let message = error.to_string();
@@ -699,8 +688,7 @@ mod tests {
         );
         // Both doc-comment shapes, and the indentation a nested item has.
         assert!(super::check_internal_corpus("x", 1, &format!("    //! see {corpus}")).is_some());
-        // A plain `//` was never in scope: draws the boundary at what the
-        // comment is about and who can act on it, and rustdoc renders none of it.
+        // Plain `//` comments are ignored because rustdoc does not publish them.
         assert!(super::check_internal_corpus("x", 1, &format!("// see {corpus}")).is_none());
         assert!(super::check_internal_corpus("x", 1, "/// no citation here").is_none());
     }
@@ -747,9 +735,9 @@ mod tests {
 
     #[test]
     fn the_one_file_that_may_name_a_version_is_named_and_still_needed() {
-        // Measured, not asserted, exactly as the design-corpus exemption is: the
-        // exempt file really does contain what the check rejects everywhere else,
-        // so `the_tree_passes_every_check` cannot be passing vacuously.
+        // Measured, not asserted: the exempt file really does contain what the
+        // check rejects everywhere else, so `the_tree_passes_every_check` cannot be
+        // passing vacuously.
         assert_eq!(VERSION_EXEMPT.len(), 1);
         let (path, _) = VERSION_EXEMPT[0];
         let text = std::fs::read_to_string(repo_root().join(path)).unwrap();

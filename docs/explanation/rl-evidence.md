@@ -114,7 +114,7 @@ Being explicit about this matters more on this page than anywhere else, because
 the literature above is other people's evidence and it is easy to let it stand in
 for our own:
 
-- **No RL benchmark has been run in this repository.** atune's published
+- **No reproducible RL benchmark result is published from this repository.** atune's published
   measurements are on synthetic single-objective problems
   ([Benchmarks](benchmarks.md)). The RL-oriented schedulers are guarded by
   in-repository oracles and by an end-to-end study against an external agent

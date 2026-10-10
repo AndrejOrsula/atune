@@ -53,7 +53,7 @@ const SEEDS: u64 = 8;
 ///
 /// One-directional on purpose — an *improvement* is never a regression — and
 /// relative, so it is immune to the last-bit `f64`-transcendental drift that a
-/// pure-Rust sampler can show across platforms,
+/// pure-Rust sampler can show across platforms (`docs/concepts/determinism.md`),
 /// while a real regression (whole-percent, or a broken split) sails past it.
 const BASELINE_REL: f64 = 0.05;
 

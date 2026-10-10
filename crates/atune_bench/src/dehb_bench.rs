@@ -6,7 +6,7 @@
 //! **multi-fidelity** optimizer: its claim is not "better points per trial" — it
 //! is "better points per *env-step*", earned by evaluating most configurations at
 //! a cheap low fidelity and spending the expensive full budget only on the
-//! survivors. So every comparison here is
+//! survivors (`docs/extending/sampler.md`). So every comparison here is
 //! at a matched **total resource budget** ([`Budget::with_fidelity_units`]),
 //! never at a matched trial count — at a matched trial count DEHB would silently
 //! be handed `max/min` times the compute (9× on the default ladder, 27× on the
@@ -87,7 +87,7 @@
 //! fidelity schedule, incumbent and unit curve — is reproducible. DEHB is
 //! history-dependent and stateful, so it gets single-worker determinism plus
 //! replayability, never trial-number-indexed determinism
-//! the oracle pins the single-worker
+//! (`docs/concepts/determinism.md`); the oracle pins the single-worker
 //! property and says nothing stronger.
 
 use crate::problem::Problem;

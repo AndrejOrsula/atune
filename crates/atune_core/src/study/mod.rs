@@ -27,6 +27,7 @@ mod locator;
 mod observer;
 mod reader;
 mod snapshot;
+mod stop;
 mod view;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use locator::StudyLocator;
 pub use observer::{StudyEvent, StudyObserver, TracingObserver};
 pub use reader::StudyReader;
 pub use snapshot::StudySnapshot;
+pub use stop::StopHandle;
 pub use view::StudyView;
 
 // The identity data types live beside the storage capability, but are

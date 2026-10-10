@@ -12,6 +12,9 @@
 //! Direction-aware through [`Direction::is_better`]; allocation-free on the hot
 //! path (fixed per-cluster scalars, a running period sum/count — no history
 //! buffer).
+// Design provenance:
+// the determinism contract — `docs/concepts/determinism.md`.
+
 use crate::study::Direction;
 use serde::{Deserialize, Serialize};
 

@@ -25,6 +25,9 @@
 //! is written define-by-run, by suggesting a parameter only on the branch that
 //! uses it.
 
+// Design provenance: the two-layer space model and its invariants are
+// `docs/concepts/search-spaces.md`.
+
 mod assignment;
 mod derive_support;
 mod distribution;

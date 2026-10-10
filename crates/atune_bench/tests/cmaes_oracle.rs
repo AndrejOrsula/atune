@@ -26,7 +26,7 @@
 //!
 //! A stochastic searcher does not beat another on every seed, and an oracle
 //! that says it does is a fixture pinned to the seeds it was written against
-// !. Every quality claim below is a **win-rate**
+//! (`docs/project/contributing.md#numerical-validation`). Every quality claim below is a **win-rate**
 //! over [`SEEDS`] ([`assert_win_rate`]) or an **aggregate** (mean / median),
 //! never a per-seed universal. Structural properties (the condition number, the
 //! orthogonality of the rotation, the location of the optimum, determinism)
@@ -77,7 +77,7 @@
 //! objective, so a whole run is reproducible
 //! ([`the_same_seed_reproduces_the_whole_run`]). CMA-ES is stateful and
 //! history-dependent, so that is single-worker determinism plus replayability,
-//! never trial-number-indexed determinism. The
+//! never trial-number-indexed determinism (`docs/concepts/determinism.md`). The
 //! headline claims are rates and margins, not exact goldens, so a last-ULP wobble
 //! cannot flake the gate.
 //!
@@ -107,7 +107,7 @@ use atune_bench::cmaes_bench::{
 /// The seeds every quality claim is checked over.
 ///
 /// A margin that holds for one seed is not a result, and neither is one that
-/// holds for eight. Thresholds come from a
+/// holds for eight (`docs/project/contributing.md#numerical-validation`). Thresholds come from a
 /// 64-seed sweep; the gate runs half of it.
 const SEEDS: std::ops::Range<u64> = 0..32;
 
@@ -749,7 +749,7 @@ fn the_fixtures_are_ill_conditioned_rotated_and_off_centre() {
 /// learned distribution. A different seed moves it.
 ///
 /// This is the honest promise for a stateful, history-dependent sampler
-///, not trial-number-indexed determinism, which
+/// (`docs/concepts/determinism.md`) — not trial-number-indexed determinism, which
 /// CMA-ES cannot have and does not claim. The state seam's *resume* determinism is
 /// a separate, sharper acceptance test and lives with the sampler
 /// (`crates/atune/tests/cmaes_state_seam.rs`).

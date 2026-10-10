@@ -233,6 +233,7 @@ fn model_group_samples_near_the_good_region() {
         obs.push(Obs {
             number: k,
             loss: objective,
+            violation: 0.0,
             coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
             pending: false,
         });
@@ -818,4 +819,151 @@ fn startup_phase_matches_random_bit_for_bit() {
         let random_draw = random.sample_relative(&view, &m, &space).unwrap();
         assert_eq!(tpe_draw, random_draw, "startup must be uniform random");
     }
+}
+
+/// With constraints on, the good set is drawn from feasible observations even
+/// when violating ones score better: the objective is best at `x = 0.25`, but
+/// only `x ≥ 0.5` is feasible, so the proposal lands in the feasible region.
+#[test]
+fn a_feasibility_first_split_samples_the_feasible_region() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let name = "x";
+    let observations = |tpe: &Tpe| {
+        (0..40_u64)
+            .map(|k| {
+                let x = f64::from(u32::try_from(k).unwrap()) / 40.0;
+                Obs {
+                    number: k,
+                    loss: (x - 0.25).powi(2),
+                    violation: if tpe.constraints() {
+                        (0.5 - x).max(0.0)
+                    } else {
+                        0.0
+                    },
+                    coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
+                    pending: false,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let params = [(name, &dist)];
+    let propose = |tpe: Tpe| {
+        tpe.model_group(&params, observations(&tpe), &meta(1000, 7))
+            .unwrap()[0]
+            .1
+            .as_f64()
+            .unwrap()
+    };
+    let blind = propose(Tpe::new().with_ei_candidates(64));
+    let aware = propose(Tpe::new().with_ei_candidates(64).with_constraints(true));
+    assert!(
+        blind < 0.5,
+        "the objective-only split chases x = 0.25, got {blind}"
+    );
+    assert!(
+        aware >= 0.5,
+        "the feasibility-first split stays feasible, got {aware}"
+    );
+}
+
+/// Constraint-aware TPE needs the constraint values on its ask-time view, and
+/// only it asks for them.
+#[test]
+fn only_constraint_aware_tpe_reads_constraints() {
+    assert!(!Tpe::new().reads_constraints());
+    assert!(!Tpe::new().constraints());
+    assert!(Tpe::new().with_constraints(true).reads_constraints());
+    assert!(!Random::new().reads_constraints());
+}
+
+/// End to end: the study attaches recorded constraints to the view TPE is
+/// asked with, so the constraint-aware sampler concentrates its post-startup
+/// trials at the constrained optimum `x = 0.5` while the objective-only one
+/// keeps chasing the infeasible optimum `x = 0.25`.
+#[test]
+fn a_constraint_aware_study_concentrates_on_the_constrained_optimum() {
+    let space =
+        SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
+            .unwrap();
+    let near_the_boundary = |tpe: Tpe| {
+        let study = Study::builder()
+            .sampler(Arc::new(tpe))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(60))
+            .create(
+                StudyConfig::new("constrained")
+                    .with_seed(11)
+                    .with_space(space.clone()),
+            )
+            .unwrap();
+        study
+            .optimize(|ctx| {
+                let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+                ctx.record_constraints(&[0.5 - x])?;
+                Ok(((x - 0.25) * (x - 0.25)).into())
+            })
+            .unwrap();
+        study
+            .view()
+            .unwrap()
+            .completed()
+            .filter(|trial| trial.number.get() >= 20)
+            .filter_map(|trial| trial.params.get("x").and_then(ParamValue::as_f64))
+            .filter(|x| (x - 0.5).abs() < 0.1)
+            .count()
+    };
+    let blind = near_the_boundary(Tpe::new());
+    let aware = near_the_boundary(Tpe::new().with_constraints(true));
+    assert!(
+        aware >= 20,
+        "constraint-aware TPE: {aware} of 40 near x = 0.5"
+    );
+    assert!(
+        blind <= 10,
+        "objective-only TPE: {blind} of 40 near x = 0.5"
+    );
+}
+
+/// A loaded study hydrates the trials it starts from as well as the ones it
+/// later syncs, and only for a sampler that reads constraints.
+#[test]
+fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
+    let storage = Arc::new(crate::storage::MemStorage::new());
+    let first = Study::builder()
+        .storage(storage.clone())
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(5))
+        .create(
+            StudyConfig::new("resume")
+                .with_seed(3)
+                .with_space(sphere_space()),
+        )
+        .unwrap();
+    let id = first.id();
+    first
+        .optimize(|ctx| {
+            let x = ctx.suggest_f64("x", -5.0..=5.0, Scale::Linear)?;
+            let y = ctx.suggest_f64("y", -5.0..=5.0, Scale::Linear)?;
+            ctx.record_constraints(&[x])?;
+            Ok(x.mul_add(x, y * y).into())
+        })
+        .unwrap();
+    drop(first);
+
+    let constraint_rows = |tpe: Tpe| {
+        let loaded = Study::builder()
+            .storage(storage.clone())
+            .sampler(Arc::new(tpe))
+            .clock(Arc::new(ManualClock::new(0)))
+            .load(id)
+            .unwrap();
+        loaded
+            .view()
+            .unwrap()
+            .completed()
+            .filter(|trial| trial.constraints.len() == 1)
+            .count()
+    };
+    assert_eq!(constraint_rows(Tpe::new()), 0);
+    assert_eq!(constraint_rows(Tpe::new().with_constraints(true)), 5);
 }

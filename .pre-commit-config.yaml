@@ -103,10 +103,7 @@ repos:
         # Only (1) has a plugin, so the exclusion is the load-bearing half; the
         # plugin below is defence for a README that grows an admonition, and for
         # whoever narrows this exclusion later.
-        # `RESULTS.md` is rendered by `bench/summarize.py`; mdformat escapes
-        # literal problem-domain brackets in its headings and creates generator
-        # drift after the benchmark output check passes.
-        exclude: ^(?:docs/|crates/atune_bench/bench/RESULTS\.md$)
+        exclude: ^docs/
         additional_dependencies: ["mdformat-admon==2.0.6"]
 
   - repo: https://github.com/AndrejOrsula/pre-commit-cargo

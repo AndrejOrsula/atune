@@ -1,4 +1,8 @@
 //! Uniform random sampling, keyed per parameter name.
+// Design provenance:
+// the determinism contract — `docs/concepts/determinism.md`;
+// the single transform layer — `docs/concepts/search-spaces.md`.
+
 use crate::error::Result;
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};

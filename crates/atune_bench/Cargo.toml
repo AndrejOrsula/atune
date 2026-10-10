@@ -43,6 +43,21 @@ doc = false
 # never quietly grows a clock/thread/fs dependency.
 atune_core = { workspace = true }
 # The CMA-ES benchmark oracle uses the facade's optional `cmaes` feature.
+
+# The oracle accesses it through `atune`.
+# PED-ANOVA evaluator, whose ranking the `fanova` cross-check validates. `gp`
+# adds the GP-EI sampler, whose logEI/erfcx/posterior goldens and beats-random
+# oracle live in `tests/gp_oracle.rs`. `pb2` adds the Population-Based Bandit
+# scheduler, whose TV-kernel/TV-GP/UCB goldens and the beats-random-PBT ablation
+# live in `tests/pb2_oracle.rs`. `carbs` adds the cost-aware CARBS sampler,
+# whose EI/log-cost/baseline-GP goldens and the beats-cost-blind ablation live
+# in `tests/carbs_oracle.rs`. The workspace entry is `default-features = false`,
+# so this pulls the facade WITHOUT `system` and the benchmark path still grows
+# no clock/thread/fs dependency of its own.
+# `diagnose` powers the open-range benchmark (`tests/open_range.rs`): the
+# manual diagnose → widen → warm-start loop is driven through the real
+# `Diagnosis::compute` and the paste-ready `Try:` line, exactly as a user
+# would run it.
 atune = { workspace = true, features = ["cmaes", "diagnose", "gp", "importance", "pb2", "carbs"] }
 # The forest-fANOVA oracle cross-checks importance rankings against an
 # in-house PED-ANOVA is cross-checked against for ranking agreement. This is the
@@ -51,7 +66,7 @@ atune = { workspace = true, features = ["cmaes", "diagnose", "gp", "importance",
 # on it). Heavy transitive deps (`rand` 0.10 + `rayon`) are acceptable here:
 # The sampler-quality oracle and kurobako adapter are host-only.
 fanova = "0.3.0"
-# The pinned RNG, for the covariance-free CMA-ES
+# The pinned RNG (`docs/concepts/determinism.md`), for the covariance-free CMA-ES
 # ablation the oracle's regression sentinel runs (`isotropic_es`). Same
 # workspace pins the samplers use; nothing here ever seeds from ambient entropy.
 rand = { workspace = true }

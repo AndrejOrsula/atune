@@ -110,11 +110,7 @@ The Rust library carries more than this — the `GpEi` and `Carbs` samplers, the
 `FreezeThaw` and `Pb2` schedulers, the Optuna journal/RDB interop, the network
 storage backend and the `diagnose` study doctor have no Python binding yet.
 
-`examples/python/` in the repository has `rastrigin.py`, `pruning.py`,
-`multiseed.py`, `multiobjective.py`, `pbt.py`, `open_range.py`, `resume.py`
-and `migrate.py`; each is run as a test, and each except `migrate.py` (an
-Optuna-import walkthrough with no Rust twin) is compared against its Rust
-twin float for float — `open_range.py` with the growth trajectory inside the
-compared block.
+Every script in the repository's `examples/python/` runs as a test, and each
+with a Rust twin is compared against it bit for bit.
 
 Licensed under Apache-2.0 OR MIT.

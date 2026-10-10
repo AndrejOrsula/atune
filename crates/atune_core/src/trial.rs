@@ -232,7 +232,9 @@ pub struct FrozenTrial {
     /// onto the record — so this field is **empty** on a snapshot read straight
     /// from storage. The study loop fills it on the finishing trial before
     /// [`after_trial`](crate::sampler::Sampler::after_trial), which is the
-    /// sampler's channel, and
+    /// sampler's channel, fills every completed and pruned trial of the
+    /// ask-time view for a sampler that
+    /// [`reads_constraints`](crate::sampler::Sampler::reads_constraints), and
     /// [`Study::trial_constraints`](crate::study::Study::trial_constraints) /
     /// [`Study::pareto_front`](crate::study::Study::pareto_front) fill it on
     /// demand for a reader. It round-trips through serde and defaults to empty,

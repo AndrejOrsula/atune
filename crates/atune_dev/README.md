@@ -1,9 +1,5 @@
 # `atune_dev`
 
-The repository's own developer tool, reached as `cargo dev` (an alias in
-`.cargo/config.toml`). It owns the generated documentation pages and the
-repository's cross-cutting gates: pages are *written* by code that reads the
-code, and `--mode check` turns drift into a red build instead of a stale page.
 
 `publish = false`, never a dependency of anything shipped.
 

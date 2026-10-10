@@ -1,7 +1,7 @@
 //! The trial-number-indexed determinism property, asserted end to end through
 //! the facade.
 //!
-//! Trial-number-indexed determinism: under
+//! Trial-number-indexed determinism (`docs/concepts/determinism.md`): under
 //! a stateless sampler the parameters of trial number *n* are a pure function of
 //! `(study seed, n, space)` — independent of wall clock, thread interleaving,
 //! completion order and worker count. What that buys a user is the claim the

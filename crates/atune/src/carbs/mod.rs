@@ -39,7 +39,8 @@
 //!
 //! In the **facade**, behind the `carbs` feature — never in `atune_core`, exactly
 //! like [`GpEi`](crate::gp::GpEi), [`Cmaes`](crate::cmaes::Cmaes) and
-//! [`Pb2`](crate::pb2::Pb2). CARBS reuses the `gp`
+//! [`Pb2`](crate::pb2::Pb2). Browser-specific dependencies stay outside `atune_core`.
+//! CARBS reuses the `gp`
 //! feature's [`Gp`] (the `faer` Cholesky, the Matérn-5/2 kernel and
 //! the numerically-stable [`logEI`](crate::gp::log_ei)) for all three of its
 //! Gaussian processes, so it pulls **no new dependency** and `atune_core` never

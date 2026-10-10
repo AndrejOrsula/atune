@@ -3,7 +3,7 @@ use super::{
     ReplicateResult, Result, SpaceSchema, Study, StudyView, TEST_SEED_PREALLOC_CAP, TrialCtx,
     TrialRuntime, WriteScope, evaluate, overfit_gap,
 };
-use crate::pareto::{Point, quality_cmp};
+use crate::pareto::{Point, quality_cmp, worst_constraints};
 use crate::telemetry::OperationId;
 
 impl Study {
@@ -21,7 +21,9 @@ impl Study {
     /// reports:
     ///
     /// - the **test-seed-ranked** best (which is *not* necessarily the
-    ///   tune-ranked best — that is the whole point);
+    ///   tune-ranked best — that is the whole point), ranked feasibility-first
+    ///   on the componentwise worst of the constraints its test replicates
+    ///   recorded, then by test value;
     /// - per configuration, its tune value, its test value, and the signed
     ///   [`overfit_gap`](crate::seed_protocol::overfit_gap) between them.
     ///
@@ -41,6 +43,18 @@ impl Study {
     /// Nothing else changes about a study, and calling it is optional — it runs
     /// only when the caller invokes it, and only if the protocol declares test
     /// seeds.
+    ///
+    /// # A stored test set is reused
+    ///
+    /// A candidate whose fan already holds a complete test set from an earlier
+    /// call — one replicate per test seed, in index order, each under exactly
+    /// the seed the protocol derives now, each with a finite objective vector
+    /// of the study's arity, and each with a recorded constraint vector when
+    /// the trial declares tune-stage constraints — is ranked from that set
+    /// without running the objective again, and its fan is not rewritten. Any
+    /// other stored set (missing, partial, failed, or recorded under other
+    /// seeds) is discarded and rerun in full, so a resumed study repeats only
+    /// the held-out work an interruption lost.
     ///
     /// # Errors
     ///
@@ -100,12 +114,20 @@ impl Study {
         ranked.truncate(top_k);
 
         let mut entries = Vec::with_capacity(ranked.len());
+        // Each entry's test-stage constraints: the componentwise worst over
+        // its test replicates, exactly as a tune fan aggregates its own.
+        let mut test_constraints = Vec::with_capacity(ranked.len());
         for trial in &ranked {
             let tune_value = trial
                 .single_objective_value()
                 .unwrap_or(direction.worst_value());
-            let replicates =
-                self.eval_test_replicates(objective, view, trial, test_seeds, OperationId::NONE);
+            let stored = snapshot.trial_fan(trial.id);
+            let reused =
+                stored.and_then(|fan| self.reusable_test_set(trial, &fan.test, test_seeds));
+            let fresh = reused.is_none();
+            let replicates = reused.unwrap_or_else(|| {
+                self.eval_test_replicates(objective, view, trial, test_seeds, OperationId::NONE)
+            });
             // Eligibility is a prerequisite for aggregation. A robust
             // aggregate may trim a bad replicate, but it must never turn a
             // failed, non-finite, or wrong-arity held-out run into evidence of
@@ -126,10 +148,20 @@ impl Study {
                 f64::NAN
             };
 
-            // Merge the test replicates into the trial's fan (preserving tune).
-            let mut fan = snapshot.trial_fan(trial.id).cloned().unwrap_or_default();
-            fan.test = replicates;
-            self.store_finalized_fan(trial.id, &fan, operation)?;
+            test_constraints.push(worst_constraints(
+                &replicates
+                    .iter()
+                    .map(|replicate| replicate.constraints.as_slice())
+                    .collect::<Vec<_>>(),
+            ));
+
+            // Merge fresh test replicates into the trial's fan (preserving
+            // tune); a reused set is already stored exactly.
+            if fresh {
+                let mut fan = stored.cloned().unwrap_or_default();
+                fan.test = replicates;
+                self.store_finalized_fan(trial.id, &fan, operation)?;
+            }
 
             entries.push(ReevalEntry {
                 trial: trial.id,
@@ -140,23 +172,61 @@ impl Study {
             });
         }
 
-        // The study best is test-seed-ranked: best test value, ties by number.
+        // The study best is test-seed-ranked by the canonical quality order:
+        // feasibility on the test constraints first, then test value. The
+        // tune-ranked position breaks remaining ties, so the earlier tune
+        // candidate keeps an exact tie.
+        let directions = [direction];
         let best = entries
             .iter()
-            .filter(|entry| !entry.test_value.is_nan())
-            .fold(None::<&ReevalEntry>, |best, entry| match best {
-                Some(current) if !direction.is_better(entry.test_value, current.test_value) => {
-                    Some(current)
-                }
-                _ => Some(entry),
-            })
-            .map(|entry| entry.number);
+            .zip(&test_constraints)
+            .enumerate()
+            .filter(|(_, (entry, _))| !entry.test_value.is_nan())
+            .min_by(
+                |(a_rank, (a, a_constraints)), (b_rank, (b, b_constraints))| {
+                    quality_cmp(
+                        Point::new(core::slice::from_ref(&a.test_value), a_constraints),
+                        *a_rank as u64,
+                        Point::new(core::slice::from_ref(&b.test_value), b_constraints),
+                        *b_rank as u64,
+                        &directions,
+                    )
+                },
+            )
+            .map(|(_, (entry, _))| entry.number);
 
         Ok(FinalReport {
             direction,
             best,
             entries,
         })
+    }
+
+    /// The stored test set for `trial`, if it can stand in for a rerun: one
+    /// eligible replicate per test seed, in index order, under the seed the
+    /// protocol derives now, carrying constraints whenever the trial declares
+    /// tune-stage constraints (a set stored before test constraints were
+    /// captured lacks them).
+    fn reusable_test_set(
+        &self,
+        trial: &FrozenTrial,
+        stored: &[ReplicateResult],
+        test_seeds: u32,
+    ) -> Option<Vec<ReplicateResult>> {
+        let expected = self.config.directions().len();
+        let constrained = trial.declared_constraints().is_some();
+        let complete = stored.len() == test_seeds as usize
+            && stored.iter().zip(0..test_seeds).all(|(replicate, index)| {
+                replicate.replicate == index
+                    && replicate.seed
+                        == self
+                            .protocol
+                            .test_seed(self.config.seed(), trial.number.get(), index)
+                    && replicate.values.len() == expected
+                    && replicate.values.iter().all(|value| value.is_finite())
+                    && (!constrained || !replicate.constraints.is_empty())
+            });
+        complete.then(|| stored.to_vec())
     }
 
     /// Runs the objective under `trial`'s fixed configuration for each test
@@ -206,6 +276,7 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint: None,
                 parent_step: None,
+                replicate_parents: BTreeMap::new(),
                 fan: None,
                 // The trial being replayed is finished, so nothing this context
                 // does may reach it (see `WriteScope::FinishedReplay`).
@@ -218,9 +289,10 @@ impl Study {
             let seed = self
                 .protocol
                 .test_seed(self.config.seed(), trial.number.get(), replicate);
-            ctx.begin_replicate(replicate, seed);
+            ctx.begin_replicate(replicate, seed, None, None);
             let result = evaluate(objective, &mut ctx);
             let captured = ctx.take_replicate_capture();
+            let constraints = ctx.take_replicate_constraints().unwrap_or_default();
             // A failed test replicate has no objective vector to preserve, so
             // record the existing NaN sentinel. Successful outcomes retain
             // their exact vector, including wrong arity and non-finite values;
@@ -235,10 +307,9 @@ impl Study {
                 seed,
                 values,
                 intermediates: captured,
-                // Empty by construction: this context is read-only, so
-                // `record_constraints` deliberately records nothing (it must not
-                // touch the finished, immutable trial it is replaying).
-                constraints: Vec::new(),
+                // Captured per replicate, never written to the finished trial:
+                // `record_constraints` routes a fan's values to the replicate.
+                constraints,
             });
         }
         replicates

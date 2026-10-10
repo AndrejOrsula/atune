@@ -26,7 +26,6 @@
 //! then assert the rendered text carries the right counts, the best trial and
 //! the recent-trials rows. The live loop is the only part that touches a real
 //! terminal, and it is a thin wrapper over the same [`draw`].
-
 use std::io::{self, Stdout};
 use std::time::Duration;
 

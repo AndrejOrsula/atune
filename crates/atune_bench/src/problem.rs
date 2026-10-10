@@ -353,6 +353,7 @@ impl Problem {
     /// The offset `cᵢ` alternates `+1.234 / −2.345` exactly as
     /// [`shifted_sphere`](Problem::shifted_sphere), so the optimum is not a Sobol
     /// warmup node (no "lucky exact hit" — the vacuous-oracle trap,
+    /// `docs/project/contributing.md#numerical-validation`).
     /// Minimum `0` at `c`.
     #[must_use]
     #[allow(

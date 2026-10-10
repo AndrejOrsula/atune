@@ -46,13 +46,10 @@ Reading it piece by piece:
   by total fidelity; in Python it is `n_trials`, passed to the loop, alongside
   `optimize(timeout=…)` for the wall-clock bound and `Study.stop()` for the
   decision to end a run from inside it.
-- **The parallelism.** Four workers. This changes how long the run takes and
-  nothing else: with the default sampler the parameters of trial *n* do not
-  depend on how many threads are running.
-- **The search space.** Neither program declares one up front. `suggest_f64` /
-  `suggest_float` *is* the declaration — the first call for a name creates that
-  parameter's distribution and samples it, and later calls in the same trial
-  replay the stored value. That is called define-by-run, and
+- **The parallelism.** Four workers, which change only the wall clock
+  ([Determinism](../concepts/determinism.md)).
+- **The search space.** Neither program declares one up front: `suggest_f64` /
+  `suggest_float` *is* the declaration (define-by-run).
   [Search spaces](../concepts/search-spaces.md) covers it along with the
   declared alternative.
 

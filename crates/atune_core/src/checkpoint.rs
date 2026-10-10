@@ -26,6 +26,22 @@
 //! [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints) /
 //! [`Study::latest_checkpoint`](crate::study::Study::latest_checkpoint). A study
 //! that never records a checkpoint writes no checkpoint state.
+//!
+//! # Replicates of a multi-seed fan keep their own references
+//!
+//! Each replicate of a [`SeedProtocol`](crate::seed_protocol::SeedProtocol)
+//! fan is a separate run, so a reference one replicate records must not
+//! replace another's. Inside a fan, a recorded reference is kept under its
+//! replicate index in [`TrialCheckpoints::replicates`] as well as in the
+//! trial-level [`refs`](TrialCheckpoints::refs), whose meaning is unchanged:
+//! the most recent reference recorded at each step. A replicate resumes from
+//! its own latest reference when the source trial has one, and from the
+//! trial-level latest otherwise. The field is optional in the version-1
+//! payload: a blob without it reads as having no replicate references, and a
+//! reader that predates it ignores it and still sees `refs`.
+
+// Design provenance: the checkpoint contract is
+// `docs/extending/objective-and-executor.md`.
 
 use crate::id::{StudyId, TrialId};
 use crate::storage::Scope;
@@ -63,6 +79,11 @@ pub fn checkpoint_scope(study: StudyId, trial: TrialId) -> Scope {
 pub struct TrialCheckpoints {
     /// `step -> reference`, ordered by step.
     pub refs: BTreeMap<u64, String>,
+    /// `replicate -> step -> reference` for references recorded inside a
+    /// multi-seed fan, ordered by replicate index and then by step. Empty for
+    /// a trial that never ran as a fan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replicates: BTreeMap<u32, BTreeMap<u64, String>>,
 }
 
 impl TrialCheckpoints {
@@ -96,6 +117,31 @@ impl TrialCheckpoints {
     pub fn record(&mut self, step: u64, reference: impl Into<String>) {
         self.refs.insert(step, reference.into());
     }
+
+    /// The most advanced checkpoint `replicate` recorded, as
+    /// `(step, reference)`.
+    ///
+    /// `None` when that replicate recorded nothing; the trial-level
+    /// [`latest`](TrialCheckpoints::latest) is then the fallback a resume uses.
+    #[must_use]
+    pub fn latest_for(&self, replicate: u32) -> Option<(u64, &str)> {
+        self.replicates
+            .get(&replicate)?
+            .iter()
+            .next_back()
+            .map(|(step, reference)| (*step, reference.as_str()))
+    }
+
+    /// Records `reference` at `step` for one fan replicate, and at `step` on
+    /// the trial level, replacing any reference already at either.
+    pub fn record_replicate(&mut self, replicate: u32, step: u64, reference: impl Into<String>) {
+        let reference = reference.into();
+        self.replicates
+            .entry(replicate)
+            .or_default()
+            .insert(step, reference.clone());
+        self.refs.insert(step, reference);
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +170,36 @@ mod tests {
         checkpoints.record(30, "runs/c2");
         assert_eq!(checkpoints.latest(), Some((30, "runs/c2")));
         assert_eq!(checkpoints.refs.len(), 3);
+    }
+
+    #[test]
+    fn replicate_references_do_not_replace_each_other() {
+        let mut checkpoints = TrialCheckpoints::default();
+        checkpoints.record_replicate(0, 100, "runs/r0-100");
+        checkpoints.record_replicate(1, 100, "runs/r1-100");
+        checkpoints.record_replicate(0, 200, "runs/r0-200");
+        assert_eq!(checkpoints.latest_for(0), Some((200, "runs/r0-200")));
+        assert_eq!(checkpoints.latest_for(1), Some((100, "runs/r1-100")));
+        assert_eq!(checkpoints.latest_for(2), None);
+        // The trial level keeps its meaning: the latest reference per step.
+        assert_eq!(checkpoints.at(100), Some("runs/r1-100"));
+        assert_eq!(checkpoints.latest(), Some((200, "runs/r0-200")));
+    }
+
+    #[test]
+    fn a_version_one_payload_without_replicates_still_decodes() {
+        let blob = StateBlob::new(
+            CHECKPOINT_BLOB_KIND,
+            CHECKPOINT_BLOB_VERSION,
+            serde_json::json!({ "refs": { "10": "runs/a" } }),
+        );
+        let back: TrialCheckpoints = blob.decode().unwrap();
+        assert_eq!(back.latest(), Some((10, "runs/a")));
+        assert!(back.replicates.is_empty());
+        // A trial that never fanned serializes exactly as before.
+        let encoded =
+            StateBlob::encode(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, &back).unwrap();
+        assert_eq!(encoded, blob);
     }
 
     #[test]

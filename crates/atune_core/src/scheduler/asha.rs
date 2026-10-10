@@ -12,6 +12,9 @@
 //! Fidelity is the study's declared
 //! [`ResourceUnit`](crate::study::ResourceUnit) — env-steps by default — so a
 //! rung means what an RL practitioner expects it to mean.
+// Design provenance:
+// the scheduler seam — `docs/extending/scheduler.md`;
+// the pruned-adopts-last-intermediate rule — `docs/concepts/study-and-trial.md`.
 
 use super::rung::{RungLadder, RungTable, competitors_at_rung, is_promotable};
 use super::{Decision, Scheduler, SchedulerState};

@@ -1,7 +1,7 @@
 //! `#[derive(Space)]` end to end, through the facade.
 //!
 //! The derive is the static, well-lit path of the two-layer search space
-//! a typed Rust config *is* a search space.
+//! (`docs/concepts/search-spaces.md`): a typed Rust config *is* a search space.
 //! These tests pin the three things the derive must get right — the schema it
 //! produces (names in declaration order, right distributions, fixed fields
 //! excluded), the `encode`/`decode` round-trips, and that a derived space can
@@ -25,7 +25,7 @@ enum Optimizer {
     RmsProp,
 }
 
-/// The headline struct: every attribute form
+/// The `docs/concepts/search-spaces.md` headline struct: every attribute form
 /// that a flat config exercises. `Default` is required by the bare
 /// `#[space(fixed)]` field.
 #[derive(Space, Default)]

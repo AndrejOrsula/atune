@@ -943,7 +943,7 @@ class TrialState(str, Enum):
     PRUNED = 'pruned'
     FAIL = 'failed'
 
-def create_study(direction: str | Sequence[str] | None = None, *, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0) -> Study:
+def create_study(direction: str | Sequence[str] | None = None, *, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None) -> Study:
     """Creates a study.
 
     `direction` is `"minimize"` (default) or `"maximize"`, **or a list of them**
@@ -964,6 +964,17 @@ def create_study(direction: str | Sequence[str] | None = None, *, sampler: sampl
     `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
     leaves the study single-seed, byte-for-byte as before.
 
+    Two settings belong to the handle rather than to the stored study, so
+    `load_study` accepts them too and a reopened study needs them again.
+    `fan_sync_steps` makes a multi-seed fan rung-synchronous: every replicate
+    runs to each listed step before the scheduler decides on the aggregate, so
+    a pruner can cut the fan there (pass the pruner's rung steps). The objective
+    must then be resumable: record a checkpoint before `report`, let the
+    `atune.Paused` it raises at a sync step propagate, and continue from
+    `trial.parent_checkpoint` at `trial.parent_step`. `target_value` ends
+    `optimize` (and makes `ask` refuse) once a feasible best trial is at least
+    as good as it; it needs a single-objective study.
+
     **One storage spec holds exactly one study.** Creating a study in a storage
     that already holds one is an error, because a second study would renumber its
     trials from zero and look like a resume until they were counted.
@@ -982,7 +993,7 @@ def create_study(direction: str | Sequence[str] | None = None, *, sampler: sampl
     silently winning; passing neither keeps the default.
     """
 
-def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None) -> Study:
+def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None) -> Study:
     """Loads the one study `storage` holds.
 
     The reopen half of the one-study-per-storage-spec model: `storage` is a spec
@@ -1001,7 +1012,9 @@ def load_study(storage: str, *, name: str | None = None, study_name: str | None 
     `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
     the stored configuration; a `load_study(direction=...)` could only either be
     ignored or contradict the study on disk, and both are worse than not offering
-    it. `sampler=` and `scheduler=` *are* accepted, and default exactly as
+    it. `fan_sync_steps=` and `target_value=` are accepted as `create_study`
+    accepts them, because the study does not record them. `sampler=` and
+    `scheduler=` *are* accepted, and default exactly as
     `create_study`'s do (uniform `Random`, prune nothing), because a sampler is
     a live object rather than something the study records — its persisted
     *state* is restored regardless, so a `Tpe` handed to a loaded study continues

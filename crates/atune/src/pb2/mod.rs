@@ -18,7 +18,8 @@
 //! `atune_core` — exactly like [`GpEi`](crate::gp::GpEi) and
 //! [`Cmaes`](crate::cmaes::Cmaes), and for the same reason: the GP's Cholesky
 //! pulls [`faer`], the heaviest edge in the graph, and `atune_core` must stay tiny
-//! and `wasm32`-clean in **every** feature combination.
+//! and `wasm32`-clean in **every** feature combination, preserving the
+//! browser-compatible core dependency set.
 //! PB2 reuses the `gp` feature's `faer` Cholesky but needs its own
 //! [`TvGp`]: [`GpEi`](crate::gp::GpEi)'s GP is hard-wired to a
 //! *stationary* Matérn kernel and cannot express the temporal forgetting factor a
@@ -53,6 +54,8 @@
 //! contract, the single-seed scope and the one honestly
 //! reported fork-does-not-stop-the-parent seam limitation are all inherited from
 //! [`Pbt`](atune_core::scheduler::Pbt) unchanged; read that type's docs for them.
+//! So are its opt-in [horizon](Pb2::with_horizon) and
+//! [tie policy](Pb2::with_tie_break).
 //!
 //! # Determinism
 //!
@@ -88,7 +91,7 @@ use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
 use atune_core::scheduler::{
     Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
-    SchedulerState, population_view,
+    SchedulerState, TieBreak, population_view,
 };
 use atune_core::seed::{Stream, rng_from_seed, seed_for};
 use atune_core::space::{Assignment, Distribution, ParamValue};
@@ -255,6 +258,11 @@ pub struct Pb2 {
     gp_exploit: bool,
     /// Whether the FIRE-PBT variance-aware exploit is on (off = faithful PB2).
     variance_aware: bool,
+    /// The trials' final report step, if declared: a report at or past it is
+    /// terminal and never forks.
+    horizon: Option<u64>,
+    /// How a reporter ranks against members with exactly its value.
+    ties: TieBreak,
 }
 
 impl Pb2 {
@@ -285,6 +293,8 @@ impl Pb2 {
             refinement_rounds: DEFAULT_REFINEMENT_ROUNDS,
             gp_exploit: true,
             variance_aware: false,
+            horizon: None,
+            ties: TieBreak::Strict,
         })
     }
 
@@ -399,6 +409,42 @@ impl Pb2 {
         self
     }
 
+    /// Declares `final_step`, the resource step at which every trial ends.
+    ///
+    /// A report at or past it is **terminal**: it is recorded and ranked
+    /// against, but never forks, exactly as
+    /// [`Pbt::with_horizon`](atune_core::scheduler::Pbt::with_horizon). A
+    /// `final_step` of `0` is rejected when a report uses the scheduler.
+    #[must_use]
+    pub const fn with_horizon(mut self, final_step: u64) -> Self {
+        self.horizon = Some(final_step);
+        self
+    }
+
+    /// Sets how a reporter ranks against members tied with its value (default
+    /// [`TieBreak::Strict`]; see
+    /// [`Pbt::with_tie_break`](atune_core::scheduler::Pbt::with_tie_break)).
+    /// The seeded draw uses its own stream, so the parent choice and the
+    /// acquisition candidates are unchanged.
+    #[must_use]
+    pub const fn with_tie_break(mut self, ties: TieBreak) -> Self {
+        self.ties = ties;
+        self
+    }
+
+    /// The declared final report step, if any (see
+    /// [`with_horizon`](Pb2::with_horizon)).
+    #[must_use]
+    pub const fn horizon(&self) -> Option<u64> {
+        self.horizon
+    }
+
+    /// The tie policy (see [`with_tie_break`](Pb2::with_tie_break)).
+    #[must_use]
+    pub const fn tie_break(&self) -> TieBreak {
+        self.ties
+    }
+
     /// The interval, in the study's resource unit, at which PB2 decides.
     #[must_use]
     pub const fn interval(&self) -> u64 {
@@ -448,6 +494,12 @@ impl Pb2 {
                 "a PB2 interval must be at least 1".into(),
             ));
         }
+        if self.horizon == Some(0) {
+            return Err(Error::InvalidSpace(
+                "a PB2 horizon must be at least 1: step 0 is the start line, not a final report"
+                    .into(),
+            ));
+        }
         if !self.bottom_fraction.is_finite() || !(0.0..=1.0).contains(&self.bottom_fraction) {
             return Err(Error::InvalidSpace(format!(
                 "PB2 bottom fraction must be finite and in [0, 1], got {}",
@@ -488,6 +540,10 @@ impl Pb2 {
         if step == 0 || !step.is_multiple_of(self.interval) {
             return Decision::Continue;
         }
+        // A terminal report is recorded and ranked against; it never forks.
+        if self.horizon.is_some_and(|horizon| step >= horizon) {
+            return Decision::Continue;
+        }
 
         // The population that reached this interval (mirrors `Pbt::decide`).
         let members: Vec<(&FrozenTrial, f64)> = view
@@ -507,7 +563,28 @@ impl Pb2 {
             .iter()
             .filter(|(_, other)| direction.is_better(*other, value))
             .count();
-        let is_underperformer = value.is_nan() || strictly_better >= n - n_bottom;
+        // Every non-strict policy places the reporter uniformly inside its tie
+        // group (mirrors `Pbt::decide`).
+        let tied_above = if self.ties == TieBreak::Strict {
+            0
+        } else {
+            let tied = members
+                .iter()
+                .filter(|(_, other)| {
+                    !other.is_nan()
+                        && !direction.is_better(*other, value)
+                        && !direction.is_better(value, *other)
+                })
+                .count();
+            if tied == 0 {
+                0
+            } else {
+                let decision_seed = seed_for(reporter.sampler_seed, step, Stream::Scheduler);
+                let mut draw = rng_from_seed(seed_for(decision_seed, 1, Stream::Scheduler));
+                draw.random_range(0..=tied)
+            }
+        };
+        let is_underperformer = value.is_nan() || strictly_better + tied_above >= n - n_bottom;
         if !is_underperformer {
             return Decision::Continue;
         }

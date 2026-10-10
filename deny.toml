@@ -7,7 +7,7 @@ targets = [
     { triple = "x86_64-apple-darwin" },
     { triple = "x86_64-pc-windows-gnu" },
     { triple = "x86_64-pc-windows-msvc" },
-    # `atune_core` must support its documented targets.
+
     { triple = "wasm32-unknown-unknown" },
 ]
 all-features = true

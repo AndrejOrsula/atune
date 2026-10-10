@@ -47,7 +47,7 @@ system = ["atune/system", "atune/sqlite", "atune/remote"]
 [dependencies]
 # The wasm-clean model layer: `StudyView`, `FrozenTrial`, `ReplicateFan`,
 # `fork_lineage`. The GUI reads these directly — `egui` never reaches
-# `atune_core`.
+
 atune_core.workspace = true
 # The facade, for PED-ANOVA importance and the doctor's advisory engine (the
 # wasm-clean `importance` + `diagnose` features — `libm` and `serde`, nothing

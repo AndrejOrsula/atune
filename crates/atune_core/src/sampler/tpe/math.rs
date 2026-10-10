@@ -20,7 +20,6 @@
 //! the bias cancels to first order, and the quality oracle
 //! (`tpe::tests`) measures the end result empirically rather than trusting the
 //! constants.
-
 use core::f64::consts::{PI, SQRT_2};
 
 /// The Gauss error function, via Abramowitz–Stegun 7.1.26.

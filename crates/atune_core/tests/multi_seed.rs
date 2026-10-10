@@ -783,3 +783,71 @@ fn the_fidelity_budget_counts_a_whole_fan() {
          so the 25-unit cap stops after 3, not the full 50-trial budget"
     );
 }
+
+/// **A complete stored test set is reused; anything less is rerun.**
+///
+/// The held-out stage is the expensive part of an RL protocol. A second
+/// `reevaluate` over the same candidates must rank from the stored replicates
+/// without calling the objective, while a candidate whose stored set holds a
+/// failed replicate (an interrupted run) is rerun in full.
+#[test]
+fn reevaluate_reuses_a_complete_stored_test_set_and_reruns_a_failed_one() {
+    let protocol = SeedProtocol::new()
+        .with_tune_seeds(2)
+        .with_test_seeds(3)
+        .with_pairing(Pairing::Paired)
+        .with_aggregate(Aggregate::Mean);
+    let study = study(protocol, 4);
+    study.optimize(seed_dependent).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    // The first held-out pass fails trial 0's last test replicate once.
+    let fail_once = Arc::new(AtomicUsize::new(1));
+    let counted = {
+        let calls = Arc::clone(&calls);
+        let fail_once = Arc::clone(&fail_once);
+        move |ctx: &mut atune_core::objective::TrialCtx<'_>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if ctx.meta().number.get() == 0
+                && ctx.replicate_index() == Some(2)
+                && fail_once.fetch_sub(1, Ordering::SeqCst) == 1
+            {
+                return Err(atune_core::Error::Objective("interrupted".into()));
+            }
+            seed_dependent(ctx)
+        }
+    };
+
+    let first = study.reevaluate(&counted, 4).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 4 * 3);
+    let zero = first
+        .entries
+        .iter()
+        .find(|entry| entry.number.get() == 0)
+        .unwrap();
+    assert!(zero.test_value.is_nan(), "a failed replicate is ineligible");
+
+    calls.store(0, Ordering::SeqCst);
+    let second = study.reevaluate(&counted, 4).unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "only the candidate with a failed stored replicate reruns"
+    );
+    let zero = second
+        .entries
+        .iter()
+        .find(|entry| entry.number.get() == 0)
+        .unwrap();
+    assert!(zero.test_value.is_finite());
+    for (a, b) in first.entries.iter().zip(&second.entries) {
+        if a.number.get() != 0 {
+            assert_eq!(a, b, "a reused set ranks exactly as it did");
+        }
+    }
+
+    calls.store(0, Ordering::SeqCst);
+    let third = study.reevaluate(&counted, 4).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "every set is now reusable");
+    assert_eq!(third, second);
+}

@@ -137,7 +137,7 @@ fn create_cast(range_and_distribution: &str) -> String {
 /// The `random_seed` kurobako 0.2.10 transmitted in every captured session
 /// (study `--seed 3`). Reused by the synthetic sessions so nothing in this file
 /// invents a seed — every seed derives from the study seed, never ambient entropy
-/// and using the real one keeps the
+/// (`docs/concepts/determinism.md`), and using the real one keeps the
 /// synthetic cases on the same footing as the captured ones.
 const CAPTURED_SEED: u64 = 15_502_951_449_190_938_183;
 
@@ -283,7 +283,7 @@ fn continuous_box(dim: usize) -> String {
 /// The **shifted** sphere `Σ (xᵢ − cᵢ)²`, with the same alternating
 /// `+1.234 / −2.345` offsets [`atune_bench::Problem::shifted_sphere`] uses.
 ///
-/// Shifted, never centered: a centered bowl on
+/// Shifted, never centered (`docs/project/contributing.md#numerical-validation`): a centered bowl on
 /// `[-5, 5]` puts its optimum exactly on a Sobol warmup node, so *every*
 /// QMC-warmed sampler hits the optimum before any model fits and a "beats
 /// random" claim measures the warmup instead of the sampler.
@@ -329,7 +329,7 @@ fn shifted_sphere(point: &[f64]) -> f64 {
 /// | `--sampler random` | `0.45700695` |
 ///
 /// — a **3199×** margin, asserted at 100× so the claim keeps a wide corridor
-/// below the measured value.
+/// below the measured value (`docs/project/contributing.md#numerical-validation`).
 ///
 /// # The bite
 ///
@@ -525,7 +525,7 @@ fn every_captured_session_is_answered_message_for_message() {
 /// Replaying a captured session twice produces byte-identical output — for
 /// **every** `--sampler` arm, not just the default.
 ///
-/// The determinism contract as kurobako
+/// The determinism contract (`docs/concepts/determinism.md`) as kurobako
 /// sees it: everything the solver does is derived from the `random_seed` on the
 /// wire, so nothing — no clock, no address, no ambient entropy — can move a
 /// suggestion between two runs of the same session.

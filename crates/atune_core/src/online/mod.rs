@@ -65,6 +65,9 @@
 //! produced by the callback. Callers can use it to run any round-level work;
 //! it does not define a consumer integration. The honest ablation lives in
 //! `atune_bench` (`online_oracle`).
+// Design provenance:
+// the golden discipline — `docs/project/contributing.md#numerical-validation`.
+
 mod bandit;
 mod pbt;
 

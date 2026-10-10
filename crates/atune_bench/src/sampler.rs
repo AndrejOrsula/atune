@@ -195,7 +195,7 @@ impl SamplerKind {
     /// Only [`Auto`](Self::Auto) reads the arguments — it is exactly
     /// [`atune::auto_sampler()`], whose pick is a pure function of
     /// `(space, budget, directions)` with no RNG or ambient state
-    ///; every other kind names its sampler
+    /// (`docs/concepts/determinism.md`). Every other kind names its sampler
     /// outright and ignores them, so passing an approximate budget costs
     /// nothing except an `auto` pick.
     #[must_use]
@@ -389,7 +389,7 @@ mod tests {
     /// # Why the fixture and the comparison are what they are
     ///
     /// Both are deliberate, and the earlier version of this test got both wrong
-    /// in the way warns about:
+    /// in the way `docs/project/contributing.md#numerical-validation` warns about:
     ///
     /// - **`shifted_sphere`, never `sphere`.** The centered sphere's optimum is
     ///   *exactly* Sobol point #1, so every QMC-warmed sampler reaches `f = 0`
