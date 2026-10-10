@@ -124,14 +124,6 @@ Omit `--out` and it goes to standard output instead, which is how it ends up in 
 CI artefact. The `...` on the second line below is not output — it is how this
 page, which is checked against the CLI's real output, says "and the rest of it":
 
-<!-- The `...` elides the remaining 9 KB of the report: the inline stylesheet, the
-     trial table and the SVG chart. What it stands for is "the renderer's output",
-     which belongs to the renderer's own tests (crates/atune_cli/tests/report.rs)
-     rather than to a page of prose — a byte-exact HTML golden here would fail on
-     every CSS tweak while teaching a reader nothing. What this step does assert is
-     what it is here to show: `atune report` with no `--out` writes the report to
-     standard output, and what it writes is an HTML document. -->
-
 ```console
 $ atune report --study thermostat.atj
 <!DOCTYPE html>

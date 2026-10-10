@@ -3,8 +3,8 @@
 The mandatory, dependency-light core of [`atune`](https://github.com/AndrejOrsula/atune):
 the domain model (studies, trials, search spaces), the four plugin seams
 (`Storage`, `Sampler`, `Scheduler`, `Objective`), and every built-in
-implementation of them that needs no numerical or database dependency. Its whole
-graph is `rand`, `rand_chacha`, `serde`, `serde_json`, `thiserror`, `tracing` — and, on
+implementation of them that needs no numerical or database dependency. Its direct
+dependencies are `rand`, `rand_chacha`, `serde`, `serde_json`, `thiserror`, `tracing` — and, on
 Unix under the `system` feature, `rustix`.
 
 Most users should depend on the [`atune`](https://crates.io/crates/atune) facade

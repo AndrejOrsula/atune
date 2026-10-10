@@ -41,8 +41,8 @@ facade's re-export lists, `Cargo.toml` feature tables, the error definitions —
 plus two data files in this crate: `pystub_types.toml` (the annotation table
 the Python stubs merge over the live module) and `env_public.toml` (the
 fail-closed allow/internal lists for the environment-variable reference).
-Adding a generated page is one `GeneratedDoc` impl plus one line in
-`generate_all.rs`.
+Adding a generated page is one `GeneratedDoc` module declared in
+`src/generators/mod.rs` plus one line in `generate_all.rs`.
 
 ## License
 

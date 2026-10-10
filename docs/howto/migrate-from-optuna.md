@@ -96,7 +96,7 @@ down and cannot be recovered.
 
 The positional order is Optuna's — objective, `n_trials`, `timeout`, `n_jobs`,
 `catch`, `callbacks` — so pass `n_jobs` by keyword: `optimize(objective, 100, 4)`
-sets a four-second `timeout`, not four workers. Three of those arguments differ in
+sets a four-second `timeout`, not four workers. Two of those arguments differ in
 meaning rather than in spelling:
 
 - **`callbacks=` requires `n_jobs=1`** and raises otherwise. A callback runs on the
@@ -106,8 +106,8 @@ meaning rather than in spelling:
   Optuna's fail-fast: the run always completes, every raising trial is recorded
   `failed`, and the first exception is re-raised afterwards. `catch=` drops that
   final raise; it cannot make a study end sooner or later.
-- **`timeout=` starts no new trial after the deadline**; a trial in flight always
-  finishes and is recorded. `gc_after_trial=` and `show_progress_bar=` do not exist.
+
+`gc_after_trial=` and `show_progress_bar=` do not exist.
 
 {{ code_block("migrate", section="loop", languages=["python"]) }}
 

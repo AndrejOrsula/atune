@@ -98,12 +98,6 @@ third-party backend ([Write a storage backend](storage.md)).
 Know that before promising a Python or CLI audience. Everything a Rust user does
 with `Tpe`, they can do with yours.
 
-## Listing your crate
-
-There is no index of third-party crates; a link in your README to
-[Write a sampler](sampler.md) tells your users everything they need about the
-seam you implemented.
-
 ## Where to go next
 
 | If you want to | Go to |

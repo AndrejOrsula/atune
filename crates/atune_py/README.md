@@ -46,9 +46,9 @@ limits.
 - **Run-loop behavior**: `n_trials=None` runs until something else stops the
   study; `timeout` means start no new trial after the deadline, while any
   in-flight trial finishes. `Study.stop()` makes the same request from an
-  objective or callback. Callbacks run once per finished trial. `catch` is
-  accepted and validated, but a raising trial is still recorded `failed` and
-  the run completes either way. `gc_after_trial` and `show_progress_bar` are
+  objective or callback. Callbacks run once per finished trial and need `n_jobs=1`. `catch` only
+  drops the final re-raise: a raising trial is still recorded `failed` and the
+  run completes either way. `gc_after_trial` and `show_progress_bar` are
   absent.
 - **Samplers** (`atune.samplers`): `Random`, `Grid` (exhaustive over a
   `search_space` dict), `Tpe`, `Qmc`, `Dehb`, `Nsga2` (multi-objective) and

@@ -58,9 +58,7 @@ of atune:
 | Trial **number** | Per study | Contiguous from 0, assigned race-safely by storage, never reused | Ordering, and **seeding** — this is the determinism key |
 | Trial **id** | Storage-global | Opaque; may have gaps, order means nothing | Addressing a specific trial |
 
-The number is what the seed derivation is a function of, never the id. Two runs
-of the same study with the same seed agree because trial 151 is trial 151 on
-both; see [Determinism](determinism.md).
+Seeds derive from the number, never the id; see [Determinism](determinism.md).
 
 A finished trial is handed back as an immutable snapshot, which both languages
 call a `FrozenTrial`. It carries its number, its state, its parameters and the

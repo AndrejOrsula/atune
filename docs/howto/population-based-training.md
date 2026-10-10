@@ -31,8 +31,8 @@ whose parameters and checkpoint come from another one.
 This is the requirement that makes PBT different to configure. The scheduler
 forks with or without a checkpoint, so nothing enforces it. Exploit copies a trial's **state**, not just its numbers. If your
 objective cannot start from another trial's checkpoint, exploiting a winner gives
-you its learning rate and none of its progress — which is strictly worse than
-leaving the trial alone, because you have discarded the work it had already done.
+you its learning rate and none of its progress: the child starts cold and spends
+its budget relearning what the winner already knew.
 
 So an objective under PBT does three things a plain objective does not:
 
@@ -101,6 +101,36 @@ the `pb2` feature, which implies `gp` — see the
 Reach for it when perturbation is the bottleneck: a population that exploits
 correctly but explores badly. It is not a drop-in improvement, because it adds a
 model whose own assumptions can be wrong.
+
+## Populations inside one run
+
+Everything above treats each member as a trial: its own process, its own
+environment interaction, and a checkpoint through storage at every fork. When
+the members can live in one process instead — off-policy learners sharing one
+replay buffer, PPO members owning disjoint blocks of one vectorized
+environment, or model-based agents sharing one world model — the population
+costs gradient compute rather than environment steps, and an exploit is an
+in-memory weight copy.
+
+`atune::pb2::InRunPopulation` (the `pb2` feature) is the controller for that
+case. It holds no learners and touches no storage. Your loop asks it for each
+member's parameters, reports every member's progress, fitness and health at an
+iteration boundary, calls `decide`, and applies the returned exploits: copy the
+donor's learner into the recipient, then set the recipient's new parameters.
+`Explore::Pb2` proposes them with a time-varying GP-UCB that treats every
+interval as an observation, takes the starting fitness as an input, estimates
+its noise, keeps one round's proposals apart, and stays within a trust region
+around the donor (`trust_region`, half-width 0.2 of each unit axis by default,
+because GP-UCB over the whole space chases its corners); `Explore::Perturb` is
+plain PBT. An unhealthy member is never copied, and is replaced whenever a healthy
+member can donate. `lineage(member)`
+is the schedule that produced a member, and `snapshot`/`restore` checkpoint the
+controller with your population.
+
+Shared substrate is not free: members sharing replay learn from each other's
+data, which helps off-policy learners and can mislead on-policy ones, and a
+shared world model is tuned by none of them. Tune its own hyperparameters on a
+slower timescale.
 
 ## What this costs you
 

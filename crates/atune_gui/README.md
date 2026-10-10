@@ -8,8 +8,7 @@ It is **read-only**. Nothing here creates a study, changes one, or drives an
 optimisation; it is a rendering layer over the study-reading APIs, so pointing it
 at a running study's journal is safe.
 
-This crate is `publish = false` and never goes to crates.io. It is a demo and a
-diagnostic tool rather than a library API.
+This crate is `publish = false` and never goes to crates.io.
 
 ## The views
 

@@ -185,7 +185,7 @@ writes a public registry or production documentation target.
 
 ## Documentation versions
 
-The site is versioned from the start: `/latest/` moves with each release, each
+The site is versioned from the start: `/latest/` moves with each stable release, each
 release also keeps an immutable `/0.1.0/`-style snapshot, and `/dev/` is built
 from the repository's default branch when the documentation workflow publishes
 it. Retrofitting that later would rewrite every published URL, so the

@@ -38,10 +38,10 @@ another, so the study cannot tell waste from trade-off.
 
 This is the trap, and it is easy to walk into with a plausible-looking objective.
 
-If one objective is a strictly monotone function of the other, then no
-configuration can dominate any other — every trial is non-dominated and the
-front is the whole study. Check that the front is a fraction of the trials before
-trusting the trade-offs.
+If one objective is a strictly monotone function of the other and their
+directions pull against each other, no configuration can dominate any other —
+every trial is non-dominated and the front is the whole study. Check that the
+front is a fraction of the trials before trusting the trade-offs.
 
 ## Constraints
 

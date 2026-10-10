@@ -64,6 +64,11 @@ const STD_FLOOR: f64 = 1e-12;
 /// seed — which is the property the whole determinism story rests on.
 const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
 
+/// The `σ_n²` grid [`TvGp::fit_noisy`] searches jointly with [`EPSILON_GRID`],
+/// as fractions of the unit (standardized) signal variance: from PB2's jitter to
+/// a signal-to-noise ratio of one.
+const NOISE_GRID: [f64; 6] = [NOISE_VARIANCE, 1e-3, 1e-2, 0.1, 0.3, 1.0];
+
 /// `n` as an `f64`, without a lossy `as` cast (`n` is bounded by the population).
 fn count_as_f64(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
@@ -285,6 +290,55 @@ impl TvGp {
             mean,
             std,
         )
+    }
+
+    /// Fits a TV-GP like [`TvGp::fit`], but also estimates the observation
+    /// noise: `(ε, σ_n²)` jointly maximize the log marginal likelihood over the
+    /// `ε` grid × a fixed noise grid (fractions of the unit signal variance).
+    ///
+    /// RL improvement signals are noisy; with the fixed `1e-6` jitter of
+    /// [`TvGp::fit`] the GP interpolates noise and the UCB chases it. This
+    /// constructor leaves [`TvGp::fit`] (and so [`Pb2`](super::Pb2)'s seeded
+    /// output) unchanged. Fully deterministic: grids, no optimizer, no seed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when the inputs are empty, disagree in length, or the
+    /// covariance is non-PD for every grid point even after jitter.
+    pub fn fit_noisy(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
+        if targets.is_empty() {
+            return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
+        }
+        let (mean, std, standardized) = standardize(targets)?;
+        let lengthscale = heuristic_lengthscale(thetas);
+        let mut best = (0.0, NOISE_VARIANCE, f64::NEG_INFINITY);
+        for &noise in &NOISE_GRID {
+            for &epsilon in &EPSILON_GRID {
+                let kernel = TvKernel::new(epsilon, lengthscale, SIGNAL_VARIANCE);
+                if let Some(lml) =
+                    log_marginal_likelihood(times, thetas, &standardized, &kernel, noise)
+                    && lml > best.2
+                {
+                    best = (epsilon, noise, lml);
+                }
+            }
+        }
+        Self::build(
+            times.to_vec(),
+            thetas.to_vec(),
+            standardized,
+            TvKernel::new(best.0, lengthscale, SIGNAL_VARIANCE),
+            best.1,
+            mean,
+            std,
+        )
+    }
+
+    /// The fitted observation noise `σ_n²` (standardized units for the
+    /// heuristic fits).
+    #[must_use]
+    pub const fn noise_variance(&self) -> f64 {
+        self.noise_variance
     }
 
     /// The grid `ε` that maximizes the log marginal likelihood of the
@@ -530,6 +584,110 @@ mod tests {
             "{what}: got {got:.18e}, want {want:.18e}, |diff| {:.3e}",
             (got - want).abs()
         );
+    }
+
+    /// `fit_noisy` estimates a large noise for structureless targets and a small
+    /// one for a smooth function, and leaves `fit`'s fixed jitter untouched.
+    #[test]
+    fn fit_noisy_separates_noise_from_signal() {
+        let n: u32 = 24;
+        let thetas: Vec<Vec<f64>> = (0..n)
+            .map(|i| vec![f64::from(i) / f64::from(n - 1)])
+            .collect();
+        let times = vec![0.0; thetas.len()];
+        // A deterministic pseudo-random sequence: no relation to θ.
+        let noise: Vec<f64> = (0..n)
+            .map(|i| (f64::from(i * 7919 % 101) / 101.0) - 0.5)
+            .collect();
+        let smooth: Vec<f64> = thetas.iter().map(|t| (3.0 * t[0]).sin()).collect();
+        let noisy_fit = TvGp::fit_noisy(&times, &thetas, &noise).unwrap();
+        let smooth_fit = TvGp::fit_noisy(&times, &thetas, &smooth).unwrap();
+        assert!(
+            noisy_fit.noise_variance() >= 0.1,
+            "{}",
+            noisy_fit.noise_variance()
+        );
+        assert!(
+            smooth_fit.noise_variance() <= 1e-2,
+            "{}",
+            smooth_fit.noise_variance()
+        );
+        assert_eq!(
+            TvGp::fit(&times, &thetas, &noise).unwrap().noise_variance(),
+            1e-6
+        );
+    }
+
+    /// THE `fit_noisy` GRID ORACLE: the selected `(ε, σ_n²)` is the argmax of an
+    /// INDEPENDENT log marginal likelihood over the full 6 × 6 grid (own
+    /// kernel, own Cholesky, median lengthscale 0.35 computed by hand), and
+    /// the fitted posterior is the explicit GP at that choice. An independent
+    /// Python oracle (review, 2026-10-10) selects (0.5, 0.3), LML ≈ −7.46185.
+    #[test]
+    fn fit_noisy_matches_an_independent_grid_oracle() {
+        let times: [f64; 5] = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let thetas: [Vec<f64>; 5] = [vec![0.1], vec![0.4], vec![0.5], vec![0.9], vec![0.3]];
+        let targets = [1.0, 0.2, -0.4, 0.8, 0.1];
+        let mean = targets.iter().sum::<f64>() / 5.0;
+        let std = (targets.iter().map(|y| (y - mean) * (y - mean)).sum::<f64>() / 5.0).sqrt();
+        let y: Vec<f64> = targets.iter().map(|v| (v - mean) / std).collect();
+        let lengthscale = 0.35;
+        let kernel = |i: usize, j: usize, eps: f64| {
+            let r = (thetas[i][0] - thetas[j][0]).abs();
+            let a = 5.0_f64.sqrt() * r / lengthscale;
+            let spatial = (1.0 + a + 5.0 * r * r / (3.0 * lengthscale * lengthscale)) * (-a).exp();
+            (1.0 - eps).powf((times[i] - times[j]).abs() / 2.0) * spatial
+        };
+        let lml = |eps: f64, noise: f64| {
+            let n = 5;
+            let mut l = [[0.0_f64; 5]; 5];
+            for i in 0..n {
+                for j in 0..=i {
+                    let dot: f64 = l[i][..j].iter().zip(&l[j][..j]).map(|(a, b)| a * b).sum();
+                    let sum = kernel(i, j, eps) + (if i == j { noise } else { 0.0 }) - dot;
+                    l[i][j] = if i == j { sum.sqrt() } else { sum / l[j][j] };
+                }
+            }
+            let mut z = [0.0_f64; 5];
+            for i in 0..n {
+                let dot: f64 = l[i][..i].iter().zip(&z[..i]).map(|(a, b)| a * b).sum();
+                z[i] = (y[i] - dot) / l[i][i];
+            }
+            let quad: f64 = z.iter().map(|v| v * v).sum();
+            let logdet: f64 = (0..n).map(|i| 2.0 * l[i][i].ln()).sum();
+            -0.5 * quad - 0.5 * logdet - 2.5 * (2.0 * std::f64::consts::PI).ln()
+        };
+        let mut best = (0.0, 0.0, f64::NEG_INFINITY);
+        for noise in [1e-6, 1e-3, 1e-2, 0.1, 0.3, 1.0] {
+            for eps in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5] {
+                let value = lml(eps, noise);
+                if value > best.2 {
+                    best = (eps, noise, value);
+                }
+            }
+        }
+        assert_eq!((best.0, best.1), (0.5, 0.3), "independent oracle choice");
+        close(best.2, -7.461_850_452_1, 1e-9, "oracle LML");
+        let fit = TvGp::fit_noisy(&times, &thetas, &targets).unwrap();
+        close(fit.lengthscale(), lengthscale, 1e-12, "median lengthscale");
+        assert_eq!((fit.epsilon(), fit.noise_variance()), (best.0, best.1));
+        let standardized: Vec<f64> = targets.iter().map(|y| (y - mean) / std).collect();
+        let explicit = TvGp::with_hyperparameters(
+            &times,
+            &thetas,
+            &standardized,
+            fit.epsilon(),
+            fit.lengthscale(),
+            1.0,
+            fit.noise_variance(),
+        )
+        .unwrap();
+        for (t, theta) in [(2.5, 0.6), (5.0, 0.2)] {
+            let (m_fit, v_fit) = fit.posterior_standardized(t, &[theta]);
+            let (m_exp, v_exp) = explicit.posterior_standardized(t, &[theta]);
+            close(m_fit, m_exp, 1e-12, "mean");
+            close(v_fit, v_exp, 1e-12, "variance");
+        }
     }
 
     /// The three golden training points shared by the posterior/UCB goldens.

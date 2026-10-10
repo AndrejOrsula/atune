@@ -40,6 +40,7 @@
 //!   and call [`wilcoxon_worse`]. The fan's paired common-random-numbers seeds
 //!   (replicate *j* shares a seed across trials) are exactly the paired structure
 //!   the signed-rank test wants — see the free function's docs.
+
 use super::forwarding::SchedulerForwarder;
 use super::rung::value_at_step;
 use super::{Command, Decision, Scheduler, SchedulerState, ScriptedSchedulerCapability};

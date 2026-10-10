@@ -174,8 +174,6 @@ exceeds the page budget; a policy-discovery retry is bounded to one additional
 pass. `StudyReader::user_attrs()` is a separate read and can observe different
 metadata from the snapshot.
 
-[Resume and scale](../howto/resume-and-scale.md) is the recipe.
-
 ## Writing your own backend
 
 The storage seam has a written contract, backed by a **conformance suite** that

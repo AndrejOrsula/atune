@@ -57,7 +57,7 @@ best trial #11: f = 1.277267
 
 ```
 
-Four parts of that command line are the whole interface:
+Four parts of that command line carry the interface:
 
 - **`--param 'name=spec'`**, once per knob. `uniform(0.05, 1.0)` is a linear
   float range; `loguniform(1e-4, 1e-1)` spreads its draws evenly across the
@@ -148,13 +148,6 @@ trials that have *finished*, so under `--parallel` it sees a different history
 depending on which child returned first. Each `[..]` below marks a result that
 depends on that completion order — this page is checked against the CLI's real
 output, and `[..]` is how it says "any value here":
-
-<!-- Every `[..]` below stands for a value that `--parallel 4` plus a
-     history-dependent sampler makes non-reproducible, and for nothing else: the
-     winning trial's number, its objective and its two parameters all depend on
-     the order in which the twelve children happened to finish. The two lines
-     above them carry no elision, because the study name, the worker count, the
-     sampler and the 12/0/0 outcome tally do not depend on that order. -->
 
 ```console
 $ atune run --study hunted.atj --trials 12 --seed 7 --parallel 4 --param 'kp=uniform(0.05, 1.0)' \

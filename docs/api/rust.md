@@ -12,7 +12,7 @@ is published in two places on purpose.
   and each gated item carries a badge saying which feature it needs.
 
 
-  The published four are here too, at the version you are reading:
+  The four publishable crates are here too, at the version you are reading:
   {{ api("atune", lang="rust") }}, {{ api("atune_core", lang="rust") }},
   {{ api("atune_cli", lang="rust") }} and {{ api("atune_derive", lang="rust") }}.
 

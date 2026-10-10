@@ -82,9 +82,11 @@
 //! ```
 
 pub mod gp;
+pub mod inrun;
 pub mod kernel;
 
 pub use gp::TvGp;
+pub use inrun::{Exploit, Explore, InRunPopulation, InRunPopulationBuilder, LineageEntry};
 pub use kernel::{MAX_EPSILON, TvKernel, temporal_factor};
 
 use atune_core::error::{Error, Result};

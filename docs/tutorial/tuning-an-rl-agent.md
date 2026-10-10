@@ -17,11 +17,9 @@ honestly.
     environment that matters here, making it a compact stand-in for this
     tutorial.
 
-    This repository has no runnable RL example: the internal harness that drives
-    a real agent is unpublished and needs a second project built alongside it.
-    Rather than print a listing you cannot execute, this page teaches the
-    protocol on something you can, and then says what changes when the objective
-    is a real training run.
+    This repository ships no runnable RL example, so rather than print a listing
+    you cannot execute, this page teaches the protocol on something you can, and
+    then says what changes when the objective is a real training run.
 
 ## Why one seed is not enough
 
@@ -125,7 +123,7 @@ The protocol is the same. Three things around it are different:
 - **Pruning has to survive the noise.** An early prune on a noisy curve throws
   away good configurations. The remedies in the catalogue are a patience
   decorator that suppresses pruning until a trial has genuinely stopped
-  improving, and a median pruner that only prunes when the gap exceeds the
+  improving, and a variance-aware median pruner that only prunes when the gap exceeds the
   spread of its competitors.
 
 ## Where to go next

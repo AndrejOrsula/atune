@@ -34,6 +34,12 @@ before 1.0 means that a **minor** bump may break any API.
   training, PB2 and a freeze-thaw scheduler. PBT and PB2 also take a whole
   synchronized population in one batched report and decide every member from
   one snapshot; a malformed batch is refused before any member is decided.
+- **In-run populations** (`pb2` feature): `pb2::InRunPopulation` decides PBT or
+  PB2 exploits for members that share one training process — replay, lanes, or
+  a world model — without storage, with feasibility as a constraint, lineage as
+  the exported schedule, and snapshot/restore. PB2 proposals stay in a trust
+  region around the donor by default. `TvGp::fit_noisy` estimates observation
+  noise alongside the forgetting rate.
 - **The multi-seed protocol**: several tune seeds per trial with paired common
   random numbers, per-seed results retained, a choice of aggregate including the
   interquartile mean, a disjoint test-seed set, and a final re-evaluation stage
