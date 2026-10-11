@@ -34,12 +34,20 @@ def _run_helper(
     cargo_home: Path | str | None,
     github_path: Path,
     home: Path | None = None,
+    runner_temp: Path | None = None,
+    github_env: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
         "GITHUB_PATH": str(github_path),
         "PATH": os.pathsep.join((str(entry) for entry in path_entries)),
     }
+    for name, value in (("RUNNER_TEMP", runner_temp), ("GITHUB_ENV", github_env)):
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = str(value)
+    env.pop("RUSTUP_HOME", None)
     if home is not None:
         env["HOME"] = str(home)
     if cargo_home is None:
@@ -141,6 +149,64 @@ def test_present_unusable_cargo_proxy_fails_clearly_and_is_untouched(
     assert "rustup proxy exists but is not executable" in result.stderr
     assert candidate.read_bytes() == before
     assert not github_path.exists()
+
+
+def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
+    tmp_path: Path,
+) -> None:
+    cargo_home = tmp_path / "shared cargo home"
+    candidate_bin = cargo_home / "bin"
+    candidate_bin.mkdir(parents=True)
+    candidate = candidate_bin / "rustup"
+    candidate.write_text("not executable", encoding="utf-8")
+    before = candidate.read_bytes()
+    home = tmp_path / "runner home"
+    home.mkdir()
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    github_path = tmp_path / "github path"
+    github_env = tmp_path / "github env"
+    # A fake `curl` whose installer records its arguments and creates the
+    # proxy where rustup-init would, so the test needs no network.
+    fake_bin = tmp_path / "fake bin"
+    fake_bin.mkdir()
+    _write_executable(
+        fake_bin / "curl",
+        "#!/usr/bin/env bash\n"
+        "cat <<'INSTALLER'\n"
+        'printf "%s\\n" "$@" > "$RUNNER_TEMP/installer-args"\n'
+        'printf "%s\\n" "$CARGO_HOME" "$RUSTUP_HOME" > "$RUNNER_TEMP/installer-env"\n'
+        'mkdir -p "$CARGO_HOME/bin"\n'
+        'printf "#!/bin/sh\\n" > "$CARGO_HOME/bin/rustup"\n'
+        'chmod +x "$CARGO_HOME/bin/rustup"\n'
+        "INSTALLER\n",
+    )
+
+    result = _run_helper(
+        path_entries=(fake_bin, Path("/usr/bin"), Path("/bin")),
+        cargo_home=cargo_home,
+        github_path=github_path,
+        home=home,
+        runner_temp=runner_temp,
+        github_env=github_env,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    local_cargo = runner_temp / "atune-cargo-home"
+    local_rustup = runner_temp / "atune-rustup-home"
+    assert "using a job-local rustup" in result.stdout
+    assert github_env.read_text(encoding="utf-8") == (
+        f"CARGO_HOME={local_cargo}\nRUSTUP_HOME={local_rustup}\n"
+    )
+    assert github_path.read_text(encoding="utf-8") == f"{local_cargo / 'bin'}\n"
+    assert (local_cargo / "bin" / "rustup").is_file()
+    args = (runner_temp / "installer-args").read_text(encoding="utf-8").split()
+    assert args == ["--default-toolchain", "none", "--no-modify-path", "-y"]
+    assert (runner_temp / "installer-env").read_text(encoding="utf-8") == (
+        f"{local_cargo}\n{local_rustup}\n"
+    )
+    assert candidate.read_bytes() == before
+    assert sorted(path.name for path in home.iterdir()) == []
 
 
 def test_absent_cargo_proxy_leaves_pinned_action_installation_unchanged(

@@ -14,8 +14,9 @@
 //!
 //! [`Study::optimize`](atune_core::study::Study::optimize) at the default
 //! `parallelism(1)` spawns no threads and catches no panics — the wasm-clean path
-//! (`docs/extending/objective-and-executor.md`) — so the whole driver runs against
-//! `atune_core` with default features off, exactly like the rest of this crate.
+//! (`docs/extending/objective-and-executor.md`) — so this driver also runs against
+//! `atune_core` with default features off when the crate's host-only `overhead`
+//! feature is disabled. It needs none of that arm's storage/clock facilities.
 //! Single-worker is also what makes the pruning **deterministic**: a scheduled
 //! study is *replayable, not pre-determined* under parallelism (its prunes depend
 //! on completion order), but under one worker with a fixed seed the completion

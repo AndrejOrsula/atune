@@ -155,7 +155,7 @@ jobs:
           "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-runtime-requirements.txt
           "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
-          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
 
       - name: type-check the installed wheel
         shell: bash
@@ -184,6 +184,7 @@ jobs:
               "atune/__init__.pyi",
               "atune/samplers.pyi",
               "atune/schedulers.pyi",
+              "atune/pb2.pyi",
               "atune/py.typed",
           }
           with zipfile.ZipFile(sys.argv[1]) as wheel:
@@ -208,7 +209,8 @@ jobs:
           PY
           (
             cd "$fixture"
-            PYTHONPATH='' "$typing_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+            PYTHONPATH='' "$typing_python" -c \
+              'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
             PYTHONPATH='' "$typing_python" -m mypy --config-file mypy.ini .
             PYTHONPATH='' "$typing_pyright" --project pyrightconfig.json
           )
@@ -275,6 +277,7 @@ jobs:
               "atune/__init__.pyi",
               "atune/samplers.pyi",
               "atune/schedulers.pyi",
+              "atune/pb2.pyi",
               "atune/py.typed",
           }
           with tarfile.open(archive, "r:gz") as source:
@@ -329,7 +332,7 @@ jobs:
             echo "PIP_CONSTRAINT=$compat_constraints"
             echo "constraint_sha256=$constraint_sha256; compat_constraint_sha256=$compat_constraint_sha256; effect=isolated PEP 517 maturin==$MATURIN_VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
-          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           fixture="$(mktemp -d "$RUNNER_TEMP/atune-sdist-typing-fixture.XXXXXX")"
           cp crates/atune_py/tests/typing/consumer.py crates/atune_py/tests/typing/mypy.ini \
             crates/atune_py/tests/typing/pyrightconfig.json "$fixture/"

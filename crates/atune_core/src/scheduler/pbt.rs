@@ -14,7 +14,7 @@
 
 use super::rung::value_at_step;
 use super::{
-    Decision, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
+    Decision, PopulationDecision, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
     SchedulerState, population_view,
 };
 use crate::error::{Error, Result};
@@ -416,6 +416,8 @@ pub struct Pbt {
     horizon: Option<u64>,
     /// How a reporter ranks against members with exactly its value.
     ties: TieBreak,
+    /// The restart an exploit emits instead of a fork, if configured.
+    restart: Option<RestartMode>,
 }
 
 impl Pbt {
@@ -445,6 +447,7 @@ impl Pbt {
             obj: 0,
             horizon: None,
             ties: TieBreak::Strict,
+            restart: None,
         })
     }
 
@@ -562,6 +565,29 @@ impl Pbt {
         self.ties
     }
 
+    /// Makes every exploit a [`Restart`](Decision::Restart) in `mode` instead
+    /// of a [`Fork`](Decision::Fork) (default: fork).
+    ///
+    /// The donor and the explore mutation are chosen exactly as for a fork, so
+    /// the seeded choice of who exploits whom does not change; only what the
+    /// child does with the donor's state does. A
+    /// [`RestartMode::Fresh`] child re-initializes with the donor's mutated
+    /// configuration and no checkpoint; a [`RestartMode::ShrinkPerturb`] child
+    /// loads the donor's checkpoint and shrinks and perturbs it. An invalid
+    /// mode is rejected when a report uses the scheduler.
+    #[must_use]
+    pub const fn with_restart(mut self, mode: RestartMode) -> Self {
+        self.restart = Some(mode);
+        self
+    }
+
+    /// The restart an exploit emits, or `None` for a fork (see
+    /// [`with_restart`](Pbt::with_restart)).
+    #[must_use]
+    pub const fn restart(&self) -> Option<RestartMode> {
+        self.restart
+    }
+
     /// Checks configuration at the fallible scheduler boundary.
     ///
     /// The public builders stay infallible for compatibility: finite fractions
@@ -592,6 +618,9 @@ impl Pbt {
                 self.top_fraction
             )));
         }
+        if let Some(mode) = &self.restart {
+            mode.validate()?;
+        }
         self.perturb.validate()
     }
 
@@ -620,7 +649,8 @@ impl Pbt {
     /// the loop. Returns [`Continue`](Decision::Continue) unless the reporter is
     /// an interval-boundary underperformer with a top performer to copy, in which
     /// case it returns a [`Fork`](Decision::Fork) of that top performer with the
-    /// explore mutation applied.
+    /// explore mutation applied (a [`Restart`](Decision::Restart) when one is
+    /// configured).
     fn decide(
         &self,
         view: &StudyView,
@@ -732,9 +762,16 @@ impl Pbt {
         let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
         let parent = top[rng.random_range(0..top.len())];
         let mutation = self.perturb.mutate(parent, &self.frozen, &mut rng)?;
-        Ok(Decision::Fork {
-            parent: parent.id,
-            mutation,
+        Ok(match self.restart {
+            Some(mode) => Decision::Restart {
+                parent: parent.id,
+                mutation,
+                mode,
+            },
+            None => Decision::Fork {
+                parent: parent.id,
+                mutation,
+            },
         })
     }
 }
@@ -844,7 +881,9 @@ mod tests {
     use super::{DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, Pbt, Perturb, TieBreak};
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::scheduler::{Decision, PopulationReport, PopulationReportMode, Scheduler};
+    use crate::scheduler::{
+        Decision, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
+    };
     use crate::seed::{Stream, rng_from_seed, seed_for};
     use crate::space::{Distribution, ParamValue};
     use crate::study::{Direction, StudyView};
@@ -968,6 +1007,52 @@ mod tests {
             }
         }
         assert_eq!(study, original, "input snapshot stays untouched");
+    }
+
+    /// A configured restart keeps the seeded exploit choice: the same donor and
+    /// mutation as the default fork, carried by a `Restart` in the chosen mode.
+    #[test]
+    fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
+        let v = population(Direction::Minimize);
+        let Decision::Fork { parent, mutation } = Pbt::new(10)
+            .unwrap()
+            .on_report(&v, &reporter(5), 10, &[99.0])
+            .unwrap()
+        else {
+            panic!("the default exploit is a fork");
+        };
+        for mode in [
+            RestartMode::Fresh,
+            RestartMode::shrink_perturb(0.5, 0.01).unwrap(),
+        ] {
+            let pbt = Pbt::new(10).unwrap().with_restart(mode);
+            assert_eq!(pbt.restart(), Some(mode));
+            assert_eq!(
+                pbt.on_report(&v, &reporter(5), 10, &[99.0]).unwrap(),
+                Decision::Restart {
+                    parent,
+                    mutation: mutation.clone(),
+                    mode,
+                }
+            );
+        }
+        assert_eq!(Pbt::new(10).unwrap().restart(), None);
+    }
+
+    /// An invalid restart mode is rejected when a report uses the scheduler.
+    #[test]
+    fn an_invalid_restart_mode_is_rejected_at_report() {
+        let v = population(Direction::Minimize);
+        let pbt = Pbt::new(10)
+            .unwrap()
+            .with_restart(RestartMode::ShrinkPerturb {
+                shrink: 0.0,
+                noise: 0.1,
+            });
+        assert!(matches!(
+            pbt.on_report(&v, &reporter(5), 10, &[99.0]),
+            Err(Error::Scheduler(_))
+        ));
     }
 
     /// A trial above the exploit quantile just continues.

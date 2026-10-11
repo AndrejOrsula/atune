@@ -155,6 +155,21 @@ pub enum Error {
     #[error("storage: {0}")]
     Storage(String),
 
+    /// A trial's fork provenance is missing or inconsistent, so its lineage
+    /// cannot be exported as a recipe
+    /// ([`Study::recipe`](crate::study::Study::recipe)).
+    ///
+    /// Raised when a trial on the path names a parent the study does not
+    /// contain, or is a fork without its `atune.lineage` record. Nothing
+    /// is inferred from reports in its place.
+    #[error("trial {trial}: {reason}")]
+    Lineage {
+        /// The per-study number of the trial whose provenance is incomplete.
+        trial: u64,
+        /// What is missing.
+        reason: String,
+    },
+
     /// A sampler failed to produce a value.
     #[error("sampler: {0}")]
     Sampler(String),

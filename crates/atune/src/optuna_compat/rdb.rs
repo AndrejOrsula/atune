@@ -22,7 +22,7 @@
 //!
 //! # The schema is Optuna's, byte-for-byte
 //!
-//! The 13 tables below are **mirrored from what Optuna 4.9.0 actually writes**,
+//! The 13 tables below are **mirrored from what Optuna 5.0.0 actually writes**,
 //! not invented (a hard rule — the DDL was dumped off a
 //! real Optuna sqlite study and reproduced here so Optuna's own loader accepts the
 //! file):
@@ -33,9 +33,9 @@
 //! `trial_system_attributes`, `trial_heartbeats`.
 //!
 //! Two version stamps are what make Optuna load the file without trying to
-//! migrate it: `version_info.schema_version = 12` / `library_version = '4.9.0'`,
+//! migrate it: `version_info.schema_version = 12` / `library_version = '5.0.0'`,
 //! and `alembic_version.version_num = 'v3.2.0.a'` — again copied from Optuna
-//! 4.9.0's own output. Bump these only against a freshly
+//! 5.0.0's own output. Bump these only against a freshly
 //! dumped newer Optuna.
 //!
 //! # The exact mapping
@@ -58,8 +58,8 @@
 //!   [`trial_user_attrs`](super::trial_user_attrs) the journal uses, their JSON
 //!   values rendered by the same writer, into `study_user_attributes` /
 //!   `trial_user_attributes` (`value_json` is `json.dumps(value)`, so a string
-//!   attr is stored quoted). This includes the canonical trial constraints and
-//!   each replicate's constraint vector.
+//!   attr is stored quoted). Each replicate's constraint vector stays in its
+//!   fan payload; canonical constraints use `trial_system_attributes.constraints`.
 //!
 //! RDB-specific encodings:
 //!
@@ -69,8 +69,9 @@
 //!   `param_id`, `trial_value_id`, `trial_intermediate_value_id` and
 //!   `trial_user_attribute_id` are 1-based running counters, exactly as Optuna's
 //!   ORM allocates them.
-//! - **Datetimes** use Optuna's RDB shape `YYYY-MM-DD HH:MM:SS.ffffff` — a
-//!   **space** separator, six-digit micros — differing from the journal's `T`. A
+//! - **Datetimes** use Optuna's naive UTC RDB shape `YYYY-MM-DD HH:MM:SS.ffffff`:
+//!   a **space** separator and six-digit micros; the journal uses `T` and
+//!   `+00:00`. A
 //!   `0`/absent millis is written `NULL` (an unfinished trial has a `NULL`
 //!   `datetime_complete`).
 //! - **Non-finite objective/intermediate values travel in a `value_type`
@@ -81,9 +82,8 @@
 //!
 //! # What is *not* written
 //!
-//! - **`study_system_attributes` / `trial_system_attributes` are empty.** They
-//!   are Optuna's pickle drawer (the sampler's serialized state); atune has no
-//!   such blob to contribute, and an empty pair loads cleanly.
+//! - **`study_system_attributes` is empty.** Trial system attributes carry only
+//!   the canonical `constraints` list; foreign sampler state is not exported.
 //! - **`trial_heartbeats` is empty** (its table still exists): heartbeats are a
 //!   live-worker concern, meaningless in a point-in-time export.
 //! - The per-seed **fan**, a failed trial's **error**, retry/worker/parent — all
@@ -115,18 +115,20 @@ use crate::output::OutputPlan;
 use super::datetime::millis_to_iso8601;
 use super::json::Json;
 use super::mapping::{direction_code, distribution_json, internal_repr, state_code};
-use super::{ExportTrial, study_user_attrs, trial_user_attrs, validate_export_attrs};
+use super::{
+    ExportTrial, study_user_attrs, trial_system_attrs, trial_user_attrs, validate_export_attrs,
+};
 
 /// The single study's id in the RDB (Optuna ids are 1-based).
 const STUDY_ID: i64 = 1;
-/// Optuna 4.9.0's `version_info.schema_version` (read off its own output).
+/// Optuna 5.0.0's `version_info.schema_version` (read off its own output).
 const OPTUNA_SCHEMA_VERSION: i64 = 12;
-/// Optuna 4.9.0's `version_info.library_version`.
-const OPTUNA_LIBRARY_VERSION: &str = "4.9.0";
-/// Optuna 4.9.0's `alembic_version.version_num` (its Alembic migration head).
+/// Optuna 5.0.0's `version_info.library_version`.
+const OPTUNA_LIBRARY_VERSION: &str = "5.0.0";
+/// Optuna 5.0.0's `alembic_version.version_num` (its Alembic migration head).
 const OPTUNA_ALEMBIC_VERSION: &str = "v3.2.0.a";
 
-/// The exact Optuna 4.9.0 RDB schema, transcribed from a dumped real study.
+/// The exact Optuna 5.0.0 RDB schema, transcribed from a dumped real study.
 ///
 /// Tables are created referenced-first (so the foreign keys name existing tables)
 /// and the two indexes last; the column types, `UNIQUE`/`CHECK` constraints and
@@ -467,6 +469,14 @@ fn write_trials(
         )
         .map_err(|err| sql("preparing trial_user_attributes", &err))?;
 
+    let mut system_stmt = tx
+        .prepare(
+            "INSERT INTO trial_system_attributes \
+             (trial_system_attribute_id, trial_id, \"key\", value_json) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|err| sql("preparing trial_system_attributes", &err))?;
+    let mut system_id = 0_i64;
+
     let mut param_id = 0_i64;
     let mut value_id = 0_i64;
     let mut inter_id = 0_i64;
@@ -506,6 +516,12 @@ fn write_trials(
         }
         write_intermediates(&mut inter_stmt, &mut inter_id, trial_id, trial)?;
         write_trial_user_attrs(&mut user_stmt, &mut user_id, trial_id, config, export)?;
+        for (key, value) in trial_system_attrs(trial) {
+            system_id += 1;
+            system_stmt
+                .execute(params![system_id, trial_id, key, value.to_line()])
+                .map_err(|err| sql("inserting a trial system attribute", &err))?;
+        }
         if let Some(original_state) = degraded {
             write_degradation_attrs(&mut user_stmt, &mut user_id, trial_id, original_state)?;
         }
@@ -722,7 +738,7 @@ fn value_and_type(value: f64) -> (Option<f64>, &'static str) {
 /// | `-inf` | `NULL` | `INF_NEG` |
 /// | anything finite | the number | `FINITE` |
 ///
-/// Mirrors Optuna 4.9.0's
+/// Mirrors Optuna 5.0.0's
 /// `TrialIntermediateValueModel.intermediate_value_to_stored_repr` (its `NAN`
 /// variant is `4`), which maps `math.isnan(v)` → `(None, NAN)` and reads it back
 /// as `float('nan')`.
@@ -1058,7 +1074,7 @@ mod tests {
         export_study_rdb(&single_objective(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
-        // Every table Optuna 4.9.0 writes is present.
+        // Every table Optuna 5.0.0 writes is present.
         let mut tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap()
@@ -1130,7 +1146,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(schema_version, 12);
-        assert_eq!(library_version, "4.9.0");
+        assert_eq!(library_version, "5.0.0");
         let alembic: String = conn
             .query_row("SELECT version_num FROM alembic_version", [], |row| {
                 row.get(0)
@@ -1364,20 +1380,57 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// `true` if `python3 -c "import optuna"` succeeds — the round-trip gate.
-    fn optuna_importable() -> bool {
-        Command::new("python3")
-            .args(["-c", "import optuna"])
-            .status()
-            .is_ok_and(|status| status.success())
+    #[test]
+    fn canonical_constraints_are_system_attrs_and_rdb_times_stay_naive_utc() {
+        let study = single_objective();
+        let mut ctx = study.ask().unwrap().unwrap();
+        ctx.record_constraints(&[-1.5, 0.25]).unwrap();
+        study.tell(ctx, 0.1.into()).unwrap();
+        let path = temp_db("constraints");
+        export_study_rdb(&study, &path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT key, value_json FROM trial_system_attributes ORDER BY trial_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, vec![("constraints".into(), "[-1.5,0.25]".into())]);
+        let legacy: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trial_user_attributes WHERE key='atune:constraints'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, 0);
+        assert_eq!(
+            super::rdb_datetime(FIXED_MILLIS),
+            Some("2021-01-01 00:00:00.000000".into())
+        );
+        drop(conn);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Requires the same pinned interpreter as the CLI round-trip gate.
+    fn pinned_python() -> std::ffi::OsString {
+        let python = std::env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
+        let output = Command::new(&python)
+            .args(["-c", "import optuna; assert optuna.__version__ == '5.0.0', optuna.__version__; print(optuna.__version__)"])
+            .output().expect("run pinned Optuna interpreter");
+        assert!(
+            output.status.success(),
+            "Optuna 5.0.0 required: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5.0.0");
+        python
     }
 
     #[test]
+    #[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_export() {
-        if !optuna_importable() {
-            eprintln!("skipping optuna rdb round-trip: `python3 -c import optuna` failed");
-            return;
-        }
         let path = temp_db("optuna");
         let study = single_objective();
         export_study_rdb(&study, &path).unwrap();
@@ -1410,7 +1463,7 @@ print(json.dumps({
     "spot_state": spot.state.name,
 }))
 "#;
-        let output = Command::new("python3")
+        let output = Command::new(pinned_python())
             .arg("-c")
             .arg(script)
             .arg(&path)
@@ -1510,14 +1563,11 @@ print(json.dumps({
     }
 
     #[test]
+    #[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_nan_exports() {
         // The true oracle for FIX A + FIX B: before the fix, `get_trials()` on
         // either NaN export raised `AssertionError` and the whole study was
         // unloadable. Now it must succeed, reading the NaN intermediate as `nan`.
-        if !optuna_importable() {
-            eprintln!("skipping optuna nan round-trip: `python3 -c import optuna` failed");
-            return;
-        }
         let path = temp_db("optuna_nan");
         export_study_rdb(&nan_study(), &path).unwrap();
 
@@ -1539,7 +1589,7 @@ print(json.dumps({
     "t1_inter_10_is_nan": math.isnan(t1.intermediate_values[10]),
 }))
 "#;
-        let output = Command::new("python3")
+        let output = Command::new(pinned_python())
             .arg("-c")
             .arg(script)
             .arg(&path)
@@ -1585,7 +1635,7 @@ print(json.dumps({
             )
             .unwrap();
         assert_eq!(schema_version, 12);
-        assert_eq!(library_version, "4.9.0");
+        assert_eq!(library_version, "5.0.0");
         // The second study fully replaced the first (name + trial count).
         let name: String = conn
             .query_row("SELECT study_name FROM studies", [], |row| row.get(0))

@@ -45,14 +45,22 @@ limits.
   serialized on the GIL.
 - **Run-loop behavior**: `n_trials=None` runs until something else stops the
   study; `timeout` means start no new trial after the deadline, while any
-  in-flight trial finishes. `Study.stop()` makes the same request from an
+  in-flight trial finishes. `max_resource=` (keyword-only) stops starting
+  trials once this call's trials have been charged that many units of the
+  study's `create_study(resource_unit=...)` (environment steps by default),
+  counted from `Trial.report` steps less any fork's inherited prefix; the
+  crossing trial finishes. `Study.stop()` makes the same request from an
   objective or callback. Callbacks run once per finished trial and need `n_jobs=1`. `catch` only
   drops the final re-raise: a raising trial is still recorded `failed` and the
   run completes either way. `gc_after_trial` and `show_progress_bar` are
   absent.
 - **Samplers** (`atune.samplers`): `Random`, `Grid` (exhaustive over a
-  `search_space` dict), `Tpe`, `Qmc`, `Dehb`, `Nsga2` (multi-objective) and
-  `CmaEs`. Every sampler is seedless — determinism is the
+  `search_space` dict), `Tpe`, `Qmc`, `Dehb`, `Nsga2` (multi-objective),
+  `CmaEs`, `GpEi`, `Carbs`, and the `Auto` selection factory. `Auto` takes
+  explicit distribution descriptions, a trial budget, and directions; it
+  selects once using the facade's rule ladder. `Carbs` needs two objectives,
+  performance and an explicitly returned positive minimize cost.
+  Every sampler is seedless — determinism is the
   study seed passed to `create_study(seed=...)`, from which every per-trial
   sampler seed is derived. (`Random` and `Tpe` keep Optuna's `seed=` keyword in
   their signatures and **raise** if you pass it, naming
@@ -60,15 +68,43 @@ limits.
   scripts quietly mean something else.)
 - **Schedulers** (`atune.schedulers`): the `Median`/`Percentile` pruners (with a
   variance-aware variant), `Asha`, `Hyperband`, the `Wilcoxon` signed-rank
-  pruner, the `Patient` decorator (which wraps another scheduler), and `Pbt`.
-- **Multi-objective**: `create_study(direction=[...])`, `metric_names`,
-  `Study.best_trials`/`pareto_front`. `FrozenTrial.constraints` is a read-only
-  view of canonical constraint values when a producer recorded them; `None`
-  means no declaration. Python's live `Trial` does not yet expose
-  `record_constraints`, so a Python objective cannot declare post-evaluation
-  constraints through that side-channel. Use a search-space restriction, fail a
-  hard-violating trial, or model the violation as another objective (which is
-  not equivalent to canonical feasibility-first ranking).
+  pruner, the `Patient` decorator (which wraps another scheduler), and `Pbt`
+  (which forks by default and restarts with `restart="fresh"` or
+  `restart="shrink_perturb", shrink=..., noise=...`; the child reads
+  `Trial.restart`), and `Pb2`, the same exploit with a time-varying GP-UCB
+  explore step and six opt-in model fixes (`estimated_noise`, `round_time`,
+  `segments`, `start_fitness`, `sibling_diversity`, `trust_region`).
+- **In-run populations** (`atune.pb2`): `InRunPopulation(search_space, members, seed=...)` schedules learners sharing one run, using `explore="pb2"` (default)
+  or `explore="perturb"`. `Ipbt(search_space, members, budget, initial_step, seed=...)` adds oversampling, stagnation restarts and archived winners.
+  Both take float/int distribution description dicts, default to maximizing
+  fitness, and expose the Rust builder settings as keyword arguments. The host
+  owns learners and checkpoints: apply returned exploit/action dicts before
+  installing parameters. `snapshot()` returns UTF-8 JSON bytes of the complete
+  Rust `StateBlob`; `restore(bytes)` requires matching space, seed and settings.
+  GP decisions release the GIL; these controllers invoke no Python callbacks.
+- **Declared spaces**: `create_study(search_space={name: description, ...})`
+  records a fixed space using the same dicts `FrozenTrial.distributions` returns.
+  NSGA-II, GP-EI, CARBS, CMA-ES, and DEHB need this to run their joint models or
+  population updates; an omitted space keeps their existing independent draw
+  fallback. `Auto` carries its explicit space into the study automatically.
+  Objective suggestions must match the declared distributions. A reopened
+  study uses its stored space; a different explicit space or Auto input is refused.
+- **Multi-objective and constraints**: `create_study(direction=[...])` or
+  `directions=[...]`, `metric_names`, `Study.best_trials`/`pareto_front`.
+  `Trial.set_constraint(key, value)` accepts float-castable finite values;
+  repeated keys warn and keep their first value. `Trial.constraints` returns a
+  dict copy. Values are buffered until evaluation ends or `tell` runs, then
+  written through Rust's canonical `record_constraints` seam. Decimal keys
+  sort first by numeric value (lexical ties), other keys lexically, matching
+  Optuna import. Every declared vector must have the same key set.
+  The Python-owned study/trial attribute `atune_py.constraint_keys` persists this
+  ordering; Python setters reserve it. Canonical-only Rust/imported histories
+  without this metadata use positional keys `"0"`, `"1"`, … . Establish the first declaration serially before
+  independent processes write to the same study. `FrozenTrial.constraints`
+  stays a canonical list, or `None` for no declaration. `Tpe(constraints=True)`
+  opts into feasibility-first sampling; `Nsga2` always reads constraints.
+  Unlike Optuna, infinities are refused because canonical JSON state requires
+  finite values.
 - **Durable studies**: `create_study(storage=...)` takes a spec string —
   `":memory:"` (the default), a `*.atj` journal file, or a `*.db` SQLite
   database. One storage spec holds exactly one study: `create_study` refuses to
@@ -78,17 +114,33 @@ limits.
   The Rust read-only `StudyReader` observer is not exposed as a Python API;
   `load_study(...)` returns the regular, potentially mutating `Study` handle.
 - **Multi-seed**: `create_study(n_seeds=..., n_test_seeds=..., aggregate=..., pairing=...)` and `Study.reevaluate`, the
-  held-out-seed re-evaluation stage that exposes overfitting.
+  held-out-seed re-evaluation stage that exposes overfitting, with its two
+  population-training siblings `Study.evaluate_checkpoints` (the latest
+  checkpoint, evaluated without training) and `Study.replay_recipes` (the
+  recipe, retrained), which the objective tells apart through
+  `Trial.evaluation` and `Trial.recipe`.
 - **Warm start**: `Study.enqueue({...})` fixes a configuration for the next
   trial, ahead of anything the sampler would have drawn.
+  `create_trial` constructs immutable terminal history; `Study.add_trial(s)`
+  validates and appends it without evaluation or consuming that queue. Use
+  atune's distribution description dicts (the shape `FrozenTrial.distributions`
+  returns), not Optuna distribution objects. Only complete, pruned, and failed
+  trials are supported. Pruned values come from the last intermediate report;
+  failed trials have no values. Destination numbers and timestamps are assigned
+  by the backend; the memory backend's default clock is deterministic.
+  `add_trials` appends in iterable order and is not an atomic batch.
+  `MaxTrialsCallback(n_trials, states=("complete",))` returns an opaque callable
+  and counts existing history
+  too; `states=None` counts all states. Callbacks require `n_jobs=1`.
 - **Open search spaces**: `Trial.suggest_open_float(...)` /
   `Trial.suggest_open_int(...)` declare a bound as a guess — with the
   `around`/`times`/`plus`/`sides`/`limit` keywords — and the range then
   *grows during the study* whenever the best trials crowd its edge, bounded,
   journaled, and recorded per trial.
-- **Optuna-familiar names**: four of Optuna's spellings are accepted for
+- **Optuna-familiar names**: five of Optuna's spellings are accepted for
   atune's, so the most common mechanical edits in a migrated script are not
-  needed — `create_study(pruner=...)` for `scheduler=`, `study_name=` for
+  needed — `create_study(pruner=...)` for `scheduler=`, `directions=` for
+  `direction=`, `study_name=` for
   `name=` (on `load_study` too), `atune.TrialPruned` **is** `atune.Pruned`, and
   `Trial.should_prune()` **is** `Trial.should_stop()`. The canonical names are
   atune's; passing both spellings of one argument raises rather than picking
@@ -96,6 +148,8 @@ limits.
   and constructor keywords use Optuna's spelling wherever the meaning is
   identical (`CmaEs(sigma0=, popsize=)`, `Median(n_min_trials=)`,
   `Nsga2(mutation_prob=)`).
+  An already-imported `optuna.TrialPruned` is recognized lazily too; atune
+  never imports Optuna itself.
 - **Optuna-familiar types**: `atune.TrialState` and `atune.StudyDirection` are
   `str` enums, so `trial.state == "complete"` and
   `trial.state == atune.TrialState.COMPLETE` are both true and either may be
@@ -103,11 +157,18 @@ limits.
 - **Analysis**: `Study.trials_dataframe()` (a dict with NumPy arrays for numeric
   and objective columns and Python lists for `state` and categorical columns),
   `Study.param_importance()` (PED-ANOVA, deterministic and closed-form),
-  `Study.lineage()`, `FrozenTrial.intermediates`, and manual
+  `Study.lineage()` (each node's parent, fork and restart flags, restart mode,
+  and fork step), `Study.recipe(trial_number)` (the trial's root-to-leaf
+  population-training schedule as an `atune.recipe` dict),
+  `Study.resource_ledger()` (each trial's trained, lineage, and age resource
+  and its stored evaluation replicates),
+  `FrozenTrial.intermediates`, and manual
   `tell(..., state="pruned"/"failed")`.
+  NumPy is optional: install `atune[dataframe]` for dataframe export. Importing
+  atune and optimizing do not import NumPy.
 
-The Rust library carries more than this — the `GpEi` and `Carbs` samplers, the
-`FreezeThaw` and `Pb2` schedulers, the Optuna journal/RDB interop, the network
+The Rust library carries more than this — the trial-level `FreezeThaw`
+scheduler, the Optuna journal/RDB interop, the network
 storage backend and the `diagnose` study doctor have no Python binding yet.
 
 Every script in the repository's `examples/python/` runs as a test, and each

@@ -24,18 +24,58 @@ class Sampler:
     `Arc<dyn Sampler>`, which is `Send + Sync`, so the handle is freely shared.
     """
 
-def CmaEs(*, sigma0: float = 0.2, popsize: int | None = None) -> Sampler:
+def Auto(search_space: dict[str, dict[str, Any]], *, n_trials: int | None = None, directions: Sequence[str] | None = None, gp_cost_budget: int | None = None) -> Sampler:
+    """Selects one sampler from explicit space, budget, and directions.
+
+    `search_space` uses atune's distribution description dicts, exactly the
+    shape `FrozenTrial.distributions` returns. Selection calls the facade's
+    static rule ladder once; it does not learn, and it switches during
+    `optimize` only under `gp_cost_budget`. Pass matching distributions and
+    directions to the study/objective.
+    The factory is seedless; determinism comes from `create_study(seed=...)`.
+
+    `gp_cost_budget` (opt-in, `None` by default) bounds GP-EI's per-ask cost
+    when the ladder picks GP-EI: it serves asks while the estimate
+    `n³ + n²·d` (n completed trials, capped at GP-EI's training cap, d the
+    dimension) fits the budget, then TPE serves every later ask. The switch
+    reads no clock and happens at most once. The Rust default calibration,
+    `DEFAULT_GP_COST_BUDGET`, is `17_301_504` (the cost at 256 trials in 8
+    dimensions). Other picks ignore it.
+    """
+
+def Carbs(*, n_startup_trials: int | None = None, n_candidates: int = 24, search_radius: float = 0.25, cost_objective: int = 1) -> Sampler:
+    """Cost-aware regional Bayesian search (`atune.samplers.Carbs`).
+
+    Requires exactly two objectives: performance and a strictly positive,
+    explicitly returned cost with minimize direction. `cost_objective` names
+    the cost index (default 1); no elapsed-clock cost is inferred. Seedless.
+    `n_startup_trials=None` keeps Rust's dimension-dependent QMC warmup floor.
+    Declare `create_study(search_space=...)` to activate regional GP search.
+    """
+
+def CmaEs(*, sigma0: float = 0.2, popsize: int | None = None, use_separable_cma: bool = False, with_margin: bool = False, active: bool = False, source_trials: Sequence[Any] | None = None) -> Sampler:
     """The in-house CMA-ES sampler (`atune.samplers.CmaEs`).
 
     The reference continuous black-box optimizer: it learns the shape of the
     landscape into a covariance matrix. `sigma0` is the initial global
     step size (in the unit hypercube); `popsize` overrides the default
     `4 + ⌊3 ln d⌋` offspring per generation when given. Seedless — its draws come
-    from the trial's derived seed.
+    from the trial's derived seed. It models only a declared space: pass
+    `create_study(search_space=...)`, or every parameter is drawn independently.
 
-    Both keywords are spelled as Optuna's `CmaEsSampler` spells them; the
-    Rust builder's own names are `with_initial_sigma`/`with_population_size`,
-    which is the one place the two languages differ on this sampler.
+    `sigma0`, `popsize`, `use_separable_cma` and `with_margin` are spelled as
+    Optuna's `CmaEsSampler` spells them; the Rust builder's own names are
+    `with_initial_sigma`/`with_population_size`/`with_separable`/`with_margin`.
+    `active=True` adds the negative-weight (active) covariance update, which
+    Optuna has no keyword for. The three modes default to False, leaving the
+    seeded trajectory unchanged; combining `with_margin` with
+    `use_separable_cma` raises, as in Optuna. `source_trials` (Optuna's keyword)
+    warm-starts the initial mean, step size and covariance from an earlier
+    study's trials, typically `other_study.trials` (WS-CMA-ES,
+    `Cmaes::with_warm_start`): only completed single-objective trials whose
+    parameter set equals this study's space are used. It raises with
+    `use_separable_cma`, as in Optuna, and when no source trial is completed
+    with one finite value; too few matching sources raise at the first sample.
     """
 
 def Dehb(min_fidelity: int, max_fidelity: int, *, eta: int = 3, mutation_factor: float = 0.5, crossover_prob: float = 0.5) -> Sampler:
@@ -46,6 +86,24 @@ def Dehb(min_fidelity: int, max_fidelity: int, *, eta: int = 3, mutation_factor:
     and `crossover_prob` are the DE knobs. Seedless — the DE population's
     randomness is derived from the study seed. Invalid fidelities/`eta` surface
     the core error.
+    """
+
+def GpEi(*, n_startup_trials: int | None = None, n_candidates: int = 512, refinement_rounds: int = 8, ard: bool = False, mixed_space: bool = False, constraints: bool = False, pending_points: bool = False, multi_objective: bool = False) -> Sampler:
+    """Gaussian-process log expected improvement (`atune.samplers.GpEi`).
+
+    `n_startup_trials` is the QMC warmup floor (at least two), as Optuna's
+    `GPSampler` keyword is. `None` keeps Rust's dimension-dependent floor.
+    `n_candidates` and `refinement_rounds` control acquisition search. Seedless;
+    randomness comes from the study seed. It is not Optuna's `GPSampler`
+    implementation. Declare `create_study(search_space=...)` to activate its
+    joint model. Five opt-in settings, each False by default so the seeded
+    trajectory is unchanged: `ard` (one lengthscale per axis, fitted under
+    Optuna's prior), `mixed_space` (a Hamming kernel for categoricals and a
+    discrete search), `constraints` (log EI plus the log probability that the
+    values recorded by `Trial.set_constraint` are feasible), `pending_points`
+    (condition on running trials at the posterior mean, the kriging believer,
+    rather than Optuna's Monte Carlo fantasies), and `multi_objective` (log
+    expected hypervolume improvement over every objective).
     """
 
 def Grid(search_space: dict[str, Sequence[Any]]) -> Sampler:
@@ -69,8 +127,8 @@ def Grid(search_space: dict[str, Sequence[Any]]) -> Sampler:
     leaves five records, four of them `complete`.
 
     `search_space` is a dict of `name -> choices`, as Optuna's
-    `GridSampler(search_space)` takes it — this is the one sampler here that needs
-    a space, because a grid cannot be enumerated before it is known. There is no
+    `GridSampler(search_space)` takes it — a grid cannot be enumerated before its
+    space is known. There is no
     `seed`: the order is fixed, not random.
 
     **Each axis is a categorical over the values given, so the objective must
@@ -98,7 +156,8 @@ def Nsga2(*, population_size: int = 50, crossover_eta: float = 20.0, mutation_et
     are the SBX / polynomial-mutation distribution indices, `swapping_prob` the
     categorical uniform-crossover swap probability, and `mutation_prob` the
     per-gene mutation probability — `None` keeps the customary `1/d`. Seedless.
-    An out-of-range population size surfaces the core error.
+    An out-of-range population size surfaces the core error. Recorded canonical
+    constraints are always used for feasibility-first survival.
 
     `population_size`, `swapping_prob` and `mutation_prob` are spelled as Optuna's
     `NSGAIISampler` spells them. `crossover_eta` and `mutation_eta` are
@@ -108,13 +167,30 @@ def Nsga2(*, population_size: int = 50, crossover_eta: float = 20.0, mutation_et
     a different name.
     """
 
-def Qmc() -> Sampler:
-    """The scrambled-Sobol quasi-random sampler (`atune.samplers.Qmc`).
+def Nsga3(*, population_size: int = 50, dividing_parameter: int = 3, reference_points: Sequence[Sequence[float]] | None = None, crossover_eta: float = 20.0, mutation_eta: float = 20.0, swapping_prob: float = 0.5, mutation_prob: float | None = None) -> Sampler:
+    """The NSGA-III many-objective sampler (`atune.samplers.Nsga3`).
+
+    NSGA-II's variation and feasibility-first ranking with Deb and Jain's
+    reference-point niching in place of crowding distance. `dividing_parameter`
+    sets the Das–Dennis lattice (Optuna's default 3); `reference_points`
+    replaces it with explicit points, one coordinate per objective. The other
+    keywords are `nsga2`'s. Seedless; an invalid size, lattice or point set
+    surfaces the core error.
+    """
+
+def Qmc(*, qmc_type: str = "sobol", scramble: bool = False, seed: int | None = None) -> Sampler:
+    """The quasi-random sampler (`atune.samplers.Qmc`).
 
     A low-discrepancy sequence that fills the space more evenly than uniform
-    `Random`. Seedless: the point index is derived from the trial number, so the
-    sequence is a pure function of the study seed (see
+    `Random`. The point index is derived from the trial number, so the sequence
+    is a pure function of the study seed (see
     [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+    `qmc_type` is `"sobol"` (the default) or `"halton"`; the default sequence is
+    unscrambled. `scramble=True` randomizes it (a linear matrix scramble plus a
+    digital shift for Sobol, digit permutations for Halton) and needs `seed`,
+    because a sampler does not see the study seed; `seed` without `scramble`
+    raises rather than being ignored. The keywords are Optuna's `QMCSampler`
+    spellings.
     """
 
 def Random(*, seed: int | None = None) -> Sampler:
@@ -128,7 +204,7 @@ def Random(*, seed: int | None = None) -> Sampler:
     with that sentence instead of being ignored.
     """
 
-def Tpe(*, seed: int | None = None, n_startup_trials: int = 10, n_ei_candidates: int = 24, gamma: float = 0.25, prior_weight: float = 1.0, constant_liar: bool = True) -> Sampler:
+def Tpe(*, seed: int | None = None, n_startup_trials: int = 10, n_ei_candidates: int = 24, gamma: float = 0.25, prior_weight: float = 1.0, constant_liar: bool = True, constraints: bool = False, multivariate: bool = False, discrete_kernels: bool = False, log_scoring: bool = False, hssp: bool = False) -> Sampler:
     """The Tree-structured Parzen Estimator sampler (`atune.samplers.Tpe`).
 
     The knobs map one-for-one onto the core `Tpe` builder; the defaults match
@@ -136,4 +212,12 @@ def Tpe(*, seed: int | None = None, n_startup_trials: int = 10, n_ei_candidates:
     seeded per trial number from the study seed, so it is single-worker
     deterministic and replayable (the history-dependent-sampler clause) and a
     per-sampler seed could only contradict that.
+    `constraints=True` opts into feasibility-first splits using the canonical
+    values recorded by `Trial.set_constraint`; default False preserves the
+    existing seeded trajectory. `multivariate`, `discrete_kernels`,
+    `log_scoring` and `hssp` are the core builder's opt-in modelling settings
+    (one joint mixture of product kernels, grid-mass and Aitchison–Aitken
+    kernels, log-space scoring, and Optuna 5's multi-objective split with
+    hypervolume subset selection); each defaults to False and leaves the seeded
+    trajectory unchanged.
     """

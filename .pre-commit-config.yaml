@@ -58,7 +58,7 @@ repos:
       - id: black
         # These outputs belong to `cargo dev generate-all`; a generic formatter
         # must not create generator drift after the repository gate passed.
-        exclude: ^crates/atune_py/python/atune/(?:__init__|samplers|schedulers)\.pyi$
+        exclude: ^crates/atune_py/python/atune/(?:__init__|samplers|schedulers|pb2)\.pyi$
 
   - repo: https://github.com/codespell-project/codespell
     rev: 6e41aba91fb32e9feb741a6258eefeb9c6e4a482 # v2.2.6
@@ -79,7 +79,7 @@ repos:
     hooks:
       - id: isort
         args: ["--profile", "black"]
-        exclude: ^crates/atune_py/python/atune/(?:__init__|samplers|schedulers)\.pyi$
+        exclude: ^crates/atune_py/python/atune/(?:__init__|samplers|schedulers|pb2)\.pyi$
 
   - repo: https://github.com/executablebooks/mdformat
     rev: 6c1288142f351100fb24babd44aedd20e1599e99 # 0.7.17

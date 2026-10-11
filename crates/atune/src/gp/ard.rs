@@ -1,0 +1,615 @@
+//! Maximum-a-posteriori hyperparameter fitting for the ARD Matérn-5/2 kernel.
+//!
+//! The opt-in ARD and mixed-space settings of [`GpEi`](super::GpEi) model the
+//! objective with [`ArdMatern52`](super::ArdMatern52): one inverse squared
+//! lengthscale `w_d = 1/ℓ_d²` per dimension (or one shared `w` when ARD is off but
+//! the categorical Hamming distance is on), a signal variance `σ_f²` and a noise
+//! variance `σ_n²`. This module fits them as Optuna's `GPSampler` does
+//! (`optuna/_gp/gp.py`, `GPRegressor._fit_kernel_params`, with the prior of
+//! `optuna/_gp/prior.py`):
+//!
+//! ```text
+//! loss(θ) = −[−Σ_i ln L_ii − ½·yᵀK⁻¹y] − log_prior
+//! log_prior = −Σ_d (0.1/w_d + 0.1·w_d) + (ln σ_f² − σ_f²) + (0.1·ln σ_n² − 30·σ_n²)
+//! ```
+//!
+//! over standardized targets, in the raw parameters
+//! `θ = [ln w_1 … ln w_D, ln σ_f², ln(σ_n² − 1e-6)]` (the noise is floored at
+//! Optuna's `DEFAULT_MINIMUM_NOISE_VAR`). The two Gamma priors are Optuna's
+//! `Gamma(2, 1)` on `σ_f²` and `Gamma(1.1, 30)` on `σ_n²` with their constants
+//! dropped; the lengthscale prior is Optuna's hand-crafted
+//! `−(0.1/w + 0.1·w)`, which peaks at `w = 1` and penalizes both extremes.
+//!
+//! # Gradient
+//!
+//! `∂(MLL)/∂θ_j = ½·tr((ααᵀ − K⁻¹)·∂K/∂θ_j)`, with
+//! `∂K_ij/∂ln w_d = σ_f²·m'(s_ij)·w_d·δ_d(x_i, x_j)` (`m'` is the closed-form
+//! Matérn derivative in the squared scaled distance `s`), `∂K/∂ln σ_f² = K_f`
+//! and `∂K/∂θ_noise = (σ_n² − 1e-6)·I`. The per-dimension differences are
+//! recomputed pair by pair, so no `n²·D` tensor is stored.
+//!
+//! # Optimizer (deterministic)
+//!
+//! Optuna starts `scipy`'s L-BFGS-B from all-ones (`w = 1`, `σ_f² = 1`,
+//! `σ_n² = 1`) and caches the previous fit as the next start. This fitter is
+//! stateless: it always starts from Optuna's all-ones point and runs an in-house
+//! L-BFGS (history 10, Armijo backtracking, Optuna's `gtol = 1e-2` on the
+//! projected gradient, `scipy`'s default `ftol`), projected onto a wide box that
+//! only guards `exp` from overflow. There is no randomness: the fit is a pure
+//! function of the data. A start the Cholesky cannot factor returns Optuna's
+//! all-ones default, exactly as Optuna falls back to its default kernel
+//! parameters.
+// Design provenance: the determinism contract — `docs/concepts/determinism.md`.
+
+use super::kernel::{axis_squared_difference, matern52_squared, matern52_squared_derivative};
+use super::linalg::Cholesky;
+
+/// The noise-variance floor, Optuna's `prior.DEFAULT_MINIMUM_NOISE_VAR`.
+pub(crate) const MINIMUM_NOISE: f64 = 1e-6;
+
+/// The largest number of L-BFGS iterations.
+const MAX_ITERS: usize = 200;
+
+/// The number of `(s, y)` curvature pairs L-BFGS keeps (`scipy`'s `maxcor`).
+const HISTORY: usize = 10;
+
+/// The projected-gradient tolerance, Optuna's `gtol = 1e-2`.
+const GTOL: f64 = 1e-2;
+
+/// The relative loss-decrease tolerance, `scipy`'s default
+/// `ftol = factr·ε = 1e7·2.22e-16`.
+const FTOL: f64 = 2.220_446_049_250_313e-9;
+
+/// The largest number of step halvings per line search.
+const MAX_BACKTRACK: usize = 40;
+
+/// The Armijo sufficient-decrease constant.
+const ARMIJO: f64 = 1e-4;
+
+/// The raw-parameter box: `exp(±30)` cannot overflow, and the prior keeps the
+/// optimum many units inside it.
+const RAW_MIN: f64 = -30.0;
+/// The upper edge of the raw-parameter box.
+const RAW_MAX: f64 = 30.0;
+
+/// The smallest `sᵀy` curvature accepted into the L-BFGS history.
+const CURVATURE_FLOOR: f64 = 1e-10;
+
+/// A fitted ARD hyperparameter set in natural units.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MapFit {
+    /// The inverse squared lengthscale of each dimension.
+    pub(crate) inverse_squared_lengthscales: Vec<f64>,
+    /// The signal variance `σ_f²`.
+    pub(crate) signal_variance: f64,
+    /// The noise variance `σ_n²` (at least [`MINIMUM_NOISE`]).
+    pub(crate) noise_variance: f64,
+}
+
+impl MapFit {
+    /// Optuna's all-ones default: `w = 1`, `σ_f² = 1`, `σ_n² = 1`.
+    pub(crate) fn default_for(dim: usize) -> Self {
+        Self {
+            inverse_squared_lengthscales: vec![1.0; dim],
+            signal_variance: 1.0,
+            noise_variance: 1.0,
+        }
+    }
+}
+
+/// The data and kernel shape one fit runs over.
+struct Problem<'a> {
+    /// The unit-space training inputs.
+    inputs: &'a [Vec<f64>],
+    /// The standardized targets.
+    targets: &'a [f64],
+    /// The categorical mask (empty means every axis continuous).
+    categorical: &'a [bool],
+    /// The input dimension.
+    dim: usize,
+    /// The number of training points.
+    n: usize,
+    /// One shared inverse squared lengthscale instead of one per dimension.
+    shared: bool,
+}
+
+/// The unpacked hyperparameters of one raw point.
+struct Params {
+    /// One inverse squared lengthscale per dimension (repeated when shared).
+    weights: Vec<f64>,
+    /// The signal variance.
+    signal: f64,
+    /// The noise variance.
+    noise: f64,
+}
+
+impl Problem<'_> {
+    /// The number of free lengthscale parameters.
+    fn n_lengthscale_params(&self) -> usize {
+        if self.shared { 1 } else { self.dim }
+    }
+
+    /// Whether dimension `d` uses the Hamming distance.
+    fn is_categorical(&self, d: usize) -> bool {
+        self.categorical.get(d).copied().unwrap_or(false)
+    }
+
+    /// Maps a raw point to natural units.
+    fn unpack(&self, raw: &[f64]) -> Params {
+        let k = self.n_lengthscale_params();
+        let weights = if self.shared {
+            vec![raw.first().copied().unwrap_or(0.0).exp(); self.dim]
+        } else {
+            (0..self.dim)
+                .map(|d| raw.get(d).copied().unwrap_or(0.0).exp())
+                .collect()
+        };
+        let signal = raw.get(k).copied().unwrap_or(0.0).exp();
+        let noise = raw.get(k + 1).copied().unwrap_or(0.0).exp() + MINIMUM_NOISE;
+        Params {
+            weights,
+            signal,
+            noise,
+        }
+    }
+
+    /// The squared scaled distance between training points `i` and `j`.
+    fn scaled_distance(&self, weights: &[f64], i: usize, j: usize) -> f64 {
+        let (Some(a), Some(b)) = (self.inputs.get(i), self.inputs.get(j)) else {
+            return 0.0;
+        };
+        a.iter()
+            .zip(b.iter())
+            .zip(weights.iter())
+            .enumerate()
+            .map(|(d, ((x, y), w))| w * axis_squared_difference(*x, *y, self.is_categorical(d)))
+            .sum()
+    }
+
+    /// The noisy covariance `K_f + σ_n²·I` (row-major) and the matrix of squared
+    /// scaled distances it was built from.
+    fn covariance(&self, params: &Params) -> (Vec<f64>, Vec<f64>) {
+        let n = self.n;
+        let mut s = vec![0.0; n.saturating_mul(n)];
+        let mut k = vec![0.0; n.saturating_mul(n)];
+        for i in 0..n {
+            for j in i..n {
+                let sij = if i == j {
+                    0.0
+                } else {
+                    self.scaled_distance(&params.weights, i, j)
+                };
+                let kij = params.signal * matern52_squared(sij);
+                for (a, b) in [(i, j), (j, i)] {
+                    if let Some(slot) = s.get_mut(a * n + b) {
+                        *slot = sij;
+                    }
+                    if let Some(slot) = k.get_mut(a * n + b) {
+                        *slot = kij;
+                    }
+                }
+            }
+            if let Some(slot) = k.get_mut(i * n + i) {
+                *slot += params.noise;
+            }
+        }
+        (k, s)
+    }
+
+    /// Optuna's log prior and its gradient in raw parameters.
+    fn log_prior(&self, params: &Params) -> (f64, Vec<f64>) {
+        let k = self.n_lengthscale_params();
+        let mut grad = vec![0.0; k + 2];
+        let mut value = 0.0;
+        for (d, &w) in params.weights.iter().enumerate() {
+            value -= 0.1f64.mul_add(w, 0.1 / w);
+            let slot = if self.shared { 0 } else { d };
+            if let Some(g) = grad.get_mut(slot) {
+                *g += 0.1f64.mul_add(-w, 0.1 / w);
+            }
+        }
+        // Gamma(2, 1) on σ_f²: (2 − 1)·ln x − x.
+        value += params.signal.ln() - params.signal;
+        if let Some(g) = grad.get_mut(k) {
+            *g = 1.0 - params.signal;
+        }
+        // Gamma(1.1, 30) on σ_n²: 0.1·ln x − 30·x, chained through the floor.
+        value += 0.1f64.mul_add(params.noise.ln(), -30.0 * params.noise);
+        if let Some(g) = grad.get_mut(k + 1) {
+            *g = (0.1 / params.noise - 30.0) * (params.noise - MINIMUM_NOISE);
+        }
+        (value, grad)
+    }
+
+    /// The loss (negative log marginal likelihood minus log prior) at `raw`, or
+    /// `None` when `K` cannot be factored.
+    fn loss(&self, raw: &[f64]) -> Option<f64> {
+        let params = self.unpack(raw);
+        let (k, _) = self.covariance(&params);
+        let chol = Cholesky::factor(&k, self.n, 0.0)?;
+        let alpha = chol.solve(self.targets);
+        let quad: f64 = self.targets.iter().zip(&alpha).map(|(y, a)| y * a).sum();
+        let mll = 0.5f64.mul_add(-quad, -0.5 * chol.log_det());
+        let (prior, _) = self.log_prior(&params);
+        let loss = -mll - prior;
+        loss.is_finite().then_some(loss)
+    }
+
+    /// The loss and its raw-parameter gradient at `raw`.
+    fn loss_and_gradient(&self, raw: &[f64]) -> Option<(f64, Vec<f64>)> {
+        let n = self.n;
+        let params = self.unpack(raw);
+        let (k, s) = self.covariance(&params);
+        let chol = Cholesky::factor(&k, n, 0.0)?;
+        let alpha = chol.solve(self.targets);
+        let kinv = chol.inverse();
+        let quad: f64 = self.targets.iter().zip(&alpha).map(|(y, a)| y * a).sum();
+        let mll = 0.5f64.mul_add(-quad, -0.5 * chol.log_det());
+        let (prior, prior_grad) = self.log_prior(&params);
+
+        let n_ls = self.n_lengthscale_params();
+        let mut grad = vec![0.0; n_ls + 2];
+        let mut per_dim = vec![0.0; self.dim];
+        let mut signal_term = 0.0;
+        let mut noise_term = 0.0;
+        for i in 0..n {
+            let ai = alpha.get(i).copied().unwrap_or(0.0);
+            let kii_inv = kinv.get(i * n + i).copied().unwrap_or(0.0);
+            // Diagonal: K_f,ii = σ_f², and δ = 0 contributes no lengthscale term.
+            let cii = ai.mul_add(ai, -kii_inv);
+            signal_term += 0.5 * cii * params.signal;
+            noise_term += 0.5 * cii;
+            for j in (i + 1)..n {
+                let aj = alpha.get(j).copied().unwrap_or(0.0);
+                let cij = ai.mul_add(aj, -kinv.get(i * n + j).copied().unwrap_or(0.0));
+                let sij = s.get(i * n + j).copied().unwrap_or(0.0);
+                // The symmetric (i, j) and (j, i) halves: ½·2 = 1.
+                signal_term += cij * params.signal * matern52_squared(sij);
+                let coefficient = cij * params.signal * matern52_squared_derivative(sij);
+                if let (Some(a), Some(b)) = (self.inputs.get(i), self.inputs.get(j)) {
+                    for (d, ((x, y), slot)) in
+                        a.iter().zip(b.iter()).zip(per_dim.iter_mut()).enumerate()
+                    {
+                        *slot +=
+                            coefficient * axis_squared_difference(*x, *y, self.is_categorical(d));
+                    }
+                }
+            }
+        }
+        for (d, (term, w)) in per_dim.iter().zip(&params.weights).enumerate() {
+            let slot = if self.shared { 0 } else { d };
+            if let Some(g) = grad.get_mut(slot) {
+                *g += term * w;
+            }
+        }
+        if let Some(g) = grad.get_mut(n_ls) {
+            *g = signal_term;
+        }
+        if let Some(g) = grad.get_mut(n_ls + 1) {
+            *g = noise_term * (params.noise - MINIMUM_NOISE);
+        }
+        // loss = −(MLL + prior), so its gradient is the negated sum.
+        for (g, p) in grad.iter_mut().zip(&prior_grad) {
+            *g = -(*g + p);
+        }
+        let loss = -mll - prior;
+        (loss.is_finite() && grad.iter().all(|g| g.is_finite())).then_some((loss, grad))
+    }
+}
+
+/// Clamps a raw point into the guard box.
+fn project(raw: &mut [f64]) {
+    for value in raw {
+        *value = value.clamp(RAW_MIN, RAW_MAX);
+    }
+}
+
+/// The `∞`-norm of the projected gradient `P(x − g) − x`.
+fn projected_gradient_norm(x: &[f64], g: &[f64]) -> f64 {
+    x.iter()
+        .zip(g)
+        .map(|(xi, gi)| ((xi - gi).clamp(RAW_MIN, RAW_MAX) - xi).abs())
+        .fold(0.0, f64::max)
+}
+
+/// The dot product over the shared prefix.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// The L-BFGS two-loop recursion: `−H·g` from the stored curvature pairs.
+fn lbfgs_direction(g: &[f64], history: &[(Vec<f64>, Vec<f64>)]) -> Vec<f64> {
+    let mut q = g.to_vec();
+    let mut alphas = Vec::with_capacity(history.len());
+    for (s, y) in history.iter().rev() {
+        let rho = 1.0 / dot(y, s);
+        let a = rho * dot(s, &q);
+        for (qi, yi) in q.iter_mut().zip(y) {
+            *qi -= a * yi;
+        }
+        alphas.push((rho, a));
+    }
+    if let Some((s, y)) = history.last() {
+        let gamma = dot(s, y) / dot(y, y);
+        for qi in &mut q {
+            *qi *= gamma;
+        }
+    }
+    for ((s, y), (rho, a)) in history.iter().zip(alphas.iter().rev()) {
+        let b = rho * dot(y, &q);
+        for (qi, si) in q.iter_mut().zip(s) {
+            *qi += (a - b) * si;
+        }
+    }
+    q.iter().map(|v| -v).collect()
+}
+
+/// Minimizes the loss from `x0` with projected L-BFGS; `None` when the start
+/// itself cannot be evaluated.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "x, f, g, s, y are the standard L-BFGS iterate names"
+)]
+fn minimize(problem: &Problem<'_>, x0: Vec<f64>) -> Option<Vec<f64>> {
+    let mut x = x0;
+    project(&mut x);
+    let (mut f, mut g) = problem.loss_and_gradient(&x)?;
+    let mut history: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(HISTORY);
+    for _ in 0..MAX_ITERS {
+        let gnorm = projected_gradient_norm(&x, &g);
+        if gnorm < GTOL {
+            break;
+        }
+        let mut direction = lbfgs_direction(&g, &history);
+        let slope = dot(&g, &direction);
+        if slope.is_nan() || slope >= 0.0 {
+            // Not a descent direction (stale curvature): restart from −g.
+            history.clear();
+            direction = g.iter().map(|v| -v).collect();
+        }
+        // The first step of a fresh history is scaled like scipy's, so a large
+        // gradient does not throw the iterate across the box.
+        let mut step = if history.is_empty() {
+            (1.0 / gnorm).min(1.0)
+        } else {
+            1.0
+        };
+        let mut accepted: Option<(Vec<f64>, f64)> = None;
+        for _ in 0..MAX_BACKTRACK {
+            let mut candidate: Vec<f64> = x
+                .iter()
+                .zip(&direction)
+                .map(|(xi, di)| step.mul_add(*di, *xi))
+                .collect();
+            project(&mut candidate);
+            let moved: Vec<f64> = candidate.iter().zip(&x).map(|(c, xi)| c - xi).collect();
+            if let Some(fc) = problem.loss(&candidate)
+                && fc <= ARMIJO.mul_add(dot(&g, &moved), f)
+            {
+                accepted = Some((candidate, fc));
+                break;
+            }
+            step *= 0.5;
+        }
+        let Some((candidate, _)) = accepted else {
+            break;
+        };
+        let Some((fc, gc)) = problem.loss_and_gradient(&candidate) else {
+            break;
+        };
+        let s: Vec<f64> = candidate.iter().zip(&x).map(|(c, xi)| c - xi).collect();
+        let y: Vec<f64> = gc.iter().zip(&g).map(|(a, b)| a - b).collect();
+        if dot(&s, &y) > CURVATURE_FLOOR {
+            if history.len() == HISTORY {
+                history.remove(0);
+            }
+            history.push((s, y));
+        }
+        let relative = (f - fc) / f.abs().max(fc.abs()).max(1.0);
+        x = candidate;
+        f = fc;
+        g = gc;
+        if relative <= FTOL {
+            break;
+        }
+    }
+    Some(x)
+}
+
+/// Fits the ARD kernel's hyperparameters by MAP over standardized `targets`.
+///
+/// `shared` ties every dimension to one inverse squared lengthscale (the
+/// mixed-space kernel without ARD). Deterministic in its inputs; on a start the
+/// Cholesky cannot factor it returns [`MapFit::default_for`].
+pub(crate) fn fit_map(
+    inputs: &[Vec<f64>],
+    targets: &[f64],
+    categorical: &[bool],
+    shared: bool,
+) -> MapFit {
+    let dim = inputs.first().map_or(0, Vec::len);
+    let n = targets.len();
+    if n == 0 || inputs.len() != n || dim == 0 {
+        return MapFit::default_for(dim);
+    }
+    let problem = Problem {
+        inputs,
+        targets,
+        categorical,
+        dim,
+        n,
+        shared,
+    };
+    let n_ls = problem.n_lengthscale_params();
+    // Optuna's all-ones start; the noise raw value is ln(1 − 0.99·floor) so the
+    // effective start noise is 1 + 0.01·floor, exactly as `_fit_kernel_params`.
+    let mut x0 = vec![0.0; n_ls + 2];
+    if let Some(slot) = x0.get_mut(n_ls + 1) {
+        *slot = 0.99f64.mul_add(-MINIMUM_NOISE, 1.0).ln();
+    }
+    let Some(raw) = minimize(&problem, x0) else {
+        return MapFit::default_for(dim);
+    };
+    let params = problem.unpack(&raw);
+    MapFit {
+        inverse_squared_lengthscales: params.weights,
+        signal_variance: params.signal,
+        noise_variance: params.noise,
+    }
+}
+
+/// The MAP loss and its raw gradient at natural-unit hyperparameters — the
+/// finite-difference test's entry point.
+#[cfg(test)]
+pub(crate) fn loss_and_gradient_at(
+    inputs: &[Vec<f64>],
+    targets: &[f64],
+    categorical: &[bool],
+    raw: &[f64],
+) -> Option<(f64, Vec<f64>)> {
+    let problem = Problem {
+        inputs,
+        targets,
+        categorical,
+        dim: inputs.first().map_or(0, Vec::len),
+        n: targets.len(),
+        shared: false,
+    };
+    problem.loss_and_gradient(raw)
+}
+
+/// The MAP loss alone at a raw point (finite-difference oracle).
+#[cfg(test)]
+pub(crate) fn loss_at(
+    inputs: &[Vec<f64>],
+    targets: &[f64],
+    categorical: &[bool],
+    raw: &[f64],
+) -> Option<f64> {
+    let problem = Problem {
+        inputs,
+        targets,
+        categorical,
+        dim: inputs.first().map_or(0, Vec::len),
+        n: targets.len(),
+        shared: false,
+    };
+    problem.loss(raw)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    reason = "tests may compare exact constants and unwrap"
+)]
+mod tests {
+    use super::{MapFit, fit_map, loss_and_gradient_at, loss_at};
+
+    /// A seeded 2-D design: the first axis drives a fast oscillation, the second
+    /// is irrelevant.
+    fn anisotropic_dataset() -> (Vec<Vec<f64>>, Vec<f64>) {
+        let mut inputs = Vec::new();
+        let mut targets = Vec::new();
+        // A deterministic low-discrepancy (golden-ratio) design.
+        let phi1 = 0.754_877_666_246_692_7_f64;
+        let phi2 = 0.569_840_290_998_053_2_f64;
+        for i in 0..40u32 {
+            let t = f64::from(i);
+            let x0 = (0.5 + t * phi1).fract();
+            let x1 = (0.5 + t * phi2).fract();
+            inputs.push(vec![x0, x1]);
+            targets.push((2.0 * std::f64::consts::TAU * x0).sin());
+        }
+        // Standardize as the GP does.
+        let mean = targets.iter().sum::<f64>() / 40.0;
+        let std = (targets.iter().map(|t| (t - mean) * (t - mean)).sum::<f64>() / 40.0).sqrt();
+        let targets = targets.iter().map(|t| (t - mean) / std).collect();
+        (inputs, targets)
+    }
+
+    /// The analytic gradient agrees with a central finite difference of the loss
+    /// on every raw parameter, including a categorical axis.
+    #[test]
+    fn gradient_matches_finite_difference() {
+        let inputs = vec![
+            vec![0.1, 0.25, 0.3],
+            vec![0.7, 0.75, 0.9],
+            vec![0.4, 0.25, 0.5],
+            vec![0.95, 0.75, 0.05],
+            vec![0.55, 0.25, 0.65],
+        ];
+        let targets = vec![0.8, -1.1, 0.4, -0.6, 0.5];
+        let categorical = vec![false, true, false];
+        let raw = [0.3, -0.4, 1.1, 0.2, -2.0];
+        let (_, grad) = loss_and_gradient_at(&inputs, &targets, &categorical, &raw).unwrap();
+        let h = 1e-6;
+        for k in 0..raw.len() {
+            let mut up = raw;
+            let mut down = raw;
+            up[k] += h;
+            down[k] -= h;
+            let numeric = (loss_at(&inputs, &targets, &categorical, &up).unwrap()
+                - loss_at(&inputs, &targets, &categorical, &down).unwrap())
+                / (2.0 * h);
+            assert!(
+                (grad[k] - numeric).abs() <= 1e-6 * (1.0 + numeric.abs()),
+                "raw[{k}]: analytic {} vs numeric {numeric}",
+                grad[k]
+            );
+        }
+    }
+
+    /// THE ARD NUMERICAL CHECK: on a surface that oscillates along `x0` and is
+    /// flat along `x1`, the fit recovers a short lengthscale on `x0` and a long
+    /// one on `x1`, and lowers the loss below Optuna's all-ones start.
+    #[test]
+    fn ard_recovers_a_short_and_a_long_lengthscale() {
+        let (inputs, targets) = anisotropic_dataset();
+        let fit = fit_map(&inputs, &targets, &[], false);
+        let ls: Vec<f64> = fit
+            .inverse_squared_lengthscales
+            .iter()
+            .map(|w| 1.0 / w.sqrt())
+            .collect();
+        assert!(ls[0] < 0.5, "relevant axis should be short: {ls:?}");
+        assert!(
+            ls[1] > 4.0 * ls[0],
+            "irrelevant axis should be much longer: {ls:?}"
+        );
+        let start = [0.0, 0.0, 0.0, 0.99f64.mul_add(-1e-6, 1.0).ln()];
+        let fitted = [
+            fit.inverse_squared_lengthscales[0].ln(),
+            fit.inverse_squared_lengthscales[1].ln(),
+            fit.signal_variance.ln(),
+            (fit.noise_variance - 1e-6).ln(),
+        ];
+        let l0 = loss_at(&inputs, &targets, &[], &start).unwrap();
+        let l1 = loss_at(&inputs, &targets, &[], &fitted).unwrap();
+        assert!(l1 < l0, "fit must lower the loss: {l1} vs start {l0}");
+        assert!(fit.noise_variance >= 1e-6);
+    }
+
+    /// The fit is a pure function of the data (bit-identical on a repeat), and
+    /// the shared mode ties every lengthscale.
+    #[test]
+    fn fit_is_deterministic_and_shared_mode_ties_lengthscales() {
+        let (inputs, targets) = anisotropic_dataset();
+        let a = fit_map(&inputs, &targets, &[], false);
+        let b = fit_map(&inputs, &targets, &[], false);
+        assert_eq!(a, b);
+        let shared = fit_map(&inputs, &targets, &[], true);
+        assert_eq!(
+            shared.inverse_squared_lengthscales[0].to_bits(),
+            shared.inverse_squared_lengthscales[1].to_bits()
+        );
+    }
+
+    /// Degenerate input returns Optuna's all-ones default rather than panicking.
+    #[test]
+    fn degenerate_input_returns_the_default() {
+        assert_eq!(fit_map(&[], &[], &[], false), MapFit::default_for(0));
+        let fit = fit_map(&[vec![0.5, 0.5]], &[0.0, 1.0], &[], false);
+        assert_eq!(fit, MapFit::default_for(2));
+    }
+}

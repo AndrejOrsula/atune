@@ -4,6 +4,7 @@
 //! `run` (the headline one-shot tuner), the scripted `ask`/`tell` handshake, the
 //! `best`/`trials` porcelain, `export` (the Optuna-journal writer — the
 //! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal reader),
+//! `recipe` (a trial's root-to-leaf population-training schedule as JSON),
 //! the viewers `top` (a live terminal view) and `report` (a self-contained
 //! static HTML report), `importance` (PED-ANOVA parameter ranking), `doctor`
 //! (budget diagnostics), and `serve` (expose a study over TCP so remote workers
@@ -39,6 +40,8 @@ pub enum Command {
     Export(ExportArgs),
     /// Import an Optuna journal file into an atune storage.
     Import(ImportArgs),
+    /// Export one trial's population-training recipe as JSON.
+    Recipe(RecipeArgs),
     /// Watch a study live in the terminal (a read-only viewer, no server).
     Top(TopArgs),
     /// Write a study as a self-contained static HTML report.
@@ -269,6 +272,36 @@ pub struct ExportArgs {
     /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub optuna_rdb: Option<PathBuf>,
+}
+
+/// `atune recipe` — export one trial's population-training recipe.
+///
+/// The recipe is the trial's root-to-leaf schedule: one segment per ancestor,
+/// each with its parameters, its step range, and the fork or restart event that
+/// started it (`atune.recipe` schema, version 1). It is written as pretty JSON.
+#[derive(Debug, clap::Args)]
+pub struct RecipeArgs {
+    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
+    /// `atune://host:port` remote observer endpoint to read.
+    ///
+    /// Remote observer traffic is plaintext TCP: atune provides no
+    /// authentication and no TLS. Use loopback, or a private VPN with host
+    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
+    /// is required. A private LAN alone is not an identity boundary.
+    #[arg(long, value_name = "PATH")]
+    pub study: PathBuf,
+
+    /// The leaf trial's number.
+    #[arg(long, value_name = "N")]
+    pub trial: u64,
+
+    /// Write the recipe to this path instead of standard output (`-` is
+    /// standard output).
+    ///
+    /// The recipe carries trial parameters. Require restrictive file
+    /// permissions when they are sensitive.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
 }
 
 /// `atune import` — read an Optuna journal file into an atune storage.

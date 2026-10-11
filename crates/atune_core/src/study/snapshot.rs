@@ -1,19 +1,27 @@
 //! Canonical, hydrated study observations.
 
+use super::estimate::{ESTIMATE_BLOB_KIND, ESTIMATE_STATE, TrialEstimates};
+use super::ledger::{ResourceLedger, build_ledger};
+use super::lineage::{
+    ForkOrigin, LINEAGE_BLOB_KIND, LINEAGE_STATE, LineageEntry, Recipe, build_recipe,
+    fork_lineage_with,
+};
 use super::space_policy::{self, SPACE_POLICY_SCOPE_PREFIX};
-use super::{StudyConfig, StudyView};
+use super::{ResourceUnit, StudyConfig, StudyView};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::pareto::constraint::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, TrialConstraints};
 use crate::pareto::{Point, quality_cmp};
 use crate::seed_protocol::{FAN_BLOB_KIND, FAN_STATE, ReplicateFan};
 use crate::space::{Open, SpacePolicy};
+use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{
     OutboxRecord, Scope, SnapshotConsistency, SnapshotRequest, Storage, StorageSnapshot,
 };
 use crate::telemetry::{Metric, OperationId, Outcome, record};
 use crate::trial::FrozenTrial;
 use core::cmp::Ordering;
+use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One immutable, presentation-neutral study observation.
@@ -37,6 +45,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct StudySnapshot {
     view: StudyView,
     fans: BTreeMap<TrialId, ReplicateFan>,
+    origins: BTreeMap<TrialId, ForkOrigin>,
+    estimates: BTreeMap<TrialId, TrialEstimates>,
+    unit: ResourceUnit,
     policies: SpacePolicy,
     pending_finalizations: Vec<OutboxRecord>,
     consistency: SnapshotConsistency,
@@ -117,6 +128,10 @@ impl StudySnapshot {
             constraint_values.insert(trial.id, values);
         }
 
+        let origins = decode_per_trial::<ForkOrigin>(&states, LINEAGE_STATE, study, &trials)?;
+        let estimates =
+            decode_per_trial::<TrialEstimates>(&states, ESTIMATE_STATE, study, &trials)?;
+
         let mut fans = BTreeMap::new();
         for mut trial in trials {
             if let Some(values) = constraint_values.remove(&trial.id) {
@@ -180,6 +195,9 @@ impl StudySnapshot {
         Ok(Self {
             view,
             fans,
+            origins,
+            estimates,
+            unit: config.resource_unit().clone(),
             policies,
             pending_finalizations,
             consistency,
@@ -244,6 +262,53 @@ impl StudySnapshot {
     /// Every hydrated fan, in trial-id order.
     pub fn fans(&self) -> impl Iterator<Item = (TrialId, &ReplicateFan)> {
         self.fans.iter().map(|(trial, fan)| (*trial, fan))
+    }
+
+    /// One trial's `atune.lineage` record, if it is a fork or restart child
+    /// that recorded one.
+    #[must_use]
+    pub fn fork_origin(&self, trial: TrialId) -> Option<&ForkOrigin> {
+        self.origins.get(&trial)
+    }
+
+    /// The study's fork genealogy with every trial's `atune.lineage` record
+    /// applied, in trial-number order — the tree
+    /// [`Study::lineage`](crate::study::Study::lineage) returns.
+    #[must_use]
+    pub fn lineage(&self) -> Vec<LineageEntry> {
+        fork_lineage_with(&self.view, &self.origins)
+    }
+
+    /// The [`Recipe`] that produced `leaf`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Study::recipe`](crate::study::Study::recipe).
+    pub fn recipe(&self, leaf: TrialId) -> Result<Recipe> {
+        build_recipe(&self.view, &self.origins, leaf)
+    }
+
+    /// One trial's `atune.estimate` record: the final-stage estimates
+    /// [`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints)
+    /// and [`Study::replay_recipes`](crate::study::Study::replay_recipes)
+    /// stored, if either ran for it.
+    #[must_use]
+    pub fn estimate(&self, trial: TrialId) -> Option<&TrialEstimates> {
+        self.estimates.get(&trial)
+    }
+
+    /// The study's [`ResourceLedger`] — the rows
+    /// [`Study::resource_ledger`](crate::study::Study::resource_ledger)
+    /// returns.
+    #[must_use]
+    pub fn resource_ledger(&self) -> ResourceLedger {
+        build_ledger(
+            &self.view,
+            &self.unit,
+            &self.origins,
+            &self.fans,
+            &self.estimates,
+        )
     }
 
     /// One persisted open-space policy, if recorded.
@@ -352,9 +417,27 @@ fn snapshot_request(study: StudyId, policy_names: &BTreeSet<String>) -> Snapshot
         )
         .with_trial_state_kind(CONSTRAINT_BLOB_KIND)
         .with_trial_state_kind(FAN_BLOB_KIND)
+        .with_trial_state_kind(LINEAGE_BLOB_KIND)
+        .with_trial_state_kind(ESTIMATE_BLOB_KIND)
         .with_trial_scopes()
         .with_named_prefix(SPACE_POLICY_SCOPE_PREFIX)
         .with_outbox()
+}
+
+/// Decodes one per-trial resource for every trial that stored it.
+fn decode_per_trial<T: DeserializeOwned>(
+    states: &BTreeMap<Scope, crate::storage::StateBlob>,
+    spec: TrialStateSpec,
+    study: StudyId,
+    trials: &[FrozenTrial],
+) -> Result<BTreeMap<TrialId, T>> {
+    let mut decoded = BTreeMap::new();
+    for trial in trials {
+        if let Some(blob) = states.get(&spec.scope(study, trial.id)) {
+            decoded.insert(trial.id, spec.decode::<T>(blob)?);
+        }
+    }
+    Ok(decoded)
 }
 
 fn decode_fan(

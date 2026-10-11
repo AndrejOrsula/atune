@@ -46,7 +46,7 @@ zero), never suppress a whole library, and never subtract aggregate leak totals.
 
 **Embedded Rust tests under AddressSanitizer** (Linux x86_64; pinned
 `nightly-2026-07-26` with `rust-src`; a CPython with its development library and
-the declared NumPy). This instruments Rust only, not CPython or NumPy, so it is
+NumPy for the dataframe tests). This instruments Rust only, not CPython or NumPy, so it is
 complementary evidence, not whole-process proof; keep `extension-module` off:
 
 ```sh

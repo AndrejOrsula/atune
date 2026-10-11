@@ -117,8 +117,11 @@ def test_freshness_rejects_a_stale_lock(
 
     def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
         assert "--upgrade" in command
+        constraints = command[command.index("--constraint") + 1]
+        assert constraints == "docs/requirements-constraints.txt"
         custom = command[command.index("--custom-compile-command") + 1]
         assert "--upgrade" in custom
+        assert "--constraint docs/requirements-constraints.txt" in custom
         Path(command[-1]).write_text(committed, encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 

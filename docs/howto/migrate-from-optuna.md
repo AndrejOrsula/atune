@@ -3,13 +3,10 @@
 **Goal: run the Optuna code you already have, and know the six places where it
 means something else.**
 
-Start with the reassuring part, because it is the true one: **pruning propagates by
-exception in both frameworks, and the idiom transfers unchanged.**
-{{ api("atune.Trial.report") }} raises `atune.Pruned` itself, `atune.TrialPruned` **is**
-that same class object under Optuna's name, and a sentinel you raise yourself is
-recorded as a *pruned* trial rather than a failed one. So
-`if trial.should_prune(): raise atune.TrialPruned()` — Optuna's exact line — works
-here, as does an objective that only reports and lets the exception fly.
+`Trial.report(value, step)` takes Optuna's argument order, but **raises
+`atune.Pruned` itself** when the scheduler stops a trial. Optuna's `report`
+never raises `TrialPruned`. Let atune's exception propagate; a subsequent
+`should_prune` check is unnecessary. The alias remains useful independently.
 
 {{ code_block("migrate", section="pruning", languages=["python"]) }}
 
@@ -22,10 +19,9 @@ binding without a red gate. It is the **source-level** half of migration; the
 storage-level half — moving a study you already have — is
 [Optuna interop](optuna-interop.md).
 
-## Four names accepted as they stand
+## Familiar names and the raising report
 
-The four mechanical edits a migrated script most often needs are not needed. Each
-Optuna spelling is the *same* argument, method or class object, not a second one,
+These Optuna spellings name the same argument, method or class object,
 and atune's name is the canonical one the reference and the error messages use.
 Passing both spellings of one argument raises rather than one of them silently
 winning.
@@ -34,7 +30,9 @@ winning.
 |---|---|---|
 | `create_study(pruner=…)` | {{ api("atune.create_study") }}`(scheduler=…)` | A scheduler is the superset: it can pause and fork as well as stop |
 | `create_study(study_name=…)` | `create_study(name=…)` | Accepted by {{ api("atune.load_study") }} too |
-| `optuna.TrialPruned` | {{ api("atune.Pruned") }} | `atune.TrialPruned is atune.Pruned` — one object, so `except` either catches both |
+| `optuna.TrialPruned` | {{ api("atune.Pruned") }} | `atune.TrialPruned is atune.Pruned`; an already-imported Optuna class is also recognized ([optional example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py)) |
+| `create_study(directions=[…])` | `create_study(direction=[…])` | Same meaning; passing both raises ([surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py)) |
+| `trial.report(value, step)` | {{ api("atune.Trial.report") }} | atune raises `Pruned` itself; Optuna only records ([pruning example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py)) |
 | `trial.should_prune()` | {{ api("atune.Trial.should_stop") }} | Identical, including answering `True` for a *paused* trial |
 
 ## Six traps
@@ -42,8 +40,8 @@ winning.
 ### `report` takes Optuna's order; Rust takes `(step, value)`
 
 `Trial.report(value, step)` is Optuna's order, unchanged, so a migrated
-objective needs no edit here at all. The difference that remains is *between
-languages*: Rust's `TrialCtx::report` takes `(step, value)`, because that is
+objective keeps its argument order. atune also raises on a stop, as the first
+table states. Rust's `TrialCtx::report` takes `(step, value)`, because that is
 what its own callers already write. Both forms appear side by side below.
 
 The trap is a call ported from Rust. In Python, `(step, value)` with a float
@@ -135,10 +133,15 @@ The samplers live in `atune.samplers` and the pruning/scheduling policies in
 | `GridSampler` | `Grid` | `HyperbandPruner` | `Hyperband` |
 | `CmaEsSampler` | `CmaEs` | `PatientPruner` | `Patient` |
 | `NSGAIISampler` | `Nsga2` | `WilcoxonPruner` | `Wilcoxon` |
+| `NSGAIIISampler` | `Nsga3` | — | — |
+| `GPSampler` | `GpEi` (own GP implementation) | — | — |
 
 Where a **keyword** means exactly what Optuna's means it is spelled Optuna's way —
 `sigma0`, `popsize`, `mutation_prob`, `population_size`, `n_startup_trials`,
-`n_warmup_steps`, `n_min_trials`, `n_ei_candidates`. Three places keep atune's
+`n_warmup_steps`, `n_min_trials`, `n_ei_candidates`, `Tpe(multivariate=)`,
+`CmaEs(use_separable_cma=, with_margin=, source_trials=)`, `Qmc(qmc_type=, scramble=, seed=)`
+and `Nsga3(dividing_parameter=)`; those settings are off by default here, and a
+scrambled `Qmc` needs its own `seed`. Three places keep atune's
 spelling or defaults on purpose, because the quantity is *not* the same one:
 
 - `Wilcoxon(min_pairs=)` counts paired observations, not Optuna's
@@ -160,24 +163,38 @@ spelling or defaults on purpose, because the quantity is *not* the same one:
 Optuna's is — two reads of one trial compare equal, hash alike, and work as a
 `dict` key — and it has a short `repr`. Two differences:
 `study.param_importance()` is a **method** where Optuna's is the free function
-`optuna.importance.get_param_importances(study)`; `enqueue(params)` is Optuna's
-`enqueue_trial`.
+`optuna.importance.get_param_importances(study)`, and it uses the original
+PED-ANOVA unless you pass `conditional=True` (Optuna 5's default evaluator);
+`enqueue(params)` is Optuna's `enqueue_trial`.
 
 {{ code_block("migrate", section="read", languages=["python"]) }}
+
+## Constraints, history, and trial-count stopping
+
+| Optuna | atune | Executable example |
+|---|---|---|
+| `trial.set_constraint(key, value)` / `constraints` | Same names; finite float-castable values, duplicate keys warn; all declarations share one key set. `FrozenTrial.constraints` stays a canonical list, ordered numeric keys first then lexical names | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| Constraint-aware TPE / NSGA-II | `Tpe(constraints=True)`; `Nsga2` uses recorded constraints with a fixed `create_study(search_space=…)` | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| `create_trial`, `study.add_trial(s)` | Terminal immutable history; atune distribution dicts, new destination numbers/timestamps. Pruned values derive from the last intermediate; failed values are absent. `add_trials` is sequential, not atomic | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| `MaxTrialsCallback(n_trials, states=…)` | Same count semantics, including existing history; `states=None` counts all, default counts complete. Callbacks require `n_jobs=1` | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| GP sampler; automatic selection; cost-aware search | `GpEi`, `Auto(search_space, n_trials=…, directions=…)`, `Carbs`. Declare `create_study(search_space=…)` for GP-EI, CMA-ES and population models; Auto carries its explicit space and selects once, and its opt-in `gp_cost_budget=` hands GP-EI's asks to TPE once a deterministic per-ask cost estimate exceeds it. Carbs requires performance and an explicitly returned positive minimize cost | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| Optional analysis dependencies | NumPy loads only for `trials_dataframe`; install `atune[dataframe]`. Optuna loads only when your code imports it | [optional example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+
+{{ code_block("migrate", section="surface", languages=["python"]) }}
+{{ code_block("migrate", section="optional", languages=["python"]) }}
 
 ## What atune does not have
 
 | Optuna | Here instead |
 |---|---|
-| `GPSampler` | A Gaussian-process sampler (`GpEi`) exists in Rust (facade, behind the `gp` feature) but is **not exposed to Python**; from Python, `Tpe` is the model-based answer |
-| `BruteForceSampler`, `NSGAIIISampler`, `PartialFixedSampler` | Nothing equivalent. The seven Python samplers, and the two Rust-only ones, are in the [catalogue](../reference/catalog.md#samplers) |
+| `BruteForceSampler`, `PartialFixedSampler` | Nothing equivalent. The Python samplers and Rust-only schedulers are in the [catalogue](../reference/catalog.md#samplers) |
 | `ThresholdPruner`, a *named* `NopPruner` | Nothing equivalent; omitting `scheduler=` is the no-op |
 | `optuna.visualization` | [`atune report`](../reference/cli.md#atune-report), [`atune top`](../reference/cli.md#atune-top) and the GUI — from outside Python, over the study file |
 | `optuna.integration` | Nothing. A callback and `atune.Trial`'s own accessors are the seam |
 | `optuna.logging.set_verbosity` | Nothing. The library emits `tracing` events; the binaries choose what to print |
 | RDB-server storage (`postgresql://`, `mysql://`) | A journal or SQLite file, moved with [`atune export`](optuna-interop.md); or [`atune serve`](../reference/cli.md#atune-serve) for many machines |
 | `delete_study`, `copy_study`, `get_all_study_names`, `get_all_study_summaries` | Nothing to enumerate: one spec, one study. Delete the file |
-| Constructing or mutating a `FrozenTrial` | Read-only, and there is no constructor: a snapshot comes out of `study.trials` or `study.best_trial` and nothing else makes one |
+| Mutating a `FrozenTrial` | Read-only; construct terminal history with `create_trial` instead ([surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py)) |
 | `suggest_uniform`, `suggest_loguniform`, `suggest_discrete_uniform` | Deliberately not carried over: `suggest_float(log=True)` and `suggest_float(step=…)` |
 
 ## What you gain by moving

@@ -1,9 +1,14 @@
 use super::{
-    Assignment, BTreeMap, Error, FinalReport, FrozenTrial, Objective, Outcome, ReevalEntry,
-    ReplicateResult, Result, SpaceSchema, Study, StudyView, TEST_SEED_PREALLOC_CAP, TrialCtx,
-    TrialRuntime, WriteScope, evaluate, overfit_gap,
+    Assignment, BTreeMap, Error, FinalReport, FinalizedStateRequest, FrozenTrial, Objective,
+    Outcome, ReevalEntry, ReplicateResult, Result, SpaceSchema, Study, StudySnapshot, StudyView,
+    TEST_SEED_PREALLOC_CAP, TrialCtx, TrialId, TrialRuntime, WriteScope, evaluate, overfit_gap,
 };
 use crate::pareto::{Point, quality_cmp, worst_constraints};
+use crate::space::Distribution;
+use crate::study::Recipe;
+use crate::study::estimate::{
+    ESTIMATE_STATE, EstimateRecord, EstimateSource, Evaluation, TrialEstimates,
+};
 use crate::telemetry::OperationId;
 
 impl Study {
@@ -75,6 +80,113 @@ impl Study {
     ///
     /// As [`reevaluate`](Study::reevaluate).
     pub fn reevaluate_with(&self, objective: &dyn Objective, top_k: usize) -> Result<FinalReport> {
+        self.final_stage(objective, top_k, None)
+    }
+
+    /// The checkpoint estimand: evaluate each of the `top_k` tune-ranked
+    /// trials' **latest checkpoint** under the held-out test seeds, without
+    /// training.
+    ///
+    /// The candidates, test seeds, eligibility gate, ranking, and report are
+    /// exactly [`reevaluate`](Study::reevaluate)'s. Each replicate's context
+    /// reports [`Evaluation::Checkpoint`] from
+    /// [`TrialCtx::evaluation`], carries the trial's latest checkpoint as
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint) and its step as
+    /// [`parent_step`](TrialCtx::parent_step), and `suggest` returns the
+    /// trial's recorded configuration; a [`Subprocess`](crate::exec) child
+    /// sees `ATUNE_EVALUATE=checkpoint` and `ATUNE_CHECKPOINT`. The objective
+    /// loads that checkpoint and evaluates it; it must not train. A trial that
+    /// recorded no checkpoint is an ineligible entry (`test_value` NaN) and the
+    /// objective does not run for it.
+    ///
+    /// The replicates are stored in the trial's `atune.estimate` record
+    /// ([`StudySnapshot::estimate`]) beside the checkpoint they evaluated; the
+    /// trial's values and its fan's test replicates are untouched. A stored
+    /// set is reused under the same conditions as
+    /// [`reevaluate`](Study::reevaluate)'s, and only when it evaluated the
+    /// same checkpoint step and reference; otherwise it is rerun and this
+    /// estimand's record replaced.
+    ///
+    /// # Errors
+    ///
+    /// As [`reevaluate`](Study::reevaluate).
+    pub fn evaluate_checkpoints<F>(&self, objective: F, top_k: usize) -> Result<FinalReport>
+    where
+        F: Fn(&mut TrialCtx<'_>) -> Result<Outcome> + Send + Sync,
+    {
+        self.evaluate_checkpoints_with(&objective, top_k)
+    }
+
+    /// [`evaluate_checkpoints`](Study::evaluate_checkpoints) for an
+    /// [`Objective`] that is not a closure.
+    ///
+    /// # Errors
+    ///
+    /// As [`reevaluate`](Study::reevaluate).
+    pub fn evaluate_checkpoints_with(
+        &self,
+        objective: &dyn Objective,
+        top_k: usize,
+    ) -> Result<FinalReport> {
+        self.final_stage(objective, top_k, Some(Evaluation::Checkpoint))
+    }
+
+    /// The recipe estimand: train each of the `top_k` tune-ranked trials
+    /// afresh **following its recipe** under the held-out test seeds.
+    ///
+    /// The candidates, test seeds, eligibility gate, ranking, and report are
+    /// exactly [`reevaluate`](Study::reevaluate)'s. Each replicate's context
+    /// reports [`Evaluation::Recipe`] from [`TrialCtx::evaluation`] and the
+    /// trial's [`Recipe`] from [`TrialCtx::recipe`]; `suggest` returns the
+    /// recipe's first-segment configuration, the one training starts with,
+    /// and there is no parent checkpoint. The objective trains from scratch
+    /// and switches configuration at each segment boundary
+    /// ([`Recipe::params_at`]). A [`Subprocess`](crate::exec) child sees
+    /// `ATUNE_EVALUATE=recipe` and the recipe as compact JSON in
+    /// `ATUNE_RECIPE`. The result is reported as measured; it is not assumed
+    /// to equal the checkpoint's.
+    ///
+    /// The replicates are stored in the trial's `atune.estimate` record
+    /// beside the recipe's exact JSON; a stored set is reused only for the
+    /// same recipe bytes and otherwise rerun, as for
+    /// [`evaluate_checkpoints`](Study::evaluate_checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// As [`reevaluate`](Study::reevaluate), plus the
+    /// [`recipe`](Study::recipe) error ([`Error::Lineage`] or
+    /// [`Error::NotFound`]) of any candidate, which fails the whole call before
+    /// any objective runs.
+    pub fn replay_recipes<F>(&self, objective: F, top_k: usize) -> Result<FinalReport>
+    where
+        F: Fn(&mut TrialCtx<'_>) -> Result<Outcome> + Send + Sync,
+    {
+        self.replay_recipes_with(&objective, top_k)
+    }
+
+    /// [`replay_recipes`](Study::replay_recipes) for an [`Objective`] that is
+    /// not a closure.
+    ///
+    /// # Errors
+    ///
+    /// As [`replay_recipes`](Study::replay_recipes).
+    pub fn replay_recipes_with(
+        &self,
+        objective: &dyn Objective,
+        top_k: usize,
+    ) -> Result<FinalReport> {
+        self.final_stage(objective, top_k, Some(Evaluation::Recipe))
+    }
+
+    /// The shared final stage: rank the top `top_k` trials by the canonical
+    /// tune ranking, estimate each under the test seeds — configuration
+    /// re-evaluation for `None`, otherwise the given estimand — and report.
+    fn final_stage(
+        &self,
+        objective: &dyn Objective,
+        top_k: usize,
+        evaluation: Option<Evaluation>,
+    ) -> Result<FinalReport> {
         let [direction] = *self.config.directions() else {
             return Err(Error::Conflict(
                 "the test-seed re-evaluation stage ranks a single objective; a multi-objective \
@@ -113,21 +225,23 @@ impl Study {
         ranked.sort_by(|a, b| canonical_order(a, b, direction));
         ranked.truncate(top_k);
 
+        // Resolve every candidate's replay before any objective runs, so a
+        // recipe error fails the call without spending evaluations.
+        let plans = ranked
+            .iter()
+            .map(|trial| self.replay_plan(&snapshot, trial, evaluation))
+            .collect::<Result<Vec<_>>>()?;
+
         let mut entries = Vec::with_capacity(ranked.len());
         // Each entry's test-stage constraints: the componentwise worst over
         // its test replicates, exactly as a tune fan aggregates its own.
         let mut test_constraints = Vec::with_capacity(ranked.len());
-        for trial in &ranked {
+        for (trial, plan) in ranked.iter().zip(plans) {
             let tune_value = trial
                 .single_objective_value()
                 .unwrap_or(direction.worst_value());
-            let stored = snapshot.trial_fan(trial.id);
-            let reused =
-                stored.and_then(|fan| self.reusable_test_set(trial, &fan.test, test_seeds));
-            let fresh = reused.is_none();
-            let replicates = reused.unwrap_or_else(|| {
-                self.eval_test_replicates(objective, view, trial, test_seeds, OperationId::NONE)
-            });
+            let (replicates, store) =
+                self.candidate_replicates(objective, &snapshot, trial, plan, test_seeds);
             // Eligibility is a prerequisite for aggregation. A robust
             // aggregate may trim a bad replicate, but it must never turn a
             // failed, non-finite, or wrong-arity held-out run into evidence of
@@ -155,12 +269,9 @@ impl Study {
                     .collect::<Vec<_>>(),
             ));
 
-            // Merge fresh test replicates into the trial's fan (preserving
-            // tune); a reused set is already stored exactly.
-            if fresh {
-                let mut fan = stored.cloned().unwrap_or_default();
-                fan.test = replicates;
-                self.store_finalized_fan(trial.id, &fan, operation)?;
+            // Store fresh replicates; a reused set is already stored exactly.
+            if let Some(source) = store {
+                self.store_replicates(&snapshot, trial.id, source, replicates, operation)?;
             }
 
             entries.push(ReevalEntry {
@@ -172,34 +283,145 @@ impl Study {
             });
         }
 
-        // The study best is test-seed-ranked by the canonical quality order:
-        // feasibility on the test constraints first, then test value. The
-        // tune-ranked position breaks remaining ties, so the earlier tune
-        // candidate keeps an exact tie.
-        let directions = [direction];
-        let best = entries
-            .iter()
-            .zip(&test_constraints)
-            .enumerate()
-            .filter(|(_, (entry, _))| !entry.test_value.is_nan())
-            .min_by(
-                |(a_rank, (a, a_constraints)), (b_rank, (b, b_constraints))| {
-                    quality_cmp(
-                        Point::new(core::slice::from_ref(&a.test_value), a_constraints),
-                        *a_rank as u64,
-                        Point::new(core::slice::from_ref(&b.test_value), b_constraints),
-                        *b_rank as u64,
-                        &directions,
-                    )
-                },
-            )
-            .map(|(_, (entry, _))| entry.number);
-
+        let best = test_best(&entries, &test_constraints, direction);
         Ok(FinalReport {
             direction,
             best,
             entries,
         })
+    }
+
+    /// One candidate's test replicates: a stored set when it can be reused,
+    /// otherwise a fresh run, which is returned with where it must be stored.
+    /// A candidate without a plan (no checkpoint to evaluate) is an ineligible
+    /// entry: nothing runs and nothing is stored.
+    fn candidate_replicates(
+        &self,
+        objective: &dyn Objective,
+        snapshot: &StudySnapshot,
+        trial: &FrozenTrial,
+        plan: Option<ReplayPlan>,
+        test_seeds: u32,
+    ) -> (Vec<ReplicateResult>, Option<Source>) {
+        let Some(plan) = plan else {
+            return (Vec::new(), None);
+        };
+        let reused = stored_set(snapshot, trial.id, &plan.source)
+            .and_then(|stored| self.reusable_test_set(trial, stored, test_seeds));
+        if let Some(replicates) = reused {
+            return (replicates, None);
+        }
+        let replicates = self.eval_test_replicates(
+            objective,
+            snapshot.view(),
+            trial,
+            &plan,
+            test_seeds,
+            OperationId::NONE,
+        );
+        (replicates, Some(plan.source))
+    }
+
+    /// Stores fresh replicates where `source` says: merged into the trial's
+    /// fan as its test set (preserving tune), or as this estimand's
+    /// `atune.estimate` record, leaving the other estimand's record alone.
+    fn store_replicates(
+        &self,
+        snapshot: &StudySnapshot,
+        trial: TrialId,
+        source: Source,
+        replicates: Vec<ReplicateResult>,
+        operation: OperationId,
+    ) -> Result<()> {
+        match source {
+            Source::Configuration => {
+                let mut fan = snapshot.trial_fan(trial).cloned().unwrap_or_default();
+                fan.test = replicates;
+                self.store_finalized_fan(trial, &fan, operation)
+            }
+            Source::Estimate(evaluation, source) => {
+                // Re-read the record rather than trusting the call's
+                // snapshot: the other estimand may have finished for this
+                // trial while this one's objectives ran.
+                let mut estimates = ESTIMATE_STATE
+                    .read::<TrialEstimates>(self.storage.as_ref(), self.id, trial)?
+                    .unwrap_or_default();
+                estimates.set(evaluation, EstimateRecord::new(source, replicates));
+                self.store_finalized_estimates(trial, &estimates, operation)
+            }
+        }
+    }
+
+    /// How `trial` is replayed for `evaluation`, or `None` when the
+    /// checkpoint estimand has no checkpoint to evaluate.
+    fn replay_plan(
+        &self,
+        snapshot: &StudySnapshot,
+        trial: &FrozenTrial,
+        evaluation: Option<Evaluation>,
+    ) -> Result<Option<ReplayPlan>> {
+        let configuration = || ReplayPlan {
+            fixed: trial.params.clone(),
+            recorded: trial.distributions.clone(),
+            parent: None,
+            recipe: None,
+            source: Source::Configuration,
+        };
+        let Some(evaluation) = evaluation else {
+            return Ok(Some(configuration()));
+        };
+        match evaluation {
+            Evaluation::Checkpoint => {
+                let (latest, _) = self.checkpoint_origin(trial.id)?;
+                Ok(latest.map(|(step, reference)| ReplayPlan {
+                    parent: Some((step, reference.clone())),
+                    source: Source::Estimate(
+                        evaluation,
+                        EstimateSource::Checkpoint { step, reference },
+                    ),
+                    ..configuration()
+                }))
+            }
+            Evaluation::Recipe => {
+                let recipe = snapshot.recipe(trial.id)?;
+                let json = recipe.to_compact_json()?;
+                // Training starts with the first segment's configuration,
+                // under the distributions that trial recorded it with.
+                let first = recipe.segments.first();
+                let start = first.and_then(|segment| {
+                    snapshot
+                        .view()
+                        .get(crate::id::TrialNumber::new(segment.trial))
+                });
+                Ok(Some(ReplayPlan {
+                    fixed: first
+                        .map_or_else(|| trial.params.clone(), |segment| segment.params.clone()),
+                    recorded: start.map_or_else(
+                        || trial.distributions.clone(),
+                        |start| start.distributions.clone(),
+                    ),
+                    parent: None,
+                    recipe: Some(recipe),
+                    source: Source::Estimate(evaluation, EstimateSource::Recipe { json }),
+                }))
+            }
+        }
+    }
+
+    /// Replaces a terminal trial's `atune.estimate` record through the
+    /// finalized-state lifecycle write, like a fan's test replicates.
+    fn store_finalized_estimates(
+        &self,
+        trial: TrialId,
+        estimates: &TrialEstimates,
+        operation: OperationId,
+    ) -> Result<()> {
+        let (scope, blob) =
+            ESTIMATE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, estimates)?;
+        self.lifecycle()?.put_finalized_state_with_operation(
+            FinalizedStateRequest::new(trial, scope, blob),
+            operation,
+        )
     }
 
     /// The stored test set for `trial`, if it can stand in for a rerun: one
@@ -229,20 +451,22 @@ impl Study {
         complete.then(|| stored.to_vec())
     }
 
-    /// Runs the objective under `trial`'s fixed configuration for each test
-    /// seed, without touching the (finished, immutable) trial.
+    /// Runs the objective as `plan` describes for each test seed, without
+    /// touching the (finished, immutable) trial.
     fn eval_test_replicates(
         &self,
         objective: &dyn Objective,
         view: &StudyView,
         trial: &FrozenTrial,
+        plan: &ReplayPlan,
         test_seeds: u32,
         operation: OperationId,
     ) -> Vec<ReplicateResult> {
         let expected = self.config.directions().len();
         let meta = trial.meta(self.config.seed());
+        let (parent_step, parent_checkpoint) = plan.parent.clone().unzip();
         // One read-only context, replayed under each test seed: `fixed` is the
-        // trial's recorded configuration, so `suggest` returns it without ever
+        // configuration to replay, so `suggest` returns it without ever
         // writing to the immutable trial.
         let mut ctx = TrialCtx::new(
             meta,
@@ -259,23 +483,28 @@ impl Study {
                 view: view.clone(),
                 space: SpaceSchema::empty(),
                 relative: Assignment::new(),
-                fixed: trial.params.clone(),
+                fixed: plan.fixed.clone(),
                 resolved: Assignment::new(),
                 policy_memo: BTreeMap::new(),
-                // The trial's own per-trial audit trail: the distribution each
-                // recorded value was actually drawn under. Prefilled so
+                // The per-trial audit trail: the distribution each replayed
+                // value was actually drawn under. Prefilled so
                 // `TrialCtx::distribution` can answer during the replay — a
                 // categorical's label is unrenderable without its choices, and
                 // the record is the one honest source (nothing is invented; a
                 // 4/4-green live suite went red on exactly this gap when the
                 // oniro executors migrated to `suggest_declared`).
-                recorded: trial.distributions.clone(),
+                recorded: plan.recorded.clone(),
                 attempt: 0,
                 pruned: false,
                 paused: false,
                 forks: Vec::new(),
-                parent_checkpoint: None,
-                parent_step: None,
+                // Every test replicate of the checkpoint estimand starts from
+                // the trial-level latest checkpoint, so none is replicate-keyed.
+                parent_checkpoint,
+                parent_step,
+                restart: None,
+                evaluation: plan.source.evaluation(),
+                recipe: plan.recipe.clone(),
                 replicate_parents: BTreeMap::new(),
                 fan: None,
                 // The trial being replayed is finished, so nothing this context
@@ -296,7 +525,7 @@ impl Study {
             // A failed test replicate has no objective vector to preserve, so
             // record the existing NaN sentinel. Successful outcomes retain
             // their exact vector, including wrong arity and non-finite values;
-            // reevaluate_with applies the fail-closed eligibility gate before
+            // final_stage applies the fail-closed eligibility gate before
             // any robust aggregate can inspect them.
             let values = match result {
                 Ok(outcome) => outcome.into_values(),
@@ -314,6 +543,87 @@ impl Study {
         }
         replicates
     }
+}
+
+/// Where one candidate's final-stage replicates are stored.
+enum Source {
+    /// The fan's test replicates ([`Study::reevaluate`]).
+    Configuration,
+    /// One estimand's `atune.estimate` record, against the checkpoint or recipe
+    /// it evaluated.
+    Estimate(Evaluation, EstimateSource),
+}
+
+impl Source {
+    /// The estimand the replay context reports.
+    const fn evaluation(&self) -> Option<Evaluation> {
+        match self {
+            Self::Configuration => None,
+            Self::Estimate(evaluation, _) => Some(*evaluation),
+        }
+    }
+}
+
+/// How one candidate is replayed under the test seeds.
+struct ReplayPlan {
+    /// The configuration `suggest` returns.
+    fixed: Assignment,
+    /// The distributions that configuration was recorded under.
+    recorded: BTreeMap<String, Distribution>,
+    /// The checkpoint every replicate starts from, as `(step, reference)`.
+    parent: Option<(u64, String)>,
+    /// The recipe the replay follows.
+    recipe: Option<Recipe>,
+    /// Where the replicates are stored, and against what.
+    source: Source,
+}
+
+/// The replicates stored for `source`'s estimand against that same source, if
+/// any: the fan's test set, or the estimand's record when it evaluated the
+/// same checkpoint or recipe.
+fn stored_set<'s>(
+    snapshot: &'s StudySnapshot,
+    trial: TrialId,
+    source: &Source,
+) -> Option<&'s [ReplicateResult]> {
+    match source {
+        Source::Configuration => snapshot.trial_fan(trial).map(|fan| fan.test.as_slice()),
+        Source::Estimate(evaluation, source) => snapshot
+            .estimate(trial)
+            .and_then(|estimates| estimates.get(*evaluation))
+            .filter(|record| record.source == *source)
+            .map(|record| record.replicates.as_slice()),
+    }
+}
+
+/// The test-seed-ranked best of `entries`.
+///
+/// The canonical quality order: feasibility on the test constraints first,
+/// then test value. The tune-ranked position breaks remaining ties, so the
+/// earlier tune candidate keeps an exact tie.
+fn test_best(
+    entries: &[ReevalEntry],
+    test_constraints: &[Vec<f64>],
+    direction: crate::study::Direction,
+) -> Option<crate::id::TrialNumber> {
+    let directions = [direction];
+    entries
+        .iter()
+        .zip(test_constraints)
+        .enumerate()
+        .filter(|(_, (entry, _))| !entry.test_value.is_nan())
+        .min_by(
+            |(a_rank, (a, a_constraints)), (b_rank, (b, b_constraints))| {
+                quality_cmp(
+                    Point::new(core::slice::from_ref(&a.test_value), a_constraints),
+                    *a_rank as u64,
+                    Point::new(core::slice::from_ref(&b.test_value), b_constraints),
+                    *b_rank as u64,
+                    &directions,
+                )
+            },
+        )
+        .map(|(_, (entry, _))| entry.number)
 }
 
 /// Best-first ordering for the single-objective re-evaluation population.

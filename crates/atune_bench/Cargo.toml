@@ -13,6 +13,18 @@ categories.workspace = true
 # The sampler-quality oracle and kurobako adapter are host-only.
 publish = false
 
+[features]
+# The normal host test gate exercises the real storage arm. Sampler-only users
+# can still disable defaults to keep system/SQLite out of their feature graph.
+default = ["overhead"]
+overhead = ["atune/system", "atune/sqlite", "dep:tempfile"]
+
+[[bin]]
+name = "atune-overhead"
+path = "src/bin/atune_overhead.rs"
+required-features = ["overhead"]
+doc = false
+
 # The kurobako solver adapter: a program that speaks kurobako's newline-delimited
 # JSON solver protocol on stdin/stdout, so `kurobako ... solver command
 # atune-solver ...` can drive atune as a solver.
@@ -35,12 +47,12 @@ path = "src/bin/atune_bench.rs"
 doc = false
 
 [dependencies]
-# The workspace entry is `default-features = false`, so this pulls `atune_core`
-# WITHOUT the `system` feature: the harness lives entirely at the sampler seam
+# Without `overhead`, the workspace's `default-features = false` entry keeps
+# `atune_core` WITHOUT `system`: the harness lives entirely at the sampler seam
 # (samplers, `StudyView`, the transform layer) and needs no OS facilities, and
 # the solver adapter's only OS surface is std stdin/stdout, which is always
-# available. Keeping `system` off is a standing guard that the benchmark path
-# never quietly grows a clock/thread/fs dependency.
+# available. The explicit `overhead` feature above enables OS facilities for
+# the separate storage arm; without it this dependency remains system-free.
 atune_core = { workspace = true }
 # The CMA-ES benchmark oracle uses the facade's optional `cmaes` feature.
 
@@ -52,8 +64,7 @@ atune_core = { workspace = true }
 # live in `tests/pb2_oracle.rs`. `carbs` adds the cost-aware CARBS sampler,
 # whose EI/log-cost/baseline-GP goldens and the beats-cost-blind ablation live
 # in `tests/carbs_oracle.rs`. The workspace entry is `default-features = false`,
-# so this pulls the facade WITHOUT `system` and the benchmark path still grows
-# no clock/thread/fs dependency of its own.
+# so only the explicit `overhead` feature adds system/SQLite to these oracles.
 # `diagnose` powers the open-range benchmark (`tests/open_range.rs`): the
 # manual diagnose → widen → warm-start loop is driven through the real
 # `Diagnosis::compute` and the paste-ready `Try:` line, exactly as a user
@@ -73,6 +84,8 @@ rand = { workspace = true }
 rand_chacha = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Owned storage directories, explicitly closed before reporting results.
+tempfile = { version = "3.27.0", optional = true }
 
 [lints]
 workspace = true

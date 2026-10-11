@@ -25,7 +25,7 @@ hand-written and is never touched.
 
 <!-- Begin auto-generated errors -->
 
-`atune_core::Error` — re-exported as `atune::Error` — has 18 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
+`atune_core::Error` — re-exported as `atune::Error` — has 19 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
 
 ### `Error::TrialPruned`
 
@@ -149,6 +149,19 @@ The requested study, trial or state blob does not exist.
 **Message:** `storage: {0}`
 
 A storage backend failed for a backend-specific reason.
+
+### `Error::Lineage`
+
+**Message:** `trial {trial}: {reason}`
+
+A trial's fork provenance is missing or inconsistent, so its lineage cannot be exported as a recipe (`Study::recipe`).
+
+Raised when a trial on the path names a parent the study does not contain, or is a fork without its `atune.lineage` record. Nothing is inferred from reports in its place.
+
+**Fields**
+
+- `trial` — The per-study number of the trial whose provenance is incomplete.
+- `reason` — What is missing.
 
 ### `Error::Sampler`
 

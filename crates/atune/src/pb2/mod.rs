@@ -72,6 +72,18 @@
 //! history-dependent scheduler: **single-worker + fixed seed → reproducible
 //! bit-for-bit**; **parallel → replayable, not pre-determined**.
 //!
+//! # Opt-in model fixes
+//!
+//! Six settings, all off by default so default seeded output is unchanged,
+//! carry the in-run controller's model fixes to trial-level populations:
+//! [`with_estimated_noise`](Pb2::with_estimated_noise),
+//! [`with_round_time`](Pb2::with_round_time),
+//! [`with_segments`](Pb2::with_segments),
+//! [`with_start_fitness`](Pb2::with_start_fitness),
+//! [`with_sibling_diversity`](Pb2::with_sibling_diversity) and
+//! [`with_trust_region`](Pb2::with_trust_region). Each method documents what
+//! it changes.
+//!
 //! ```
 //! use atune::scheduler::Pb2;
 //!
@@ -83,17 +95,19 @@
 
 pub mod gp;
 pub mod inrun;
+pub mod ipbt;
 pub mod kernel;
 
 pub use gp::TvGp;
 pub use inrun::{Exploit, Explore, InRunPopulation, InRunPopulationBuilder, LineageEntry};
+pub use ipbt::{Action, Best, Ipbt, IpbtBuilder, Round};
 pub use kernel::{MAX_EPSILON, TvKernel, temporal_factor};
 
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
 use atune_core::scheduler::{
-    Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode, Scheduler,
-    SchedulerState, TieBreak, population_view,
+    Decision, FanReportMode, PopulationDecision, PopulationReport, PopulationReportMode,
+    RestartMode, Scheduler, SchedulerState, TieBreak, population_view,
 };
 use atune_core::seed::{Stream, rng_from_seed, seed_for};
 use atune_core::space::{Assignment, Distribution, ParamValue};
@@ -152,6 +166,14 @@ const INITIAL_REFINE_STEP: f64 = 0.2;
 /// underperformer whose disadvantage is within `FIRE_MARGIN · σ_fitness` of the
 /// field is **not** exploited (its deficit is within the noise).
 const FIRE_MARGIN: f64 = 1.0;
+
+/// The most segment observations [`Pb2::with_segments`] keeps: the newest, by
+/// report step (the in-run controller's default observation cap).
+pub const MAX_SEGMENT_OBSERVATIONS: usize = 256;
+
+/// How many ranked candidates [`Pb2::with_sibling_diversity`] tries before it
+/// accepts a duplicate configuration.
+const DUPLICATE_RETRIES: usize = 16;
 
 /// A resource step as an `f64` (a step is tiny, exact in `f64`).
 #[expect(
@@ -224,6 +246,21 @@ struct Observation {
     theta: Vec<f64>,
     /// The oriented per-unit-time improvement the child earned over its parent.
     y: f64,
+    /// The oriented fitness the improvement started from (read only by
+    /// [`Pb2::with_start_fitness`]).
+    start: f64,
+}
+
+/// A configuration already present at this boundary, or proposed earlier in
+/// the same batch ([`Pb2::with_sibling_diversity`]).
+#[derive(Debug, Clone)]
+struct Taken {
+    /// Unit-space coordinates over the tuned axes.
+    theta: Vec<f64>,
+    /// The scalar values over the tuned axes, as a fork mutation would carry.
+    params: Assignment,
+    /// The oriented fitness the configuration starts its next interval from.
+    start: Option<f64>,
 }
 
 /// PB2: population-based training with a **time-varying GP-UCB** explore
@@ -235,6 +272,10 @@ struct Observation {
 /// maximizing a GP-UCB acquisition over a bespoke [`TvGp`], not by a
 /// random multiplicative perturbation. See the [module documentation](self).
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent opt-in switch of a published builder, not a state machine"
+)]
 pub struct Pb2 {
     /// The interval, in the study's [`ResourceUnit`](atune_core::study::ResourceUnit),
     /// at which the population is ranked.
@@ -265,6 +306,20 @@ pub struct Pb2 {
     horizon: Option<u64>,
     /// How a reporter ranks against members with exactly its value.
     ties: TieBreak,
+    /// The restart an exploit emits instead of a fork, if configured.
+    restart: Option<RestartMode>,
+    /// Fit the GP's observation noise (off = fixed `1e-6`).
+    estimated_noise: bool,
+    /// GP time in decision intervals (off = span-normalized steps).
+    round_time: bool,
+    /// Per-interval segment observations, roots included.
+    segments: bool,
+    /// Start fitness as a GP input (needs `segments`).
+    start_fitness: bool,
+    /// Pending boundary configurations and duplicate rejection.
+    sibling_diversity: bool,
+    /// The unit-space half-width proposals stay within around the parent.
+    trust_region: Option<f64>,
 }
 
 impl Pb2 {
@@ -297,6 +352,13 @@ impl Pb2 {
             variance_aware: false,
             horizon: None,
             ties: TieBreak::Strict,
+            restart: None,
+            estimated_noise: false,
+            round_time: false,
+            segments: false,
+            start_fitness: false,
+            sibling_diversity: false,
+            trust_region: None,
         })
     }
 
@@ -447,6 +509,150 @@ impl Pb2 {
         self.ties
     }
 
+    /// Makes every exploit a [`Restart`](Decision::Restart) in `mode` instead
+    /// of a [`Fork`](Decision::Fork) (default: fork; see
+    /// [`Pbt::with_restart`](atune_core::scheduler::Pbt::with_restart)). The
+    /// donor and the GP-UCB mutation are chosen exactly as for a fork. An
+    /// invalid mode is rejected when a report uses the scheduler.
+    #[must_use]
+    pub const fn with_restart(mut self, mode: RestartMode) -> Self {
+        self.restart = Some(mode);
+        self
+    }
+
+    /// The restart an exploit emits, or `None` for a fork (see
+    /// [`with_restart`](Pb2::with_restart)).
+    #[must_use]
+    pub const fn restart(&self) -> Option<RestartMode> {
+        self.restart
+    }
+
+    /// Fits the improvement GP's observation noise from a grid by marginal
+    /// likelihood instead of the fixed `1e-6` jitter (default: off). Rewards are
+    /// noisy, and a near-noiseless GP chases that noise; the fit costs a
+    /// six-times larger hyperparameter grid.
+    #[must_use]
+    pub const fn with_estimated_noise(mut self, on: bool) -> Self {
+        self.estimated_noise = on;
+        self
+    }
+
+    /// `true` if the GP's noise is fitted (see
+    /// [`with_estimated_noise`](Pb2::with_estimated_noise)).
+    #[must_use]
+    pub const fn estimated_noise(&self) -> bool {
+        self.estimated_noise
+    }
+
+    /// Measures GP time in decision intervals, `step / interval`, and predicts
+    /// the coming interval, instead of rescaling report steps to the observed
+    /// span (default: off). Under the rescaling the temporal factor
+    /// `(1 − ε)^(|Δt|/2)` never falls below about `0.71` however old a row is;
+    /// counted in intervals it discounts each one, so early data can be
+    /// forgotten.
+    #[must_use]
+    pub const fn with_round_time(mut self, on: bool) -> Self {
+        self.round_time = on;
+        self
+    }
+
+    /// `true` if GP time counts intervals (see
+    /// [`with_round_time`](Pb2::with_round_time)).
+    #[must_use]
+    pub const fn round_time(&self) -> bool {
+        self.round_time
+    }
+
+    /// Reads one improvement observation per interval of every population
+    /// trial — consecutive reports at interval multiples, roots included —
+    /// instead of one per forked child against its parent's latest report
+    /// (default: off). A child's first segment starts at its parent's report
+    /// one interval before the child's first boundary report: schedulers do
+    /// not see the fork step, so this is approximate when the copied
+    /// checkpoint is older, and it is skipped under a shrink-and-perturb
+    /// [restart](Pb2::with_restart), whose starting state was never measured.
+    /// The newest [`MAX_SEGMENT_OBSERVATIONS`] rows are kept.
+    #[must_use]
+    pub const fn with_segments(mut self, on: bool) -> Self {
+        self.segments = on;
+        self
+    }
+
+    /// `true` if observations are per-interval segments (see
+    /// [`with_segments`](Pb2::with_segments)).
+    #[must_use]
+    pub const fn segments(&self) -> bool {
+        self.segments
+    }
+
+    /// Adds the fitness each segment started from as a GP input, scaled to
+    /// `[0, 1]` over the observed starts and the donor's, and predicts at the
+    /// donor's current fitness (default: off). Improvement depends on where a
+    /// run starts, so without it a good configuration that started low looks
+    /// like a bad one. Requires [`with_segments`](Pb2::with_segments); a report
+    /// rejects the combination without it.
+    #[must_use]
+    pub const fn with_start_fitness(mut self, on: bool) -> Self {
+        self.start_fitness = on;
+        self
+    }
+
+    /// `true` if start fitness is a GP input (see
+    /// [`with_start_fitness`](Pb2::with_start_fitness)).
+    #[must_use]
+    pub const fn start_fitness(&self) -> bool {
+        self.start_fitness
+    }
+
+    /// Treats the parent's and every other member's configuration at this
+    /// boundary as pending points of the variance model, and rejects a
+    /// rounded proposal that duplicates one of them in favour of the next
+    /// ranked candidate (default: off). Through
+    /// [`on_population_report`](Scheduler::on_population_report) the proposals
+    /// made earlier in the same batch count as well; through
+    /// [`on_report`](Scheduler::on_report) the boundary's other exploits are
+    /// not visible yet, so siblings of one boundary can still coincide.
+    #[must_use]
+    pub const fn with_sibling_diversity(mut self, on: bool) -> Self {
+        self.sibling_diversity = on;
+        self
+    }
+
+    /// `true` if boundary configurations repel proposals (see
+    /// [`with_sibling_diversity`](Pb2::with_sibling_diversity)).
+    #[must_use]
+    pub const fn sibling_diversity(&self) -> bool {
+        self.sibling_diversity
+    }
+
+    /// Confines the explore step to the unit-space box of half-width `radius`
+    /// around the parent's configuration (default: the whole space). The
+    /// in-run controller's default is `0.2`. A radius outside `(0, 1]` is
+    /// rejected when a report uses the scheduler.
+    #[must_use]
+    pub const fn with_trust_region(mut self, radius: f64) -> Self {
+        self.trust_region = Some(radius);
+        self
+    }
+
+    /// The trust-region half-width, or `None` for the whole space (see
+    /// [`with_trust_region`](Pb2::with_trust_region)).
+    #[must_use]
+    pub const fn trust_region(&self) -> Option<f64> {
+        self.trust_region
+    }
+
+    /// `true` if any setting is on, which routes the explore step through
+    /// [`explore_with_fixes`](Pb2::explore_with_fixes).
+    const fn uses_fixes(&self) -> bool {
+        self.estimated_noise
+            || self.round_time
+            || self.segments
+            || self.start_fitness
+            || self.sibling_diversity
+            || self.trust_region.is_some()
+    }
+
     /// The interval, in the study's resource unit, at which PB2 decides.
     #[must_use]
     pub const fn interval(&self) -> u64 {
@@ -514,11 +720,26 @@ impl Pb2 {
                 self.top_fraction
             )));
         }
+        if let Some(mode) = &self.restart {
+            mode.validate()?;
+        }
         if let Some(beta) = self.beta
             && (!beta.is_finite() || beta < 0.0)
         {
             return Err(Error::InvalidSpace(format!(
                 "PB2 beta must be finite and non-negative, got {beta}"
+            )));
+        }
+        if self.start_fitness && !self.segments {
+            return Err(Error::InvalidSpace(
+                "PB2 start fitness needs segment observations: enable with_segments(true)".into(),
+            ));
+        }
+        if let Some(radius) = self.trust_region
+            && !(radius.is_finite() && radius > 0.0 && radius <= 1.0)
+        {
+            return Err(Error::InvalidSpace(format!(
+                "PB2 trust region must be finite and in (0, 1], got {radius}"
             )));
         }
         if self.candidates == 0 || self.candidates > MAX_CANDIDATES {
@@ -533,7 +754,18 @@ impl Pb2 {
     /// The exploit-and-explore decision for `value` reported at `step` by
     /// `reporter`. Split out of [`on_report`](Scheduler::on_report) so it is
     /// testable without the loop.
-    fn decide(&self, view: &StudyView, reporter: &TrialMeta, step: u64, value: f64) -> Decision {
+    ///
+    /// `earlier` holds the proposals made earlier in the same population batch;
+    /// it is read and extended only under
+    /// [`with_sibling_diversity`](Pb2::with_sibling_diversity).
+    fn decide(
+        &self,
+        view: &StudyView,
+        reporter: &TrialMeta,
+        step: u64,
+        value: f64,
+        earlier: &mut Vec<Taken>,
+    ) -> Decision {
         let [direction] = view.directions() else {
             return Decision::Continue;
         };
@@ -621,10 +853,21 @@ impl Pb2 {
         let mut rng = rng_from_seed(seed_for(reporter.sampler_seed, step, Stream::Scheduler));
         let parent = top[rng.random_range(0..top.len())];
 
-        let mutation = self.explore(view, parent, step, direction, &mut rng);
-        Decision::Fork {
-            parent: parent.id,
-            mutation,
+        let mutation = if self.uses_fixes() {
+            self.explore_with_fixes(view, parent, step, direction, &members, earlier, &mut rng)
+        } else {
+            self.explore(view, parent, step, direction, &mut rng)
+        };
+        match self.restart {
+            Some(mode) => Decision::Restart {
+                parent: parent.id,
+                mutation,
+                mode,
+            },
+            None => Decision::Fork {
+                parent: parent.id,
+                mutation,
+            },
         }
     }
 
@@ -722,6 +965,258 @@ impl Pb2 {
         ))
     }
 
+    /// The explore step under any setting: candidates ranked by GP-UCB
+    /// (or seeded perturbations while the GP is cold or off), inside the trust
+    /// region, the first whose rounded configuration is new when sibling
+    /// diversity is on.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the explore step reads the view, parent, boundary, direction, the boundary's members, the batch's earlier proposals and the seeded rng"
+    )]
+    fn explore_with_fixes(
+        &self,
+        view: &StudyView,
+        parent: &FrozenTrial,
+        step: u64,
+        direction: Direction,
+        members: &[(&FrozenTrial, f64)],
+        earlier: &mut Vec<Taken>,
+        rng: &mut ChaCha8Rng,
+    ) -> Assignment {
+        let axes = tunable_axes(parent, &self.frozen);
+        if axes.is_empty() {
+            return Assignment::new();
+        }
+        let parent_theta = theta_of(parent, &axes).unwrap_or_else(|| vec![0.5; axes.len()]);
+        let radius = self.trust_region.unwrap_or(1.0);
+        let bounds: Vec<(f64, f64)> = parent_theta
+            .iter()
+            .map(|&u| ((u - radius).max(0.0), (u + radius).min(1.0)))
+            .collect();
+        let donor_start = members
+            .iter()
+            .find(|(trial, _)| trial.id == parent.id)
+            .map(|(_, v)| oriented(*v, direction))
+            .filter(|v| v.is_finite());
+        let taken: Vec<Taken> = if self.sibling_diversity {
+            members
+                .iter()
+                .filter_map(|(trial, v)| {
+                    let theta = theta_of(trial, &axes)?;
+                    Some(Taken {
+                        params: assemble_mutation(&axes, &theta),
+                        theta,
+                        start: Some(oriented(*v, direction)).filter(|s| s.is_finite()),
+                    })
+                })
+                .chain(earlier.iter().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut ranked = if self.gp_exploit {
+            self.gp_ranked(
+                view,
+                parent,
+                step,
+                direction,
+                &axes,
+                &parent_theta,
+                &bounds,
+                donor_start,
+                &taken,
+                rng,
+            )
+        } else {
+            None
+        }
+        .unwrap_or_default();
+        if ranked.is_empty() {
+            let tries = if self.sibling_diversity {
+                DUPLICATE_RETRIES
+            } else {
+                1
+            };
+            ranked = (0..tries)
+                .map(|_| perturb_within(&parent_theta, &bounds, rng))
+                .collect();
+        }
+
+        // Without sibling diversity the best-ranked candidate wins outright;
+        // with it, the first whose rounded configuration is new, else the best.
+        let mut first: Option<Assignment> = None;
+        let mut fresh: Option<Assignment> = None;
+        for theta in ranked.into_iter().take(DUPLICATE_RETRIES) {
+            let mutation = assemble_mutation(&axes, &theta);
+            if !self.sibling_diversity || !taken.iter().any(|t| t.params == mutation) {
+                fresh = Some(mutation);
+                break;
+            }
+            first.get_or_insert(mutation);
+        }
+        let mutation = fresh
+            .or(first)
+            .unwrap_or_else(|| assemble_mutation(&axes, &parent_theta));
+        if self.sibling_diversity {
+            earlier.push(Taken {
+                theta: snapped_theta(&axes, &mutation, &parent_theta),
+                params: mutation.clone(),
+                start: donor_start,
+            });
+        }
+        mutation
+    }
+
+    /// Candidate `θ`s ordered by GP-UCB, best first (the refined maximizer,
+    /// then the parent's `θ` and the seeded candidates by acquisition), or
+    /// `None` while the GP cannot be fitted.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the ranked acquisition needs the view, parent, boundary, direction, axes, the parent's θ, the trust-region bounds, the donor's start fitness, the pending configurations and the seeded rng"
+    )]
+    fn gp_ranked(
+        &self,
+        view: &StudyView,
+        parent: &FrozenTrial,
+        step: u64,
+        direction: Direction,
+        axes: &[(String, Distribution)],
+        parent_theta: &[f64],
+        bounds: &[(f64, f64)],
+        donor_start: Option<f64>,
+        taken: &[Taken],
+        rng: &mut ChaCha8Rng,
+    ) -> Option<Vec<Vec<f64>>> {
+        let observations = if self.segments {
+            collect_segments(
+                view,
+                axes,
+                self.obj,
+                direction,
+                self.interval,
+                matches!(self.restart, Some(RestartMode::ShrinkPerturb { .. })),
+            )
+        } else {
+            collect_observations(view, axes, self.obj, direction)
+        };
+        if observations.len() < MIN_OBSERVATIONS {
+            return None;
+        }
+
+        let interval = step_as_f64(self.interval);
+        let (t_min, t_max) = observations
+            .iter()
+            .map(|o| o.time)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                (lo.min(t), hi.max(t))
+            });
+        let span = t_max - t_min;
+        let time = |t: f64| {
+            if self.round_time {
+                t / interval
+            } else if span > 0.0 {
+                (t - t_min) / span
+            } else {
+                0.0
+            }
+        };
+        let query_time = if self.round_time {
+            time(step_as_f64(step)) + 1.0
+        } else {
+            time(step_as_f64(step))
+        };
+
+        let (lo, hi) = observations
+            .iter()
+            .map(|o| o.start)
+            .chain(donor_start)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        let scale = |v: f64| unit_in(v, lo, hi);
+        let query_start = if self.start_fitness {
+            Some(donor_start.map_or(0.5, scale))
+        } else {
+            None
+        };
+
+        let times: Vec<f64> = observations.iter().map(|o| time(o.time)).collect();
+        let inputs: Vec<Vec<f64>> = observations
+            .iter()
+            .map(|o| with_start(&o.theta, self.start_fitness.then(|| scale(o.start))))
+            .collect();
+        let targets: Vec<f64> = observations.iter().map(|o| o.y).collect();
+        let gp = if self.estimated_noise {
+            TvGp::fit_noisy(&times, &inputs, &targets)
+        } else {
+            TvGp::fit(&times, &inputs, &targets)
+        }
+        .ok()?;
+
+        let pending: Vec<Vec<f64>> = pending_thetas(view, parent, axes, self.obj)
+            .into_iter()
+            .map(|theta| with_start(&theta, query_start))
+            .chain(taken.iter().map(|t| {
+                let own = t.start.map(scale).or(query_start);
+                with_start(&t.theta, own.filter(|_| self.start_fitness))
+            }))
+            .collect();
+        let padded = gp.with_pending(query_time, &pending);
+        let variance = padded.as_ref().unwrap_or(&gp);
+        let beta = self.beta.unwrap_or_else(|| auto_beta(observations.len()));
+        let acquisition =
+            |theta: &[f64]| gp.ucb(variance, query_time, &with_start(theta, query_start), beta);
+        Some(self.rank_by(acquisition, parent_theta, bounds, rng))
+    }
+
+    /// Candidate `θ`s inside `bounds` ordered by `acquisition`, best first: the
+    /// coordinate-refined maximizer, then the parent's `θ` and the seeded
+    /// uniform candidates by score.
+    fn rank_by(
+        &self,
+        acquisition: impl Fn(&[f64]) -> f64,
+        parent_theta: &[f64],
+        bounds: &[(f64, f64)],
+        rng: &mut ChaCha8Rng,
+    ) -> Vec<Vec<f64>> {
+        let mut scored: Vec<(f64, Vec<f64>)> = Vec::with_capacity(self.candidates + 1);
+        scored.push((acquisition(parent_theta), parent_theta.to_vec()));
+        for _ in 0..self.candidates {
+            let candidate: Vec<f64> = bounds
+                .iter()
+                .map(|&(lo, hi)| (hi - lo).mul_add(rng.random::<f64>(), lo))
+                .collect();
+            scored.push((acquisition(&candidate), candidate));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (mut best_acq, mut best_x) = scored
+            .first()
+            .cloned()
+            .unwrap_or_else(|| (acquisition(parent_theta), parent_theta.to_vec()));
+        let mut refine_step = INITIAL_REFINE_STEP.min(self.trust_region.unwrap_or(1.0));
+        for _ in 0..self.refinement_rounds {
+            for (axis, &(lo, hi)) in bounds.iter().enumerate() {
+                for delta in [refine_step, -refine_step] {
+                    let mut candidate = best_x.clone();
+                    if let Some(slot) = candidate.get_mut(axis) {
+                        *slot = (*slot + delta).clamp(lo, hi);
+                    }
+                    let acq = acquisition(&candidate);
+                    if acq > best_acq {
+                        best_acq = acq;
+                        best_x = candidate;
+                    }
+                }
+            }
+            refine_step *= 0.5;
+        }
+        let mut ranked = Vec::with_capacity(scored.len() + 1);
+        ranked.push(best_x);
+        ranked.extend(scored.into_iter().map(|(_, theta)| theta));
+        ranked
+    }
+
     /// Maximizes `μ(t*, θ) + β·σ(t*, θ)` over `[0, 1]^d`: the parent's `θ` as the
     /// incumbent, a seeded random candidate set, then deterministic coordinate
     /// refinement (mirrors [`GpEi`](crate::gp::GpEi)'s acquisition search).
@@ -789,14 +1284,21 @@ impl Scheduler for Pb2 {
         reports: &[PopulationReport],
     ) -> Result<Vec<PopulationDecision>> {
         let view = population_view(study, reports)?;
+        let mut earlier = Vec::new();
         reports
             .iter()
             .map(|report| {
-                self.on_report(&view, &report.trial, report.step, &report.values)
-                    .map(|decision| PopulationDecision {
-                        trial: report.trial.id,
-                        decision,
-                    })
+                self.report_decision(
+                    &view,
+                    &report.trial,
+                    report.step,
+                    &report.values,
+                    &mut earlier,
+                )
+                .map(|decision| PopulationDecision {
+                    trial: report.trial.id,
+                    decision,
+                })
             })
             .collect()
     }
@@ -816,6 +1318,28 @@ impl Scheduler for Pb2 {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
+        self.report_decision(study, trial, step, values, &mut Vec::new())
+    }
+
+    /// `None`: PB2's genealogy lives in storage (parent links + checkpoints), so
+    /// the scheduler refits the [`TvGp`] from the [`StudyView`] each
+    /// decision and persists nothing — see [the type docs](Pb2#determinism).
+    fn state(&self) -> Result<Option<SchedulerState>> {
+        Ok(None)
+    }
+}
+
+impl Pb2 {
+    /// [`on_report`](Scheduler::on_report)'s validation and decision, with the
+    /// proposals made earlier in the same population batch.
+    fn report_decision(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        step: u64,
+        values: &[f64],
+        earlier: &mut Vec<Taken>,
+    ) -> Result<Decision> {
         self.validate()?;
         if self.obj >= study.directions().len() {
             return Err(Error::InvalidSpace(format!(
@@ -827,14 +1351,7 @@ impl Scheduler for Pb2 {
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };
-        Ok(self.decide(study, trial, step, value))
-    }
-
-    /// `None`: PB2's genealogy lives in storage (parent links + checkpoints), so
-    /// the scheduler refits the [`TvGp`] from the [`StudyView`] each
-    /// decision and persists nothing — see [the type docs](Pb2#determinism).
-    fn state(&self) -> Result<Option<SchedulerState>> {
-        Ok(None)
+        Ok(self.decide(study, trial, step, value, earlier))
     }
 }
 
@@ -948,9 +1465,141 @@ fn collect_observations(
             time: step_as_f64(t_c),
             theta,
             y,
+            start: oriented(v_p, direction),
         });
     }
     observations
+}
+
+/// [`Pb2::with_segments`]'s observations: for every population trial, one row
+/// per consecutive pair of reports at interval multiples — `θ` the trial's,
+/// `t` the later step, `y` the oriented improvement per unit, `start` the
+/// earlier oriented value. A forked child's first pair starts at its parent's
+/// report one interval before the child's first boundary, unless
+/// `skip_fork_anchor` (a shrink-and-perturb restart's start was never
+/// measured). The newest [`MAX_SEGMENT_OBSERVATIONS`] rows by step are kept, in
+/// view order within a step.
+fn collect_segments(
+    view: &StudyView,
+    axes: &[(String, Distribution)],
+    obj: usize,
+    direction: Direction,
+    interval: u64,
+    skip_fork_anchor: bool,
+) -> Vec<Observation> {
+    let by_id: HashMap<TrialId, &FrozenTrial> = view.all().map(|t| (t.id, t)).collect();
+    let mut observations = Vec::new();
+    for trial in view.all() {
+        if !occupies_population(trial.state) {
+            continue;
+        }
+        let Some(theta) = theta_of(trial, axes) else {
+            continue;
+        };
+        let boundary: Vec<(u64, f64)> = trial
+            .intermediates
+            .iter()
+            .filter(|(step, _)| *step > 0 && step.is_multiple_of(interval))
+            .filter_map(|(step, values)| values.get(obj).map(|v| (*step, *v)))
+            .collect();
+        let anchor = if skip_fork_anchor {
+            None
+        } else {
+            trial
+                .parent
+                .and_then(|id| by_id.get(&id))
+                .zip(boundary.first())
+                .and_then(|(parent, &(first, _))| {
+                    let at = first.checked_sub(interval).filter(|at| *at > 0)?;
+                    value_at_step(parent, at, obj).map(|v| (at, v))
+                })
+        };
+        let mut previous = anchor;
+        for &(step, value) in &boundary {
+            if let Some((from, start)) = previous
+                && step > from
+                && value.is_finite()
+                && start.is_finite()
+            {
+                let (to_v, from_v) = (oriented(value, direction), oriented(start, direction));
+                let y = (to_v - from_v) / (step_as_f64(step) - step_as_f64(from));
+                if y.is_finite() {
+                    observations.push(Observation {
+                        time: step_as_f64(step),
+                        theta: theta.clone(),
+                        y,
+                        start: from_v,
+                    });
+                }
+            }
+            previous = Some((step, value));
+        }
+    }
+    if observations.len() > MAX_SEGMENT_OBSERVATIONS {
+        // Stable: rows of one step keep view order.
+        observations.sort_by(|a, b| b.time.total_cmp(&a.time));
+        observations.truncate(MAX_SEGMENT_OBSERVATIONS);
+    }
+    observations
+}
+
+/// `value`'s position in `[lo, hi]`, clamped to `[0, 1]`; `0.5` for an empty
+/// or non-finite range. Halves first when the span overflows.
+fn unit_in(value: f64, lo: f64, hi: f64) -> f64 {
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return 0.5;
+    }
+    let span = hi - lo;
+    let unit = if span.is_finite() {
+        (value - lo) / span
+    } else {
+        (0.5 * value - 0.5 * lo) / (0.5 * hi - 0.5 * lo)
+    };
+    unit.clamp(0.0, 1.0)
+}
+
+/// The unit coordinates of a rounded `mutation` over `axes`, each missing or
+/// unencodable axis falling back to `fallback`'s coordinate.
+fn snapped_theta(
+    axes: &[(String, Distribution)],
+    mutation: &Assignment,
+    fallback: &[f64],
+) -> Vec<f64> {
+    axes.iter()
+        .zip(fallback)
+        .map(|((name, dist), &u)| {
+            mutation
+                .get(name)
+                .and_then(|value| dist.to_unit(value).ok())
+                .unwrap_or(u)
+        })
+        .collect()
+}
+
+/// `theta` with the start-fitness coordinate appended, if any.
+fn with_start(theta: &[f64], start: Option<f64>) -> Vec<f64> {
+    let mut input = theta.to_vec();
+    if let Some(start) = start {
+        input.push(start);
+    }
+    input
+}
+
+/// PB2's warmup move inside `bounds`: each axis shifted by
+/// `±PERTURB_UNIT_STEP` (a seeded coin per axis), clamped to its bound.
+fn perturb_within(theta: &[f64], bounds: &[(f64, f64)], rng: &mut ChaCha8Rng) -> Vec<f64> {
+    theta
+        .iter()
+        .zip(bounds)
+        .map(|(&u, &(lo, hi))| {
+            let delta = if rng.random::<bool>() {
+                PERTURB_UNIT_STEP
+            } else {
+                -PERTURB_UNIT_STEP
+            };
+            (u + delta).clamp(lo, hi)
+        })
+        .collect()
 }
 
 /// The `θ` of the in-flight (`Running`) population members other than `parent` and

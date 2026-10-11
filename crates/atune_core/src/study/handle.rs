@@ -35,6 +35,8 @@ use crate::storage::{
     TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
 use crate::study::finalization::{Finalization, FinalizationLease, FinalizationRuntime};
+use crate::study::ledger::{charge_base, trained};
+use crate::study::lineage::LINEAGE_STATE;
 use crate::study::observer::{StudyEvent, StudyObserver, emit as emit_event};
 use crate::study::runtime::{LeaseGuard, TrialRuntime, WriteScope, sole_value};
 use crate::study::space_policy;
@@ -89,11 +91,13 @@ fn combine_errors(context: &str, primary: &Error, cleanup: &Error) -> Error {
 type Queued = (TrialTemplate, u32, Option<TrialId>);
 
 /// One durable replacement reservation reconstructed from an outbox effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingReplacement {
     reservation: TrialReservation,
     attempt: u32,
     retry_of: Option<TrialId>,
+    /// The donor and mode of a restart replacement.
+    restart: Option<crate::storage::ReplacementRestart>,
 }
 
 /// Internal result of storage-authoritative trial reservation.
@@ -338,6 +342,10 @@ pub struct Study {
     /// anew, and it never claims a fresh `max_trials`
     /// slot (the trial already exists and was counted).
     resume_queue: Mutex<VecDeque<TrialId>>,
+    /// Each reporting trial's fidelity charge base — the fork step in its
+    /// `atune.lineage` record, `0` without one — read once per trial, since the
+    /// record is written with the claim and never changes.
+    fork_bases: Mutex<BTreeMap<TrialId, u64>>,
     /// This handle's local budget gate; durable storage is authoritative.
     reserved: AtomicU64,
     /// The operation each trial this handle currently drives was started under.
@@ -1173,8 +1181,42 @@ impl Study {
     ///
     /// As [`snapshot`](Study::snapshot).
     pub fn lineage(&self) -> Result<Vec<crate::study::LineageEntry>> {
-        let snapshot = self.snapshot()?;
-        Ok(crate::study::fork_lineage(snapshot.view()))
+        Ok(self.snapshot()?.lineage())
+    }
+
+    /// The schedule that produced `leaf`, as a versioned [`Recipe`](crate::study::Recipe).
+    ///
+    /// Reads one hydrated snapshot and walks from `leaf` back through each
+    /// trial's `atune.lineage` record while it inherited a checkpoint: the
+    /// segments run from the start of the leaf's training (a root, a fresh
+    /// restart, or a child that started without a checkpoint) to the leaf,
+    /// each with its full typed configuration, the step range it trained, and
+    /// the fork or restart event that began it.
+    /// [`Recipe::to_json`](crate::study::Recipe::to_json) is the
+    /// deterministic `atune.recipe` version-1 export.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if `leaf` is not in the study; [`Error::Lineage`]
+    /// naming the trial when a trial on the path is a fork without an
+    /// `atune.lineage` record (written before the record existed) or names a
+    /// donor the study does not contain — nothing is inferred from reports;
+    /// otherwise as [`snapshot`](Study::snapshot).
+    pub fn recipe(&self, leaf: TrialId) -> Result<crate::study::Recipe> {
+        self.snapshot()?.recipe(leaf)
+    }
+
+    /// The study's [`ResourceLedger`](crate::study::ResourceLedger): per
+    /// trial, the resource it was charged for, the resource its lineage
+    /// represents, its training age since initialization or the last restart,
+    /// and each stored evaluation stage's replicate count, plus the study
+    /// total — the fidelity the budget gate has charged.
+    ///
+    /// # Errors
+    ///
+    /// As [`snapshot`](Study::snapshot).
+    pub fn resource_ledger(&self) -> Result<crate::study::ResourceLedger> {
+        Ok(self.snapshot()?.resource_ledger())
     }
 
     /// Locks the view, reporting poisoning as a storage fault.
@@ -1270,22 +1312,48 @@ impl core::fmt::Display for ObjectivePanic {
 #[cfg(feature = "system")]
 impl core::error::Error for ObjectivePanic {}
 
+impl Study {
+    /// The fidelity this study has consumed, in its declared
+    /// [`ResourceUnit`](crate::study::ResourceUnit), with each trial's charge
+    /// base read from its `atune.lineage` record ([`fidelity_used`]).
+    fn fidelity_used(&self, view: &StudyView) -> Result<u64> {
+        let mut bases = self
+            .fork_bases
+            .lock()
+            .map_err(|_| Error::Storage("the fork-base cache lock is poisoned".into()))?;
+        for trial in view.all() {
+            if trial.intermediates.is_empty() || bases.contains_key(&trial.id) {
+                continue;
+            }
+            let origin = LINEAGE_STATE.read::<crate::study::ForkOrigin>(
+                self.storage.as_ref(),
+                self.id,
+                trial.id,
+            )?;
+            bases.insert(trial.id, charge_base(origin.as_ref()));
+        }
+        Ok(fidelity_used(view, |trial| {
+            bases.get(&trial).copied().unwrap_or(0)
+        }))
+    }
+}
+
 /// The fidelity a study has consumed, in its declared
 /// [`ResourceUnit`](crate::study::ResourceUnit).
 ///
-/// Each trial is charged its highest reported step, which is what "fidelity
-/// units spent on this configuration" means for a run that reports
-/// monotonically. Saturating, because a budget must never wrap.
-fn fidelity_used(view: &StudyView) -> u64 {
+/// Each trial is charged its highest reported step less its charge base,
+/// which is what "fidelity units spent on this configuration" means for a run
+/// that reports monotonically. The base is the step of the checkpoint a fork
+/// or shrink-and-perturb child started from, so a fork's inherited prefix is
+/// charged once, to the trial that trained it; it is `0` for a fresh restart,
+/// a child that started without a checkpoint, and a trial without an
+/// `atune.lineage` record, which are charged as before. Saturating, because a
+/// budget must never wrap. The [resource ledger](crate::study::ResourceLedger)
+/// charges each trial through the same [`trained`] rule, so its total is this
+/// sum.
+pub(in crate::study) fn fidelity_used(view: &StudyView, base_of: impl Fn(TrialId) -> u64) -> u64 {
     view.all()
-        .map(|trial| {
-            trial
-                .intermediates
-                .iter()
-                .map(|(step, _)| *step)
-                .max()
-                .unwrap_or(0)
-        })
+        .map(|trial| trained(trial, base_of(trial.id)))
         .fold(0_u64, u64::saturating_add)
 }
 
@@ -1948,6 +2016,7 @@ impl StudyBuilder {
             ),
             replacements: Mutex::new(VecDeque::new()),
             resume_queue: Mutex::new(VecDeque::new()),
+            fork_bases: Mutex::new(BTreeMap::new()),
             reserved: AtomicU64::new(existing_trials),
             operations: Mutex::new(BTreeMap::new()),
             growth: Mutex::new(GrowthCache::default()),

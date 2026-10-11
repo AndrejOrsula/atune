@@ -6,6 +6,7 @@
 //! until it reaches the done phase.
 
 use crate::id::{StudyId, TrialId, WorkerId};
+use crate::scheduler::RestartMode;
 use crate::storage::trial_state::TrialStateSpec;
 use crate::storage::{Scope, StateBlob};
 use crate::trial::TrialTemplate;
@@ -144,6 +145,24 @@ pub struct ReplacementSpec {
     pub retry_of: Option<TrialId>,
     /// The durable created-record limit to apply to this replacement.
     pub max_trials: Option<u64>,
+    /// The restart this replacement starts, or `None` for a plain fork or a
+    /// retry. Absent from the serialized effect when `None`, so fork and retry
+    /// effects keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<ReplacementRestart>,
+}
+
+/// The donor and mode of a restart replacement.
+///
+/// A fresh restart has no [`TrialTemplate::parent`] (it inherits no
+/// checkpoint), so the donor travels here until the child starts and its
+/// `atune.lineage` record is written.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReplacementRestart {
+    /// The trial whose configuration the child copies.
+    pub donor: TrialId,
+    /// How the child restarts.
+    pub mode: RestartMode,
 }
 
 impl ReplacementSpec {
@@ -155,7 +174,15 @@ impl ReplacementSpec {
             attempt,
             retry_of,
             max_trials: None,
+            restart: None,
         }
+    }
+
+    /// Marks this replacement as a restart of `donor` in `mode`.
+    #[must_use]
+    pub const fn with_restart(mut self, donor: TrialId, mode: RestartMode) -> Self {
+        self.restart = Some(ReplacementRestart { donor, mode });
+        self
     }
 
     /// Sets the durable created-record limit used by replacement creation.

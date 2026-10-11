@@ -1,0 +1,6 @@
+# Upper bounds on transitive documentation packages; not direct dependencies.
+# pymdown-extensions 12.2 requires an `md` argument that mkdocstrings 1.0.6
+# does not pass (`Highlight.__init__ missing 1 required positional argument:
+# 'md'`). mkdocstrings 1.0.7 passes it but requires Python >= 3.11, and the
+# docs job runs Python 3.10.12. Drop this bound when that job moves to 3.11.
+pymdown-extensions<12.2

@@ -74,6 +74,10 @@ tempfile = "3"
 # expected output in place when the CLI legitimately changes. Licensed
 # `Apache-2.0 OR MIT`, which `deny.toml` already allows.
 trycmd = "1.2"
+# `tests/optuna_import.rs` pins the committed Optuna 5 and rustuna journal
+# fixtures by SHA-256 before importing them, without a Python interpreter.
+# Already in the lockfile through `termwiz`; dual MIT OR Apache-2.0.
+sha2 = "0.10"
 
 [lints]
 workspace = true

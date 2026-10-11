@@ -123,12 +123,17 @@ fn trial(trials: &[Value], number: u64) -> &Value {
 }
 
 fn optuna_trial_ops(path: &Path) -> Vec<Value> {
-    std::fs::read_to_string(path)
+    let ops: Vec<Value> = std::fs::read_to_string(path)
         .expect("read Optuna export")
         .lines()
         .map(|line| serde_json::from_str(line).expect("decode Optuna operation"))
         .filter(|op: &Value| op.get("op_code").and_then(Value::as_i64) == Some(4))
-        .collect()
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| op["user_attrs"].get("atune:constraints").is_none())
+    );
+    ops
 }
 
 #[test]
@@ -219,17 +224,17 @@ fn cli_single_fixture_keeps_the_constrained_identity_across_read_surfaces() {
     assert_eq!(exports.len(), 45);
     assert_eq!(exports[0]["value"], serde_json::json!(-99.5));
     assert_eq!(
-        exports[0]["user_attrs"]["atune:constraints"],
+        exports[0]["system_attrs"]["constraints"],
         serde_json::json!([1.0])
     );
     assert!(exports[0]["user_attrs"]["atune:tune_replicates"].is_array());
     assert_eq!(exports[1]["value"], serde_json::json!(0.5));
     assert_eq!(
-        exports[1]["user_attrs"]["atune:constraints"],
+        exports[1]["system_attrs"]["constraints"],
         serde_json::json!([-1.0])
     );
-    assert!(exports[42]["user_attrs"].get("atune:constraints").is_none());
-    assert!(exports[43]["user_attrs"].get("atune:constraints").is_none());
+    assert!(exports[42]["system_attrs"].get("constraints").is_none());
+    assert!(exports[43]["system_attrs"].get("constraints").is_none());
     assert_eq!(exports[44]["state"], serde_json::json!(2));
     assert_eq!(exports[44]["value"], Value::Null);
     assert_eq!(exports[44]["values"], serde_json::json!([52.0, -52.0]));
@@ -314,21 +319,21 @@ fn cli_multi_fixture_keeps_the_feasible_front_across_read_surfaces() {
     assert_eq!(exports.len(), 8);
     assert_eq!(exports[0]["values"], serde_json::json!([0.0, 100.0]));
     assert_eq!(
-        exports[0]["user_attrs"]["atune:constraints"],
+        exports[0]["system_attrs"]["constraints"],
         serde_json::json!([1.0])
     );
     assert_eq!(exports[1]["values"], serde_json::json!([1.0, 10.0]));
     assert_eq!(exports[2]["values"], serde_json::json!([2.0, 20.0]));
     assert_eq!(
-        exports[1]["user_attrs"]["atune:constraints"],
+        exports[1]["system_attrs"]["constraints"],
         serde_json::json!([-1.0])
     );
     assert_eq!(
-        exports[2]["user_attrs"]["atune:constraints"],
+        exports[2]["system_attrs"]["constraints"],
         serde_json::json!([-1.0])
     );
-    assert!(exports[5]["user_attrs"].get("atune:constraints").is_none());
-    assert!(exports[6]["user_attrs"].get("atune:constraints").is_none());
+    assert!(exports[5]["system_attrs"].get("constraints").is_none());
+    assert!(exports[6]["system_attrs"].get("constraints").is_none());
     assert_eq!(exports[7]["value"], Value::Null);
     assert_eq!(exports[7]["values"], serde_json::json!([52.0]));
 

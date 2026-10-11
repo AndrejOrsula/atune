@@ -21,10 +21,13 @@
 //! | categorical density | weighted counts + uniform prior mass | same |
 //! | recency weighting | old trials ramped from `1/n` to `1`, newest 25 flat | Optuna `default_weights` |
 //! | candidates | `n_ei_candidates` (default 24) drawn from `l`, argmax of `log l − log g` | same default |
-//! | multivariate | joint split, product of per-parameter marginals, joint candidate score | Optuna `multivariate=True` |
+//! | multivariate | joint split, product of per-parameter marginals, joint candidate score; opt-in [`with_multivariate`](Tpe::with_multivariate): one mixture of product kernels | Optuna `multivariate=True` (the opt-in) |
+//! | integer, stepped and categorical kernels | snapped continuous kernel, weighted counts; opt-in [`with_discrete_kernels`](Tpe::with_discrete_kernels): grid-cell masses and Aitchison–Aitken kernels | Optuna's discrete truncated normal and categorical kernel (the opt-in) |
+//! | scoring arithmetic | linear mixture sum, floored before the logarithm; opt-in [`with_log_scoring`](Tpe::with_log_scoring): `logsumexp`, no floor | Optuna scores in log space (the opt-in) |
 //! | group decomposition | parameters partitioned by which trials recorded them | Optuna `group=True` |
 //! | pending awareness | **constant liar**: running trials imputed with the worst objective | Optuna `constant_liar=True` |
 //! | constraints | opt-in [`with_constraints`](Tpe::with_constraints): feasible trials first by objective, infeasible ones after by total violation | Optuna `constraints_func` |
+//! | MOTPE split | opt-in [`with_hssp`](Tpe::with_hssp): nondomination rank fronts, HSSP at the partial front, uniform good-set component weights | Optuna 5 multi-objective TPE |
 //!
 //! ## Why the sub-linear split
 //!
@@ -48,6 +51,33 @@
 //! study with a declared [`SpaceSchema`](crate::space::SpaceSchema) — where
 //! every trial records every parameter — this is a single group, i.e. ordinary
 //! multivariate TPE.
+//!
+//! # Opt-in Optuna kernels
+//!
+//! Three settings bring the estimators closer to Optuna's
+//! (`optuna/samplers/_tpe/parzen_estimator.py`,
+//! `probability_distributions.py`). Each is **off by default**, so a default
+//! sampler's seeded output is unchanged; making one a default changes seeded
+//! output and needs its own decision.
+//!
+//! - [`with_multivariate`](Tpe::with_multivariate) models each group with
+//!   **one** mixture whose components are products of per-dimension kernels
+//!   (Falkner et al., 2018, *BOHB*; Optuna `multivariate=True`), instead of a
+//!   product of per-parameter mixtures. A candidate then scores well only
+//!   where a single good trial sits close in every coordinate, so the search
+//!   follows correlated valleys.
+//! - [`with_discrete_kernels`](Tpe::with_discrete_kernels) models an integer
+//!   or stepped parameter by the Gaussian's mass on each grid cell (Optuna's
+//!   discrete truncated normal) instead of a continuous density snapped
+//!   afterwards, and a categorical one by Aitchison–Aitken kernels
+//!   (Aitchison and Aitken, 1976) with Optuna's smoothing
+//!   `prior_weight / n_kernels` instead of plain weighted counts.
+//! - [`with_log_scoring`](Tpe::with_log_scoring) evaluates every mixture as a
+//!   `logsumexp` with no floor, so `log l(x) − log g(x)` stays finite and
+//!   ordered where the linear sum underflows to the density floor.
+//!
+//! They compose, and they keep the per-trial seeding and the constant liar:
+//! the candidate RNG and the gathered observations are the default path's.
 //!
 //! # Pending awareness (the constant liar), wired through the loop
 //!
@@ -115,16 +145,19 @@
 // Design provenance:
 // the determinism contract — `docs/concepts/determinism.md`.
 
+mod joint;
 mod math;
 mod parzen;
 
 use crate::error::{Error, Result};
 use crate::pareto::total_violation;
+use crate::pareto::{Point, hssp, non_domination_ranks};
 use crate::sampler::Random;
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
+use joint::{DimSpec, JointParzen};
 use parzen::{CategoricalParzen, NumericParzen};
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
@@ -180,6 +213,10 @@ const DEFAULT_PRIOR_WEIGHT: f64 = 1.0;
 /// assert!(best.single_objective_value().unwrap() < 1.0);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent opt-in switch of a published builder, not a state machine"
+)]
 pub struct Tpe {
     /// Trials sampled uniformly at random before TPE engages.
     startup_trials: usize,
@@ -193,6 +230,14 @@ pub struct Tpe {
     constant_liar: bool,
     /// Whether the split is feasibility-first over recorded constraints.
     constraints: bool,
+    /// Whether each group is one mixture of product kernels.
+    multivariate: bool,
+    /// Whether discrete and categorical parameters use their own kernels.
+    discrete_kernels: bool,
+    /// Whether mixtures are scored in log space.
+    log_scoring: bool,
+    /// Whether multi-objective studies use nondomination ranks and HSSP.
+    hssp: bool,
 }
 
 impl Default for Tpe {
@@ -205,7 +250,10 @@ impl Tpe {
     /// A TPE sampler with Optuna-matching defaults.
     ///
     /// `n_startup_trials = 10`, `n_ei_candidates = 24`, `gamma = 0.25`,
-    /// `prior_weight = 1.0`, constant liar **on**, constraints **off**.
+    /// `prior_weight = 1.0`, constant liar **on**, constraints **off**, and
+    /// the opt-in Optuna kernels (multivariate, discrete kernels, log scoring,
+    /// MOTPE/HSSP)
+    /// **off**.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -215,6 +263,10 @@ impl Tpe {
             prior_weight: DEFAULT_PRIOR_WEIGHT,
             constant_liar: true,
             constraints: false,
+            multivariate: false,
+            discrete_kernels: false,
+            log_scoring: false,
+            hssp: false,
         }
     }
 
@@ -289,6 +341,134 @@ impl Tpe {
         self.constraints
     }
 
+    /// Turns multivariate TPE — one mixture of product kernels per group —
+    /// on or off.
+    ///
+    /// Off by default, which keeps the joint split with a product of
+    /// per-parameter estimators: `l(x) = Πᵈ lᵈ(xᵈ)`. On, each co-occurrence
+    /// group is modelled by one mixture with a component per weighted trial
+    /// (plus the prior), each component a product of per-parameter kernels:
+    /// `l(x) = Σₖ wₖ Πᵈ Kₖ,ᵈ(xᵈ)`, and candidates are drawn jointly from it.
+    /// This is Optuna's `multivariate=True` (`_MixtureOfProductDistribution`
+    /// in `optuna/samplers/_tpe/probability_distributions.py`; Falkner et al.,
+    /// 2018). It captures correlation between parameters, at a cost linear in
+    /// trials times parameters per candidate. Categorical parameters join the
+    /// mixture with indicator kernels, or with Aitchison–Aitken kernels under
+    /// [`with_discrete_kernels`](Tpe::with_discrete_kernels).
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// let tpe = Tpe::new().with_multivariate(true);
+    /// assert!(tpe.multivariate());
+    /// assert!(!Tpe::new().multivariate());
+    /// ```
+    #[must_use]
+    pub const fn with_multivariate(mut self, on: bool) -> Self {
+        self.multivariate = on;
+        self
+    }
+
+    /// Whether each group is one mixture of product kernels.
+    #[must_use]
+    pub const fn multivariate(&self) -> bool {
+        self.multivariate
+    }
+
+    /// Turns Optuna's discrete and categorical kernels on or off.
+    ///
+    /// Off by default: an integer or stepped parameter is modelled by the
+    /// continuous unit-interval density and snapped to its grid afterwards,
+    /// and a categorical one by recency-weighted counts plus uniform prior
+    /// mass. On:
+    ///
+    /// - an **integer or stepped** parameter's kernel is the Gaussian's mass
+    ///   on each grid point's cell, `[v − step/2, v + step/2]` (for a log
+    ///   integer `[ln(v − ½), ln(v + ½)]`), truncated to the union of the cells
+    ///   — Optuna's `_BatchedDiscreteTruncNormDistributions` and its log
+    ///   variant. Probability lives on the grid, so a candidate is scored by
+    ///   the mass of the value it will become;
+    /// - a **categorical or boolean** parameter's kernel is Aitchison–Aitken,
+    ///   `(ε + [c = cᵢ]) / (1 + kε)` with `ε = prior_weight / n_kernels`,
+    ///   Optuna's categorical kernel (Aitchison and Aitken, 1976), which
+    ///   spreads every observation's mass a little over all choices.
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// assert!(Tpe::new().with_discrete_kernels(true).discrete_kernels());
+    /// ```
+    #[must_use]
+    pub const fn with_discrete_kernels(mut self, on: bool) -> Self {
+        self.discrete_kernels = on;
+        self
+    }
+
+    /// Whether discrete and categorical parameters use their own kernels.
+    #[must_use]
+    pub const fn discrete_kernels(&self) -> bool {
+        self.discrete_kernels
+    }
+
+    /// Turns log-space scoring on or off.
+    ///
+    /// Off by default: a mixture's density is the linear sum of its
+    /// components, floored at `1e-12` before the logarithm. On, it is
+    /// `logsumexp` over the components' log terms with no floor, as Optuna
+    /// computes it, so `log l(x) − log g(x)` stays finite and keeps its order
+    /// where every component underflows — far from all observations, or over
+    /// many dimensions of a multivariate mixture — instead of collapsing to
+    /// a tie at the floor. Where nothing underflows the two agree to
+    /// rounding.
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// assert!(Tpe::new().with_log_scoring(true).log_scoring());
+    /// ```
+    #[must_use]
+    pub const fn with_log_scoring(mut self, on: bool) -> Self {
+        self.log_scoring = on;
+        self
+    }
+
+    /// Whether mixtures are scored in log space.
+    #[must_use]
+    pub const fn log_scoring(&self) -> bool {
+        self.log_scoring
+    }
+
+    /// Turns Optuna 5-style multi-objective TPE splitting on or off.
+    ///
+    /// Off by default: a multi-objective study uses uniform random sampling,
+    /// preserving the legacy behavior. On, complete and pruned observations
+    /// are ranked by nondomination fronts; HSSP chooses the required subset of
+    /// the last partial front. The good-set Parzen components receive uniform
+    /// weights, as in Optuna 5.0.0, while the bad set keeps the usual recency
+    /// weights. The split and all weights are deterministic. Single-objective
+    /// studies keep their existing split and seeded output.
+    ///
+    /// Exact hypervolume calculations within HSSP use the existing WFG path
+    /// for objective counts above three.
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// assert!(Tpe::new().with_hssp(true).hssp());
+    /// assert!(!Tpe::new().hssp());
+    /// ```
+    #[must_use]
+    pub const fn with_hssp(mut self, on: bool) -> Self {
+        self.hssp = on;
+        self
+    }
+
+    /// Whether multi-objective studies use nondomination ranks and HSSP.
+    #[must_use]
+    pub const fn hssp(&self) -> bool {
+        self.hssp
+    }
+
     /// Checks the configuration at the fallible sampler boundary.
     ///
     /// The public builders remain infallible for compatibility, so malformed
@@ -357,6 +537,7 @@ impl Tpe {
             observations.push(Obs {
                 number: trial.number.get(),
                 loss,
+                losses: vec![loss],
                 violation,
                 coords: coords_of(trial, params),
                 pending: false,
@@ -368,6 +549,7 @@ impl Tpe {
                 observations.push(Obs {
                     number: trial.number.get(),
                     loss: worst_loss,
+                    losses: vec![worst_loss],
                     violation: worst_violation,
                     coords: coords_of(trial, params),
                     pending: true,
@@ -375,6 +557,60 @@ impl Tpe {
             }
         }
 
+        observations
+    }
+
+    /// Gathers full objective vectors for opt-in MOTPE. Directions are
+    /// normalized here so Pareto ranking can use an all-minimize relation.
+    fn gather_multi(&self, study: &StudyView, params: &[Param<'_>]) -> Vec<Obs> {
+        let directions = study.directions();
+        let mut observations = Vec::new();
+        let mut worst_losses = vec![f64::NEG_INFINITY; directions.len()];
+        let mut worst_violation = 0.0_f64;
+
+        for trial in study.visible() {
+            let Some(values) = trial.values.as_deref() else {
+                continue;
+            };
+            if values.len() != directions.len() || values.iter().any(|value| !value.is_finite()) {
+                continue;
+            }
+            let losses: Vec<f64> = values
+                .iter()
+                .zip(directions)
+                .map(|(&value, &direction)| normalize_loss(value, direction))
+                .collect();
+            for (worst, &loss) in worst_losses.iter_mut().zip(&losses) {
+                *worst = worst.max(loss);
+            }
+            let violation = if self.constraints {
+                total_violation(&trial.constraints)
+            } else {
+                0.0
+            };
+            worst_violation = worst_violation.max(violation);
+            observations.push(Obs {
+                number: trial.number.get(),
+                loss: losses.first().copied().unwrap_or(0.0),
+                losses,
+                violation,
+                coords: coords_of(trial, params),
+                pending: false,
+            });
+        }
+
+        if self.constant_liar && worst_losses.iter().all(|loss| loss.is_finite()) {
+            for trial in study.running() {
+                observations.push(Obs {
+                    number: trial.number.get(),
+                    loss: worst_losses.first().copied().unwrap_or(0.0),
+                    losses: worst_losses.clone(),
+                    violation: worst_violation,
+                    coords: coords_of(trial, params),
+                    pending: true,
+                });
+            }
+        }
         observations
     }
 
@@ -392,13 +628,24 @@ impl Tpe {
         // Split by violation, then objective: the best `n_good` are "good",
         // the rest "bad". Every violation is zero unless constraints are on,
         // which leaves the plain objective order.
-        group_obs.sort_by(|a, b| {
-            a.violation
-                .total_cmp(&b.violation)
-                .then(a.loss.total_cmp(&b.loss))
-        });
-        let n_good = split_point(group_obs.len(), self.gamma);
-        let (good, bad) = group_obs.split_at(n_good);
+        let n_ranked = if self.hssp && group_obs.first().is_some_and(|obs| obs.losses.len() > 1) {
+            group_obs.iter().filter(|obs| !obs.pending).count()
+        } else {
+            group_obs.len()
+        };
+        let n_good = split_point(n_ranked, self.gamma);
+        let (good, bad) = if self.hssp && group_obs.first().is_some_and(|obs| obs.losses.len() > 1)
+        {
+            split_multi_objective(group_obs, n_good)?
+        } else {
+            group_obs.sort_by(|a, b| {
+                a.violation
+                    .total_cmp(&b.violation)
+                    .then(a.loss.total_cmp(&b.loss))
+            });
+            let (good, bad) = group_obs.split_at(n_good);
+            (good.to_vec(), bad.to_vec())
+        };
 
         // The numeric bandwidth floor shrinks as the study accumulates
         // evidence: broad early estimates, sharp late ones (see the module
@@ -407,8 +654,26 @@ impl Tpe {
 
         // Recency weights are assigned in chronological (trial-number) order,
         // so the newest trials in each set weigh most.
-        let (good, good_weights) = weighted_by_recency(good);
-        let (bad, bad_weights) = weighted_by_recency(bad);
+        let (good, good_weights) =
+            if self.hssp && good.first().is_some_and(|obs| obs.losses.len() > 1) {
+                let mut ordered = good;
+                ordered.sort_by_key(|obs| obs.number);
+                let weights = vec![1.0; ordered.len()];
+                (ordered, weights)
+            } else {
+                weighted_by_recency(&good)
+            };
+        let (bad, bad_weights) = weighted_by_recency(&bad);
+
+        if self.multivariate {
+            return self.model_joint(
+                params,
+                (&good, &good_weights),
+                (&bad, &bad_weights),
+                sigma_min,
+                meta,
+            );
+        }
 
         // One estimator pair per parameter, sharing the joint split.
         let mut estimators: Vec<(&str, &Distribution, ParamEstimator)> =
@@ -416,25 +681,27 @@ impl Tpe {
         for &(name, dist) in params {
             let good_draws = draws_for(name, &good, &good_weights);
             let bad_draws = draws_for(name, &bad, &bad_weights);
-            let estimator =
-                ParamEstimator::build(dist, &good_draws, &bad_draws, self.prior_weight, sigma_min);
+            let estimator = ParamEstimator::build_with(
+                dist,
+                &good_draws,
+                &bad_draws,
+                self.prior_weight,
+                sigma_min,
+                self.discrete_kernels,
+            );
             estimators.push((name, dist, estimator));
         }
 
         // Draw candidates from `l`, keep the one maximizing the summed log
         // ratio. The RNG is keyed on the trial number and the group's identity.
-        let salt = params.first().map_or("__tpe__", |&(name, _)| name);
-        let mut rng = rng_from_seed(seed_for_name(
-            meta.sampler_seed,
-            &format!("__tpe_relative__{salt}"),
-        ));
+        let mut rng = candidate_rng(params, meta);
         let mut best: Option<(f64, Vec<Draw>)> = None;
         for _ in 0..self.ei_candidates {
             let mut score = 0.0;
             let mut draws = Vec::with_capacity(estimators.len());
             for (_, _, estimator) in &estimators {
                 let draw = estimator.sample(&mut rng);
-                score += estimator.score(draw);
+                score += estimator.score_with(draw, self.log_scoring);
                 draws.push(draw);
             }
             if best
@@ -449,6 +716,61 @@ impl Tpe {
         let mut values = Vec::with_capacity(estimators.len());
         for ((name, dist, _), draw) in estimators.iter().zip(chosen) {
             values.push(((*name).to_owned(), draw_to_value(dist, draw)?));
+        }
+        Ok(values)
+    }
+
+    /// The [`with_multivariate`](Tpe::with_multivariate) half of
+    /// [`model_group`](Tpe::model_group): one mixture of product kernels over
+    /// the good set and one over the bad set, candidates drawn jointly from
+    /// `l`, the argmax of `log l − log g` kept.
+    ///
+    /// Takes the recency-ordered sets and weights the caller already built, and
+    /// the same candidate RNG, so the split, the liar and the seeding are the
+    /// per-parameter path's.
+    fn model_joint(
+        &self,
+        params: &[Param<'_>],
+        good: (&[Obs], &[f64]),
+        bad: (&[Obs], &[f64]),
+        sigma_min: f64,
+        meta: &TrialMeta,
+    ) -> Result<Vec<(String, ParamValue)>> {
+        let specs: Vec<DimSpec> = params
+            .iter()
+            .map(|&(_, dist)| dim_spec(dist, self.discrete_kernels))
+            .collect();
+        let l = JointParzen::build(
+            &specs,
+            &joint_rows(params, good.0, good.1),
+            self.prior_weight,
+            sigma_min,
+        );
+        let g = JointParzen::build(
+            &specs,
+            &joint_rows(params, bad.0, bad.1),
+            self.prior_weight,
+            sigma_min,
+        );
+
+        let mut rng = candidate_rng(params, meta);
+        let mut best: Option<(f64, Vec<Draw>)> = None;
+        for _ in 0..self.ei_candidates {
+            let draws = l.sample(&mut rng);
+            let score =
+                l.log_density(&draws, self.log_scoring) - g.log_density(&draws, self.log_scoring);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, draws));
+            }
+        }
+
+        let chosen = best.map_or_else(Vec::new, |(_, draws)| draws);
+        let mut values = Vec::with_capacity(params.len());
+        for (&(name, dist), draw) in params.iter().zip(chosen) {
+            values.push((name.to_owned(), draw_to_value(dist, draw)?));
         }
         Ok(values)
     }
@@ -471,6 +793,8 @@ struct Obs {
     /// Direction-normalized objective (smaller is better); the liar's is the
     /// worst observed.
     loss: f64,
+    /// Direction-normalized objective vector for the optional MOTPE split.
+    losses: Vec<f64>,
     /// Total constraint violation, `0` when feasible or not modelled; the
     /// liar's is the worst observed.
     violation: f64,
@@ -507,12 +831,20 @@ enum ParamEstimator {
         /// Density over the bad trials.
         bad: CategoricalParzen,
     },
+    /// An integer, stepped, categorical or boolean parameter under
+    /// [`with_discrete_kernels`](Tpe::with_discrete_kernels): a one-dimensional
+    /// mixture of grid-cell or Aitchison–Aitken kernels.
+    Kernel {
+        /// Density over the good trials.
+        good: JointParzen,
+        /// Density over the bad trials.
+        bad: JointParzen,
+    },
 }
 
 impl ParamEstimator {
-    /// Builds the pair for `dist` from good and bad `(draw, weight)` sets.
-    ///
-    /// `sigma_min` is the numeric bandwidth floor (ignored for categoricals).
+    /// [`build_with`](Self::build_with) with the default kernels.
+    #[cfg(test)]
     fn build(
         dist: &Distribution,
         good: &[(Draw, f64)],
@@ -520,6 +852,35 @@ impl ParamEstimator {
         prior_weight: f64,
         sigma_min: f64,
     ) -> Self {
+        Self::build_with(dist, good, bad, prior_weight, sigma_min, false)
+    }
+
+    /// Builds the pair for `dist` from good and bad `(draw, weight)` sets.
+    ///
+    /// `sigma_min` is the numeric bandwidth floor (ignored for categoricals).
+    /// With `discrete_kernels` set, an integer, stepped, categorical or
+    /// boolean parameter gets Optuna's grid-cell or Aitchison–Aitken kernels;
+    /// a continuous float always gets the default estimator.
+    fn build_with(
+        dist: &Distribution,
+        good: &[(Draw, f64)],
+        bad: &[(Draw, f64)],
+        prior_weight: f64,
+        sigma_min: f64,
+        discrete_kernels: bool,
+    ) -> Self {
+        if discrete_kernels && (categories(dist).is_some() || is_discrete_numeric(dist)) {
+            let spec = [dim_spec(dist, true)];
+            let rows = |set: &[(Draw, f64)]| -> Vec<(Vec<Draw>, f64)> {
+                set.iter()
+                    .map(|&(draw, weight)| (vec![draw], weight))
+                    .collect()
+            };
+            return Self::Kernel {
+                good: JointParzen::build(&spec, &rows(good), prior_weight, sigma_min),
+                bad: JointParzen::build(&spec, &rows(bad), prior_weight, sigma_min),
+            };
+        }
         if let Some(k) = categories(dist) {
             let g: Vec<(u32, f64)> = good
                 .iter()
@@ -554,7 +915,17 @@ impl ParamEstimator {
         match self {
             Self::Numeric { good, .. } => Draw::Unit(good.sample(rng)),
             Self::Categorical { good, .. } => Draw::Cat(good.sample(rng)),
+            Self::Kernel { good, .. } => {
+                good.sample(rng).first().copied().unwrap_or(Draw::Unit(0.5))
+            }
         }
+    }
+
+    /// The linear-sum [`score_with`](Self::score_with), as the default
+    /// sampler computes it.
+    #[cfg(test)]
+    fn score(&self, draw: Draw) -> f64 {
+        self.score_with(draw, false)
     }
 
     /// The acquisition score `log l(x) − log g(x)` at `draw`.
@@ -564,13 +935,27 @@ impl ParamEstimator {
     /// the whole of TPE; a sign flip here would search *away* from the good
     /// region while still running, which is the classic silent TPE bug this
     /// crate unit-tests against.
-    fn score(&self, draw: Draw) -> f64 {
+    ///
+    /// With `log_space` set ([`with_log_scoring`](Tpe::with_log_scoring)) each
+    /// density is summed in log space rather than linearly.
+    fn score_with(&self, draw: Draw, log_space: bool) -> f64 {
         match (self, draw) {
             (Self::Numeric { good, bad }, Draw::Unit(x)) => {
-                good.log_density(x) - bad.log_density(x)
+                if log_space {
+                    good.log_density_log_space(x) - bad.log_density_log_space(x)
+                } else {
+                    good.log_density(x) - bad.log_density(x)
+                }
             }
             (Self::Categorical { good, bad }, Draw::Cat(c)) => {
-                good.log_density(c) - bad.log_density(c)
+                if log_space {
+                    good.log_density_log_space(c) - bad.log_density_log_space(c)
+                } else {
+                    good.log_density(c) - bad.log_density(c)
+                }
+            }
+            (Self::Kernel { good, bad }, draw) => {
+                good.log_density(&[draw], log_space) - bad.log_density(&[draw], log_space)
             }
             // Kind mismatch cannot arise (draws come from this same estimator);
             // scoring it neutrally keeps the function total.
@@ -639,15 +1024,16 @@ impl super::Sampler for Tpe {
             .map(|spec| (spec.name(), spec.distribution()))
             .collect();
 
-        // TPE models a single objective; anything else is uniform for now.
-        let Some(direction) = Self::single_direction(study) else {
-            for &(name, dist) in &params {
-                assignment.insert(name, Self::uniform(trial, name, dist)?);
+        let observations = match Self::single_direction(study) {
+            Some(direction) => self.gather(study, direction, &params),
+            None if self.hssp && study.directions().len() > 1 => self.gather_multi(study, &params),
+            None => {
+                for &(name, dist) in &params {
+                    assignment.insert(name, Self::uniform(trial, name, dist)?);
+                }
+                return Ok(assignment);
             }
-            return Ok(assignment);
         };
-
-        let observations = self.gather(study, direction, &params);
         let groups = decompose(&params, study);
 
         for group in groups {
@@ -698,7 +1084,19 @@ impl super::Sampler for Tpe {
     ) -> Result<ParamValue> {
         self.validate()?;
         let Some(direction) = Self::single_direction(study) else {
-            return Self::uniform(trial, name, dist);
+            if !self.hssp || study.directions().len() <= 1 {
+                return Self::uniform(trial, name, dist);
+            }
+            let params = [(name, dist)];
+            let observations = self.gather_multi(study, &params);
+            let completed = observations.iter().filter(|obs| !obs.pending).count();
+            if completed < self.startup_trials {
+                return Self::uniform(trial, name, dist);
+            }
+            let mut values = self.model_group(&params, observations, trial)?;
+            return values
+                .pop()
+                .map_or_else(|| Self::uniform(trial, name, dist), |(_, value)| Ok(value));
         };
 
         let params = [(name, dist)];
@@ -752,6 +1150,133 @@ fn normalize_loss(value: f64, direction: Direction) -> f64 {
     }
 }
 
+/// Splits a multi-objective observation set by nondomination rank, with HSSP
+/// selecting the required observations from the boundary front.
+fn split_multi_objective(
+    mut observations: Vec<Obs>,
+    n_good: usize,
+) -> Result<(Vec<Obs>, Vec<Obs>)> {
+    let completed_indices: Vec<usize> = observations
+        .iter()
+        .enumerate()
+        .filter(|(_, obs)| !obs.pending)
+        .map(|(index, _)| index)
+        .collect();
+    if n_good == 0 {
+        return Ok((Vec::new(), observations));
+    }
+    if n_good >= completed_indices.len() {
+        let (good, bad): (Vec<_>, Vec<_>) = observations.drain(..).partition(|obs| !obs.pending);
+        return Ok((good, bad));
+    }
+
+    let feasible_indices: Vec<usize> = completed_indices
+        .iter()
+        .copied()
+        .filter(|&index| observations[index].violation == 0.0)
+        .collect();
+    let mut infeasible_indices: Vec<usize> = completed_indices
+        .iter()
+        .copied()
+        .filter(|&index| observations[index].violation > 0.0)
+        .collect();
+    infeasible_indices.sort_by(|&a, &b| {
+        observations[a]
+            .violation
+            .total_cmp(&observations[b].violation)
+            .then(observations[a].number.cmp(&observations[b].number))
+    });
+    let n_feasible_good = n_good.min(feasible_indices.len());
+
+    let dims = observations.first().map_or(0, |obs| obs.losses.len());
+    let directions = vec![Direction::Minimize; dims];
+    let points: Vec<Point<'_>> = feasible_indices
+        .iter()
+        .filter_map(|&index| observations.get(index))
+        .map(|obs| Point::unconstrained(&obs.losses))
+        .collect();
+    let ranks = non_domination_ranks(&points, &directions);
+
+    // Stable index order makes equal rank/front choices independent of how
+    // the backing storage delivered completion updates.
+    let mut indices: Vec<usize> = (0..feasible_indices.len()).collect();
+    indices.sort_by_key(|&local_index| {
+        let index = feasible_indices[local_index];
+        (
+            ranks.get(local_index).copied().unwrap_or(usize::MAX),
+            observations[index].number,
+        )
+    });
+    let mut selected = vec![false; observations.len()];
+    let mut count = 0;
+    let mut cursor = 0;
+    while cursor < indices.len() && count < n_feasible_good {
+        let rank = ranks[indices[cursor]];
+        let end = indices[cursor..]
+            .iter()
+            .position(|&index| ranks[index] != rank)
+            .map_or(indices.len(), |offset| cursor + offset);
+        let front = &indices[cursor..end];
+        let take = (n_feasible_good - count).min(front.len());
+        if take == front.len() {
+            for &local_index in front {
+                selected[feasible_indices[local_index]] = true;
+            }
+            count += take;
+        } else {
+            let rows: Vec<Vec<f64>> = front
+                .iter()
+                .map(|&local_index| observations[feasible_indices[local_index]].losses.clone())
+                .collect();
+            let reference = motpe_reference(&rows, dims);
+            for index in hssp(&rows, take, &reference, &directions)? {
+                if let Some(&local_index) = front.get(index) {
+                    selected[feasible_indices[local_index]] = true;
+                }
+            }
+            count = n_feasible_good;
+        }
+        cursor = end;
+    }
+
+    let infeasible_to_take = n_good.saturating_sub(n_feasible_good);
+    for index in infeasible_indices.into_iter().take(infeasible_to_take) {
+        selected[index] = true;
+    }
+
+    let mut good = Vec::with_capacity(n_good);
+    let mut bad = Vec::with_capacity(observations.len().saturating_sub(n_good));
+    for (index, observation) in observations.drain(..).enumerate() {
+        if selected.get(index).copied().unwrap_or(false) {
+            good.push(observation);
+        } else {
+            bad.push(observation);
+        }
+    }
+    Ok((good, bad))
+}
+
+/// Optuna 5's reference point for a loss front: ten percent worse than its
+/// componentwise worst value, with the original `EPS` handling at zero.
+fn motpe_reference(rows: &[Vec<f64>], dims: usize) -> Vec<f64> {
+    let mut worst = vec![f64::NEG_INFINITY; dims];
+    for row in rows {
+        for (value, maximum) in row.iter().zip(&mut worst) {
+            *maximum = maximum.max(*value);
+        }
+    }
+    worst
+        .into_iter()
+        .map(|value| {
+            if value == 0.0 {
+                1e-12
+            } else {
+                (1.1 * value).max(0.9 * value)
+            }
+        })
+        .collect()
+}
+
 /// This trial's coordinate for each of `params` it recorded.
 fn coords_of(trial: &FrozenTrial, params: &[Param<'_>]) -> BTreeMap<String, Draw> {
     let mut coords = BTreeMap::new();
@@ -799,6 +1324,52 @@ fn categories(dist: &Distribution) -> Option<u32> {
     }
 }
 
+/// Whether `dist` is numeric with a finite grid: any integer, or a stepped
+/// float.
+const fn is_discrete_numeric(dist: &Distribution) -> bool {
+    matches!(
+        dist,
+        Distribution::Int { .. } | Distribution::Float { step: Some(_), .. }
+    )
+}
+
+/// The kernel a joint mixture uses for `dist`.
+fn dim_spec(dist: &Distribution, discrete_kernels: bool) -> DimSpec {
+    match categories(dist) {
+        Some(count) => DimSpec::Categorical {
+            count,
+            aitchison_aitken: discrete_kernels,
+        },
+        None if discrete_kernels && is_discrete_numeric(dist) => DimSpec::Discrete(dist.clone()),
+        None => DimSpec::Continuous,
+    }
+}
+
+/// One `(draws, weight)` row per observation carrying every one of `params`,
+/// draws in `params` order, for a [`JointParzen`].
+fn joint_rows(params: &[Param<'_>], set: &[Obs], weights: &[f64]) -> Vec<(Vec<Draw>, f64)> {
+    set.iter()
+        .zip(weights)
+        .filter_map(|(obs, &weight)| {
+            let draws: Option<Vec<Draw>> = params
+                .iter()
+                .map(|&(name, _)| obs.coords.get(name).copied())
+                .collect();
+            draws.map(|draws| (draws, weight))
+        })
+        .collect()
+}
+
+/// The candidate RNG of one decision, keyed on the trial's sampler seed and
+/// the group's first parameter.
+fn candidate_rng(params: &[Param<'_>], meta: &TrialMeta) -> ChaCha8Rng {
+    let salt = params.first().map_or("__tpe__", |&(name, _)| name);
+    rng_from_seed(seed_for_name(
+        meta.sampler_seed,
+        &format!("__tpe_relative__{salt}"),
+    ))
+}
+
 /// The unit coordinate of a numeric draw.
 const fn draw_unit(draw: Draw) -> Option<f64> {
     match draw {
@@ -822,7 +1393,7 @@ const fn draw_cat(draw: Draw) -> Option<u32> {
 /// so the split would silently be *empty*: `l(x)` would collapse to its prior
 /// while `g(x)` kept every observation, and maximizing `log l − log g` would
 /// then search **away** from everything the study has learned. That is the
-/// failure [`ParamEstimator::score`] warns about, reached through a knob whose
+/// failure [`ParamEstimator::score_with`] warns about, reached through a knob whose
 /// own documentation promises the value is "clamped into `(0, 1]`" — so make
 /// that promise true here, where the clamp actually happens.
 #[allow(

@@ -436,6 +436,17 @@ pub(crate) struct TrialRuntime<'a> {
     /// cohort it has already outgrown — through
     /// [`TrialCtx::parent_step`](crate::objective::TrialCtx::parent_step).
     pub(crate) parent_step: Option<u64>,
+    /// The restart this trial was started as, or `None` for an ordinary trial,
+    /// a plain fork, a resumed trial, or a re-evaluation replay. Exposed through
+    /// [`TrialCtx::restart`](crate::objective::TrialCtx::restart).
+    pub(crate) restart: Option<crate::study::Restart>,
+    /// The final-stage estimand a finished-trial replay computes, or `None`
+    /// for a live trial and a configuration re-evaluation. Exposed through
+    /// [`TrialCtx::evaluation`](crate::objective::TrialCtx::evaluation).
+    pub(crate) evaluation: Option<crate::study::Evaluation>,
+    /// The recipe a recipe-replay estimand follows, or `None` otherwise.
+    /// Exposed through [`TrialCtx::recipe`](crate::objective::TrialCtx::recipe).
+    pub(crate) recipe: Option<crate::study::Recipe>,
     /// Each fan replicate's own latest `(step, reference)` in the trial the
     /// [`parent_checkpoint`](Self::parent_checkpoint) came from, resolved at
     /// the same time.
@@ -658,6 +669,9 @@ pub(crate) struct ForkRequest {
     /// The parameters that differ from the parent's (an exploit-and-explore
     /// perturbation).
     pub(crate) mutation: Assignment,
+    /// The restart mode of a [`Restart`](crate::scheduler::Decision::Restart),
+    /// or `None` for a plain fork.
+    pub(crate) restart: Option<crate::scheduler::RestartMode>,
 }
 
 /// The only value of a single-valued distribution.

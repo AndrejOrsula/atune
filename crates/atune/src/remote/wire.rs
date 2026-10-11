@@ -27,6 +27,7 @@
 use atune_core::attrs::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
+use atune_core::scheduler::RestartMode;
 use atune_core::seed_protocol::ReplicateResult;
 use atune_core::space::{Assignment, CatChoiceValue, CatChoices, Distribution, ParamValue};
 use atune_core::storage::{
@@ -1739,7 +1740,17 @@ pub(crate) enum LifecycleOutboxEffectRepr {
         attempt: u32,
         retry_of: Option<u64>,
         max_trials: Option<u64>,
+        /// Additive v5 field: present only for a restart replacement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<LifecycleReplacementRestartRepr>,
     },
+}
+
+/// The donor and mode of a restart replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LifecycleReplacementRestartRepr {
+    donor: u64,
+    mode: RestartMode,
 }
 
 impl From<OutboxEffect> for LifecycleOutboxEffectRepr {
@@ -1751,6 +1762,12 @@ impl From<OutboxEffect> for LifecycleOutboxEffectRepr {
                 attempt: replacement.attempt,
                 retry_of: replacement.retry_of.map(TrialId::get),
                 max_trials: replacement.max_trials,
+                restart: replacement
+                    .restart
+                    .map(|restart| LifecycleReplacementRestartRepr {
+                        donor: restart.donor.get(),
+                        mode: restart.mode,
+                    }),
             },
         }
     }
@@ -1767,10 +1784,18 @@ impl From<LifecycleOutboxEffectRepr> for OutboxEffect {
                 attempt,
                 retry_of,
                 max_trials,
-            } => Self::CreateReplacement(
-                ReplacementSpec::new(template.into(), attempt, retry_of.map(TrialId::new))
-                    .with_max_trials(max_trials),
-            ),
+                restart,
+            } => {
+                let replacement =
+                    ReplacementSpec::new(template.into(), attempt, retry_of.map(TrialId::new))
+                        .with_max_trials(max_trials);
+                Self::CreateReplacement(match restart {
+                    Some(restart) => {
+                        replacement.with_restart(TrialId::new(restart.donor), restart.mode)
+                    }
+                    None => replacement,
+                })
+            }
         }
     }
 }
@@ -4378,6 +4403,35 @@ mod tests {
             walks > 1,
             "a 50k-report trial must actually have been split"
         );
+    }
+
+    /// A restart replacement carries its donor and mode across the wire, and a
+    /// plain fork or retry replacement keeps its pre-restart bytes.
+    #[test]
+    fn a_restart_replacement_round_trips_and_plain_ones_keep_their_bytes() {
+        use super::LifecycleOutboxEffectRepr;
+        use atune_core::scheduler::RestartMode;
+        use atune_core::space::Assignment;
+        use atune_core::storage::{OutboxEffect, ReplacementSpec};
+        use atune_core::trial::TrialTemplate;
+
+        let plain = ReplacementSpec::new(TrialTemplate::fixed(Assignment::new()), 0, None);
+        let restart = plain.clone().with_restart(
+            TrialId::new(3),
+            RestartMode::shrink_perturb(0.5, 0.01).unwrap(),
+        );
+        for spec in [plain.clone(), restart] {
+            let effect = OutboxEffect::CreateReplacement(spec);
+            let bytes =
+                serde_json::to_vec(&LifecycleOutboxEffectRepr::from(effect.clone())).unwrap();
+            let decoded: LifecycleOutboxEffectRepr = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(OutboxEffect::from(decoded), effect);
+        }
+        let plain_json = serde_json::to_string(&LifecycleOutboxEffectRepr::from(
+            OutboxEffect::CreateReplacement(plain),
+        ))
+        .unwrap();
+        assert!(!plain_json.contains("restart"), "{plain_json}");
     }
 
     #[test]

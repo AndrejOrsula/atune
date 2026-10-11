@@ -68,13 +68,19 @@ violating trials otherwise, so the search moves toward the best feasible region
 rather than the best region overall. Every other sampler, and `Tpe` by default,
 models the objective alone; `best_trial()` still ranks feasibility-first.
 
-The Python binding has no `Trial.record_constraints`; it can only read canonical
-values another producer wrote, through `FrozenTrial.constraints` (`None` means no
-declaration). Without it, fail the trial for a hard limit or report the violation
-as an objective to be minimised toward zero — not the canonical feasibility-first
-semantics. A failed trial is recorded as `Failed` and excluded from the front,
-which is usually what you want: a configuration that violated a hard limit is not
-a trade-off, it is out.
+In Python, `Trial.set_constraint(key, value)` records named, finite float-castable
+values through that same canonical seam. Repeated keys warn and keep the first
+value; every declared vector in a study must share one key set. Decimal names
+sort numerically first (lexical ties), then other names lexically, matching
+Optuna import. `Trial.constraints` is a dict copy; `FrozenTrial.constraints`
+remains the canonical vector (`None` means no declaration).
+
+Use `atune.samplers.Tpe(constraints=True)` to enable constrained TPE. NSGA-II
+always uses constraints; declare `create_study(search_space=...)` with atune
+distribution description dicts to activate its population proposals. Without a
+declared space it keeps the independent fallback. The
+[tested migration example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py)
+exercises both samplers, named constraints, and multi-objective directions.
 
 Resist the third option — a large penalty added to another objective. It makes the
 objective discontinuous exactly where the sampler most needs to model it, and it

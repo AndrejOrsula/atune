@@ -683,9 +683,7 @@ impl Study {
         let mut intent = FinalizationIntent::new();
         let mut next_id = 0_u32;
         for fork in ctx.forks() {
-            let template = self.build_fork_template(fork.parent, &fork.mutation)?;
-            let replacement =
-                ReplacementSpec::new(template, 0, None).with_max_trials(self.budget.max_trials);
+            let replacement = self.build_fork_replacement(fork)?;
             intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
             next_id = next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
                 param: "forks".into(),
@@ -720,9 +718,7 @@ impl Study {
         }
         let mut next_id = 0_u32;
         for fork in ctx.forks() {
-            let template = self.build_fork_template(fork.parent, &fork.mutation)?;
-            let replacement =
-                ReplacementSpec::new(template, 0, None).with_max_trials(self.budget.max_trials);
+            let replacement = self.build_fork_replacement(fork)?;
             intent = intent.with_effect(OutboxEffectIntent::replacement(next_id, replacement));
             next_id = next_id.checked_add(1).ok_or_else(|| Error::OutOfRange {
                 param: "forks".into(),

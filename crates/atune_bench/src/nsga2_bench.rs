@@ -36,6 +36,16 @@
 //! All four are in-house: the canonical formulae come from Deb's papers,
 //! no reference implementation's code is used.
 //!
+//! # The extended suite
+//!
+//! The four fixtures above are what the NSGA-II oracle gates on. The rest of
+//! the standard continuous ZDT and DTLZ families — ZDT3, ZDT4, ZDT6 and DTLZ1,
+//! DTLZ3–DTLZ7 — are built the same way (an analytic front, a fixed reference
+//! point, the same three axes) by the `suite` submodule, so any of them can be
+//! handed to [`run`]; [`MoProblem::suite`] lists the whole family at the
+//! literature's canonical dimensions. They are benchmark problems, not gate
+//! fixtures: no oracle threshold is asserted on them.
+//!
 //! # How the claims are stated
 //!
 //! Win-**rates** over a seed set with thresholds taken from a measured 64-seed
@@ -65,6 +75,8 @@ use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSc
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc;
+
+mod suite;
 
 /// How many points the analytic Pareto fronts are discretized into.
 ///
@@ -101,6 +113,11 @@ const REFERENCE_SET_SIZE: usize = 128;
 /// `Clone` and `Debug` (the study loop's objective closure has to own a copy).
 type FrontCurve = fn(f64) -> Vec<f64>;
 
+/// A parametrization of a two-dimensional true Pareto front: `(u, v) ∈ [0, 1]²`
+/// to an objective vector — the surface analogue of [`FrontCurve`], for a
+/// three-objective front with no closed-form distance (DTLZ7).
+type FrontSurface = fn(f64, f64) -> Vec<f64>;
+
 /// The population size every NSGA-II comparison in this oracle runs.
 ///
 /// A genetic algorithm's front resolution can never exceed its population, and
@@ -129,6 +146,9 @@ enum Kind {
     Dtlz2,
     /// Deb's CONSTR: `f₁ = x₀`, `f₂ = (1 + x₁)/x₀`, two inequality constraints.
     ConstrEx,
+    /// One of the extended ZDT/DTLZ problems, evaluated by the `suite`
+    /// submodule.
+    Suite(suite::SuiteKind),
 }
 
 /// One decision variable: a name and an inclusive linear range.
@@ -239,6 +259,7 @@ impl MoProblem {
             Kind::Zdt1 | Kind::Zdt2 => vec![1.1, 7.0],
             Kind::Dtlz2 => vec![3.0, 3.0, 3.0],
             Kind::ConstrEx => vec![1.1, 60.0],
+            Kind::Suite(which) => which.wide_reference(self.vars.len()),
         }
     }
 
@@ -325,6 +346,7 @@ impl MoProblem {
                 );
                 vec![x0, (1.0 + x1) / x0]
             }
+            Kind::Suite(which) => which.evaluate(&x),
         }
     }
 
@@ -356,10 +378,12 @@ impl MoProblem {
     /// The convergence axis, and the reason every problem here has an analytic
     /// front. For [`dtlz2`](MoProblem::dtlz2) the answer is closed-form
     /// (`|‖f‖ − 1|`, since the front is the unit sphere and the nearest point on
-    /// a sphere lies along the ray); for the others it is a scan of
-    /// 1024 curve points followed by 40 ternary-search steps between the
-    /// winner's neighbours, so the answer is a property of the curve rather than
-    /// of the sampling density.
+    /// a sphere lies along the ray), as it is for DTLZ3 and DTLZ4 and for
+    /// DTLZ1's simplex (a Euclidean projection); for a curve front it is a scan
+    /// of 1024 curve points followed by 40 ternary-search steps between the
+    /// winner's neighbours, and for DTLZ7's surface front a lattice scan
+    /// followed by Gauss–Newton steps on the surface's parametrization, so the
+    /// answer is a property of the front rather than of the sampling density.
     ///
     /// A malformed vector (wrong arity, non-finite) yields
     /// [`f64::INFINITY`] — unmeasurably far, never accidentally good.
@@ -372,6 +396,11 @@ impl MoProblem {
             let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt();
             return (norm - 1.0).abs();
         }
+        if let Kind::Suite(which) = self.kind
+            && let Some(distance) = which.closed_form_distance(values)
+        {
+            return distance;
+        }
 
         let mut best = f64::INFINITY;
         let mut nearest = 0;
@@ -381,6 +410,9 @@ impl MoProblem {
                 best = distance;
                 nearest = index;
             }
+        }
+        if let Some((surface, steps)) = self.front.surface {
+            return suite::refine_on_surface(values, surface, steps, nearest, best);
         }
         let Some(curve) = self.front.curve else {
             return best;
@@ -553,6 +585,7 @@ impl MoProblem {
             TrueFront {
                 samples: octant_lattice(64),
                 curve: None,
+                surface: None,
                 reference_set: octant_lattice(12),
             },
             vec![1.1, 1.1, 1.1],
@@ -655,8 +688,13 @@ struct TrueFront {
     samples: Vec<Vec<f64>>,
     /// The front's own parametrization, for
     /// [`distance_to_front`](MoProblem::distance_to_front)'s refinement pass;
-    /// `None` where the distance is closed-form (DTLZ2's sphere).
+    /// `None` where the distance is closed-form (DTLZ2's sphere) or the front is
+    /// a surface.
     curve: Option<FrontCurve>,
+    /// A surface front's parametrization and the side of the row-major
+    /// `steps × steps` lattice [`samples`](TrueFront::samples) was taken on, for
+    /// the surface refinement pass; `None` for a curve or a closed-form front.
+    surface: Option<(FrontSurface, usize)>,
     /// An evenly-distributed subsample — the target set
     /// [`MoReport::inverted_generational_distance`] measures coverage against.
     reference_set: Vec<Vec<f64>>,
@@ -670,6 +708,7 @@ impl TrueFront {
                 .map(|index| curve(fraction(index, FRONT_SAMPLES - 1)))
                 .collect(),
             curve: Some(curve),
+            surface: None,
             reference_set: (0..REFERENCE_SET_SIZE)
                 .map(|index| curve(fraction(index, REFERENCE_SET_SIZE - 1)))
                 .collect(),

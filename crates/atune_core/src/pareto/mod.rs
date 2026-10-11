@@ -15,6 +15,8 @@
 //! | [`fast_non_dominated_sort`] | which front does each point belong to? |
 //! | [`crowding_distance`] | how isolated is a point inside its front? |
 //! | [`hypervolume`] | how much objective space does a front cover? |
+//! | [`hypervolume_wfg`] | the same, exactly, in any number of objectives |
+//! | [`hssp`] | which `k` points of a front keep the most hypervolume? |
 //! | [`worst_constraints`] | what does a multi-seed fan's feasibility collapse to? |
 //!
 //! # Multi-objective is not a bolt-on
@@ -52,10 +54,14 @@
 pub mod constraint;
 mod crowding;
 mod dominance;
+mod hssp;
 mod hypervolume;
+mod wfg;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wfg_hssp_tests;
 
 pub use constraint::{
     CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope, is_feasible,
@@ -67,7 +73,9 @@ pub use dominance::{
     pareto_front_indices,
 };
 pub(crate) use dominance::{constraint_front_indices, quality_cmp};
+pub use hssp::hssp;
 pub use hypervolume::{MAX_EXACT_HYPERVOLUME_DIM, hypervolume, nadir_point};
+pub use wfg::hypervolume_wfg;
 
 /// One solution as the comparison layer sees it: its objectives and, if it
 /// declared any, its constraint values.

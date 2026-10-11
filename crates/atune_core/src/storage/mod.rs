@@ -59,7 +59,8 @@ pub use outbox::{
     EffectIntent, FinalizationAdvanceRequest, FinalizationIntent, FinalizationPhase,
     OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
     OutboxEffectKey, OutboxKey, OutboxPhase, OutboxRecord, REPLACEMENT_BLOB_KIND,
-    REPLACEMENT_BLOB_VERSION, ReplacementOutcome, ReplacementSpec, replacement_scope,
+    REPLACEMENT_BLOB_VERSION, ReplacementOutcome, ReplacementRestart, ReplacementSpec,
+    replacement_scope,
 };
 pub use outbox_page::{
     DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS, OutboxCursor, OutboxPage,

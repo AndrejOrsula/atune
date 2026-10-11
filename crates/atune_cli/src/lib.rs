@@ -4,7 +4,7 @@
 //!
 //! `hone`'s interaction model, modernized: no daemon and no RPC stack, because
 //! the journal file *is* the coordination point ([tune any
-//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). Twelve subcommands:
+//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). Thirteen subcommands:
 //!
 //! - `run` — the headline one-shot tuner: sample the `--param` distributions,
 //!   substitute them into a child process's argument vector and environment, run
@@ -17,6 +17,8 @@
 //!   opens in optuna-dashboard with zero atune GUI code;
 //! - `import` — read an Optuna journal file into an atune storage (the
 //!   reverse of `export`);
+//! - `recipe` — export one trial's root-to-leaf population-training schedule
+//!   as JSON;
 //! - `top` — a live terminal view of a study (ratatui), read-only, no server;
 //! - `report` — a self-contained static HTML report of a study;
 //! - `importance` — rank a study's parameters by in-house PED-ANOVA importance;
@@ -49,6 +51,7 @@ mod export;
 mod handshake;
 mod import;
 mod importance;
+mod recipe;
 mod report;
 mod report_html;
 mod run;
@@ -108,6 +111,7 @@ fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Trials(query) => report::trials(query),
         Command::Export(args) => export::export(args),
         Command::Import(args) => import::import(args),
+        Command::Recipe(args) => recipe::recipe(args),
         Command::Top(args) => top::top(args),
         Command::Report(args) => report_html::report(args),
         Command::Importance(args) => importance::importance(args),

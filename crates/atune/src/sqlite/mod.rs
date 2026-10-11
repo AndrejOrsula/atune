@@ -217,7 +217,7 @@ use atune_core::storage::{
     TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
     apply_import_batch, replacement_scope,
 };
-use atune_core::study::StudyConfig;
+use atune_core::study::{ESTIMATE_BLOB_KIND, LINEAGE_BLOB_KIND, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use encode::{
     direction_text, from_json, no_study, no_trial, overflow, param_columns, scope_key, seq_bound,
@@ -1509,7 +1509,9 @@ fn named_trial_scope_id(name: &str) -> Option<TrialId> {
     [
         CHECKPOINT_BLOB_KIND,
         CONSTRAINT_BLOB_KIND,
+        ESTIMATE_BLOB_KIND,
         "atune.fan",
+        LINEAGE_BLOB_KIND,
         REPLACEMENT_BLOB_KIND,
         "atune.retry",
     ]

@@ -12,8 +12,10 @@
 //! k(r) = σ_f²·(1 + √5·r/ℓ + 5r²/(3ℓ²))·exp(−√5·r/ℓ)
 //! ```
 //!
-//! with a single shared lengthscale `ℓ` (isotropic; ARD is a later refinement).
-//! `σ_f²` is the signal variance and `k(0) = σ_f²`. Everything lives in unit
+//! with a single shared lengthscale `ℓ` (isotropic, the default).
+//! `σ_f²` is the signal variance and `k(0) = σ_f²`. [`ArdMatern52`] is the
+//! opt-in variant with one lengthscale per dimension and a Hamming distance on
+//! categorical dimensions (Optuna's `GPRegressor` kernel). Everything lives in unit
 //! space, mapped there through
 //! [`Distribution::to_unit`](atune_core::space::Distribution::to_unit), so one
 //! kernel covers every distribution kind.
@@ -136,6 +138,183 @@ impl Matern52 {
     #[must_use]
     pub fn eval(&self, a: &[f64], b: &[f64]) -> f64 {
         self.covariance(euclidean_distance(a, b))
+    }
+}
+
+/// The tolerance below which two categorical unit coordinates are the same
+/// category.
+///
+/// Categorical cells sit at their centres `(i + 0.5)/n`
+/// ([`Distribution::to_unit`](atune_core::space::Distribution::to_unit)), so two
+/// distinct categories differ by at least `1/n`; equal categories map to the
+/// bit-identical coordinate. Any tolerance far below `1/n` separates the two.
+const HAMMING_TOL: f64 = 1e-9;
+
+/// The Matérn-5/2 **correlation** of a squared scaled distance
+/// `s = Σ_d w_d·δ_d²` (with `w_d = 1/ℓ_d²`):
+/// `m(s) = (1 + √(5s) + 5s/3)·exp(−√(5s))`.
+///
+/// This is the parametrization Optuna's `Matern52Kernel` uses
+/// (`optuna/_gp/gp.py`): the ARD kernel multiplies it by `σ_f²`. With
+/// `s = r²/ℓ²` it equals [`matern52`]`(r, ℓ, 1)`. A non-positive `s` returns `1`.
+///
+/// ```
+/// use atune::gp::{matern52, matern52_squared};
+///
+/// let (r, l) = (0.5_f64, 0.7_f64);
+/// assert!((matern52_squared(r * r / (l * l)) - matern52(r, l, 1.0)).abs() < 1e-15);
+/// assert_eq!(matern52_squared(0.0), 1.0);
+/// ```
+#[must_use]
+pub fn matern52_squared(s: f64) -> f64 {
+    if s <= 0.0 {
+        return 1.0;
+    }
+    let root = (5.0 * s).sqrt();
+    (5.0_f64 / 3.0).mul_add(s, root + 1.0) * (-root).exp()
+}
+
+/// The derivative `dm/ds = −(5/6)·(1 + √(5s))·exp(−√(5s))` of
+/// [`matern52_squared`] with respect to the squared scaled distance — the
+/// closed form Optuna saves in `Matern52Kernel.forward` because autograd is
+/// unstable at `s = 0`. Finite (`−5/6`) at `s = 0`.
+pub(crate) fn matern52_squared_derivative(s: f64) -> f64 {
+    let root = (5.0 * s.max(0.0)).sqrt();
+    (-5.0 / 6.0) * (1.0 + root) * (-root).exp()
+}
+
+/// The per-dimension squared difference the ARD kernel sums: `(a − b)²` on a
+/// continuous axis, and the **Hamming** indicator `1[a ≠ b]` on a categorical
+/// one (Optuna's `GPRegressor.kernel`).
+pub(crate) fn axis_squared_difference(a: f64, b: f64, categorical: bool) -> f64 {
+    let d = a - b;
+    if categorical {
+        if d.abs() > HAMMING_TOL { 1.0 } else { 0.0 }
+    } else {
+        d * d
+    }
+}
+
+/// A Matérn-5/2 kernel with **one lengthscale per dimension** (automatic
+/// relevance determination) and an optional **Hamming distance** on
+/// categorical dimensions.
+///
+/// `k(x, x') = σ_f²·m(Σ_d w_d·δ_d(x, x'))`, where `w_d = 1/ℓ_d²` is the inverse
+/// squared lengthscale, `δ_d = (x_d − x'_d)²` on a continuous axis and
+/// `1[x_d ≠ x'_d]` on a categorical one, and `m` is [`matern52_squared`]. This is
+/// the kernel of Optuna's `GPRegressor` (`optuna/_gp/gp.py`,
+/// `inverse_squared_lengthscales`); `GpEi`'s opt-in ARD and mixed-space
+/// settings fit it by maximizing the marginal likelihood plus Optuna's prior
+/// (`optuna/_gp/prior.py`).
+///
+/// ```
+/// use atune::gp::{ArdMatern52, matern52};
+///
+/// // ℓ = (0.5, 2.0): the first axis is the relevant one.
+/// let k = ArdMatern52::new(vec![4.0, 0.25], 1.0, vec![false, false]);
+/// let along_short = k.eval(&[0.0, 0.0], &[0.3, 0.0]);
+/// let along_long = k.eval(&[0.0, 0.0], &[0.0, 0.3]);
+/// assert!(along_short < along_long);
+/// assert!((along_short - matern52(0.3, 0.5, 1.0)).abs() < 1e-12);
+///
+/// // A categorical axis counts any change as distance 1.
+/// let c = ArdMatern52::new(vec![1.0], 1.0, vec![true]);
+/// assert_eq!(c.eval(&[0.25], &[0.75]), c.eval(&[0.25], &[0.26]));
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArdMatern52 {
+    /// The inverse squared lengthscale `w_d = 1/ℓ_d²` of each dimension.
+    inverse_squared_lengthscales: Vec<f64>,
+    /// Whether each dimension uses the Hamming distance (empty means none).
+    categorical: Vec<bool>,
+    /// The signal variance `σ_f²`.
+    signal_variance: f64,
+    /// The geometric mean of the per-dimension lengthscales, the scalar summary
+    /// [`Gp::lengthscale`](crate::gp::Gp::lengthscale) reports.
+    mean_lengthscale: f64,
+}
+
+impl ArdMatern52 {
+    /// A kernel with the given inverse squared lengthscales, signal variance and
+    /// categorical mask.
+    ///
+    /// `categorical` may be empty (every axis continuous); otherwise entry `d`
+    /// selects the Hamming distance on dimension `d`, and a missing entry reads as
+    /// continuous.
+    #[must_use]
+    pub fn new(
+        inverse_squared_lengthscales: Vec<f64>,
+        signal_variance: f64,
+        categorical: Vec<bool>,
+    ) -> Self {
+        let count = inverse_squared_lengthscales.len().max(1);
+        let log_sum: f64 = inverse_squared_lengthscales
+            .iter()
+            .map(|w| -0.5 * w.ln())
+            .sum();
+        let mean_lengthscale =
+            (log_sum / f64::from(u32::try_from(count).unwrap_or(u32::MAX))).exp();
+        Self {
+            inverse_squared_lengthscales,
+            categorical,
+            signal_variance,
+            mean_lengthscale,
+        }
+    }
+
+    /// The inverse squared lengthscales `w_d = 1/ℓ_d²`.
+    #[must_use]
+    pub fn inverse_squared_lengthscales(&self) -> &[f64] {
+        &self.inverse_squared_lengthscales
+    }
+
+    /// The per-dimension lengthscales `ℓ_d = 1/√w_d`.
+    #[must_use]
+    pub fn lengthscales(&self) -> Vec<f64> {
+        self.inverse_squared_lengthscales
+            .iter()
+            .map(|w| 1.0 / w.sqrt())
+            .collect()
+    }
+
+    /// The categorical mask (empty when every axis is continuous).
+    #[must_use]
+    pub fn categorical(&self) -> &[bool] {
+        &self.categorical
+    }
+
+    /// The signal variance `σ_f²`.
+    #[must_use]
+    pub const fn signal_variance(&self) -> f64 {
+        self.signal_variance
+    }
+
+    /// The geometric mean of the per-dimension lengthscales.
+    #[must_use]
+    pub const fn mean_lengthscale(&self) -> f64 {
+        self.mean_lengthscale
+    }
+
+    /// Whether dimension `d` uses the Hamming distance.
+    fn is_categorical(&self, d: usize) -> bool {
+        self.categorical.get(d).copied().unwrap_or(false)
+    }
+
+    /// The squared scaled distance `Σ_d w_d·δ_d(a, b)` over the shared prefix.
+    #[must_use]
+    pub fn squared_distance(&self, a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b.iter())
+            .zip(self.inverse_squared_lengthscales.iter())
+            .enumerate()
+            .map(|(d, ((x, y), w))| w * axis_squared_difference(*x, *y, self.is_categorical(d)))
+            .sum()
+    }
+
+    /// The covariance between two unit-space points `a` and `b`.
+    #[must_use]
+    pub fn eval(&self, a: &[f64], b: &[f64]) -> f64 {
+        self.signal_variance * matern52_squared(self.squared_distance(a, b))
     }
 }
 

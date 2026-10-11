@@ -1,16 +1,32 @@
 """Static consumer fixture for the installed atune wheel.
 
 The fixture intentionally constructs every public sampler and scheduler
-factory. It is checked against the wheel, not the source tree, so a missing
-subpackage stub or an omitted wheel file fails the same way for users.
+factory and both in-run population controllers. It is checked against the
+wheel, not the source tree, so a missing subpackage stub or an omitted wheel
+file fails the same way for users.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+import atune
 import numpy.typing
-from atune.samplers import CmaEs, Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe
+from atune import Study
+from atune.pb2 import InRunPopulation, Ipbt
+from atune.samplers import (
+    Auto,
+    Carbs,
+    CmaEs,
+    Dehb,
+    GpEi,
+    Grid,
+    Nsga2,
+    Qmc,
+    Random,
+    Sampler,
+    Tpe,
+)
 from atune.schedulers import (
     Asha,
     Hyperband,
@@ -22,9 +38,6 @@ from atune.schedulers import (
     Wilcoxon,
 )
 
-import atune
-from atune import Study
-
 samplers: tuple[Sampler, ...] = (
     CmaEs(),
     Dehb(1, 8),
@@ -32,7 +45,10 @@ samplers: tuple[Sampler, ...] = (
     Nsga2(),
     Qmc(),
     Random(),
-    Tpe(),
+    Tpe(constraints=True),
+    GpEi(n_startup_trials=2),
+    Carbs(),
+    Auto({"x": {"kind": "float", "low": -1.0, "high": 1.0}}, n_trials=16),
 )
 
 schedulers: tuple[Scheduler, ...] = (
@@ -48,6 +64,9 @@ schedulers: tuple[Scheduler, ...] = (
 
 def objective(trial: atune.Trial) -> float:
     value = trial.suggest_float("x", -1.0, 1.0)
+    trial.set_constraint("limit", value - 0.8)
+    named: dict[str, float] = trial.constraints
+    assert "limit" in named
     return value * value
 
 
@@ -61,3 +80,47 @@ study.optimize(objective, n_trials=1)
 frozen_trial: atune.FrozenTrial = study.trials[0]
 constraints: list[float] | None = frozen_trial.constraints
 dataframe: dict[str, numpy.typing.NDArray[Any] | list[Any]] = study.trials_dataframe()
+
+
+history = atune.create_trial(value=1.0, constraints={"limit": -1})
+study.add_trial(history)
+study.add_trials(iter([history]))
+callback = atune.MaxTrialsCallback(5, states=[atune.TrialState.COMPLETE])
+study.optimize(objective, callbacks=[callback])
+multi = atune.create_study(
+    directions=["minimize", "maximize"],
+    sampler=Nsga2(),
+    search_space={"x": {"kind": "float", "low": -1.0, "high": 1.0}},
+)
+
+
+population_space: dict[str, dict[str, Any]] = {
+    "x": {"kind": "float", "low": 0.0, "high": 1.0}
+}
+population = InRunPopulation(population_space, 4, initial={0: {"x": 0.5}}, seed=9)
+population_members: int = population.members
+population_observations: int = population.observations
+population_params: dict[str, float | int] = population.params(0)
+population_lineage: list[dict[str, Any]] = population.lineage(0)
+population_best: int | None = population.best()
+population.report(0, 0.0, 1.0, feasible=True)
+population_exploits: list[dict[str, Any]] = population.decide()
+population_snapshot: bytes = population.snapshot()
+population.restore(population_snapshot)
+
+ipbt = Ipbt(population_space, 4, 10.0, 1.0, shrink=0.2, perturb=0.1, seed=9)
+ipbt_members: int = ipbt.members
+ipbt_slots: int = ipbt.slots
+ipbt_round: dict[str, Any] | None = ipbt.round()
+ipbt_params: dict[str, float | int] = ipbt.params(0)
+ipbt.report_start(0, 1.0)
+ipbt.report(0, 2.0)
+ipbt_best: dict[str, Any] | None = ipbt.best()
+ipbt_restarts: int = ipbt.restarts
+ipbt_clock: float = ipbt.clock
+ipbt_snapshot: bytes = ipbt.snapshot()
+ipbt.restore(ipbt_snapshot)
+
+
+def decide_ipbt(controller: Ipbt) -> list[dict[str, Any]]:
+    return controller.decide()

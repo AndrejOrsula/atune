@@ -302,7 +302,17 @@ impl Objective for PyObjective {
                     return Err(objective_error("could not construct the Trial handle"));
                 }
             };
-            let call = self.obj.call1(py, (bound,));
+            let mut call = self.obj.call1(py, (&bound,));
+            // Schema and storage errors remain typed Python exceptions. An
+            // objective's original failure remains authoritative if it raised.
+            if let Err(error) = bound.borrow().flush_constraints()
+                && (call.is_ok()
+                    || call.as_ref().is_err_and(|error| {
+                        is_pruned(py, error) || error.is_instance_of::<Paused>(py)
+                    }))
+            {
+                call = Err(error);
+            }
             // Retire the borrowed handle before core moves or drops its stack
             // context. The atomic flip is safe if Python holds the handle past
             // this objective call or releases it on another thread.
@@ -312,9 +322,7 @@ impl Objective for PyObjective {
                     Ok(outcome) => Ok(outcome),
                     Err(message) => Err(objective_error(&message)),
                 },
-                Err(error) if error.is_instance_of::<Pruned>(py) => {
-                    Err(atune_facade::Error::TrialPruned)
-                }
+                Err(error) if is_pruned(py, &error) => Err(atune_facade::Error::TrialPruned),
                 Err(error) if error.is_instance_of::<Paused>(py) => {
                     Err(atune_facade::Error::TrialPaused)
                 }
@@ -326,6 +334,23 @@ impl Objective for PyObjective {
             }
         })
     }
+}
+
+/// Optuna stays optional: consult only an already-imported module, and match
+/// the actual exception class (including subclasses), never its name.
+fn is_pruned(py: Python<'_>, error: &PyErr) -> bool {
+    if error.is_instance_of::<Pruned>(py) {
+        return true;
+    }
+    let resolved = || -> PyResult<bool> {
+        let modules = py.import("sys")?.getattr("modules")?;
+        let Some(optuna) = modules.cast::<pyo3::types::PyDict>()?.get_item("optuna")? else {
+            return Ok(false);
+        };
+        let class = optuna.getattr("TrialPruned")?;
+        Ok(error.matches(py, class)?)
+    };
+    resolved().unwrap_or(false)
 }
 
 fn objective_error(message: &str) -> atune_facade::Error {

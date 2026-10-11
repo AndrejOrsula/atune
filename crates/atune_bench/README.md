@@ -3,7 +3,7 @@
 Where atune's algorithms are held to a number. Internal tooling
 (`publish = false`), not part of the public API.
 
-It has three faces over one shared engine (the `harness` module, which drives the
+Its sampler-quality faces share one engine (the `harness` module, which drives the
 real samplers and schedulers at their own seams — nothing here re-implements
 one):
 
@@ -62,6 +62,20 @@ cost:
 `cmaes_oracle.rs`, `nsga2_oracle.rs`, `fanova_oracle.rs`, `online_oracle.rs`,
 `freeze_thaw_oracle.rs`, `gp_oracle.rs`, `pb2_oracle.rs` and `carbs_oracle.rs`,
 over the problem families in `src/synthetic.rs` and `src/problem.rs`.
+
+The multi-objective problems live in `src/nsga2_bench.rs` (`MoProblem`). The
+NSGA-II oracle gates on ZDT1, ZDT2, DTLZ2 and CONSTR; the rest of the
+continuous ZDT/DTLZ family — ZDT3, ZDT4, ZDT6 and DTLZ1, DTLZ3–DTLZ7, all DTLZ
+at three objectives — is in `src/nsga2_bench/suite.rs`, with the same analytic
+front, reference point and front metrics, so any of them can be passed to
+`run_multi_objective`. `MoProblem::suite()` lists all twelve at the papers'
+canonical dimensions. Their unit tests check that Pareto-optimal decision
+vectors evaluate onto the analytic front, along with dimensions, bounds, and
+the numerical front constants; no oracle threshold is asserted on them:
+
+```console
+cargo test --locked -p atune_bench --lib nsga2_bench::suite
+```
 
 Two rules they share, and they are the point of the file count:
 
@@ -195,3 +209,58 @@ matrix — every atune arm against an Optuna reference arm on the same problems,
 budget and seeds, distilled into the candidate benchmark page — lives in
 [`bench/`](bench/README.md), whose README owns its reproduction, committed
 artifacts, and candidate-review rule.
+
+## Storage ask/tell overhead (`atune-overhead`)
+
+This separate host arm drives the real `Study` API with `Random`: ask, suggest
+one uniform float `x` in `[-1, 1]`, tell a constant `0.0`. It measures storage
+and study bookkeeping with a zero-cost objective, including suggestion and
+terminal persistence. Memory, native journal (`.atj`), and SQLite (`.db`) use
+fresh owned temporary storage for every count/backend/repeat. Normal tests use
+tiny counts and assert stored completed-trial counts and directory cleanup.
+The default `overhead` feature enables `system` and SQLite; use
+`--no-default-features` for the existing sampler-only seam.
+
+Full 10³/10⁴/10⁵ measurements are **pending owner authorization**. No scale
+numbers have been recorded. After authorization, from the workspace root:
+
+```sh
+env -u LD_PRELOAD -u RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR=target/benchmark-work/target-track3 CARGO_BUILD_JOBS=2 cargo run --locked --release -p atune_bench --bin atune-overhead -- --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out target/benchmark-work/atune-overhead.json
+```
+
+The pinned Python reference command and shared JSON protocol live in the
+[bench README](bench/README.md#storage-overhead-references). Reference calls pay
+their Python binding/runtime cost; native calls run directly in Rust. Compare
+matching backend/count/repeat rows with those surfaces stated. Published
+results may be measured tables without verdicts; storage/view fixes wait for
+the authorized measurement.
+
+### TPE per-ask scale arm
+
+`--sampler tpe` runs the same harness with atune's default `Tpe`
+(Optuna-matching defaults: 10 startup trials, 24 EI candidates) and tells
+`x²` rather than a constant. The report's `protocol` field is
+`tpe-ask-suggest-tell-square-v1`, and storage validation checks that every
+stored value is the square of its stored `x`. Each row's median covers the
+trailing window of that count's study, so it gives the per-ask cost of TPE
+with about N trials already in the history. The default `--sampler random`
+leaves the storage arm unchanged. The normal tests run it only at 50 and 200
+trials, with the memory backend.
+
+Full 10³/10⁴/10⁵ TPE measurements are also **pending owner authorization**,
+and no numbers have been recorded. TPE refits its densities to the study's
+history on every decision, so expect the 10⁵ count to dominate the run time.
+After authorization, from the workspace root:
+
+```sh
+env -u LD_PRELOAD -u RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR=target/benchmark-work/target-track3 CARGO_BUILD_JOBS=2 cargo run --locked --release -p atune_bench --bin atune-overhead -- --sampler tpe --trials 1000,10000,100000 --backends mem --seed 20261010 --repeats 3 --out target/benchmark-work/atune-tpe-overhead.json
+```
+
+Smoke run (seconds; this is not a measurement):
+
+```sh
+cargo run --locked -p atune_bench --bin atune-overhead -- --sampler tpe --trials 200 --backends mem --out target/benchmark-work/atune-tpe-smoke.json
+```
+
+There is no Python reference for the TPE protocol yet. `overhead.py` emits
+only `random-ask-suggest-tell-zero-v1`.

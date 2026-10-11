@@ -175,7 +175,7 @@ pub use atune_core;
 // in a module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
-pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
+pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
 pub use atune_core::scheduler::{
     AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner, NopScheduler,
     Patient, Pbt, Scheduler, WilcoxonPruner,
@@ -389,10 +389,11 @@ pub mod sampler {
     #[cfg(feature = "gp")]
     pub use crate::gp::{GpEi, HyperFit};
     pub use atune_core::sampler::{
-        DEFAULT_CROSSOVER_ETA, DEFAULT_CROSSOVER_PROB, DEFAULT_MUTATION_ETA,
-        DEFAULT_MUTATION_FACTOR, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB, Dehb, Grid,
-        MAX_POPULATION_SIZE, MAX_TOTAL_POP_SIZE, MIN_POPULATION_SIZE, Nsga2, Qmc, Random, Sampler,
-        SamplerState, Tpe, dehb, nsga2,
+        DEFAULT_CROSSOVER_ETA, DEFAULT_CROSSOVER_PROB, DEFAULT_DIVIDING_PARAMETER,
+        DEFAULT_MUTATION_ETA, DEFAULT_MUTATION_FACTOR, DEFAULT_POPULATION_SIZE,
+        DEFAULT_SWAPPING_PROB, Dehb, Grid, HALTON_DIMENSIONS, MAX_POPULATION_SIZE,
+        MAX_REFERENCE_POINTS, MAX_TOTAL_POP_SIZE, MIN_POPULATION_SIZE, Nsga2, Nsga3, Qmc,
+        QmcSequence, Random, Sampler, SamplerState, Tpe, dehb, nsga2, nsga3,
     };
 }
 
@@ -425,9 +426,9 @@ pub mod scheduler {
         DEFAULT_PERTURB_UP, DEFAULT_REDUCTION_FACTOR, DEFAULT_TOP_FRACTION, Decision, Dispersion,
         FREEZE_THAW_BLOB_KIND, FREEZE_THAW_BLOB_VERSION, FanReportMode, FreezeThaw,
         HyperbandPruner, MIN_ALPHA, MIN_REDUCTION_FACTOR, MedianPruner, NopScheduler, Patient, Pbt,
-        Perturb, Pow3Fit, REMAINING_FACTOR, RungLadder, RungOccupancy, RungTable, Scheduler,
-        SchedulerState, TieBreak, WilcoxonPruner, WilcoxonReport, bracket_of, crc32_ieee, fit_pow3,
-        is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
+        Perturb, Pow3Fit, REMAINING_FACTOR, RestartMode, RungLadder, RungOccupancy, RungTable,
+        Scheduler, SchedulerState, TieBreak, WilcoxonPruner, WilcoxonReport, bracket_of,
+        crc32_ieee, fit_pow3, is_promotable, wilcoxon_signed_rank, wilcoxon_worse,
     };
     pub use atune_core::scheduler::{PopulationDecision, PopulationReport, PopulationReportMode};
 }
@@ -482,8 +483,8 @@ pub mod pareto {
     pub use atune_core::pareto::{
         CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, MAX_EXACT_HYPERVOLUME_DIM, Point,
         TrialConstraints, constrained_dominates, constraint_scope, crowding_distance, dominates,
-        fast_non_dominated_sort, hypervolume, is_feasible, nadir_point, non_domination_ranks,
-        pareto_front_indices, total_violation, worst_constraints,
+        fast_non_dominated_sort, hssp, hypervolume, hypervolume_wfg, is_feasible, nadir_point,
+        non_domination_ranks, pareto_front_indices, total_violation, worst_constraints,
     };
 }
 
@@ -520,7 +521,7 @@ pub mod storage {
         ImportTrialOutcome, LeaseObservation, MemStorage, OutboxAdvanceRequest, OutboxCursor,
         OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent, OutboxEffectKey, OutboxKey,
         OutboxPage, OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, ParamWrite,
-        RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+        RenewRequest, ReplacementOutcome, ReplacementRestart, ReplacementSpec, ReservationOutcome,
         ReserveAndCreateRequest, ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest,
         StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome,
         StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
@@ -543,7 +544,8 @@ pub mod storage {
 pub mod exec {
     #[cfg(feature = "system")]
     pub use atune_core::exec::{
-        CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_SEED,
+        CappedRun, CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_EVALUATE, ENV_RECIPE,
+        ENV_RESTART_MODE, ENV_RESTART_NOISE, ENV_RESTART_SEED, ENV_RESTART_SHRINK, ENV_SEED,
         ENV_SPACEDECK_CLI, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER,
         ENV_TRIAL_WORKER, PRUNE_EXIT_CODE, SpacedeckExecutor, Subprocess, SubprocessError,
         run_capped, run_capped_in_parent_group,
@@ -567,10 +569,14 @@ pub mod checkpoint {
 /// Studies: configuration, budgets, the read snapshot, and the loop.
 pub mod study {
     pub use atune_core::study::{
-        Budget, Cursor, Direction, FinalReport, LineageEntry, ReevalEntry, ResourceUnit,
-        RetryPolicy, RetryRecord, StopHandle, Study, StudyBuilder, StudyCatalog, StudyConfig,
-        StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator, StudyObserver, StudyReader,
-        StudySnapshot, StudySummary, StudyView, TracingObserver, fork_lineage,
+        Budget, Cursor, Direction, ESTIMATE_BLOB_KIND, ESTIMATE_BLOB_VERSION, EstimateRecord,
+        EstimateSource, Evaluation, EvaluationStage, FinalReport, ForkOrigin, LINEAGE_BLOB_KIND,
+        LINEAGE_BLOB_VERSION, LedgerEntry, LedgerEvaluation, LineageEntry, RECIPE_SCHEMA,
+        RECIPE_VERSION, Recipe, RecipeEvent, RecipeSegment, ReevalEntry, ResourceLedger,
+        ResourceUnit, Restart, RetryPolicy, RetryRecord, StopHandle, Study, StudyBuilder,
+        StudyCatalog, StudyConfig, StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator,
+        StudyObserver, StudyReader, StudySnapshot, StudySummary, StudyView, TracingObserver,
+        TrialEstimates, fork_lineage,
     };
 }
 
@@ -654,7 +660,7 @@ pub mod importance;
 // feature-gated surfaces so `atune::param_importances` resolves without a glob
 // (the `importance` module is their home; this is the convenience path).
 #[cfg(feature = "importance")]
-pub use importance::{normalized, param_importances};
+pub use importance::{PedAnova, normalized, param_importances};
 
 // `atune doctor`'s advisory engine (the `diagnose` feature). Same reason as
 // `importance` above for the plain `//` here: the module carries its own `//!`

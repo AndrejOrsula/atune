@@ -6,10 +6,10 @@
 //!   study, export it, and re-parse the op log with `serde_json` — so the format
 //!   is guarded on every `cargo test` without needing Python.
 //! - **A gated real round-trip**: export the same study to a file and shell out
-//!   to `python3 -c "import optuna; ..."` (Optuna 4.9), load it with
+//!   to `python3 -c "import optuna; ..."` (pinned Optuna 5.0.0), load it with
 //!   `optuna.load_study(JournalStorage(JournalFileBackend(path)))`, dump the
-//!   trials as JSON, and assert they match what atune exported. Skipped cleanly
-//!   when Optuna is not importable, so the normal gate does not need Python.
+//!   trials as JSON, and assert they match what atune exported. Explicitly ignored
+//!   outside the pinned environment; missing/wrong Optuna fails when invoked.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,6 +17,8 @@
     clippy::float_cmp,
     clippy::panic
 )]
+
+mod interop_support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -224,15 +226,7 @@ fn cli_export_of_missing_study_is_a_usage_error() {
     assert!(!path.exists(), "export must not create a missing journal");
 }
 
-// -------------------------------------------------------- real optuna 4.9
-
-/// `true` if `python3 -c "import optuna"` succeeds — the gate for the round-trip.
-fn optuna_importable() -> bool {
-    Command::new("python3")
-        .args(["-c", "import optuna"])
-        .status()
-        .is_ok_and(|status| status.success())
-}
+// -------------------------------------------------------- real optuna 5.0
 
 /// Loads `path` with Optuna and dumps its trials as JSON (via `python3`).
 fn optuna_dump(path: &Path, study_name: &str) -> Value {
@@ -264,7 +258,7 @@ print(json.dumps({
     "trials": trials,
 }))
 "#;
-    let output = Command::new("python3")
+    let output = Command::new(interop_support::pinned_python())
         .arg("-c")
         .arg(script)
         .arg(path)
@@ -313,11 +307,8 @@ fn state_name(state: TrialState) -> &'static str {
 }
 
 #[test]
-fn optuna_4_9_loads_and_matches_single_objective() {
-    if !optuna_importable() {
-        eprintln!("skipping optuna round-trip: `python3 -c import optuna` failed");
-        return;
-    }
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_0_loads_and_matches_single_objective() {
     let dir = tempfile::tempdir().unwrap();
     let atj = dir.path().join("s.atj");
     let optuna_log = dir.path().join("s.optuna.log");
@@ -399,11 +390,8 @@ fn optuna_4_9_loads_and_matches_single_objective() {
 }
 
 #[test]
-fn optuna_4_9_loads_and_matches_multi_objective() {
-    if !optuna_importable() {
-        eprintln!("skipping optuna round-trip: `python3 -c import optuna` failed");
-        return;
-    }
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_0_loads_and_matches_multi_objective() {
     let dir = tempfile::tempdir().unwrap();
     let atj = dir.path().join("m.atj");
     let optuna_log = dir.path().join("m.optuna.log");
@@ -438,3 +426,137 @@ fn optuna_4_9_loads_and_matches_multi_objective() {
         assert_eq!(got, expected, "values of #{}", mine.number.get());
     }
 }
+
+/// Load both formats under a non-UTC local zone and resume each with both samplers.
+#[test]
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_0_constrained_journal_and_rdb_resume_without_warnings() {
+    use atune::clock::ManualClock;
+    use atune::storage::MemStorage;
+
+    let clock = Arc::new(ManualClock::new(1_609_459_200_123));
+    let storage = Arc::new(MemStorage::with_clock(clock.clone()));
+    let study = Study::builder()
+        .storage(storage)
+        .clock(clock.clone())
+        .create(
+            StudyConfig::new("constrained")
+                .with_directions([Direction::Minimize, Direction::Maximize])
+                .unwrap(),
+        )
+        .unwrap();
+    for x in [0.2, 0.4, 0.6, 0.8] {
+        let mut ctx = study.ask().unwrap().unwrap();
+        let _ = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap();
+        ctx.record_constraints(&[x - 0.5, 0.25 - x]).unwrap();
+        clock.advance(1234);
+        study.tell(ctx, vec![x * x, x].into()).unwrap();
+    }
+    let expected: Vec<Value> = study.snapshot().unwrap().view().all().map(|trial| {
+        serde_json::json!({"constraints": trial.constraints, "start": trial.created_at_millis, "complete": trial.finished_at_millis})
+    }).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("constrained.journal");
+    let rdb = dir.path().join("constrained.db");
+    optuna_compat::export_study(&study, std::fs::File::create(&journal).unwrap()).unwrap();
+    optuna_compat::export_study_rdb(&study, &rdb).unwrap();
+    let script = CONSTRAINED_ROUNDTRIP_SCRIPT;
+    let output = Command::new(interop_support::pinned_python())
+        .args(["-c", script])
+        .arg(&journal)
+        .arg(&rdb)
+        .arg(serde_json::to_string(&expected).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Python interop oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["checks"],
+        serde_json::json!([
+            "journal:NSGAIISampler",
+            "journal:TPESampler",
+            "rdb:NSGAIISampler",
+            "rdb:TPESampler"
+        ])
+    );
+    assert_eq!(result["forced_timezone"], cfg!(unix));
+    if cfg!(unix) {
+        assert_eq!(result["timezone"], "EST");
+    }
+}
+
+// Python oracle kept separate so the Rust setup and assertions remain readable.
+const CONSTRAINED_ROUNDTRIP_SCRIPT: &str = r#"
+import json, os, shutil, sqlite3, sys, time, warnings
+from datetime import datetime, timezone
+import optuna
+assert optuna.__version__ == "5.0.0", optuna.__version__
+warnings.simplefilter("error")
+optuna.logging.set_verbosity(optuna.logging.CRITICAL)
+forced_timezone = hasattr(time, "tzset")
+if forced_timezone:
+    os.environ["TZ"] = "EST5"
+    time.tzset()
+    assert time.timezone == 5 * 3600
+expected = json.loads(sys.argv[3])
+def storage(path, kind):
+    if kind == "journal":
+        return optuna.storages.JournalStorage(optuna.storages.journal.JournalFileBackend(path))
+    return "sqlite:///" + os.path.abspath(path)
+def utc(millis):
+    return datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    trial.set_constraint("0", x - 0.5)
+    trial.set_constraint("1", 0.25 - x)
+    return x * x, x
+checks = []
+for kind, path in zip(("journal", "rdb"), sys.argv[1:3]):
+    loaded = optuna.load_study(study_name="constrained", storage=storage(path, kind))
+    assert [d.name for d in loaded.directions] == ["MINIMIZE", "MAXIMIZE"]
+    assert len(loaded.trials) == len(expected)
+    if kind == "journal":
+        with open(path, encoding="utf-8") as source:
+            records = [json.loads(line) for line in source]
+        records = [r for r in records if r["op_code"] == 4]
+        for record, truth in zip(records, expected):
+            for field, key in (("datetime_start", "start"), ("datetime_complete", "complete")):
+                assert record[field].endswith("+00:00"), record[field]
+                assert datetime.fromisoformat(record[field]) == utc(truth[key])
+            assert record["system_attrs"]["constraints"] == truth["constraints"]
+            assert "atune:constraints" not in record["user_attrs"]
+    else:
+        with sqlite3.connect(path) as connection:
+            assert connection.execute("SELECT schema_version, library_version FROM version_info").fetchone() == (12, "5.0.0")
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("v3.2.0.a",)
+            assert connection.execute("SELECT COUNT(*) FROM trial_system_attributes WHERE key='constraints'").fetchone()[0] == len(expected)
+            assert connection.execute("SELECT COUNT(*) FROM trial_user_attributes WHERE key='atune:constraints'").fetchone()[0] == 0
+            rows = connection.execute("SELECT datetime_start, datetime_complete FROM trials ORDER BY number").fetchall()
+            for row, truth in zip(rows, expected):
+                for text, key in zip(row, ("start", "complete")):
+                    assert datetime.fromisoformat(text) == utc(truth[key]).replace(tzinfo=None)
+                    assert "+" not in text and "T" not in text, text
+    for trial, truth in zip(loaded.trials, expected):
+        assert trial.constraints == {str(i): c for i, c in enumerate(truth["constraints"])}
+        for actual, key in ((trial.datetime_start, "start"), (trial.datetime_complete, "complete")):
+            instant = utc(truth[key])
+            wanted = instant.astimezone().replace(tzinfo=None)
+            assert actual == wanted, (kind, actual, wanted)
+    for name in ("NSGAIISampler", "TPESampler"):
+        copied = path + "." + name
+        shutil.copyfile(path, copied)
+        sampler = (optuna.samplers.NSGAIISampler(seed=7, population_size=2) if name == "NSGAIISampler"
+                   else optuna.samplers.TPESampler(seed=7, n_startup_trials=0))
+        resumed = optuna.load_study(study_name="constrained", storage=storage(copied, kind), sampler=sampler)
+        resumed.optimize(objective, n_trials=4)
+        assert len(resumed.trials) == len(expected) + 4
+        for trial in resumed.trials[len(expected):]:
+            x = trial.params["x"]
+            assert trial.constraints == {"0": x - 0.5, "1": 0.25 - x}
+        checks.append(kind + ":" + name)
+print(json.dumps({"version": optuna.__version__, "checks": checks, "timezone": time.tzname[0], "forced_timezone": forced_timezone}))
+"#;

@@ -1,8 +1,9 @@
 """Check that the universal documentation lock is current and hash-pinned.
 
-``requirements.in`` is the deliberately small direct input. ``requirements.txt``
-is generated from it with uv's universal resolver and carries hashes for every
-supported distribution. This command resolves into a temporary file and never
+``requirements.in`` is the deliberately small direct input, and
+``requirements-constraints.txt`` bounds transitive packages that a direct
+input cannot use yet. ``requirements.txt`` is generated from both with uv's
+universal resolver and carries hashes for every supported distribution. This command resolves into a temporary file and never
 rewrites the checked-in lock, so a stale lock is a hard failure in CI.
 """
 
@@ -18,8 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INPUT = ROOT / "docs" / "requirements.in"
 LOCK = ROOT / "docs" / "requirements.txt"
+CONSTRAINTS = ROOT / "docs" / "requirements-constraints.txt"
 COMPILE_COMMAND = (
     "uv pip compile --upgrade --universal --generate-hashes "
+    "--constraint docs/requirements-constraints.txt "
     "docs/requirements.in --output-file docs/requirements.txt"
 )
 PACKAGE_LINE = re.compile(
@@ -90,6 +93,8 @@ def check_shape() -> list[str]:
         return [f"missing direct input: {INPUT}"]
     if not LOCK.is_file():
         return [f"missing generated lock: {LOCK}"]
+    if not CONSTRAINTS.is_file():
+        return [f"missing transitive constraints: {CONSTRAINTS}"]
     try:
         direct = direct_requirements(INPUT.read_text(encoding="utf-8"))
     except ValueError as error:
@@ -134,6 +139,8 @@ def check_freshness() -> list[str]:
             "--upgrade",
             "--universal",
             "--generate-hashes",
+            "--constraint",
+            "docs/requirements-constraints.txt",
             "docs/requirements.in",
             "--custom-compile-command",
             COMPILE_COMMAND,

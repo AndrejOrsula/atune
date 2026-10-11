@@ -35,6 +35,7 @@ Usage: atune <COMMAND>
 - `atune trials` — List a study's trials
 - `atune export` — Export a study to an Optuna journal file (for optuna-dashboard)
 - `atune import` — Import an Optuna journal file into an atune storage
+- `atune recipe` — Export one trial's population-training recipe as JSON
 - `atune top` — Watch a study live in the terminal (a read-only viewer, no server)
 - `atune report` — Write a study as a self-contained static HTML report
 - `atune importance` — Rank a study's parameters by PED-ANOVA importance
@@ -298,6 +299,29 @@ Usage: atune import --storage <SPEC> <INPUT>
     Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`) files are plaintext. Require restrictive file permissions, an encrypted volume, and protected backups (encrypted when transferred).
 
     Required.
+- `-h, --help` — Print help (see a summary with '-h')
+
+## `atune recipe`
+
+Export one trial's population-training recipe as JSON
+
+```console
+Usage: atune recipe [OPTIONS] --study <PATH> --trial <N>
+```
+
+**Options**
+
+- `--study <PATH>` — The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or `atune://host:port` remote observer endpoint to read.
+
+    Remote observer traffic is plaintext TCP: atune provides no authentication and no TLS. Use loopback, or a private VPN with host firewall and cloud/network ACLs; use an mTLS proxy where client identity is required. A private LAN alone is not an identity boundary.
+
+    Required.
+- `--trial <N>` — The leaf trial's number
+
+    Required.
+- `--out <PATH>` — Write the recipe to this path instead of standard output (`-` is standard output).
+
+    The recipe carries trial parameters. Require restrictive file permissions when they are sensitive.
 - `-h, --help` — Print help (see a summary with '-h')
 
 ## `atune top`

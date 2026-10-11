@@ -16,6 +16,7 @@ harness, against an Optuna reference arm on the same problems, budget and seeds.
 | `summarize.py` | Distils a run into `summary.json` and the self-contained `benchmark.html` |
 | `summary.json`, `benchmark.html` | The committed artifacts of the last reviewed run |
 | `oracle.json` | The in-repo oracle's committed numbers (`ATUNE_BENCH_JSON=… cargo run --locked --release -p atune_bench --bin atune-bench -- 120 8`) — the file the guide's oracle tables cite; deterministic for fixed source, lockfile and toolchain |
+| `overhead.py`, `test_overhead.py` | Pinned sequential storage-overhead references and tiny smoke tests; separate from the kurobako artifacts |
 
 The raw `result.json` is **not** committed: it is tens of megabytes and fully
 regenerable. `summary.json` is the distilled record (mean curves + per-repeat
@@ -29,6 +30,9 @@ script distils its own run — `summary.json` and `benchmark.html`
 land in `$ARTIFACTS` (default: the output directory). Running
 the two halves by hand is how a page ends up captioned with default version
 strings instead of the ones that ran, so they are one command.
+
+The kurobako reference environment uses the existing hash lock:
+`python -m pip install --require-hashes --only-binary=:all: -r .github/release/python-benchmark-requirements.txt`.
 
 The cross-problem aggregate and Ackley(dim=6) tables quoted by
 `docs/explanation/benchmarks.md` are marked blocks rendered from the committed
@@ -131,3 +135,68 @@ Learned by running it, each one having cost a failed run:
 
 The bundled Optuna adapter documents the compatibility patch needed by
 kurobako's built-in bridge in `optuna_solver.py`.
+
+## Storage overhead references
+
+`overhead.py` shares the native `atune-overhead` protocol, separately from the
+kurobako suite. Optuna **5.0.0** uses `InMemoryStorage`,
+`JournalStorage(JournalFileBackend)`, and `RDBStorage` with SQLite. rustuna
+**0.1.1** exposes `InMemoryStorage`, `JournalFileStorage`, and `SQLite3Storage`;
+all three are included directly. Both use `RandomSampler(seed=...)`, one
+`suggest_float("x", -1.0, 1.0)` between ask and tell, and a constant `0.0`
+objective. Optuna logging is silenced. `--arms optuna` or `--arms rustuna`
+selects a subset; missing or mismatched selected package versions fail before
+any study runs. CPython ≥ 3.11 is required by rustuna.
+
+Full runs remain **pending owner authorization**. After authorization, install
+the exact references and run from the workspace root:
+
+```sh
+python3.11 -m venv target/benchmark-work/overhead-venv
+env -u LD_PRELOAD -u RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR=target/benchmark-work/target-track3 CARGO_BUILD_JOBS=2 target/benchmark-work/overhead-venv/bin/python -m pip install --only-binary=:all: optuna==5.0.0 rustuna==0.1.1
+env -u LD_PRELOAD -u RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR=target/benchmark-work/target-track3 CARGO_BUILD_JOBS=2 target/benchmark-work/overhead-venv/bin/python crates/atune_bench/bench/overhead.py --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out target/benchmark-work/python-overhead.json
+```
+
+Lock follow-up: add `.github/release/python-overhead-requirements.in/.txt`
+through the universal wheel/hash policy in
+`.github/release/check_python_locks.py`, and register its pair there. Offline
+universal resolution required an uncached rustuna registry download; no hashes
+were invented.
+The exact-version install above leaves transitive dependencies unlocked; the
+existing kurobako lock remains unchanged.
+
+Both commands require `--trials` and `--out`; there is no implicit measurement.
+Defaults: all three backends, seed `20261010`, one repeat. Repeat `r` (zero
+based) uses seed `seed + r`, bounded to U32 for both references. Each count,
+backend, and repeat starts a fresh study, rather than continuing a smaller one.
+Storage handles close and owned directories are removed before JSON is written.
+
+Shared JSON envelope: `schema = "atune.overhead"`, `version = 1`,
+`protocol = "random-ask-suggest-tell-zero-v1"` (the native binary's
+`--sampler tpe` arm writes `tpe-ask-suggest-tell-square-v1` instead, which has
+no Python reference; see the [crate README](../README.md#tpe-per-ask-scale-arm)), `identity`,
+`cleanup_completed`, and `rows`. Identity records host name, OS, architecture, toolchain
+(Python interpreter for references), full Git commit, and dirty state;
+unavailable probes are `null`. Each row records `arm`, `tool_version`,
+`backend`, `trials`, `repeat`, `seed`, `window`, `stored_trials`,
+`completed_trials`, `median_ns`, `q1_ns`, `q3_ns`, `iqr_ns`, and
+`total_wall_ns`. All timings are monotonic nanoseconds. Setup, final storage
+validation, statistics, and cleanup are excluded from wall timing; wall time
+covers the trial loop, including timer/sample bookkeeping. Per-trial time
+covers ask/suggestion/tell only. Rows validate completed zero-objective records
+with `x` present through storage before reporting success.
+
+The trailing window ending at N is `min(N, max(100, N // 100))`. Quartiles
+linearly interpolate the sorted samples at `(window - 1) * p` for
+`p = 0.25, 0.5, 0.75`; IQR is Q3 − Q1. Medians/IQR describe trials within
+one repeat, not uncertainty across repeats. For the scale quantity, divide a
+backend's median at 10⁵ by its median at 10³ for each matched arm/seed/repeat;
+retain the repeat spread. Python rows include binding/runtime overhead, while
+native rows use Rust calls. Backend durability defaults are those of each
+library; neither protocol changes them to force equivalence.
+
+Normal verification includes tiny `20,60` storage smoke tests:
+`cargo test --locked -p atune_bench` and
+`python -m pytest crates/atune_bench/bench -q` (install pytest in the reference
+environment). Python smoke tests skip missing imports with a reason and reject
+wrong installed versions. No scale numbers or verdicts are committed.

@@ -21,7 +21,9 @@ pub(crate) mod finalization;
 pub(crate) mod runtime;
 pub(crate) mod space_policy;
 
+mod estimate;
 mod handle;
+mod ledger;
 mod lineage;
 mod locator;
 mod observer;
@@ -33,8 +35,16 @@ mod view;
 #[cfg(test)]
 mod loop_tests;
 
+pub use estimate::{
+    ESTIMATE_BLOB_KIND, ESTIMATE_BLOB_VERSION, EstimateRecord, EstimateSource, Evaluation,
+    TrialEstimates,
+};
 pub use handle::{FinalReport, ReevalEntry, RetryPolicy, RetryRecord, Study, StudyBuilder};
-pub use lineage::{LineageEntry, fork_lineage};
+pub use ledger::{EvaluationStage, LedgerEntry, LedgerEvaluation, ResourceLedger};
+pub use lineage::{
+    ForkOrigin, LINEAGE_BLOB_KIND, LINEAGE_BLOB_VERSION, LineageEntry, RECIPE_SCHEMA,
+    RECIPE_VERSION, Recipe, RecipeEvent, RecipeSegment, Restart, fork_lineage,
+};
 pub use locator::StudyLocator;
 pub use observer::{StudyEvent, StudyObserver, TracingObserver};
 pub use reader::StudyReader;

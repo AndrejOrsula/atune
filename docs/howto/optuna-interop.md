@@ -29,8 +29,31 @@ from the binary and therefore cannot drift from it.
 The RDB output is the one to reach for if the goal is the dashboard:
 `optuna-dashboard sqlite:///PATH` opens it, as does
 `optuna.load_study(storage="sqlite:///PATH")`. Nothing atune-specific is needed on
-the Optuna side; the schema is Optuna's own, mirrored from what Optuna 4.9.0
-writes (schema version 12).
+the Optuna side; the schema is Optuna's own, verified against Optuna 5.0.0
+(schema version 12, Alembic head `v3.2.0.a`, library stamp `5.0.0`).
+
+Journal exports use UTC-aware timestamps with six fractional digits and
+`+00:00`; Optuna 5 loads them as local naive datetimes representing the same
+instant. RDB timestamps remain naive UTC in the database; Optuna 5 also converts
+them to local naive datetimes when loading trials.
+
+## Constraints
+
+A trial's canonical constraint vector exports as the Optuna **system attr**
+`constraints`, a list of floats, in both formats. Optuna 5's `trial.constraints`
+exposes these entries as keys `"0"`, `"1"`, and so on. Per-replicate constraints
+stay in the existing fan payloads.
+
+Import reads this list and Optuna 5's named `constraints:<key>` system attrs.
+Named entries override matching list indices. ASCII unsigned decimal keys sort
+by numeric value (arbitrary length, lexical ties), followed by other keys in
+lexical order: `"2"` precedes `"10"`, which precedes `"c0"`. Each non-empty
+constraint declaration in a study must have the same key set; inconsistent
+keys or widths return `Error::Incompatible` before any destination mutation.
+Empty declarations remain unconstrained. Names are mapped into vector positions;
+atune does not retain the source constraint names. Legacy atune user attr
+`atune:constraints` remains a read alias when system constraints are absent.
+Other system attrs are skipped and counted.
 
 ## Import an Optuna study into atune
 
@@ -39,6 +62,14 @@ the study through atune's storage seam: distributions parsed by parameter name,
 categoricals resolved by label, non-finite values decoded from Optuna's string
 tokens. It reports what it did as counts, which is how you find out that something
 was skipped rather than discovering it later.
+
+The importer also reads **rustuna 0.1.1** journals. Its `user_attr_str` values
+remain strings; `system_attr_str` constraint values parse as decimal numbers.
+When these maps are present, their companion `{"rustuna": null}` dummy maps are
+ignored. `DISCARD_TRIALS` (op 10) is validated, skipped and counted with a report
+note; discarded trials remain visible, matching Optuna 5 and rustuna's default
+replay. Malformed operations abort. Empty parameter names are explicitly refused
+with `Error::Incompatible`, because atune's search space requires non-empty names.
 
 The reverse of the RDB path does not exist: atune writes Optuna's database but does
 not read it. If your study is in an RDB, export it from Optuna to a journal first.
@@ -78,8 +109,14 @@ regression-tested against a real Optuna load.
 ## What verifies this page
 
 The command surface is generated in the [CLI reference](../reference/cli.md).
-CLI integration tests cover import/export, and Optuna-dependent journal and RDB
-loads run when Optuna is installed. This page has no runnable example of its own.
+CLI integration tests cover import/export, including SHA-256-pinned Optuna 5.0.0
+and rustuna 0.1.1 fixtures.
+Real round trips are an explicit ignored gate, run in CI using CPython 3.10 and
+`.github/release/python-interop-requirements.txt`. Set `ATUNE_OPTUNA_PYTHON` to
+that environment's interpreter and run the [interop gate](../project/contributing.md#the-gates).
+The tests fail if Optuna is missing or its version differs from `5.0.0`; they
+verify both constrained exports and warning-free NSGA-II/TPE continuation.
+This page has no runnable example of its own.
 
 ## Next
 

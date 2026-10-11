@@ -265,8 +265,14 @@ pub(crate) fn wilcoxon(
 /// final report step: a report at or past it is recorded but never forks.
 /// `tie_break` is `"strict"` (default: members tied with the reporter never
 /// count against it, so a fully tied population never exploits) or `"seeded"`
-/// (the reporter takes a reproducible random place among its ties). A zero
-/// interval or horizon raises.
+/// (the reporter takes a reproducible random place among its ties).
+/// `restart` makes every exploit a restart instead of a fork: `None` (default)
+/// forks, `"fresh"` starts the child from scratch with the donor's mutated
+/// configuration and no checkpoint, and `"shrink_perturb"` loads the donor's
+/// checkpoint, then shrinks it by `shrink` (in `(0, 1]`) and adds noise of
+/// scale `noise` (finite, non-negative); both are required for
+/// `"shrink_perturb"` and rejected otherwise. The child reads its restart
+/// from `Trial.restart`. A zero interval or horizon raises.
 #[pyfunction]
 #[pyo3(
     name = "Pbt",
@@ -280,6 +286,9 @@ pub(crate) fn wilcoxon(
         frozen=None,
         horizon=None,
         tie_break="strict",
+        restart=None,
+        shrink=None,
+        noise=None,
     )
 )]
 #[allow(
@@ -299,19 +308,13 @@ pub(crate) fn pbt(
     frozen: Option<Vec<String>>,
     horizon: Option<u64>,
     tie_break: &str,
+    restart: Option<&str>,
+    shrink: Option<f64>,
+    noise: Option<f64>,
 ) -> PyResult<Scheduler> {
-    use atune_facade::scheduler::{Pbt, Perturb, TieBreak};
+    use atune_facade::scheduler::{Pbt, Perturb};
 
-    let ties = match tie_break {
-        "strict" => TieBreak::Strict,
-        "seeded" => TieBreak::Seeded,
-        other => {
-            return Err(AtuneError::new_err(format!(
-                "tie_break must be \"strict\" or \"seeded\", got {other:?}"
-            )));
-        }
-    };
-
+    let ties = tie_break_from(tie_break)?;
     let mut scheduler = Pbt::new(interval)
         .map_err(err_to_py)?
         .with_bottom_fraction(bottom_fraction)
@@ -329,7 +332,214 @@ pub(crate) fn pbt(
     if let Some(names) = frozen {
         scheduler = scheduler.with_frozen(names);
     }
+    if let Some(mode) = restart_mode(restart, shrink, noise)? {
+        scheduler = scheduler.with_restart(mode);
+    }
     Ok(Scheduler {
         inner: Arc::new(scheduler),
     })
+}
+
+/// Population-based bandits (`atune.schedulers.Pb2`).
+///
+/// [`Pbt`](pbt)'s exploit — the same `interval`, quantiles, `frozen`,
+/// `horizon`, `tie_break` and `restart` keywords — with an explore step that
+/// maximizes a time-varying GP-UCB acquisition over the population's
+/// improvement history instead of a random perturbation. `beta` fixes the UCB
+/// weight (default: PB2's schedule), `candidates` is the seeded acquisition
+/// candidate count (1 to 4096), `gp_exploit=False` uses the random
+/// perturbation (the ablation's control arm), and `variance_aware=True` skips
+/// an exploit whose deficit is within the field's fitness noise.
+///
+/// Six opt-in model fixes, all off by default so default output is unchanged:
+/// `estimated_noise` fits the GP's observation noise; `round_time` counts GP
+/// time in intervals so early data can be forgotten; `segments` reads one
+/// improvement row per interval of every trial, roots included;
+/// `start_fitness` (needs `segments`) adds the fitness a segment started from
+/// as a GP input; `sibling_diversity` repels proposals from the configurations
+/// already at the boundary and rejects duplicates; `trust_region` confines the
+/// explore step to a unit-space box of that half-width around the parent (in
+/// `(0, 1]`; the in-run controller uses `0.2`). Invalid settings raise.
+#[pyfunction]
+#[pyo3(
+    name = "Pb2",
+    signature = (
+        interval,
+        *,
+        bottom_fraction=0.2,
+        top_fraction=0.2,
+        frozen=None,
+        horizon=None,
+        tie_break="strict",
+        restart=None,
+        shrink=None,
+        noise=None,
+        beta=None,
+        candidates=256,
+        gp_exploit=true,
+        variance_aware=false,
+        estimated_noise=false,
+        round_time=false,
+        segments=false,
+        start_fitness=false,
+        sibling_diversity=false,
+        trust_region=None,
+    )
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "pyo3 extracts the frozen names into an owned Vec"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "each argument is one keyword of the Python factory"
+)]
+pub(crate) fn pb2(
+    interval: u64,
+    bottom_fraction: f64,
+    top_fraction: f64,
+    frozen: Option<Vec<String>>,
+    horizon: Option<u64>,
+    tie_break: &str,
+    restart: Option<&str>,
+    shrink: Option<f64>,
+    noise: Option<f64>,
+    beta: Option<f64>,
+    candidates: usize,
+    gp_exploit: bool,
+    variance_aware: bool,
+    estimated_noise: bool,
+    round_time: bool,
+    segments: bool,
+    start_fitness: bool,
+    sibling_diversity: bool,
+    trust_region: Option<f64>,
+) -> PyResult<Scheduler> {
+    use atune_facade::scheduler::Pb2;
+
+    let ties = tie_break_from(tie_break)?;
+    if !(bottom_fraction.is_finite() && top_fraction.is_finite()) {
+        return Err(AtuneError::new_err(
+            "bottom_fraction= and top_fraction= must be finite",
+        ));
+    }
+    if candidates == 0 || candidates > atune_facade::pb2::MAX_CANDIDATES {
+        return Err(AtuneError::new_err(format!(
+            "candidates= must be in 1..={}, got {candidates}",
+            atune_facade::pb2::MAX_CANDIDATES
+        )));
+    }
+    if start_fitness && !segments {
+        return Err(AtuneError::new_err(
+            "start_fitness=True needs segments=True",
+        ));
+    }
+    let mut scheduler = Pb2::new(interval)
+        .map_err(err_to_py)?
+        .with_bottom_fraction(bottom_fraction)
+        .with_top_fraction(top_fraction)
+        .with_tie_break(ties)
+        .with_candidates(candidates)
+        .with_gp_exploit(gp_exploit)
+        .with_variance_aware(variance_aware)
+        .with_estimated_noise(estimated_noise)
+        .with_round_time(round_time)
+        .with_segments(segments)
+        .with_start_fitness(start_fitness)
+        .with_sibling_diversity(sibling_diversity);
+    if let Some(beta) = beta {
+        if !(beta.is_finite() && beta >= 0.0) {
+            return Err(AtuneError::new_err(format!(
+                "beta= must be finite and non-negative, got {beta}"
+            )));
+        }
+        scheduler = scheduler.with_beta(beta);
+    }
+    if let Some(radius) = trust_region {
+        if !(radius.is_finite() && radius > 0.0 && radius <= 1.0) {
+            return Err(AtuneError::new_err(format!(
+                "trust_region= must be in (0, 1], got {radius}"
+            )));
+        }
+        scheduler = scheduler.with_trust_region(radius);
+    }
+    if let Some(final_step) = horizon {
+        if final_step == 0 {
+            return Err(AtuneError::new_err(
+                "a PB2 horizon must be at least 1: step 0 is the start line, not a final report",
+            ));
+        }
+        scheduler = scheduler.with_horizon(final_step);
+    }
+    if let Some(names) = frozen {
+        scheduler = scheduler.with_frozen(names);
+    }
+    if let Some(mode) = restart_mode(restart, shrink, noise)? {
+        scheduler = scheduler.with_restart(mode);
+    }
+    Ok(Scheduler {
+        inner: Arc::new(scheduler),
+    })
+}
+
+/// `tie_break=`'s `"strict"` or `"seeded"`.
+fn tie_break_from(tie_break: &str) -> PyResult<atune_facade::scheduler::TieBreak> {
+    use atune_facade::scheduler::TieBreak;
+    match tie_break {
+        "strict" => Ok(TieBreak::Strict),
+        "seeded" => Ok(TieBreak::Seeded),
+        other => Err(AtuneError::new_err(format!(
+            "tie_break must be \"strict\" or \"seeded\", got {other:?}"
+        ))),
+    }
+}
+
+/// Validates `Pbt`'s and `Pb2`'s `restart=`, `shrink=` and `noise=` keywords
+/// into a restart mode, `None` for the default fork.
+fn restart_mode(
+    restart: Option<&str>,
+    shrink: Option<f64>,
+    noise: Option<f64>,
+) -> PyResult<Option<atune_facade::scheduler::RestartMode>> {
+    use atune_facade::scheduler::RestartMode;
+
+    match restart {
+        Some("shrink_perturb") => {
+            let (Some(shrink), Some(noise)) = (shrink, noise) else {
+                return Err(AtuneError::new_err(
+                    "restart=\"shrink_perturb\" needs both shrink= and noise=",
+                ));
+            };
+            if !(shrink > 0.0 && shrink <= 1.0) {
+                return Err(AtuneError::new_err(format!(
+                    "shrink= must be in (0, 1], got {shrink}"
+                )));
+            }
+            if !(noise.is_finite() && noise >= 0.0) {
+                return Err(AtuneError::new_err(format!(
+                    "noise= must be finite and non-negative, got {noise}"
+                )));
+            }
+            RestartMode::shrink_perturb(shrink, noise)
+                .map(Some)
+                .map_err(err_to_py)
+        }
+        Some(other) if other != "fresh" => Err(AtuneError::new_err(format!(
+            "restart= must be None, \"fresh\" or \"shrink_perturb\", got {other:?}"
+        ))),
+        fresh_or_fork => {
+            if shrink.is_some() || noise.is_some() {
+                let keyword = if shrink.is_some() {
+                    "shrink="
+                } else {
+                    "noise="
+                };
+                return Err(AtuneError::new_err(format!(
+                    "{keyword} applies only to restart=\"shrink_perturb\""
+                )));
+            }
+            Ok(fresh_or_fork.map(|_| RestartMode::Fresh))
+        }
+    }
 }

@@ -23,6 +23,25 @@ fn run<'py>(py: Python<'py>, name: &std::ffi::CStr, code: &std::ffi::CStr) -> Bo
         .unwrap_or_else(|error| panic!("python raised:\n{error}"))
 }
 
+#[test]
+fn python_surface_named_constraints_and_directions() {
+    crate::init_python();
+    Python::attach(|py| {
+        run(py, c"python_surface", c"\
+import atune
+s = atune.create_study(directions=['minimize', 'maximize'], sampler=atune.samplers.Nsga2(population_size=2))
+def objective(t):
+    t.set_constraint('10', '2.5')
+    t.set_constraint('2', -1)
+    t.set_constraint('limit', 0)
+    assert t.constraints == {'10': 2.5, '2': -1.0, 'limit': 0.0}
+    return [1.0, 2.0]
+s.optimize(objective, n_trials=2)
+assert s.trials[0].constraints == [-1.0, 2.5, 0.0]
+");
+    });
+}
+
 /// Rebuilding an optimization handle must not erase absent-baseline poisoning
 /// while the Python wrapper retains the same sampler object.
 #[test]
@@ -430,6 +449,365 @@ n_front = len(study.best_trials)
         let n_front: usize = module.getattr("n_front").unwrap().extract().unwrap();
         assert_eq!(n_nsga, 16);
         assert!(n_front >= 1, "NSGA-II should populate a Pareto front");
+    });
+}
+
+/// The opt-in sampler and importance keywords of plan tracks 5 and 6: each
+/// keyword left at its default reproduces the default trajectory, each opt-in
+/// drives a study, and the QMC seed/scramble pairing raises when misused.
+#[test]
+fn track_5_and_6_opt_in_keywords_bind_and_default_off() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"track56_keywords",
+            cr#"
+import atune
+
+declared = {"x": {"kind": "float", "low": -5.0, "high": 5.0},
+            "k": {"kind": "int", "low": 0, "high": 8}}
+
+def params(sampler, n=14, seed=3, space=None):
+    # CMA-ES and GP-EI model only a declared space; pass `declared` for them.
+    study = atune.create_study(direction="minimize", sampler=sampler, seed=seed,
+                               search_space=space)
+    def objective(trial):
+        x = trial.suggest_float("x", -5.0, 5.0)
+        k = trial.suggest_int("k", 0, 8)
+        return (x - 1.0) ** 2 + (k - 3) ** 2
+    study.optimize(objective, n_trials=n)
+    return [tuple(sorted(t.params.items())) for t in study.trials]
+
+tpe_off = params(atune.samplers.Tpe(multivariate=False, discrete_kernels=False,
+                                    log_scoring=False, hssp=False)) == params(atune.samplers.Tpe())
+qmc_off = params(atune.samplers.Qmc(qmc_type="sobol", scramble=False)) == params(atune.samplers.Qmc())
+cma_off = params(atune.samplers.CmaEs(use_separable_cma=False, with_margin=False,
+                                      active=False), space=declared) == params(atune.samplers.CmaEs(), space=declared)
+gp_off = params(atune.samplers.GpEi(ard=False, mixed_space=False, constraints=False,
+                                    pending_points=False, multi_objective=False),
+               n=8, space=declared) == params(atune.samplers.GpEi(), n=8, space=declared)
+# A declared space switches both samplers from independent to relative draws.
+cma_relative = params(atune.samplers.CmaEs(), space=declared) != params(atune.samplers.CmaEs())
+gp_relative = params(atune.samplers.GpEi(), n=8, space=declared) != params(atune.samplers.GpEi(), n=8)
+
+opt_in = [
+    len(params(atune.samplers.Tpe(multivariate=True, discrete_kernels=True, log_scoring=True))),
+    len(params(atune.samplers.Qmc(qmc_type="halton"))),
+    len(params(atune.samplers.Qmc(scramble=True, seed=7))),
+    len(params(atune.samplers.CmaEs(active=True, with_margin=True), space=declared)),
+    len(params(atune.samplers.CmaEs(use_separable_cma=True), space=declared)),
+    len(params(atune.samplers.GpEi(ard=True, mixed_space=True, pending_points=True),
+               space=declared)),
+]
+scrambled_repeat = params(atune.samplers.Qmc(scramble=True, seed=7)) == params(atune.samplers.Qmc(scramble=True, seed=7))
+# Each QMC setting changes the points, so a silently ignored keyword fails.
+scramble_moves = params(atune.samplers.Qmc(scramble=True, seed=7)) != params(atune.samplers.Qmc())
+halton_moves = params(atune.samplers.Qmc(qmc_type="halton")) != params(atune.samplers.Qmc())
+
+errors = []
+for make in (lambda: atune.samplers.Qmc(scramble=True),
+             lambda: atune.samplers.Qmc(seed=1),
+             lambda: atune.samplers.Qmc(qmc_type="lattice"),
+             lambda: atune.samplers.CmaEs(use_separable_cma=True, with_margin=True)):
+    try:
+        make()
+        errors.append(None)
+    except atune.AtuneError as exc:
+        errors.append(type(exc).__name__)
+
+# A genetic sampler breeds only a declared space; without one every draw is
+# the independent uniform fallback and NSGA-III never runs.
+unit_xy = {name: {"kind": "float", "low": 0.0, "high": 1.0} for name in ("x", "y")}
+study = atune.create_study(directions=["minimize"] * 3,
+                           sampler=atune.samplers.Nsga3(population_size=12), seed=2,
+                           search_space=unit_xy)
+def three(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    y = trial.suggest_float("y", 0.0, 1.0)
+    return [x, y, 2.0 - x - y]
+study.optimize(three, n_trials=30)
+n_nsga3 = len(study.trials)
+hssp = atune.create_study(directions=["minimize", "minimize"],
+                          sampler=atune.samplers.Tpe(hssp=True, n_startup_trials=4), seed=4)
+hssp.optimize(lambda t: [t.suggest_float("x", 0.0, 1.0), 1.0 - t.suggest_float("y", 0.0, 1.0)],
+              n_trials=12)
+n_hssp = len(hssp.trials)
+"#,
+        );
+        for name in [
+            "tpe_off",
+            "qmc_off",
+            "cma_off",
+            "gp_off",
+            "cma_relative",
+            "gp_relative",
+            "scrambled_repeat",
+            "scramble_moves",
+            "halton_moves",
+        ] {
+            let ok: bool = module.getattr(name).unwrap().extract().unwrap();
+            assert!(ok, "{name}");
+        }
+        let opt_in: Vec<usize> = module.getattr("opt_in").unwrap().extract().unwrap();
+        assert_eq!(opt_in, [14; 6]);
+        let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
+        assert!(
+            errors.iter().all(|e| e.as_deref() == Some("AtuneError")),
+            "{errors:?}"
+        );
+        let n_nsga3: usize = module.getattr("n_nsga3").unwrap().extract().unwrap();
+        assert_eq!(n_nsga3, 30);
+        let n_hssp: usize = module.getattr("n_hssp").unwrap().extract().unwrap();
+        assert_eq!(n_hssp, 12);
+    });
+}
+
+/// The GP-EI and CMA-ES opt-in keywords change a declared-space trajectory, so a
+/// keyword the binding silently dropped would fail here.
+#[test]
+fn gp_and_cma_opt_ins_change_the_trajectory() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"gp_cma_effects",
+            cr#"
+import atune
+
+space = {"x": {"kind": "float", "low": 0.0, "high": 1.0},
+         "y": {"kind": "float", "low": 0.0, "high": 1.0},
+         "k": {"kind": "int", "low": 0, "high": 8}}
+
+def params(sampler, objective, n, directions=("minimize",), seed=3):
+    study = atune.create_study(directions=list(directions), sampler=sampler, seed=seed,
+                               search_space=space)
+    study.optimize(objective, n_trials=n)
+    return [tuple(sorted(t.params.items())) for t in study.trials]
+
+def constrained(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    y = trial.suggest_float("y", 0.0, 1.0)
+    trial.suggest_int("k", 0, 8)
+    trial.set_constraint("x_cap", x - 0.4)
+    return (x - 0.8) ** 2 + (y - 0.5) ** 2
+
+def two(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    y = trial.suggest_float("y", 0.0, 1.0)
+    trial.suggest_int("k", 0, 8)
+    return [x * x + y * y, (x - 1.0) ** 2 + (y - 1.0) ** 2]
+
+def bowl(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    y = trial.suggest_float("y", 0.0, 1.0)
+    k = trial.suggest_int("k", 0, 8)
+    return (x - 0.3) ** 2 + 4.0 * (y - 0.7) ** 2 + (k - 5) ** 2
+
+gp_constraints_move = (params(atune.samplers.GpEi(constraints=True), constrained, 14)
+                       != params(atune.samplers.GpEi(), constrained, 14))
+gp_multi_move = (params(atune.samplers.GpEi(multi_objective=True), two, 14, ("minimize", "minimize"))
+                 != params(atune.samplers.GpEi(), two, 14, ("minimize", "minimize")))
+cma_default = params(atune.samplers.CmaEs(), bowl, 30)
+cma_active_moves = params(atune.samplers.CmaEs(active=True), bowl, 30) != cma_default
+cma_margin_moves = params(atune.samplers.CmaEs(with_margin=True), bowl, 30) != cma_default
+cma_separable_moves = params(atune.samplers.CmaEs(use_separable_cma=True), bowl, 30) != cma_default
+"#,
+        );
+        for name in [
+            "gp_constraints_move",
+            "gp_multi_move",
+            "cma_active_moves",
+            "cma_margin_moves",
+            "cma_separable_moves",
+        ] {
+            let ok: bool = module.getattr(name).unwrap().extract().unwrap();
+            assert!(ok, "{name}");
+        }
+    });
+}
+
+/// `Nsga3` and its reference-point keywords change a declared-space
+/// multi-objective trajectory, so a binding that built NSGA-II or dropped a
+/// keyword would fail here. Without a declared space both genetic samplers fall
+/// back to independent uniform draws, so the space is declared.
+///
+/// NSGA-II and NSGA-III key their breeding streams by name, so the two differ
+/// from the first trial; the comparison is made after the first generation,
+/// where NSGA-III's rank-only tournament and niching take over. Two `Nsga3`
+/// lattices share the breeding stream: the random first generation and the
+/// first bred generation (the whole first generation survives, so no niching
+/// runs) match, and they part only once survival truncates a pooled generation.
+#[test]
+fn nsga3_and_its_reference_points_change_the_trajectory() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"nsga3_effects",
+            cr#"
+import atune
+
+POP = 8
+space = {name: {"kind": "float", "low": 0.0, "high": 1.0} for name in ("x", "y", "z")}
+
+def three(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    y = trial.suggest_float("y", 0.0, 1.0)
+    z = trial.suggest_float("z", 0.0, 1.0)
+    g = 1.0 + (z - 0.5) ** 2
+    return [g * x * y, g * x * (1.0 - y), g * (1.0 - x)]
+
+def params(sampler, n=5 * POP, seed=3):
+    study = atune.create_study(directions=["minimize"] * 3, sampler=sampler, seed=seed,
+                               search_space=space)
+    study.optimize(three, n_trials=n)
+    return [tuple(sorted(t.params.items())) for t in study.trials]
+
+nsga2 = params(atune.samplers.Nsga2(population_size=POP))
+nsga3 = params(atune.samplers.Nsga3(population_size=POP))
+axes = params(atune.samplers.Nsga3(population_size=POP, dividing_parameter=1))
+points = params(atune.samplers.Nsga3(population_size=POP,
+                                     reference_points=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+                                                       [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]))
+
+lengths = [len(nsga2), len(nsga3), len(axes), len(points)]
+nsga3_repeats = params(atune.samplers.Nsga3(population_size=POP)) == nsga3
+nsga3_moves = nsga3[POP:] != nsga2[POP:]
+axes_share_two_generations = axes[:2 * POP] == nsga3[:2 * POP]
+points_share_two_generations = points[:2 * POP] == nsga3[:2 * POP]
+axes_move = axes[2 * POP:] != nsga3[2 * POP:]
+points_move = points[2 * POP:] != nsga3[2 * POP:]
+"#,
+        );
+        let lengths: Vec<usize> = module.getattr("lengths").unwrap().extract().unwrap();
+        assert_eq!(lengths, [40; 4]);
+        for name in [
+            "nsga3_repeats",
+            "nsga3_moves",
+            "axes_share_two_generations",
+            "points_share_two_generations",
+            "axes_move",
+            "points_move",
+        ] {
+            let ok: bool = module.getattr(name).unwrap().extract().unwrap();
+            assert!(ok, "{name}");
+        }
+    });
+}
+
+/// `param_importance(conditional=True)` scores a parameter that only one branch
+/// suggests, which the default PED-ANOVA leaves out.
+#[test]
+fn conditional_importance_scores_branch_only_parameters() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"conditional_importance",
+            cr#"
+import atune
+
+imp = atune.create_study(direction="minimize", seed=5)
+def branchy(trial):
+    # `x` and `y` each exist on one branch only, so the conditional evaluator
+    # has absent trials to score; a fixed space would make both agree.
+    kind = trial.suggest_categorical("kind", ["a", "b"])
+    if kind == "a":
+        return trial.suggest_float("x", 0.0, 1.0)
+    return 1.0 + trial.suggest_float("y", 0.0, 1.0)
+imp.optimize(branchy, n_trials=30)
+plain = imp.param_importance()
+cond = imp.param_importance(conditional=True)
+scores_branch_only = "y" in cond and "y" not in plain and "x" in cond
+"#,
+        );
+        let ok: bool = module
+            .getattr("scores_branch_only")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(ok);
+    });
+}
+
+/// CMA-ES warm start (`CmaEs(source_trials=...)`) and the auto router's GP
+/// cost budget (`Auto(gp_cost_budget=...)`): each drives a study, an unbounded
+/// budget reproduces the default `Auto` pick, and the documented calibration
+/// matches Rust's `DEFAULT_GP_COST_BUDGET`.
+#[test]
+fn cma_warm_start_and_auto_cost_budget_bind() {
+    assert_eq!(
+        atune_facade::auto_sampler::DEFAULT_GP_COST_BUDGET,
+        17_301_504,
+        "the `Auto` docstring quotes this value"
+    );
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"cma_warm_auto_budget",
+            cr#"
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    y = trial.suggest_float("y", -5.0, 5.0)
+    return (x - 1.0) ** 2 + (y + 2.0) ** 2
+
+source = atune.create_study(direction="minimize", seed=1)
+source.optimize(objective, n_trials=30)
+
+space = {name: {"kind": "float", "low": -5.0, "high": 5.0} for name in ("x", "y")}
+
+def params(sampler, n=16, seed=3):
+    # CMA-ES and GP-EI model only a declared space.
+    study = atune.create_study(direction="minimize", sampler=sampler, seed=seed,
+                               search_space=space)
+    study.optimize(objective, n_trials=n)
+    return [tuple(sorted(t.params.items())) for t in study.trials]
+
+warm = params(atune.samplers.CmaEs(source_trials=source.trials))
+cold = params(atune.samplers.CmaEs())
+warm_runs = len(warm) == 16
+warm_differs = warm != cold
+warm_repeat = warm == params(atune.samplers.CmaEs(source_trials=source.trials))
+none_is_cold = params(atune.samplers.CmaEs(source_trials=None)) == cold
+
+errors = []
+for make in (lambda: atune.samplers.CmaEs(use_separable_cma=True, source_trials=source.trials),
+             lambda: atune.samplers.CmaEs(source_trials=[])):
+    try:
+        make()
+        errors.append(None)
+    except atune.AtuneError as exc:
+        errors.append(type(exc).__name__)
+
+auto_default = params(atune.samplers.Auto(space, n_trials=16))
+auto_unbounded = params(atune.samplers.Auto(space, n_trials=16, gp_cost_budget=2**64 - 1))
+auto_zero = params(atune.samplers.Auto(space, n_trials=16, gp_cost_budget=0))
+unbounded_is_default = auto_unbounded == auto_default
+zero_runs = len(auto_zero) == 16
+zero_differs = auto_zero != auto_default
+"#,
+        );
+        for name in [
+            "warm_runs",
+            "warm_differs",
+            "warm_repeat",
+            "none_is_cold",
+            "unbounded_is_default",
+            "zero_runs",
+            "zero_differs",
+        ] {
+            let ok: bool = module.getattr(name).unwrap().extract().unwrap();
+            assert!(ok, "{name}");
+        }
+        let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
+        assert_eq!(
+            errors,
+            [Some("AtuneError".into()), Some("AtuneError".into())]
+        );
     });
 }
 
@@ -1392,6 +1770,276 @@ n_trials = len(study.trials)
     });
 }
 
+/// 19b. Fork nodes carry their fork step, and `Study.recipe` returns the
+///      versioned schedule of a fork leaf as a dict.
+#[test]
+fn pbt_fork_recipes_are_exported() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"pbt_recipe",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize",
+                           scheduler=atune.schedulers.Pbt(1), seed=7)
+count = {"n": 0}
+def objective(trial):
+    trial.suggest_float("lr", 1e-3, 1.0, log=True)
+    trial.record_checkpoint(1, "ckpt")
+    n = count["n"]
+    count["n"] += 1
+    value = float(n % 5)
+    trial.report(value, 1)
+    return value
+study.optimize(objective, n_trials=20)
+fork = next(node for node in study.lineage() if node.is_fork)
+fork_shape = (fork.fork_step, fork.is_restart, fork.restart)
+recipe = study.recipe(fork.number)
+header = (recipe["schema"], recipe["version"], recipe["leaf"])
+last = recipe["segments"][-1]
+last_event = (last["trial"], last["start_step"], last["event"]["kind"])
+try:
+    study.recipe(999)
+    missing = None
+except atune.AtuneError as error:
+    missing = str(error)
+"#,
+        );
+        let fork_shape: (Option<u64>, bool, Option<String>) =
+            module.getattr("fork_shape").unwrap().extract().unwrap();
+        assert_eq!(fork_shape, (Some(1), false, None));
+        let fork_number: u64 = module
+            .getattr("fork")
+            .unwrap()
+            .getattr("number")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let header: (String, u32, u64) = module.getattr("header").unwrap().extract().unwrap();
+        assert_eq!(header, ("atune.recipe".to_owned(), 1, fork_number));
+        let last_event: (u64, u64, String) =
+            module.getattr("last_event").unwrap().extract().unwrap();
+        assert_eq!(last_event, (fork_number, 1, "fork".to_owned()));
+        let missing: Option<String> = module.getattr("missing").unwrap().extract().unwrap();
+        assert!(
+            missing.is_some_and(|message| message.contains("999")),
+            "an unknown trial number raises AtuneError"
+        );
+    });
+}
+
+/// 19c. The two PBT estimands rank the same top trials as `reevaluate`: the
+///      checkpoint estimand hands the objective each trial's latest checkpoint
+///      with `evaluation == "checkpoint"`, the recipe estimand hands it the
+///      parsed recipe with `evaluation == "recipe"`, and the resource ledger
+///      counts every stored stage's replicates.
+#[test]
+fn pbt_estimands_and_the_resource_ledger_are_exported() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"pbt_estimands",
+            cr#"
+import atune
+study = atune.create_study(direction="minimize", n_test_seeds=2,
+                           scheduler=atune.schedulers.Pbt(1), seed=7)
+count = {"n": 0}
+seen = []
+def objective(trial):
+    lr = trial.suggest_float("lr", 1e-3, 1.0, log=True)
+    if trial.evaluation is not None:
+        recipe = trial.recipe
+        seen.append((trial.evaluation, trial.parent_checkpoint,
+                     None if recipe is None else recipe["schema"]))
+        return lr
+    trial.record_checkpoint(1, "ckpt")
+    n = count["n"]
+    count["n"] += 1
+    value = float(n % 5)
+    trial.report(value, 1)
+    return value
+study.optimize(objective, n_trials=20)
+checkpoints = study.evaluate_checkpoints(objective, top_k=2)
+checkpoint_seen = list(seen)
+seen.clear()
+recipes = study.replay_recipes(objective, top_k=2)
+recipe_seen = list(seen)
+seen.clear()
+reused = study.replay_recipes(objective, top_k=2)
+n_reused_calls = len(seen)
+shapes = [(type(report).__name__, len(report.entries))
+          for report in (checkpoints, recipes, reused)]
+same_ranking = ([entry.number for entry in checkpoints.entries]
+                == [entry.number for entry in recipes.entries])
+ledger = study.resource_ledger()
+top = checkpoints.entries[0].number
+top_entry = next(entry for entry in ledger.trials if entry.number == top)
+ledger_shape = (ledger.unit, len(ledger.trials),
+                ledger.total == sum(entry.trained for entry in ledger.trials))
+top_evaluations = top_entry.evaluations
+top_amounts = (top_entry.trained, top_entry.lineage, top_entry.age,
+               top_entry.state == atune.TrialState.COMPLETE)
+"#,
+        );
+        let shapes: Vec<(String, usize)> = module.getattr("shapes").unwrap().extract().unwrap();
+        assert_eq!(shapes, vec![("ReevalReport".to_owned(), 2); 3]);
+        let same_ranking: bool = module.getattr("same_ranking").unwrap().extract().unwrap();
+        assert!(
+            same_ranking,
+            "both estimands rank the same tune-ranked trials"
+        );
+        let checkpoint_seen: Vec<(String, Option<String>, Option<String>)> = module
+            .getattr("checkpoint_seen")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(
+            checkpoint_seen,
+            vec![("checkpoint".to_owned(), Some("ckpt".to_owned()), None); 4],
+            "top_k * n_test_seeds checkpoint evaluations, each without a recipe"
+        );
+        let recipe_seen: Vec<(String, Option<String>, Option<String>)> =
+            module.getattr("recipe_seen").unwrap().extract().unwrap();
+        assert_eq!(
+            recipe_seen,
+            vec![("recipe".to_owned(), None, Some("atune.recipe".to_owned())); 4],
+            "a recipe replay trains afresh from the parsed recipe"
+        );
+        let n_reused_calls: usize = module.getattr("n_reused_calls").unwrap().extract().unwrap();
+        assert_eq!(n_reused_calls, 0, "a stored estimate is reused");
+
+        let ledger_shape: (String, usize, bool) =
+            module.getattr("ledger_shape").unwrap().extract().unwrap();
+        assert_eq!(ledger_shape, ("steps".to_owned(), 20, true));
+        let top_evaluations: std::collections::BTreeMap<String, usize> = module
+            .getattr("top_evaluations")
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(
+            top_evaluations,
+            std::collections::BTreeMap::from([
+                ("checkpoint".to_owned(), 2),
+                ("recipe".to_owned(), 2)
+            ])
+        );
+        let top_amounts: (u64, u64, u64, bool) =
+            module.getattr("top_amounts").unwrap().extract().unwrap();
+        assert_eq!(top_amounts.1, 1, "every trial's recipe ends at step 1");
+        assert!(top_amounts.0 <= top_amounts.1 && top_amounts.2 <= top_amounts.1);
+        assert!(top_amounts.3);
+    });
+}
+
+/// 19d. `Pbt(restart=...)` turns exploits into restarts the child reads from
+///      `Trial.restart`, and every misuse of its keywords raises naming the
+///      keyword.
+#[test]
+fn pbt_restarts_are_configurable_and_validated() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"pbt_restart",
+            cr#"
+import atune
+def run(**restart):
+    study = atune.create_study(direction="minimize", seed=7,
+                               scheduler=atune.schedulers.Pbt(1, **restart))
+    count = {"n": 0}
+    restarts = []
+    def objective(trial):
+        trial.suggest_float("lr", 1e-3, 1.0, log=True)
+        if trial.restart is not None:
+            restarts.append((trial.restart, trial.parent_checkpoint))
+        trial.record_checkpoint(1, "ckpt")
+        n = count["n"]
+        count["n"] += 1
+        value = float(n % 5)
+        trial.report(value, 1)
+        return value
+    study.optimize(objective, n_trials=20)
+    flags = [node.restart for node in study.lineage() if node.is_restart]
+    return restarts, flags
+plain, plain_flags = run()
+fresh, fresh_flags = run(restart="fresh")
+shrunk, shrunk_flags = run(restart="shrink_perturb", shrink=0.5, noise=0.01)
+n_plain = len(plain)
+fresh_keys = sorted(fresh[0][0])
+fresh_shape = (fresh[0][0]["mode"], fresh[0][1], set(fresh_flags))
+shrunk_shape = (shrunk[0][0]["mode"], shrunk[0][0]["shrink"],
+                shrunk[0][0]["noise"], shrunk[0][1], set(shrunk_flags))
+errors = []
+for keywords in (dict(restart="shrink_perturb"),
+                 dict(restart="shrink_perturb", shrink=0.0, noise=0.1),
+                 dict(restart="shrink_perturb", shrink=0.5, noise=-1.0),
+                 dict(restart="bogus"),
+                 dict(shrink=0.5),
+                 dict(restart="fresh", noise=0.1)):
+    try:
+        atune.schedulers.Pbt(1, **keywords)
+        errors.append(None)
+    except atune.AtuneError as error:
+        errors.append(str(error))
+"#,
+        );
+        let n_plain: usize = module.getattr("n_plain").unwrap().extract().unwrap();
+        assert_eq!(n_plain, 0, "the default still forks");
+        let fresh_keys: Vec<String> = module.getattr("fresh_keys").unwrap().extract().unwrap();
+        assert_eq!(fresh_keys, ["mode", "seed"]);
+        let fresh_shape: (
+            String,
+            Option<String>,
+            std::collections::HashSet<Option<String>>,
+        ) = module.getattr("fresh_shape").unwrap().extract().unwrap();
+        assert_eq!(
+            fresh_shape,
+            (
+                "fresh".to_owned(),
+                None,
+                std::collections::HashSet::from([Some("fresh".to_owned())])
+            )
+        );
+        let shrunk_shape: (
+            String,
+            f64,
+            f64,
+            Option<String>,
+            std::collections::HashSet<Option<String>>,
+        ) = module.getattr("shrunk_shape").unwrap().extract().unwrap();
+        assert_eq!(
+            shrunk_shape,
+            (
+                "shrink_perturb".to_owned(),
+                0.5,
+                0.01,
+                Some("ckpt".to_owned()),
+                std::collections::HashSet::from([Some("shrink_perturb".to_owned())])
+            )
+        );
+        let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
+        let expected = [
+            "needs both shrink= and noise=",
+            "shrink= must be in (0, 1], got 0",
+            "noise= must be finite and non-negative, got -1",
+            "restart= must be None",
+            "shrink= applies only to restart=\"shrink_perturb\"",
+            "noise= applies only to restart=\"shrink_perturb\"",
+        ];
+        for (error, expected) in errors.iter().zip(expected) {
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains(expected)),
+                "expected an error containing {expected:?}, got {error:?}"
+            );
+        }
+        assert_eq!(errors.len(), expected.len());
+    });
+}
+
 /// 20. Common-random-numbers reproducibility: with `n_seeds=2, pairing="paired"`
 ///     the per-replicate seeds an objective reads are stable across two runs of
 ///     the same study seed, and replicate *j*'s seed is common across trials (the
@@ -1534,6 +2182,8 @@ fn submodules_are_importable() {
 # test rather than in the registration.
 import atune
 import atune.samplers
+import atune.pb2
+assert atune.pb2.InRunPopulation is __import__("atune.pb2", fromlist=["InRunPopulation"]).InRunPopulation
 from atune.schedulers import Asha
 
 import sys
@@ -1961,6 +2611,7 @@ import atune
 top = sorted(atune.__all__)
 samplers = sorted(atune.samplers.__all__)
 schedulers = sorted(atune.schedulers.__all__)
+populations = sorted(atune.pb2.__all__)
 create_study_signature = atune.create_study.__text_signature__
 tpe_signature = atune.samplers.Tpe.__text_signature__
 optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
@@ -1974,6 +2625,8 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
             .unwrap()
             .extract()
             .unwrap();
+        let populations: Vec<String> = module.getattr("populations").unwrap().extract().unwrap();
+        assert_eq!(populations, ["InRunPopulation", "Ipbt"]);
         let tpe_signature: String = module.getattr("tpe_signature").unwrap().extract().unwrap();
         let optimize_doc_starts: bool = module
             .getattr("optimize_doc_starts")
@@ -1985,11 +2638,14 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
             [
                 "AtuneError",
                 "FrozenTrial",
+                "LedgerEntry",
                 "LineageNode",
+                "MaxTrialsCallback",
                 "Paused",
                 "Pruned",
                 "ReevalEntry",
                 "ReevalReport",
+                "ResourceLedger",
                 "Study",
                 "StudyDirection",
                 "Trial",
@@ -1997,7 +2653,9 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
                 "TrialState",
                 "__version__",
                 "create_study",
+                "create_trial",
                 "load_study",
+                "pb2",
                 "samplers",
                 "schedulers",
             ]
@@ -2005,7 +2663,8 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
         assert_eq!(
             samplers,
             [
-                "CmaEs", "Dehb", "Grid", "Nsga2", "Qmc", "Random", "Sampler", "Tpe"
+                "Auto", "Carbs", "CmaEs", "Dehb", "GpEi", "Grid", "Nsga2", "Nsga3", "Qmc",
+                "Random", "Sampler", "Tpe"
             ]
         );
         assert_eq!(
@@ -2015,6 +2674,7 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
                 "Hyperband",
                 "Median",
                 "Patient",
+                "Pb2",
                 "Pbt",
                 "Percentile",
                 "Scheduler",
@@ -2022,13 +2682,15 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
             ]
         );
         assert!(
-            create_study_signature.starts_with("(direction=None, *, sampler=None"),
+            create_study_signature.starts_with(
+                "(direction=None, *, directions=None, search_space=None, sampler=None"
+            ),
             "{create_study_signature}"
         );
         assert_eq!(
             tpe_signature,
             "(*, seed=None, n_startup_trials=10, n_ei_candidates=24, \
-                                   gamma=0.25, prior_weight=1.0, constant_liar=True)"
+                                   gamma=0.25, prior_weight=1.0, constant_liar=True, constraints=False, multivariate=False, discrete_kernels=False, log_scoring=False, hssp=False)"
         );
         assert!(
             optimize_doc_starts,
@@ -2337,6 +2999,171 @@ except BaseException as error:
         assert_eq!(
             kind, "atune-error",
             "load_if_exists must still verify the name, got {kind:?}"
+        );
+    });
+}
+
+/// `atune.schedulers.Pb2` drives a study's exploits with and without the opt-in
+/// settings, replays a fixed seed, and raises on invalid keywords naming them.
+#[test]
+fn pb2_scheduler_forks_replays_and_validates() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"pb2_scheduler",
+            cr#"
+import atune
+def run(**keywords):
+    study = atune.create_study(direction="minimize", seed=11,
+                               scheduler=atune.schedulers.Pb2(1, **keywords))
+    count = {"n": 0}
+    def objective(trial):
+        lr = trial.suggest_float("lr", 1e-3, 1.0, log=True)
+        trial.suggest_float("gamma", 0.9, 0.999)
+        trial.record_checkpoint(1, "ckpt")
+        n = count["n"]
+        count["n"] += 1
+        value = float(n % 6) + lr
+        trial.report(value, 1)
+        return value
+    study.optimize(objective, n_trials=24)
+    forks = sum(1 for node in study.lineage() if node.is_fork)
+    return forks, [sorted(t.params.items()) for t in study.trials]
+fixes = dict(estimated_noise=True, round_time=True, segments=True,
+             start_fitness=True, sibling_diversity=True, trust_region=0.2)
+plain_forks, plain_params = run()
+fixed_forks, fixed_params = run(**fixes)
+replayed = run(**fixes)[1] == fixed_params
+errors = []
+for keywords in (dict(start_fitness=True),
+                 dict(trust_region=0.0),
+                 dict(trust_region=1.5),
+                 dict(candidates=0),
+                 dict(beta=-1.0),
+                 dict(tie_break="bogus"),
+                 dict(horizon=0),
+                 dict(restart="shrink_perturb")):
+    try:
+        atune.schedulers.Pb2(1, **keywords)
+        errors.append(None)
+    except atune.AtuneError as error:
+        errors.append(str(error))
+"#,
+        );
+        let plain_forks: usize = module.getattr("plain_forks").unwrap().extract().unwrap();
+        let fixed_forks: usize = module.getattr("fixed_forks").unwrap().extract().unwrap();
+        assert!(plain_forks > 0, "the default PB2 exploits");
+        assert!(fixed_forks > 0, "PB2 with every setting exploits");
+        let replayed: bool = module.getattr("replayed").unwrap().extract().unwrap();
+        assert!(replayed, "a fixed seed replays the same trials");
+        let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
+        let named = [
+            "segments=True",
+            "trust_region=",
+            "trust_region=",
+            "candidates=",
+            "beta=",
+            "tie_break",
+            "horizon",
+            "shrink=",
+        ];
+        for (error, keyword) in errors.iter().zip(named) {
+            let message = error.as_deref().unwrap_or("accepted");
+            assert!(message.contains(keyword), "{keyword}: got {message:?}");
+        }
+    });
+}
+
+/// `create_study(resource_unit=...)` persists the unit a reopen reads back and
+/// refuses a conflicting one, and `optimize(max_resource=...)` stops admitting
+/// trials once this call's charge reaches the amount, counted per call on top
+/// of what the study already spent.
+#[test]
+fn resource_unit_persists_and_max_resource_stops_each_call() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"resource_budget",
+            cr#"
+import os
+import tempfile
+import atune
+
+def objective(trial):
+    x = trial.suggest_float("x", -5.0, 5.0)
+    for step in range(1, 11):
+        trial.report(x * x, step)
+    return x * x
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "budget.atj")
+study = atune.create_study(direction="minimize", storage=path, name="budget",
+                           seed=3, resource_unit="episodes")
+unit = study.resource_unit
+study.optimize(objective, max_resource=35)
+first = (len(study.trials), study.resource_ledger().total)
+study.optimize(objective, max_resource=20)
+second = (len(study.trials), study.resource_ledger().total)
+del study
+
+reopened = atune.create_study(direction="minimize", storage=path, name="budget",
+                              seed=3, load_if_exists=True)
+reopened_unit = (reopened.resource_unit, reopened.resource_ledger().unit)
+del reopened
+
+errors = []
+for call in (
+    lambda: atune.create_study(direction="minimize", storage=path, name="budget",
+                               seed=3, load_if_exists=True, resource_unit="steps"),
+    lambda: atune.create_study(resource_unit=""),
+    lambda: atune.create_study().optimize(objective, max_resource=0),
+):
+    try:
+        call()
+        errors.append("accepted")
+    except atune.AtuneError as error:
+        errors.append(str(error))
+
+defaults = [atune.create_study(resource_unit=name).resource_unit
+            for name in (None, "steps", "walltime", "walltime_ms", "tokens")]
+"#,
+        );
+        let unit: String = module.getattr("unit").unwrap().extract().unwrap();
+        assert_eq!(unit, "episodes");
+        let first: (usize, u64) = module.getattr("first").unwrap().extract().unwrap();
+        assert_eq!(
+            first,
+            (4, 40),
+            "admission stops once the charge reaches 35; the crossing trial finishes"
+        );
+        let second: (usize, u64) = module.getattr("second").unwrap().extract().unwrap();
+        assert_eq!(
+            second,
+            (6, 60),
+            "the second call adds its own 20 on top of the 40 already spent"
+        );
+        let reopened_unit: (String, String) =
+            module.getattr("reopened_unit").unwrap().extract().unwrap();
+        assert_eq!(
+            reopened_unit,
+            ("episodes".to_owned(), "episodes".to_owned()),
+            "a reopen without resource_unit= keeps the stored unit"
+        );
+        let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
+        assert_eq!(errors.len(), 3);
+        assert!(
+            errors[0].contains("resource_unit=\"steps\"") && errors[0].contains("\"episodes\""),
+            "a conflicting unit names both, got {:?}",
+            errors[0]
+        );
+        assert!(errors[1].contains("resource_unit="), "got {:?}", errors[1]);
+        assert!(errors[2].contains("max_resource="), "got {:?}", errors[2]);
+        let defaults: Vec<String> = module.getattr("defaults").unwrap().extract().unwrap();
+        assert_eq!(
+            defaults,
+            ["steps", "steps", "walltime_ms", "walltime_ms", "tokens"]
         );
     });
 }
@@ -4620,5 +5447,348 @@ for kwargs in ({"horizon": 0}, {"tie_break": "random"}):
         let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
         assert!(errors[0].contains("horizon"), "{errors:?}");
         assert!(errors[1].contains("tie_break"), "{errors:?}");
+    });
+}
+
+#[test]
+fn population_bindings_validate_construction_and_restore() {
+    crate::init_python();
+    Python::attach(|py| {
+        run(
+            py,
+            c"population_validation",
+            cr"
+import atune
+import atune.pb2
+import json
+space = {'x': {'kind': 'float', 'low': 0.01, 'high': 1.0, 'log': True},
+         'k': {'kind': 'int', 'low': 2, 'high': 8, 'step': 2}}
+def invalid(call, text):
+    try:
+        call()
+    except atune.AtuneError as error:
+        assert text in str(error), str(error)
+    else:
+        raise AssertionError('expected AtuneError')
+invalid(lambda: atune.pb2.InRunPopulation(space, 1), 'members')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, explore='typo'), 'explore=')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, direction='typo'), 'direction')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, quantile=0), 'quantile')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, trust_region=0), 'trust_region')
+invalid(lambda: atune.pb2.InRunPopulation({}, 4), 'axes')
+invalid(lambda: atune.pb2.InRunPopulation({'b': {'kind': 'bool'}}, 4), 'Float or Int')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, initial={4: {'x': 0.2, 'k': 4}}), 'member')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, initial={0: {'x': 0.2}}), 'initial')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, initial={0: {'x': 2, 'k': 4}}), 'outside')
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, initial={0: {'z': 0}}), 'unknown parameter')
+invalid(lambda: atune.pb2.Ipbt(space, 0, 10, 1), 'members')
+invalid(lambda: atune.pb2.Ipbt(space, 4, 0, 1), 'budget')
+invalid(lambda: atune.pb2.Ipbt(space, 4, 10, 11), 'step')
+invalid(lambda: atune.pb2.Ipbt(space, 4, 10, 1, oversample=0), 'oversample')
+invalid(lambda: atune.pb2.Ipbt(space, 4, 10, 1, patience=0), 'patience')
+invalid(lambda: atune.pb2.Ipbt({'b': {'kind': 'bool'}}, 4, 10, 1), 'Float or Int')
+p = atune.pb2.InRunPopulation(space, 4, initial={0: {'x': 0.2, 'k': 4}})
+assert p.params(0) == {'x': 0.2, 'k': 4}
+assert p.members == 4 and p.observations == 0 and p.best() is None
+assert p.lineage(0) == [{'progress': 0.0, 'params': p.params(0)}]
+q = atune.pb2.Ipbt(space, 4, 10, 1)
+assert q.members == 4 and q.slots == 8 and q.restarts == 0 and q.clock == 0
+assert q.best() is None
+invalid(q.decide, 'every active slot')
+invalid(lambda: p.params(4), 'member')
+invalid(lambda: p.lineage(4), 'member')
+invalid(lambda: p.report(4, 0, 1), 'member')
+invalid(lambda: p.report(0, float('nan'), 1), 'progress')
+p.report(0, 2, 1)
+invalid(lambda: p.report(0, 1, 1), 'progress')
+invalid(lambda: q.params(8), 'slot')
+invalid(lambda: q.report(8, 1), 'slot')
+for controller, foreign in [(p, q), (q, p)]:
+    before = controller.snapshot()
+    assert isinstance(before, bytes)
+    invalid(lambda: controller.restore(b'bad'), 'invalid StateBlob')
+    invalid(lambda: controller.restore(foreign.snapshot()), 'expected')
+    blob = json.loads(before)
+    blob['version'] += 1
+    invalid(lambda: controller.restore(json.dumps(blob).encode()), 'expected')
+    blob = json.loads(before)
+    blob['data'] = {}
+    invalid(lambda: controller.restore(json.dumps(blob).encode()), 'deserialization')
+    assert controller.snapshot() == before
+    controller.restore(before)
+    assert controller.snapshot() == before
+invalid(lambda: atune.pb2.InRunPopulation(space, 4, seed=1).restore(p.snapshot()), 'seed')
+invalid(lambda: atune.pb2.Ipbt(space, 4, 11, 1).restore(q.snapshot()), 'configuration')
+# Every exposed builder option also accepts an explicit nondefault value.
+atune.pb2.InRunPopulation(space, 4, direction='minimize', explore='perturb',
+    quantile=0.5, ready_reports=1, resample_probability=0, candidates=8,
+    start_fitness_input=False, max_observations=16, trust_region=None, seed=9)
+atune.pb2.Ipbt(space, 4, 20, 2, direction='minimize', oversample=1,
+    quantile=0.5, patience=2, slow_window=3, shrink=0.3, perturb=0.2,
+    random_params_on_restart=0.25, random_weights_on_restart=0.25,
+    step_multiplier=1.5, history=16, candidates=4, seed=9)
+",
+        );
+    });
+}
+
+/// Assert Python scalars keep the Rust assignment's exact float bits/int values.
+fn assert_population_params(params: &Bound<'_, PyAny>, expected: &atune_facade::space::Assignment) {
+    use atune_facade::space::ParamValue;
+    assert_eq!(params.len().unwrap(), expected.len());
+    for (name, value) in expected {
+        let actual = params.get_item(name).unwrap();
+        match value {
+            ParamValue::F64(value) => {
+                assert_eq!(actual.extract::<f64>().unwrap().to_bits(), value.to_bits());
+            }
+            ParamValue::I64(value) => assert_eq!(actual.extract::<i64>().unwrap(), *value),
+            _ => panic!("numeric test space expected"),
+        }
+    }
+}
+
+fn population_test_space() -> atune_facade::space::SpaceSchema {
+    use atune_facade::space::{Distribution, ParamSpec, SpaceSchema};
+    SpaceSchema::new(vec![
+        ParamSpec::new("x", Distribution::new_float(0.01, 1.0, true, None).unwrap()).unwrap(),
+        ParamSpec::new("k", Distribution::new_int(2, 8, false, 2).unwrap()).unwrap(),
+    ])
+    .unwrap()
+}
+
+const INRUN_PYTHON_LOOP: &std::ffi::CStr = cr"
+import atune
+import atune.pb2
+space = {'x': {'kind': 'float', 'low': 0.01, 'high': 1.0, 'log': True},
+         'k': {'kind': 'int', 'low': 2, 'high': 8, 'step': 2}}
+traces = {}
+for explore in ['pb2', 'perturb']:
+    def new():
+        return atune.pb2.InRunPopulation(space, 4, explore=explore, candidates=8, seed=19)
+    p, resumed = new(), new()
+    weights = [1.0, 2.0, 3.0, 4.0]
+    trace = []
+    exploit_count = 0
+    for boundary in range(6):
+        for member in range(4):
+            p.report(member, boundary, member + boundary * 0.1, member != 0 or boundary != 3)
+            resumed.report(member, boundary, member + boundary * 0.1, member != 0 or boundary != 3)
+            if member == 1:
+                # A snapshot includes staged reports, not just completed rounds.
+                resumed = new()
+                resumed.restore(p.snapshot())
+        assert p.best() == 3
+        actions = p.decide()
+        assert actions == resumed.decide()
+        for action in actions:
+            assert action['recipient'] != action['donor']
+            weights[action['recipient']] = weights[action['donor']]
+            assert p.params(action['recipient']) == action['params']
+            assert p.lineage(action['recipient'])[-1]['params'] == action['params']
+        exploit_count += len(actions)
+        params = [p.params(i) for i in range(4)]
+        for i, values in enumerate(params):
+            assert 0.01 <= values['x'] <= 1.0
+            assert values['k'] in [2, 4, 6, 8] and type(values['k']) is int
+            assert values == resumed.params(i)
+            assert p.lineage(i) == resumed.lineage(i)
+        assert p.snapshot() == resumed.snapshot()
+        trace.append((actions, params, p.snapshot()))
+    assert exploit_count > 0 and p.observations > 0
+    traces[explore] = trace
+";
+
+#[test]
+fn inrun_python_loop_matches_rust_and_snapshot_continuation() {
+    use atune_facade::pb2::{Explore, InRunPopulation};
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(py, c"inrun_python_parity", INRUN_PYTHON_LOOP);
+        for (label, explore) in [("pb2", Explore::Pb2), ("perturb", Explore::Perturb)] {
+            let mut rust = InRunPopulation::builder(population_test_space(), 4)
+                .explore(explore)
+                .candidates(8)
+                .seed(19)
+                .build()
+                .unwrap();
+            let trace = module.getattr("traces").unwrap().get_item(label).unwrap();
+            for boundary in 0..6_u32 {
+                for member in 0..4 {
+                    rust.report(
+                        member,
+                        f64::from(boundary),
+                        f64::from(u32::try_from(member).unwrap()) + f64::from(boundary) * 0.1,
+                        member != 0 || boundary != 3,
+                    )
+                    .unwrap();
+                }
+                let actions = rust.decide().unwrap();
+                let row = trace.get_item(boundary).unwrap();
+                let actual_actions = row.get_item(0).unwrap();
+                assert_eq!(actual_actions.len().unwrap(), actions.len());
+                for (index, action) in actions.iter().enumerate() {
+                    let actual = actual_actions.get_item(index).unwrap();
+                    assert_eq!(
+                        actual
+                            .get_item("recipient")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        action.recipient
+                    );
+                    assert_eq!(
+                        actual
+                            .get_item("donor")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        action.donor
+                    );
+                    assert_population_params(&actual.get_item("params").unwrap(), &action.params);
+                }
+                for member in 0..4 {
+                    assert_population_params(
+                        &row.get_item(1).unwrap().get_item(member).unwrap(),
+                        rust.params(member).unwrap(),
+                    );
+                }
+                assert_eq!(
+                    row.get_item(2).unwrap().extract::<Vec<u8>>().unwrap(),
+                    serde_json::to_vec(&rust.snapshot().unwrap()).unwrap()
+                );
+            }
+        }
+    });
+}
+
+const IPBT_PYTHON_LOOP: &std::ffi::CStr = cr"
+import atune
+import atune.pb2
+space = {'x': {'kind': 'float', 'low': 0.01, 'high': 1.0, 'log': True},
+         'k': {'kind': 'int', 'low': 2, 'high': 8, 'step': 2}}
+def new():
+    return atune.pb2.Ipbt(space, 4, 32.0, 1.0, patience=1, slow_window=2, seed=19)
+p, resumed = new(), new()
+active = set(range(p.slots))
+weights = [float(i + 1) for i in range(p.slots)]
+archives = {}
+seen = set()
+trace = []
+while p.round() is not None:
+    interval = p.round()
+    assert interval == resumed.round()
+    assert interval['slots'] == sorted(active)
+    assert interval['step'] > 0
+    for slot in interval['slots']:
+        if interval['evaluate_start']:
+            p.report_start(slot, float(slot))
+            resumed.report_start(slot, float(slot))
+        p.report(slot, float(slot))
+        resumed.report(slot, float(slot))
+        if slot == interval['slots'][0]:
+            resumed = new()
+            resumed.restore(p.snapshot())
+    actions = p.decide()
+    assert actions == resumed.decide()
+    for action in actions:
+        kind = action['kind']
+        seen.add(kind)
+        if kind == 'archive':
+            assert action['slot'] in active
+            archives[action['restart']] = weights[action['slot']]
+        elif kind == 'copy':
+            assert action['donor'] in active
+            weights[action['recipient']] = weights[action['donor']]
+            active.add(action['recipient'])
+        elif kind == 'reinit':
+            weights[action['slot']] = action['shrink'] * weights[action['slot']] + action['perturb'] * 100.0
+            active.add(action['slot'])
+        elif kind == 'retire':
+            active.remove(action['slot'])
+        else:
+            raise AssertionError(kind)
+    params = [p.params(i) for i in range(p.slots)]
+    for i, values in enumerate(params):
+        assert 0.01 <= values['x'] <= 1.0
+        assert values['k'] in [2, 4, 6, 8] and type(values['k']) is int
+        assert values == resumed.params(i)
+    assert p.best() == resumed.best()
+    assert p.clock == resumed.clock and p.restarts == resumed.restarts
+    assert p.snapshot() == resumed.snapshot()
+    trace.append((interval, actions, params, p.snapshot(), p.best()))
+    assert len(trace) < 40
+assert p.clock == 32.0 and p.restarts > 0
+assert seen == {'copy', 'reinit', 'retire', 'archive'}
+assert archives
+if p.best()['kind'] == 'archived':
+    assert p.best()['restart'] in archives
+";
+
+#[test]
+fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
+    use atune_facade::pb2::{Action, Ipbt};
+    use serde_json::json;
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(py, c"ipbt_python_parity", IPBT_PYTHON_LOOP);
+        let mut rust = Ipbt::builder(population_test_space(), 4, 32.0, 1.0)
+            .patience(1)
+            .slow_window(2)
+            .seed(19)
+            .build()
+            .unwrap();
+        let trace = module.getattr("trace").unwrap();
+        let mut index = 0;
+        while let Some(interval) = rust.round() {
+            let row = trace.get_item(index).unwrap();
+            let actual_interval = crate::dto::json_from_py(&row.get_item(0).unwrap()).unwrap();
+            assert_eq!(
+                actual_interval,
+                json!({"slots": interval.slots, "step": interval.step, "evaluate_start": interval.evaluate_start})
+            );
+            for slot in interval.slots {
+                let fitness = f64::from(u32::try_from(slot).unwrap());
+                if interval.evaluate_start {
+                    rust.report_start(slot, fitness).unwrap();
+                }
+                rust.report(slot, fitness, true).unwrap();
+            }
+            let actions = rust.decide().unwrap();
+            let expected: Vec<_> = actions.into_iter().map(|action| match action {
+                Action::Copy { recipient, donor } => json!({"kind": "copy", "recipient": recipient, "donor": donor}),
+                Action::Reinit { slot, shrink, perturb } => json!({"kind": "reinit", "slot": slot, "shrink": shrink, "perturb": perturb}),
+                Action::Retire { slot } => json!({"kind": "retire", "slot": slot}),
+                Action::Archive { slot, restart } => json!({"kind": "archive", "slot": slot, "restart": restart}),
+            }).collect();
+            assert_eq!(
+                crate::dto::json_from_py(&row.get_item(1).unwrap()).unwrap(),
+                json!(expected)
+            );
+            for slot in 0..rust.slots() {
+                assert_population_params(
+                    &row.get_item(2).unwrap().get_item(slot).unwrap(),
+                    rust.params(slot).unwrap(),
+                );
+            }
+            assert_eq!(
+                row.get_item(3).unwrap().extract::<Vec<u8>>().unwrap(),
+                serde_json::to_vec(&rust.snapshot().unwrap()).unwrap()
+            );
+            let expected_best = match rust.best().unwrap() {
+                atune_facade::pb2::Best::Member { slot, fitness } => {
+                    json!({"kind": "member", "slot": slot, "fitness": fitness})
+                }
+                atune_facade::pb2::Best::Archived { restart, fitness } => {
+                    json!({"kind": "archived", "restart": restart, "fitness": fitness})
+                }
+            };
+            assert_eq!(
+                crate::dto::json_from_py(&row.get_item(4).unwrap()).unwrap(),
+                expected_best
+            );
+            index += 1;
+        }
+        assert_eq!(index, trace.len().unwrap());
     });
 }

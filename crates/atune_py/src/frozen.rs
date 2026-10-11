@@ -20,13 +20,25 @@ use crate::enums::state_member;
 /// the rule [`params`](FrozenTrial::params) documents.
 #[pyclass(name = "FrozenTrial", frozen, module = "atune")]
 pub(crate) struct FrozenTrial {
-    inner: atune_facade::trial::FrozenTrial,
+    pub(crate) inner: atune_facade::trial::FrozenTrial,
+    detached: bool,
 }
 
 impl FrozenTrial {
     /// Wraps a core frozen trial.
     pub(crate) const fn new(inner: atune_facade::trial::FrozenTrial) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            detached: false,
+        }
+    }
+
+    /// An immutable record constructed without any backing storage.
+    pub(crate) const fn detached(inner: atune_facade::trial::FrozenTrial) -> Self {
+        Self {
+            inner,
+            detached: true,
+        }
     }
 
     /// When the trial started, in epoch milliseconds, or `None` if it has not.
@@ -68,8 +80,12 @@ impl FrozenTrial {
 impl FrozenTrial {
     /// The per-study trial number — the determinism key.
     #[getter]
-    fn number(&self) -> u64 {
-        self.inner.number.get()
+    fn number(&self) -> i128 {
+        if self.detached {
+            -1
+        } else {
+            self.inner.number.get().into()
+        }
     }
 
     /// The trial's life-cycle state, as an [`atune.TrialState`](crate::enums)
@@ -325,7 +341,7 @@ impl FrozenTrial {
     fn __repr__(&self) -> String {
         format!(
             "<atune.FrozenTrial number={} state={}>",
-            self.inner.number.get(),
+            self.number(),
             state_label(self.inner.state)
         )
     }
@@ -344,9 +360,9 @@ impl FrozenTrial {
     ///
     /// Anything that is not a `FrozenTrial` compares unequal rather than raising.
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .cast::<Self>()
-            .is_ok_and(|other| self.inner == other.get().inner)
+        other.cast::<Self>().is_ok_and(|other| {
+            self.detached == other.get().detached && self.inner == other.get().inner
+        })
     }
 
     /// Hashes the identity that every value-equal pair shares.

@@ -16,7 +16,8 @@
 
 use super::Pb2;
 use crate::scheduler::{
-    Decision, FanReportMode, PopulationReport, PopulationReportMode, Scheduler, TieBreak,
+    Decision, FanReportMode, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
+    TieBreak,
 };
 use atune_core::clock::ManualClock;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -104,6 +105,38 @@ fn an_underperformer_forks_with_a_scalar_mutation() {
         "child lr {lr} within declared bounds"
     );
     assert!(lr.is_finite());
+}
+
+/// A configured restart carries the same donor and GP-UCB mutation as the
+/// default fork; an invalid mode is rejected at report.
+#[test]
+fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
+    let v = lineage_population(Direction::Minimize);
+    let Decision::Fork { parent, mutation } = Pb2::new(2)
+        .unwrap()
+        .on_report(&v, &reporter(9), 2, &[99.0])
+        .unwrap()
+    else {
+        panic!("the default exploit is a fork");
+    };
+    let mode = RestartMode::shrink_perturb(0.6, 0.02).unwrap();
+    let pb2 = Pb2::new(2).unwrap().with_restart(mode);
+    assert_eq!(pb2.restart(), Some(mode));
+    assert_eq!(
+        pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
+        Decision::Restart {
+            parent,
+            mutation,
+            mode,
+        }
+    );
+    let invalid = Pb2::new(2)
+        .unwrap()
+        .with_restart(RestartMode::ShrinkPerturb {
+            shrink: 2.0,
+            noise: 0.0,
+        });
+    assert!(invalid.on_report(&v, &reporter(9), 2, &[99.0]).is_err());
 }
 
 /// A report at or past the declared horizon never forks; an interior
@@ -710,4 +743,276 @@ fn extreme_finite_improvements_use_the_gp_fit_fallback() {
         fitted_path, random_path,
         "an unrepresentable TV-GP fit uses the existing random perturbation"
     );
+}
+
+// ----: the opt-in model fixes -------------------------------------------
+
+/// A trial reporting `reports` with a scalar `lr`, optionally forked from
+/// `parent`.
+fn trajectory(number: u64, reports: &[(u64, f64)], lr: f64, parent: Option<u64>) -> FrozenTrial {
+    let mut trial = member(number, 0, 0.0, lr, parent);
+    trial.intermediates = reports.iter().map(|&(s, v)| (s, vec![v])).collect();
+    trial
+}
+
+/// Four roots reporting every interval of 2 up to step 6 and three forked
+/// children, so both the lineage rows (three) and the segment rows warm the GP.
+fn segment_population() -> StudyView {
+    let mut v = view(Direction::Maximize);
+    for (n, lr, slope) in [
+        (0_u64, 0.05, 1.0),
+        (1, 0.2, 2.0),
+        (2, 0.5, 3.0),
+        (3, 0.8, 0.5),
+    ] {
+        let reports: Vec<(u64, f64)> = [2_u64, 4, 6]
+            .iter()
+            .map(|&s| (s, slope * s as f64))
+            .collect();
+        v.upsert(trajectory(n, &reports, lr, None));
+    }
+    v.upsert(trajectory(4, &[(6, 20.0)], 0.45, Some(2)));
+    v.upsert(trajectory(5, &[(6, 9.0)], 0.25, Some(1)));
+    v.upsert(trajectory(6, &[(6, 4.0)], 0.7, Some(3)));
+    v
+}
+
+#[test]
+fn d104_settings_off_match_the_default_decision() {
+    let v = lineage_population(Direction::Minimize);
+    let default = Pb2::new(2).unwrap();
+    let explicit_off = Pb2::new(2)
+        .unwrap()
+        .with_estimated_noise(false)
+        .with_round_time(false)
+        .with_segments(false)
+        .with_start_fitness(false)
+        .with_sibling_diversity(false);
+    assert_eq!(default, explicit_off);
+    for number in 0..8 {
+        assert_eq!(
+            default
+                .on_report(&v, &reporter(number), 2, &[99.0])
+                .unwrap(),
+            explicit_off
+                .on_report(&v, &reporter(number), 2, &[99.0])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn d104_settings_are_exposed_and_validated() {
+    let pb2 = Pb2::new(2).unwrap();
+    assert!(!pb2.estimated_noise() && !pb2.round_time() && !pb2.segments());
+    assert!(!pb2.start_fitness() && !pb2.sibling_diversity());
+    assert_eq!(pb2.trust_region(), None);
+    let on = pb2
+        .clone()
+        .with_estimated_noise(true)
+        .with_round_time(true)
+        .with_segments(true)
+        .with_start_fitness(true)
+        .with_sibling_diversity(true)
+        .with_trust_region(0.2);
+    assert!(on.estimated_noise() && on.round_time() && on.segments());
+    assert!(on.start_fitness() && on.sibling_diversity());
+    assert_eq!(on.trust_region(), Some(0.2));
+
+    let v = segment_population();
+    let error = pb2
+        .clone()
+        .with_start_fitness(true)
+        .on_report(&v, &reporter(9), 6, &[-1.0])
+        .unwrap_err();
+    assert!(error.to_string().contains("with_segments"), "{error}");
+    for radius in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+        assert!(
+            pb2.clone()
+                .with_trust_region(radius)
+                .on_report(&v, &reporter(9), 6, &[-1.0])
+                .is_err(),
+            "trust region {radius} must be rejected"
+        );
+    }
+    assert!(
+        pb2.with_trust_region(1.0)
+            .on_report(&v, &reporter(9), 6, &[-1.0])
+            .is_ok()
+    );
+}
+
+#[test]
+fn segments_read_every_interval_including_roots_and_fork_anchors() {
+    let mut v = view(Direction::Maximize);
+    v.upsert(trajectory(
+        0,
+        &[(2, 1.0), (3, 50.0), (4, 3.0), (6, 4.0)],
+        0.1,
+        None,
+    ));
+    v.upsert(trajectory(1, &[(6, 5.0), (8, 9.0)], 0.2, Some(0)));
+    let axes = super::tunable_axes(
+        v.all().next().unwrap(),
+        &std::collections::BTreeSet::default(),
+    );
+    let rows = super::collect_segments(&v, &axes, 0, Direction::Maximize, 2, false);
+    let got: Vec<(f64, f64, f64)> = rows.iter().map(|o| (o.time, o.y, o.start)).collect();
+    // Root: 2→4 and 4→6 (the step-3 report is off the interval grid). Child:
+    // anchored on the parent's step-4 report, then 6→8.
+    assert_eq!(
+        got,
+        vec![
+            (4.0, 1.0, 1.0),
+            (6.0, 0.5, 3.0),
+            (6.0, 1.0, 3.0),
+            (8.0, 2.0, 5.0)
+        ]
+    );
+
+    let skipped = super::collect_segments(&v, &axes, 0, Direction::Maximize, 2, true);
+    assert_eq!(
+        skipped.len(),
+        3,
+        "a shrink-and-perturb start is not a measured anchor"
+    );
+
+    let minimized = super::collect_segments(&v, &axes, 0, Direction::Minimize, 2, false);
+    assert_eq!(minimized[0].y, -1.0);
+    assert_eq!(minimized[0].start, -1.0);
+
+    let mut long = view(Direction::Maximize);
+    let reports: Vec<(u64, f64)> = (1..=300).map(|s| (s, s as f64)).collect();
+    long.upsert(trajectory(0, &reports, 0.1, None));
+    let capped = super::collect_segments(&long, &axes, 0, Direction::Maximize, 1, false);
+    assert_eq!(capped.len(), super::MAX_SEGMENT_OBSERVATIONS);
+    assert_eq!(capped[0].time, 300.0, "the newest rows are kept");
+    assert_eq!(capped.last().unwrap().time, 45.0);
+}
+
+#[test]
+fn each_d104_setting_forks_deterministically_inside_the_space() {
+    let v = segment_population();
+    let base = Pb2::new(2).unwrap();
+    let variants = [
+        base.clone().with_estimated_noise(true),
+        base.clone().with_round_time(true),
+        base.clone().with_segments(true),
+        base.clone().with_segments(true).with_start_fitness(true),
+        base.clone().with_sibling_diversity(true),
+        base.clone().with_trust_region(0.2),
+        base.clone()
+            .with_estimated_noise(true)
+            .with_round_time(true)
+            .with_segments(true)
+            .with_start_fitness(true)
+            .with_sibling_diversity(true)
+            .with_trust_region(0.2),
+    ];
+    for pb2 in variants {
+        let first = pb2.on_report(&v, &reporter(9), 6, &[-1.0]).unwrap();
+        let again = pb2.on_report(&v, &reporter(9), 6, &[-1.0]).unwrap();
+        assert_eq!(first, again, "{pb2:?} must be deterministic");
+        let Decision::Fork { mutation, .. } = first else {
+            panic!("{pb2:?}: the worst reporter must fork, got {first:?}");
+        };
+        let lr = mutation.get("lr").unwrap().as_f64().unwrap();
+        assert!((1e-4..=1.0).contains(&lr), "{pb2:?}: lr {lr} in bounds");
+    }
+}
+
+#[test]
+fn a_trust_region_bounds_the_explore_step() {
+    let v = segment_population();
+    let lr_dist = Distribution::float(1e-4, 1.0).unwrap();
+    for gp in [true, false] {
+        let pb2 = Pb2::new(2)
+            .unwrap()
+            .with_gp_exploit(gp)
+            .with_trust_region(0.05);
+        for number in 0..24 {
+            let Decision::Fork { parent, mutation } =
+                pb2.on_report(&v, &reporter(number), 6, &[-1.0]).unwrap()
+            else {
+                panic!("the worst reporter must fork");
+            };
+            let parent_lr = v
+                .all()
+                .find(|t| t.id == parent)
+                .unwrap()
+                .params
+                .get("lr")
+                .copied()
+                .unwrap();
+            let from = lr_dist.to_unit(&parent_lr).unwrap();
+            let to = lr_dist.to_unit(mutation.get("lr").unwrap()).unwrap();
+            assert!(
+                (to - from).abs() <= 0.05 + 1e-12,
+                "gp={gp}: moved {} in unit space",
+                (to - from).abs()
+            );
+        }
+    }
+}
+
+/// A population on an integer axis where the donor's two perturbation targets
+/// are 40 (already held by a member) and 60.
+fn integer_batch() -> (StudyView, Vec<PopulationReport>) {
+    let mut study = view(Direction::Minimize);
+    let reports = [(1.0, 50_i64), (2.0, 40), (3.0, 70), (8.0, 10), (9.0, 20)]
+        .iter()
+        .enumerate()
+        .map(|(number, &(value, k))| {
+            let mut trial = FrozenTrial::new(
+                TrialId::new(100 + number as u64),
+                TrialNumber::new(number as u64),
+                STUDY,
+                0,
+            );
+            trial.state = TrialState::Running;
+            trial.intermediates = vec![(2, vec![value])];
+            trial.params.insert("k", ParamValue::I64(k));
+            trial
+                .distributions
+                .insert("k".into(), Distribution::int(0, 100).unwrap());
+            let meta = trial.meta(42 + number as u64);
+            study.upsert(trial);
+            PopulationReport::new(meta, 2, vec![value])
+        })
+        .collect();
+    (study, reports)
+}
+
+#[test]
+fn sibling_diversity_steers_away_from_held_configurations() {
+    let (study, reports) = integer_batch();
+    let pb2 = Pb2::new(2)
+        .unwrap()
+        .with_gp_exploit(false)
+        .with_top_fraction(0.2)
+        .with_bottom_fraction(0.4);
+    let k_of = |decision: &Decision| match decision {
+        Decision::Fork { mutation, .. } => mutation.get("k").unwrap().as_i64().unwrap(),
+        other => panic!("expected a fork, got {other:?}"),
+    };
+
+    let diverse = pb2.clone().with_sibling_diversity(true);
+    let batch = diverse.on_population_report(&study, &reports).unwrap();
+    let first = k_of(&batch[3].decision);
+    assert_eq!(first, 60, "40 is held by a member, so the free target wins");
+    let second = k_of(&batch[4].decision);
+    assert!(
+        second == 40 || second == 60,
+        "with both targets taken the best-ranked one is accepted"
+    );
+    // The single-report path sees the members, not the batch's proposals.
+    let single = diverse
+        .on_report(&study, &reports[3].trial, 2, &[8.0])
+        .unwrap();
+    assert_eq!(k_of(&single), 60);
+
+    for decision in &pb2.on_population_report(&study, &reports).unwrap()[3..] {
+        let k = k_of(&decision.decision);
+        assert!(k == 40 || k == 60, "plain perturbation moves ±10, got {k}");
+    }
 }

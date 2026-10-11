@@ -4,8 +4,11 @@ use super::{
     ReserveAndCreateRequest, Result, RetryRecord, SpaceSchema, StartTrial, Study, StudyEvent,
     StudyView, TerminalOutcome, TrialCtx, TrialId, TrialLifecycleStorage, TrialMeta,
     TrialOwnerToken, TrialRuntime, TrialState, TrialTemplate, WriteScope, combine_errors,
-    fidelity_used, sole_value,
+    sole_value,
 };
+use crate::seed::{Stream, seed_for};
+use crate::study::lineage::LINEAGE_STATE;
+use crate::study::{ForkOrigin, Restart};
 use crate::telemetry::{Metric, OperationId, Outcome};
 
 impl Study {
@@ -138,10 +141,8 @@ impl Study {
         }
 
         // ---- 1b. fidelity, from the snapshot just taken --------------------
-        if self
-            .budget
-            .max_fidelity_units
-            .is_some_and(|limit| fidelity_used(&view) >= limit)
+        if let Some(limit) = self.budget.max_fidelity_units
+            && self.fidelity_used(&view)? >= limit
         {
             return Ok(None);
         }
@@ -223,38 +224,39 @@ impl Study {
         let operation = OperationId::next();
 
         // ---- 3. reserve and create the trial atomically -------------------
-        let (reservation, template, attempt, retry_of, durable_replacement) = if let Some(pending) =
-            pending
-        {
-            let record = self.storage.get_trial(pending.reservation.trial_id())?;
-            if record.state != TrialState::Waiting {
-                return Ok(StartTrial::ReplacementUnavailable);
-            }
-            (
-                pending.reservation,
-                Some(TrialTemplate {
-                    fixed: record.params,
-                    parent: record.parent,
-                }),
-                pending.attempt,
-                pending.retry_of,
-                true,
-            )
-        } else {
-            let (template, attempt, retry_of) =
-                queued.map_or((None, 0, None), |(t, attempt, of)| (Some(t), attempt, of));
-            let mut reservation_request =
-                ReserveAndCreateRequest::new(self.id, self.budget.max_trials)
-                    .with_operation(operation);
-            if let Some(template) = template.clone() {
-                reservation_request = reservation_request.with_template(template);
-            }
-            let reservation = match lifecycle.reserve_and_create_if_budget(reservation_request)? {
-                ReservationOutcome::Created(reservation) => reservation,
-                ReservationOutcome::Exhausted => return Ok(StartTrial::BudgetExhausted),
+        let (reservation, template, attempt, retry_of, durable_replacement, restart) =
+            if let Some(pending) = pending {
+                let record = self.storage.get_trial(pending.reservation.trial_id())?;
+                if record.state != TrialState::Waiting {
+                    return Ok(StartTrial::ReplacementUnavailable);
+                }
+                (
+                    pending.reservation,
+                    Some(TrialTemplate {
+                        fixed: record.params,
+                        parent: record.parent,
+                    }),
+                    pending.attempt,
+                    pending.retry_of,
+                    true,
+                    pending.restart,
+                )
+            } else {
+                let (template, attempt, retry_of) =
+                    queued.map_or((None, 0, None), |(t, attempt, of)| (Some(t), attempt, of));
+                let mut reservation_request =
+                    ReserveAndCreateRequest::new(self.id, self.budget.max_trials)
+                        .with_operation(operation);
+                if let Some(template) = template.clone() {
+                    reservation_request = reservation_request.with_template(template);
+                }
+                let reservation =
+                    match lifecycle.reserve_and_create_if_budget(reservation_request)? {
+                        ReservationOutcome::Created(reservation) => reservation,
+                        ReservationOutcome::Exhausted => return Ok(StartTrial::BudgetExhausted),
+                    };
+                (reservation, template, attempt, retry_of, false, None)
             };
-            (reservation, template, attempt, retry_of, false)
-        };
         let trial = reservation.trial_id();
         let record = match self.storage.get_trial(trial) {
             Ok(record) => record,
@@ -324,6 +326,46 @@ impl Study {
                 },
                 None => (None, None, BTreeMap::new()),
             };
+
+        // A fork or restart child records its provenance — the donor, the step
+        // of the checkpoint it starts from, and any restart mode and seed — in
+        // its `atune.lineage` record, written atomically with the claim below.
+        // A retry carries its own claim state and is never a fork.
+        let origin = if retry_state.is_some() {
+            None
+        } else {
+            match (restart, template.as_ref().and_then(|t| t.parent)) {
+                (Some(restart), _) => Some(ForkOrigin::new(
+                    restart.donor,
+                    parent_step,
+                    Some(Restart::new(
+                        restart.mode,
+                        seed_for(self.config.seed(), record.number.get(), Stream::Restart),
+                    )),
+                )),
+                (None, Some(parent)) => Some(ForkOrigin::new(parent, parent_step, None)),
+                (None, None) => None,
+            }
+        };
+        let lineage_state = match origin
+            .as_ref()
+            .map(|origin| {
+                LINEAGE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, origin)
+            })
+            .transpose()
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return Err(self.reservation_failure(
+                    lifecycle,
+                    reservation,
+                    Some(record.number),
+                    error,
+                    durable_replacement,
+                    operation,
+                ));
+            }
+        };
 
         // ---- 5. infer and sample the relative space ------------------------
         let fixed = template.map(|t| t.fixed).unwrap_or_default();
@@ -422,7 +464,7 @@ impl Study {
         let mut claim = ClaimRequest::new(ClaimTarget::Reservation(reservation), self.worker, now)
             .with_operation(operation)
             .with_params(batch);
-        if let Some((scope, blob)) = retry_state {
+        if let Some((scope, blob)) = retry_state.or(lineage_state) {
             claim = claim.with_state(scope, blob);
         }
         let claimed = lifecycle.claim(claim);
@@ -511,6 +553,9 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint,
                 parent_step,
+                restart: origin.and_then(|origin| origin.restart),
+                evaluation: None,
+                recipe: None,
                 replicate_parents,
                 fan: None,
                 writes: WriteScope::Full,
@@ -844,6 +889,9 @@ impl Study {
                 forks: Vec::new(),
                 parent_checkpoint: checkpoint,
                 parent_step: checkpoint_step,
+                restart: None,
+                evaluation: None,
+                recipe: None,
                 replicate_parents,
                 fan: None,
                 // A resumed trial is live, not finished: only its *parameters*

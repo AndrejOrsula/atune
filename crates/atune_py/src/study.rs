@@ -68,7 +68,7 @@ use crate::objective::{
 use crate::ownership::{
     ActiveRunGuard, ActiveRunSlot, ParkedTrial, Term, parse_term, wrong_thread,
 };
-use crate::report::{LineageNode, ReevalReport};
+use crate::report::{LineageNode, ReevalReport, ResourceLedger};
 use crate::trial::Trial;
 
 /// A Python-callable study handle.
@@ -294,6 +294,73 @@ impl Study {
         Ok(view.all().cloned().map(FrozenTrial::new).collect())
     }
 
+    /// The count used by a built-in callback; same canonical records as reads.
+    pub(crate) fn callback_trial_count(&self, states: Option<&[TrialState]>) -> PyResult<usize> {
+        self.ensure_owner()?;
+        let view = self.inner.view().map_err(err_to_py)?;
+        Ok(view
+            .all()
+            .filter(|trial| states.is_none_or(|states| states.contains(&trial.state)))
+            .count())
+    }
+
+    /// Validates and appends one immutable source without driving ask/tell.
+    fn append_history(&self, trial: &FrozenTrial) -> PyResult<()> {
+        let trial = &trial.inner;
+        if !matches!(
+            trial.state,
+            TrialState::Complete | TrialState::Pruned | TrialState::Failed
+        ) {
+            return Err(AtuneError::new_err(
+                "add_trial supports only complete, pruned, and failed terminal history",
+            ));
+        }
+        if trial.state == TrialState::Complete
+            && trial.values.as_ref().is_none_or(|values| {
+                values.len() != self.inner.config().directions().len()
+                    || values.iter().any(|value| value.is_nan())
+            })
+        {
+            return Err(AtuneError::new_err(
+                "trial objective values do not match the study directions",
+            ));
+        }
+        if trial.params.len() != trial.distributions.len() {
+            return Err(AtuneError::new_err(
+                "trial params and distributions must have identical keys",
+            ));
+        }
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        for (name, value) in &trial.params {
+            let distribution = trial
+                .distributions
+                .get(name)
+                .ok_or_else(|| AtuneError::new_err("trial parameter has no distribution"))?;
+            atune_facade::space::ParamSpec::new(name, distribution.clone()).map_err(err_to_py)?;
+            if !distribution.contains(value) {
+                return Err(AtuneError::new_err(
+                    "trial parameter is outside its distribution",
+                ));
+            }
+            for previous in snapshot
+                .view()
+                .all()
+                .filter_map(|trial| trial.distributions.get(name))
+            {
+                if !previous.is_compatible_with(distribution) {
+                    return Err(AtuneError::new_err(format!(
+                        "incompatible distribution for {name:?}"
+                    )));
+                }
+            }
+        }
+        let keys = crate::history::constraint_keys(trial)?;
+        crate::constraints::validate_keys(&self.inner, &keys)?;
+        crate::constraints::remember_keys(&self.inner, &keys)?;
+        self.inner.recover_finalizations().map_err(err_to_py)?;
+        crate::history::append(self.storage.as_ref(), self.inner.id(), trial).map_err(err_to_py)
+    }
+
     /// Rejects live operations from a thread other than the creating thread.
     fn ensure_owner(&self) -> PyResult<()> {
         if thread::current().id() == self.owner_thread {
@@ -339,6 +406,33 @@ impl Drop for Study {
 
 #[pymethods]
 impl Study {
+    /// Adds terminal history without re-evaluation. Source distributions,
+    /// parameters, intermediates, JSON attributes, and canonical constraints
+    /// are preserved; destination numbering and timestamps are new. Only
+    /// complete, pruned, and failed trials are accepted. Existing queued
+    /// configurations stay queued; sampler/scheduler hooks are not invoked.
+    fn add_trial(&self, trial: &Bound<'_, FrozenTrial>) -> PyResult<()> {
+        self.ensure_owner()?;
+        self.ensure_no_parked_trial()?;
+        let _run = self.active_run.acquire()?;
+        self.append_history(&trial.borrow())
+    }
+
+    /// Adds terminal trials in iterable order. Like Optuna, this is not an
+    /// atomic batch: a later invalid entry leaves earlier additions committed.
+    /// A failed backend reconstruction leaves a diagnosable failed record.
+    fn add_trials(&self, trials: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.ensure_owner()?;
+        self.ensure_no_parked_trial()?;
+        let _run = self.active_run.acquire()?;
+        for trial in trials.try_iter()? {
+            let trial = trial?;
+            let trial = trial.extract::<PyRef<'_, FrozenTrial>>()?;
+            self.append_history(&trial)?;
+        }
+        Ok(())
+    }
+
     /// Optimizes `objective` for `n_trials` trials across `n_jobs` workers, or
     /// until `timeout` seconds pass or [`stop`](Study::stop) is called.
     ///
@@ -397,6 +491,26 @@ impl Study {
     /// too. A non-positive or non-finite `timeout` raises rather than being read
     /// as "stop immediately".
     ///
+    /// # `max_resource=`
+    ///
+    /// A keyword-only budget in the study's
+    /// [`resource_unit`](Study::resource_unit) — environment steps by default —
+    /// or `None` for none: this call starts no new trial once the trials it ran
+    /// have been charged `max_resource` units. Like `n_trials` it counts per
+    /// call, on top of what the study had already spent when the call began.
+    /// Each trial is charged its highest
+    /// [`Trial.report`](crate::trial::Trial) step less the step of the
+    /// checkpoint it was forked from, so a population-based fork pays only for
+    /// the steps it trains itself, and the
+    /// [`resource_ledger`](Study::resource_ledger) total is the same sum.
+    ///
+    /// It is a cooperative stop, checked before each trial starts, like
+    /// `timeout`: the trial that crosses the line finishes, so a single worker
+    /// overshoots by at most one trial's charge and `n_jobs` workers by at most
+    /// that many. An objective that never calls `report` is charged nothing and
+    /// never exhausts it, so pair it with `n_trials` or `timeout` for such
+    /// objectives. A non-positive amount raises.
+    ///
     /// # `callbacks=`
     ///
     /// A sequence of callables, invoked as `callback(study, frozen_trial)` after
@@ -445,7 +559,11 @@ impl Study {
     /// program, not to a library call — `atune_cli` renders progress for the
     /// study it runs, and a library that writes to your terminal by default is a
     /// side effect a callback can implement in three lines if you want it.
-    #[pyo3(signature = (objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None))]
+    #[pyo3(signature = (objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None, *, max_resource=None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Optuna's positional run knobs plus atune's keyword-only resource budget"
+    )]
     fn optimize(
         slf: &Bound<'_, Self>,
         objective: Py<PyAny>,
@@ -454,6 +572,7 @@ impl Study {
         n_jobs: usize,
         catch: Option<&Bound<'_, PyAny>>,
         callbacks: Option<&Bound<'_, PyAny>>,
+        max_resource: Option<u64>,
     ) -> PyResult<()> {
         let py = slf.py();
         let workers = n_jobs.max(1);
@@ -487,6 +606,17 @@ impl Study {
             let base = me.inner.trial_count().map_err(err_to_py)?;
             budget.max_trials =
                 Some(u64::try_from(base.saturating_add(n_trials)).unwrap_or(u64::MAX));
+        }
+        if let Some(max_resource) = max_resource {
+            if max_resource == 0 {
+                return Err(AtuneError::new_err(
+                    "max_resource= must be a positive amount of the study's resource unit",
+                ));
+            }
+            // Per call, like `n_trials`: what this run may add on top of what
+            // the fidelity budget has already charged.
+            let spent = me.inner.resource_ledger().map_err(err_to_py)?.total;
+            budget.max_fidelity_units = Some(spent.saturating_add(max_resource));
         }
         // One slot for the whole run: an objective's exception and a callback's
         // land in the same place, so "the first one wins" is true across both.
@@ -570,7 +700,7 @@ impl Study {
     /// flight is not interrupted, and calling `stop()` from an objective does not
     /// abandon it — that trial is completed and recorded like any other, with
     /// whatever it returns.
-    fn stop(&self) -> PyResult<()> {
+    pub(crate) fn stop(&self) -> PyResult<()> {
         self.ensure_owner()?;
         self.active_run.stop();
         Ok(())
@@ -610,7 +740,7 @@ impl Study {
             ));
         };
         let owner = ParkedTrial::new(ctx, Arc::clone(&self.inner)).map_err(err_to_py)?;
-        let handle = Trial::from_parked(Arc::clone(&owner));
+        let handle = Trial::from_parked(Arc::clone(&owner), Arc::clone(&self.inner));
         *self
             .parked
             .lock()
@@ -666,6 +796,7 @@ impl Study {
                 "tell() trial does not match this study's outstanding ask",
             ));
         }
+        trial.borrow().flush_constraints()?;
         let trial_id = owner.with_ctx(|ctx| Ok(ctx.meta().id))?;
         let result: PyResult<()> = owner.with_ctx(|ctx| {
             let result = match action {
@@ -773,6 +904,11 @@ impl Study {
 
     /// Inserts or replaces one JSON-compatible user attribute on this study.
     fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        if key == crate::constraints::KEYS_ATTR {
+            return Err(AtuneError::new_err(
+                "atune_py.constraint_keys is binding-owned metadata",
+            ));
+        }
         self.ensure_owner()?;
         let value = crate::dto::json_from_py(value)?;
         self.inner
@@ -917,6 +1053,16 @@ impl Study {
         Ok(self.inner.config().name().to_owned())
     }
 
+    /// The label of the unit `Trial.report` steps and the fidelity budget count
+    /// in, as `create_study(resource_unit=...)` recorded it: `"steps"`
+    /// (environment steps, the default), `"episodes"`, `"walltime_ms"`, or a
+    /// custom name.
+    #[getter]
+    fn resource_unit(&self) -> PyResult<String> {
+        self.ensure_owner()?;
+        Ok(self.inner.config().resource_unit().label().to_owned())
+    }
+
     /// The study's objective directions as a list of
     /// [`atune.StudyDirection`](crate::enums) members, one per objective.
     ///
@@ -982,17 +1128,24 @@ impl Study {
     /// single-objective case). With `normalize=True` (the default) the values
     /// sum to one and the dict is insertion-ordered most-important-first, exactly
     /// as Optuna's `get_param_importances` returns; `normalize=False` yields the
-    /// raw PED-ANOVA values in the same order.
-    #[pyo3(signature = (objective=0, *, normalize=true))]
+    /// raw PED-ANOVA values in the same order. `conditional=True` scores every
+    /// parameter any completed trial recorded, treating a trial without it as
+    /// its own group (conditional PED-ANOVA, Optuna 5's default); the default
+    /// False keeps the original evaluator, which drops parameters some trials
+    /// lack.
+    #[pyo3(signature = (objective=0, *, normalize=true, conditional=false))]
     fn param_importance<'py>(
         &self,
         py: Python<'py>,
         objective: usize,
         normalize: bool,
+        conditional: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_owner()?;
         let snapshot = self.inner.snapshot().map_err(err_to_py)?;
-        let raw = atune_facade::importance::param_importances_snapshot(&snapshot, objective)
+        let raw = atune_facade::PedAnova::new()
+            .with_conditional(conditional)
+            .param_importances_snapshot(&snapshot, objective)
             .map_err(err_to_py)?;
         let importances = if normalize {
             atune_facade::normalized(&raw)
@@ -1010,10 +1163,12 @@ impl Study {
 
     /// The fork genealogy as a `list[LineageNode]`, in trial-number order.
     ///
-    /// Each node exposes its `number`, its `parent` (the parent trial's **number**,
-    /// or `None` for a root), whether it `is_fork`, and its single objective
-    /// `value`. Reconstructed from parent links + recorded parameters, so a PBT
-    /// study's population tree is fully recoverable from storage.
+    /// Each node exposes its `number`, its `parent` (the donor trial's
+    /// **number**, or `None` for a root), whether it `is_fork` or `is_restart`,
+    /// its `restart` mode and `fork_step`, and its single objective `value`.
+    /// Reconstructed from parent links, recorded parameters and each child's
+    /// lineage record, so a PBT study's population tree is fully recoverable
+    /// from storage.
     fn lineage(&self) -> PyResult<Vec<LineageNode>> {
         self.ensure_owner()?;
         // Reconstruct the lineage and resolve parent ids from one hydrated
@@ -1022,7 +1177,7 @@ impl Study {
         // lineage it is explaining.
         let snapshot = self.inner.snapshot().map_err(err_to_py)?;
         let view = snapshot.view();
-        let entries = atune_facade::study::fork_lineage(view);
+        let entries = snapshot.lineage();
         let all: Vec<atune_facade::trial::FrozenTrial> = view.all().cloned().collect();
         Ok(entries
             .iter()
@@ -1034,6 +1189,32 @@ impl Study {
                 LineageNode::new(entry, parent_number)
             })
             .collect())
+    }
+
+    /// The schedule that produced trial `trial_number`, as the parsed
+    /// `atune.recipe` version-1 JSON object.
+    ///
+    /// `segments` run from the start of the trial's inherited training to the
+    /// trial itself, each with its `trial` number, `start_step`, `end_step`,
+    /// typed `params` and the fork or restart `event` that began it. Raises
+    /// `AtuneError` naming the trial when a trial on the path is a fork without
+    /// a lineage record or names a donor the study does not contain.
+    fn recipe<'py>(&self, py: Python<'py>, trial_number: u64) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_owner()?;
+        let snapshot = self.inner.snapshot().map_err(err_to_py)?;
+        let trial = snapshot
+            .view()
+            .all()
+            .find(|trial| trial.number.get() == trial_number)
+            .map(|trial| trial.id)
+            .ok_or_else(|| {
+                AtuneError::new_err(format!("trial {trial_number} is not in the study"))
+            })?;
+        let json = snapshot
+            .recipe(trial)
+            .and_then(|recipe| recipe.to_json())
+            .map_err(err_to_py)?;
+        py.import("json")?.call_method1("loads", (json,))
     }
 
     /// The held-out-seed re-evaluation stage (see [Re-evaluate on held-out
@@ -1055,22 +1236,65 @@ impl Study {
         objective: Py<PyAny>,
         top_k: usize,
     ) -> PyResult<ReevalReport> {
+        self.final_stage(py, objective, |inner, objective| {
+            inner.reevaluate_with(objective, top_k)
+        })
+    }
+
+    /// The checkpoint estimand: evaluate each of the top `top_k` tune-ranked
+    /// trials' **latest checkpoint** under the held-out test seeds, without
+    /// training.
+    ///
+    /// The objective sees `trial.evaluation == "checkpoint"`, the checkpoint
+    /// as `trial.parent_checkpoint` (its step as `trial.parent_step`), and the
+    /// trial's configuration from `suggest_*`; it loads the checkpoint and
+    /// evaluates it. A trial that never recorded a checkpoint is reported
+    /// with a NaN `test_value` and the objective does not run for it. Returns
+    /// the same report as `reevaluate`, and needs the same single-objective
+    /// study with test seeds. Results are stored beside the trial and reused
+    /// for the same checkpoint; the trial's own values are untouched.
+    #[pyo3(signature = (objective, top_k))]
+    fn evaluate_checkpoints(
+        &self,
+        py: Python<'_>,
+        objective: Py<PyAny>,
+        top_k: usize,
+    ) -> PyResult<ReevalReport> {
+        self.final_stage(py, objective, |inner, objective| {
+            inner.evaluate_checkpoints_with(objective, top_k)
+        })
+    }
+
+    /// The recipe estimand: train each of the top `top_k` tune-ranked trials
+    /// afresh **following its recipe** under the held-out test seeds.
+    ///
+    /// The objective sees `trial.evaluation == "recipe"` and the schedule as
+    /// `trial.recipe` (the `Study.recipe` dict); `suggest_*` returns the
+    /// recipe's first-segment configuration, and there is no parent
+    /// checkpoint. Returns the same report as `reevaluate`; a trial whose
+    /// lineage is incomplete raises `AtuneError` before any objective runs.
+    /// Results are stored beside the trial and reused for the same recipe.
+    #[pyo3(signature = (objective, top_k))]
+    fn replay_recipes(
+        &self,
+        py: Python<'_>,
+        objective: Py<PyAny>,
+        top_k: usize,
+    ) -> PyResult<ReevalReport> {
+        self.final_stage(py, objective, |inner, objective| {
+            inner.replay_recipes_with(objective, top_k)
+        })
+    }
+
+    /// The resource ledger: per trial, the resource it was charged for
+    /// (`trained`), the resource its lineage represents (`lineage`), its
+    /// training `age` since initialization or the last restart, and each
+    /// stored evaluation stage's replicate count, plus the study `total` —
+    /// what the fidelity budget has consumed — in the study's `unit`.
+    fn resource_ledger(&self, py: Python<'_>) -> PyResult<ResourceLedger> {
         self.ensure_owner()?;
-        self.ensure_no_parked_trial()?;
-        let _run: ActiveRunGuard = self.active_run.acquire()?;
-        let py_objective = PyObjective::new(objective, Arc::clone(&self.inner));
-        let inner = &self.inner;
-        // Release the GIL around the Rust re-evaluation loop; `PyObjective::evaluate`
-        // re-attaches for each objective call, exactly as `optimize`'s detached
-        // workers do.
-        let result = py.detach(|| inner.reevaluate_with(&py_objective, top_k));
-        // A raised Python exception is re-raised verbatim, ahead of any core error
-        // the stage surfaced from it.
-        if let Some(error) = py_objective.take_err() {
-            return Err(error);
-        }
-        let report = result.map_err(err_to_py)?;
-        ReevalReport::new(py, &report)
+        let ledger = self.inner.resource_ledger().map_err(err_to_py)?;
+        ResourceLedger::new(py, &ledger)
     }
 
     /// The study's trials as a `dict[str, numpy.ndarray]`, one entry per column.
@@ -1108,11 +1332,10 @@ impl Study {
         // would panic *across the FFI* (a `BaseException` that escapes
         // `except atune.AtuneError`). Probe first and surface a clean
         // `AtuneError` instead; the import failure returns as a Python error.
-        // numpy is a declared wheel dependency (`pyproject.toml`), so this only
-        // bites in a hand-assembled environment without it.
+        // NumPy is optional; only this method loads its Python C-API.
         py.import("numpy").map_err(|_| {
             AtuneError::new_err(
-                "trials_dataframe() requires numpy; install it with `pip install numpy`",
+                "trials_dataframe() requires numpy; install it with `pip install 'atune[dataframe]'`",
             )
         })?;
         let snapshot = self.inner.snapshot().map_err(err_to_py)?;
@@ -1195,6 +1418,36 @@ impl Study {
 /// The best trials as a list: the Pareto front for a multi-objective study, or
 /// the single best (or empty) for a single-objective one.
 impl Study {
+    /// Runs one held-out final stage (`reevaluate` or an estimand) with a
+    /// Python objective adapted into a core `Objective`.
+    fn final_stage(
+        &self,
+        py: Python<'_>,
+        objective: Py<PyAny>,
+        stage: impl FnOnce(
+            &atune_facade::Study,
+            &dyn atune_facade::objective::Objective,
+        ) -> atune_facade::Result<atune_facade::study::FinalReport>
+        + Send,
+    ) -> PyResult<ReevalReport> {
+        self.ensure_owner()?;
+        self.ensure_no_parked_trial()?;
+        let _run: ActiveRunGuard = self.active_run.acquire()?;
+        let py_objective = PyObjective::new(objective, Arc::clone(&self.inner));
+        let inner = &self.inner;
+        // Release the GIL around the Rust re-evaluation loop; `PyObjective::evaluate`
+        // re-attaches for each objective call, exactly as `optimize`'s detached
+        // workers do.
+        let result = py.detach(|| stage(inner, &py_objective));
+        // A raised Python exception is re-raised verbatim, ahead of any core error
+        // the stage surfaced from it.
+        if let Some(error) = py_objective.take_err() {
+            return Err(error);
+        }
+        let report = result.map_err(err_to_py)?;
+        ReevalReport::new(py, &report)
+    }
+
     fn front_or_best(&self) -> PyResult<Vec<FrozenTrial>> {
         self.ensure_owner()?;
         if self.inner.config().directions().len() > 1 {

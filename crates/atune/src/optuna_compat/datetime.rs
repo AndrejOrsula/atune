@@ -1,13 +1,13 @@
 //! Unix-epoch milliseconds → ISO-8601, without a calendar dependency.
 //!
-//! Optuna's journal records `datetime_start` / `datetime_complete` as
-//! `datetime.now().isoformat(timespec="microseconds")` strings and reloads them
-//! with `datetime.fromisoformat`. atune stores timestamps as `u64` milliseconds
-//! from a [`Clock`](atune_core::clock::Clock) (Unix-epoch millis under the
-//! system clock). This module renders those millis as a naive **UTC** ISO-8601
-//! string with microsecond precision — e.g. `2026-07-21T12:34:56.000000` — which
-//! `datetime.fromisoformat` parses to a naive `datetime`. The wall-clock offset
-//! (atune keeps no timezone) is rendered as UTC; the dashboard only displays it.
+//! Optuna 5 journals use UTC-aware ISO-8601 timestamps with microseconds.
+//! The RDB stores naive UTC instead. Both render atune's Unix-epoch millis
+//! without a calendar dependency.
+
+/// Formats Unix-epoch milliseconds as a UTC-aware journal timestamp.
+pub(crate) fn millis_to_journal_datetime(millis: u64) -> String {
+    format!("{}+00:00", millis_to_iso8601(millis))
+}
 
 /// Formats Unix-epoch milliseconds as a naive UTC ISO-8601 string.
 ///

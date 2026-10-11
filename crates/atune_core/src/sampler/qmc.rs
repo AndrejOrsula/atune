@@ -1,4 +1,4 @@
-//! Quasi-random low-discrepancy sampling via the Sobol sequence.
+//! Quasi-random low-discrepancy sampling via the Sobol and Halton sequences.
 //!
 //! Where [`Random`](crate::sampler::Random) draws each point independently —
 //! and so leaves clumps and gaps that only wash out asymptotically — a
@@ -6,21 +6,44 @@
 //! For the first N evaluations of a search that is what you want: broad,
 //! non-redundant coverage of the space before any model has data to learn from.
 //!
-//! [`Qmc`] generates the **Sobol sequence**, in-house, **unscrambled**.
-//! The reference clones informed the direction-number construction; none of
-//! their code is used.
+//! [`Qmc`] generates the **Sobol sequence** by default, in-house,
+//! **unscrambled**. The reference clones informed the direction-number
+//! construction; none of their code is used. Two opt-in settings, both off by
+//! default so the default sequence never moves:
+//!
+//! - [`Qmc::halton`] (or [`Qmc::with_sequence`]) selects the **Halton
+//!   sequence** instead: dimension `k` is the radical inverse of the index in
+//!   the `k`-th prime base, as in `SciPy`'s `qmc.Halton` and Optuna's
+//!   `QMCSampler(qmc_type="halton")`.
+//! - [`Qmc::with_scramble`] randomizes the sequence from a caller-chosen seed,
+//!   matching `QMCSampler(scramble=True, seed=…)`. Sobol gets Matoušek's
+//!   **linear matrix scramble plus a digital shift** (`SciPy`'s `scramble=True`
+//!   Sobol, Owen 2003 / Matoušek 1998); Halton gets **random digit
+//!   permutations** (`SciPy`'s scrambled Halton, Owen 2017 Algorithm 1). Both
+//!   keep the stratification of the unscrambled sequence — the first `2^k`
+//!   scrambled Sobol points still put exactly one point in each of `2^k` equal
+//!   bins of every coordinate — while removing its artefacts (the origin as
+//!   the first point, the strong diagonal structure of low prime bases).
 //!
 //! # Which point a trial gets
 //!
-//! Trial number `n` gets the `n`-th Sobol point (0-indexed), mapped through the
-//! transform layer per parameter. The mapping is a **pure function of
-//! `(n, space)`** — no seed, no history, no state — so, exactly like
-//! [`Grid`](crate::sampler::Grid), `Qmc` keeps the strongest determinism the
-//! framework offers: trial `n`'s
-//! point is identical on every machine, in every thread, at every worker count.
+//! Trial number `n` gets the `n`-th point of the sequence (0-indexed), mapped
+//! through the transform layer per parameter. The mapping is a **pure function
+//! of `(n, space)`** — plus the scramble seed when scrambling is on, which is
+//! fixed at construction — with no per-trial seed, no history and no state, so,
+//! exactly like [`Grid`](crate::sampler::Grid), `Qmc` keeps the strongest
+//! determinism the framework offers: trial `n`'s point is identical on every
+//! machine, in every thread, at every worker count.
+//!
+//! The scramble is drawn from [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) streams
+//! derived per dimension from the scramble seed with
+//! [`seed_for_name`] (names `"qmc/sobol/<dim>"` and `"qmc/halton/<dim>"`), so a
+//! dimension's scramble does not depend on how many other dimensions the space
+//! has. Pass the same seed to every worker of a distributed study — the study
+//! seed is the natural choice — exactly as Optuna asks of its `seed` argument.
 //!
 //! Dimensions are assigned to parameters in **sorted name order**: the
-//! alphabetically-first parameter takes Sobol dimension 0, and so on. The joint
+//! alphabetically-first parameter takes dimension 0, and so on. The joint
 //! low-discrepancy property is a property of that assignment, which is why it is
 //! fixed and independent of declaration order.
 //!
@@ -32,8 +55,9 @@
 //!   space did not cover — falls back to the uniform
 //!   [`Random`](crate::sampler::Random) draw, matching Optuna's `QMCSampler`.
 //! - Sobol direction numbers are embedded for the first [`SOBOL_DIMENSIONS`]
-//!   dimensions. A space wider than that models its extra dimensions with the
-//!   uniform draw as well; it never fails or panics.
+//!   dimensions, and Halton bases for the first [`HALTON_DIMENSIONS`]. A space
+//!   wider than that models its extra dimensions with the uniform draw as well;
+//!   it never fails or panics.
 //! - Like [`Grid`](crate::sampler::Grid), `Qmc` treats the **trial number as
 //!   the sequence index**, so it assumes dense, zero-based numbering. Enqueued
 //!   or retried trials that make numbering sparse would repeat or skip points —
@@ -47,9 +71,11 @@
 
 use crate::error::{Error, Result};
 use crate::sampler::Random;
+use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::StudyView;
 use crate::trial::TrialMeta;
+use rand::RngExt;
 use std::collections::BTreeMap;
 
 /// Bits of resolution in a Sobol coordinate (`u32` direction numbers).
@@ -157,12 +183,41 @@ const POLYS: &[Poly] = &[
 /// documentation).
 pub const SOBOL_DIMENSIONS: usize = 1 + POLYS.len();
 
-/// A quasi-random Sobol sampler.
+/// The number of Halton dimensions this implementation covers directly — one
+/// prime base per dimension, the first `256` primes (`2 ..= 1619`).
 ///
-/// Stateless and configuration-free: construct with [`Qmc::new`] and hand it to
-/// a study through
+/// The cap bounds the per-trial cost of a scrambled draw (one digit
+/// permutation of length `base` per digit position per dimension) and sits far
+/// beyond the dimension at which Halton's high-base correlations make it a poor
+/// design anyway. Beyond it, parameters fall back to the uniform draw, exactly
+/// as past [`SOBOL_DIMENSIONS`] for Sobol.
+pub const HALTON_DIMENSIONS: usize = 256;
+
+/// `2^52`: the largest power of a Halton base used as a digit-expansion
+/// denominator stays at or below it, so every radical inverse is an exact
+/// integer ratio below `2^53` and the division is a single correctly rounded
+/// operation that can never round up to `1.0`.
+const HALTON_DENOMINATOR_CAP: u64 = 1 << 52;
+
+/// Which low-discrepancy sequence a [`Qmc`] sampler draws.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QmcSequence {
+    /// The Sobol sequence (Joe–Kuo direction numbers, Gray-code order) — the
+    /// default, and the sequence `Qmc` has always produced.
+    #[default]
+    Sobol,
+    /// The Halton sequence: dimension `k` is the radical inverse of the index
+    /// in the `k`-th prime base (Halton 1960; `SciPy` `qmc.Halton`).
+    Halton,
+}
+
+/// A quasi-random Sobol or Halton sampler.
+///
+/// Stateless: construct with [`Qmc::new`] (unscrambled Sobol, the default) or
+/// [`Qmc::halton`], optionally randomize it with [`Qmc::with_scramble`], and
+/// hand it to a study through
 /// [`StudyBuilder::sampler`](crate::study::StudyBuilder::sampler). See the
-/// module-level documentation for the sequence and its guarantees.
+/// module-level documentation for the sequences and their guarantees.
 ///
 /// ```
 /// use atune_core::sampler::{Qmc, Sampler};
@@ -184,28 +239,109 @@ pub const SOBOL_DIMENSIONS: usize = 1 + POLYS.len();
 /// // The very first Sobol point is the origin of the cube.
 /// let first = qmc.sample_relative(&view, &meta, &space).unwrap();
 /// assert_eq!(first.get("x"), Some(&atune_core::space::ParamValue::F64(0.0)));
+///
+/// // A scrambled sequence moves it off the origin, reproducibly per seed.
+/// let scrambled = Qmc::new().with_scramble(7);
+/// let a = scrambled.sample_relative(&view, &meta, &space).unwrap();
+/// let b = scrambled.sample_relative(&view, &meta, &space).unwrap();
+/// assert_eq!(a, b);
+/// assert_ne!(a, first);
 /// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Qmc;
+pub struct Qmc {
+    /// Which sequence to draw.
+    sequence: QmcSequence,
+    /// The scramble seed, or `None` for the unscrambled sequence.
+    scramble: Option<u64>,
+}
 
 impl Qmc {
-    /// Creates the sampler.
+    /// Creates the default sampler: the **unscrambled Sobol** sequence.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            sequence: QmcSequence::Sobol,
+            scramble: None,
+        }
     }
 
-    /// The value of `dist` at Sobol dimension `dim` of point `index`, or the
-    /// uniform [`Random`](crate::sampler::Random) draw when the dimension is
-    /// beyond [`SOBOL_DIMENSIONS`].
+    /// Creates an unscrambled **Halton** sampler.
+    ///
+    /// ```
+    /// use atune_core::sampler::{Qmc, QmcSequence};
+    ///
+    /// assert_eq!(Qmc::halton().sequence(), QmcSequence::Halton);
+    /// assert_eq!(Qmc::halton().scramble_seed(), None);
+    /// ```
+    #[must_use]
+    pub const fn halton() -> Self {
+        Self {
+            sequence: QmcSequence::Halton,
+            scramble: None,
+        }
+    }
+
+    /// Selects the sequence, keeping the scramble setting.
+    #[must_use]
+    pub const fn with_sequence(mut self, sequence: QmcSequence) -> Self {
+        self.sequence = sequence;
+        self
+    }
+
+    /// Opts into a **seeded scramble** of the sequence (off by default).
+    ///
+    /// Sobol gets a linear matrix scramble plus a digital shift, Halton random
+    /// digit permutations — the randomizations `SciPy`'s `scramble=True` applies
+    /// and Optuna's `QMCSampler(scramble=True, seed=seed)` exposes. The points
+    /// stay a pure function of `(seed, trial number, space)`; every worker of a
+    /// study must use the same seed (the study seed is the natural choice).
+    ///
+    /// ```
+    /// use atune_core::sampler::Qmc;
+    ///
+    /// let qmc = Qmc::new().with_scramble(42);
+    /// assert_eq!(qmc.scramble_seed(), Some(42));
+    /// ```
+    #[must_use]
+    pub const fn with_scramble(mut self, seed: u64) -> Self {
+        self.scramble = Some(seed);
+        self
+    }
+
+    /// The sequence this sampler draws.
+    #[must_use]
+    pub const fn sequence(&self) -> QmcSequence {
+        self.sequence
+    }
+
+    /// The scramble seed, or `None` for the unscrambled sequence.
+    #[must_use]
+    pub const fn scramble_seed(&self) -> Option<u64> {
+        self.scramble
+    }
+
+    /// The unit coordinate of point `index` in dimension `dim`, or `None`
+    /// beyond the sequence's covered dimensions.
+    fn coordinate(&self, index: u64, dim: usize) -> Option<f64> {
+        match (self.sequence, self.scramble) {
+            (QmcSequence::Sobol, None) => sobol_coordinate(index, dim),
+            (QmcSequence::Sobol, Some(seed)) => scrambled_sobol_coordinate(index, dim, seed),
+            (QmcSequence::Halton, scramble) => halton_coordinate(index, dim, scramble),
+        }
+    }
+
+    /// The value of `dist` at dimension `dim` of point `index`, or the uniform
+    /// [`Random`](crate::sampler::Random) draw when the dimension is beyond the
+    /// sequence's covered dimensions.
     fn value(
+        &self,
         meta: &TrialMeta,
         index: u64,
         dim: usize,
         name: &str,
         dist: &Distribution,
     ) -> Result<ParamValue> {
-        match sobol_coordinate(index, dim) {
+        match self.coordinate(index, dim) {
             Some(coordinate) => dist.from_unit(coordinate),
             None => Random::new().draw(meta.sampler_seed, name, dist),
         }
@@ -228,15 +364,16 @@ impl super::Sampler for Qmc {
         }
     }
 
-    /// The Sobol point of this trial's number, dimension-assigned by sorted
-    /// name.
+    /// The Sobol (or Halton) point of this trial's number, dimension-assigned
+    /// by sorted name.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if a declared
     /// distribution is malformed;
     /// [`Error::Sampler`](crate::error::Error::Sampler) once the trial number
-    /// leaves the sequence's [`SOBOL_POINTS`] budget.
+    /// leaves the sequence's [`SOBOL_POINTS`] budget (Halton shares it, which
+    /// keeps every index's digit expansion exact).
     fn sample_relative(
         &self,
         _study: &StudyView,
@@ -255,14 +392,18 @@ impl super::Sampler for Qmc {
             // The direction numbers are 32 bits wide, so index 2^32 is point 0
             // again. Silently restarting the sequence would hand a "low
             // discrepancy" guarantee to a set of duplicated points.
+            let sequence = match self.sequence {
+                QmcSequence::Sobol => "Sobol",
+                QmcSequence::Halton => "Halton",
+            };
             return Err(Error::Sampler(format!(
-                "qmc: trial number {index} is past the {SOBOL_POINTS}-point Sobol budget; the \
+                "qmc: trial number {index} is past the {SOBOL_POINTS}-point {sequence} budget; the \
                  sequence would repeat rather than fill"
             )));
         }
         let mut params = Assignment::new();
         for (dim, (name, dist)) in sorted.into_iter().enumerate() {
-            params.insert(name, Self::value(trial, index, dim, name, dist)?);
+            params.insert(name, self.value(trial, index, dim, name, dist)?);
         }
         Ok(params)
     }
@@ -288,8 +429,10 @@ impl super::Sampler for Qmc {
         Random::new().draw(trial.sampler_seed, name, dist)
     }
 
-    /// A no-op: the Sobol point is a pure function of the trial number, so a
-    /// reseed cannot move it without breaking the low-discrepancy guarantee.
+    /// A no-op: the point is a pure function of the trial number (and the
+    /// construction-time scramble seed), so a reseed cannot move it without
+    /// breaking the low-discrepancy guarantee — Optuna's `QMCSampler` likewise
+    /// leaves its scramble seed alone on `reseed_rng`.
     /// See [`Random::reseed`](crate::sampler::Random) for the full argument.
     fn reseed(&self, _seed: u64) {}
 }
@@ -348,6 +491,174 @@ fn direction_numbers(dim: usize) -> Option<[u32; BITS]> {
     Some(v)
 }
 
+/// The `dim`-th coordinate of point `index` of the **scrambled** Sobol
+/// sequence, in `[0, 1)`.
+///
+/// `None` when `dim` is beyond [`SOBOL_DIMENSIONS`]. The scramble is linear
+/// over GF(2), so it is applied once to the direction numbers and the point is
+/// still the Gray-code XOR of them — then XOR-ed with the digital shift, which
+/// is `SciPy`'s `Sobol(scramble=True)` construction (`_scramble` plus
+/// `_cscramble`).
+fn scrambled_sobol_coordinate(index: u64, dim: usize, seed: u64) -> Option<f64> {
+    let (directions, shift) = scrambled_direction_numbers(dim, seed)?;
+    let gray = index ^ (index >> 1);
+    let mut acc = shift;
+    for (bit, &direction) in directions.iter().enumerate() {
+        if (gray >> bit) & 1 == 1 {
+            acc ^= direction;
+        }
+    }
+    Some(f64::from(acc) / SCALE)
+}
+
+/// Dimension `dim`'s direction numbers under a **linear matrix scramble**
+/// (Matoušek 1998), and its **digital shift**.
+///
+/// The scramble is a random lower-triangular binary matrix `L` with a unit
+/// diagonal: output digit `k` (`k = 0` the most significant) is the parity of
+/// input digit `k` plus a random subset of the *more significant* input digits.
+/// A unit-diagonal triangular matrix is invertible and maps the first `k` digits
+/// onto the first `k` digits, so every elementary dyadic interval keeps its
+/// point count — the `(t, m, s)`-net property, and with it the per-coordinate
+/// stratification, survives the scramble. The shift is a uniform `u32` combined
+/// by XOR into every point, which does the same.
+///
+/// The RNG stream is fixed and documented: one
+/// [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) per dimension, seeded with
+/// `seed_for_name(seed, "qmc/sobol/<dim>")`, draws the `32` matrix rows as one
+/// `u32` each (most significant output digit first, masked to the strictly
+/// lower triangle), then the shift as one more `u32`.
+fn scrambled_direction_numbers(dim: usize, seed: u64) -> Option<([u32; BITS], u32)> {
+    let directions = direction_numbers(dim)?;
+    let mut rng = rng_from_seed(seed_for_name(seed, &format!("qmc/sobol/{dim}")));
+    let mut rows = [0_u32; BITS];
+    for (k, row) in rows.iter_mut().enumerate() {
+        // `1 << (31 - k)`, k in 0..32, never overflows; it is ≥ 1, so the
+        // subtraction cannot underflow.
+        let diagonal = 1_u32 << (BITS - 1 - k);
+        // The bits strictly more significant than the diagonal digit.
+        let above = !(diagonal | (diagonal - 1));
+        *row = (rng.random::<u32>() & above) | diagonal;
+    }
+    let shift = rng.random::<u32>();
+    let mut scrambled = [0_u32; BITS];
+    for (out, &direction) in scrambled.iter_mut().zip(&directions) {
+        *out = linear_scramble(&rows, direction);
+    }
+    Some((scrambled, shift))
+}
+
+/// Applies the scramble matrix `rows` to the 32-digit binary fraction `x`:
+/// output digit `k` is the parity of `rows[k] & x`.
+fn linear_scramble(rows: &[u32; BITS], x: u32) -> u32 {
+    rows.iter().enumerate().fold(0_u32, |acc, (k, row)| {
+        let digit = (row & x).count_ones() & 1;
+        acc | (digit << (BITS - 1 - k))
+    })
+}
+
+/// The Halton bases: the first [`HALTON_DIMENSIONS`] primes, computed once at
+/// compile time.
+const HALTON_BASES: [u64; HALTON_DIMENSIONS] = first_primes();
+
+/// The first [`HALTON_DIMENSIONS`] primes, by trial division (a `const fn`, so
+/// it runs in the compiler, never at sampling time).
+const fn first_primes() -> [u64; HALTON_DIMENSIONS] {
+    let mut primes = [0_u64; HALTON_DIMENSIONS];
+    let mut count = 0;
+    let mut candidate = 2_u64;
+    while count < HALTON_DIMENSIONS {
+        let mut divisor = 2_u64;
+        let mut prime = true;
+        while divisor * divisor <= candidate {
+            if candidate.is_multiple_of(divisor) {
+                prime = false;
+                break;
+            }
+            divisor += 1;
+        }
+        if prime {
+            primes[count] = candidate;
+            count += 1;
+        }
+        candidate += 1;
+    }
+    primes
+}
+
+/// The `dim`-th Halton coordinate of point `index`, in `[0, 1)`: the radical
+/// inverse of `index` in the `dim`-th prime base, optionally digit-scrambled.
+///
+/// `None` when `dim` is beyond [`HALTON_DIMENSIONS`]. The expansion uses the
+/// `K` digits for which `base^K ≤ 2^52`, accumulated as an exact integer
+/// numerator over the exact denominator `base^K`, so the unscrambled value is
+/// the correctly rounded radical inverse (every index below [`SOBOL_POINTS`]
+/// has at most `K` digits) and no value can round up to `1`.
+///
+/// Scrambling replaces digit `j` (least significant first) with
+/// `π_j(digit)` for an independent uniform permutation `π_j` of
+/// `0..base` — `SciPy`'s scrambled `van_der_corput` (Owen 2017, Algorithm 1),
+/// which permutes all `K` digit positions, including the leading zeros of a
+/// small index.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "numerator and denominator are integers below 2^53, so both casts are exact"
+)]
+fn halton_coordinate(index: u64, dim: usize, scramble: Option<u64>) -> Option<f64> {
+    let base = *HALTON_BASES.get(dim)?;
+    let mut digits = 0_usize;
+    let mut denominator = 1_u64;
+    while let Some(next) = denominator
+        .checked_mul(base)
+        .filter(|next| *next <= HALTON_DENOMINATOR_CAP)
+    {
+        denominator = next;
+        digits += 1;
+    }
+    let permutations = scramble.map(|seed| digit_permutations(dim, base, digits, seed));
+
+    let mut rest = index;
+    let mut weight = denominator;
+    let mut numerator = 0_u64;
+    for position in 0..digits {
+        weight /= base;
+        let digit = rest % base;
+        rest /= base;
+        let digit = permutations
+            .as_ref()
+            .and_then(|all| all.get(position))
+            .zip(usize::try_from(digit).ok())
+            .and_then(|(permutation, slot)| permutation.get(slot).copied())
+            .unwrap_or(digit);
+        // `digit < base` and `weight = base^(K-1-position)`, so the running sum
+        // stays below `base^K ≤ 2^52`.
+        numerator += digit * weight;
+    }
+    Some(numerator as f64 / denominator as f64)
+}
+
+/// One uniform permutation of `0..base` per digit position, for Halton
+/// dimension `dim`.
+///
+/// The RNG stream is fixed and documented: one
+/// [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) per dimension, seeded with
+/// `seed_for_name(seed, "qmc/halton/<dim>")`, shuffles each position's identity
+/// permutation in turn (least significant digit first) by Fisher–Yates from the
+/// top, one `random_range(0..=i)` per swap.
+fn digit_permutations(dim: usize, base: u64, digits: usize, seed: u64) -> Vec<Vec<u64>> {
+    let mut rng = rng_from_seed(seed_for_name(seed, &format!("qmc/halton/{dim}")));
+    (0..digits)
+        .map(|_| {
+            let mut permutation: Vec<u64> = (0..base).collect();
+            for i in (1..permutation.len()).rev() {
+                let j = rng.random_range(0..=i);
+                permutation.swap(i, j);
+            }
+            permutation
+        })
+        .collect()
+}
+
 /// The intersection of the visible trials' parameter sets — the inferred
 /// relative space for a define-by-run study, matching the other samplers.
 fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
@@ -393,11 +704,14 @@ fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
     reason = "tests may panic, compare exact constants, and bin coordinates into grid cells"
 )]
 mod tests {
-    use super::{Qmc, SOBOL_DIMENSIONS, sobol_coordinate};
+    use super::{
+        HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, halton_coordinate,
+        scrambled_sobol_coordinate, sobol_coordinate,
+    };
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::{Random, Sampler};
-    use crate::space::{Distribution, ParamSpec, SpaceSchema};
+    use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
     use crate::study::StudyView;
     use crate::trial::TrialMeta;
 
@@ -626,5 +940,366 @@ mod tests {
             seen.insert((c * 8.0) as u64);
         }
         assert_eq!(seen.len(), 8, "the first 8 points hit all eight columns");
+    }
+
+    // =====================================================================
+    // Opt-in scrambling and the Halton sequence
+    // =====================================================================
+
+    /// The default sampler is still the unscrambled Sobol sequence: the classic
+    /// 2-D prefix `(0,0), (½,½), (¾,¼), (¼,¾)`, worked out by hand from the
+    /// direction numbers, and `Qmc::new()` is `Qmc::default()`.
+    #[test]
+    fn the_default_is_the_unscrambled_sobol_sequence() {
+        assert_eq!(Qmc::new(), Qmc::default());
+        assert_eq!(Qmc::new().sequence(), QmcSequence::Sobol);
+        assert_eq!(Qmc::new().scramble_seed(), None);
+
+        let space = unit_square();
+        let qmc = Qmc::new();
+        let study = view(Some(space.clone()));
+        let expected = [(0.0, 0.0), (0.5, 0.5), (0.75, 0.25), (0.25, 0.75)];
+        for (number, (x, y)) in expected.into_iter().enumerate() {
+            let params = qmc
+                .sample_relative(&study, &meta(number as u64), &space)
+                .unwrap();
+            assert_eq!(params.get("x").and_then(ParamValue::as_f64), Some(x));
+            assert_eq!(params.get("y").and_then(ParamValue::as_f64), Some(y));
+        }
+        // Selecting Sobol explicitly is the same sampler.
+        assert_eq!(
+            Qmc::halton().with_sequence(QmcSequence::Sobol),
+            Qmc::new(),
+            "with_sequence(Sobol) on an unscrambled sampler is the default"
+        );
+    }
+
+    /// Scrambled points are a pure function of `(seed, index)`, lie in
+    /// `[0, 1)`, differ between seeds and from the unscrambled sequence.
+    #[test]
+    fn scrambled_sobol_is_seeded_deterministic_and_in_the_unit_interval() {
+        for dim in 0..SOBOL_DIMENSIONS {
+            let mut differs_from_plain = false;
+            let mut differs_between_seeds = false;
+            for index in 0..512 {
+                let a = scrambled_sobol_coordinate(index, dim, 7).unwrap();
+                assert_eq!(Some(a), scrambled_sobol_coordinate(index, dim, 7));
+                assert!((0.0..1.0).contains(&a), "dim {dim} index {index}: {a}");
+                differs_from_plain |= Some(a) != sobol_coordinate(index, dim);
+                differs_between_seeds |= Some(a) != scrambled_sobol_coordinate(index, dim, 8);
+            }
+            assert!(
+                differs_from_plain,
+                "dim {dim}: the scramble must move points"
+            );
+            assert!(differs_between_seeds, "dim {dim}: the seed must matter");
+        }
+        assert_eq!(scrambled_sobol_coordinate(0, SOBOL_DIMENSIONS, 7), None);
+    }
+
+    /// THE STRATIFICATION ORACLE: the first `2^k` scrambled Sobol points put
+    /// exactly one point in each of `2^k` equal bins of every coordinate, for
+    /// every `k ≤ 10`, every embedded dimension and several seeds — the
+    /// property the unit-diagonal scramble and the digital shift preserve.
+    #[test]
+    fn scrambled_sobol_prefixes_are_stratified_in_every_coordinate() {
+        for seed in [0_u64, 1, 42, u64::MAX] {
+            for dim in 0..SOBOL_DIMENSIONS {
+                for k in 0..=10_u32 {
+                    let bins = 1_u64 << k;
+                    let mut seen = vec![false; bins as usize];
+                    for index in 0..bins {
+                        let c = scrambled_sobol_coordinate(index, dim, seed).unwrap();
+                        let bin = (c * bins as f64) as usize;
+                        assert!(
+                            !seen[bin],
+                            "seed {seed} dim {dim} k {k}: bin {bin} hit twice"
+                        );
+                        seen[bin] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The scrambled 2-D prefix is still a `(0, m, 2)`-net: the first `2^m`
+    /// points of dimensions 0 and 1 put **exactly one** point in every
+    /// elementary dyadic interval `[i/2^a, (i+1)/2^a) × [j/2^b, (j+1)/2^b)` with
+    /// `a + b = m` — for `m = 6` that is the 8×8 grid and every other shape from
+    /// 64×1 to 1×64 — for every `m ≤ 10` and several seeds.
+    ///
+    /// The unscrambled first two Sobol dimensions form a `(0, m, 2)`-net for
+    /// every `m`, and Matoušek's unit-diagonal lower-triangular scramble plus
+    /// a digital shift maps each elementary interval bijectively onto another
+    /// of the same shape, so the property must survive exactly — no tolerance.
+    /// Every coordinate is `k / 2^32`, so scaling by `2^a` and flooring is exact.
+    #[test]
+    fn scrambled_sobol_still_fills_the_square() {
+        for seed in [0_u64, 3, 42, u64::MAX] {
+            let mut moved = false;
+            for m in 0..=10_u32 {
+                let n = 1_u64 << m;
+                let points: Vec<(f64, f64)> = (0..n)
+                    .map(|index| {
+                        let x = scrambled_sobol_coordinate(index, 0, seed).unwrap();
+                        let y = scrambled_sobol_coordinate(index, 1, seed).unwrap();
+                        moved |= Some(x) != sobol_coordinate(index, 0)
+                            || Some(y) != sobol_coordinate(index, 1);
+                        (x, y)
+                    })
+                    .collect();
+                for a in 0..=m {
+                    let b = m - a;
+                    let (cols, rows) = (1_u64 << a, 1_u64 << b);
+                    let mut hits = vec![0_u32; n as usize];
+                    for &(x, y) in &points {
+                        let i = (x * cols as f64) as u64;
+                        let j = (y * rows as f64) as u64;
+                        hits[(i * rows + j) as usize] += 1;
+                    }
+                    assert!(
+                        hits.iter().all(|&count| count == 1),
+                        "seed {seed} m {m}: the {cols}×{rows} intervals are not one point \
+                         each: {hits:?}"
+                    );
+                }
+            }
+            assert!(moved, "seed {seed}: the scramble must move the 2-D prefix");
+        }
+    }
+
+    /// Through the sampler: a scrambled draw ignores the per-trial seed (it is
+    /// keyed on the construction seed only) and every kind lands in support.
+    #[test]
+    fn a_scrambled_sampler_is_pure_in_trial_number_and_in_support() {
+        let space = unit_square();
+        let study = view(Some(space.clone()));
+        let qmc = Qmc::new().with_scramble(11);
+        assert_eq!(qmc.scramble_seed(), Some(11));
+        for number in 0..32 {
+            let a = qmc.sample_relative(&study, &meta(number), &space).unwrap();
+            let other = TrialMeta::derive(TrialId::new(9), TrialNumber::new(number), 999);
+            assert_eq!(a, qmc.sample_relative(&study, &other, &space).unwrap());
+            let x = a.get("x").and_then(ParamValue::as_f64).unwrap();
+            assert_eq!(x, scrambled_sobol_coordinate(number, 0, 11).unwrap());
+        }
+        for sampler in [Qmc::new().with_scramble(5), Qmc::halton().with_scramble(5)] {
+            assert_every_kind_in_support(sampler);
+        }
+        assert_every_kind_in_support(Qmc::halton());
+    }
+
+    fn assert_every_kind_in_support(qmc: Qmc) {
+        let space = SpaceSchema::new([
+            ParamSpec::new("lin", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
+            ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
+            ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
+            ParamSpec::new("int", Distribution::int(-7, 7).unwrap()).unwrap(),
+            ParamSpec::new("cat", Distribution::cat_labels(["a", "b", "c"]).unwrap()).unwrap(),
+            ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+        ])
+        .unwrap();
+        let study = view(Some(space.clone()));
+        for number in 0..128 {
+            let params = qmc.sample_relative(&study, &meta(number), &space).unwrap();
+            assert_eq!(params.len(), space.len());
+            for spec in &space {
+                assert!(
+                    spec.distribution()
+                        .contains(params.get(spec.name()).unwrap()),
+                    "{qmc:?} trial {number}: {}",
+                    spec.name()
+                );
+            }
+        }
+    }
+
+    /// The Halton prefix is the radical inverse, value for value: bases 2, 3
+    /// and 5 for the first five indices, each written out by hand.
+    #[test]
+    fn halton_points_are_the_known_radical_inverses() {
+        let base2 = [0.0, 1.0 / 2.0, 1.0 / 4.0, 3.0 / 4.0, 1.0 / 8.0];
+        let base3 = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 9.0, 4.0 / 9.0];
+        let base5 = [0.0, 1.0 / 5.0, 2.0 / 5.0, 3.0 / 5.0, 4.0 / 5.0];
+        for index in 0..5_u64 {
+            let i = index as usize;
+            assert_eq!(halton_coordinate(index, 0, None), Some(base2[i]));
+            assert_eq!(halton_coordinate(index, 1, None), Some(base3[i]));
+            assert_eq!(halton_coordinate(index, 2, None), Some(base5[i]));
+        }
+        // Index 5 in base 5 is `10₅`, whose inverse is `0.01₅ = 1/25`; index 7
+        // in base 2 is `111₂` → `0.111₂ = 7/8`.
+        assert_eq!(halton_coordinate(5, 2, None), Some(1.0 / 25.0));
+        assert_eq!(halton_coordinate(7, 0, None), Some(7.0 / 8.0));
+        // The bases really are the primes, in order.
+        assert_eq!(&super::HALTON_BASES[..6], &[2, 3, 5, 7, 11, 13]);
+        assert_eq!(super::HALTON_BASES[HALTON_DIMENSIONS - 1], 1619);
+        assert_eq!(halton_coordinate(0, HALTON_DIMENSIONS, None), None);
+
+        // Through the sampler, with sorted-name dimension assignment.
+        let space = unit_square();
+        let study = view(Some(space.clone()));
+        for number in 0..5_u64 {
+            let params = Qmc::halton()
+                .sample_relative(&study, &meta(number), &space)
+                .unwrap();
+            let i = number as usize;
+            assert_eq!(params.get("x").and_then(ParamValue::as_f64), Some(base2[i]));
+            assert_eq!(params.get("y").and_then(ParamValue::as_f64), Some(base3[i]));
+        }
+    }
+
+    /// Scrambled Halton is seeded-deterministic, in `[0, 1)`, and keeps the
+    /// base-`b` stratification of its first `b^k` points.
+    #[test]
+    fn scrambled_halton_is_deterministic_in_range_and_stratified() {
+        for dim in [0_usize, 1, 2, 7, HALTON_DIMENSIONS - 1] {
+            for index in [0_u64, 1, 2, 1000, u64::from(u32::MAX)] {
+                let a = halton_coordinate(index, dim, Some(9)).unwrap();
+                assert_eq!(Some(a), halton_coordinate(index, dim, Some(9)));
+                assert!((0.0..1.0).contains(&a), "dim {dim} index {index}: {a}");
+            }
+            let plain_max = halton_coordinate(u64::from(u32::MAX), dim, None).unwrap();
+            assert!((0.0..1.0).contains(&plain_max));
+        }
+        assert_ne!(
+            halton_coordinate(1, 0, Some(9)),
+            halton_coordinate(1, 0, Some(10)),
+            "the seed must matter"
+        );
+        for (dim, base, levels) in [(0_usize, 2_u64, 8_u32), (1, 3, 5), (2, 5, 3)] {
+            for k in 1..=levels {
+                let bins = base.pow(k);
+                let mut seen = vec![false; bins as usize];
+                for index in 0..bins {
+                    let c = halton_coordinate(index, dim, Some(4)).unwrap();
+                    let bin = ((c * bins as f64) as usize).min(bins as usize - 1);
+                    assert!(!seen[bin], "base {base} k {k}: bin {bin} hit twice");
+                    seen[bin] = true;
+                }
+            }
+        }
+    }
+
+    /// Scrambling Halton really moves its points: through the sampler, for the
+    /// same trial numbers, every scrambled coordinate differs from the plain
+    /// radical inverse and stays in support; and the first point — the origin
+    /// in every base unscrambled — is instead `Σ_j π_j(0)·b^-(j+1)`, the image of
+    /// index 0's all-zero digits under the per-position permutations.
+    ///
+    /// A scrambled coordinate equals the plain one only if every one of its
+    /// `K` permuted digits happens to be fixed (probability `≤ 2^-52` in base
+    /// 2), so "differs at every point" holds for these fixed seeds.
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Halton digit-position exponents are at most 52"
+    )]
+    #[test]
+    fn scrambled_halton_moves_every_point_off_the_radical_inverse() {
+        let space = SpaceSchema::new([
+            ParamSpec::new("a", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
+            ParamSpec::new("b", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
+            ParamSpec::new("c", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        ])
+        .unwrap();
+        let study = view(Some(space.clone()));
+        for seed in [0_u64, 1, 42, u64::MAX] {
+            let scrambled = Qmc::halton().with_scramble(seed);
+            for number in 0..64 {
+                let plain = Qmc::halton()
+                    .sample_relative(&study, &meta(number), &space)
+                    .unwrap();
+                let mixed = scrambled
+                    .sample_relative(&study, &meta(number), &space)
+                    .unwrap();
+                for spec in &space {
+                    let value = mixed.get(spec.name()).unwrap();
+                    assert!(
+                        spec.distribution().contains(value),
+                        "seed {seed} trial {number}: {} = {value:?} outside support",
+                        spec.name()
+                    );
+                    assert_ne!(
+                        Some(value),
+                        plain.get(spec.name()),
+                        "seed {seed} trial {number}: {} was not scrambled",
+                        spec.name()
+                    );
+                }
+            }
+
+            for dim in [0_usize, 1, 2, 7, 31, HALTON_DIMENSIONS - 1] {
+                let base = super::HALTON_BASES[dim];
+                assert_eq!(halton_coordinate(0, dim, None), Some(0.0));
+                let first = halton_coordinate(0, dim, Some(seed)).unwrap();
+                assert_ne!(
+                    first, 0.0,
+                    "seed {seed} dim {dim}: the first point is still the radical inverse"
+                );
+                // Index 0 has digit 0 in every position, so position j
+                // contributes π_j(0) · base^-(j+1).
+                let digits = {
+                    let mut k = 0_usize;
+                    let mut power = 1_u64;
+                    while power
+                        .checked_mul(base)
+                        .is_some_and(|next| next <= super::HALTON_DENOMINATOR_CAP)
+                    {
+                        power *= base;
+                        k += 1;
+                    }
+                    k
+                };
+                let permutations = super::digit_permutations(dim, base, digits, seed);
+                let expected: f64 = permutations
+                    .iter()
+                    .enumerate()
+                    .map(|(j, permutation)| {
+                        permutation[0] as f64 / (base as f64).powi(j as i32 + 1)
+                    })
+                    .sum();
+                assert!(
+                    (first - expected).abs() < 1e-12,
+                    "seed {seed} dim {dim}: {first} is not the permuted zero digits {expected}"
+                );
+            }
+        }
+    }
+
+    /// Halton has its own budget message and its own dimension fallback.
+    #[test]
+    fn halton_shares_the_budget_and_falls_back_past_its_bases() {
+        let space = unit_square();
+        let study = view(Some(space.clone()));
+        let err = Qmc::halton()
+            .sample_relative(&study, &meta(super::SOBOL_POINTS), &space)
+            .expect_err("Halton shares the 2^32 budget");
+        assert!(
+            matches!(err, Error::Sampler(ref message) if message.contains("Halton budget")),
+            "{err:?}"
+        );
+
+        let specs: Vec<ParamSpec> = (0..HALTON_DIMENSIONS + 2)
+            .map(|k| {
+                ParamSpec::new(format!("p{k:04}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+            })
+            .collect();
+        let wide = SpaceSchema::new(specs).unwrap();
+        let trial = meta(3);
+        let params = Qmc::halton()
+            .sample_relative(&view(Some(wide.clone())), &trial, &wide)
+            .unwrap();
+        assert_eq!(params.len(), wide.len());
+        let last = format!("p{:04}", HALTON_DIMENSIONS + 1);
+        let dist = Distribution::float(0.0, 1.0).unwrap();
+        assert_eq!(
+            params.get(&last),
+            Some(
+                &Random::new()
+                    .draw(trial.sampler_seed, &last, &dist)
+                    .unwrap()
+            ),
+            "a dimension past the bases is the uniform draw"
+        );
     }
 }

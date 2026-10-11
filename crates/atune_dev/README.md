@@ -7,7 +7,7 @@
 
 | Command | What it asserts | Needs |
 |---|---|---|
-| `cargo dev generate-all --mode {write,check,dry-run}` | The eleven generated outputs are current: the seven pages under `docs/reference/` (`cli`, `catalog`, `features`, `errors`, `space-dsl`, `journal-format`, `environment`), the three Python stubs under `crates/atune_py/python/atune/`, and the link map `docs/api_links.yml` | the workspace |
+| `cargo dev generate-all --mode {write,check,dry-run}` | The twelve generated outputs are current: the seven pages under `docs/reference/` (`cli`, `catalog`, `features`, `errors`, `space-dsl`, `journal-format`, `environment`), the four Python stubs under `crates/atune_py/python/atune/`, and the link map `docs/api_links.yml` | the workspace |
 | `cargo dev check-parity` | Both arms of every `examples/parity.toml` pair print bit-identical `atune-parity/1` blocks | the Python wheel installed (see below) |
 | `cargo dev check-parity --rust-golden` | Each Rust arm matches its committed golden under `goldens/parity/` — no Python needed, so this form belongs in the fast gate | the workspace |
 | `cargo dev run-examples` | Every example under `examples/rust/` runs — every one, not only the paired ones | the workspace |

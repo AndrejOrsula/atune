@@ -24,8 +24,11 @@ backend, a sampler, a scheduler — and want the smallest possible dependency.
   ask/tell study loop with budgets, retries and thread-parallel `optimize`.
 - **The lightweight samplers, the schedulers, and the in-memory and journal
   storage**, plus the conformance suite every backend must pass. Schedulers
-  prune and also pause, resume, and fork; the study loop executes those
-  decisions.
+  prune and also pause, resume, fork, and restart; the study loop executes
+  those decisions and records each child's fork provenance, from which a
+  trial's lineage and replayable recipe are rebuilt. Final-stage estimands
+  evaluate a trial's latest checkpoint or replay its recipe under the test
+  seeds, and the resource ledger reports what each trial trained.
 - **Beyond one trial at a time** — multi-objective studies (`pareto`:
   dominance, non-dominated sorting, crowding distance, typed constraints,
   exact 2-D/3-D hypervolume), the multi-seed `SeedProtocol`, trial checkpoints,

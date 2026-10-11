@@ -1,7 +1,7 @@
 //! Value conversions across the FFI boundary.
 
 use atune_facade::objective::Outcome;
-use atune_facade::space::{CatChoiceValue, CatChoices, Distribution};
+use atune_facade::space::{Assignment, CatChoiceValue, CatChoices, Distribution, ParamValue};
 use atune_facade::study::Direction;
 use atune_facade::trial::TrialState;
 use pyo3::IntoPyObjectExt;
@@ -9,6 +9,27 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::errors::AtuneError;
+
+/// Numeric controller assignments as ordinary Python scalars, preserving types.
+/// Controllers accept only float/int axes; refuse an unexpected domain value.
+pub(crate) fn assignment_dict<'py>(
+    py: Python<'py>,
+    assignment: &Assignment,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (name, value) in assignment {
+        match value {
+            ParamValue::F64(value) => dict.set_item(name, *value)?,
+            ParamValue::I64(value) => dict.set_item(name, *value)?,
+            _ => {
+                return Err(AtuneError::new_err(
+                    "population parameter must be float or int",
+                ));
+            }
+        }
+    }
+    Ok(dict)
+}
 
 /// The lowercase label of a study direction, as `create_study` and the reports
 /// spell it.
@@ -32,6 +53,24 @@ pub(crate) fn direction_from_str(direction: &str) -> PyResult<Direction> {
             "unknown direction {other:?}: expected \"minimize\" or \"maximize\""
         ))),
     }
+}
+
+/// Parses the study direction value shared by both keyword spellings.
+/// A string is tried before the sequence because strings are themselves iterable.
+pub(crate) fn directions_from_py(direction: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Direction>> {
+    let Some(direction) = direction else {
+        return Ok(vec![Direction::Minimize]);
+    };
+    if let Ok(single) = direction.extract::<String>() {
+        return Ok(vec![direction_from_str(&single)?]);
+    }
+    let list = direction
+        .extract::<Vec<String>>()
+        .map_err(|_| AtuneError::new_err("direction must be a string or a sequence of strings"))?;
+    if list.is_empty() {
+        return Err(AtuneError::new_err("direction list must not be empty"));
+    }
+    list.iter().map(|entry| direction_from_str(entry)).collect()
 }
 
 /// Interprets an objective's Python return value as an [`Outcome`].

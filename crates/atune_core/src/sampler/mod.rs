@@ -69,6 +69,7 @@
 pub mod dehb;
 mod grid;
 pub mod nsga2;
+pub mod nsga3;
 mod qmc;
 mod random;
 mod tpe;
@@ -79,7 +80,8 @@ pub use nsga2::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB,
     MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2,
 };
-pub use qmc::{Qmc, SOBOL_DIMENSIONS, SOBOL_POINTS};
+pub use nsga3::{DEFAULT_DIVIDING_PARAMETER, MAX_REFERENCE_POINTS, Nsga3};
+pub use qmc::{HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, SOBOL_POINTS};
 pub use random::Random;
 pub use tpe::Tpe;
 

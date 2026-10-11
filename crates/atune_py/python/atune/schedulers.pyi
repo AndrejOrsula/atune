@@ -72,7 +72,30 @@ def Patient(patience: int, scheduler: Scheduler) -> Scheduler:
     `Arc<dyn Scheduler>` is shared into the decorator.
     """
 
-def Pbt(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.2, perturb_down: float = 0.8, perturb_up: float = 1.2, frozen: Sequence[str] | None = None, horizon: int | None = None, tie_break: str = "strict") -> Scheduler:
+def Pb2(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.2, frozen: Sequence[str] | None = None, horizon: int | None = None, tie_break: str = "strict", restart: str | None = None, shrink: float | None = None, noise: float | None = None, beta: float | None = None, candidates: int = 256, gp_exploit: bool = True, variance_aware: bool = False, estimated_noise: bool = False, round_time: bool = False, segments: bool = False, start_fitness: bool = False, sibling_diversity: bool = False, trust_region: float | None = None) -> Scheduler:
+    """Population-based bandits (`atune.schedulers.Pb2`).
+
+    `Pbt`'s exploit — the same `interval`, quantiles, `frozen`,
+    `horizon`, `tie_break` and `restart` keywords — with an explore step that
+    maximizes a time-varying GP-UCB acquisition over the population's
+    improvement history instead of a random perturbation. `beta` fixes the UCB
+    weight (default: PB2's schedule), `candidates` is the seeded acquisition
+    candidate count (1 to 4096), `gp_exploit=False` uses the random
+    perturbation (the ablation's control arm), and `variance_aware=True` skips
+    an exploit whose deficit is within the field's fitness noise.
+
+    Six opt-in model fixes, all off by default so default output is unchanged:
+    `estimated_noise` fits the GP's observation noise; `round_time` counts GP
+    time in intervals so early data can be forgotten; `segments` reads one
+    improvement row per interval of every trial, roots included;
+    `start_fitness` (needs `segments`) adds the fitness a segment started from
+    as a GP input; `sibling_diversity` repels proposals from the configurations
+    already at the boundary and rejects duplicates; `trust_region` confines the
+    explore step to a unit-space box of that half-width around the parent (in
+    `(0, 1]`; the in-run controller uses `0.2`). Invalid settings raise.
+    """
+
+def Pbt(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.2, perturb_down: float = 0.8, perturb_up: float = 1.2, frozen: Sequence[str] | None = None, horizon: int | None = None, tie_break: str = "strict", restart: str | None = None, shrink: float | None = None, noise: float | None = None) -> Scheduler:
     """Population-based training (`atune.schedulers.Pbt`).
 
     At every `interval` resource units, an underperformer (worst
@@ -84,8 +107,14 @@ def Pbt(interval: int, *, bottom_fraction: float = 0.2, top_fraction: float = 0.
     final report step: a report at or past it is recorded but never forks.
     `tie_break` is `"strict"` (default: members tied with the reporter never
     count against it, so a fully tied population never exploits) or `"seeded"`
-    (the reporter takes a reproducible random place among its ties). A zero
-    interval or horizon raises.
+    (the reporter takes a reproducible random place among its ties).
+    `restart` makes every exploit a restart instead of a fork: `None` (default)
+    forks, `"fresh"` starts the child from scratch with the donor's mutated
+    configuration and no checkpoint, and `"shrink_perturb"` loads the donor's
+    checkpoint, then shrinks it by `shrink` (in `(0, 1]`) and adds noise of
+    scale `noise` (finite, non-negative); both are required for
+    `"shrink_perturb"` and rejected otherwise. The child reads its restart
+    from `Trial.restart`. A zero interval or horizon raises.
     """
 
 def Percentile(percentile: float, *, n_startup_trials: int = 5, n_warmup_steps: int = 0, n_min_trials: int = 1, variance_aware: bool = False, kappa: float = 1.0) -> Scheduler:

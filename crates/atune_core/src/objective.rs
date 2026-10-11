@@ -331,7 +331,25 @@ impl<'a> TrialCtx<'a> {
                 Err(Error::TrialPaused)
             }
             Decision::Fork { parent, mutation } => {
-                self.run.forks.push(ForkRequest { parent, mutation });
+                self.run.forks.push(ForkRequest {
+                    parent,
+                    mutation,
+                    restart: None,
+                });
+                Ok(())
+            }
+            Decision::Restart {
+                parent,
+                mutation,
+                mode,
+            } => {
+                // Validated with the mutation when the child's template is
+                // built, exactly where a fork's scalar-only rule is enforced.
+                self.run.forks.push(ForkRequest {
+                    parent,
+                    mutation,
+                    restart: Some(mode),
+                });
                 Ok(())
             }
         }
@@ -523,6 +541,56 @@ impl<'a> TrialCtx<'a> {
             Some(fan) => fan.parent.as_ref().map(|(step, _)| *step),
             None => self.run.parent_step,
         }
+    }
+
+    /// The restart this trial was started as, if it is a
+    /// [`Restart`](crate::scheduler::Decision::Restart) child.
+    ///
+    /// `Some` only for the first run of a restart child: the mode tells the
+    /// objective whether to re-initialize from scratch
+    /// ([`RestartMode::Fresh`](crate::scheduler::RestartMode::Fresh), which also
+    /// has no [`parent_checkpoint`](TrialCtx::parent_checkpoint)) or to load the
+    /// donor's checkpoint and shrink and perturb it
+    /// ([`RestartMode::ShrinkPerturb`](crate::scheduler::RestartMode::ShrinkPerturb)),
+    /// and the seed drives that re-initialization or noise. `None` for an
+    /// ordinary trial, a plain fork, a resumed trial (which continues its own
+    /// checkpoint), and a re-evaluation replay. A [`Subprocess`](crate::exec::Subprocess)
+    /// child reads the same values from the `ATUNE_RESTART_*` variables.
+    #[must_use]
+    pub const fn restart(&self) -> Option<crate::study::Restart> {
+        self.run.restart
+    }
+
+    /// The final-stage estimand this evaluation computes, if it is one.
+    ///
+    /// [`Evaluation::Checkpoint`](crate::study::Evaluation::Checkpoint) during
+    /// [`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints):
+    /// load [`parent_checkpoint`](TrialCtx::parent_checkpoint) (the trial's
+    /// latest checkpoint, recorded at [`parent_step`](TrialCtx::parent_step))
+    /// and evaluate it under the replicate seed, without training.
+    /// [`Evaluation::Recipe`](crate::study::Evaluation::Recipe) during
+    /// [`Study::replay_recipes`](crate::study::Study::replay_recipes): train
+    /// afresh following [`recipe`](TrialCtx::recipe), whose first segment's
+    /// configuration `suggest` returns. `None` for a live trial and for a
+    /// [`reevaluate`](crate::study::Study::reevaluate) replay, which trains the
+    /// fixed configuration afresh. A [`Subprocess`](crate::exec::Subprocess)
+    /// child reads the name from `ATUNE_EVALUATE`.
+    #[must_use]
+    pub const fn evaluation(&self) -> Option<crate::study::Evaluation> {
+        self.run.evaluation
+    }
+
+    /// The schedule a recipe-replay evaluation follows, if this is one.
+    ///
+    /// `Some` only when [`evaluation`](TrialCtx::evaluation) is
+    /// [`Evaluation::Recipe`](crate::study::Evaluation::Recipe);
+    /// [`Recipe::params_at`](crate::study::Recipe::params_at) gives the
+    /// configuration to train with at each step. A
+    /// [`Subprocess`](crate::exec::Subprocess) child reads the same recipe as
+    /// compact JSON from `ATUNE_RECIPE`.
+    #[must_use]
+    pub const fn recipe(&self) -> Option<&crate::study::Recipe> {
+        self.run.recipe.as_ref()
     }
 
     /// Inserts or replaces one JSON user attribute on this trial.

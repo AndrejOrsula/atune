@@ -6,12 +6,15 @@
 //! terminal transition. This module only exposes Python methods and delegates
 //! context lifetime/thread decisions to the private ownership module.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use atune_facade::objective::TrialCtx;
+use atune_facade::scheduler::RestartMode;
 use atune_facade::seed::Stream;
 use atune_facade::space::{CatChoices, Distribution, Open, Spread};
+use atune_facade::study::Evaluation;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 
@@ -27,6 +30,8 @@ use crate::ownership::{BorrowedCtx, ParkedTrial, trial_user_attrs};
 #[derive(Debug)]
 pub(crate) struct Trial {
     source: TrialSource,
+    study: Arc<atune_facade::Study>,
+    constraints: Mutex<BTreeMap<String, f64>>,
 }
 
 #[derive(Debug)]
@@ -49,16 +54,23 @@ impl Trial {
         let (ctx, active) = BorrowedCtx::new(ctx);
         (
             Self {
-                source: TrialSource::Borrowed { ctx, study },
+                source: TrialSource::Borrowed {
+                    ctx,
+                    study: Arc::clone(&study),
+                },
+                study,
+                constraints: Mutex::new(BTreeMap::new()),
             },
             active,
         )
     }
 
     /// Builds a handle over a study-owned parked context.
-    pub(crate) fn from_parked(owner: Arc<ParkedTrial>) -> Self {
+    pub(crate) fn from_parked(owner: Arc<ParkedTrial>, study: Arc<atune_facade::Study>) -> Self {
         Self {
             source: TrialSource::Parked(owner),
+            study,
+            constraints: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -74,6 +86,42 @@ impl Trial {
             TrialSource::Parked(owner) => owner.with_ctx(f),
             TrialSource::Borrowed { ctx, .. } => ctx.with_ctx(f),
         }
+    }
+
+    /// Commits one complete declaration before core finalizes or yields the
+    /// evaluation. Never publish a partial vector: its arity is study-wide.
+    pub(crate) fn flush_constraints(&self) -> PyResult<()> {
+        self.with_ctx(|ctx| {
+            let values = self
+                .constraints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (keys, values) = crate::constraints::ordered(&values);
+            crate::constraints::validate_keys(&self.study, &keys)?;
+            if !keys.is_empty()
+                && !self
+                    .study
+                    .user_attrs()
+                    .map_err(err_to_py)?
+                    .contains_key(crate::constraints::KEYS_ATTR)
+            {
+                // A held-out replay can declare test constraints, but must not
+                // establish metadata on its finished source study.
+                let snapshot = self.study.snapshot().map_err(err_to_py)?;
+                let replay = snapshot
+                    .view()
+                    .all()
+                    .any(|trial| trial.id == ctx.meta().id && trial.state.is_finished());
+                if !replay {
+                    crate::constraints::remember_keys(&self.study, &keys)?;
+                }
+            }
+            if !keys.is_empty() {
+                ctx.set_user_attr(crate::constraints::KEYS_ATTR, serde_json::json!(keys))
+                    .map_err(err_to_py)?;
+            }
+            ctx.record_constraints(&values).map_err(err_to_py)
+        })
     }
 }
 
@@ -133,9 +181,56 @@ impl Trial {
     /// reserved `atune:` namespace remain authoritative for both ask/tell and
     /// objective-created trials.
     fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        if key == crate::constraints::KEYS_ATTR {
+            return Err(AtuneError::new_err(
+                "atune_py.constraint_keys is binding-owned metadata",
+            ));
+        }
         self.with_ctx(|ctx| {
             let value = crate::dto::json_from_py(value)?;
             ctx.set_user_attr(key.to_owned(), value).map_err(err_to_py)
+        })
+    }
+
+    /// Sets one named constraint (`<= 0` feasible). Values are float-castable
+    /// and must be finite. A repeated key warns and retains its first value.
+    /// Declared key sets must agree across the study. The vector is committed
+    /// when evaluation finishes or `tell` runs, in numeric-then-lexical key
+    /// order matching Optuna import. Infinities are refused unlike Optuna.
+    fn set_constraint(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let duplicate = self.with_ctx(|_| {
+            let value = crate::constraints::finite_float(value)?;
+            let mut values = self
+                .constraints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if values.contains_key(key) {
+                return Ok(true);
+            }
+            values.insert(key.to_owned(), value);
+            Ok(false)
+        })?;
+        if duplicate {
+            value.py().import("warnings")?.call_method1(
+                "warn",
+                (format!(
+                    "constraint value ignored: key {key:?} is already set"
+                ),),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A dict copy of this evaluation's named constraints so far. Changing the
+    /// copy does not change the trial; use `set_constraint` to declare a value.
+    #[getter]
+    fn constraints(&self) -> PyResult<BTreeMap<String, f64>> {
+        self.with_ctx(|_| {
+            Ok(self
+                .constraints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone())
         })
     }
 
@@ -406,6 +501,56 @@ impl Trial {
     #[getter]
     fn parent_step(&self) -> PyResult<Option<u64>> {
         self.with_ctx(|ctx| Ok(ctx.parent_step()))
+    }
+
+    /// The restart this trial was started as, or `None`.
+    ///
+    /// A dict for the first run of a restart child: `mode` (`"fresh"`, which
+    /// has no `parent_checkpoint` and re-initializes, or `"shrink_perturb"`,
+    /// which loads `parent_checkpoint` and then shrinks and perturbs it), the
+    /// reproducible `seed` for that re-initialization or noise, and for
+    /// `"shrink_perturb"` the `shrink` factor and `noise` scale. `None` for an
+    /// ordinary trial, a plain fork, a resumed trial, and a re-evaluation.
+    #[getter]
+    fn restart<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(restart) = self.with_ctx(|ctx| Ok(ctx.restart()))? else {
+            return Ok(None);
+        };
+        let dict = PyDict::new(py);
+        dict.set_item("mode", restart.mode.name())?;
+        dict.set_item("seed", restart.seed)?;
+        if let RestartMode::ShrinkPerturb { shrink, noise } = restart.mode {
+            dict.set_item("shrink", shrink)?;
+            dict.set_item("noise", noise)?;
+        }
+        Ok(Some(dict))
+    }
+
+    /// The final-stage estimand this evaluation computes, or `None`.
+    ///
+    /// `"checkpoint"` during `Study.evaluate_checkpoints`: load
+    /// `parent_checkpoint` (the trial's latest checkpoint) and evaluate it
+    /// under `replicate_seed` without training. `"recipe"` during
+    /// `Study.replay_recipes`: train afresh following `recipe`. `None` for a
+    /// live trial and during `Study.reevaluate`.
+    #[getter]
+    fn evaluation(&self) -> PyResult<Option<&'static str>> {
+        self.with_ctx(|ctx| Ok(ctx.evaluation().map(Evaluation::name)))
+    }
+
+    /// The schedule a recipe replay follows, as the parsed `atune.recipe`
+    /// version-1 dict (`Study.recipe`'s shape), or `None` unless `evaluation`
+    /// is `"recipe"`. `suggest_*` returns its first segment's configuration;
+    /// switch to each later segment's `params` at its `start_step`.
+    #[getter]
+    fn recipe<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let json = self.with_ctx(|ctx| {
+            ctx.recipe()
+                .map(|recipe| recipe.to_json().map_err(err_to_py))
+                .transpose()
+        })?;
+        json.map(|json| py.import("json")?.call_method1("loads", (json,)))
+            .transpose()
     }
 
     /// The CRN-aware seed the current replicate must run its environment under.

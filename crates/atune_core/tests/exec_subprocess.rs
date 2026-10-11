@@ -22,8 +22,9 @@ use atune_core::clock::ManualClock;
 #[cfg(unix)]
 use atune_core::exec::run_capped_in_parent_group;
 use atune_core::exec::{
-    CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_SEED, ENV_STUDY, ENV_TRIAL, ENV_TRIAL_EPOCH,
-    ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, Subprocess,
+    CommandTemplate, DEFAULT_PARAM_PREFIX, ENV_CHECKPOINT, ENV_EVALUATE, ENV_RECIPE,
+    ENV_RESTART_MODE, ENV_RESTART_NOISE, ENV_RESTART_SEED, ENV_RESTART_SHRINK, ENV_SEED, ENV_STUDY,
+    ENV_TRIAL, ENV_TRIAL_EPOCH, ENV_TRIAL_NUMBER, ENV_TRIAL_WORKER, Subprocess,
 };
 use atune_core::id::TrialId;
 use atune_core::seed::{Stream, seed_for};
@@ -453,6 +454,217 @@ fn the_environment_handshake_sets_the_identity_and_seed_vars() {
         record.env.get(&format!("{DEFAULT_PARAM_PREFIX}lr")),
         Some(&sampled)
     );
+}
+
+/// Restarts the first reporting trial once, in a fixed mode.
+#[derive(Debug)]
+struct RestartFirst {
+    fired: std::sync::atomic::AtomicBool,
+    mode: atune_core::scheduler::RestartMode,
+}
+
+impl atune_core::scheduler::Scheduler for RestartFirst {
+    fn on_report(
+        &self,
+        _study: &atune_core::study::StudyView,
+        trial: &atune_core::trial::TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> atune_core::error::Result<atune_core::scheduler::Decision> {
+        if self.fired.swap(true, Ordering::SeqCst) {
+            return Ok(atune_core::scheduler::Decision::Continue);
+        }
+        Ok(atune_core::scheduler::Decision::Restart {
+            parent: trial.id,
+            mutation: atune_core::space::Assignment::new(),
+            mode: self.mode,
+        })
+    }
+}
+
+/// A restart child's subprocess learns its mode, seed and, for
+/// shrink-and-perturb, its parameters; a fresh one gets no checkpoint, and an
+/// ordinary trial sees no restart variable at all.
+#[test]
+fn a_restart_child_receives_the_restart_environment() {
+    use atune_core::objective::{Objective, Outcome, TrialCtx};
+    use atune_core::scheduler::RestartMode;
+
+    let seed = 31;
+    let shrink = RestartMode::shrink_perturb(0.5, 0.25).unwrap();
+    for (tag, mode) in [("fresh", RestartMode::Fresh), ("shrink", shrink)] {
+        let dir = fresh_dir(&format!("restart-{tag}"));
+        let schema = dsl::parse_schema([("lr", "uniform(0.0, 1.0)")]).unwrap();
+        let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
+        let exec = Subprocess::new(schema.clone(), template)
+            .unwrap()
+            .env("CHILD_RECORD_DIR", as_str(&dir))
+            .env("CHILD_STDOUT", "1.0");
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .scheduler(Arc::new(RestartFirst {
+                fired: std::sync::atomic::AtomicBool::new(false),
+                mode,
+            }))
+            .budget(Budget::trials(3))
+            .create(StudyConfig::new(tag).with_seed(seed).with_space(schema))
+            .unwrap();
+        // Trial 0 trains in process, checkpoints, and is restarted; trial 1 (the
+        // restart child) and trial 2 (an ordinary trial) run the child program.
+        study
+            .optimize(
+                |ctx: &mut TrialCtx<'_>| -> atune_core::error::Result<Outcome> {
+                    if ctx.meta().number.get() == 0 {
+                        let _ =
+                            ctx.suggest_f64("lr", 0.0..=1.0, atune_core::space::Scale::Linear)?;
+                        ctx.record_checkpoint(4, "ckpt/0")?;
+                        ctx.report(4, &[1.0])?;
+                        return Ok(1.0.into());
+                    }
+                    exec.evaluate(ctx)
+                },
+            )
+            .unwrap();
+
+        let trials = sorted_trials(&study);
+        let child = read_record(&dir, trials[1].id);
+        assert_eq!(
+            child.env.get(ENV_RESTART_MODE).map(String::as_str),
+            Some(mode.name())
+        );
+        let expected_seed = seed_for(seed, 1, Stream::Restart).to_string();
+        assert_eq!(child.env.get(ENV_RESTART_SEED), Some(&expected_seed));
+        if matches!(mode, RestartMode::ShrinkPerturb { .. }) {
+            assert_eq!(
+                child.env.get(ENV_CHECKPOINT).map(String::as_str),
+                Some("ckpt/0")
+            );
+            assert_eq!(
+                child.env.get(ENV_RESTART_SHRINK).map(String::as_str),
+                Some("0.5")
+            );
+            assert_eq!(
+                child.env.get(ENV_RESTART_NOISE).map(String::as_str),
+                Some("0.25")
+            );
+        } else {
+            assert_eq!(
+                child.env.get(ENV_CHECKPOINT),
+                None,
+                "a fresh restart starts cold"
+            );
+            assert_eq!(child.env.get(ENV_RESTART_SHRINK), None);
+            assert_eq!(child.env.get(ENV_RESTART_NOISE), None);
+        }
+        let ordinary = read_record(&dir, trials[2].id);
+        assert!(
+            ordinary
+                .env
+                .keys()
+                .all(|key| !key.starts_with("ATUNE_RESTART_")),
+            "an ordinary trial sees no restart variable: {:?}",
+            ordinary.env
+        );
+    }
+}
+
+/// A held-out estimand child learns which estimand it computes: the
+/// checkpoint estimand hands it the trial's latest checkpoint, the recipe
+/// estimand the recipe as single-line JSON and no checkpoint, and a stale
+/// estimand variable never reaches a live trial or the wrong estimand.
+#[test]
+fn an_estimand_child_receives_the_estimand_environment() {
+    use atune_core::objective::{Objective, Outcome, TrialCtx};
+    use atune_core::scheduler::RestartMode;
+
+    let dir = fresh_dir("estimand");
+    let schema = dsl::parse_schema([("lr", "uniform(0.0, 1.0)")]).unwrap();
+    let template = CommandTemplate::new(child_bin(), NO_ARGS).unwrap();
+    let exec = Subprocess::new(schema.clone(), template)
+        .unwrap()
+        .env("CHILD_RECORD_DIR", as_str(&dir))
+        .env("CHILD_STDOUT", "1.0")
+        .env(ENV_EVALUATE, "stale")
+        .env(ENV_RECIPE, "stale");
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(RestartFirst {
+            fired: std::sync::atomic::AtomicBool::new(false),
+            mode: RestartMode::shrink_perturb(0.5, 0.25).unwrap(),
+        }))
+        .budget(Budget::trials(2))
+        .seed_protocol(SeedProtocol::new().with_test_seeds(1))
+        .create(StudyConfig::new("estimand").with_seed(3).with_space(schema))
+        .unwrap();
+    // Trial 0 trains in process, checkpoints, scores 2.0 and is restarted;
+    // trial 1 (the restart child, scoring 1.0) runs the child program and
+    // records no checkpoint of its own.
+    study
+        .optimize(
+            |ctx: &mut TrialCtx<'_>| -> atune_core::error::Result<Outcome> {
+                if ctx.meta().number.get() == 0 {
+                    let _ = ctx.suggest_f64("lr", 0.0..=1.0, atune_core::space::Scale::Linear)?;
+                    ctx.record_checkpoint(4, "ckpt/0")?;
+                    ctx.report(4, &[2.0])?;
+                    return Ok(2.0.into());
+                }
+                exec.evaluate(ctx)
+            },
+        )
+        .unwrap();
+    let trials = sorted_trials(&study);
+    let live = read_record(&dir, trials[1].id);
+    assert!(
+        live.env
+            .keys()
+            .all(|key| key != ENV_EVALUATE && key != ENV_RECIPE),
+        "a live trial sees no estimand variable: {:?}",
+        live.env
+    );
+
+    // A replay has no owner token, so the child records it under `none`.
+    let replay = || -> BTreeMap<String, String> {
+        std::fs::read_to_string(dir.join("rec-none.txt"))
+            .unwrap()
+            .lines()
+            .filter_map(
+                |line| match line.split('\t').collect::<Vec<_>>().as_slice() {
+                    ["env", key, value] => Some(((*key).to_owned(), (*value).to_owned())),
+                    _ => None,
+                },
+            )
+            .collect()
+    };
+    // The checkpoint estimand runs only trial 0: the child has no checkpoint.
+    let report = study.evaluate_checkpoints_with(&exec, 2).unwrap();
+    assert_eq!(report.entries.len(), 2);
+    let env = replay();
+    assert_eq!(
+        env.get(ENV_EVALUATE).map(String::as_str),
+        Some("checkpoint")
+    );
+    assert_eq!(env.get(ENV_CHECKPOINT).map(String::as_str), Some("ckpt/0"));
+    assert_eq!(env.get(ENV_RECIPE), None);
+    assert!(
+        env.keys().all(|key| !key.starts_with("ATUNE_RESTART_")),
+        "a replay is not a restart: {env:?}"
+    );
+
+    // The recipe estimand's top candidate is the restart child.
+    study.replay_recipes_with(&exec, 1).unwrap();
+    let env = replay();
+    assert_eq!(env.get(ENV_EVALUATE).map(String::as_str), Some("recipe"));
+    assert_eq!(
+        env.get(ENV_CHECKPOINT),
+        None,
+        "a recipe replay trains afresh"
+    );
+    let recipe = study.recipe(trials[1].id).unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_str(env.get(ENV_RECIPE).expect("the recipe is set")).unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&recipe.to_json().unwrap()).unwrap();
+    assert_eq!(sent, exported);
+    assert_eq!(recipe.segments.len(), 2);
 }
 
 /// The environment probe runs in a fresh process so it can supply inherited

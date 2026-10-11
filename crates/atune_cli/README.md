@@ -9,7 +9,7 @@ A thin shell over the [`atune`](https://crates.io/crates/atune) library.
 `run`, `ask` and `tell` work on an append-only journal file (the `--study`
 path), so the file *is* the coordination point between however many workers you
 start, with no daemon in the middle. The read commands (`best`, `trials`, `top`,
-`report`, `importance`, `doctor`, `export`) open that path read-only and also
+`report`, `importance`, `doctor`, `export`, `recipe`) open that path read-only and also
 accept a SQLite file or an `atune://host:port` server. `import` and `serve` take
 a `--storage` spec instead — `:memory:`, a journal, or a SQLite database.
 
@@ -40,7 +40,7 @@ On other platforms, timeout cleanup kills only the direct child.
 
 ## Subcommands
 
-Twelve, paired below where they are two halves of one job:
+Thirteen, paired below where they are two halves of one job:
 
 | Subcommand | Purpose |
 |---|---|
@@ -53,6 +53,7 @@ Twelve, paired below where they are two halves of one job:
 | `doctor` | report findings that likely cost you budget, each with a fix — `--format json` for scripts, exit `3` on findings so CI can gate on it |
 | `export` | export to an Optuna journal or RDB-SQLite (for optuna-dashboard) |
 | `import` | import an Optuna journal into a backend that supports atomic imports |
+| `recipe` | export a population-trained trial's root-to-leaf schedule as JSON |
 | `serve` | expose a study to remote workers over the network |
 
 Every flag of every one of them, with its default and its allowed values, is on

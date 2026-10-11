@@ -230,6 +230,7 @@ dependencies = [
  "rand_chacha 0.10.0",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -243,6 +244,7 @@ dependencies = [
  "predicates",
  "ratatui",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tracing-subscriber",

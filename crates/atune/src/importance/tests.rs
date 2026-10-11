@@ -20,6 +20,12 @@
 //! both `atune`'s evaluator and Optuna's `PedAnovaImportanceEvaluator` on the
 //! *same* trials and asserts agreement. It is skipped (with a notice) when
 //! Optuna is not importable, exactly like the Optuna export round-trip.
+//!
+//! The opt-in conditional evaluator has its own hand-derived golden
+//! ([`conditional_hand_derived_golden`]), a hand-derived branch-presence
+//! score with absent-trial dilution
+//! ([`conditional_branch_presence_hand_derived_score`]), and a golden from
+//! Optuna 5.0.0.dev's conditional PED-ANOVA ([`conditional_optuna_golden`]).
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 #![allow(
@@ -38,7 +44,9 @@
     reason = "tests may panic, compare exact constants, embed verbatim Optuna golden data, and cast small test quantities"
 )]
 
-use super::{evaluate, normalized, param_importances, top_quantile};
+use super::{
+    PedAnova, evaluate, evaluate_conditional, normalized, param_importances, top_quantile,
+};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Grid;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
@@ -1234,6 +1242,388 @@ print(json.dumps(dict(imp)))
         assert!(
             (atune_value - optuna_value).abs() < 1e-6,
             "`{name}`: atune {atune_value}, optuna {optuna_value}"
+        );
+    }
+}
+
+// ------------------------------------------ conditional PED-ANOVA (opt-in)
+
+/// Conditional PED-ANOVA on a hand-derivable conditional space.
+///
+/// Eight trials. `kind in {a, b}` is always present; `sub in {p, q}` exists
+/// only under `kind = a` (trials 0-3). Objective: `a/p -> 0`, `a/q -> 1`,
+/// `b -> 2` (minimize).
+///
+/// - Top set: `cutoff_index = ceil(0.8) - 1 = 0`, floored at the second best,
+///   loss `0`: the two `a/p` trials. `quantile = 2 / 8 = 0.25`.
+/// - Two-choice Aitchison–Aitken densities: counts `[2, 0]` give `pdf =
+///   (2/3) * [0.75, 0.25] + (1/3) * [0.5, 0.5] = [2/3, 1/3]`; balanced counts
+///   give `[0.5, 0.5]`. Their Pearson divergence is `0.5 * (1/3)^2 / 0.25 * 2 =
+///   1/9`.
+/// - `kind`: one regime of all eight trials (`alpha = beta = 1`), top `[2, 0]`
+///   against region `[4, 4]`: `0.25^2 * 1/9 = 1/144`.
+/// - `sub`: the active regime holds trials 0-3 (`beta = 4/8`) and both top
+///   trials (`alpha = 1`); top `[2, 0]` against region `[2, 2]`, so
+///   `0.25^2 * (1^2 / 0.5) * 1/9 = 1/72`. The inactive regime adds nothing.
+///
+/// The default evaluator drops `sub` (not in every trial) and scores `kind`
+/// identically.
+#[test]
+fn conditional_hand_derived_golden() {
+    let kind = Distribution::cat_labels(["a", "b"]).unwrap();
+    let sub = Distribution::cat_labels(["p", "q"]).unwrap();
+    // (kind index, sub index when kind = a, objective).
+    let rows = [
+        (0, Some(0), 0.0),
+        (0, Some(1), 1.0),
+        (0, Some(0), 0.0),
+        (0, Some(1), 1.0),
+        (1, None, 2.0),
+        (1, None, 2.0),
+        (1, None, 2.0),
+        (1, None, 2.0),
+    ];
+    let trials: Vec<FrozenTrial> = rows
+        .iter()
+        .enumerate()
+        .map(|(number, &(k, branch, value))| {
+            let mut params = Assignment::new();
+            params.insert("kind", ParamValue::Cat(k));
+            let mut dists = BTreeMap::from([("kind".to_owned(), kind.clone())]);
+            if let Some(index) = branch {
+                params.insert("sub", ParamValue::Cat(index));
+                dists.insert("sub".to_owned(), sub.clone());
+            }
+            complete(number as u64, params, dists, value)
+        })
+        .collect();
+    let view = view_of(trials);
+
+    let conditional = PedAnova::new()
+        .with_conditional(true)
+        .param_importances(&view, 0)
+        .unwrap();
+    assert_eq!(conditional.len(), 2, "{conditional:?}");
+    assert_eq!(conditional[0].0, "sub");
+    assert!((get(&conditional, "sub") - 1.0 / 72.0).abs() < 1e-9);
+    assert!((get(&conditional, "kind") - 1.0 / 144.0).abs() < 1e-9);
+
+    let default = param_importances(&view, 0).unwrap();
+    assert_eq!(default.len(), 1, "{default:?}");
+    assert_eq!(get(&default, "kind"), get(&conditional, "kind"));
+}
+
+/// The settings type: off by default, and its default evaluator is
+/// [`param_importances`] bit for bit.
+#[test]
+fn ped_anova_defaults_match_free_function() {
+    assert_eq!(PedAnova::default(), PedAnova::new());
+    assert!(!PedAnova::new().conditional());
+    assert!(PedAnova::new().with_conditional(true).conditional());
+
+    let (trials, _) = mixed_study(48, 0x5EED_0001);
+    let view = view_of(trials);
+    assert_eq!(
+        PedAnova::new().param_importances(&view, 0).unwrap(),
+        param_importances(&view, 0).unwrap()
+    );
+}
+
+/// On a fixed search space every parameter has one regime holding every trial
+/// (`alpha = beta = 1`), so conditional PED-ANOVA reduces to the default
+/// formula: same parameters, same order, same bits, for both reference
+/// densities.
+#[test]
+fn conditional_matches_default_on_fixed_space() {
+    for (n, seed) in [(64, 0xA71E_5EED), (40, 7), (9, 11)] {
+        let (trials, _) = mixed_study(n, seed);
+        let view = view_of(trials);
+        for local in [true, false] {
+            let default = evaluate(&view, 0, local).unwrap();
+            let conditional = evaluate_conditional(&view, 0, local).unwrap();
+            assert_eq!(default.len(), conditional.len());
+            for ((d_name, d_value), (c_name, c_value)) in default.iter().zip(&conditional) {
+                assert_eq!(d_name, c_name);
+                assert_eq!(
+                    d_value.to_bits(),
+                    c_value.to_bits(),
+                    "{d_name} local={local}"
+                );
+            }
+        }
+    }
+}
+
+/// Regime handling follows Optuna: a parameter recorded by a single trial forms
+/// a regime below the two-trial minimum and scores `0.0`; a parameter whose
+/// distribution drifted keeps both regimes instead of being dropped; a
+/// single-valued parameter scores `0.0`. Tiny studies score everything `0.0`.
+#[test]
+fn conditional_regime_edge_cases() {
+    let x = Distribution::float(0.0, 10.0).unwrap();
+    let narrow = Distribution::float(0.0, 5.0).unwrap();
+    let fixed = Distribution::int(3, 3).unwrap();
+    let trials: Vec<FrozenTrial> = (0..12_u32)
+        .map(|number| {
+            let v = f64::from(number);
+            let mut params = Assignment::new();
+            params.insert("x", ParamValue::F64(v / 2.0));
+            params.insert("fixed", ParamValue::I64(3));
+            let mut dists = BTreeMap::from([
+                (
+                    "x".to_owned(),
+                    if number < 6 {
+                        narrow.clone()
+                    } else {
+                        x.clone()
+                    },
+                ),
+                ("fixed".to_owned(), fixed.clone()),
+            ]);
+            if number == 0 {
+                params.insert("once", ParamValue::F64(1.0));
+                dists.insert("once".to_owned(), x.clone());
+            }
+            complete(u64::from(number), params, dists, v)
+        })
+        .collect();
+    let view = view_of(trials.clone());
+    let conditional = PedAnova::new()
+        .with_conditional(true)
+        .param_importances(&view, 0)
+        .unwrap();
+    let names: Vec<&str> = conditional.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["x", "fixed", "once"]);
+    assert!(get(&conditional, "x") > 0.0);
+    assert_eq!(get(&conditional, "fixed"), 0.0);
+    assert_eq!(get(&conditional, "once"), 0.0);
+    // The default intersection drops both `x` (drifted) and `once` (absent).
+    let default = param_importances(&view, 0).unwrap();
+    assert_eq!(default, vec![("fixed".to_owned(), 0.0)]);
+
+    let tiny = PedAnova::new()
+        .with_conditional(true)
+        .param_importances(&view_of(trials[..2].to_vec()), 0)
+        .unwrap();
+    assert!(tiny.iter().all(|(_, value)| *value == 0.0), "{tiny:?}");
+    assert_eq!(tiny.len(), 3);
+
+    let empty = PedAnova::new()
+        .with_conditional(true)
+        .param_importances(&view_of(Vec::new()), 0)
+        .unwrap();
+    assert_eq!(empty, Vec::<(String, f64)>::new());
+    let err = PedAnova::new()
+        .with_conditional(true)
+        .param_importances(&view, 1)
+        .unwrap_err();
+    assert!(matches!(err, atune_core::error::Error::OutOfRange { .. }));
+}
+
+/// A branch-only parameter whose presence carries the signal: every top trial
+/// takes the branch where `y` exists, and the absent trials dilute `y`'s
+/// region share `beta`, which the conditional score weights by `1 / beta`.
+///
+/// `kind in {a, b}` is always present; `y in {0, 1, 2}` exists only under
+/// `kind = a`. Six `a` trials take `y = 0, 1, 2, 0, 1, 2` (loss `0` for
+/// `y = 0`, else `1`); `n_absent` `b` trials (no `y`) score `0.5`, so they
+/// outrank the `y != 0` branch trials but never reach the top set. Minimize.
+///
+/// For `n_absent = 6` (`n_region = 12`):
+///
+/// - Top set: `cutoff_index = ceil(0.1 * 12) - 1 = 1`, the second best (loss
+///   `0`), equal to the two-trial floor: the two `y = 0` trials, so
+///   `quantile = 2 / 12 = 1/6`.
+/// - `y`'s regimes: active (the six `a` trials, `beta = 6/12 = 1/2`, both top
+///   trials, `alpha = 2/2 = 1`) and absent (adds nothing).
+/// - Three-choice Aitchison–Aitken top density, counts `[2, 0, 0]`: two
+///   kernels, `base = 1/2`; the occupied row `[1.5, 0.5, 0.5] / 2.5 = [3/5,
+///   1/5, 1/5]` has weight `2/3`, the uniform prior row `[1/3; 3]` weight
+///   `1/3`, so `pdf_top = [2/5 + 1/9, 2/15 + 1/9, 2/15 + 1/9] = [23, 11, 11] /
+///   45`.
+/// - Active-regime region density, counts `[2, 2, 2]`: symmetric, so `pdf_local
+///   = [1/3; 3] = [15, 15, 15] / 45`.
+/// - Pearson `= sum (top - local)^2 / local = 3 * (8^2 + 2 * 4^2) / 45^2 =
+///   288 / 2025 = 32/225`.
+/// - `y = quantile^2 * (alpha^2 / beta) * pearson = (1/36) * 2 * (32/225) =
+///   16/2025`.
+/// - `kind`: one regime of all trials, top `[2, 0]` gives `[2/3, 1/3]` against
+///   region `[6, 6]` giving `[1/2, 1/2]`, Pearson `1/9`, so `(1/36) * (1/9) =
+///   1/324` in both modes.
+///
+/// With `n_absent = 12` (`n_region = 18`; `ceil(1.8) - 1 = 1` keeps the same
+/// top set) only the dilution changes: `quantile^2 / beta = (2/18)^2 / (6/18)
+/// = 1/27`, so `y = 32 / (27 * 225) = 32/6075`.
+///
+/// The `1e-12` density floor shifts each value by well under `1e-12`.
+/// The default evaluator drops `y` (absent from the `b` trials) entirely.
+#[test]
+fn conditional_branch_presence_hand_derived_score() {
+    let kind = Distribution::cat_labels(["a", "b"]).unwrap();
+    let y = Distribution::cat_labels(["0", "1", "2"]).unwrap();
+    let view_with = |n_absent: usize| {
+        // (y index on the `a` branch, or `None` for a `b` trial; objective).
+        let branch =
+            [0_u32, 1, 2, 0, 1, 2].map(|index| (Some(index), if index == 0 { 0.0 } else { 1.0 }));
+        // Interleave the branch with the first six absent trials.
+        let mut rows = Vec::new();
+        for (step, &row) in branch.iter().enumerate() {
+            rows.push(row);
+            if step < n_absent {
+                rows.push((None, 0.5));
+            }
+        }
+        rows.extend(std::iter::repeat_n((None, 0.5), n_absent.saturating_sub(6)));
+        let trials = rows
+            .iter()
+            .enumerate()
+            .map(|(number, &(branch, value))| {
+                let mut params = Assignment::new();
+                let mut dists = BTreeMap::from([("kind".to_owned(), kind.clone())]);
+                params.insert("kind", ParamValue::Cat(u32::from(branch.is_none())));
+                if let Some(index) = branch {
+                    params.insert("y", ParamValue::Cat(index));
+                    dists.insert("y".to_owned(), y.clone());
+                }
+                complete(number as u64, params, dists, value)
+            })
+            .collect();
+        view_of(trials)
+    };
+    let evaluator = PedAnova::new().with_conditional(true);
+
+    let view = view_with(6);
+    let conditional = evaluator.param_importances(&view, 0).unwrap();
+    let names: Vec<&str> = conditional.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["y", "kind"], "{conditional:?}");
+    let y_score = get(&conditional, "y");
+    assert!(y_score > 0.0);
+    assert!(
+        (y_score - 16.0 / 2025.0).abs() < 1e-12,
+        "y = {y_score}, expected 16/2025"
+    );
+    assert!((get(&conditional, "kind") - 1.0 / 324.0).abs() < 1e-12);
+
+    // The plain evaluator assesses only the intersection space: `y` is gone
+    // and `kind` is unchanged.
+    let default = param_importances(&view, 0).unwrap();
+    assert_eq!(default.len(), 1, "{default:?}");
+    assert_eq!(default[0].0, "kind");
+    assert_eq!(get(&default, "kind"), get(&conditional, "kind"));
+    assert_eq!(evaluate(&view, 0, true).unwrap(), default);
+
+    // More absent trials dilute `y`'s region share: same branch, same top set,
+    // smaller score.
+    let diluted = evaluator.param_importances(&view_with(12), 0).unwrap();
+    let diluted_y = get(&diluted, "y");
+    assert!(
+        (diluted_y - 32.0 / 6075.0).abs() < 1e-12,
+        "y = {diluted_y}, expected 32/6075"
+    );
+    assert!(0.0 < diluted_y && diluted_y < y_score);
+}
+
+/// A deterministic conditional study: `model in {mlp, tree, linear}` and `x`
+/// always present; `lr` (log float) only under `mlp`, `depth` (integer) only
+/// under `tree`, `width` (float) under `mlp` and `tree`.
+fn conditional_study(n: u64, seed: u64) -> (Vec<FrozenTrial>, [&'static str; 3]) {
+    let models = ["mlp", "tree", "linear"];
+    let model_dist = Distribution::cat_labels(models).unwrap();
+    let x_dist = Distribution::float(-5.0, 5.0).unwrap();
+    let lr_dist = Distribution::float_log(1e-4, 1e-1).unwrap();
+    let depth_dist = Distribution::int(1, 12).unwrap();
+    let width_dist = Distribution::float(0.0, 1.0).unwrap();
+    let base = [0.5, 0.2, 1.0];
+
+    let mut rng = SplitMix64::new(seed);
+    let ln_lo = 1e-4_f64.ln();
+    let ln_hi = 1e-1_f64.ln();
+    let trials = (0..n)
+        .map(|number| {
+            let model = ((rng.unit() * 3.0).floor() as usize).min(2);
+            let x = rng.unit().mul_add(10.0, -5.0);
+            let mut params = Assignment::new();
+            let mut dists = BTreeMap::from([
+                ("model".to_owned(), model_dist.clone()),
+                ("x".to_owned(), x_dist.clone()),
+            ]);
+            params.insert("model", ParamValue::Cat(model as u32));
+            params.insert("x", ParamValue::F64(x));
+            let mut value = 0.05f64.mul_add(x * x, base[model]);
+            if model == 0 {
+                let lr = rng.unit().mul_add(ln_hi - ln_lo, ln_lo).exp();
+                params.insert("lr", ParamValue::F64(lr));
+                dists.insert("lr".to_owned(), lr_dist.clone());
+                value += 0.1 * (lr.ln() + 7.0).powi(2);
+            }
+            if model == 1 {
+                let depth = (1 + (rng.unit() * 12.0).floor() as i64).clamp(1, 12);
+                params.insert("depth", ParamValue::I64(depth));
+                dists.insert("depth".to_owned(), depth_dist.clone());
+                value += 0.05 * (depth - 6).abs() as f64;
+            }
+            if model < 2 {
+                let width = rng.unit();
+                params.insert("width", ParamValue::F64(width));
+                dists.insert("width".to_owned(), width_dist.clone());
+                value += 0.01 * width;
+            }
+            complete(number, params, dists, value)
+        })
+        .collect();
+    (trials, models)
+}
+
+/// Conditional importances are a pure function of the trials: repeated calls
+/// and a view filled in reverse order give identical bits, and every
+/// parameter, branch-only ones included, is assessed.
+#[test]
+fn conditional_is_deterministic() {
+    let (trials, _) = conditional_study(80, 0xC0DE_D00D);
+    let evaluator = PedAnova::new().with_conditional(true);
+    let first = evaluator
+        .param_importances(&view_of(trials.clone()), 0)
+        .unwrap();
+    let mut reversed = trials;
+    reversed.reverse();
+    let second = evaluator.param_importances(&view_of(reversed), 0).unwrap();
+    assert_eq!(first.len(), 5, "{first:?}");
+    assert_eq!(first.len(), second.len());
+    for ((a_name, a_value), (b_name, b_value)) in first.iter().zip(&second) {
+        assert_eq!(a_name, b_name);
+        assert_eq!(a_value.to_bits(), b_value.to_bits(), "{a_name}");
+    }
+    assert!(
+        first
+            .iter()
+            .all(|(_, value)| value.is_finite() && *value >= 0.0)
+    );
+}
+
+/// Conditional importances on [`conditional_study`]`(80, 0xC0DE_D00D)` match
+/// the values Optuna 5.0.0.dev's `PedAnovaImportanceEvaluator().evaluate`
+/// (conditional PED-ANOVA) produced on the same trials, to within `1e-17`
+/// observed. `lr` scores `0.0` because no `mlp` trial reaches the top set.
+#[test]
+fn conditional_optuna_golden() {
+    let (trials, _) = conditional_study(80, 0xC0DE_D00D);
+    let raw = PedAnova::new()
+        .with_conditional(true)
+        .param_importances(&view_of(trials), 0)
+        .unwrap();
+    let expected = [
+        ("x", 0.016204028390758646),
+        ("depth", 0.0036760831593654984),
+        ("model", 0.001998971792733303),
+        ("width", 0.0011215889938751722),
+        ("lr", 0.0),
+    ];
+    assert_eq!(raw.len(), expected.len(), "{raw:?}");
+    for ((name, value), (expected_name, expected_value)) in raw.iter().zip(expected) {
+        assert_eq!(name, expected_name);
+        assert!(
+            (value - expected_value).abs() < 1e-12,
+            "`{name}`: atune {value}, optuna {expected_value}"
         );
     }
 }

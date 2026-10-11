@@ -761,3 +761,472 @@ print(json.dumps({
         "seen": [0.11, 0.22, 0.33, 0.44],
         "states": ["complete", "complete", "complete", "complete"],
     }
+
+
+@pytest.mark.parametrize("backend", ["memory", "journal", "sqlite"])
+def test_installed_wheel_named_constraints(tmp_path: Path, backend: str) -> None:
+    storage = {
+        "memory": ":memory:",
+        "journal": str(tmp_path / "c.atj"),
+        "sqlite": str(tmp_path / "c.db"),
+    }[backend]
+    result = _run_installed(
+        r"""
+import json, warnings
+import atune
+
+s = atune.create_study(storage=STORAGE, sampler=atune.samplers.Tpe(constraints=True), seed=11)
+def objective(t):
+    x = t.suggest_float("x", 0, 1)
+    for key, value in [("b", -3), ("10", "2.5"), ("02", 1), ("2", -1), ("a", 0)]:
+        t.set_constraint(key, value)
+    view = t.constraints
+    view["b"] = 100
+    assert t.constraints["b"] == -3
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        t.set_constraint("b", 99)
+        assert len(seen) == 1 and "already set" in str(seen[0].message)
+    for bad in [float("nan"), float("inf"), -float("inf")]:
+        try:
+            t.set_constraint("bad", bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("nonfinite constraint accepted")
+    return x
+s.optimize(objective, n_trials=2)
+expected = [1.0, -1.0, 2.5, 0.0, -3.0]
+assert all(t.constraints == expected for t in s.trials)
+assert s.user_attrs["atune_py.constraint_keys"] == ["02", "2", "10", "a", "b"]
+if STORAGE != ":memory:":
+    s = atune.load_study(STORAGE, sampler=atune.samplers.Tpe(constraints=True))
+    assert s.trials[0].constraints == expected
+    s.optimize(objective, n_trials=1)
+
+def mismatch(t):
+    t.set_constraint("different", 0)
+    return 0
+try:
+    s.optimize(mismatch, n_trials=1)
+except atune.AtuneError as error:
+    assert "inconsistent constraint key set" in str(error)
+else:
+    raise AssertionError("schema mismatch accepted")
+assert s.trials[-1].state == "failed"
+
+manual = atune.create_study()
+t = manual.ask()
+t.set_constraint("limit", "-0.5")
+manual.tell(t, 1)
+assert manual.trials[0].constraints == [-0.5]
+try:
+    t.set_constraint("limit", 1)
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("expired constraint write accepted")
+print(json.dumps({"constraints": s.trials[0].constraints, "states": [t.state for t in s.trials]}))
+""".replace(
+            "STORAGE", repr(storage)
+        ),
+        tmp_path,
+    )
+    assert result["constraints"] == [1.0, -1.0, 2.5, 0.0, -3.0]
+    assert result["states"][-1] == "failed"
+
+
+def test_installed_wheel_constraint_aware_samplers(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import json
+import atune
+
+def run(aware):
+    s = atune.create_study(sampler=atune.samplers.Tpe(constraints=aware), seed=11)
+    def objective(t):
+        x = t.suggest_float("x", 0, 1)
+        t.set_constraint("lower_bound", 0.5 - x)
+        return (x - 0.25) ** 2
+    s.optimize(objective, n_trials=60)
+    return sum(abs(t.params["x"] - 0.5) < 0.1 for t in s.trials[20:])
+blind, aware = run(False), run(True)
+assert aware >= 20 and blind <= 10, (blind, aware)
+
+# First generation deliberately scores attractive infeasible candidates and
+# one feasible candidate. Zero categorical mutation makes subsequent draws
+# reveal feasibility-first survival without numeric interpolation.
+d = {"x": {"kind": "categorical", "choices": ["feasible", "infeasible"]}}
+s2 = atune.create_study(directions=["minimize", "minimize"], search_space=d, sampler=atune.samplers.Nsga2(population_size=4, mutation_prob=0), seed=13)
+children = []
+def objective(t):
+    x = t.suggest_categorical("x", ["feasible", "infeasible"])
+    children.append(x)
+    t.set_constraint("limit", -1 if x == "feasible" else 1)
+    return [10, 10] if x == "feasible" else [0, 0]
+s2.optimize(objective, n_trials=12)
+assert "feasible" in children[:4] and "infeasible" in children[:4], children
+assert children[8:] == ["feasible"] * 4, children
+assert all(t.params["x"] == "feasible" for t in s2.best_trials)
+print(json.dumps({"blind": blind, "aware": aware, "children": children}))
+""",
+        tmp_path,
+    )
+    assert result["aware"] >= 20
+    assert result["children"][8:] == ["feasible"] * 4
+
+
+def test_installed_wheel_constraint_fan_and_reevaluation(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import json
+import atune
+s = atune.create_study(n_seeds=2, n_test_seeds=2, seed=4)
+def objective(t):
+    x = t.suggest_float("x", 0, 1)
+    t.set_constraint("limit", -1 + 0.25 * t.replicate_index)
+    return x
+s.optimize(objective, n_trials=2)
+before = [(t.values, t.constraints, t.user_attrs) for t in s.trials]
+attrs_before = s.user_attrs
+assert all(t.constraints == [-0.75] for t in s.trials)
+s.reevaluate(objective, top_k=1)
+assert before == [(t.values, t.constraints, t.user_attrs) for t in s.trials]
+assert attrs_before == s.user_attrs
+plain = atune.create_study(n_test_seeds=2, seed=4)
+plain.optimize(lambda t: t.suggest_float("x", 0, 1), n_trials=1)
+plain_before = plain.user_attrs
+plain.reevaluate(objective, top_k=1)
+assert plain.user_attrs == plain_before
+assert plain.trials[0].constraints is None
+print(json.dumps({"constraints": s.trials[0].constraints}))
+""",
+        tmp_path,
+    )
+    assert result["constraints"] == [-0.75]
+
+
+def test_installed_wheel_directions_alias(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import json
+import atune
+for directions in ["maximize", ["minimize", "maximize"], ("minimize", "minimize")]:
+    a = atune.create_study(direction=directions, seed=7)
+    b = atune.create_study(directions=directions, seed=7)
+    assert a.directions == b.directions
+    f = lambda t: t.suggest_float("x", 0, 1) if isinstance(directions, str) else [t.suggest_float("x", 0, 1), 0]
+    a.optimize(f, n_trials=3)
+    b.optimize(f, n_trials=3)
+    assert [(t.params, t.values) for t in a.trials] == [(t.params, t.values) for t in b.trials]
+for kwargs in [{"direction": "minimize", "directions": ["minimize"]}, {"directions": []}]:
+    try:
+        atune.create_study(**kwargs)
+    except atune.AtuneError:
+        pass
+    else:
+        raise AssertionError("invalid directions accepted")
+print(json.dumps({"checked": 3}))
+""",
+        tmp_path,
+    )
+    assert result["checked"] == 3
+
+
+@pytest.mark.parametrize("real_optuna", [False, True])
+def test_installed_wheel_optuna_pruned_lazy(tmp_path: Path, real_optuna: bool) -> None:
+    if real_optuna:
+        pytest.importorskip(
+            "optuna",
+            reason="real Optuna check uses the pinned optional interop environment",
+        )
+    result = _run_installed(
+        r"""
+import json, sys
+import atune
+assert "optuna" not in sys.modules
+s = atune.create_study()
+s.optimize(lambda t: 0, n_trials=1)
+assert "optuna" not in sys.modules
+OPTUNA_SETUP
+class Child(optuna.TrialPruned):
+    pass
+def objective(t):
+    t.report(3, 1)
+    raise Child()
+s.optimize(objective, n_trials=2)
+assert [t.state for t in s.trials] == ["complete", "pruned", "pruned"]
+assert s.trials[-1].value == 3
+class TrialPruned(Exception):
+    pass
+try:
+    s.optimize(lambda t: (_ for _ in ()).throw(TrialPruned()), n_trials=1)
+except TrialPruned:
+    pass
+assert s.trials[-1].state == "failed"
+print(json.dumps({"states": [t.state for t in s.trials]}))
+""".replace(
+            "OPTUNA_SETUP",
+            (
+                "import optuna; assert optuna.__version__ == '5.0.0'"
+                if real_optuna
+                else "import types; optuna = types.ModuleType('optuna'); optuna.TrialPruned = type('TrialPruned', (Exception,), {}); sys.modules['optuna'] = optuna"
+            ),
+        ),
+        tmp_path,
+    )
+    assert result["states"] == ["complete", "pruned", "pruned", "failed"]
+
+
+def test_installed_wheel_gp_carbs_auto(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import json, sys
+import atune
+space = {"x": {"kind": "float", "low": -1, "high": 1}}
+def trajectory(factory, directions, objective):
+    s = atune.create_study(directions=directions, search_space=space, sampler=factory(), seed=19)
+    s.optimize(objective, n_trials=5)
+    return [(t.params, t.values) for t in s.trials]
+f = lambda t: t.suggest_float("x", -1, 1) ** 2
+factories = [lambda: atune.samplers.GpEi(n_startup_trials=2, n_candidates=16, refinement_rounds=1), lambda: atune.samplers.Auto(space, n_trials=16)]
+for factory in factories:
+    assert trajectory(factory, ["minimize"], f) == trajectory(factory, ["minimize"], f)
+assert trajectory(factories[0], ["minimize"], f)[2:] != trajectory(atune.samplers.Qmc, ["minimize"], f)[2:]
+carbs = lambda: atune.samplers.Carbs(n_startup_trials=2, n_candidates=8)
+def performance_cost(t):
+    x = t.suggest_float("x", -1, 1)
+    return [x*x, 2+x]
+assert trajectory(carbs, ["minimize", "minimize"], performance_cost) == trajectory(carbs, ["minimize", "minimize"], performance_cost)
+assert trajectory(carbs, ["minimize", "minimize"], performance_cost)[2:] != trajectory(atune.samplers.Qmc, ["minimize", "minimize"], performance_cost)[2:]
+# Auto is the actual facade selector, not an alias: short budgets select Qmc.
+assert trajectory(lambda: atune.samplers.Auto(space, n_trials=5), ["minimize"], f) == trajectory(atune.samplers.Qmc, ["minimize"], f)
+# Grid and multiobjective routes have their own shape requirements.
+grid_space = {"x": {"kind": "categorical", "choices": [1, 2]}}
+s = atune.create_study(sampler=atune.samplers.Auto(grid_space, n_trials=2))
+s.optimize(lambda t: float(t.suggest_categorical("x", [1, 2])), n_trials=2)
+assert [t.params["x"] for t in s.trials] == [1, 2]
+# Auto must refuse mismatched directions or explicit space at creation.
+for kwargs in [{"directions": ["maximize"]}, {"search_space": {"x": {"kind": "float", "low": 0, "high": 1}}}]:
+    try:
+        atune.create_study(sampler=atune.samplers.Auto(space, n_trials=16), **kwargs)
+    except atune.AtuneError:
+        pass
+    else:
+        raise AssertionError("Auto inputs silently contradicted")
+assert "numpy" not in sys.modules
+stored = atune.create_study(storage="space.atj", search_space=space)
+stored = atune.create_study(storage="space.atj", search_space=space, load_if_exists=True)
+try:
+    atune.create_study(storage="space.atj", search_space=grid_space, load_if_exists=True)
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("stored declared space silently contradicted")
+print(json.dumps({"factories": 3, "grid": [t.params["x"] for t in s.trials]}))
+""",
+        tmp_path,
+        timeout_seconds=90,
+    )
+    assert result == {"factories": 3, "grid": [1, 2]}
+
+
+@pytest.mark.parametrize("backend", ["memory", "journal", "sqlite"])
+def test_installed_wheel_create_add_trials(tmp_path: Path, backend: str) -> None:
+    storage = {
+        "memory": ":memory:",
+        "journal": str(tmp_path / "h.atj"),
+        "sqlite": str(tmp_path / "h.db"),
+    }[backend]
+    result = _run_installed(
+        r"""
+import json
+import atune
+s = atune.create_study(storage=STORAGE, seed=7)
+s.enqueue({"x": 0.25})
+d = {"x": {"kind": "float", "low": 0, "high": 1}}
+frozen = atune.create_trial(value=1.5, params={"x": 0.5}, distributions=d, intermediate_values={2: 2.0, 1: 3.0}, user_attrs={"source": ["prior", 1]}, constraints={"limit": -1})
+assert frozen.number == -1 and frozen.value == 1.5
+assert frozen.datetime_start.year > 1970
+s.add_trial(frozen)
+s.add_trials(iter([atune.create_trial(state=atune.TrialState.PRUNED, params={"x": 0.2}, distributions=d, intermediate_values={1: 4.0}), atune.create_trial(state="failed")]))
+assert [t.number for t in s.trials] == [0, 1, 2]
+assert [t.state for t in s.trials] == ["complete", "pruned", "failed"]
+assert s.trials[0].user_attrs["source"] == ["prior", 1]
+assert s.trials[0].constraints == [-1]
+assert s.trials[0].distributions == frozen.distributions
+assert s.trials[0].datetime_start is not None
+assert s.trials[0].intermediate_values == {1: 3.0, 2: 2.0}
+assert s.trials[1].value == 4
+assert frozen.number == -1
+if STORAGE != ":memory:":
+    s = atune.load_study(STORAGE)
+    assert s.trials[0].constraints == [-1]
+# Reopen keeps queued configs on the original in-memory handle only. Test the
+# queue before reopen in separate memory study to avoid conflating durability.
+queued = atune.create_study()
+queued.enqueue({"x": 0.25})
+queued.add_trial(frozen)
+queued.optimize(lambda t: t.suggest_float("x", 0, 1), n_trials=1)
+assert queued.trials[1].params == {"x": 0.25}
+
+copy = atune.create_study()
+copy.add_trials(s.trials)
+assert copy.trials[0].constraints == [-1]
+assert copy.trials[0].user_attrs == s.trials[0].user_attrs
+# Categorical payloads survive typed history as well.
+cat = atune.create_trial(value=1, params={"kind": True, "units": 32}, distributions={"kind": {"kind": "bool"}, "units": {"kind": "categorical", "choices": [16, 32]}})
+copy.add_trial(cat)
+assert type(copy.trials[-1].params["kind"]) is bool
+assert type(copy.trials[-1].params["units"]) is int
+
+before = len(copy.trials)
+try:
+    copy.add_trial(atune.create_trial(values=[1, 2]))
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("objective arity mismatch accepted")
+assert len(copy.trials) == before
+for kwargs in [{"value": 1, "values": [1]}, {"value": float("nan")}, {"state": "waiting"}, {"value": 1, "params": {"x": 2}, "distributions": d}, {"value": 1, "distributions": d}, {"state": "failed", "value": 1}]:
+    try:
+        atune.create_trial(**kwargs)
+    except atune.AtuneError:
+        pass
+    else:
+        raise AssertionError(f"invalid trial accepted: {kwargs}")
+try:
+    atune.create_trial(value=1, params={"": 0.5}, distributions={"": d["x"]})
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("empty parameter name accepted")
+batch = atune.create_study()
+try:
+    batch.add_trials([atune.create_trial(value=1), atune.create_trial(values=[1, 2])])
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("invalid batch accepted")
+assert len(batch.trials) == 1  # sequential, not atomic
+live = batch.ask()
+try:
+    batch.add_trial(atune.create_trial(value=1))
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("history mutation accepted with outstanding ask")
+batch.tell(live, 1)
+def guarded(t):
+    try:
+        batch.add_trials([atune.create_trial(value=1)])
+    except atune.AtuneError:
+        return 1
+    raise AssertionError("history mutation accepted during optimize")
+batch.optimize(guarded, n_trials=1)
+assert len(batch.trials) == 3
+print(json.dumps({"states": [t.state for t in s.trials], "copied": len(copy.trials)}))
+""".replace(
+            "STORAGE", repr(storage)
+        ),
+        tmp_path,
+    )
+    assert result == {"states": ["complete", "pruned", "failed"], "copied": 4}
+
+
+def test_installed_wheel_max_trials_callback(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import json
+import atune
+s = atune.create_study()
+s.add_trial(atune.create_trial(value=1))
+s.add_trial(atune.create_trial(state="failed"))
+def objective(t):
+    if t.number == 2:
+        raise atune.TrialPruned()
+    return 0
+s.optimize(objective, callbacks=[atune.MaxTrialsCallback(3)])
+assert [t.state for t in s.trials] == ["complete", "failed", "pruned", "complete", "complete"]
+s.optimize(lambda t: 0, callbacks=[atune.MaxTrialsCallback(6, states=None)])
+assert len(s.trials) == 6
+s.optimize(lambda t: (_ for _ in ()).throw(atune.Pruned()), callbacks=[atune.MaxTrialsCallback(2, states=[atune.TrialState.PRUNED])])
+assert len(s.get_trials(states=["pruned"])) == 2
+s.optimize(lambda t: 0, n_trials=2, callbacks=[atune.MaxTrialsCallback(0, states=[])])
+# Zero threshold triggers even when the filtered count is zero, as Optuna does.
+assert len(s.trials) == 8
+try:
+    atune.MaxTrialsCallback(2, states=["typo"])
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("unknown callback state accepted")
+print(json.dumps({"count": len(s.trials)}))
+""",
+        tmp_path,
+    )
+    assert result["count"] == 8
+
+
+def test_installed_wheel_no_numpy_import(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import importlib.abc, sys, json
+class NoNumpy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "numpy" or fullname.startswith("numpy."):
+            raise ModuleNotFoundError("numpy deliberately absent")
+sys.meta_path.insert(0, NoNumpy())
+import atune
+s = atune.create_study()
+s.optimize(lambda t: t.suggest_float("x", 0, 1), n_trials=3)
+assert "numpy" not in sys.modules
+try:
+    s.trials_dataframe()
+except atune.AtuneError as error:
+    assert "requires numpy" in str(error) and "atune[dataframe]" in str(error)
+else:
+    raise AssertionError("dataframe export succeeded without NumPy")
+print(json.dumps({"numpy_loaded": "numpy" in sys.modules, "count": len(s.trials)}))
+""",
+        tmp_path,
+    )
+    assert result == {"numpy_loaded": False, "count": 3}
+
+
+def test_installed_wheel_population_submodule_and_snapshots(tmp_path: Path) -> None:
+    result = _run_installed(
+        r"""
+import json
+from pathlib import Path
+import atune
+import atune.pb2
+from atune.pb2 import InRunPopulation, Ipbt
+
+assert InRunPopulation is atune.pb2.InRunPopulation
+assert Ipbt is atune.pb2.Ipbt
+assert (Path(atune.__file__).parent / 'pb2.pyi').is_file()
+space = {'x': {'kind': 'float', 'low': 0.0, 'high': 1.0}}
+p = InRunPopulation(space, 4, ready_reports=1, explore='perturb', seed=9)
+for member in range(p.members):
+    p.report(member, 0.0, float(member))
+exploits = p.decide()
+assert exploits and p.params(exploits[0]['recipient']) == exploits[0]['params']
+resumed = InRunPopulation(space, 4, ready_reports=1, explore='perturb', seed=9)
+resumed.restore(p.snapshot())
+assert p.snapshot() == resumed.snapshot()
+q = Ipbt(space, 4, 4.0, 1.0, seed=9)
+interval = q.round()
+for slot in interval['slots']:
+    q.report_start(slot, float(slot))
+    q.report(slot, float(slot))
+actions = q.decide()
+assert any(action['kind'] == 'retire' for action in actions)
+resumed_q = Ipbt(space, 4, 4.0, 1.0, seed=9)
+resumed_q.restore(q.snapshot())
+assert q.snapshot() == resumed_q.snapshot()
+print(json.dumps({'kinds': [json.loads(p.snapshot())['kind'], json.loads(q.snapshot())['kind']]}))
+""",
+        tmp_path,
+    )
+    assert result["kinds"] == ["atune.inrun_population", "atune.ipbt"]

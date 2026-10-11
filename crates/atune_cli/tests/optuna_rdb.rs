@@ -11,9 +11,9 @@
 //!   the assertion needs neither `rusqlite` nor Python);
 //! - `--optuna` and `--optuna-rdb` compose (each names its own output), and
 //!   `--optuna-rdb` alone writes nothing to stdout;
-//! - a gated real-Optuna load (`python3 -c import optuna`) opens the database and
-//!   reads the study back — the true fidelity oracle, skipped cleanly when Optuna
-//!   is absent.
+//! - an explicit ignored real-Optuna 5.0.0 load opens the database and
+//!   reads the study back — missing/wrong Optuna fails when the pinned gate
+//!   runs.
 
 #![allow(
     clippy::unwrap_used,
@@ -21,6 +21,8 @@
     clippy::float_cmp,
     clippy::panic
 )]
+
+mod interop_support;
 
 use std::path::Path;
 use std::process::Command;
@@ -73,7 +75,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Asserts `bytes` are an sqlite file stamped as an Optuna 4.9.0 RDB store.
+/// Asserts `bytes` are an sqlite file stamped as an Optuna 5.0.0 RDB store.
 fn assert_optuna_sqlite(bytes: &[u8]) {
     assert!(
         bytes.starts_with(b"SQLite format 3\0"),
@@ -84,7 +86,7 @@ fn assert_optuna_sqlite(bytes: &[u8]) {
         contains(bytes, b"v3.2.0.a"),
         "missing alembic_version stamp"
     );
-    assert!(contains(bytes, b"4.9.0"), "missing library_version stamp");
+    assert!(contains(bytes, b"5.0.0"), "missing library_version stamp");
 }
 
 #[test]
@@ -168,20 +170,9 @@ fn cli_export_of_missing_study_is_a_usage_error() {
     );
 }
 
-/// `true` if `python3 -c "import optuna"` succeeds — the round-trip gate.
-fn optuna_importable() -> bool {
-    Command::new("python3")
-        .args(["-c", "import optuna"])
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 #[test]
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
 fn real_optuna_loads_the_cli_export() {
-    if !optuna_importable() {
-        eprintln!("skipping optuna rdb round-trip: `python3 -c import optuna` failed");
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let atj = dir.path().join("s.atj");
     let db = dir.path().join("out.db");
@@ -210,7 +201,7 @@ print(json.dumps({
     "states": [t.state.name for t in trials],
 }))
 "#;
-    let output = Command::new("python3")
+    let output = Command::new(interop_support::pinned_python())
         .arg("-c")
         .arg(script)
         .arg(&db)

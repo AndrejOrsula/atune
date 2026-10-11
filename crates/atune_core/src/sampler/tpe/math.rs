@@ -14,13 +14,20 @@
 //! | [`norm_cdf`] | standard-normal CDF `Φ` | as [`erf`] |
 //! | [`ln_norm_pdf`] | log standard-normal density `ln φ` | exact |
 //! | [`norm_ppf`] | inverse CDF `Φ⁻¹` | Acklam's rational approximation, rel. error ≈ 1e-9 |
+//! | [`ln_norm_cdf`] | `ln Φ`, no underflow in the lower tail | Numerical Recipes `erfcc`, rel. error ≤ 1.2e-7 |
+//! | [`log_gauss_mass`] | `ln(Φ(b) − Φ(a))`, no cancellation or underflow | as [`ln_norm_cdf`], Gauss–Legendre on narrow cells |
+//! | [`log_sum_exp`] | `ln Σ exp(tᵢ)` without overflow or underflow | exact up to rounding |
+//!
+//! The last three serve only the opt-in kernels (multivariate mixtures,
+//! discrete kernels, log-space scoring); the default sampler never calls them,
+//! so they cannot move its seeded output.
 //!
 //! The systematic error in [`erf`] is irrelevant to TPE, whose acquisition is
 //! a **ratio** `l(x) / g(x)` of densities built from the same approximation:
 //! the bias cancels to first order, and the quality oracle
 //! (`tpe::tests`) measures the end result empirically rather than trusting the
 //! constants.
-use core::f64::consts::{PI, SQRT_2};
+use core::f64::consts::{LN_2, PI, SQRT_2};
 
 /// The Gauss error function, via Abramowitz–Stegun 7.1.26.
 ///
@@ -133,15 +140,129 @@ pub(crate) fn ln_norm_pdf(x: f64) -> f64 {
     -0.5 * x.mul_add(x, (2.0 * PI).ln())
 }
 
+/// `ln erfc(x)` for `x ≥ 0`, via the Numerical Recipes Chebyshev fit `erfcc`
+///
+/// The fit is `erfc(x) = t·exp(−x² + P(t))` with `t = 1/(1 + x/2)`, and its
+/// *fractional* error is below `1.2e-7` for every `x`, tails included. That
+/// relative accuracy is what A&S 7.1.26's absolute bound cannot give deep in a
+/// tail, and taking the logarithm of the product term by term never forms the
+/// underflowing `exp(−x²)`. Returns `−∞` at `x = +∞`.
+#[allow(
+    clippy::unreadable_literal,
+    reason = "these are the published Numerical Recipes coefficients, verbatim"
+)]
+fn ln_erfc_nonneg(x: f64) -> f64 {
+    let t = 1.0 / 0.5f64.mul_add(x, 1.0);
+    let poly = 0.17087277f64
+        .mul_add(t, -0.82215223)
+        .mul_add(t, 1.48851587)
+        .mul_add(t, -1.13520398)
+        .mul_add(t, 0.27886807)
+        .mul_add(t, -0.18628806)
+        .mul_add(t, 0.09678418)
+        .mul_add(t, 0.37409196)
+        .mul_add(t, 1.00002368)
+        .mul_add(t, -1.26551223);
+    t.ln() + (-x).mul_add(x, poly)
+}
+
+/// `ln Φ(z)`, accurate to the fit's relative error across the whole line.
+///
+/// The lower tail (`z ≤ 0`) is `ln(erfc(−z/√2)/2)`, evaluated in log space by
+/// [`ln_erfc_nonneg`], so `ln Φ(−40)` is about `−804.6` rather than the
+/// `ln 0 = −∞` that `norm_cdf(z).ln()` returns. The upper half is
+/// `ln(1 − erfc(z/√2)/2)` through `ln_1p`. `ln Φ(−∞) = −∞`, `ln Φ(+∞) = 0`.
+#[must_use]
+pub(crate) fn ln_norm_cdf(z: f64) -> f64 {
+    let x = -z / SQRT_2;
+    if x >= 0.0 {
+        ln_erfc_nonneg(x) - LN_2
+    } else {
+        (-0.5 * ln_erfc_nonneg(-x).exp()).ln_1p()
+    }
+}
+
+/// `ln(Φ(b) − Φ(a))`: the log standard-normal mass of `[a, b]`.
+///
+/// The counterpart of `SciPy`'s `_log_gauss_mass`, which Optuna's TPE uses for
+/// its truncation normalizers and discrete kernels
+/// (`optuna/samplers/_tpe/_truncnorm.py`), built on [`ln_norm_cdf`]:
+///
+/// - a **narrow** interval (`(b − a)·max(|a|, |b|, 1) ≤ 1/2`, so the density
+///   changes by at most a factor of about two across it) is integrated by
+///   5-point Gauss–Legendre in log space, which stays exact where the CDF
+///   difference would cancel to zero — a cell of a fine integer grid;
+/// - an interval wholly in one tail is `ln Φ(b) + ln(1 − Φ(a)/Φ(b))`, mirrored
+///   for the upper tail, so it never underflows;
+/// - an interval straddling `0` is `ln(1 − Φ(a) − Φ(−b))`.
+///
+/// Returns `−∞` for an empty or reversed interval, and never NaN for ordered
+/// inputs.
+#[must_use]
+pub(crate) fn log_gauss_mass(a: f64, b: f64) -> f64 {
+    /// Gauss–Legendre nodes and weights on `[−1, 1]`, 5 points.
+    const NODES: [(f64, f64); 5] = [
+        (0.0, 0.568_888_888_888_888_9),
+        (-0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+        (0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+        (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    ];
+    if b.is_nan() || a.is_nan() || b <= a {
+        return f64::NEG_INFINITY;
+    }
+    let width = b - a;
+    let reach = a.abs().max(b.abs()).max(1.0);
+    if width.is_finite() && width * reach <= 0.5 {
+        let half = 0.5 * width;
+        let mid = 0.5f64.mul_add(width, a);
+        let terms = NODES
+            .iter()
+            .map(|&(node, weight)| weight.ln() + ln_norm_pdf(node.mul_add(half, mid)));
+        return half.ln() + log_sum_exp(terms);
+    }
+    if b <= 0.0 {
+        log_diff(ln_norm_cdf(b), ln_norm_cdf(a))
+    } else if a >= 0.0 {
+        log_diff(ln_norm_cdf(-a), ln_norm_cdf(-b))
+    } else {
+        (-ln_norm_cdf(a).exp() - ln_norm_cdf(-b).exp()).ln_1p()
+    }
+}
+
+/// `ln(exp(hi) − exp(lo))` for `lo ≤ hi`, without leaving log space.
+fn log_diff(hi: f64, lo: f64) -> f64 {
+    if hi == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    hi + (-(lo - hi).exp_m1()).ln()
+}
+
+/// `ln Σ exp(tᵢ)`, shifted by the largest term so nothing overflows and the
+/// dominant term never underflows.
+///
+/// An empty sequence, or one whose terms are all `−∞`, returns `−∞`; any
+/// `+∞` term returns `+∞`.
+#[must_use]
+pub(crate) fn log_sum_exp(terms: impl Iterator<Item = f64> + Clone) -> f64 {
+    let max = terms.clone().fold(f64::NEG_INFINITY, f64::max);
+    if !max.is_finite() {
+        return max;
+    }
+    let sum: f64 = terms.map(|term| (term - max).exp()).sum();
+    max + sum.ln()
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    reason = "tests may panic"
+    clippy::float_cmp,
+    reason = "tests may panic and compare exact limits such as 0 and -inf"
 )]
 mod tests {
-    use super::{erf, ln_norm_pdf, norm_cdf, norm_ppf};
+    use super::{erf, ln_norm_cdf, ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf, norm_ppf};
 
     /// The standard-normal density, recovered from its logarithm.
     fn norm_pdf(x: f64) -> f64 {
@@ -212,5 +333,84 @@ mod tests {
         assert!(norm_ppf(0.0).is_finite());
         assert!(norm_ppf(1.0).is_finite());
         assert!(norm_ppf(0.5).abs() < 1e-6, "median is 0");
+    }
+
+    /// `ln Φ` matches reference values (`SciPy`'s `log_ndtr`) to the fit's
+    /// relative error, and stays finite where `Φ` itself underflows.
+    #[test]
+    fn ln_norm_cdf_matches_reference_values_and_never_underflows() {
+        let cases = [
+            (0.0, -core::f64::consts::LN_2),
+            (-1.0, -1.841_021_645_009_264_4),
+            (-5.0, -15.064_998_393_988_725),
+            (-40.0, -804.608_442_013_754_5),
+            (2.0, -0.023_012_909_328_963_493),
+        ];
+        for (z, want) in cases {
+            let got = ln_norm_cdf(z);
+            assert!(
+                ((got - want) / want).abs() < 2e-7,
+                "ln Φ({z}) = {got}, want {want}"
+            );
+        }
+        assert_eq!(norm_cdf(-40.0), 0.0, "the linear CDF underflows here");
+        assert!(ln_norm_cdf(-1e3).is_finite());
+        assert_eq!(ln_norm_cdf(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(ln_norm_cdf(f64::INFINITY), 0.0);
+    }
+
+    /// The interval mass agrees with the CDF difference where that is well
+    /// conditioned, with a fine-cell midpoint estimate where it cancels, and
+    /// stays finite far in both tails.
+    #[test]
+    fn log_gauss_mass_is_accurate_in_every_branch() {
+        // Wide, straddling zero, and one-tailed: the CDF difference is fine.
+        for (a, b) in [(-1.0, 2.0), (-3.0, -1.0), (0.5, 4.0), (-0.6, 0.0)] {
+            let direct = (norm_cdf(b) - norm_cdf(a)).ln();
+            let got = log_gauss_mass(a, b);
+            assert!((got - direct).abs() < 1e-5, "[{a}, {b}]: {got} vs {direct}");
+        }
+        // A cell far narrower than the CDF's resolution: the mass is the
+        // density at the midpoint times the width, to second order.
+        let (a, b) = (0.3_f64, 0.3 + 1e-9);
+        let width = b - a;
+        let midpoint = ln_norm_pdf(0.5f64.mul_add(width, a)) + width.ln();
+        assert!((log_gauss_mass(a, b) - midpoint).abs() < 1e-9);
+        // Near `Φ ≈ 1` the same cell's CDF difference is a few ULPs of `1`.
+        let (a, b) = (5.0_f64, 5.0 + 1e-11);
+        let width = b - a;
+        let midpoint = ln_norm_pdf(0.5f64.mul_add(width, a)) + width.ln();
+        assert!((log_gauss_mass(a, b) - midpoint).abs() < 1e-9);
+        let direct = (norm_cdf(b) - norm_cdf(a)).ln();
+        assert!(
+            (direct - midpoint).abs() > 0.1,
+            "the CDF difference is lost"
+        );
+        // Far tails, both sides, by symmetry.
+        let low = log_gauss_mass(-50.0, -45.0);
+        let high = log_gauss_mass(45.0, 50.0);
+        assert!(low.is_finite() && (low - high).abs() < 1e-9 * low.abs());
+        assert!((low - ln_norm_cdf(-45.0)).abs() < 1e-6 * low.abs());
+        // Degenerate intervals are empty.
+        assert_eq!(log_gauss_mass(1.0, 1.0), f64::NEG_INFINITY);
+        assert_eq!(log_gauss_mass(2.0, 1.0), f64::NEG_INFINITY);
+    }
+
+    /// `log_sum_exp` equals the direct sum where that is representable, and
+    /// survives terms whose exponentials under- or overflow.
+    #[test]
+    fn log_sum_exp_is_stable() {
+        let terms = [-1.0_f64, 0.5, 2.0];
+        let direct = terms.iter().map(|t| t.exp()).sum::<f64>().ln();
+        assert!((log_sum_exp(terms.iter().copied()) - direct).abs() < 1e-14);
+        let tiny = [-2000.0_f64, -2001.0];
+        let got = log_sum_exp(tiny.iter().copied());
+        assert!((got - (-2000.0 + (1.0 + (-1.0_f64).exp()).ln())).abs() < 1e-12);
+        assert_eq!(log_sum_exp(core::iter::empty()), f64::NEG_INFINITY);
+        assert_eq!(
+            log_sum_exp([f64::NEG_INFINITY, 0.0].into_iter()),
+            0.0,
+            "a −∞ term contributes nothing"
+        );
     }
 }

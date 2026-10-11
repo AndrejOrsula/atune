@@ -9,9 +9,10 @@ use crate::study::Direction;
 /// whose cost explodes: exact hypervolume is `#P`-hard in the number of
 /// objectives, and every general algorithm (HSO, WFG, FPRAS) is either
 /// exponential in the dimension or approximate. Refusing is the honest answer
-/// for a function whose contract says *exact*; a general-dimension WFG
-/// implementation, if one is added, will be a **new** entry point rather than a
-/// silent change of this one's cost.
+/// for a function whose contract says *exact*; the general-dimension WFG
+/// algorithm is the separate entry point
+/// [`hypervolume_wfg`](super::hypervolume_wfg), which a caller opts into
+/// knowing its cost, rather than a silent change of this one's.
 pub const MAX_EXACT_HYPERVOLUME_DIM: usize = 3;
 
 /// The **hypervolume indicator**: the volume of objective space that `points`
@@ -97,37 +98,7 @@ pub fn hypervolume(
         ));
     }
 
-    // Everything below works in minimisation form, so one implementation covers
-    // any mix of directions: a maximised objective is negated on the way in.
-    let reference: Vec<f64> = reference
-        .iter()
-        .zip(directions)
-        .map(|(value, direction)| to_min(*value, *direction))
-        .collect();
-    let mut minimised: Vec<Vec<f64>> = Vec::new();
-    for point in points {
-        if point.len() != dim {
-            continue;
-        }
-        let row: Vec<f64> = point
-            .iter()
-            .zip(directions)
-            .map(|(value, direction)| to_min(*value, *direction))
-            .collect();
-        // Non-finite objectives, and anything that does not strictly beat the
-        // reference in every objective, enclose no volume.
-        if row.iter().any(|value| !value.is_finite()) {
-            continue;
-        }
-        if row
-            .iter()
-            .zip(&reference)
-            .any(|(value, bound)| value >= bound)
-        {
-            continue;
-        }
-        minimised.push(row);
-    }
+    let (reference, minimised) = minimise(points, reference, directions);
     if minimised.is_empty() {
         return Ok(0.0);
     }
@@ -188,6 +159,63 @@ pub fn nadir_point(points: &[Vec<f64>], directions: &[Direction]) -> Option<Vec<
     nadir
 }
 
+/// Maps `reference` and every point that encloses volume into minimisation
+/// form, so one implementation covers any mix of directions: a maximised
+/// objective is negated on the way in.
+///
+/// Returns the minimised reference and, in input order, the minimised rows of
+/// the points that have one coordinate per direction, are finite, and
+/// **strictly** beat the reference in every objective — everything else
+/// encloses no volume and is dropped. The second element pairs each kept row
+/// with its index in `points`. The caller has already validated `reference`.
+pub(super) fn minimise_indexed(
+    points: &[Vec<f64>],
+    reference: &[f64],
+    directions: &[Direction],
+) -> (Vec<f64>, Vec<(usize, Vec<f64>)>) {
+    let dim = directions.len();
+    let reference: Vec<f64> = reference
+        .iter()
+        .zip(directions)
+        .map(|(value, direction)| to_min(*value, *direction))
+        .collect();
+    let mut minimised: Vec<(usize, Vec<f64>)> = Vec::new();
+    for (index, point) in points.iter().enumerate() {
+        if point.len() != dim {
+            continue;
+        }
+        let row: Vec<f64> = point
+            .iter()
+            .zip(directions)
+            .map(|(value, direction)| to_min(*value, *direction))
+            .collect();
+        // Non-finite objectives, and anything that does not strictly beat the
+        // reference in every objective, enclose no volume.
+        if row.iter().any(|value| !value.is_finite()) {
+            continue;
+        }
+        if row
+            .iter()
+            .zip(&reference)
+            .any(|(value, bound)| value >= bound)
+        {
+            continue;
+        }
+        minimised.push((index, row));
+    }
+    (reference, minimised)
+}
+
+/// [`minimise_indexed`] without the indices.
+pub(super) fn minimise(
+    points: &[Vec<f64>],
+    reference: &[f64],
+    directions: &[Direction],
+) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let (reference, rows) = minimise_indexed(points, reference, directions);
+    (reference, rows.into_iter().map(|(_, row)| row).collect())
+}
+
 /// Maps one objective value into minimisation form.
 fn to_min(value: f64, direction: Direction) -> f64 {
     match direction {
@@ -197,7 +225,7 @@ fn to_min(value: f64, direction: Direction) -> f64 {
 }
 
 /// One objective: the span from the best value to the reference.
-fn hv_1d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_1d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
     let Some(&bound) = reference.first() else {
         return 0.0;
     };
@@ -213,7 +241,7 @@ fn hv_1d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
 ///
 /// `O(N log N)`. Dominated points never improve the running best and so add
 /// nothing, which is why no separate filtering pass is needed.
-fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
     let (Some(&ref_x), Some(&ref_y)) = (reference.first(), reference.get(1)) else {
         return 0.0;
     };
@@ -240,7 +268,7 @@ fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
 /// the dominated region is a prism whose cross-section is the 2-D hypervolume of
 /// every point with `z ≤ z_k`. Summing `area × thickness` over the slabs is
 /// exact. `O(N² log N)` — one 2-D sweep per slab.
-fn hv_3d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_3d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
     let Some(&ref_z) = reference.get(2) else {
         return 0.0;
     };

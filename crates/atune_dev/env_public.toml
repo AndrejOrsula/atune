@@ -68,6 +68,7 @@ internal = [
     "ATUNE_NFS_PER",
     "ATUNE_NFS_ROLE",
     "ATUNE_NFS_WORKER",
+    "ATUNE_OPTUNA_PYTHON",
     "ATUNE_PY_PARKED_CLOSE_CHILD",
     "ATUNE_SQLITE_BUDGET_PATH",
     "ATUNE_SQLITE_BUDGET_WORKER",
@@ -94,6 +95,10 @@ internal = [
     "PYTHON",
     "RUSTC",
     "SHELL",
+    # Owned scratch roots for the overhead binary's cross-platform cleanup test.
+    "TEMP",
+    "TMP",
+    "TMPDIR",
 ]
 
 # Files that read a variable whose *name* is decided at run time, so the scan has
@@ -160,6 +165,24 @@ name = "ATUNE_SEED"
 
 [[public]]
 name = "ATUNE_CHECKPOINT"
+
+[[public]]
+name = "ATUNE_RESTART_MODE"
+
+[[public]]
+name = "ATUNE_RESTART_SEED"
+
+[[public]]
+name = "ATUNE_RESTART_SHRINK"
+
+[[public]]
+name = "ATUNE_RESTART_NOISE"
+
+[[public]]
+name = "ATUNE_EVALUATE"
+
+[[public]]
+name = "ATUNE_RECIPE"
 
 [[public]]
 name = "ATUNE_PARAM_"

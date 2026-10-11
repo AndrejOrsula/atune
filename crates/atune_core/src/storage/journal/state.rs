@@ -234,7 +234,9 @@ fn validate_outbox_terminal(
 
 const CHECKPOINT_SCOPE_PREFIX: &str = "atune.checkpoint.";
 const CONSTRAINT_SCOPE_PREFIX: &str = "atune.constraints.";
+const ESTIMATE_SCOPE_PREFIX: &str = "atune.estimate.";
 const FAN_SCOPE_PREFIX: &str = "atune.fan.";
+const LINEAGE_SCOPE_PREFIX: &str = "atune.lineage.";
 const REPLACEMENT_SCOPE_PREFIX: &str = "atune.replacement.";
 const RETRY_SCOPE_PREFIX: &str = "atune.retry.";
 
@@ -243,7 +245,9 @@ fn named_trial_scope_id(name: &str) -> Option<TrialId> {
     [
         CHECKPOINT_SCOPE_PREFIX,
         CONSTRAINT_SCOPE_PREFIX,
+        ESTIMATE_SCOPE_PREFIX,
         FAN_SCOPE_PREFIX,
+        LINEAGE_SCOPE_PREFIX,
         REPLACEMENT_SCOPE_PREFIX,
         RETRY_SCOPE_PREFIX,
     ]

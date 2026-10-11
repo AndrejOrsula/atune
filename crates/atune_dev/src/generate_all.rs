@@ -10,13 +10,13 @@ use crate::generators;
 
 /// Every generated page, in the order they are processed.
 ///
-/// The first three are the original reference pages, the next three are the
-/// Python stubs, and the five after them came later. **All eleven need nothing
+/// The first three are the original reference pages, the next four are the
+/// Python stubs, and the five after them came later. **All twelve need nothing
 /// but the workspace.** `api-links` was once recorded as needing a built wheel
 /// and therefore waiting for `docs.yml`; measured, it does not — the Python half
 /// of its map is the live module's own symbol set, which `append_to_inittab!`
 /// delivers in-process exactly as it does for `pystub`. So `--mode check` covers
-/// all eleven in the fast per-push gate.
+/// all twelve in the fast per-push gate.
 ///
 /// `api-links` is processed last on purpose: it reads the same live module the
 /// Python stubs do, and running after them means a `--mode write` cannot leave
@@ -30,6 +30,7 @@ pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
         Box::new(generators::pystub::PythonStub::INIT),
         Box::new(generators::pystub::PythonStub::SAMPLERS),
         Box::new(generators::pystub::PythonStub::SCHEDULERS),
+        Box::new(generators::pystub::PythonStub::PB2),
         Box::new(generators::catalog::Catalog),
         Box::new(generators::space_dsl::SpaceDsl),
         Box::new(generators::journal::JournalFormat),
@@ -104,6 +105,7 @@ mod tests {
                 "crates/atune_py/python/atune/__init__.pyi",
                 "crates/atune_py/python/atune/samplers.pyi",
                 "crates/atune_py/python/atune/schedulers.pyi",
+                "crates/atune_py/python/atune/pb2.pyi",
                 "docs/reference/catalog.md",
                 "docs/reference/space-dsl.md",
                 "docs/reference/journal-format.md",

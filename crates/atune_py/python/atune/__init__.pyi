@@ -16,7 +16,7 @@ reinforcement learning. Start with `create_study`; the samplers live in
 `atune.samplers` and the pruning/scheduling policies in `atune.schedulers`.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import Any, TypeAlias, TypeVar
 
@@ -26,6 +26,7 @@ import numpy.typing
 _T = TypeVar("_T")
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
 
+from . import pb2 as pb2
 from . import samplers as samplers
 from . import schedulers as schedulers
 
@@ -215,12 +216,60 @@ class FrozenTrial:
     def values(self) -> list[float] | None:
         """Every objective value, or `None` if the trial has none yet."""
 
+class LedgerEntry:
+    """One trial's line of a `ResourceLedger`, an entry of
+    `Study.resource_ledger`.
+    """
+
+    @property
+    def age(self) -> int:
+        """The resource trained since initialization or the last restart."""
+
+    @property
+    def evaluations(self) -> dict[str, int]:
+        """Each stored evaluation stage (`"configuration"`, `"checkpoint"`,
+        `"recipe"`) with its replicate count.
+        """
+
+    @property
+    def lineage(self) -> int:
+        """The resource its lineage represents: its highest reported step, where
+        its recipe ends (`0` before it reports).
+        """
+
+    @property
+    def number(self) -> int:
+        """The trial's per-study number."""
+
+    @property
+    def state(self) -> TrialState:
+        """The trial's state as a `TrialState` member: pruned, failed, and
+        replaced members are charged like any other.
+        """
+
+    @property
+    def trained(self) -> int:
+        """The resource this trial trained itself and is charged for: its highest
+        reported step less the step of the checkpoint it started from.
+        """
+
 class LineageNode:
     """One trial's place in the fork genealogy, an entry of `Study.lineage`."""
 
     @property
+    def fork_step(self) -> int | None:
+        """The step of the checkpoint this trial started from, or `None` for a
+        root, a fresh restart, a child that started without a checkpoint, or a
+        trial recorded before fork steps were.
+        """
+
+    @property
     def is_fork(self) -> bool:
-        """Whether this trial is a fork of another."""
+        """Whether this trial is a plain fork of another."""
+
+    @property
+    def is_restart(self) -> bool:
+        """Whether this trial is a restart child of another."""
 
     @property
     def number(self) -> int:
@@ -228,7 +277,15 @@ class LineageNode:
 
     @property
     def parent(self) -> int | None:
-        """The **number** of the trial this one forked from, or `None` for a root."""
+        """The **number** of the trial this one forked or restarted from, or
+        `None` for a root.
+        """
+
+    @property
+    def restart(self) -> str | None:
+        """The restart mode, `"fresh"` or `"shrink_perturb"`, or `None` for a
+        trial that is not a restart child.
+        """
 
     @property
     def value(self) -> float | None:
@@ -280,8 +337,41 @@ class ReevalReport:
     def entries(self) -> list[ReevalEntry]:
         """One `ReevalEntry` per re-evaluated configuration, in tune-ranked order."""
 
+class ResourceLedger:
+    """The study's resource ledger (`Study.resource_ledger`)."""
+
+    @property
+    def total(self) -> int:
+        """The study's total charge, the sum of every entry's `trained`: what the
+        fidelity budget has consumed.
+        """
+
+    @property
+    def trials(self) -> list[LedgerEntry]:
+        """One `LedgerEntry` per trial, in trial-number order."""
+
+    @property
+    def unit(self) -> str:
+        """The resource unit every amount is in (`"steps"`, `"episodes"`,
+        `"walltime_ms"`, or a custom name).
+        """
+
 class Study:
     """A Python-callable study handle."""
+
+    def add_trial(self, trial: FrozenTrial) -> None:
+        """Adds terminal history without re-evaluation. Source distributions,
+        parameters, intermediates, JSON attributes, and canonical constraints
+        are preserved; destination numbering and timestamps are new. Only
+        complete, pruned, and failed trials are accepted. Existing queued
+        configurations stay queued; sampler/scheduler hooks are not invoked.
+        """
+
+    def add_trials(self, trials: Iterable[FrozenTrial]) -> None:
+        """Adds terminal trials in iterable order. Like Optuna, this is not an
+        atomic batch: a later invalid entry leaves earlier additions committed.
+        A failed backend reconstruction leaves a diagnosable failed record.
+        """
 
     def ask(self) -> Trial:
         """Asks for the next trial (one outstanding at a time).
@@ -407,6 +497,21 @@ class Study:
         in-process core queue after a stopped or failed run.
         """
 
+    def evaluate_checkpoints(self, objective: Callable[[Trial], float | Sequence[float]], top_k: int) -> ReevalReport:
+        """The checkpoint estimand: evaluate each of the top `top_k` tune-ranked
+        trials' **latest checkpoint** under the held-out test seeds, without
+        training.
+
+        The objective sees `trial.evaluation == "checkpoint"`, the checkpoint
+        as `trial.parent_checkpoint` (its step as `trial.parent_step`), and the
+        trial's configuration from `suggest_*`; it loads the checkpoint and
+        evaluates it. A trial that never recorded a checkpoint is reported
+        with a NaN `test_value` and the objective does not run for it. Returns
+        the same report as `reevaluate`, and needs the same single-objective
+        study with test seeds. Results are stored beside the trial and reused
+        for the same checkpoint; the trial's own values are untouched.
+        """
+
     def get_trials(self, states: Sequence[str | TrialState] | None = None) -> list[FrozenTrial]:
         """Every trial in one of `states`, ordered by number.
 
@@ -436,10 +541,12 @@ class Study:
     def lineage(self) -> list[LineageNode]:
         """The fork genealogy as a `list[LineageNode]`, in trial-number order.
 
-        Each node exposes its `number`, its `parent` (the parent trial's **number**,
-        or `None` for a root), whether it `is_fork`, and its single objective
-        `value`. Reconstructed from parent links + recorded parameters, so a PBT
-        study's population tree is fully recoverable from storage.
+        Each node exposes its `number`, its `parent` (the donor trial's
+        **number**, or `None` for a root), whether it `is_fork` or `is_restart`,
+        its `restart` mode and `fork_step`, and its single objective `value`.
+        Reconstructed from parent links, recorded parameters and each child's
+        lineage record, so a PBT study's population tree is fully recoverable
+        from storage.
         """
 
     @property
@@ -463,7 +570,7 @@ class Study:
         is `study.study_name` there and `study.name` here.
         """
 
-    def optimize(self, objective: Callable[[Trial], float | Sequence[float]], n_trials: int | None = None, timeout: float | None = None, n_jobs: int = 1, catch: Sequence[type[BaseException]] | None = None, callbacks: Sequence[Callable[[Study, FrozenTrial], None]] | None = None) -> None:
+    def optimize(self, objective: Callable[[Trial], float | Sequence[float]], n_trials: int | None = None, timeout: float | None = None, n_jobs: int = 1, catch: Sequence[type[BaseException]] | None = None, callbacks: Sequence[Callable[[Study, FrozenTrial], None]] | None = None, *, max_resource: int | None = None) -> None:
         """Optimizes `objective` for `n_trials` trials across `n_jobs` workers, or
         until `timeout` seconds pass or `stop` is called.
 
@@ -522,6 +629,26 @@ class Study:
         too. A non-positive or non-finite `timeout` raises rather than being read
         as "stop immediately".
 
+        # `max_resource=`
+
+        A keyword-only budget in the study's
+        `resource_unit` — environment steps by default —
+        or `None` for none: this call starts no new trial once the trials it ran
+        have been charged `max_resource` units. Like `n_trials` it counts per
+        call, on top of what the study had already spent when the call began.
+        Each trial is charged its highest
+        `Trial.report` step less the step of the
+        checkpoint it was forked from, so a population-based fork pays only for
+        the steps it trains itself, and the
+        `resource_ledger` total is the same sum.
+
+        It is a cooperative stop, checked before each trial starts, like
+        `timeout`: the trial that crosses the line finishes, so a single worker
+        overshoots by at most one trial's charge and `n_jobs` workers by at most
+        that many. An objective that never calls `report` is charged nothing and
+        never exhausts it, so pair it with `n_trials` or `timeout` for such
+        objectives. A non-positive amount raises.
+
         # `callbacks=`
 
         A sequence of callables, invoked as `callback(study, frozen_trial)` after
@@ -572,7 +699,7 @@ class Study:
         side effect a callback can implement in three lines if you want it.
         """
 
-    def param_importance(self, objective: int = 0, *, normalize: bool = True) -> dict[str, float]:
+    def param_importance(self, objective: int = 0, *, normalize: bool = True, conditional: bool = False) -> dict[str, float]:
         """Hyperparameter importance as a `dict[str, float]`, most important first.
 
         The in-house **PED-ANOVA** evaluator: a closed-form, fully
@@ -582,7 +709,11 @@ class Study:
         single-objective case). With `normalize=True` (the default) the values
         sum to one and the dict is insertion-ordered most-important-first, exactly
         as Optuna's `get_param_importances` returns; `normalize=False` yields the
-        raw PED-ANOVA values in the same order.
+        raw PED-ANOVA values in the same order. `conditional=True` scores every
+        parameter any completed trial recorded, treating a trial without it as
+        its own group (conditional PED-ANOVA, Optuna 5's default); the default
+        False keeps the original evaluator, which drops parameters some trials
+        lack.
         """
 
     def pareto_front(self) -> list[FrozenTrial]:
@@ -591,6 +722,17 @@ class Study:
         For a multi-objective study, the feasible non-dominated trials; for a
         single-objective study, `[best_trial]` (or `[]`), so the accessor reads
         the same whatever the objective count.
+        """
+
+    def recipe(self, trial_number: int) -> dict[str, JSONValue]:
+        """The schedule that produced trial `trial_number`, as the parsed
+        `atune.recipe` version-1 JSON object.
+
+        `segments` run from the start of the trial's inherited training to the
+        trial itself, each with its `trial` number, `start_step`, `end_step`,
+        typed `params` and the fork or restart `event` that began it. Raises
+        `AtuneError` naming the trial when a trial on the path is a fork without
+        a lineage record or names a donor the study does not contain.
         """
 
     def reevaluate(self, objective: Callable[[Trial], float | Sequence[float]], top_k: int) -> ReevalReport:
@@ -606,6 +748,34 @@ class Study:
         The Python objective is adapted into a core `Objective`; an exception it
         raises during re-evaluation is captured and re-raised here after the stage
         unwinds.
+        """
+
+    def replay_recipes(self, objective: Callable[[Trial], float | Sequence[float]], top_k: int) -> ReevalReport:
+        """The recipe estimand: train each of the top `top_k` tune-ranked trials
+        afresh **following its recipe** under the held-out test seeds.
+
+        The objective sees `trial.evaluation == "recipe"` and the schedule as
+        `trial.recipe` (the `Study.recipe` dict); `suggest_*` returns the
+        recipe's first-segment configuration, and there is no parent
+        checkpoint. Returns the same report as `reevaluate`; a trial whose
+        lineage is incomplete raises `AtuneError` before any objective runs.
+        Results are stored beside the trial and reused for the same recipe.
+        """
+
+    def resource_ledger(self) -> ResourceLedger:
+        """The resource ledger: per trial, the resource it was charged for
+        (`trained`), the resource its lineage represents (`lineage`), its
+        training `age` since initialization or the last restart, and each
+        stored evaluation stage's replicate count, plus the study `total` —
+        what the fidelity budget has consumed — in the study's `unit`.
+        """
+
+    @property
+    def resource_unit(self) -> str:
+        """The label of the unit `Trial.report` steps and the fidelity budget count
+        in, as `create_study(resource_unit=...)` recorded it: `"steps"`
+        (environment steps, the default), `"episodes"`, `"walltime_ms"`, or a
+        custom name.
         """
 
     def set_user_attr(self, key: str, value: JSONValue) -> None:
@@ -739,6 +909,23 @@ class Trial:
     """
 
     @property
+    def constraints(self) -> dict[str, float]:
+        """A dict copy of this evaluation's named constraints so far. Changing the
+        copy does not change the trial; use `set_constraint` to declare a value.
+        """
+
+    @property
+    def evaluation(self) -> str | None:
+        """The final-stage estimand this evaluation computes, or `None`.
+
+        `"checkpoint"` during `Study.evaluate_checkpoints`: load
+        `parent_checkpoint` (the trial's latest checkpoint) and evaluate it
+        under `replicate_seed` without training. `"recipe"` during
+        `Study.replay_recipes`: train afresh following `recipe`. `None` for a
+        live trial and during `Study.reevaluate`.
+        """
+
+    @property
     def number(self) -> int:
         """The per-study trial number — the determinism key, and the identity Optuna
         objectives use constantly (checkpoint directories, run names, log lines).
@@ -772,6 +959,14 @@ class Trial:
     def parent_step(self) -> int | None:
         """The resource step `parent_checkpoint` was
         recorded at, if this trial starts from one.
+        """
+
+    @property
+    def recipe(self) -> dict[str, JSONValue] | None:
+        """The schedule a recipe replay follows, as the parsed `atune.recipe`
+        version-1 dict (`Study.recipe`'s shape), or `None` unless `evaluation`
+        is `"recipe"`. `suggest_*` returns its first segment's configuration;
+        switch to each later segment's `params` at its `start_step`.
         """
 
     def record_checkpoint(self, step: int, reference: str) -> None:
@@ -823,6 +1018,18 @@ class Trial:
         schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
         """
 
+    @property
+    def restart(self) -> dict[str, str | int | float] | None:
+        """The restart this trial was started as, or `None`.
+
+        A dict for the first run of a restart child: `mode` (`"fresh"`, which
+        has no `parent_checkpoint` and re-initializes, or `"shrink_perturb"`,
+        which loads `parent_checkpoint` and then shrinks and perturbs it), the
+        reproducible `seed` for that re-initialization or noise, and for
+        `"shrink_perturb"` the `shrink` factor and `noise` scale. `None` for an
+        ordinary trial, a plain fork, a resumed trial, and a re-evaluation.
+        """
+
     def seed(self, stream: str = "objective") -> int:
         """A reproducible seed for one of this trial's random streams.
 
@@ -833,6 +1040,14 @@ class Trial:
         reproducible, and must never fall back to ambient entropy. Prefer
         `replicate_seed` for the environment seed of a
         multi-seed study.
+        """
+
+    def set_constraint(self, key: str, value: Any) -> None:
+        """Sets one named constraint (`<= 0` feasible). Values are float-castable
+        and must be finite. A repeated key warns and retains its first value.
+        Declared key sets must agree across the study. The vector is committed
+        when evaluation finishes or `tell` runs, in numeric-then-lexical key
+        order matching Optuna import. Infinities are refused unlike Optuna.
         """
 
     def set_user_attr(self, key: str, value: JSONValue) -> None:
@@ -943,11 +1158,27 @@ class TrialState(str, Enum):
     PRUNED = 'pruned'
     FAIL = 'failed'
 
-def create_study(direction: str | Sequence[str] | None = None, *, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None) -> Study:
+def MaxTrialsCallback(n_trials: int, states: Sequence[str | TrialState] | None = ('complete',)) -> Callable[[Study, FrozenTrial], None]:
+    """Creates a callback stopping after `n_trials` records in `states`, including
+    existing history. The returned callable takes `(study, frozen_trial)`.
+
+    The default counts complete trials; `states=None` counts every state, and
+    an empty sequence counts none. As with all callbacks, `n_jobs=1` is required.
+    A threshold already reached stops after the next callback, not before the
+    next evaluation, matching Optuna's callback semantics. This is a factory
+    for an opaque callable rather than Optuna's callback class.
+    """
+
+def create_study(direction: str | Sequence[str] | None = None, *, directions: str | Sequence[str] | None = None, search_space: dict[str, dict[str, Any]] | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, resource_unit: str | None = None) -> Study:
     """Creates a study.
 
     `direction` is `"minimize"` (default) or `"maximize"`, **or a list of them**
     for a multi-objective study; `metric_names` optionally names the objectives.
+    `search_space` optionally declares fixed atune distribution descriptions
+    (the dict shape `FrozenTrial.distributions` returns). Population and GP
+    models require a declared space; omission preserves their independent
+    fallback. `Auto` carries its explicit space into the study automatically.
+
     `sampler` is an opaque handle from `atune.samplers` (default: uniform
     `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
     prune nothing). `storage` is a spec string opened through the facade's
@@ -963,6 +1194,13 @@ def create_study(direction: str | Sequence[str] | None = None, *, sampler: sampl
     `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
     `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
     leaves the study single-seed, byte-for-byte as before.
+
+    `resource_unit` names what `Trial.report` steps count and is stored with the
+    study: `"steps"` (environment steps, the default), `"episodes"`,
+    `"walltime"` (milliseconds, labelled `"walltime_ms"`), or any other
+    non-empty name as a custom unit. The resource ledger and
+    `optimize(max_resource=...)` count in it. A reopen
+    keeps the stored unit, and an explicit different one raises.
 
     Two settings belong to the handle rather than to the stored study, so
     `load_study` accepts them too and a reopened study needs them again.
@@ -983,14 +1221,29 @@ def create_study(direction: str | Sequence[str] | None = None, *, sampler: sampl
     its stored name is the `name` given here. `load_study` is the same reopen
     without the create.
 
-    **Two arguments accept Optuna's spelling as well as atune's.**
-    `pruner=` is accepted for `scheduler=`, and `study_name=` for `name=`, so
+    **Three arguments accept Optuna's spelling as well as atune's.**
+    `directions=` is accepted for `direction=`, `pruner=` for `scheduler=`,
+    and `study_name=` for `name=`, so
     that the two most common mechanical edits in a migrated script do not have to
     be made. The **canonical** names are atune's — `scheduler` (a scheduler
     is the superset of a pruner: it can also pause and fork) and `name` — and
     they are what the documentation, the stub and the error messages use.
     Passing both spellings of the same argument raises rather than one of them
     silently winning; passing neither keeps the default.
+    """
+
+def create_trial(*, state: str | TrialState = "complete", value: float | None = None, values: Sequence[float] | None = None, params: dict[str, float | int | bool | str] | None = None, distributions: dict[str, dict[str, Any]] | None = None, user_attrs: dict[str, JSONValue] | None = None, intermediate_values: dict[int, float] | None = None, constraints: dict[str, Any] | None = None) -> FrozenTrial:
+    """Creates immutable terminal history without evaluating an objective.
+
+    `value` and `values` are mutually exclusive. Complete trials require a
+    nonempty, non-NaN objective vector. `params` and `distributions` must have
+    identical keys; distributions use atune description dicts, not Optuna
+    objects. Named `constraints` are finite and use numeric-then-lexical order.
+    Only complete, pruned, and failed states are supported. A pruned value is
+    derived from the last intermediate; explicit values on pruned/failed
+    records are refused. User attributes are JSON-compatible; there is no
+    `system_attrs` junk drawer. The detached number is -1; adding assigns new
+    destination numbers and timestamps. The returned object stays immutable.
     """
 
 def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None) -> Study:

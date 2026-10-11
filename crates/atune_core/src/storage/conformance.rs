@@ -2213,6 +2213,40 @@ pub fn check_typed_trial_interfaces_preserve_incompatible_state(
                 .is_some_and(|fan| fan.tune.len() == 2 && fan.test.len() == 1),
             &format!("{resumed_fan:?}"),
         );
+
+        // A final-stage estimand writes its trial-keyed `atune.estimate`
+        // record through the same finalized-state operation, beside the fan
+        // and without touching it.
+        expect_ok(
+            CHECK,
+            "Study::replay_recipes must write finalized estimate state",
+            study.replay_recipes(|_| Ok(3.0.into()), 1),
+        );
+        let replicates = |study: &Study| {
+            expect_ok(CHECK, "Study must read a snapshot", study.snapshot())
+                .estimate(trial)
+                .and_then(|estimates| estimates.recipe.as_ref())
+                .map(|record| record.replicates.len())
+        };
+        expect_true(
+            CHECK,
+            "the estimate record must hold one replicate per test seed",
+            replicates(&study) == Some(1),
+            &format!("{:?}", replicates(&study)),
+        );
+        let reopened = loaded_typed_study(CHECK, &storage, study.id());
+        expect_true(
+            CHECK,
+            "reopened Study handles must retain the estimate record and both fan stages",
+            replicates(&reopened) == Some(1)
+                && expect_ok(
+                    CHECK,
+                    "Study must read fan state",
+                    reopened.trial_fan(trial),
+                )
+                .is_some_and(|fan| fan.tune.len() == 2 && fan.test.len() == 1),
+            &format!("{:?}", replicates(&reopened)),
+        );
     }
 
     // The actual retry writer is exercised through Study::optimize, not by

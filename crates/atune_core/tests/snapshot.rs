@@ -672,13 +672,15 @@ fn source_compatible_default_snapshot_has_bounded_structural_reads() {
             .expect("read discovered policy"),
         Some(discovered_policy)
     );
-    // Each pass reads three canonical state slots per target trial, then one
-    // configured policy slot on pass one and two policy slots on pass two.
+    // Each pass reads five canonical state slots per target trial (the
+    // fourth is the `atune.lineage` record, the fifth the `atune.estimate`
+    // record), then one configured policy slot on pass one and two policy
+    // slots on pass two.
     assert_eq!(
         storage.read_counts(),
         DefaultReadCounts {
             trial_list: 2,
-            state: 15,
+            state: 23,
             trial: 4,
             outbox_list: 2,
         },

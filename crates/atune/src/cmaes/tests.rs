@@ -1173,6 +1173,7 @@ fn the_heaviside_branch_fires_and_restores_the_lost_variance() {
         &Config {
             sigma0: 0.2,
             lambda: Some(MIN_POPULATION),
+            ..Config::default()
         },
         &["x".to_owned()],
     );
@@ -1600,6 +1601,7 @@ fn the_sanitizer_scrubs_a_poisoned_state() {
         &Config {
             sigma0: 0.2,
             lambda: None,
+            ..Config::default()
         },
         &["x".to_owned(), "y".to_owned()],
     );
@@ -2082,6 +2084,7 @@ fn a_collapsed_covariance_resets_cleanly() {
         &Config {
             sigma0: 0.2,
             lambda: None,
+            ..Config::default()
         },
         &["x".to_owned(), "y".to_owned()],
     );

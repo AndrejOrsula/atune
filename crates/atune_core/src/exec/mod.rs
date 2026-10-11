@@ -163,6 +163,7 @@ pub use template::CommandTemplate;
 use crate::error::{Error, Result};
 use crate::id::StudyId;
 use crate::objective::{Objective, Outcome, TrialCtx};
+use crate::scheduler::RestartMode;
 use crate::space::{ParamValue, SpaceSchema};
 use crate::study::Study;
 use crate::telemetry::{Metric, OperationId, Outcome as Measured, record};
@@ -323,6 +324,98 @@ pub const ENV_SEED: &str = "ATUNE_SEED";
 /// forks or resumes never sees it.
 pub const ENV_CHECKPOINT: &str = "ATUNE_CHECKPOINT";
 
+/// The environment variable naming a restart child's restart mode: `fresh` or
+/// `shrink_perturb`.
+///
+/// Set only for the first run of a
+/// [restart](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)
+/// child, beside [`ENV_RESTART_SEED`]. A `fresh` child has no
+/// [`ENV_CHECKPOINT`] and re-initializes from scratch; a `shrink_perturb` child
+/// loads [`ENV_CHECKPOINT`], then shrinks the weights by
+/// [`ENV_RESTART_SHRINK`] and adds noise of scale [`ENV_RESTART_NOISE`]. Absent
+/// for every other trial, plain forks and resumes included.
+pub const ENV_RESTART_MODE: &str = "ATUNE_RESTART_MODE";
+
+/// The environment variable carrying a restart child's restart seed, for its
+/// re-initialization or perturbation noise.
+///
+/// Set with [`ENV_RESTART_MODE`]; derived from the study seed and the child's
+/// trial number, so it is reproducible.
+pub const ENV_RESTART_SEED: &str = "ATUNE_RESTART_SEED";
+
+/// The environment variable carrying a shrink-and-perturb child's shrink
+/// factor, in `(0, 1]`.
+///
+/// Set only when [`ENV_RESTART_MODE`] is `shrink_perturb`.
+pub const ENV_RESTART_SHRINK: &str = "ATUNE_RESTART_SHRINK";
+
+/// The environment variable carrying a shrink-and-perturb child's noise scale,
+/// finite and non-negative.
+///
+/// Set only when [`ENV_RESTART_MODE`] is `shrink_perturb`.
+pub const ENV_RESTART_NOISE: &str = "ATUNE_RESTART_NOISE";
+
+/// Every restart variable, so a child never inherits a stale one.
+const RESTART_ENV_KEYS: [&str; 4] = [
+    ENV_RESTART_MODE,
+    ENV_RESTART_SEED,
+    ENV_RESTART_SHRINK,
+    ENV_RESTART_NOISE,
+];
+
+/// The restart variables this trial's child should see, if it is a restart
+/// child.
+fn restart_env(ctx: &TrialCtx<'_>) -> Vec<(&'static str, String)> {
+    let Some(restart) = ctx.restart() else {
+        return Vec::new();
+    };
+    let mut vars = vec![
+        (ENV_RESTART_MODE, restart.mode.name().to_owned()),
+        (ENV_RESTART_SEED, restart.seed.to_string()),
+    ];
+    if let RestartMode::ShrinkPerturb { shrink, noise } = restart.mode {
+        vars.push((ENV_RESTART_SHRINK, shrink.to_string()));
+        vars.push((ENV_RESTART_NOISE, noise.to_string()));
+    }
+    vars
+}
+
+/// The environment variable naming the final-stage estimand a held-out
+/// evaluation computes: `checkpoint` or `recipe`.
+///
+/// Set only during
+/// [`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints),
+/// where the child loads [`ENV_CHECKPOINT`] (the trial's latest checkpoint)
+/// and evaluates it without training, and
+/// [`Study::replay_recipes`](crate::study::Study::replay_recipes), where it
+/// trains afresh following [`ENV_RECIPE`]. Absent for live trials and for a
+/// [`reevaluate`](crate::study::Study::reevaluate) replay.
+pub const ENV_EVALUATE: &str = "ATUNE_EVALUATE";
+
+/// The environment variable carrying the recipe a recipe-replay evaluation
+/// follows, as single-line `atune.recipe` version-1 JSON.
+///
+/// Set only when [`ENV_EVALUATE`] is `recipe`; the bytes are those the
+/// estimate record stores as its source.
+pub const ENV_RECIPE: &str = "ATUNE_RECIPE";
+
+/// Every final-stage estimand variable, so a child never inherits a stale one.
+const ESTIMATE_ENV_KEYS: [&str; 2] = [ENV_EVALUATE, ENV_RECIPE];
+
+/// The estimand variables this evaluation's child should see, if it computes
+/// a final-stage estimand. The checkpoint itself travels in
+/// [`ENV_CHECKPOINT`], like any inherited checkpoint.
+fn estimate_env(ctx: &TrialCtx<'_>) -> Result<Vec<(&'static str, String)>> {
+    let Some(evaluation) = ctx.evaluation() else {
+        return Ok(Vec::new());
+    };
+    let mut vars = vec![(ENV_EVALUATE, evaluation.name().to_owned())];
+    if let Some(recipe) = ctx.recipe() {
+        vars.push((ENV_RECIPE, recipe.to_compact_json()?));
+    }
+    Ok(vars)
+}
+
 /// Names the `spacedeck` executable [`SpacedeckExecutor`] invokes, when the
 /// default — `spacedeck` on `PATH` — is not the one to use. Read once, when the
 /// executor is built; [`SpacedeckExecutor::cli_path`] overrides it.
@@ -340,7 +433,11 @@ fn set_spacedeck_child_identity(
         ENV_TRIAL_NUMBER,
         ENV_SEED,
         ENV_CHECKPOINT,
-    ] {
+    ]
+    .into_iter()
+    .chain(RESTART_ENV_KEYS)
+    .chain(ESTIMATE_ENV_KEYS)
+    {
         command.env_remove(key);
     }
     command.env(ENV_STUDY, ctx.study_id().get().to_string());
@@ -359,6 +456,10 @@ fn set_spacedeck_child_identity(
     if let Some(reference) = ctx.parent_checkpoint() {
         command.env(ENV_CHECKPOINT, reference);
         keys.push(ENV_CHECKPOINT);
+    }
+    for (key, value) in restart_env(ctx).into_iter().chain(estimate_env(ctx)?) {
+        command.env(key, value);
+        keys.push(key);
     }
     Ok(keys)
 }
@@ -953,7 +1054,11 @@ impl Subprocess {
             ENV_TRIAL_NUMBER,
             ENV_SEED,
             ENV_CHECKPOINT,
-        ] {
+        ]
+        .into_iter()
+        .chain(RESTART_ENV_KEYS)
+        .chain(ESTIMATE_ENV_KEYS)
+        {
             command.env_remove(key);
         }
         let study = study_id.unwrap_or_else(|| ctx.study_id());
@@ -975,6 +1080,17 @@ impl Subprocess {
         // none, so the variable is simply absent for them.
         if let Some(reference) = ctx.parent_checkpoint() {
             command.env(ENV_CHECKPOINT, reference);
+        }
+        // A restart child also learns how to restart (a fresh one has no
+        // checkpoint above); every other child sees none of these.
+        for (key, value) in restart_env(ctx) {
+            command.env(key, value);
+        }
+        // A held-out estimand evaluation learns which estimand it computes
+        // (and, for a recipe replay, the recipe); every other child sees none
+        // of these.
+        for (key, value) in estimate_env(ctx)? {
+            command.env(key, value);
         }
 
         if let Some(prefix) = &self.param_prefix {

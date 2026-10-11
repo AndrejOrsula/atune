@@ -1,6 +1,7 @@
 # Direct documentation-build inputs. Keep this list at four entries; the
 # generated universal lock in requirements.txt owns every transitive package
-# and distribution hash.
+# and distribution hash, and requirements-constraints.txt bounds transitive
+# packages a direct input cannot use yet.
 
 # Versioned deploys to GitHub Pages.
 mike==2.2.0

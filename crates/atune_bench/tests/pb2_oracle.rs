@@ -308,3 +308,72 @@ fn pb2_forks_and_assembles_a_schedule() {
         "the winning lineage is a non-trivial chain"
     );
 }
+
+/// The opt-in model fixes, measured on the fast-drift problem beside the
+/// tuned default. This records each setting's mean and win count against the
+/// default; it asserts determinism and finiteness, not a quality ranking —
+/// whether a fix helps needs broader evaluation, and this toy
+/// problem's reward is noiseless, so the noise and start-fitness fixes have
+/// little to act on here.
+#[test]
+fn d104_fixes_are_measured_on_the_drift_problem() {
+    let problem = drift_problem();
+    let base = tuned_pb2().unwrap();
+    let base_arm = sweep(|seed| {
+        run_pb2(&problem, &base, BUDGET, seed)
+            .unwrap()
+            .best_progress
+    });
+    let arms = [
+        ("estimated_noise", base.clone().with_estimated_noise(true)),
+        ("round_time", base.clone().with_round_time(true)),
+        ("segments", base.clone().with_segments(true)),
+        (
+            "segments+start",
+            base.clone().with_segments(true).with_start_fitness(true),
+        ),
+        (
+            "sibling_diversity",
+            base.clone().with_sibling_diversity(true),
+        ),
+        ("trust_region_0.2", base.clone().with_trust_region(0.2)),
+        (
+            "all",
+            base.clone()
+                .with_estimated_noise(true)
+                .with_round_time(true)
+                .with_segments(true)
+                .with_start_fitness(true)
+                .with_sibling_diversity(true)
+                .with_trust_region(0.2),
+        ),
+    ];
+    println!(
+        "PB2 arms (fast-drift, budget {BUDGET}): default mean {:.2}",
+        base_arm.mean
+    );
+    for (name, pb2) in arms {
+        let arm = sweep(|seed| run_pb2(&problem, &pb2, BUDGET, seed).unwrap().best_progress);
+        let wins = arm
+            .values
+            .iter()
+            .zip(&base_arm.values)
+            .filter(|(a, b)| a > b)
+            .count();
+        println!(
+            "  {name:18} mean {:.2}, beats default on {wins}/{} seeds",
+            arm.mean,
+            arm.values.len()
+        );
+        assert!(arm.values.iter().all(|v| v.is_finite()), "{name}: finite");
+        let again = run_pb2(&problem, &pb2, BUDGET, 7).unwrap().best_progress;
+        assert_eq!(
+            again.to_bits(),
+            run_pb2(&problem, &pb2, BUDGET, 7)
+                .unwrap()
+                .best_progress
+                .to_bits(),
+            "{name}: single-worker runs replay bit for bit"
+        );
+    }
+}

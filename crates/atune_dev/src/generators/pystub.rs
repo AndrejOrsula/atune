@@ -1,10 +1,10 @@
-//! `pystub` — the three Python package stubs under
+//! `pystub` — the four Python package stubs under
 //! `crates/atune_py/python/atune`, composed from the live module and an explicit
 //! annotation table.
 //!
 //! # Why a generator and not a hand-written stub
 //!
-//! The Python surface is 8 classes, 3 exception types and several dozen
+//! The Python surface includes classes, exception types and several dozen
 //! callables. A hand-written stub rots; a fully automatic one is impossible,
 //! because pyo3 knows the *names* of a binding's parameters but not their
 //! *types* — `experimental-inspect` marks a `#[pymodule]`-registered module
@@ -14,7 +14,7 @@
 //! - **the live module**, imported through the embedded interpreter
 //!   [`atune_python::init_python`] already gives the bindings' own tests — the
 //!   symbol set (each module's `__all__`), the parameter names and defaults
-//!   pyo3 derives into `__text_signature__` from the 21 `#[pyo3(signature =
+//!   pyo3 derives into `__text_signature__` from the `#[pyo3(signature =
 //!   …)]` attributes, and the docstrings pyo3 sets from `///`;
 //! - **`crates/atune_dev/pystub_types.toml`**, for the annotations pyo3 cannot
 //!   supply.
@@ -30,12 +30,12 @@
 //! *also* an error, so a removed binding cannot leave a stale annotation behind
 //! to be silently reused by the next binding of the same name.
 //!
-//! # Three owned files
+//! # Four owned files
 //!
 //! Maturin's mixed-package layout copies the Python source tree into the wheel,
 //! so each live module has its own generated sibling stub:
-//! `__init__.pyi`, `samplers.pyi`, and `schedulers.pyi`. The same live-module
-//! introspection and table coverage pass feeds all three files. Keeping the
+//! `__init__.pyi`, `samplers.pyi`, `schedulers.pyi`, and `pb2.pyi`. The live-module
+//! introspection and table coverage pass feeds all four files. Keeping the
 //! files as separate `GeneratedDoc` entries makes every path visible to the
 //! `generate-all` registry and lets drift fail closed per file.
 
@@ -54,8 +54,8 @@ const GENERATOR: &str = "pystub";
 /// The annotation table, relative to the repository root.
 const TABLE: &str = "crates/atune_dev/pystub_types.toml";
 
-/// The three modules the stubs cover, parent first.
-const MODULES: [&str; 3] = ["atune", "atune.samplers", "atune.schedulers"];
+/// The four modules the stubs cover, parent first.
+const MODULES: [&str; 4] = ["atune", "atune.samplers", "atune.schedulers", "atune.pb2"];
 
 /// Attributes every `#[pyclass]` carries that the stub does not restate.
 ///
@@ -105,6 +105,8 @@ enum StubModule {
     Samplers,
     /// The `atune.schedulers` sibling stub.
     Schedulers,
+    /// The `atune.pb2` sibling stub.
+    Pb2,
 }
 
 impl StubModule {
@@ -114,6 +116,7 @@ impl StubModule {
             Self::Init => "atune",
             Self::Samplers => "atune.samplers",
             Self::Schedulers => "atune.schedulers",
+            Self::Pb2 => "atune.pb2",
         }
     }
 
@@ -123,6 +126,7 @@ impl StubModule {
             Self::Init => "crates/atune_py/python/atune/__init__.pyi",
             Self::Samplers => "crates/atune_py/python/atune/samplers.pyi",
             Self::Schedulers => "crates/atune_py/python/atune/schedulers.pyi",
+            Self::Pb2 => "crates/atune_py/python/atune/pb2.pyi",
         }
     }
 
@@ -132,6 +136,7 @@ impl StubModule {
             Self::Init => "pystub-init",
             Self::Samplers => "pystub-samplers",
             Self::Schedulers => "pystub-schedulers",
+            Self::Pb2 => "pystub-pb2",
         }
     }
 }
@@ -156,6 +161,11 @@ impl PythonStub {
     /// The generated `atune.schedulers` sibling stub.
     pub const SCHEDULERS: Self = Self {
         module: StubModule::Schedulers,
+    };
+
+    /// The generated `atune.pb2` sibling stub.
+    pub const PB2: Self = Self {
+        module: StubModule::Pb2,
     };
 }
 
@@ -448,6 +458,7 @@ impl TypeTable {
             let expected = match name.as_str() {
                 "samplers" => StubModule::Samplers.path(),
                 "schedulers" => StubModule::Schedulers.path(),
+                "pb2" => StubModule::Pb2.path(),
                 _ => {
                     return Err(unclassifiable(format!(
                         "`{name}` is in {TABLE}'s `[submodules]` but has no known generated output; add an explicit output mapping"
@@ -611,7 +622,7 @@ pub(super) struct Param {
     keyword_only: bool,
 }
 
-/// Imports the live module and reads the three surfaces out of it.
+/// Imports the live module and reads the four surfaces out of it.
 ///
 /// # Errors
 ///
@@ -833,13 +844,35 @@ fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
 
     let mut members = Vec::new();
     for (name, attribute) in own {
+        // PyO3 places a #[new] signature on the class itself. Its __new__
+        // slot is generic (*args, **kwargs), so render the class signature as
+        // a typed __init__ instead. Other special methods still fail closed.
+        if name == "__new__" {
+            let constructor_path = format!("{dotted}.__init__");
+            let MemberKind::Callable { params, .. } = callable_kind(value, &constructor_path)?
+            else {
+                return Err(unclassifiable(format!(
+                    "`{dotted}` has no constructor signature"
+                )));
+            };
+            members.push(Member {
+                name: "__init__".to_owned(),
+                doc: None,
+                live_type_identity: None,
+                kind: MemberKind::Callable {
+                    params,
+                    is_method: true,
+                },
+            });
+            continue;
+        }
         if name.starts_with("__") && name.ends_with("__") {
             if SKIPPED_DUNDERS.contains(&name.as_str()) {
                 continue;
             }
             return Err(unclassifiable(format!(
                 "`{dotted}.{name}` is a special method this generator has no rule for.\nhint: a \
-                 new `#[new]`, `__len__` or operator on a `#[pyclass]` is public API and must be \
+                 new `__len__` or operator on a `#[pyclass]` is public API and must be \
                  typed; add it to `SKIPPED_DUNDERS` in \
                  `crates/atune_dev/src/generators/pystub.rs` only if the stub genuinely need not \
                  describe it"
@@ -964,6 +997,17 @@ fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Param>, bool)> 
 /// a default is an error, not something to paper over with `...`.
 fn literal(default: &str, dotted: &str) -> Result<String> {
     let plain = matches!(default, "None" | "True" | "False")
+        || (default.starts_with('(') && default.ends_with(')') && {
+            let entries = split_top_level(&default[1..default.len() - 1]);
+            entries.iter().enumerate().all(|(index, entry)| {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    index == entries.len() - 1
+                } else {
+                    literal(entry, dotted).is_ok()
+                }
+            })
+        })
         || (default.starts_with('"') && default.ends_with('"') && default.len() >= 2)
         || (default.starts_with('\'') && default.ends_with('\'') && default.len() >= 2)
         || default
@@ -1206,7 +1250,7 @@ fn render(table: &TypeTable, surfaces: &[ModuleSurface]) -> Result<String> {
     render_module(table, surfaces, "atune")
 }
 
-/// Renders one of the three generated package stubs.
+/// Renders one of the four generated package stubs.
 fn render_module(table: &TypeTable, surfaces: &[ModuleSurface], dotted: &str) -> Result<String> {
     let surface = surfaces
         .iter()
@@ -1531,6 +1575,31 @@ mod tests {
     };
 
     #[test]
+    fn population_stub_types_live_constructors_and_methods() {
+        let surfaces = introspect().unwrap();
+        let table = TypeTable::load().unwrap();
+        table.check_coverage(&surfaces).unwrap();
+        let stub = render_module(&table, &surfaces, "atune.pb2").unwrap();
+        assert!(stub.contains("class InRunPopulation:"), "{stub}");
+        assert!(stub.contains("class Ipbt:"), "{stub}");
+        assert_eq!(stub.matches("def __init__(self, search_space:").count(), 2);
+        assert!(stub.contains("trust_region: float | None = 0.2"), "{stub}");
+        assert!(stub.contains("oversample: int = 2"), "{stub}");
+        assert!(
+            stub.contains("def report_start(self, slot: int, fitness: float) -> None:"),
+            "{stub}"
+        );
+        assert_eq!(stub.matches("def snapshot(self) -> bytes:").count(), 2);
+        assert_eq!(
+            stub.matches("def restore(self, snapshot: bytes) -> None:")
+                .count(),
+            2
+        );
+        let init = render(&table, &surfaces).unwrap();
+        assert!(init.contains("from . import pb2 as pb2"), "{init}");
+    }
+
+    #[test]
     fn a_live_class_alias_is_rendered_as_an_assignment_to_the_canonical_class() {
         let surfaces = introspect().unwrap();
         let table = TypeTable::load().unwrap();
@@ -1557,7 +1626,10 @@ mod tests {
         table.check_coverage(&surfaces).unwrap();
         let stub = render_module(&table, &surfaces, "atune.samplers").unwrap();
 
-        for factory in ["CmaEs", "Dehb", "Grid", "Nsga2", "Qmc", "Random", "Tpe"] {
+        for factory in [
+            "Auto", "Carbs", "CmaEs", "Dehb", "GpEi", "Grid", "Nsga2", "Nsga3", "Qmc", "Random",
+            "Tpe",
+        ] {
             assert!(
                 stub.contains(&format!("def {factory}(")),
                 "{factory}: {stub}"
@@ -1736,6 +1808,16 @@ mod tests {
             split_top_level("a=\"x,y\", b"),
             ["a=\"x,y\"", " b"].map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn immutable_tuple_defaults_are_literal_and_fail_closed() {
+        assert!(literal("('complete',)", "callback").is_ok());
+        assert!(literal("()", "callback").is_ok());
+        assert!(literal("('complete', 'pruned')", "callback").is_ok());
+        assert!(literal("('complete', callback())", "callback").is_err());
+        assert!(literal("(,)", "callback").is_err());
+        assert!(literal("('complete',,)", "callback").is_err());
     }
 
     #[test]

@@ -85,6 +85,12 @@ are ranked feasibility-first on the constraints their test replicates record,
 so a configuration that is feasible while tuning but violates on validation
 seeds is not reported as the validation winner.
 
+A population-based study produces trained weights and schedules rather than
+fixed configurations, so it has two more estimands beside `reevaluate`:
+`evaluate_checkpoints` scores each top trial's latest checkpoint and
+`replay_recipes` retrains its schedule, both on the same test seeds (see
+[population-based training](population-based-training.md#evaluate-what-the-population-produced)).
+
 The validation ranking can differ from the tuning ranking. If you use it to
 choose a winner, report that choice as validation-selected; do not present the
 same validation results as an untouched final test. For an unbiased final

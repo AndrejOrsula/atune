@@ -53,6 +53,9 @@ pub enum Stream {
     /// Scheduler decisions that need randomness (bracket assignment,
     /// tie-breaking, PBT exploration).
     Scheduler,
+    /// The seed a [`Restart`](crate::scheduler::Decision::Restart) child hands
+    /// its objective for re-initialization or perturbation noise.
+    Restart,
     /// One repetition of a trial evaluated under several seeds — the [RL
     /// multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/).
     /// The payload is the replicate index.
@@ -74,6 +77,7 @@ impl Stream {
     /// | `Sampler` | `1` |
     /// | `Objective` | `2` |
     /// | `Scheduler` | `3` |
+    /// | `Restart` | `4` |
     /// | `Replicate(k)` | `2^32 + k` |
     /// | `Custom(k)` | `2^33 + k` |
     #[must_use]
@@ -84,6 +88,7 @@ impl Stream {
             Self::Sampler => 1,
             Self::Objective => 2,
             Self::Scheduler => 3,
+            Self::Restart => 4,
             Self::Replicate(k) => REPLICATE_BLOCK + k as u64, // const fn: `u64::from` is not const-stable for u32 here
             Self::Custom(k) => CUSTOM_BLOCK + k as u64,
         }
@@ -353,6 +358,7 @@ mod tests {
         assert_eq!(Stream::Sampler.tag(), 1);
         assert_eq!(Stream::Objective.tag(), 2);
         assert_eq!(Stream::Scheduler.tag(), 3);
+        assert_eq!(Stream::Restart.tag(), 4);
         assert_eq!(Stream::Replicate(0).tag(), 1 << 32);
         assert_eq!(Stream::Custom(0).tag(), 2 << 32);
         assert_ne!(Stream::Replicate(1).tag(), Stream::Custom(1).tag());

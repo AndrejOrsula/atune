@@ -220,6 +220,27 @@ pub enum Decision {
         /// Parameters that differ from the parent's.
         mutation: Assignment,
     },
+    /// Start a child of `parent` that restarts rather than continues — the
+    /// fresh or shrink-and-perturb variant of [`Fork`](Decision::Fork).
+    ///
+    /// Executed by the study loop exactly like a fork, and like a fork it does
+    /// not stop the reporting trial. The child's parameters are the parent's
+    /// with `mutation` applied, and its
+    /// [`TrialCtx::restart`](crate::objective::TrialCtx::restart) carries `mode`
+    /// and a restart seed derived from the study seed and the child's number.
+    /// A [`RestartMode::Fresh`] child gets no parent checkpoint and records the
+    /// donor only in its lineage, so `mutation` may change any parameter; a
+    /// [`RestartMode::ShrinkPerturb`] child starts from the donor's checkpoint
+    /// like a fork, so only scalar perturbations are allowed.
+    Restart {
+        /// The donor trial whose configuration (and, for
+        /// [`RestartMode::ShrinkPerturb`], checkpoint) the child starts from.
+        parent: TrialId,
+        /// Parameters that differ from the donor's.
+        mutation: Assignment,
+        /// How the child restarts.
+        mode: RestartMode,
+    },
 }
 
 impl Decision {
@@ -227,6 +248,83 @@ impl Decision {
     #[must_use]
     pub const fn stops_the_trial(&self) -> bool {
         matches!(self, Self::Prune | Self::Pause)
+    }
+}
+
+/// How a [`Decision::Restart`] child begins.
+///
+/// atune never touches learner state: the mode travels to the objective
+/// through [`TrialCtx::restart`](crate::objective::TrialCtx::restart) (and, for a
+/// subprocess trial, the `ATUNE_RESTART_*` environment variables), and the
+/// objective applies it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartMode {
+    /// Re-initialize from scratch with the donor's (mutated) configuration and
+    /// no checkpoint.
+    Fresh,
+    /// Load the donor's checkpoint, then shrink its weights toward zero by
+    /// `shrink` and add noise of scale `noise` (Ash & Adams' shrink-and-perturb).
+    ShrinkPerturb {
+        /// The multiplicative factor applied to the inherited weights, in
+        /// `(0, 1]`.
+        shrink: f64,
+        /// The scale of the added noise; finite and non-negative.
+        noise: f64,
+    },
+}
+
+impl RestartMode {
+    /// A validated [`RestartMode::ShrinkPerturb`].
+    ///
+    /// # Errors
+    ///
+    /// As [`validate`](RestartMode::validate).
+    pub fn shrink_perturb(shrink: f64, noise: f64) -> Result<Self> {
+        let mode = Self::ShrinkPerturb { shrink, noise };
+        mode.validate()?;
+        Ok(mode)
+    }
+
+    /// Checks the mode's parameters.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Scheduler`] if `shrink` is not in `(0, 1]` or `noise` is not
+    /// finite and non-negative.
+    pub fn validate(&self) -> Result<()> {
+        match *self {
+            Self::Fresh => Ok(()),
+            Self::ShrinkPerturb { shrink, noise } => {
+                if !(shrink > 0.0 && shrink <= 1.0) {
+                    return Err(Error::Scheduler(format!(
+                        "a shrink-and-perturb restart needs shrink in (0, 1], got {shrink}"
+                    )));
+                }
+                if !(noise.is_finite() && noise >= 0.0) {
+                    return Err(Error::Scheduler(format!(
+                        "a shrink-and-perturb restart needs finite, non-negative noise, got \
+                         {noise}"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `true` for a mode whose child starts from the donor's checkpoint.
+    #[must_use]
+    pub const fn inherits_checkpoint(&self) -> bool {
+        matches!(self, Self::ShrinkPerturb { .. })
+    }
+
+    /// The mode's stable name: `"fresh"` or `"shrink_perturb"`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::ShrinkPerturb { .. } => "shrink_perturb",
+        }
     }
 }
 
@@ -477,10 +575,10 @@ pub trait Scheduler: Send + Sync {
 mod tests {
     use super::{
         AshaPruner, Command, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
-        NopScheduler, Patient, Pbt, PopulationReport, PopulationReportMode, Scheduler,
+        NopScheduler, Patient, Pbt, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
         WilcoxonPruner,
     };
-    use crate::error::Result;
+    use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId};
     use crate::space::Assignment;
     use crate::study::StudyView;
@@ -519,7 +617,7 @@ mod tests {
         assert!(matches!(
             scheduler
                 .on_population_report(&view, &[PopulationReport::new(meta, 1, vec![0.5, 0.25])]),
-            Err(crate::error::Error::Unsupported(_))
+            Err(Error::Unsupported(_))
         ));
         assert_eq!(
             scheduler
@@ -572,6 +670,41 @@ mod tests {
     }
 
     #[test]
+    fn restart_modes_validate_their_parameters() {
+        assert!(RestartMode::Fresh.validate().is_ok());
+        assert!(!RestartMode::Fresh.inherits_checkpoint());
+        let mode = RestartMode::shrink_perturb(1.0, 0.0).unwrap();
+        assert!(mode.inherits_checkpoint());
+        assert_eq!(mode.name(), "shrink_perturb");
+        assert_eq!(RestartMode::Fresh.name(), "fresh");
+        for (shrink, noise) in [
+            (0.0, 0.1),
+            (1.5, 0.1),
+            (-0.1, 0.1),
+            (f64::NAN, 0.1),
+            (0.5, -0.1),
+            (0.5, f64::INFINITY),
+            (0.5, f64::NAN),
+        ] {
+            assert!(
+                matches!(
+                    RestartMode::shrink_perturb(shrink, noise),
+                    Err(Error::Scheduler(_))
+                ),
+                "({shrink}, {noise}) must be rejected"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&RestartMode::Fresh).unwrap(),
+            "\"fresh\""
+        );
+        assert_eq!(
+            serde_json::to_string(&mode).unwrap(),
+            r#"{"shrink_perturb":{"shrink":1.0,"noise":0.0}}"#
+        );
+    }
+
+    #[test]
     fn decisions_classify_correctly_and_round_trip() {
         assert!(!Decision::Continue.stops_the_trial());
         assert!(Decision::Prune.stops_the_trial());
@@ -583,7 +716,23 @@ mod tests {
         };
         assert!(!fork.stops_the_trial(), "a fork does not stop the parent");
 
-        for decision in [Decision::Continue, Decision::Prune, Decision::Pause, fork] {
+        let restart = Decision::Restart {
+            parent: TrialId::new(3),
+            mutation: Assignment::new(),
+            mode: RestartMode::shrink_perturb(0.4, 0.01).unwrap(),
+        };
+        assert!(
+            !restart.stops_the_trial(),
+            "a restart does not stop the parent"
+        );
+
+        for decision in [
+            Decision::Continue,
+            Decision::Prune,
+            Decision::Pause,
+            fork,
+            restart,
+        ] {
             let json = serde_json::to_string(&decision).unwrap();
             assert_eq!(serde_json::from_str::<Decision>(&json).unwrap(), decision);
         }

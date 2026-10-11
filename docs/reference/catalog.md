@@ -33,7 +33,7 @@ hand-written and is never touched.
 
 ## Samplers
 
-Every type that implements `Sampler`, from `atune::sampler`. Pass one to `StudyBuilder::sampler`; the default is `Random`. There are 9 today, and each row's description is that type's own rustdoc summary.
+Every type that implements `Sampler`, from `atune::sampler`. Pass one to `StudyBuilder::sampler`; the default is `Random`. There are 10 today, and each row's description is that type's own rustdoc summary.
 
 | Type | Path | Feature | What it does |
 |---|---|---|---|
@@ -43,7 +43,8 @@ Every type that implements `Sampler`, from `atune::sampler`. Pass one to `StudyB
 | `GpEi` | `atune::sampler::GpEi` | `gp` | The Gaussian-process sampler with the numerically-stable logEI acquisition. |
 | `Grid` | `atune::sampler::Grid` | always | Walks every point of a finite space, once each, in a fixed order. |
 | `Nsga2` | `atune::sampler::Nsga2` | always | The elitist non-dominated sorting genetic algorithm (NSGA-II) as a `Sampler`. |
-| `Qmc` | `atune::sampler::Qmc` | always | A quasi-random Sobol sampler. |
+| `Nsga3` | `atune::sampler::Nsga3` | always | The reference-point-based many-objective genetic algorithm (NSGA-III) as a `Sampler`. |
+| `Qmc` | `atune::sampler::Qmc` | always | A quasi-random Sobol or Halton sampler. |
 | `Random` | `atune::sampler::Random` | always | Samples every parameter independently and uniformly over its support. |
 | `Tpe` | `atune::sampler::Tpe` | always | A Tree-structured Parzen Estimator sampler. |
 

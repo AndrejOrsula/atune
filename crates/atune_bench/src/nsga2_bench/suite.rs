@@ -1,0 +1,1110 @@
+//! The extended ZDT/DTLZ suite: ZDT3, ZDT4, ZDT6 and DTLZ1, DTLZ3–DTLZ7.
+//!
+//! Each problem is a [`MoProblem`] like the four oracle fixtures — a boxed
+//! continuous domain, an analytic true front, a fixed hypervolume reference —
+//! so [`run`](super::run) and every [`MoReport`](super::MoReport) metric work on
+//! it unchanged. What this module adds is the per-problem knowledge:
+//!
+//! | Problem | Objectives | True front | What it adds |
+//! |---|---|---|---|
+//! | [`MoProblem::zdt3`] | 2 | five **disconnected** arcs of `f₂ = 1 − √f₁ − f₁·sin(10πf₁)` | a front with gaps: a diversity mechanism must keep every arc alive |
+//! | [`MoProblem::zdt4`] | 2 | convex, `f₂ = 1 − √f₁` | `21ⁿ⁻¹` local fronts (`21⁹` at `n = 10`; a Rastrigin `g`): the multimodality test |
+//! | [`MoProblem::zdt6`] | 2 | concave, `f₂ = 1 − f₁²`, `f₁ ≥ 0.2808` | a biased, non-uniform mapping from the decision space to the front |
+//! | [`MoProblem::dtlz1`] | 3 | the simplex `Σ fᵢ = ½` | a linear front behind `11ᵏ − 1` local fronts |
+//! | [`MoProblem::dtlz3`] | 3 | the unit sphere octant | DTLZ2's front behind DTLZ1's multimodal `g` |
+//! | [`MoProblem::dtlz4`] | 3 | the unit sphere octant | `xᵢ¹⁰⁰` crowds the decision space onto the front's edges: a density bias |
+//! | [`MoProblem::dtlz5`] | 3 | a **degenerate** quarter circle on the sphere | a one-dimensional front embedded in three objectives |
+//! | [`MoProblem::dtlz6`] | 3 | the same quarter circle | DTLZ5 with the hard `g = Σ xᵢ^0.1` |
+//! | [`MoProblem::dtlz7`] | 3 | four **disconnected** patches | a disconnected surface front |
+//!
+//! The formulae are in-house from the original papers: E. Zitzler,
+//! K. Deb and L. Thiele, "Comparison of Multiobjective Evolutionary
+//! Algorithms: Empirical Results", *Evolutionary Computation* 8(2), 2000 (ZDT);
+//! and K. Deb, L. Thiele, M. Laumanns and E. Zitzler, "Scalable Test Problems
+//! for Evolutionary Multiobjective Optimization", in *Evolutionary
+//! Multiobjective Optimization*, Springer, 2005 (DTLZ). Every DTLZ problem is
+//! built with `m = 3` objectives, matching [`MoProblem::dtlz2`].
+//!
+//! The front constants (the ZDT3 and DTLZ7 segment ends, ZDT6's smallest
+//! `f₁`) are numerical roots, not closed forms; the tests re-derive each one by
+//! scanning the front's defining function, so a typo cannot survive.
+
+use super::{FrontSurface, Kind, MoProblem, TrueFront, euclid, fraction, octant_lattice};
+use atune_core::{Error, Result};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+/// The `f₁` intervals of ZDT3's true front: where `1 − √f₁ − f₁·sin(10πf₁)`
+/// reaches a new running minimum. Each interval ends at a local minimum of that
+/// function and starts where it falls back to the previous interval's minimum.
+const ZDT3_SEGMENTS: [(f64, f64); 5] = [
+    (0.0, 0.083_001_536_6),
+    (0.182_228_728_0, 0.257_762_363_7),
+    (0.409_313_674_8, 0.453_882_104_6),
+    (0.618_396_794_4, 0.652_511_703_2),
+    (0.823_331_798_3, 0.851_832_865_8),
+];
+
+/// ZDT6's smallest attainable `f₁ = 1 − exp(−4x₀)·sin⁶(6πx₀)`, at
+/// `x₀ ≈ 0.0815`: the left end of its true front.
+const ZDT6_F1_MIN: f64 = 0.280_775_318_8;
+
+/// The per-objective intervals of DTLZ7's true front: where
+/// `q(f) = f·(1 + sin(3πf))` reaches a new running maximum. The front is the
+/// product of these intervals in `(f₁, f₂)`, because `f₃ = 6 − q(f₁) − q(f₂)` on
+/// it is separable.
+const DTLZ7_SEGMENTS: [(f64, f64); 2] =
+    [(0.0, 0.251_411_836_9), (0.631_626_530_7, 0.859_400_857_1)];
+
+/// DTLZ4's meta-variable exponent `α`, the papers' value.
+const DTLZ4_ALPHA: f64 = 100.0;
+
+/// The side of the `(u, v)` lattice a surface front is sampled on — `64²`
+/// samples, the density [`octant_lattice`] uses for DTLZ2.
+const SURFACE_STEPS: usize = 64;
+
+/// The side of the `(u, v)` lattice a surface front's IGD target set is taken
+/// on: `12² = 144`, about [`REFERENCE_SET_SIZE`](super::REFERENCE_SET_SIZE).
+const SURFACE_REFERENCE_STEPS: usize = 12;
+
+/// The divisions of the simplex lattice DTLZ1's front is sampled on:
+/// `(63 + 1)(63 + 2)/2 = 2080` points.
+const SIMPLEX_DIVISIONS: usize = 63;
+
+/// The simplex lattice divisions for DTLZ1's IGD target set:
+/// `(15 + 1)(15 + 2)/2 = 136` points, about [`REFERENCE_SET_SIZE`](super::REFERENCE_SET_SIZE).
+const SIMPLEX_REFERENCE_DIVISIONS: usize = 15;
+
+/// How many damped Gauss–Newton steps refine the nearest surface point.
+///
+/// Near the front the residual is small and Gauss–Newton converges
+/// quadratically, so a handful of steps reach rounding level; the cap only
+/// bounds the work on a far-off point, where every accepted step still
+/// shrinks the distance.
+const SURFACE_REFINEMENTS: usize = 40;
+
+/// How many times a rejected Gauss–Newton step is halved before the
+/// refinement stops: `2⁻³⁰` is below the parametrization's resolution.
+const STEP_HALVINGS: usize = 30;
+
+/// The finite-difference width for the surface Jacobian, in parameter units.
+const JACOBIAN_STEP: f64 = 1e-7;
+
+/// Which extended problem a [`MoProblem`] evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SuiteKind {
+    /// ZDT3: ZDT1's `g`, `f₂ = g·(1 − √(f₁/g) − (f₁/g)·sin(10πf₁))`.
+    Zdt3,
+    /// ZDT4: `f₂ = g·(1 − √(f₁/g))` with a Rastrigin `g`.
+    Zdt4,
+    /// ZDT6: a biased `f₁`, `g = 1 + 9·mean(x₁..)^¼`, `f₂ = g·(1 − (f₁/g)²)`.
+    Zdt6,
+    /// DTLZ1: a linear front, a multimodal `g`.
+    Dtlz1,
+    /// DTLZ3: DTLZ2's spherical front, DTLZ1's multimodal `g`.
+    Dtlz3,
+    /// DTLZ4: DTLZ2 with `xᵢ ↦ xᵢ^α` on the position variables.
+    Dtlz4,
+    /// DTLZ5: a degenerate (curve) front on the sphere.
+    Dtlz5,
+    /// DTLZ6: DTLZ5 with `g = Σ xᵢ^0.1`.
+    Dtlz6,
+    /// DTLZ7: a disconnected surface front.
+    Dtlz7,
+}
+
+impl SuiteKind {
+    /// The objective vector at decision vector `x`.
+    ///
+    /// Short vectors read missing coordinates as `NaN`, so a malformed point
+    /// evaluates to `NaN` objectives rather than panicking.
+    pub(super) fn evaluate(self, x: &[f64]) -> Vec<f64> {
+        let at = |index: usize| x.get(index).copied().unwrap_or(f64::NAN);
+        let tail = |from: usize| x.get(from..).unwrap_or(&[]);
+        match self {
+            Self::Zdt3 => {
+                let f1 = at(0);
+                let g = super::zdt_g(x);
+                let ratio = f1 / g;
+                let h = ratio.mul_add(-(10.0 * PI * f1).sin(), 1.0 - ratio.sqrt());
+                vec![f1, g * h]
+            }
+            Self::Zdt4 => {
+                let f1 = at(0);
+                let rest = tail(1);
+                if rest.is_empty() {
+                    return vec![f1, f64::NAN];
+                }
+                let g = 1.0
+                    + rest
+                        .iter()
+                        .map(|v| v.mul_add(*v, 10.0 - 10.0 * (4.0 * PI * v).cos()))
+                        .sum::<f64>();
+                vec![f1, g * (1.0 - (f1 / g).sqrt())]
+            }
+            Self::Zdt6 => {
+                let x0 = at(0);
+                let rest = tail(1);
+                if rest.is_empty() {
+                    return vec![f64::NAN, f64::NAN];
+                }
+                let f1 = 1.0 - (-4.0 * x0).exp() * (6.0 * PI * x0).sin().powi(6);
+                let mean = rest.iter().sum::<f64>() / super::count(rest.len());
+                let g = 9.0f64.mul_add(mean.powf(0.25), 1.0);
+                let ratio = f1 / g;
+                vec![f1, g * ratio.mul_add(-ratio, 1.0)]
+            }
+            Self::Dtlz1 => {
+                let (x0, x1) = (at(0), at(1));
+                let half = 0.5 * (1.0 + multimodal_g(tail(2)));
+                vec![half * x0 * x1, half * x0 * (1.0 - x1), half * (1.0 - x0)]
+            }
+            Self::Dtlz3 => sphere(
+                at(0) * FRAC_PI_2,
+                at(1) * FRAC_PI_2,
+                1.0 + multimodal_g(tail(2)),
+            ),
+            Self::Dtlz4 => sphere(
+                at(0).powf(DTLZ4_ALPHA) * FRAC_PI_2,
+                at(1).powf(DTLZ4_ALPHA) * FRAC_PI_2,
+                1.0 + squared_g(tail(2)),
+            ),
+            Self::Dtlz5 | Self::Dtlz6 => {
+                let g = if self == Self::Dtlz5 {
+                    squared_g(tail(2))
+                } else {
+                    tail(2).iter().map(|v| v.powf(0.1)).sum()
+                };
+                // θ₁ = π/(4(1 + g))·(1 + 2g·x₁): exactly π/4 on the front (g = 0).
+                let theta1 = FRAC_PI_4 / (1.0 + g) * (2.0 * g).mul_add(at(1), 1.0);
+                sphere(at(0) * FRAC_PI_2, theta1, 1.0 + g)
+            }
+            Self::Dtlz7 => {
+                let (f1, f2) = (at(0), at(1));
+                let rest = tail(2);
+                if rest.is_empty() {
+                    return vec![f1, f2, f64::NAN];
+                }
+                let g = 9.0f64.mul_add(rest.iter().sum::<f64>() / super::count(rest.len()), 1.0);
+                let h = 3.0 - (dtlz7_q(f1) + dtlz7_q(f2)) / (1.0 + g);
+                vec![f1, f2, (1.0 + g) * h]
+            }
+        }
+    }
+
+    /// The distance to the true front where it is closed-form: DTLZ1's simplex
+    /// (a Euclidean projection) and the DTLZ3/DTLZ4 sphere (`|‖f‖ − 1|`).
+    /// `None` for the fronts measured by scanning.
+    ///
+    /// `values` is already checked finite and of the right arity.
+    pub(super) fn closed_form_distance(self, values: &[f64]) -> Option<f64> {
+        match self {
+            Self::Dtlz1 => Some(euclid(values, &project_onto_simplex(values, 0.5))),
+            Self::Dtlz3 | Self::Dtlz4 => {
+                let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt();
+                Some((norm - 1.0).abs())
+            }
+            Self::Zdt3 | Self::Zdt4 | Self::Zdt6 | Self::Dtlz5 | Self::Dtlz6 | Self::Dtlz7 => None,
+        }
+    }
+
+    /// A generous hypervolume reference: each objective's **analytic upper
+    /// bound** over the box (ZDT's `f₁` and DTLZ7's position objectives get the
+    /// conventional `1.1`), so every evaluated point encloses volume.
+    ///
+    /// The bounds come straight from the formulae: ZDT4's `g ≤ 1 + 45(n − 1)`,
+    /// DTLZ1/DTLZ3's `g ≤ 225k` (each term `(x − ½)² − cos(…) ≤ 1.25`),
+    /// DTLZ4/DTLZ5's `g ≤ k/4`, DTLZ6's `g ≤ k`, DTLZ7's `(1 + g)·h ≤ 11·3`.
+    pub(super) fn wide_reference(self, dim: usize) -> Vec<f64> {
+        let k = super::exact_count(dim.saturating_sub(2));
+        let tail = super::exact_count(dim.saturating_sub(1));
+        match self {
+            Self::Zdt3 => vec![1.1, 11.0],
+            Self::Zdt4 => vec![1.1, 45.0f64.mul_add(tail, 1.0)],
+            Self::Zdt6 => vec![1.1, 10.0],
+            Self::Dtlz1 => vec![0.5 * 225.0f64.mul_add(k, 1.0); 3],
+            Self::Dtlz3 => vec![225.0f64.mul_add(k, 1.0); 3],
+            Self::Dtlz4 | Self::Dtlz5 => vec![0.25f64.mul_add(k, 1.0); 3],
+            Self::Dtlz6 => vec![1.0 + k; 3],
+            Self::Dtlz7 => vec![1.1, 1.1, 33.0],
+        }
+    }
+}
+
+/// DTLZ1/DTLZ3's multimodal distance function,
+/// `g = 100·(k + Σ ((xᵢ − ½)² − cos(20π(xᵢ − ½))))`: zero exactly at `xᵢ = ½`.
+fn multimodal_g(distance: &[f64]) -> f64 {
+    let sum: f64 = distance
+        .iter()
+        .map(|v| {
+            let centred = v - 0.5;
+            centred.mul_add(centred, -(20.0 * PI * centred).cos())
+        })
+        .sum();
+    100.0 * (super::exact_count(distance.len()) + sum)
+}
+
+/// DTLZ2/DTLZ4/DTLZ5's distance function, `g = Σ (xᵢ − ½)²`.
+fn squared_g(distance: &[f64]) -> f64 {
+    distance.iter().map(|v| (v - 0.5) * (v - 0.5)).sum()
+}
+
+/// The three-objective spherical map at angles `(θ₀, θ₁)` and radius `r`:
+/// `(r·cos θ₀·cos θ₁, r·cos θ₀·sin θ₁, r·sin θ₀)`.
+fn sphere(theta0: f64, theta1: f64, radius: f64) -> Vec<f64> {
+    vec![
+        radius * theta0.cos() * theta1.cos(),
+        radius * theta0.cos() * theta1.sin(),
+        radius * theta0.sin(),
+    ]
+}
+
+/// DTLZ7's per-objective term `q(f) = f·(1 + sin(3πf))`.
+fn dtlz7_q(f: f64) -> f64 {
+    f * (1.0 + (3.0 * PI * f).sin())
+}
+
+/// Maps `u ∈ [0, 1]` onto a union of disjoint intervals in proportion to their
+/// lengths — the parametrization of a disconnected front.
+fn onto_segments(u: f64, segments: &[(f64, f64)]) -> f64 {
+    let total: f64 = segments.iter().map(|(low, high)| high - low).sum();
+    let mut along = u.clamp(0.0, 1.0) * total;
+    for (low, high) in segments {
+        let length = high - low;
+        if along <= length {
+            return low + along;
+        }
+        along -= length;
+    }
+    segments.last().map_or(f64::NAN, |(_, high)| *high)
+}
+
+/// The Euclidean projection of `values` onto the simplex
+/// `{y ≥ 0, Σ yᵢ = total}` — the sort-and-threshold algorithm of W. Wang and
+/// M. Á. Carreira-Perpiñán, "Projection onto the probability simplex: An
+/// efficient algorithm with a simple proof, and an application",
+/// arXiv:1309.1541, 2013.
+fn project_onto_simplex(values: &[f64], total: f64) -> Vec<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let mut running = 0.0;
+    let mut threshold = 0.0;
+    for (index, value) in sorted.iter().enumerate() {
+        running += value;
+        let candidate = (running - total) / super::count(index + 1);
+        if value - candidate > 0.0 {
+            threshold = candidate;
+        }
+    }
+    values.iter().map(|v| (v - threshold).max(0.0)).collect()
+}
+
+/// A surface front sampled on a row-major `steps × steps` `(u, v)` lattice.
+fn surface_lattice(surface: FrontSurface, steps: usize) -> Vec<Vec<f64>> {
+    let last = steps.saturating_sub(1);
+    let mut points = Vec::with_capacity(steps * steps);
+    for i in 0..steps {
+        for j in 0..steps {
+            points.push(surface(fraction(i, last), fraction(j, last)));
+        }
+    }
+    points
+}
+
+/// The three-objective simplex `{f ≥ 0, Σ fᵢ = ½}` on an even lattice with
+/// `divisions` steps per edge (the Das–Dennis construction): every point is
+/// `(i, j, divisions − i − j)/(2·divisions)`.
+fn simplex_lattice(divisions: usize) -> Vec<Vec<f64>> {
+    let mut points = Vec::with_capacity((divisions + 1) * (divisions + 2) / 2);
+    for i in 0..=divisions {
+        for j in 0..=divisions - i {
+            points.push(vec![
+                0.5 * fraction(i, divisions),
+                0.5 * fraction(j, divisions),
+                0.5 * fraction(divisions - i - j, divisions),
+            ]);
+        }
+    }
+    points
+}
+
+/// Refines a scanned nearest point on a surface front by damped Gauss–Newton
+/// on the surface's own `(u, v)` parametrization, starting from lattice node
+/// `nearest` (whose distance is `best`) of the row-major `steps × steps`
+/// lattice. Returns the smallest distance found, never more than `best`.
+///
+/// Gauss–Newton rather than a coordinate or pattern search because a surface
+/// front like DTLZ7's is steep in one objective, so the distance has a narrow
+/// diagonal valley in `(u, v)` that axis-aligned moves cross only by
+/// zig-zagging. The Jacobian is a central difference (one-sided at the box
+/// edge); a step that does not reduce the distance is halved, and the
+/// iterate is clamped to `[0, 1]²`.
+pub(super) fn refine_on_surface(
+    values: &[f64],
+    surface: FrontSurface,
+    steps: usize,
+    nearest: usize,
+    mut best: f64,
+) -> f64 {
+    let side = steps.max(1);
+    let last = side - 1;
+    let (mut u, mut v) = (
+        fraction(nearest / side, last),
+        fraction(nearest % side, last),
+    );
+    for _ in 0..SURFACE_REFINEMENTS {
+        let residual: Vec<f64> = surface(u, v)
+            .iter()
+            .zip(values)
+            .map(|(on, target)| on - target)
+            .collect();
+        let d_u = partial(|t| surface(t, v), u);
+        let d_v = partial(|t| surface(u, t), v);
+        let (uu, uv, vv) = (dot(&d_u, &d_u), dot(&d_u, &d_v), dot(&d_v, &d_v));
+        let (g_u, g_v) = (dot(&d_u, &residual), dot(&d_v, &residual));
+        let det = uu.mul_add(vv, -uv * uv);
+        if !(det.is_finite() && det > f64::EPSILON * uu.max(vv) * uu.max(vv)) {
+            break;
+        }
+        let step_u = -vv.mul_add(g_u, -uv * g_v) / det;
+        let step_v = -uu.mul_add(g_v, -uv * g_u) / det;
+        let mut scale = 1.0_f64;
+        let mut accepted = false;
+        for _ in 0..STEP_HALVINGS {
+            let (cu, cv) = (
+                scale.mul_add(step_u, u).clamp(0.0, 1.0),
+                scale.mul_add(step_v, v).clamp(0.0, 1.0),
+            );
+            let distance = euclid(values, &surface(cu, cv));
+            if distance < best {
+                best = distance;
+                (u, v) = (cu, cv);
+                accepted = true;
+                break;
+            }
+            scale *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    best
+}
+
+/// The derivative of a vector function of one parameter at `t ∈ [0, 1]`: a
+/// central difference, or a one-sided one where the stencil would leave the
+/// interval.
+fn partial(along: impl Fn(f64) -> Vec<f64>, t: f64) -> Vec<f64> {
+    let low = (t - JACOBIAN_STEP).max(0.0);
+    let high = (t + JACOBIAN_STEP).min(1.0);
+    let width = high - low;
+    along(high)
+        .iter()
+        .zip(along(low))
+        .map(|(up, down)| (up - down) / width)
+        .collect()
+}
+
+/// The dot product of two equal-length vectors.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// The nadir of a sampled front plus 10 % of its span in each objective — the
+/// literature's reference convention, which reproduces the fixtures'
+/// hand-written `1.1` wherever the front spans `[0, 1]`.
+fn padded_nadir(samples: &[Vec<f64>], n_objectives: usize) -> Vec<f64> {
+    (0..n_objectives)
+        .map(|objective| {
+            let (low, high) = samples
+                .iter()
+                .filter_map(|point| point.get(objective))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
+                    (low.min(*v), high.max(*v))
+                });
+            0.1f64.mul_add(high - low, high)
+        })
+        .collect()
+}
+
+/// The `InvalidSpace` error for a dimension below a problem's minimum.
+fn too_few_dimensions(problem: &str, dim: usize, minimum: usize) -> Error {
+    Error::InvalidSpace(format!(
+        "{problem} needs at least {minimum} decision variables, got {dim}"
+    ))
+}
+
+impl MoProblem {
+    /// Builds an extended-suite problem: checks `dim`, and derives the
+    /// hypervolume reference from the front.
+    fn suite_build(
+        which: SuiteKind,
+        label: &str,
+        ranges: &[(f64, f64)],
+        minimum_dim: usize,
+        n_objectives: usize,
+        front: TrueFront,
+    ) -> Result<Self> {
+        if ranges.len() < minimum_dim {
+            return Err(too_few_dimensions(label, ranges.len(), minimum_dim));
+        }
+        let reference = padded_nadir(&front.samples, n_objectives);
+        Self::build(
+            Kind::Suite(which),
+            &format!("{label}-{}d", ranges.len()),
+            ranges,
+            n_objectives,
+            front,
+            reference,
+        )
+    }
+
+    /// The front of a surface parametrization, sampled at both densities.
+    fn surface_front(surface: FrontSurface) -> TrueFront {
+        TrueFront {
+            samples: surface_lattice(surface, SURFACE_STEPS),
+            curve: None,
+            surface: Some((surface, SURFACE_STEPS)),
+            reference_set: surface_lattice(surface, SURFACE_REFERENCE_STEPS),
+        }
+    }
+
+    /// The spherical octant front DTLZ3 and DTLZ4 share with
+    /// [`dtlz2`](MoProblem::dtlz2); the distance to it is closed-form.
+    fn octant_front() -> TrueFront {
+        TrueFront {
+            samples: octant_lattice(SURFACE_STEPS),
+            curve: None,
+            surface: None,
+            reference_set: octant_lattice(SURFACE_REFERENCE_STEPS),
+        }
+    }
+
+    /// The decision-variable bounds, in declaration order (`x0`, `x1`, …).
+    #[must_use]
+    pub fn bounds(&self) -> Vec<(f64, f64)> {
+        self.vars.iter().map(|var| (var.low, var.high)).collect()
+    }
+
+    /// The whole continuous ZDT/DTLZ family at the canonical dimensions of the
+    /// original papers: ZDT1–ZDT3 at `n = 30`, ZDT4 and ZDT6 at `n = 10`, and,
+    /// with `m = 3` objectives (`n = m + k − 1`), DTLZ1 at `k = 5`, DTLZ2–DTLZ6
+    /// at `k = 10` and DTLZ7 at `k = 20`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if a schema is malformed — never, for these fixed
+    /// dimensions.
+    pub fn suite() -> Result<Vec<Self>> {
+        Ok(vec![
+            Self::zdt1(30)?,
+            Self::zdt2(30)?,
+            Self::zdt3(30)?,
+            Self::zdt4(10)?,
+            Self::zdt6(10)?,
+            Self::dtlz1(7)?,
+            Self::dtlz2(12)?,
+            Self::dtlz3(12)?,
+            Self::dtlz4(12)?,
+            Self::dtlz5(12)?,
+            Self::dtlz6(12)?,
+            Self::dtlz7(22)?,
+        ])
+    }
+
+    /// **ZDT3** in `dim` dimensions over `[0, 1]^dim` (Zitzler, Deb and Thiele
+    /// 2000).
+    ///
+    /// `f₁ = x₀`, ZDT1's `g = 1 + 9·mean(x₁..)`, and
+    /// `f₂ = g·(1 − √(f₁/g) − (f₁/g)·sin(10πf₁))`. On the Pareto set (`g = 1`)
+    /// the curve `f₂ = 1 − √f₁ − f₁·sin(10πf₁)` oscillates, and only the five
+    /// arcs where it reaches a new minimum are non-dominated: the front is
+    /// **disconnected**, `f₁ ∈ [0, 0.0830] ∪ [0.1822, 0.2578] ∪ [0.4093, 0.4539]
+    /// ∪ [0.6184, 0.6525] ∪ [0.8233, 0.8518]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 2`.
+    pub fn zdt3(dim: usize) -> Result<Self> {
+        /// The five arcs, parametrized in proportion to their `f₁` lengths.
+        fn curve(u: f64) -> Vec<f64> {
+            let f1 = onto_segments(u, &ZDT3_SEGMENTS);
+            vec![f1, f1.mul_add(-(10.0 * PI * f1).sin(), 1.0 - f1.sqrt())]
+        }
+        Self::suite_build(
+            SuiteKind::Zdt3,
+            "zdt3",
+            &vec![(0.0, 1.0); dim],
+            2,
+            2,
+            TrueFront::parametric(curve),
+        )
+    }
+
+    /// **ZDT4** in `dim` dimensions (Zitzler, Deb and Thiele 2000): `x₀ ∈ [0, 1]`,
+    /// `x₁.. ∈ [−5, 5]`.
+    ///
+    /// `f₁ = x₀`, `g = 1 + 10(n − 1) + Σ_{i≥1} (xᵢ² − 10·cos(4πxᵢ))`,
+    /// `f₂ = g·(1 − √(f₁/g))`. The Rastrigin `g` puts `21^(n−1)` local fronts in
+    /// front of the global one; that global front (`x₁.. = 0`, `g = 1`) is
+    /// ZDT1's `f₂ = 1 − √f₁`, `f₁ ∈ [0, 1]`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 2`.
+    pub fn zdt4(dim: usize) -> Result<Self> {
+        /// The convex front `f₂ = 1 − √f₁`.
+        fn curve(u: f64) -> Vec<f64> {
+            vec![u, 1.0 - u.sqrt()]
+        }
+        let mut ranges = vec![(-5.0, 5.0); dim];
+        if let Some(first) = ranges.first_mut() {
+            *first = (0.0, 1.0);
+        }
+        Self::suite_build(
+            SuiteKind::Zdt4,
+            "zdt4",
+            &ranges,
+            2,
+            2,
+            TrueFront::parametric(curve),
+        )
+    }
+
+    /// **ZDT6** in `dim` dimensions over `[0, 1]^dim` (Zitzler, Deb and Thiele
+    /// 2000).
+    ///
+    /// `f₁ = 1 − exp(−4x₀)·sin⁶(6πx₀)`, `g = 1 + 9·(mean(x₁..))^¼`,
+    /// `f₂ = g·(1 − (f₁/g)²)`. The Pareto set is `x₁.. = 0`, and the front is
+    /// the concave `f₂ = 1 − f₁²` for `f₁ ∈ [0.2808, 1]` — reached through a
+    /// map that crowds solutions towards `f₁ = 1`, so uniform sampling of the
+    /// decision space is non-uniform on the front.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 2`.
+    pub fn zdt6(dim: usize) -> Result<Self> {
+        /// The concave front `f₂ = 1 − f₁²` over `f₁ ∈ [ZDT6_F1_MIN, 1]`.
+        fn curve(u: f64) -> Vec<f64> {
+            let f1 = (1.0 - ZDT6_F1_MIN).mul_add(u, ZDT6_F1_MIN);
+            vec![f1, f1.mul_add(-f1, 1.0)]
+        }
+        Self::suite_build(
+            SuiteKind::Zdt6,
+            "zdt6",
+            &vec![(0.0, 1.0); dim],
+            2,
+            2,
+            TrueFront::parametric(curve),
+        )
+    }
+
+    /// **DTLZ1** with three objectives in `dim` dimensions over `[0, 1]^dim`
+    /// (Deb, Thiele, Laumanns and Zitzler 2005), `k = dim − 2` distance
+    /// variables.
+    ///
+    /// `g = 100·(k + Σ_{i≥2} ((xᵢ − ½)² − cos(20π(xᵢ − ½))))` and
+    ///
+    /// ```text
+    /// f₁ = ½·x₀·x₁·(1 + g)
+    /// f₂ = ½·x₀·(1 − x₁)·(1 + g)
+    /// f₃ = ½·(1 − x₀)·(1 + g)
+    /// ```
+    ///
+    /// The front (`xᵢ = ½`, `g = 0`) is the linear simplex `Σ fᵢ = ½`,
+    /// `fᵢ ≥ 0`, behind `11ᵏ − 1` local fronts; the distance to it is the exact
+    /// Euclidean projection onto that simplex.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 3`.
+    pub fn dtlz1(dim: usize) -> Result<Self> {
+        Self::suite_build(
+            SuiteKind::Dtlz1,
+            "dtlz1",
+            &vec![(0.0, 1.0); dim],
+            3,
+            3,
+            TrueFront {
+                samples: simplex_lattice(SIMPLEX_DIVISIONS),
+                curve: None,
+                surface: None,
+                reference_set: simplex_lattice(SIMPLEX_REFERENCE_DIVISIONS),
+            },
+        )
+    }
+
+    /// **DTLZ3** with three objectives in `dim` dimensions over `[0, 1]^dim`
+    /// (Deb et al. 2005).
+    ///
+    /// [`dtlz2`](MoProblem::dtlz2)'s spherical map with DTLZ1's multimodal `g`:
+    /// the front is the unit sphere octant `Σ fᵢ² = 1` (`xᵢ = ½` for `i ≥ 2`),
+    /// behind `3ᵏ − 1` local fronts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 3`.
+    pub fn dtlz3(dim: usize) -> Result<Self> {
+        Self::suite_build(
+            SuiteKind::Dtlz3,
+            "dtlz3",
+            &vec![(0.0, 1.0); dim],
+            3,
+            3,
+            Self::octant_front(),
+        )
+    }
+
+    /// **DTLZ4** with three objectives in `dim` dimensions over `[0, 1]^dim`
+    /// (Deb et al. 2005).
+    ///
+    /// [`dtlz2`](MoProblem::dtlz2) with the position variables raised to
+    /// `α = 100` before the spherical map (`θᵢ = xᵢ^α·π/2`). The front is still
+    /// the unit sphere octant, but uniform decision vectors crowd onto its
+    /// `θ = 0` edges: a test of whether a searcher keeps diversity against a
+    /// density bias.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 3`.
+    pub fn dtlz4(dim: usize) -> Result<Self> {
+        Self::suite_build(
+            SuiteKind::Dtlz4,
+            "dtlz4",
+            &vec![(0.0, 1.0); dim],
+            3,
+            3,
+            Self::octant_front(),
+        )
+    }
+
+    /// **DTLZ5** with three objectives in `dim` dimensions over `[0, 1]^dim`
+    /// (Deb et al. 2005).
+    ///
+    /// DTLZ2's `g` and spherical map, with the second angle
+    /// `θ₁ = π/(4(1 + g))·(1 + 2g·x₁)`. On the front (`g = 0`) `θ₁ = π/4`, so
+    /// the front is the **degenerate** quarter circle
+    /// `(cos θ₀/√2, cos θ₀/√2, sin θ₀)`, `θ₀ ∈ [0, π/2]` — a curve, not a
+    /// surface, inside the unit sphere octant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 3`.
+    pub fn dtlz5(dim: usize) -> Result<Self> {
+        Self::suite_build(
+            SuiteKind::Dtlz5,
+            "dtlz5",
+            &vec![(0.0, 1.0); dim],
+            3,
+            3,
+            TrueFront::parametric(degenerate_arc),
+        )
+    }
+
+    /// **DTLZ6** with three objectives in `dim` dimensions over `[0, 1]^dim`
+    /// (Deb et al. 2005).
+    ///
+    /// [`dtlz5`](MoProblem::dtlz5) with `g = Σ_{i≥2} xᵢ^0.1`, whose steep
+    /// approach to `xᵢ = 0` makes the same degenerate front much harder to
+    /// reach.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 3`.
+    pub fn dtlz6(dim: usize) -> Result<Self> {
+        Self::suite_build(
+            SuiteKind::Dtlz6,
+            "dtlz6",
+            &vec![(0.0, 1.0); dim],
+            3,
+            3,
+            TrueFront::parametric(degenerate_arc),
+        )
+    }
+
+    /// **DTLZ7** with three objectives in `dim` dimensions over `[0, 1]^dim`
+    /// (Deb et al. 2005), `k = dim − 2` distance variables.
+    ///
+    /// `f₁ = x₀`, `f₂ = x₁`, `g = 1 + 9·mean(x₂..)`,
+    /// `h = 3 − Σ_{j<2} fⱼ/(1 + g)·(1 + sin(3πfⱼ))` and `f₃ = (1 + g)·h`. On
+    /// the Pareto set (`x₂.. = 0`, `g = 1`) `f₃ = 6 − Σ fⱼ·(1 + sin(3πfⱼ))`,
+    /// non-dominated only where each `fⱼ ∈ [0, 0.2514] ∪ [0.6316, 0.8594]`: four
+    /// **disconnected** patches. The distance to them is a lattice scan refined
+    /// by pattern search on the patches' parametrization.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] for `dim < 3`.
+    pub fn dtlz7(dim: usize) -> Result<Self> {
+        /// The four patches, each axis parametrized across both intervals.
+        fn surface(u: f64, v: f64) -> Vec<f64> {
+            let (f1, f2) = (
+                onto_segments(u, &DTLZ7_SEGMENTS),
+                onto_segments(v, &DTLZ7_SEGMENTS),
+            );
+            vec![f1, f2, 6.0 - dtlz7_q(f1) - dtlz7_q(f2)]
+        }
+        Self::suite_build(
+            SuiteKind::Dtlz7,
+            "dtlz7",
+            &vec![(0.0, 1.0); dim],
+            3,
+            3,
+            Self::surface_front(surface),
+        )
+    }
+}
+
+/// DTLZ5/DTLZ6's degenerate front: the quarter circle at `θ₁ = π/4` on the unit
+/// sphere, `θ₀ = u·π/2`.
+fn degenerate_arc(u: f64) -> Vec<f64> {
+    sphere(u * FRAC_PI_2, FRAC_PI_4, 1.0)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::float_cmp,
+    reason = "tests may panic and compare exact constants"
+)]
+mod tests {
+    use super::{
+        DTLZ7_SEGMENTS, MoProblem, SuiteKind, ZDT3_SEGMENTS, ZDT6_F1_MIN, dtlz7_q,
+        project_onto_simplex,
+    };
+    use crate::nsga2_bench::{MoSearcher, run_with_population};
+    use atune_core::space::{Assignment, Distribution, ParamValue};
+    use std::f64::consts::PI;
+
+    /// The assignment at problem coordinates `coords`.
+    fn point(coords: &[f64]) -> Assignment {
+        let mut a = Assignment::new();
+        for (index, value) in coords.iter().enumerate() {
+            a.insert(format!("x{index}"), ParamValue::F64(*value));
+        }
+        a
+    }
+
+    /// `head` followed by `fill` up to `dim` coordinates.
+    fn padded(head: &[f64], fill: f64, dim: usize) -> Vec<f64> {
+        let mut coords = head.to_vec();
+        coords.resize(dim, fill);
+        coords
+    }
+
+    /// The `f` values (on an even grid of `steps + 1` points over `[0, 1]`)
+    /// where `better(value, record)` sets a new running record — the
+    /// non-dominated set of a one-dimensional front — as `(start, end)` runs.
+    fn record_runs(
+        steps: usize,
+        value: impl Fn(f64) -> f64,
+        better: impl Fn(f64, f64) -> bool,
+    ) -> Vec<(f64, f64)> {
+        let mut runs: Vec<(f64, f64)> = Vec::new();
+        let mut record = f64::NAN;
+        let mut open = false;
+        for index in 0..=steps {
+            let f = super::fraction(index, steps);
+            let v = value(f);
+            if record.is_nan() || better(v, record) {
+                record = v;
+                if open {
+                    if let Some(run) = runs.last_mut() {
+                        run.1 = f;
+                    }
+                } else {
+                    runs.push((f, f));
+                    open = true;
+                }
+            } else {
+                open = false;
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn the_front_constants_match_a_scan_of_their_defining_functions() {
+        // `fraction` is u16-based, so scan in 60000 steps (resolution 1.7e-5).
+        let steps = 60_000;
+        let tolerance = 3e-5;
+
+        let zdt3 = record_runs(
+            steps,
+            |f| f.mul_add(-(10.0 * PI * f).sin(), 1.0 - f.sqrt()),
+            |v, record| v < record,
+        );
+        assert_eq!(zdt3.len(), ZDT3_SEGMENTS.len(), "{zdt3:?}");
+        for ((low, high), (scan_low, scan_high)) in ZDT3_SEGMENTS.iter().zip(&zdt3) {
+            assert!((low - scan_low).abs() < tolerance, "{low} vs {scan_low}");
+            assert!(
+                (high - scan_high).abs() < tolerance,
+                "{high} vs {scan_high}"
+            );
+        }
+
+        let dtlz7 = record_runs(steps, dtlz7_q, |v, record| v > record);
+        assert_eq!(dtlz7.len(), DTLZ7_SEGMENTS.len(), "{dtlz7:?}");
+        for ((low, high), (scan_low, scan_high)) in DTLZ7_SEGMENTS.iter().zip(&dtlz7) {
+            assert!((low - scan_low).abs() < tolerance, "{low} vs {scan_low}");
+            assert!(
+                (high - scan_high).abs() < tolerance,
+                "{high} vs {scan_high}"
+            );
+        }
+
+        let zdt6_min = (0..=steps)
+            .map(|index| {
+                let x = super::fraction(index, steps);
+                1.0 - (-4.0 * x).exp() * (6.0 * PI * x).sin().powi(6)
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            zdt6_min >= ZDT6_F1_MIN - 1e-9 && zdt6_min - ZDT6_F1_MIN < 1e-6,
+            "{zdt6_min}"
+        );
+    }
+
+    #[test]
+    fn zdt_pareto_points_evaluate_to_the_analytic_front() {
+        let dim = 10;
+        // ZDT3: inside each arc, f₂ = 1 − √f₁ − f₁·sin(10πf₁) at distance 0.
+        let zdt3 = MoProblem::zdt3(dim).unwrap();
+        for (low, high) in ZDT3_SEGMENTS {
+            let f1 = 0.5 * (low + high);
+            let f = zdt3.eval(&point(&padded(&[f1], 0.0, dim)));
+            let analytic = 1.0 - f1.sqrt() - f1 * (10.0 * PI * f1).sin();
+            assert!(
+                (f[0] - f1).abs() < 1e-15 && (f[1] - analytic).abs() < 1e-12,
+                "{f:?}"
+            );
+            assert!(zdt3.distance_to_front(&f) < 1e-9, "{f:?}");
+        }
+        // A g = 1 point in a gap is dominated by an arc, so it is off the front.
+        let gap = zdt3.eval(&point(&padded(&[0.13], 0.0, dim)));
+        assert!(zdt3.distance_to_front(&gap) > 1e-2, "{gap:?}");
+
+        // ZDT4: the global front is ZDT1's; a local front (xᵢ = 1) is not.
+        let zdt4 = MoProblem::zdt4(dim).unwrap();
+        for f1 in [0.0, 0.25, 0.64, 1.0] {
+            let f = zdt4.eval(&point(&padded(&[f1], 0.0, dim)));
+            assert!((f[1] - (1.0 - f1.sqrt())).abs() < 1e-12, "{f:?}");
+            assert!(zdt4.distance_to_front(&f) < 1e-9);
+        }
+        let local = zdt4.eval(&point(&padded(&[0.25], 1.0, dim)));
+        assert!(zdt4.distance_to_front(&local) > 1.0, "{local:?}");
+
+        // ZDT6: f₂ = 1 − f₁², with f₁ never below the front's left end.
+        let zdt6 = MoProblem::zdt6(dim).unwrap();
+        for x0 in [0.0, 0.0815, 0.3, 0.5, 0.9] {
+            let f = zdt6.eval(&point(&padded(&[x0], 0.0, dim)));
+            assert!(f[0] >= ZDT6_F1_MIN - 1e-9, "{f:?}");
+            assert!((f[1] - (1.0 - f[0] * f[0])).abs() < 1e-12, "{f:?}");
+            assert!(zdt6.distance_to_front(&f) < 1e-9, "{f:?}");
+        }
+        let off = zdt6.eval(&point(&padded(&[0.5], 0.5, dim)));
+        assert!(zdt6.distance_to_front(&off) > 1.0, "{off:?}");
+    }
+
+    #[test]
+    fn dtlz_pareto_points_evaluate_to_the_analytic_front() {
+        let positions = [(0.0, 0.0), (0.2, 0.9), (0.5, 0.5), (0.73, 0.11), (1.0, 1.0)];
+
+        // DTLZ1: Σ f = ½ on the front, ½(1 + g) off it.
+        let dtlz1 = MoProblem::dtlz1(7).unwrap();
+        for (x0, x1) in positions {
+            let f = dtlz1.eval(&point(&padded(&[x0, x1], 0.5, 7)));
+            assert!((f.iter().sum::<f64>() - 0.5).abs() < 1e-12, "{f:?}");
+            assert!(dtlz1.distance_to_front(&f) < 1e-12, "{f:?}");
+        }
+        let off = dtlz1.eval(&point(&padded(&[0.3, 0.6], 0.0, 7)));
+        // xᵢ = 0: each term is ¼ − cos(10π) = −¾, so g = 100·5·¼ = 125.
+        assert!(
+            (off.iter().sum::<f64>() - 0.5 * 126.0).abs() < 1e-9,
+            "{off:?}"
+        );
+
+        // DTLZ3 and DTLZ4: Σ f² = 1 on the front.
+        for problem in [MoProblem::dtlz3(12).unwrap(), MoProblem::dtlz4(12).unwrap()] {
+            for (x0, x1) in positions {
+                let f = problem.eval(&point(&padded(&[x0, x1], 0.5, 12)));
+                let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
+                assert!((norm_sq - 1.0).abs() < 1e-12, "{}: {f:?}", problem.name());
+                assert!(problem.distance_to_front(&f) < 1e-12);
+            }
+        }
+        // DTLZ4's bias: x₀ = x₁ = ½ maps to (almost exactly) the f₁ corner.
+        let biased = MoProblem::dtlz4(12)
+            .unwrap()
+            .eval(&point(&padded(&[0.5, 0.5], 0.5, 12)));
+        assert!((biased[0] - 1.0).abs() < 1e-12, "{biased:?}");
+
+        // DTLZ5 and DTLZ6: the degenerate arc, f₁ = f₂ and Σ f² = 1.
+        for (problem, fill) in [
+            (MoProblem::dtlz5(12).unwrap(), 0.5),
+            (MoProblem::dtlz6(12).unwrap(), 0.0),
+        ] {
+            for (x0, x1) in positions {
+                let f = problem.eval(&point(&padded(&[x0, x1], fill, 12)));
+                let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
+                assert!((f[0] - f[1]).abs() < 1e-12, "{}: {f:?}", problem.name());
+                assert!((norm_sq - 1.0).abs() < 1e-12, "{}: {f:?}", problem.name());
+                assert!(
+                    problem.distance_to_front(&f) < 1e-9,
+                    "{}: {f:?}",
+                    problem.name()
+                );
+            }
+            // On the sphere but off the arc (only reachable with g > 0, so
+            // checked directly): distance is the angle gap, not zero.
+            let off_arc = super::sphere(0.3, 0.1, 1.0);
+            assert!(problem.distance_to_front(&off_arc) > 0.3);
+        }
+
+        // DTLZ7: f₃ = 6 − Σ fⱼ(1 + sin 3πfⱼ) on the front.
+        let dtlz7 = MoProblem::dtlz7(22).unwrap();
+        for (f1, f2) in [
+            (0.0, 0.0),
+            (0.1, 0.7),
+            (0.25, 0.85),
+            (0.64, 0.2),
+            (0.8, 0.8),
+        ] {
+            let f = dtlz7.eval(&point(&padded(&[f1, f2], 0.0, 22)));
+            assert!(
+                (f[2] - (6.0 - dtlz7_q(f1) - dtlz7_q(f2))).abs() < 1e-12,
+                "{f:?}"
+            );
+            assert!(
+                dtlz7.distance_to_front(&f) < 1e-6,
+                "{f:?}: {}",
+                dtlz7.distance_to_front(&f)
+            );
+        }
+        // A g = 1 point between the patches is dominated, so it is off the front.
+        let between = dtlz7.eval(&point(&padded(&[0.45, 0.1], 0.0, 22)));
+        assert!(dtlz7.distance_to_front(&between) > 1e-2, "{between:?}");
+    }
+
+    #[test]
+    fn the_simplex_projection_is_exact() {
+        // Inside the positive orthant: the plane projection, (1/6, 1/6, 1/6).
+        let projected = project_onto_simplex(&[0.5, 0.5, 0.5], 0.5);
+        assert!(projected.iter().all(|v| (v - 1.0 / 6.0).abs() < 1e-15));
+        // A point whose plane projection leaves the orthant clips to an edge.
+        assert_eq!(
+            project_onto_simplex(&[2.0, 0.0, 0.0], 0.5),
+            vec![0.5, 0.0, 0.0]
+        );
+        let dtlz1 = MoProblem::dtlz1(3).unwrap();
+        assert!((dtlz1.distance_to_front(&[0.5, 0.5, 0.5]) - 1.0 / 3.0_f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn every_suite_problem_has_its_declared_dimensions_bounds_and_front() {
+        let suite = MoProblem::suite().unwrap();
+        let expected = [
+            ("zdt1-30d", 30, 2),
+            ("zdt2-30d", 30, 2),
+            ("zdt3-30d", 30, 2),
+            ("zdt4-10d", 10, 2),
+            ("zdt6-10d", 10, 2),
+            ("dtlz1-7d", 7, 3),
+            ("dtlz2-12d", 12, 3),
+            ("dtlz3-12d", 12, 3),
+            ("dtlz4-12d", 12, 3),
+            ("dtlz5-12d", 12, 3),
+            ("dtlz6-12d", 12, 3),
+            ("dtlz7-22d", 22, 3),
+        ];
+        assert_eq!(suite.len(), expected.len());
+        for (problem, (name, dim, m)) in suite.iter().zip(expected) {
+            assert_eq!(problem.name(), name);
+            assert_eq!(problem.n_objectives(), m, "{name}");
+            assert_eq!(problem.reference().len(), m, "{name}");
+            assert_eq!(problem.wide_reference().len(), m, "{name}");
+            assert_eq!(problem.schema().len(), dim, "{name}");
+            let bounds = problem.bounds();
+            assert_eq!(bounds.len(), dim, "{name}");
+            for (index, (spec, (low, high))) in problem.schema().iter().zip(&bounds).enumerate() {
+                assert_eq!(spec.name(), format!("x{index}"));
+                let expected_bounds = if name.starts_with("zdt4") && index > 0 {
+                    (-5.0, 5.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                assert_eq!((*low, *high), expected_bounds, "{name} x{index}");
+                assert!(
+                    matches!(
+                        spec.distribution(),
+                        Distribution::Float { low: l, high: h, log: false, step: None }
+                            if *l == expected_bounds.0 && *h == expected_bounds.1
+                    ),
+                    "{name} x{index}"
+                );
+            }
+            // Every true-front point is on the front, inside both references,
+            // and — up to the root tolerance of the segment ends — no front
+            // point materially dominates another.
+            for target in problem.reference_set() {
+                assert!(
+                    problem.distance_to_front(target) < 1e-6,
+                    "{name}: {target:?} at {}",
+                    problem.distance_to_front(target)
+                );
+            }
+            for sample in problem.true_front() {
+                for ((v, tight), wide) in sample
+                    .iter()
+                    .zip(problem.reference())
+                    .zip(problem.wide_reference())
+                {
+                    assert!(v < tight && *tight <= wide, "{name}: {sample:?}");
+                }
+            }
+            let set = problem.reference_set();
+            for a in set {
+                for b in set {
+                    let materially = a.iter().zip(b).all(|(x, y)| *x <= y + 1e-9)
+                        && a.iter().zip(b).any(|(x, y)| *x < y - 1e-6);
+                    assert!(!materially, "{name}: {a:?} dominates {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn too_few_dimensions_is_an_error_not_a_nan_problem() {
+        assert!(MoProblem::zdt3(1).is_err());
+        assert!(MoProblem::zdt4(1).is_err());
+        assert!(MoProblem::zdt6(0).is_err());
+        for build in [
+            MoProblem::dtlz1,
+            MoProblem::dtlz3,
+            MoProblem::dtlz4,
+            MoProblem::dtlz5,
+            MoProblem::dtlz6,
+            MoProblem::dtlz7,
+        ] {
+            assert!(build(2).is_err());
+            assert!(build(3).is_ok());
+        }
+        // A malformed vector evaluates to NaN objectives instead of panicking.
+        let short = SuiteKind::Dtlz7.evaluate(&[0.1]);
+        assert!(short[0] == 0.1 && short[1].is_nan() && short[2].is_nan());
+    }
+
+    #[test]
+    fn nsga2_runs_end_to_end_on_the_extended_suite() {
+        for problem in [MoProblem::zdt3(4).unwrap(), MoProblem::dtlz7(4).unwrap()] {
+            let report = run_with_population(MoSearcher::Nsga2, &problem, 64, 3, 8).unwrap();
+            assert_eq!(report.evaluations(), 64, "{}", problem.name());
+            assert!(report.front_size() > 0, "{}", problem.name());
+            assert!(
+                report.convergence(&problem).is_finite(),
+                "{}",
+                problem.name()
+            );
+            assert!(report.hypervolume(&problem.wide_reference()).unwrap() > 0.0);
+        }
+    }
+}

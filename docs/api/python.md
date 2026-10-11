@@ -1,6 +1,6 @@
 {# Jinja comment: `mkdocs-macros` strips it, unlike `<!-- -->`. `::: atune`
 imports the installed module, so the build needs the wheel in its environment.
-The two submodule sections stay hand-written: `#[pymodule]` creates them in Rust,
+The three submodule sections stay hand-written: `#[pymodule]` creates them in Rust,
 and their generated sibling stubs are typing artifacts, not documentation source.
 
     maturin develop -m crates/atune_py/Cargo.toml
@@ -20,10 +20,11 @@ they produce bit-identical results.
 
 The wheel uses a mixed package: the import shim and native extension sit beside
 the generated typing files `atune/__init__.pyi`, `atune/samplers.pyi`,
-`atune/schedulers.pyi`, and the `atune/py.typed` marker.
+`atune/schedulers.pyi`, `atune/pb2.pyi`, and the `atune/py.typed` marker.
 
 `Study.trials_dataframe()` returns a column mapping: numeric columns are NumPy
-arrays, while state and categorical columns are Python lists.
+arrays, while state and categorical columns are Python lists. NumPy is optional;
+install `atune[dataframe]` for this operation. Import and optimization do not load it.
 
 !!! note "`seed=` on a sampler raises"
     `atune.samplers.Random(seed=…)` and `atune.samplers.Tpe(seed=…)` keep
@@ -47,7 +48,8 @@ arrays, while state and categorical columns are Python lists.
     file. The factories are listed below because the API page imports the
     compiled module for its runtime reference.
 
-    `Sampler`, `Random`, `Grid`, `Tpe`, `Qmc`, `Dehb`, `Nsga2`, `CmaEs` —
+    `Sampler`, `Random`, `Grid`, `Tpe`, `Qmc`, `Dehb`, `Nsga2`, `CmaEs`,
+    `GpEi`, `Auto`, `Carbs` —
     each returns an opaque handle for `create_study(sampler=...)`. Their
     parameters and defaults are in
     [`crates/atune_dev/pystub_types.toml`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_dev/pystub_types.toml),
@@ -66,3 +68,24 @@ arrays, while state and categorical columns are Python lists.
     `Scheduler`, `Median`, `Percentile`, `Asha`, `Hyperband`, `Patient`,
     `Wilcoxon`, `Pbt` — each returns an opaque handle for
     `create_study(scheduler=...)`.
+
+## `atune.pb2`
+
+`InRunPopulation(search_space, members, *, ...)` and
+`Ipbt(search_space, members, budget, initial_step, *, ...)` are storage-free
+controllers for learners owned by the host. They accept float/int distribution
+description dicts and expose Rust builder defaults as keywords, including their
+own `seed`. The generated `atune/pb2.pyi` carries the complete constructor and
+method signatures.
+
+`InRunPopulation.report` records each member's boundary progress and fitness;
+`decide` returns exploit dicts with `recipient`, `donor`, and `params`.
+`Ipbt.round` returns `slots`, `step`, and `evaluate_start`; `report_start` and
+`report` supply fitness, and `decide` returns ordered action dicts with `kind`
+(`copy`, `reinit`, `retire`, `archive`) and the corresponding fields. The host
+applies learner copies, reinitializations and archives before installing the
+controller's new parameters. Both expose `snapshot() -> bytes` and
+`restore(bytes)` using the complete Rust `StateBlob` as UTF-8 JSON; save host
+learners and archives separately. See [Population-based
+training](../howto/population-based-training.md#populations-inside-one-run) for
+the host protocol and snapshot timing.

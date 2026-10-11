@@ -112,7 +112,10 @@
 //! proves the diversity axis bites, since a hypervolume-only gate cannot see the
 //! difference. The `nsga2_oracle` integration test states every claim as a
 //! win-rate over 32 seeds with thresholds from a measured 64-seed sweep, and
-//! records the honest comparisons (including the ones NSGA-II loses).
+//! records the honest comparisons (including the ones NSGA-II loses). The same
+//! module also carries the rest of the continuous ZDT/DTLZ family (ZDT3, ZDT4,
+//! ZDT6, DTLZ1 and DTLZ3–DTLZ7; [`MoProblem::suite`] lists all twelve) as
+//! benchmark problems with analytic fronts, not gate fixtures.
 //!
 //! [`Curve`]: crate::problem::Curve
 //!

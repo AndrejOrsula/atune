@@ -33,7 +33,7 @@ pub struct Assignment(BTreeMap<String, ParamValue>);
 impl Assignment {
     /// An empty assignment.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self(BTreeMap::new())
     }
 

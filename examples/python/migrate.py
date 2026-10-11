@@ -28,16 +28,19 @@ the manifest's way of distinguishing "one language on purpose" from "a gap".
 What it does *not* do
 ---------------------
 
-It does not import Optuna, and it never will: the wheel does not depend on it and a
-gate that needs a second tuning framework installed is a gate that gets skipped.
-The Optuna side of every mapping is a comment; the atune side is executed.
+Optuna is optional. When it is installed, the final check imports it explicitly
+and exercises its real TrialPruned class. The wheel itself never imports Optuna;
+all other checks run without it. The installed-wheel gate pins Optuna 5.0.0.
 
 Each check below returns one line of output, and a failing check raises rather than
 printing a warning — an example that reports "not as documented" and exits 0 is
 worse than no example.
 """
 
+import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
 
 import atune
@@ -62,7 +65,7 @@ def require(condition: object, message: str) -> None:
 
 # --8<-- [start:pruning]
 def objective(trial: atune.Trial) -> float:
-    """Optuna's pruning objective, unchanged.
+    """Pruning with atune's raising report.
 
     Both halves of the idiom work, and they are two spellings of one mechanism:
 
@@ -80,8 +83,6 @@ def objective(trial: atune.Trial) -> float:
     x = trial.suggest_float("x", 0.0, 10.0)
     for step in range(1, 4):
         trial.report(x * step, step)
-        if trial.should_prune():
-            raise atune.TrialPruned()
     return x
 
 
@@ -107,6 +108,18 @@ def run_pruning() -> str:
         "a raised TrialPruned was recorded as a failure, not as a prune",
     )
     require(atune.TrialPruned is atune.Pruned, "TrialPruned is not Pruned")
+    # Exercise the alias independently: it is reached before a report can raise.
+    manual = atune.create_study()
+    live = manual.ask()
+    require(live.should_prune() == live.should_stop(), "should_prune alias differs")
+    manual.tell(live, state="pruned")
+    sentinel = atune.create_study()
+
+    def raise_sentinel(trial: atune.Trial) -> float:
+        raise atune.TrialPruned()
+
+    sentinel.optimize(raise_sentinel, n_trials=1)
+    require(sentinel.trials[0].state == "pruned", "explicit sentinel failed")
     pruned = states.count(atune.TrialState.PRUNED)
     return f"{pruned}/{len(states)} trials pruned by the Optuna idiom, none failed"
 
@@ -246,7 +259,8 @@ def run_names() -> str:
 
     * ``Random`` / ``RandomSampler``, ``Tpe`` / ``TPESampler``,
       ``Qmc`` / ``QMCSampler``, ``Grid`` / ``GridSampler``,
-      ``CmaEs`` / ``CmaEsSampler``, ``Nsga2`` / ``NSGAIISampler``;
+      ``CmaEs`` / ``CmaEsSampler``, ``Nsga2`` / ``NSGAIISampler``,
+      ``Nsga3`` / ``NSGAIIISampler``;
     * ``Median`` / ``MedianPruner``, ``Percentile`` / ``PercentilePruner``,
       ``Asha`` / ``SuccessiveHalvingPruner``,
       ``Hyperband`` / ``HyperbandPruner``, ``Patient`` / ``PatientPruner``,
@@ -254,7 +268,10 @@ def run_names() -> str:
 
     Where a *keyword* means exactly what Optuna's means it is spelled Optuna's
     way — ``sigma0``, ``popsize``, ``mutation_prob``, ``n_min_trials``,
-    ``n_startup_trials``, ``n_warmup_steps``, ``n_ei_candidates`` — and where the
+    ``n_startup_trials``, ``n_warmup_steps``, ``n_ei_candidates``, TPE's
+    ``multivariate``, CMA-ES's ``use_separable_cma`` and ``with_margin``, QMC's
+    ``qmc_type``, ``scramble`` and ``seed``, NSGA-III's ``dividing_parameter`` —
+    and where the
     quantity is different it keeps atune's name, because an identical spelling for
     a different number is the one outcome worse than a rename.
     """
@@ -265,7 +282,11 @@ def run_names() -> str:
         atune.samplers.Grid({"opt": ["adam", "sgd"]}),
         atune.samplers.CmaEs(sigma0=0.2, popsize=8),
         atune.samplers.Nsga2(population_size=8, mutation_prob=0.1),
+        atune.samplers.Nsga3(population_size=8, dividing_parameter=3),
         atune.samplers.Dehb(1, 27),  # no Optuna counterpart
+        atune.samplers.GpEi(n_startup_trials=2),
+        atune.samplers.Carbs(),
+        atune.samplers.Auto({"x": {"kind": "float", "low": 0, "high": 1}}, n_trials=20),
     ]
     schedulers = [
         atune.schedulers.Median(n_startup_trials=5, n_warmup_steps=0, n_min_trials=1),
@@ -281,6 +302,15 @@ def run_names() -> str:
         atune.schedulers.Pbt(4),  # no Optuna counterpart
     ]
 
+    # Optuna-spelled opt-in settings, each off by default. A scrambled QMC
+    # sequence needs its own `seed`: an atune sampler does not see the study seed.
+    options = [
+        atune.samplers.Tpe(multivariate=True),
+        atune.samplers.CmaEs(use_separable_cma=True),
+        atune.samplers.CmaEs(with_margin=True),
+        atune.samplers.Qmc(qmc_type="halton", scramble=True, seed=0),
+    ]
+
     # Two keywords that are deliberately *not* Optuna's, checked as refusals so
     # the page's "do not alias these" rows cannot quietly become aliases.
     for factory, keyword in (
@@ -293,7 +323,10 @@ def run_names() -> str:
             continue
         raise AssertionError(f"{factory.__name__}({keyword}=) is now accepted")
 
-    return f"{len(samplers)} samplers and {len(schedulers)} schedulers constructed"
+    return (
+        f"{len(samplers)} samplers, {len(options)} sampler options and "
+        f"{len(schedulers)} schedulers constructed"
+    )
 
 
 # --8<-- [end:names]
@@ -430,7 +463,8 @@ def run_read_model() -> str:
     ``intermediate_values`` is the ``dict[int, float]`` Optuna's is. The one that
     moved is importance: Optuna's free function
     ``optuna.importance.get_param_importances(study)`` is a **method** here,
-    ``study.param_importance()``, returning the same most-important-first dict.
+    ``study.param_importance()``, returning the same most-important-first dict;
+    ``conditional=True`` selects Optuna 5's conditional PED-ANOVA.
     """
     study = atune.create_study(direction="minimize", name="read", seed=SEED)
     study.set_user_attr("dataset", "cifar10/v3")  # study-level, JSON-valued
@@ -472,6 +506,9 @@ def run_read_model() -> str:
     )
     importance = study.param_importance()
     require(set(importance) == {"x"}, f"param_importance returned {importance}")
+    # Optuna 5's default evaluator is conditional PED-ANOVA; here it is opt-in.
+    conditional = study.param_importance(conditional=True)
+    require(set(conditional) == {"x"}, f"conditional importance returned {conditional}")
 
     # NumPy arrays for numeric columns, lists for state and categorical ones;
     # `pandas.DataFrame(...)` takes it as it is.
@@ -519,6 +556,108 @@ def run_storage_specs() -> str:
 # --8<-- [end:storage]
 
 
+# --8<-- [start:surface]
+def run_python_surface() -> str:
+    """Named constraints, terminal history, sampler factories, and stopping."""
+    space = {"x": {"kind": "float", "low": 0.0, "high": 1.0}}
+    study = atune.create_study(
+        sampler=atune.samplers.Tpe(n_startup_trials=2, constraints=True), seed=SEED
+    )
+    prior = atune.create_trial(
+        value=0.25,
+        params={"x": 0.5},
+        distributions=space,
+        constraints={"limit": -0.5},
+    )
+    require(prior.number == -1, "detached trial has a destination number")
+    study.add_trial(prior)
+    study.add_trials([atune.create_trial(state="failed")])
+
+    def constrained(trial: atune.Trial) -> float:
+        x = trial.suggest_float("x", 0.0, 1.0)
+        trial.set_constraint("limit", x - 0.8)
+        require(trial.constraints == {"limit": x - 0.8}, "named constraints lost")
+        return x * x
+
+    study.optimize(
+        constrained,
+        callbacks=[atune.MaxTrialsCallback(3, states=[atune.TrialState.COMPLETE])],
+    )
+    require(len(study.trials) == 4, "callback did not count prior complete history")
+    require(study.trials[0].constraints == [-0.5], "canonical constraints lost")
+
+    multi = atune.create_study(
+        directions=["minimize", "minimize"],
+        sampler=atune.samplers.Nsga2(population_size=2),
+        search_space=space,
+        seed=SEED,
+    )
+
+    def two_values(trial: atune.Trial) -> list[float]:
+        x = constrained(trial)
+        return [x, 1.0 - x]
+
+    multi.optimize(two_values, n_trials=3)
+    require(bool(multi.best_trials), "NSGA-II has no feasible front")
+    for factory in (
+        atune.samplers.GpEi,
+        lambda: atune.samplers.Auto(space, n_trials=TRIALS),
+    ):
+        current = atune.create_study(sampler=factory(), search_space=space, seed=SEED)
+        current.optimize(lambda t: t.suggest_float("x", 0.0, 1.0), n_trials=3)
+        require(len(current.trials) == 3, "sampler factory failed to optimize")
+    cost = atune.create_study(
+        directions=["minimize", "minimize"],
+        sampler=atune.samplers.Carbs(),
+        search_space=space,
+        seed=SEED,
+    )
+    cost.optimize(lambda t: [t.suggest_float("x", 0.0, 1.0), 1.0], n_trials=3)
+    try:
+        atune.create_study(direction="minimize", directions=["minimize"])
+    except atune.AtuneError:
+        pass
+    else:
+        raise AssertionError("both direction spellings were accepted")
+    return (
+        "constraints, directions, GpEi/Auto/Carbs, history, MaxTrialsCallback checked"
+    )
+
+
+# --8<-- [end:surface]
+
+
+# --8<-- [start:optional]
+def run_optional_dependencies() -> str:
+    """Optimization loads neither NumPy nor Optuna; optional operations do."""
+    # A fresh process makes this check independent of other examples or tests
+    # that have already loaded an optional dependency.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import atune, sys; s = atune.create_study(); "
+            "s.optimize(lambda t: t.suggest_float('x', 0, 1), n_trials=3); "
+            "assert 'numpy' not in sys.modules; assert 'optuna' not in sys.modules",
+        ],
+        check=True,
+    )
+    study = atune.create_study(seed=SEED)
+    if importlib.util.find_spec("optuna") is None:
+        return "optimization did not import NumPy or Optuna; Optuna absent"
+    import optuna  # explicitly imported by this example, never by atune
+
+    def prune(trial: atune.Trial) -> float:
+        raise optuna.TrialPruned()
+
+    study.optimize(prune, n_trials=1)
+    require(study.trials[-1].state == "pruned", "Optuna TrialPruned recorded failed")
+    return "optimization imported neither dependency; imported Optuna sentinel pruned"
+
+
+# --8<-- [end:optional]
+
+
 def journal_path() -> str:
     """Where the one-study check writes, keyed by process id.
 
@@ -543,6 +682,8 @@ def main() -> None:
 
     try:
         checks = [
+            ("optional dependencies", run_optional_dependencies()),
+            ("Python surface", run_python_surface()),
             ("pruning idiom", run_pruning()),
             ("report order", run_report_order()),
             ("one study per spec", run_one_study(path)),

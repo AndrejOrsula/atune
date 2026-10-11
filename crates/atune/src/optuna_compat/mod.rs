@@ -33,7 +33,7 @@
 //! The other writer — the RDB-sqlite writer `export_study_rdb` (`atune export
 //! --optuna-rdb`) — ships behind the `optuna-rdb` feature (`= ["optuna-compat",
 //! "sqlite"]`): it writes Optuna's *relational* on-disk form (the `sqlite:///…`
-//! `RDBStorage` database) instead of the journal, mirrored from Optuna 4.9.0's
+//! `RDBStorage` database) instead of the journal, mirrored from Optuna 5.0.0's
 //! own schema. Its exact
 //! mapping lives on the (feature-gated) `rdb` module.
 //!
@@ -86,10 +86,17 @@
 //! multi-objective intermediates), and nothing is lost that the aggregate value
 //! does not already carry.
 //!
+//! **Timestamps** use UTC-aware journal strings ending in `+00:00`, with six
+//! fractional digits. RDB stores naive UTC; Optuna 5 loads both as local naive
+//! datetimes representing the original instant.
+//!
 //! **Directions** map straight across (`Minimize→MINIMIZE`, `Maximize→MAXIMIZE`),
 //! single- or multi-objective.
 //!
-//! **User metadata and typed side-tables share `user_attrs`.** User-owned JSON
+//! **Constraints** export as the system attr `constraints`, a list of floats.
+//! Per-replicate constraints stay in their existing fan user-attr payloads.
+//!
+//! **User metadata and other typed side-tables share `user_attrs`.** User-owned JSON
 //! is preserved under its original keys. atune records data Optuna's
 //! model has no field for; the export flattens it into a trial's Optuna
 //! `user_attrs` under `atune:`-prefixed keys:
@@ -102,9 +109,6 @@
 //!   `atune:tune_replicates` / `atune:test_replicates`;
 //! - a **failed trial's error text** (Optuna's `FrozenTrial` has no error field)
 //!   → `atune:error`;
-//! - a trial's canonical constraint vector → `atune:constraints`; each fan
-//!   replicate carries its own constraint vector in the corresponding
-//!   replicate object;
 //! - retry count, worker id, fork parent → `atune:retries` / `atune:worker` /
 //!   `atune:parent_trial_id` when set.
 //!
@@ -133,7 +137,7 @@ use atune_core::study::{Study, StudyConfig, StudyReader};
 use atune_core::trial::FrozenTrial;
 use atune_core::{UserAttrs, validate_user_attr_key};
 
-use datetime::millis_to_iso8601;
+use datetime::millis_to_journal_datetime;
 use json::Json;
 use mapping::{
     OP_CREATE_STUDY, OP_CREATE_TRIAL, OP_SET_STUDY_USER_ATTR, direction_code, distribution_json,
@@ -386,7 +390,7 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
         ("study_id".into(), Json::Int(0)),
         (
             "datetime_start".into(),
-            Json::Str(millis_to_iso8601(trial.created_at_millis)),
+            Json::Str(millis_to_journal_datetime(trial.created_at_millis)),
         ),
         ("state".into(), Json::Int(state_code(trial.state))),
         ("value".into(), value),
@@ -397,7 +401,7 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
     {
         fields.push((
             "datetime_complete".into(),
-            Json::Str(millis_to_iso8601(finished)),
+            Json::Str(millis_to_journal_datetime(finished)),
         ));
     }
     fields.push(("distributions".into(), Json::Object(distributions)));
@@ -406,7 +410,10 @@ fn create_trial_op(config: &StudyConfig, export: &ExportTrial<'_>) -> Json {
         "user_attrs".into(),
         Json::Object(trial_user_attrs(config, export)),
     ));
-    fields.push(("system_attrs".into(), Json::Object(Vec::new())));
+    fields.push((
+        "system_attrs".into(),
+        Json::Object(trial_system_attrs(trial)),
+    ));
     fields.push((
         "intermediate_values".into(),
         Json::Object(intermediate_values(&trial.intermediates)),
@@ -448,7 +455,16 @@ fn intermediate_values(intermediates: &[(u64, Vec<f64>)]) -> Vec<(String, Json)>
         .collect()
 }
 
-/// A trial's `user_attrs`: the typed side-tables Optuna's model has no field for.
+/// Optuna's canonical constraints, shared by journal and RDB exports.
+fn trial_system_attrs(trial: &FrozenTrial) -> Vec<(String, Json)> {
+    trial
+        .declared_constraints()
+        .map_or_else(Vec::new, |constraints| {
+            vec![("constraints".into(), float_array(constraints))]
+        })
+}
+
+/// A trial's user attrs and bridge provenance; fan payloads stay unchanged.
 fn trial_user_attrs(config: &StudyConfig, export: &ExportTrial<'_>) -> Vec<(String, Json)> {
     let trial = export.trial;
     let mut attrs = trial
@@ -462,10 +478,6 @@ fn trial_user_attrs(config: &StudyConfig, export: &ExportTrial<'_>) -> Vec<(Stri
         "atune:trial_id".into(),
         Json::Str(trial.id.get().to_string()),
     ));
-
-    if let Some(constraints) = trial.declared_constraints() {
-        attrs.push(("atune:constraints".into(), float_array(constraints)));
-    }
 
     if let Some(error) = &trial.error {
         attrs.push(("atune:error".into(), Json::Str(error.clone())));
@@ -737,8 +749,11 @@ mod tests {
         assert_eq!(create["state"], 1);
         assert_eq!(create["value"], 0.25);
         assert!(create["values"].is_null());
-        assert_eq!(create["datetime_start"], "2021-01-01T00:00:00.000000");
-        assert_eq!(create["datetime_complete"], "2021-01-01T00:01:00.000000");
+        assert_eq!(create["datetime_start"], "2021-01-01T00:00:00.000000+00:00");
+        assert_eq!(
+            create["datetime_complete"],
+            "2021-01-01T00:01:00.000000+00:00"
+        );
 
         // Params carry Optuna's internal (float) repr; distributions are JSON strings.
         assert_eq!(create["params"]["lr"], 0.001);
@@ -844,7 +859,7 @@ mod tests {
             "999"
         );
         assert_eq!(
-            create["user_attrs"]["atune:constraints"],
+            create["system_attrs"]["constraints"],
             serde_json::json!([0.5])
         );
         assert_eq!(

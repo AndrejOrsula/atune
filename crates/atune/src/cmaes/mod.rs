@@ -52,12 +52,10 @@
 //!   (`i = 1…μ`), normalized so `Σ wᵢ = 1`.
 //! - the variance-effective selection mass `μ_eff = (Σ wᵢ)² / Σ wᵢ² = 1 / Σ wᵢ²`.
 //!
-//! Only the **positive** half of the weight vector is used: this is textbook
-//! CMA-ES, not active (aCMA) CMA-ES. Negative weights are a genuine
-//! improvement on many problems, but they need the extra positive-definiteness
-//! rescaling of the non-selected steps, and shipping that untested would be a
-//! second algorithm hiding inside this one. Recorded as a deliberate omission,
-//! not an oversight.
+//! By default only the **positive** half of the weight vector is used: this is
+//! textbook CMA-ES, not active (aCMA) CMA-ES. Negative weights, with the
+//! positive-definiteness rescaling of the non-selected steps, are the opt-in
+//! [`Cmaes::with_active`] (see [Opt-in settings](#opt-in-settings)).
 //!
 //! ## ask — drawing an offspring
 //!
@@ -149,7 +147,8 @@
 //! whose mapping to the declared support is a step function — a categorical, a
 //! boolean, an integer, a stepped float — the objective is piecewise constant,
 //! the ranking carries no information along that axis, and the textbook remedy
-//! is a different algorithm (CMA-ES *with margin*, Hamano et al. 2022). So:
+//! is a different algorithm (CMA-ES *with margin*, Hamano et al. 2022), which
+//! is the opt-in [`Cmaes::with_margin`]. By default:
 //!
 //! - **driven by CMA-ES**: [`Distribution::Float`] with `step: None`,
 //!   `high > low` and a **finite span** `high − low`, log-scaled or not. The log
@@ -175,6 +174,67 @@
 //! space before it is asked, so — exactly as [`Dehb`](crate::Dehb) does — the
 //! relative space is empty and every parameter goes through
 //! [`sample_independent`](Sampler::sample_independent)'s uniform draw.
+//!
+//! # Opt-in settings
+//!
+//! Four variants from the CMA-ES literature, each **off by default**, so a
+//! sampler built with [`Cmaes::new`] samples exactly what it did before they
+//! existed and writes the same state blob. They mirror Optuna's
+//! `CmaEsSampler` options and its rules for combining them:
+//!
+//! | Setting | Algorithm | Optuna counterpart |
+//! |---|---|---|
+//! | [`with_active`](Cmaes::with_active) | active covariance update with negative weights (Jastrebski & Arnold 2006; Hansen 2016, eqs. 46–53) | the `cmaes` package's default weights |
+//! | [`with_separable`](Cmaes::with_separable) | sep-CMA-ES, a diagonal covariance (Ros & Hansen 2008) | `use_separable_cma=True` |
+//! | [`with_margin`](Cmaes::with_margin) | CMA-ES with margin for integer and stepped axes (Hamano et al. 2022) | `with_margin=True` |
+//! | [`with_warm_start`](Cmaes::with_warm_start) | WS-CMA-ES initialization from source trials (Nomura et al. 2021) | `source_trials=...` |
+//!
+//! Margin and warm start cannot be combined with separable mode, as in
+//! Optuna; asking for either combination is an [`Error::Sampler`] from the
+//! builder, never a panic. Active weights combine with every other setting.
+//!
+//! - **Active.** The weight vector is extended to all `λ` offspring
+//!   (Hansen 2016, eq. 53): `w'ᵢ = ln((λ+1)/2) − ln i` for `i = 1…λ`; the
+//!   positive half is normalized exactly as above (so the mean, both paths and
+//!   `σ` are unchanged), and the negative half is scaled to sum to
+//!   `−min(1 + c₁/c_μ, 1 + 2μ⁻_eff/(μ_eff + 2), (1 − c₁ − c_μ)/(d·c_μ))`. The
+//!   active `c_μ` is capped at `1 − c₁ − 1e-8`, as in `_cma.py`; the `1e-8`
+//!   reserve prevents a zero positive-definiteness bound at large populations.
+//!   covariance update becomes
+//!   `C ← (1 + c₁δ_h − c₁ − c_μΣⱼwⱼ)·C + c₁·p_c p_cᵀ + c_μ·Σᵢ w°ᵢ yᵢyᵢᵀ` with
+//!   `w°ᵢ = wᵢ·d/‖C^(−1/2)yᵢ‖²` for the negative weights — the rescaling that,
+//!   with the third bound, keeps `C` positive definite.
+//! - **Separable.** Only the diagonal of `C` is learned: off-diagonal terms of
+//!   the rank-one and rank-μ updates are dropped, `B = I` and `D = √diag(C)`,
+//!   and the `O(d³)` eigendecomposition becomes an `O(d)` square root every
+//!   generation. Because the model has `d` instead of `d(d+1)/2` free
+//!   parameters, `c₁` uses the reference rank-one rate and `c_μ_full` is
+//!   multiplied by `(d + 2)/3` (Ros & Hansen 2008); at `d = 1` the factor is
+//!   `1` and the two modes coincide. [`MAX_DIMENSION`] still applies, because
+//!   the state blob keeps the full matrix layout.
+//! - **Margin.** Linear integer axes and stepped float axes with at least two
+//!   support points become CMA-ES-driven instead of independently drawn. Log
+//!   numeric axes use continuous coordinates and receive no margin. After
+//!   every generation the probability of leaving the mean's cell is
+//!   lower-bounded by `α = 1/(d·λ)` through a per-axis scaling `A` and a mean
+//!   shift (see the `margin` submodule). Categoricals and booleans stay
+//!   independent draws, as in Optuna. A space whose only driven axes are
+//!   discrete is accepted in this mode.
+//! - **Warm start.** At the first sample, completed source trials whose
+//!   parameter and recorded-distribution name sets exactly match the live space
+//!   and whose values are inside it are mapped into the
+//!   unit hypercube and ranked; the best `⌊γN⌋` (`γ =`
+//!   [`WARM_START_GAMMA`]) give the initial mean, `σ₀` and `C₀` through
+//!   `Σ = α²I + (1/k)Σxᵢxᵢᵀ − μμᵀ`, `σ₀ = det(Σ)^(1/2d)`,
+//!   `C₀ = Σ/det(Σ)^(1/d)` (`α =` [`WARM_START_ALPHA`]); the estimate replaces
+//!   [`with_initial_sigma`](Cmaes::with_initial_sigma)'s `σ₀`. Too few
+//!   compatible sources for `⌊γN⌋ ≥ 1` is an [`Error::Sampler`] from that first
+//!   sample, as the reference asserts.
+//!
+//! Active, separable and margin change the search the state describes, so
+//! they are part of the sampler's identity: [`restore_state`](Sampler::restore_state)
+//! refuses a blob saved under different settings. Warm start only chooses the
+//! starting distribution and is not checked.
 //!
 //! # State: the acceptance test for the state seam
 //!
@@ -248,6 +308,8 @@
 //! [`seed_for_name`]: atune_core::seed::seed_for_name
 
 mod linalg;
+mod margin;
+mod warm_start;
 
 use atune_core::error::{Error, Result};
 use atune_core::sampler::{Random, Sampler, SamplerState};
@@ -280,7 +342,9 @@ pub const DEFAULT_INITIAL_SIGMA: f64 = 0.2;
 /// (≈ 8.3 k numbers, well under a megabyte of JSON); above it, full CMA-ES is
 /// the wrong algorithm and the answer is a diagonal variant (sep-CMA-ES,
 /// VD-CMA), not a bigger blob. A space with more driven dimensions is refused
-/// with [`Error::Sampler`] rather than quietly accepted.
+/// with [`Error::Sampler`] rather than quietly accepted. The opt-in
+/// [`Cmaes::with_separable`] keeps the full matrix layout in its state blob, so
+/// the cap applies to it as well.
 pub const MAX_DIMENSION: usize = 64;
 
 /// The largest population size [`Cmaes::with_population_size`] accepts.
@@ -325,6 +389,19 @@ const SIGMA_MAX: f64 = 1e3;
 /// went a million generations without refreshing its basis would be broken for
 /// reasons this constant cannot fix.
 const MAX_EIGEN_INTERVAL: f64 = 1e6;
+
+/// The fraction `γ` of the best source trials a warm start estimates its
+/// distribution from ([`Cmaes::with_warm_start`]): the default of the `cmaes`
+/// package's `get_warm_start_mgd`, which Optuna's `source_trials` uses.
+pub const WARM_START_GAMMA: f64 = 0.1;
+
+/// The isotropic prior `α` a warm start adds to the estimated covariance as
+/// `α²·I` ([`Cmaes::with_warm_start`]): the reference's default.
+pub const WARM_START_ALPHA: f64 = 0.1;
+
+/// The guard added to `‖C^(−1/2)yᵢ‖²` before the active update divides by it,
+/// as the reference implementation does.
+const ACTIVE_EPS: f64 = 1e-8;
 
 /// The state blob producer tag.
 const STATE_KIND: &str = "cmaes";
@@ -476,13 +553,60 @@ pub struct Cmaes {
 }
 
 /// The knobs a caller may set before the search starts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Config {
     /// The initial step size `σ₀`.
     sigma0: f64,
     /// An explicit population size, or `None` for
     /// [`default_population_size`].
     lambda: Option<usize>,
+    /// The opt-in algorithm variants that change the search (all off by
+    /// default).
+    settings: Settings,
+    /// The usable source trials of [`Cmaes::with_warm_start`], or `None`.
+    warm_start: Option<Vec<warm_start::Source>>,
+}
+
+impl Default for Config {
+    /// The standard defaults [`Cmaes::new`] documents.
+    fn default() -> Self {
+        Self {
+            sigma0: DEFAULT_INITIAL_SIGMA,
+            lambda: None,
+            settings: Settings::default(),
+            warm_start: None,
+        }
+    }
+}
+
+/// The opt-in variants that change what the search *is*, persisted in the
+/// state blob so a restore under different settings is refused.
+///
+/// Every field defaults to `false` and the whole struct is omitted from the
+/// blob when it is the default, so a default sampler's blob is byte-for-byte
+/// the one it wrote before these settings existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Settings {
+    /// Active covariance update with negative weights.
+    #[serde(default)]
+    active: bool,
+    /// sep-CMA-ES: a diagonal covariance.
+    #[serde(default)]
+    separable: bool,
+    /// CMA-ES with margin on integer and stepped axes.
+    #[serde(default)]
+    margin: bool,
+}
+
+impl Settings {
+    /// Whether every setting is off.
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if passes the field by reference"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for Cmaes {
@@ -499,10 +623,7 @@ impl Cmaes {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            config: Config {
-                sigma0: DEFAULT_INITIAL_SIGMA,
-                lambda: None,
-            },
+            config: Config::default(),
             state: Mutex::new(CmaesState::default()),
         }
     }
@@ -537,10 +658,191 @@ impl Cmaes {
         self
     }
 
+    /// Turns the **active** covariance update on or off (off by default).
+    ///
+    /// Active CMA-ES (Jastrebski & Arnold, *Improving Evolution Strategies
+    /// through Active Covariance Matrix Adaptation*, CEC 2006) also learns from
+    /// the *worst* offspring: the weight vector extends to all `λ` ranks with
+    /// negative weights for the bottom half, and the covariance update
+    /// actively shrinks variance along directions that produced bad steps. The
+    /// weights and the positive-definiteness rescaling are Hansen's tutorial
+    /// (2016), eqs. 46–53, the default weights of the `cmaes` package Optuna's
+    /// `CmaEsSampler` builds. The mean, both evolution paths and `σ` use only
+    /// the positive weights and are unchanged. See the [module
+    /// documentation](self#opt-in-settings).
+    ///
+    /// ```
+    /// use atune::cmaes::Cmaes;
+    ///
+    /// let cmaes = Cmaes::new().with_active(true);
+    /// assert!(cmaes.active());
+    /// assert!(!Cmaes::new().active());
+    /// ```
+    #[must_use]
+    pub const fn with_active(mut self, on: bool) -> Self {
+        self.config.settings.active = on;
+        self
+    }
+
+    /// Turns **separable** mode (sep-CMA-ES) on or off (off by default).
+    ///
+    /// Ros & Hansen, *A Simple Modification in CMA-ES Achieving Linear Time and
+    /// Space Complexity*, PPSN 2008: the covariance is constrained to be
+    /// diagonal and its learning rates `c₁`, `c_μ` are multiplied by
+    /// `(d + 2)/3`, so it adapts faster on separable problems and never needs an
+    /// eigendecomposition. Optuna's `use_separable_cma=True`. See the [module
+    /// documentation](self#opt-in-settings).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when `on` and [`with_margin`](Cmaes::with_margin) or
+    /// [`with_warm_start`](Cmaes::with_warm_start) is already set: Optuna does
+    /// not support either combination, and neither does this sampler.
+    ///
+    /// ```
+    /// use atune::cmaes::Cmaes;
+    ///
+    /// let cmaes = Cmaes::new().with_separable(true)?;
+    /// assert!(cmaes.separable());
+    /// // Margin cannot be added to separable mode (nor the other way round).
+    /// assert!(cmaes.with_margin(true).is_err());
+    /// # Ok::<(), atune::Error>(())
+    /// ```
+    pub fn with_separable(mut self, on: bool) -> Result<Self> {
+        if on && self.config.settings.margin {
+            return Err(incompatible("with_margin", "with_separable"));
+        }
+        if on && self.config.warm_start.is_some() {
+            return Err(incompatible("with_warm_start", "with_separable"));
+        }
+        self.config.settings.separable = on;
+        Ok(self)
+    }
+
+    /// Turns **CMA-ES with margin** on or off (off by default).
+    ///
+    /// Hamano, Saito, Nomura & Shirakawa, *CMA-ES with Margin:
+    /// Lower-Bounding Marginal Probability for Mixed-Integer Black-Box
+    /// Optimization*, GECCO 2022; Optuna's `with_margin=True`. Integer axes
+    /// and stepped float axes join the CMA-ES-driven dimensions, and after
+    /// every generation the probability of sampling outside the mean's cell on
+    /// each of them is kept at or above `α = 1/(d·λ)`, so a discrete parameter
+    /// cannot freeze while the continuous ones converge. Categoricals and
+    /// booleans stay independent draws. See the [module
+    /// documentation](self#opt-in-settings).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when `on` and
+    /// [`with_separable`](Cmaes::with_separable) is already set (Optuna's
+    /// restriction).
+    ///
+    /// ```
+    /// use atune::cmaes::Cmaes;
+    ///
+    /// let cmaes = Cmaes::new().with_margin(true)?.with_active(true);
+    /// assert!(cmaes.margin() && cmaes.active());
+    /// # Ok::<(), atune::Error>(())
+    /// ```
+    pub fn with_margin(mut self, on: bool) -> Result<Self> {
+        if on && self.config.settings.separable {
+            return Err(incompatible("with_separable", "with_margin"));
+        }
+        self.config.settings.margin = on;
+        Ok(self)
+    }
+
+    /// **Warm starts** the search from a related study's trials (WS-CMA-ES).
+    ///
+    /// Nomura, Watanabe, Akimoto, Ozaki & Onishi, *Warm Starting CMA-ES for
+    /// Hyperparameter Optimization*, AAAI 2021; Optuna's `source_trials`. The
+    /// completed single-objective trials with a finite value are kept; at the
+    /// first sample, those whose parameter and recorded-distribution name sets
+    /// exactly match the live search space and whose values fit its support are
+    /// ranked under the live study's direction, and
+    /// the best [`WARM_START_GAMMA`] of them give the initial mean, step size
+    /// and covariance (see the [module documentation](self#opt-in-settings)),
+    /// replacing the box centre, [`with_initial_sigma`](Cmaes::with_initial_sigma)
+    /// and `C = I`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when [`with_separable`](Cmaes::with_separable) is
+    /// already set (Optuna's restriction), or when no trial is completed with
+    /// one finite objective value. Too few *matching* sources is only known
+    /// once the space is, and is an [`Error::Sampler`] from the first sample.
+    ///
+    /// ```
+    /// use atune::cmaes::Cmaes;
+    /// use atune::id::{StudyId, TrialId, TrialNumber};
+    /// use atune::{FrozenTrial, ParamValue, TrialState};
+    ///
+    /// // Twenty finished trials of an earlier study over `x`.
+    /// let sources = (0..20_u32).map(|n| {
+    ///     let (id, number) = (TrialId::new(n.into()), TrialNumber::new(n.into()));
+    ///     let mut trial = FrozenTrial::new(id, number, StudyId::new(1), 0);
+    ///     let x = f64::from(n) / 20.0;
+    ///     trial.state = TrialState::Complete;
+    ///     trial.params.insert("x", ParamValue::F64(x));
+    ///     trial.distributions.insert(
+    ///         "x".into(),
+    ///         atune::space::Distribution::float(0.0, 1.0).unwrap(),
+    ///     );
+    ///     trial.values = Some(vec![x * x]);
+    ///     trial
+    /// });
+    /// let cmaes = Cmaes::new().with_warm_start(sources)?;
+    /// assert!(cmaes.warm_started());
+    /// # Ok::<(), atune::Error>(())
+    /// ```
+    pub fn with_warm_start<I>(mut self, trials: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = FrozenTrial>,
+    {
+        if self.config.settings.separable {
+            return Err(incompatible("with_separable", "with_warm_start"));
+        }
+        let sources = warm_start::sources(trials);
+        if sources.is_empty() {
+            return Err(Error::Sampler(
+                "cma-es warm start needs at least one completed source trial with a single \
+                 finite objective value"
+                    .into(),
+            ));
+        }
+        self.config.warm_start = Some(sources);
+        Ok(self)
+    }
+
     /// The configured initial step size `σ₀`.
     #[must_use]
     pub const fn initial_sigma(&self) -> f64 {
         self.config.sigma0
+    }
+
+    /// Whether the active covariance update is on ([`Cmaes::with_active`]).
+    #[must_use]
+    pub const fn active(&self) -> bool {
+        self.config.settings.active
+    }
+
+    /// Whether separable mode is on ([`Cmaes::with_separable`]).
+    #[must_use]
+    pub const fn separable(&self) -> bool {
+        self.config.settings.separable
+    }
+
+    /// Whether CMA-ES with margin is on ([`Cmaes::with_margin`]).
+    #[must_use]
+    pub const fn margin(&self) -> bool {
+        self.config.settings.margin
+    }
+
+    /// Whether the search warm starts from source trials
+    /// ([`Cmaes::with_warm_start`]).
+    #[must_use]
+    pub const fn warm_started(&self) -> bool {
+        self.config.warm_start.is_some()
     }
 
     /// The number of completed generations.
@@ -625,19 +927,37 @@ impl Cmaes {
             .map_err(|_| Error::Sampler("cma-es state lock was poisoned".into()))
     }
 
-    /// The driven (continuous) parameter names of `space`, in schema order,
-    /// validated against the dimension cap.
+    /// Whether this sampler drives `dist` with the search distribution:
+    /// every continuous axis, plus — under [`Cmaes::with_margin`] — every
+    /// integer or stepped axis with at least two support points.
+    fn drives(&self, dist: &Distribution) -> bool {
+        is_continuous(dist)
+            || (self.config.settings.margin
+                && (margin::is_discrete_axis(dist) || margin::is_log_axis(dist)))
+    }
+
+    /// The driven parameter names of `space`, in schema order, validated
+    /// against the dimension cap.
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] when the space has no continuous dimension at all, or
+    /// [`Error::Sampler`] when the space has no driven dimension at all, or
     /// more than [`MAX_DIMENSION`] of them.
-    fn driven_names(space: &SpaceSchema) -> Result<Vec<String>> {
+    fn driven_names(&self, space: &SpaceSchema) -> Result<Vec<String>> {
         let names: Vec<String> = space
             .iter()
-            .filter(|spec| is_continuous(spec.distribution()))
+            .filter(|spec| self.drives(spec.distribution()))
             .map(|spec| spec.name().to_owned())
             .collect();
+        if names.is_empty() && self.config.settings.margin {
+            return Err(Error::Sampler(format!(
+                "cma-es with margin has no dimension to adapt: none of the {} declared \
+                 parameter(s) is a float range with high > low or an integer or stepped range \
+                 with two or more values. Categoricals and booleans are drawn independently; use \
+                 Tpe (which models every kind) or Random for this space",
+                space.len()
+            )));
+        }
         if names.is_empty() {
             return Err(Error::Sampler(format!(
                 "cma-es has no continuous dimension to adapt: none of the {} declared \
@@ -693,11 +1013,13 @@ impl Sampler for Cmaes {
     /// than [`MAX_DIMENSION`] of them, when the live space's driven parameters
     /// disagree with the restored state's (the shape check the DEHB review asked
     /// for, made at the first moment the live space is known), or when the state
-    /// lock is poisoned. [`Error::InvalidSpace`] if a declared distribution is
+    /// lock is poisoned; under [`Cmaes::with_warm_start`], also when the
+    /// first sample finds too few compatible source trials or the study is
+    /// multi-objective. [`Error::InvalidSpace`] if a declared distribution is
     /// malformed.
     fn sample_relative(
         &self,
-        _study: &StudyView,
+        study: &StudyView,
         trial: &TrialMeta,
         space: &SpaceSchema,
     ) -> Result<Assignment> {
@@ -705,12 +1027,33 @@ impl Sampler for Cmaes {
         if space.is_empty() {
             return Ok(assignment);
         }
-        let driven = Self::driven_names(space)?;
+        let driven = self.driven_names(space)?;
 
         let offspring = {
             let mut state = self.lock_state()?;
-            state.ensure_initialised(&self.config, &driven);
+            if !state.initialised {
+                let warm = match &self.config.warm_start {
+                    Some(sources) => {
+                        let [direction] = study.directions() else {
+                            return Err(Error::Sampler(
+                                "cma-es warm start needs a single-objective study".into(),
+                            ));
+                        };
+                        Some(warm_start::estimate(
+                            sources,
+                            space,
+                            &driven,
+                            *direction,
+                            WARM_START_GAMMA,
+                            WARM_START_ALPHA,
+                        )?)
+                    }
+                    None => None,
+                };
+                state.initialise(&self.config, &driven, warm);
+            }
             state.check_shape(&driven)?;
+            state.refresh_axes(space);
             let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, STATE_KIND));
             let offspring = state.draw_offspring(&mut rng);
             state.record_pending(trial.number.get(), offspring.clone())?;
@@ -719,7 +1062,7 @@ impl Sampler for Cmaes {
 
         let mut next = 0usize;
         for spec in space {
-            let value = if is_continuous(spec.distribution()) {
+            let value = if self.drives(spec.distribution()) {
                 let coord = offspring.x.get(next).copied().unwrap_or(0.5);
                 next += 1;
                 spec.distribution().from_unit(coord)?
@@ -809,6 +1152,7 @@ impl Sampler for Cmaes {
         if !evaluated_the_bred_coordinates(space, &trial.params, &state.driven, &offspring.x) {
             return Ok(());
         }
+        state.refresh_axes(space);
         state.admit(loss, offspring.x);
         Ok(())
     }
@@ -853,7 +1197,10 @@ impl Sampler for Cmaes {
     /// `D` and `C^(−1/2)` describing a covariance that kept moving), that a blob
     /// claiming to be **uninitialised** really is blank rather than carrying a
     /// distribution the flag would have exempted from every check, and that the
-    /// recorded `λ` matches an explicitly configured one. The one thing that
+    /// recorded `λ` matches an explicitly configured one, and that the opt-in
+    /// settings (active, separable, margin) match the configured ones, with
+    /// margin's axis scaling and separable mode's diagonal covariance shaped
+    /// accordingly. The one thing that
     /// cannot be checked here is the identity of the **driven parameters**,
     /// because the framework restores state before any space is known; that
     /// check runs at the first
@@ -890,6 +1237,15 @@ impl Sampler for Cmaes {
     /// and the study seed, so there is no auxiliary stream for a reseed to move —
     /// the same argument [`Tpe`](crate::Tpe) and [`Dehb`](crate::Dehb) document.
     fn reseed(&self, _seed: u64) {}
+}
+
+/// The typed refusal of a setting combination Optuna does not support either.
+fn incompatible(set: &str, requested: &str) -> Error {
+    Error::Sampler(format!(
+        "cma-es cannot combine `{set}` with `{requested}`: margin and warm start are defined \
+         for the full covariance, and separable mode keeps only its diagonal (Optuna's \
+         CmaEsSampler refuses the same combinations)"
+    ))
 }
 
 /// Whether the driven coordinates a finished trial actually evaluated are the
@@ -974,18 +1330,37 @@ struct Constants {
     chi_n: f64,
     /// Generations between eigendecompositions (the lazy-update interval).
     eigen_interval: u64,
+    /// The active update's negative weights for ranks `μ…λ−1` (best first),
+    /// empty unless [`Cmaes::with_active`] is on.
+    negative_weights: Vec<f64>,
+    /// `Σⱼ wⱼ` over every weight the covariance update uses: exactly `1` by
+    /// default, `1 − α⁻` under the active update.
+    weight_sum: f64,
 }
 
 impl Constants {
     /// Derives every constant from the dimension and population size, exactly as
-    /// tabulated in the [module documentation](self).
+    /// tabulated in the [module documentation](self), with every opt-in setting
+    /// off. The library builds through [`Constants::with_settings`]; the
+    /// default-settings shorthand is what the unit tests read.
+    #[cfg(test)]
     fn new(dim: usize, lambda: usize) -> Self {
+        Self::with_settings(dim, lambda, Settings::default())
+    }
+
+    /// The constants under the given opt-in settings (see the [module
+    /// documentation](self#opt-in-settings)): separable mode scales `c₁` and
+    /// `c_μ` by `(d + 2)/3` and decomposes every generation; active mode adds
+    /// the negative weights. Margin changes no constant.
+    fn with_settings(dim: usize, lambda: usize, settings: Settings) -> Self {
         // Both are capped (`MAX_DIMENSION`, `MAX_POPULATION`), so `u16` holds
         // them and the conversion to `f64` is exact and lossless.
         let n = f64::from(u16::try_from(dim.max(1)).unwrap_or(u16::MAX));
         let lambda = lambda.clamp(MIN_POPULATION, MAX_POPULATION);
         let lambda_f = f64::from(u16::try_from(lambda).unwrap_or(u16::MAX));
         let mu = (lambda / 2).max(1);
+        // Optuna warns and ignores sep-CMA-ES in a one-dimensional space.
+        let separable = settings.separable && dim > 1;
 
         // w'_i = ln((λ+1)/2) − ln i, then normalized to sum to 1.
         let raw: Vec<f64> = (1..=mu)
@@ -1010,21 +1385,56 @@ impl Constants {
             1.0
         };
 
-        let c_sigma = (mu_eff + 2.0) / (n + mu_eff + 5.0);
+        let c_sigma = (mu_eff + 2.0) / (n + mu_eff + if separable { 3.0 } else { 5.0 });
         let d_sigma = 1.0 + c_sigma + 2.0 * (((mu_eff - 1.0) / (n + 1.0)).sqrt() - 1.0).max(0.0);
-        let c_c = (4.0 + mu_eff / n) / (n + 4.0 + 2.0 * mu_eff / n);
+        let c_c = if separable {
+            4.0 / (n + 4.0)
+        } else {
+            (4.0 + mu_eff / n) / (n + 4.0 + 2.0 * mu_eff / n)
+        };
         // α_cov = 2 throughout, as in the tutorial and the reference.
         let c_1 = 2.0 / ((n + 1.3).powi(2) + mu_eff);
         let c_mu =
             (1.0 - c_1).min(2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((n + 2.0).powi(2) + mu_eff));
         let c_mu = c_mu.max(0.0);
+        let (c_1, c_mu) = if separable {
+            // Ros & Hansen (2008): a diagonal model has d, not d(d+1)/2, free
+            // parameters, so it can learn (d + 2)/3 times faster. Exactly 1 at
+            // d = 1, where the two models coincide.
+            let factor = (n + 2.0) / 3.0;
+            let cmu_full = 2.0 / mu_eff / ((n + 2.0_f64.sqrt()).powi(2))
+                + (1.0 - 1.0 / mu_eff)
+                    * 1.0_f64.min((2.0 * mu_eff - 1.0) / ((n + 2.0).powi(2) + mu_eff));
+            (c_1, cmu_full * factor)
+        } else {
+            (c_1, c_mu)
+        };
+        let (c_1, c_mu) = if settings.active {
+            // Hansen's active CMA-ES reserves 1e-8 headroom for the negative
+            // rank-μ weights. The default path retains its historical formula.
+            (c_1, c_mu.min(1.0 - c_1 - 1e-8).max(0.0))
+        } else {
+            (c_1, c_mu)
+        };
         let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
 
         // The standard O(n²)-amortization rule: postpone the O(n³)
         // decomposition for 1/(10·n·(c₁+c_μ)) generations. Small dimensions land
         // on 1 (decompose every generation); it only bites where it matters.
+        // Separable mode's "decomposition" is an O(n) square root and runs every
+        // generation.
         let rate = 10.0 * n * (c_1 + c_mu);
-        let eigen_interval = interval_from_rate(rate);
+        let eigen_interval = if separable {
+            1
+        } else {
+            interval_from_rate(rate)
+        };
+
+        let (negative_weights, weight_sum) = if settings.active {
+            active_weights(lambda, mu, n, mu_eff, c_1, c_mu)
+        } else {
+            (Vec::new(), 1.0)
+        };
 
         Self {
             weights,
@@ -1036,8 +1446,51 @@ impl Constants {
             c_mu,
             chi_n,
             eigen_interval: eigen_interval.max(1),
+            negative_weights,
+            weight_sum,
         }
     }
+}
+
+/// The active update's negative weights for ranks `μ…λ−1` and the resulting
+/// `Σⱼ wⱼ`, per Hansen (2016), eq. 53.
+///
+/// The raw weights `w'ᵢ = ln((λ+1)/2) − ln i` of ranks past `μ` are zero (the
+/// middle rank of an odd `λ`) or negative; the negative ones are scaled to sum
+/// to `−α⁻` with
+/// `α⁻ = min(1 + c₁/c_μ, 1 + 2μ⁻_eff/(μ_eff + 2), (1 − c₁ − c_μ)/(d·c_μ))`,
+/// where `μ⁻_eff = (Σ w'⁻)² / Σ w'⁻²`. The third bound is the one that keeps
+/// `C` positive definite. With `c_μ = 0` (`μ_eff = 1`) the rank-μ term is
+/// absent and so are the negative weights.
+fn active_weights(
+    lambda: usize,
+    mu: usize,
+    n: f64,
+    mu_eff: f64,
+    c_1: f64,
+    c_mu: f64,
+) -> (Vec<f64>, f64) {
+    let lambda_f = f64::from(u16::try_from(lambda).unwrap_or(u16::MAX));
+    let raw: Vec<f64> = (mu + 1..=lambda)
+        .map(|i| {
+            let i_f = f64::from(u16::try_from(i).unwrap_or(u16::MAX));
+            f64::midpoint(lambda_f, 1.0).ln() - i_f.ln()
+        })
+        .map(|w| w.min(0.0))
+        .collect();
+    let negative_sum: f64 = raw.iter().map(|w| w.abs()).sum();
+    let negative_squares: f64 = raw.iter().map(|w| w * w).sum();
+    if c_mu <= 0.0 || negative_sum <= 0.0 || negative_squares <= 0.0 {
+        return (vec![0.0; raw.len()], 1.0);
+    }
+    let mu_eff_minus = negative_sum * negative_sum / negative_squares;
+    let alpha_mu = 1.0 + c_1 / c_mu;
+    let alpha_mu_eff = 1.0 + 2.0 * mu_eff_minus / (mu_eff + 2.0);
+    let alpha_pos_def = (1.0 - c_1 - c_mu) / (n * c_mu);
+    let alpha = alpha_mu.min(alpha_mu_eff).min(alpha_pos_def).max(0.0);
+    let weights: Vec<f64> = raw.iter().map(|w| alpha * w / negative_sum).collect();
+    let sum = 1.0 + weights.iter().sum::<f64>();
+    (weights, sum)
 }
 
 /// The mutable CMA-ES state, persisted through
@@ -1083,6 +1536,19 @@ struct CmaesState {
     pending: BTreeMap<u64, Offspring>,
     /// How many degenerate covariances have been reset to the identity.
     resets: u64,
+    /// The opt-in settings the state was built under. Omitted from the blob
+    /// when all are off, so a default blob is unchanged by their existence.
+    #[serde(default, skip_serializing_if = "Settings::is_default")]
+    settings: Settings,
+    /// The margin's per-axis scaling `A` (`1` on a continuous axis); empty,
+    /// and omitted from the blob, unless [`Cmaes::with_margin`] is on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    margin_scale: Vec<f64>,
+    /// Per driven dimension, the distribution of a discrete axis under margin
+    /// (`None` on a continuous one) — refreshed from the live space at every
+    /// sample and every tell, never persisted.
+    #[serde(skip)]
+    discrete: Vec<Option<Distribution>>,
     /// `C^(−1/2)`, derived from `basis`/`scales` — never persisted.
     #[serde(skip)]
     inv_sqrt: Vec<f64>,
@@ -1092,14 +1558,31 @@ struct CmaesState {
 }
 
 impl CmaesState {
-    /// Fixes the dimension, population and starting distribution on first use.
+    /// [`CmaesState::initialise`] without a warm start, on first use only — the
+    /// unit tests' shorthand for what the first sample does.
     ///
     /// Idempotent: a restored (already initialised) state skips this entirely, so
     /// a reopen keeps exactly the distribution it was handed.
+    #[cfg(test)]
     fn ensure_initialised(&mut self, config: &Config, driven: &[String]) {
         if self.initialised {
             return;
         }
+        self.initialise(config, driven, None);
+    }
+
+    /// Fixes the dimension, population and starting distribution — the warm
+    /// start's when one is given — and the opt-in settings.
+    ///
+    /// Called by the first [`sample_relative`](Sampler::sample_relative) only
+    /// (`initialised` is checked first), so a restored state keeps exactly the
+    /// distribution it was handed.
+    fn initialise(
+        &mut self,
+        config: &Config,
+        driven: &[String],
+        warm: Option<warm_start::Estimate>,
+    ) {
         let dim = driven.len();
         let lambda = config
             .lambda
@@ -1121,18 +1604,62 @@ impl CmaesState {
         self.eigen_generation = 0;
         self.population.clear();
         self.pending.clear();
-        self.constants = Some(Constants::new(dim, lambda));
+        self.settings = config.settings;
+        self.margin_scale = if config.settings.margin {
+            vec![1.0; dim]
+        } else {
+            Vec::new()
+        };
+        self.discrete.clear();
+        self.constants = Some(Constants::with_settings(dim, lambda, self.settings));
         self.initialised = true;
+        if let Some(warm) = warm
+            && warm.mean.len() == dim
+            && warm.cov.len() == dim.saturating_mul(dim)
+        {
+            self.mean = warm.mean;
+            self.sigma = warm.sigma.clamp(SIGMA_MIN, SIGMA_MAX);
+            self.cov = warm.cov;
+            self.sanitize();
+            self.refresh_decomposition();
+        }
     }
 
     /// The learning rates, rebuilding them if a restore dropped them.
     fn constants(&mut self) -> Constants {
         if self.constants.is_none() {
-            self.constants = Some(Constants::new(self.dim, self.lambda));
+            self.constants = Some(Constants::with_settings(
+                self.dim,
+                self.lambda,
+                self.settings,
+            ));
         }
         self.constants
             .clone()
-            .unwrap_or_else(|| Constants::new(self.dim, self.lambda))
+            .unwrap_or_else(|| Constants::with_settings(self.dim, self.lambda, self.settings))
+    }
+
+    /// Re-reads, from the live space, which driven dimensions are discrete
+    /// margin axes. A no-op unless margin is on.
+    fn refresh_axes(&mut self, space: &SpaceSchema) {
+        if !self.settings.margin {
+            return;
+        }
+        self.discrete = self
+            .driven
+            .iter()
+            .map(|name| {
+                space
+                    .distribution(name)
+                    .filter(|dist| !is_continuous(dist) && margin::is_discrete_axis(dist))
+                    .cloned()
+            })
+            .collect();
+    }
+
+    /// The margin's axis scaling `A_i`, `1` when margin is off.
+    fn axis_scale(&self, i: usize) -> f64 {
+        self.margin_scale.get(i).copied().unwrap_or(1.0)
     }
 
     /// Rejects a live space whose driven parameters are not the ones the state
@@ -1176,9 +1703,11 @@ impl CmaesState {
         let x = (0..self.dim)
             .map(|i| {
                 let mean = self.mean.get(i).copied().unwrap_or(0.5);
-                let value = self
-                    .sigma
-                    .mul_add(step.get(i).copied().unwrap_or(0.0), mean);
+                // `A_i = 1` off margin, and `s · 1.0` is exactly `s`.
+                let value = self.sigma.mul_add(
+                    step.get(i).copied().unwrap_or(0.0) * self.axis_scale(i),
+                    mean,
+                );
                 // `NaN.clamp` is `NaN`, so the finiteness test comes first. The
                 // sanitized state makes this unreachable; it is here so that no
                 // future change can leak a `NaN` into a parameter value.
@@ -1236,6 +1765,8 @@ impl CmaesState {
         ranked.sort_by(|a, b| a.loss.total_cmp(&b.loss));
 
         // y_i = (x_i − m)/σ for the ranked offspring; y_w = Σ_{i<μ} w_i y_i.
+        // Under margin the step is y_i = A⁻¹(x_i − m)/σ (Hamano et al. 2022,
+        // Algorithm 1); off margin `A_i = 1` and `y / 1.0` is exactly `y`.
         let sigma = self.sigma;
         let steps: Vec<Vec<f64>> = ranked
             .iter()
@@ -1244,7 +1775,7 @@ impl CmaesState {
                     .map(|i| {
                         let x = member.x.get(i).copied().unwrap_or(0.5);
                         let m = self.mean.get(i).copied().unwrap_or(0.5);
-                        (x - m) / sigma
+                        (x - m) / sigma / self.axis_scale(i)
                     })
                     .collect()
             })
@@ -1262,8 +1793,9 @@ impl CmaesState {
         // Mean: m ← m + c_m·σ·y_w with c_m = 1. Because Σw = 1 this is exactly
         // Σ w_i x_i, a convex combination of in-box points.
         for i in 0..dim {
+            let scaled_sigma = sigma * self.axis_scale(i);
             if let Some(slot) = self.mean.get_mut(i) {
-                *slot = sigma.mul_add(y_w.get(i).copied().unwrap_or(0.0), *slot);
+                *slot = scaled_sigma.mul_add(y_w.get(i).copied().unwrap_or(0.0), *slot);
             }
         }
 
@@ -1309,29 +1841,7 @@ impl CmaesState {
 
         // Covariance: rank-one + rank-μ, with the Heaviside variance restored.
         let delta_h = (1.0 - h_sigma) * c_c * (2.0 - c_c);
-        let decay = 1.0 + constants.c_1 * delta_h - constants.c_1 - constants.c_mu;
-        let mut cov = vec![0.0; dim.saturating_mul(dim)];
-        for i in 0..dim {
-            for j in 0..dim {
-                let mut value = decay * linalg::at(&self.cov, dim, i, j);
-                value += constants.c_1
-                    * self.p_c.get(i).copied().unwrap_or(0.0)
-                    * self.p_c.get(j).copied().unwrap_or(0.0);
-                let mut rank_mu = 0.0;
-                for (k, weight) in constants.weights.iter().enumerate() {
-                    let Some(step) = steps.get(k) else { continue };
-                    rank_mu += weight
-                        * step.get(i).copied().unwrap_or(0.0)
-                        * step.get(j).copied().unwrap_or(0.0);
-                }
-                value += constants.c_mu * rank_mu;
-                if let Some(slot) = cov.get_mut(i * dim + j) {
-                    *slot = value;
-                }
-            }
-        }
-        linalg::symmetrize(&mut cov, dim);
-        self.cov = cov;
+        self.cov = self.updated_covariance(&constants, &steps, delta_h);
 
         // Cumulative step-size adaptation.
         self.sigma *=
@@ -1343,11 +1853,119 @@ impl CmaesState {
         if self.generation.saturating_sub(self.eigen_generation) >= constants.eigen_interval {
             self.refresh_decomposition();
         }
+        if self.settings.margin {
+            self.apply_margin();
+        }
+    }
+
+    /// The covariance update `C ← decay·C + c₁·p_c p_cᵀ + c_μ·Σ wᵢ yᵢyᵢᵀ` for
+    /// the ranked steps `yᵢ`, with `p_c` already updated.
+    ///
+    /// `decay = 1 + c₁δ_h − c₁ − c_μΣⱼwⱼ`; `Σⱼwⱼ` is exactly `1` off the active
+    /// update, so the default decay is the textbook `1 + c₁δ_h − c₁ − c_μ` bit
+    /// for bit. Under the active update the negative ranks join the rank-μ sum
+    /// with `w°ᵢ = wᵢ·d/‖C^(−1/2)yᵢ‖²`; in separable mode only the diagonal is
+    /// computed and every off-diagonal entry is zero.
+    fn updated_covariance(
+        &self,
+        constants: &Constants,
+        steps: &[Vec<f64>],
+        delta_h: f64,
+    ) -> Vec<f64> {
+        let dim = self.dim;
+        let n = f64::from(u16::try_from(dim.max(1)).unwrap_or(u16::MAX));
+        let decay =
+            1.0 + constants.c_1 * delta_h - constants.c_1 - constants.c_mu * constants.weight_sum;
+        let negative: Vec<(f64, &Vec<f64>)> = constants
+            .negative_weights
+            .iter()
+            .enumerate()
+            .filter_map(|(k, weight)| {
+                let step = steps.get(self.mu + k)?;
+                let whitened = linalg::mat_vec(&self.inv_sqrt, dim, step);
+                let length = whitened.iter().map(|v| v * v).sum::<f64>() + ACTIVE_EPS;
+                Some((weight * n / length, step))
+            })
+            .collect();
+        let separable = self.settings.separable;
+        let mut cov = vec![0.0; dim.saturating_mul(dim)];
+        for i in 0..dim {
+            for j in 0..dim {
+                if separable && i != j {
+                    // sep-CMA-ES learns the diagonal only.
+                    continue;
+                }
+                let mut value = decay * linalg::at(&self.cov, dim, i, j);
+                value += constants.c_1
+                    * self.p_c.get(i).copied().unwrap_or(0.0)
+                    * self.p_c.get(j).copied().unwrap_or(0.0);
+                let mut rank_mu = 0.0;
+                for (k, weight) in constants.weights.iter().enumerate() {
+                    let Some(step) = steps.get(k) else { continue };
+                    rank_mu += weight
+                        * step.get(i).copied().unwrap_or(0.0)
+                        * step.get(j).copied().unwrap_or(0.0);
+                }
+                for (weight, step) in &negative {
+                    rank_mu += weight
+                        * step.get(i).copied().unwrap_or(0.0)
+                        * step.get(j).copied().unwrap_or(0.0);
+                }
+                value += constants.c_mu * rank_mu;
+                if let Some(slot) = cov.get_mut(i * dim + j) {
+                    *slot = value;
+                }
+            }
+        }
+        linalg::symmetrize(&mut cov, dim);
+        cov
+    }
+
+    /// CMA-ES with margin's correction (see the `margin` submodule): on every
+    /// discrete axis, lower-bound the probability of leaving the mean's cell by
+    /// `α = 1/(d·λ)`, moving the mean and the axis scaling `A` with `σ` and `C`
+    /// fixed.
+    ///
+    /// A no-op on a continuous axis, and on every axis when the live space has
+    /// not been seen yet (`discrete` empty, e.g. straight after a restore with
+    /// no tell or sample in between — the tell path refreshes it first).
+    fn apply_margin(&mut self) {
+        let dim = self.dim;
+        let d_lambda = dim.saturating_mul(self.lambda).max(1);
+        let alpha = 1.0 / f64::from(u32::try_from(d_lambda).unwrap_or(u32::MAX));
+        for i in 0..dim {
+            let Some(Some(dist)) = self.discrete.get(i) else {
+                continue;
+            };
+            let Some(&mean) = self.mean.get(i) else {
+                continue;
+            };
+            let Some(limits) = margin::cell_limits(dist, mean) else {
+                continue;
+            };
+            let variance = linalg::at(&self.cov, dim, i, i);
+            if !(variance.is_finite() && variance > 0.0) {
+                continue;
+            }
+            let base_sd = self.sigma * variance.sqrt();
+            let corrected = margin::correct(mean, base_sd, self.axis_scale(i), alpha, limits);
+            if let Some(slot) = self.mean.get_mut(i) {
+                *slot = corrected.mean;
+            }
+            if let Some(slot) = self.margin_scale.get_mut(i) {
+                *slot = corrected.scale;
+            }
+        }
+        self.sanitize();
     }
 
     /// Recomputes `B`, `D` and `C^(−1/2)`, repairing or resetting a degenerate
     /// covariance rather than propagating one.
     fn refresh_decomposition(&mut self) {
+        if self.settings.separable {
+            self.refresh_diagonal();
+            return;
+        }
         let dim = self.dim;
         linalg::symmetrize(&mut self.cov, dim);
         if let Some(decomposition) = linalg::decompose(&self.cov, dim) {
@@ -1369,6 +1987,42 @@ impl CmaesState {
             self.p_c = vec![0.0; dim];
             self.p_sigma = vec![0.0; dim];
             self.resets = self.resets.saturating_add(1);
+        }
+        self.eigen_generation = self.generation;
+    }
+
+    /// Separable mode's decomposition: `B = I`, `D = √diag(C)`, with the same
+    /// spectrum floor and reset-to-identity recovery as the full one. The
+    /// `largest / MAX_CONDITION` diagonal floor is a port safety guard absent
+    /// from `_sepcma.py`; it is inactive for well-conditioned covariances.
+    /// Off-diagonal entries are zeroed, so `C` is diagonal by invariant.
+    fn refresh_diagonal(&mut self) {
+        let dim = self.dim;
+        let mut diagonal: Vec<f64> = (0..dim).map(|i| linalg::at(&self.cov, dim, i, i)).collect();
+        let largest = diagonal.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if dim == 0 || !linalg::all_finite(&diagonal) || !largest.is_finite() || largest <= 0.0 {
+            self.cov = linalg::identity(dim);
+            self.basis = linalg::identity(dim);
+            self.scales = vec![1.0; dim];
+            self.inv_sqrt = linalg::identity(dim);
+            self.p_c = vec![0.0; dim];
+            self.p_sigma = vec![0.0; dim];
+            self.resets = self.resets.saturating_add(1);
+        } else {
+            let floor = largest / linalg::MAX_CONDITION;
+            for value in &mut diagonal {
+                *value = value.max(floor);
+            }
+            let mut cov = vec![0.0; dim.saturating_mul(dim)];
+            for (i, value) in diagonal.iter().enumerate() {
+                if let Some(slot) = cov.get_mut(i * dim + i) {
+                    *slot = *value;
+                }
+            }
+            self.cov = cov;
+            self.basis = linalg::identity(dim);
+            self.scales = diagonal.iter().map(|v| v.sqrt()).collect();
+            self.inv_sqrt = linalg::inv_sqrt(&self.basis, &self.scales, dim);
         }
         self.eigen_generation = self.generation;
     }
@@ -1426,6 +2080,20 @@ impl CmaesState {
             self.inv_sqrt = linalg::inv_sqrt(&self.basis, &self.scales, dim);
         }
         self.population.retain(|member| member.loss.is_finite());
+        if self.settings.margin {
+            if self.margin_scale.len() != dim {
+                self.margin_scale = vec![1.0; dim];
+            }
+            for value in &mut self.margin_scale {
+                *value = if value.is_finite() && *value > 0.0 {
+                    *value
+                } else {
+                    1.0
+                };
+            }
+        } else if !self.margin_scale.is_empty() {
+            self.margin_scale.clear();
+        }
     }
 
     /// Whether this state carries nothing at all — the shape
@@ -1444,6 +2112,8 @@ impl CmaesState {
             && self.p_c.is_empty()
             && self.population.is_empty()
             && self.pending.is_empty()
+            && self.settings.is_default()
+            && self.margin_scale.is_empty()
     }
 
     /// Validates a decoded blob before it is adopted.
@@ -1511,6 +2181,14 @@ impl CmaesState {
                 self.lambda
             ));
         }
+        if self.settings != config.settings {
+            return fail(&format!(
+                "the state was saved under settings {:?} but this sampler is configured with \
+                 {:?}; active weights, separable mode and margin each define a different \
+                 search, so the saved distribution does not describe this one",
+                self.settings, config.settings
+            ));
+        }
         if self.eigen_generation > self.generation {
             return fail(&format!(
                 "the cached eigendecomposition is stamped at generation {} but only {} \
@@ -1529,7 +2207,50 @@ impl CmaesState {
             ));
         }
         self.validate_shapes()?;
-        self.constants = Some(Constants::new(dim, self.lambda));
+        self.validate_settings_shapes()?;
+        self.constants = Some(Constants::with_settings(dim, self.lambda, self.settings));
+        Ok(())
+    }
+
+    /// The shape checks the opt-in settings add: margin's axis scaling has one
+    /// finite positive entry per dimension (and is absent off margin), and a
+    /// separable state's covariance is diagonal with `B = I`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] with a message naming the failed check.
+    fn validate_settings_shapes(&self) -> Result<()> {
+        let dim = self.dim;
+        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
+        if self.settings.margin {
+            if self.margin_scale.len() != dim {
+                return fail(&format!(
+                    "margin_scale has {} entries for {dim} dimension(s)",
+                    self.margin_scale.len()
+                ));
+            }
+            if self
+                .margin_scale
+                .iter()
+                .any(|a| !a.is_finite() || *a <= 0.0)
+            {
+                return fail("a margin axis scale is not finite and strictly positive");
+            }
+        } else if !self.margin_scale.is_empty() {
+            return fail("margin_scale is present but margin is off");
+        }
+        if self.settings.separable {
+            for i in 0..dim {
+                for j in 0..dim {
+                    if i != j && linalg::at(&self.cov, dim, i, j) != 0.0 {
+                        return fail("a separable covariance has a non-zero off-diagonal entry");
+                    }
+                }
+            }
+            if self.basis != linalg::identity(dim) {
+                return fail("a separable state's basis is not the identity");
+            }
+        }
         Ok(())
     }
 
@@ -1629,5 +2350,7 @@ fn norm(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
+#[cfg(test)]
+mod optin_tests;
 #[cfg(test)]
 mod tests;

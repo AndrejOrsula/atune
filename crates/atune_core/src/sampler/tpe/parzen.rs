@@ -17,7 +17,7 @@
 //! positive, the truncation mass is floored, and densities are floored before
 //! the logarithm — so no value a TPE decision rests on is ever NaN or `±∞`.
 
-use crate::sampler::tpe::math::{ln_norm_pdf, norm_cdf, norm_ppf};
+use crate::sampler::tpe::math::{ln_norm_pdf, log_sum_exp, norm_cdf, norm_ppf};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 
@@ -29,7 +29,7 @@ const PRIOR_SIGMA: f64 = 1.0;
 /// `l(x)` and `g(x)` are both floored the same way, so the floor never flips
 /// the sign of `log l − log g`; it only stops a `log 0 = −∞` from poisoning the
 /// argmax when a candidate lands in the far tail of one estimator.
-const DENSITY_FLOOR: f64 = 1e-12;
+pub(super) const DENSITY_FLOOR: f64 = 1e-12;
 
 /// One truncated-Gaussian component of a [`NumericParzen`].
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +158,23 @@ impl NumericParzen {
         density.max(DENSITY_FLOOR).ln()
     }
 
+    /// The same log density computed in log space: `logsumexp` over the
+    /// components' log terms, with no floor.
+    ///
+    /// The opt-in [`with_log_scoring`](super::Tpe::with_log_scoring) path.
+    /// Every term is the one [`log_density`](Self::log_density)
+    /// exponentiates, so where no component underflows the two agree to
+    /// rounding; where every component underflows (a candidate hundreds of
+    /// bandwidths from all of them) this stays finite and ordered while the
+    /// linear sum collapses to the floor, and with it the `l/g` ratio to `1`.
+    pub(crate) fn log_density_log_space(&self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        log_sum_exp(self.components.iter().map(|component| {
+            let z = (x - component.mu) / component.sigma;
+            ln_norm_pdf(z) - component.sigma.ln() - component.mass.ln() + component.weight.ln()
+        }))
+    }
+
     /// Draws one unit coordinate from the mixture.
     ///
     /// Picks a component by weight, then inverts the truncated normal CDF, so
@@ -209,6 +226,9 @@ impl NumericParzen {
 pub(crate) struct CategoricalParzen {
     /// Probability of each category; strictly positive, sums to 1.
     probabilities: Vec<f64>,
+    /// The natural logarithm of each category's unfloored probability, for
+    /// log-space scoring.
+    log_probabilities: Vec<f64>,
 }
 
 impl CategoricalParzen {
@@ -229,6 +249,8 @@ impl CategoricalParzen {
             }
         }
         let total: f64 = counts.iter().sum();
+        let ln_total = if total > 0.0 { total.ln() } else { 0.0 };
+        let log_probabilities = counts.iter().map(|&count| count.ln() - ln_total).collect();
         let inv = if total > 0.0 { 1.0 / total } else { 1.0 };
         for slot in &mut counts {
             // Never exactly zero: `prior_each` is positive whenever
@@ -237,6 +259,7 @@ impl CategoricalParzen {
         }
         Self {
             probabilities: counts,
+            log_probabilities,
         }
     }
 
@@ -250,6 +273,20 @@ impl CategoricalParzen {
             .copied()
             .unwrap_or(DENSITY_FLOOR)
             .ln()
+    }
+
+    /// The log probability of category `index`, unfloored.
+    ///
+    /// The opt-in log-space counterpart of [`log_density`](Self::log_density):
+    /// equal to it whenever the probability is above the floor, which the
+    /// prior guarantees for any sane prior weight. An out-of-range index scores
+    /// `f64::MIN`, finite and below every real category.
+    pub(crate) fn log_density_log_space(&self, index: u32) -> f64 {
+        self.log_probabilities
+            .get(index as usize)
+            .copied()
+            .unwrap_or(f64::MIN)
+            .max(f64::MIN)
     }
 
     /// Draws a category by its probability.

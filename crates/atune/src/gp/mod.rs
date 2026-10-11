@@ -31,7 +31,8 @@
 //! - **Kernel** — the Matérn-5/2 ([`Matern52`]) covariance
 //!   `k(r) = σ_f²·(1 + √5·r/ℓ + 5r²/(3ℓ²))·exp(−√5·r/ℓ)` over the Euclidean
 //!   distance `r = ‖x − x'‖` in unit space, with a single shared lengthscale `ℓ`
-//!   (isotropic; ARD is a later refinement).
+//!   (isotropic by default; per-dimension lengthscales are the opt-in
+//!   [`GpEi::with_ard`]).
 //! - **Heuristic hyperparameters (v1)** — no marginal-likelihood fitting (that is
 //!   the separate MLE path, and the split is deliberate). The objective is
 //!   **standardized** (subtract the mean, divide by the standard deviation) so the
@@ -93,20 +94,47 @@
 //! # Single-objective, and the mixed-space stance
 //!
 //! Expected Improvement is a scalar acquisition, so GP-EI targets a
-//! **single-objective** study; a multi-objective study (or a define-by-run study
-//! with no declared space, or a study still under its warmup floor) falls back to
-//! the [`Qmc`] draw rather than pretending EI is defined. Unlike
+//! **single-objective** study; by default a multi-objective study (or a
+//! define-by-run study with no declared space, or a study still under its warmup
+//! floor) falls back to the [`Qmc`] draw rather than pretending EI is defined
+//! ([`GpEi::with_multi_objective`] models it instead). Unlike
 //! [`Cmaes`](crate::cmaes::Cmaes), GP-EI drives **every** parameter kind through
 //! the one unit-space kernel; a categorical or integer axis is modeled as its
 //! unit encoding and the winner snapped back through
-//! [`from_unit`](Distribution::from_unit), which is a coarse but honest v1 (a
-//! kind-aware kernel is future work).
+//! [`from_unit`](Distribution::from_unit), which is a coarse but honest v1
+//! (the opt-in [`GpEi::with_mixed_space`] is the kind-aware treatment).
+//!
+//! # Opt-in model depth
+//!
+//! Five settings, each **off by default** so default seeded output and every
+//! golden is unchanged, follow Optuna's `GPSampler`
+//! (`optuna/samplers/_gp/sampler.py`, `optuna/_gp/`):
+//!
+//! - [`GpEi::with_ard`] — one lengthscale per dimension ([`ArdMatern52`]),
+//!   fitted by marginal likelihood plus Optuna's prior ([`Gp::fit_map`]).
+//! - [`GpEi::with_constraints`] — one GP per recorded constraint and
+//!   `log EI + Σ ln P[c_j ≤ 0]` against the best feasible trial (`LogCEI`).
+//! - [`GpEi::with_pending_points`] — running trials conditioned on at their
+//!   posterior mean, the kriging believer ([`Gp::condition_on_pending`]); a
+//!   feasible believed value counts as observed for the incumbent or front.
+//! - [`GpEi::with_mixed_space`] — the Hamming distance on categorical axes,
+//!   snapped candidates and an exhaustive search over small discrete axes
+//!   (`optim_mixed.py`).
+//! - [`GpEi::with_multi_objective`] — one GP per objective and log expected
+//!   hypervolume improvement (`LogEHVI`).
+//!
+//! The settings compose, and a setting with nothing to act on (no constraint
+//! recorded, nothing running, one objective) reproduces the default proposal
+//! bit for bit.
 //!
 //! [`Distribution::to_unit`]: atune_core::space::Distribution::to_unit
 //! [`Distribution::from_unit`]: atune_core::space::Distribution::from_unit
 //! [`from_unit`]: atune_core::space::Distribution::from_unit
 //! [`ChaCha8Rng`]: rand_chacha::ChaCha8Rng
 
+mod acquisition;
+mod ard;
+mod ehvi;
 mod erfcx;
 mod kernel;
 // `pub(crate)` (not `pub`) so the sibling `pb2` facade scheduler can reuse the
@@ -116,11 +144,15 @@ pub(crate) mod linalg;
 mod logei;
 mod mle;
 
+pub use acquisition::MAX_PENDING;
 pub use erfcx::{ASYMPTOTIC_THRESHOLD, erfcx};
-pub use kernel::{Matern52, SQRT5, euclidean_distance, matern52, matern52_dlengthscale};
+pub use kernel::{
+    ArdMatern52, Matern52, SQRT5, euclidean_distance, matern52, matern52_dlengthscale,
+    matern52_squared,
+};
 pub use logei::{
-    HALF_LN_2PI, HALF_LN_PI_2, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_pdf, log1mexp,
-    std_normal_cdf,
+    HALF_LN_2PI, HALF_LN_PI_2, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_cdf,
+    log_std_normal_pdf, log1mexp, std_normal_cdf,
 };
 pub use mle::HyperFit;
 
@@ -346,6 +378,43 @@ fn heuristic_lengthscale(inputs: &[Vec<f64>]) -> f64 {
         .unwrap_or(DEFAULT_LENGTHSCALE)
 }
 
+/// The covariance a [`Gp`] uses: the default isotropic Matérn-5/2, or the opt-in
+/// ARD/Hamming one.
+#[derive(Debug, Clone)]
+enum GpKernel {
+    /// One shared lengthscale over the Euclidean distance (the default).
+    Iso(Kernel),
+    /// One lengthscale per dimension, with the Hamming distance on categorical
+    /// axes.
+    Ard(ArdMatern52),
+}
+
+impl GpKernel {
+    /// The covariance between two unit-space points.
+    fn eval(&self, a: &[f64], b: &[f64]) -> f64 {
+        match self {
+            Self::Iso(kernel) => kernel.eval(a, b),
+            Self::Ard(kernel) => kernel.eval(a, b),
+        }
+    }
+
+    /// The prior variance `k(x, x) = σ_f²`.
+    const fn signal_variance(&self) -> f64 {
+        match self {
+            Self::Iso(kernel) => kernel.signal_variance(),
+            Self::Ard(kernel) => kernel.signal_variance(),
+        }
+    }
+
+    /// The isotropic lengthscale, or the ARD kernel's geometric mean.
+    const fn lengthscale(&self) -> f64 {
+        match self {
+            Self::Iso(kernel) => kernel.lengthscale(),
+            Self::Ard(kernel) => kernel.mean_lengthscale(),
+        }
+    }
+}
+
 /// A fitted Gaussian process over the unit hypercube: a posterior mean and
 /// variance at any point, and the logEI acquisition over it.
 ///
@@ -362,7 +431,7 @@ pub struct Gp {
     /// The (standardized) training targets, one per input.
     targets: Vec<f64>,
     /// The Matérn-5/2 kernel with its fixed hyperparameters.
-    kernel: Kernel,
+    kernel: GpKernel,
     /// The observation noise `σ_n²`.
     noise_variance: f64,
     /// The Cholesky factor of `K = k(X, X) + σ_n²·I`.
@@ -375,6 +444,9 @@ pub struct Gp {
     target_std: f64,
     /// The input dimension.
     dim: usize,
+    /// How many leading rows are real observations; the rest are kriging-believer
+    /// fantasies ([`Gp::condition_on_pending`]). Incumbents read only these.
+    observed: usize,
 }
 
 impl Gp {
@@ -480,7 +552,151 @@ impl Gp {
         )
     }
 
-    /// The shared construction: build `K`, factor it, solve for `α`.
+    /// Fits a GP with the **ARD Matérn-5/2** kernel ([`ArdMatern52`]) by
+    /// maximum a posteriori: standardizes exactly as [`Gp::fit`], then fits one
+    /// inverse squared lengthscale per dimension (or one shared value when `ard`
+    /// is `false`), `σ_f²` and `σ_n² ≥ 1e-6` by maximizing the log marginal
+    /// likelihood plus Optuna's prior — Optuna's `fit_kernel_params`
+    /// (`optuna/_gp/gp.py`) with `default_log_prior` (`optuna/_gp/prior.py`).
+    ///
+    /// `categorical` marks the dimensions that use the Hamming distance; it may
+    /// be empty (every dimension continuous). The fit is deterministic (a
+    /// projected L-BFGS from Optuna's all-ones start, no randomness). If the
+    /// fitted model cannot be built, Optuna's all-ones default is used instead.
+    ///
+    /// ```
+    /// use atune::gp::Gp;
+    ///
+    /// // y varies along x0 only.
+    /// let inputs: Vec<Vec<f64>> = (0..12)
+    ///     .map(|i| vec![f64::from(i) / 11.0, f64::from((i * 7) % 12) / 11.0])
+    ///     .collect();
+    /// let targets: Vec<f64> = inputs.iter().map(|x| (6.0 * x[0]).sin()).collect();
+    /// let gp = Gp::fit_map(&inputs, &targets, &[], true)?;
+    /// let ls = gp.lengthscales();
+    /// assert!(ls[0] < ls[1], "the relevant axis gets the shorter lengthscale");
+    /// # Ok::<(), atune::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
+    /// length, has rows of different dimensions, `categorical` is non-empty and
+    /// not one entry per dimension, the targets cannot be standardized, or even
+    /// the default model's covariance is not positive definite.
+    pub fn fit_map(
+        inputs: &[Vec<f64>],
+        targets: &[f64],
+        categorical: &[bool],
+        ard: bool,
+    ) -> Result<Self> {
+        let n = targets.len();
+        if n == 0 || inputs.len() != n {
+            return Err(Error::Sampler(
+                "gp fit needs one input per observation, and at least one".into(),
+            ));
+        }
+        let dim = inputs.first().map_or(0, Vec::len);
+        if inputs.iter().any(|x| x.len() != dim)
+            || (!categorical.is_empty() && categorical.len() != dim)
+        {
+            return Err(Error::Sampler(
+                "gp inputs and categorical mask disagree in dimension".into(),
+            ));
+        }
+        let (mean, std, standardized) = standardize(targets)?;
+        let fit = ard::fit_map(inputs, &standardized, categorical, !ard);
+        let build = |fit: ard::MapFit| {
+            Self::build_general(
+                inputs.to_vec(),
+                standardized.clone(),
+                GpKernel::Ard(ArdMatern52::new(
+                    fit.inverse_squared_lengthscales,
+                    fit.signal_variance,
+                    categorical.to_vec(),
+                )),
+                fit.noise_variance,
+                mean,
+                std,
+                n,
+            )
+        };
+        build(fit).or_else(|_| build(ard::MapFit::default_for(dim)))
+    }
+
+    /// The **kriging believer**: this model conditioned on `pending` points at
+    /// its own posterior mean (Ginsbourger et al. 2010, *Kriging Is Well-Suited
+    /// to Parallelize Optimization*; the strategy Optuna's `LogEHVI` and
+    /// constraint `LogPI` use for running trials, `optuna/_gp/acqf.py`).
+    ///
+    /// The hyperparameters, standardization and incumbent are unchanged: the
+    /// fantasies only collapse the posterior variance near each pending point,
+    /// so an acquisition stops proposing a point a sibling is already evaluating.
+    /// The posterior mean at a pending point is unchanged up to the noise term.
+    ///
+    /// ```
+    /// use atune::gp::Gp;
+    /// use atune::study::Direction;
+    ///
+    /// let gp = Gp::fit(&[vec![0.1], vec![0.5], vec![0.9]], &[1.0, 0.2, 0.8])?;
+    /// let pending = vec![vec![0.3]];
+    /// let believer = gp.condition_on_pending(&pending)?;
+    /// assert_eq!(believer.n_observed(), 3);
+    /// assert_eq!(believer.n_train(), 4);
+    /// assert!(believer.log_ei(&[0.3], Direction::Minimize) < gp.log_ei(&[0.3], Direction::Minimize));
+    /// # Ok::<(), atune::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] when a pending point's dimension differs from the
+    /// model's, or the augmented covariance cannot be factored.
+    pub fn condition_on_pending(&self, pending: &[Vec<f64>]) -> Result<Self> {
+        if pending.iter().any(|x| x.len() != self.dim) {
+            return Err(Error::Sampler(
+                "pending point dimension differs from the gp's".into(),
+            ));
+        }
+        let mut inputs = self.inputs.clone();
+        let mut targets = self.targets.clone();
+        for x in pending {
+            targets.push(self.posterior_standardized(x).0);
+            inputs.push(x.clone());
+        }
+        Self::build_general(
+            inputs,
+            targets,
+            self.kernel.clone(),
+            self.noise_variance,
+            self.target_mean,
+            self.target_std,
+            self.observed,
+        )
+    }
+
+    /// `ln P[f(x) ≤ threshold]` under the posterior at unit-space point `x`, with
+    /// `threshold` in the **objective's own units** — the log probability of
+    /// feasibility of a constraint `c(x) ≤ threshold` (Optuna's `LogPI`,
+    /// `optuna/_gp/acqf.py`, with its `1e-12` stabilizing variance).
+    ///
+    /// ```
+    /// use atune::gp::{Gp, log_std_normal_cdf};
+    ///
+    /// let gp = Gp::with_hyperparameters(&[vec![0.0], vec![1.0]], &[-1.0, 1.0], 1.0, 1.0, 1e-6)?;
+    /// let (mean, variance) = gp.posterior(&[0.25]);
+    /// let want = log_std_normal_cdf((0.0 - mean) / (variance + 1e-12).sqrt());
+    /// assert!((gp.log_prob_below(&[0.25], 0.0) - want).abs() < 1e-12);
+    /// # Ok::<(), atune::Error>(())
+    /// ```
+    #[must_use]
+    pub fn log_prob_below(&self, x: &[f64], threshold: f64) -> f64 {
+        let (mean, variance) = self.posterior_standardized(x);
+        let threshold = (threshold - self.target_mean) / self.target_std;
+        let sigma = (variance + 1e-12).sqrt();
+        log_std_normal_cdf((threshold - mean) / sigma)
+    }
+
+    /// The shared construction with every observation real.
     fn build(
         inputs: Vec<Vec<f64>>,
         targets: Vec<f64>,
@@ -488,6 +704,32 @@ impl Gp {
         noise_variance: f64,
         target_mean: f64,
         target_std: f64,
+    ) -> Result<Self> {
+        let observed = inputs.len();
+        Self::build_general(
+            inputs,
+            targets,
+            GpKernel::Iso(kernel),
+            noise_variance,
+            target_mean,
+            target_std,
+            observed,
+        )
+    }
+
+    /// The shared construction: build `K`, factor it, solve for `α`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the model's full state; a private constructor"
+    )]
+    fn build_general(
+        inputs: Vec<Vec<f64>>,
+        targets: Vec<f64>,
+        kernel: GpKernel,
+        noise_variance: f64,
+        target_mean: f64,
+        target_std: f64,
+        observed: usize,
     ) -> Result<Self> {
         let n = inputs.len();
         if n == 0 {
@@ -544,6 +786,7 @@ impl Gp {
             target_mean,
             target_std,
             dim,
+            observed: observed.min(n),
         })
     }
 
@@ -577,26 +820,26 @@ impl Gp {
 
     /// The logEI acquisition at unit-space point `x`, against the best observed
     /// (standardized) target, directed by `direction`.
+    ///
+    /// Kriging-believer fantasies ([`Gp::condition_on_pending`]) never become the
+    /// incumbent: only real observations count.
     #[must_use]
     pub fn log_ei(&self, x: &[f64], direction: Direction) -> f64 {
+        self.log_ei_with_best(x, direction, self.best_target(direction))
+    }
+
+    /// The logEI acquisition at `x` against an explicit standardized incumbent.
+    fn log_ei_with_best(&self, x: &[f64], direction: Direction, best: f64) -> f64 {
         let (mean, variance) = self.posterior_standardized(x);
-        log_ei(
-            mean,
-            variance.sqrt(),
-            self.best_target(direction),
-            direction,
-        )
+        log_ei(mean, variance.sqrt(), best, direction)
     }
 
     /// The best observed (standardized) target for `direction`.
     fn best_target(&self, direction: Direction) -> f64 {
+        let observed = self.targets.iter().copied().take(self.observed);
         match direction {
-            Direction::Minimize => self.targets.iter().copied().fold(f64::INFINITY, f64::min),
-            Direction::Maximize => self
-                .targets
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max),
+            Direction::Minimize => observed.fold(f64::INFINITY, f64::min),
+            Direction::Maximize => observed.fold(f64::NEG_INFINITY, f64::max),
         }
     }
 
@@ -604,7 +847,7 @@ impl Gp {
     /// the acquisition search.
     fn best_input(&self, direction: Direction) -> Option<Vec<f64>> {
         let mut best: Option<(usize, f64)> = None;
-        for (index, &target) in self.targets.iter().enumerate() {
+        for (index, &target) in self.targets.iter().take(self.observed).enumerate() {
             let better = match (best, direction) {
                 (None, _) => true,
                 (Some((_, incumbent)), Direction::Minimize) => target < incumbent,
@@ -617,10 +860,27 @@ impl Gp {
         best.and_then(|(index, _)| self.inputs.get(index).cloned())
     }
 
-    /// The number of training points.
+    /// The number of training points, including kriging-believer fantasies.
     #[must_use]
     pub fn n_train(&self) -> usize {
         self.inputs.len()
+    }
+
+    /// The number of real observations (training points that are not
+    /// kriging-believer fantasies).
+    #[must_use]
+    pub const fn n_observed(&self) -> usize {
+        self.observed
+    }
+
+    /// The per-dimension lengthscales: the shared `ℓ` repeated for the default
+    /// isotropic kernel, `1/√w_d` for the ARD kernel ([`Gp::fit_map`]).
+    #[must_use]
+    pub fn lengthscales(&self) -> Vec<f64> {
+        match &self.kernel {
+            GpKernel::Iso(kernel) => vec![kernel.lengthscale(); self.dim],
+            GpKernel::Ard(kernel) => kernel.lengthscales(),
+        }
     }
 
     /// The input dimension.
@@ -629,7 +889,8 @@ impl Gp {
         self.dim
     }
 
-    /// The kernel lengthscale `ℓ`.
+    /// The kernel lengthscale `ℓ` — for the ARD kernel ([`Gp::fit_map`]), the
+    /// geometric mean of [`Gp::lengthscales`].
     #[must_use]
     pub const fn lengthscale(&self) -> f64 {
         self.kernel.lengthscale()
@@ -687,6 +948,37 @@ struct Config {
     /// Where the GP hyperparameters come from — MLE (default) or the
     /// median heuristic.
     hyper_fit: HyperFit,
+    /// The opt-in model-depth settings, a set of `DEPTH_*` bits (all off by
+    /// default).
+    depth: u8,
+}
+
+/// [`GpEi::with_ard`]: one lengthscale per dimension, fitted by MAP.
+const DEPTH_ARD: u8 = 1;
+/// [`GpEi::with_mixed_space`]: the Hamming kernel and the discrete search.
+const DEPTH_MIXED: u8 = 1 << 1;
+/// [`GpEi::with_constraints`]: per-constraint GPs and the feasibility terms.
+const DEPTH_CONSTRAINTS: u8 = 1 << 2;
+/// [`GpEi::with_pending_points`]: kriging-believer conditioning.
+const DEPTH_PENDING: u8 = 1 << 3;
+/// [`GpEi::with_multi_objective`]: log EHVI.
+const DEPTH_MULTI: u8 = 1 << 4;
+
+impl Config {
+    /// Whether the `flag` setting is on.
+    const fn has(&self, flag: u8) -> bool {
+        self.depth & flag != 0
+    }
+
+    /// The configuration with the `flag` setting turned on or off.
+    const fn with(mut self, flag: u8, on: bool) -> Self {
+        self.depth = if on {
+            self.depth | flag
+        } else {
+            self.depth & !flag
+        };
+        self
+    }
 }
 
 impl Default for GpEi {
@@ -708,6 +1000,7 @@ impl GpEi {
                 refinement_rounds: DEFAULT_REFINEMENT_ROUNDS,
                 warmup: None,
                 hyper_fit: HyperFit::Mle,
+                depth: 0,
             },
         }
     }
@@ -761,6 +1054,121 @@ impl GpEi {
     #[must_use]
     pub const fn hyperparameter_fit(&self) -> HyperFit {
         self.config.hyper_fit
+    }
+
+    /// Turns **automatic relevance determination** on or off.
+    ///
+    /// Off by default (one shared lengthscale, the [`HyperFit`] source). On, the
+    /// GP uses [`ArdMatern52`] with one lengthscale per dimension, fitted with
+    /// [`Gp::fit_map`] — the marginal likelihood plus Optuna's prior, as
+    /// Optuna's `GPSampler` (`optuna/_gp/gp.py`, `optuna/_gp/prior.py`) — so an
+    /// irrelevant parameter stops diluting the distance. The ARD fit replaces
+    /// [`HyperFit`] for every model of the decision.
+    ///
+    /// ```
+    /// use atune::sampler::GpEi;
+    ///
+    /// assert!(!GpEi::new().ard());
+    /// assert!(GpEi::new().with_ard(true).ard());
+    /// ```
+    #[must_use]
+    pub const fn with_ard(mut self, on: bool) -> Self {
+        self.config = self.config.with(DEPTH_ARD, on);
+        self
+    }
+
+    /// Whether automatic relevance determination is on.
+    #[must_use]
+    pub const fn ard(&self) -> bool {
+        self.config.has(DEPTH_ARD)
+    }
+
+    /// Turns the **mixed-space** (categorical-aware) treatment on or off.
+    ///
+    /// Off by default (every axis is its unit encoding under the Euclidean
+    /// kernel, and the winner is snapped once at the end). On, following Optuna
+    /// (`optuna/_gp/gp.py`, `optuna/_gp/optim_mixed.py`): categorical and boolean
+    /// axes use the **Hamming distance** in the kernel (fitted with
+    /// [`Gp::fit_map`]; a shared lengthscale unless [`with_ard`](Self::with_ard)
+    /// is also on); acquisition candidates are snapped to legal values; and the
+    /// coordinate refinement tries **every choice** of a categorical axis, or of
+    /// a discrete axis with at most 16 values, instead of a continuous step.
+    #[must_use]
+    pub const fn with_mixed_space(mut self, on: bool) -> Self {
+        self.config = self.config.with(DEPTH_MIXED, on);
+        self
+    }
+
+    /// Whether the mixed-space treatment is on.
+    #[must_use]
+    pub const fn mixed_space(&self) -> bool {
+        self.config.has(DEPTH_MIXED)
+    }
+
+    /// Turns the **constrained acquisition** on or off.
+    ///
+    /// Off by default (constraints are ignored and the view stays raw). On, each
+    /// recorded constraint (**`≤ 0` satisfied**) gets its own GP, and the
+    /// acquisition is `log EI + Σ_j ln P[c_j(x) ≤ 0]` against the best
+    /// **feasible** trial — Optuna's `LogCEI` (`optuna/_gp/acqf.py`; Gardner et
+    /// al. 2014). While no trial is feasible only the feasibility terms count.
+    /// A constraint is modeled from the trials that recorded it; a trial that
+    /// recorded none counts as feasible. The study attaches constraint values to
+    /// the ask-time view ([`reads_constraints`](Sampler::reads_constraints)).
+    #[must_use]
+    pub const fn with_constraints(mut self, on: bool) -> Self {
+        self.config = self.config.with(DEPTH_CONSTRAINTS, on);
+        self
+    }
+
+    /// Whether the constrained acquisition is on.
+    #[must_use]
+    pub const fn constraints(&self) -> bool {
+        self.config.has(DEPTH_CONSTRAINTS)
+    }
+
+    /// Turns **pending-point** conditioning for parallel asks on or off.
+    ///
+    /// Off by default. On, every running trial with all parameters recorded (the
+    /// most recent [`MAX_PENDING`]) is added to each GP at its posterior mean —
+    /// the kriging believer ([`Gp::condition_on_pending`]) — so parallel workers
+    /// stop proposing the same point. As in the classic kriging believer, a
+    /// believed value counts as observed: it can become the logEI incumbent or
+    /// join the EHVI front (never a warm start), when every constraint model
+    /// believes it feasible. Without that, a running trial whose believed value
+    /// already beats the incumbent leaves EI unchanged and the next ask repeats
+    /// it. Parallel output stays replayable, not pre-determined, as for every
+    /// history-dependent sampler.
+    #[must_use]
+    pub const fn with_pending_points(mut self, on: bool) -> Self {
+        self.config = self.config.with(DEPTH_PENDING, on);
+        self
+    }
+
+    /// Whether pending-point conditioning is on.
+    #[must_use]
+    pub const fn pending_points(&self) -> bool {
+        self.config.has(DEPTH_PENDING)
+    }
+
+    /// Turns the **multi-objective** acquisition on or off.
+    ///
+    /// Off by default (a multi-objective study falls back to the space-filling
+    /// draw). On, each objective gets its own GP and the acquisition is the log
+    /// expected hypervolume improvement over the (feasible) observed front —
+    /// Optuna's `LogEHVI` (`optuna/_gp/acqf.py`; Daulton et al. 2020) with a
+    /// seeded Monte-Carlo estimate. A front whose box partition exceeds 2048
+    /// boxes falls back to the space-filling draw.
+    #[must_use]
+    pub const fn with_multi_objective(mut self, on: bool) -> Self {
+        self.config = self.config.with(DEPTH_MULTI, on);
+        self
+    }
+
+    /// Whether the multi-objective acquisition is on.
+    #[must_use]
+    pub const fn multi_objective(&self) -> bool {
+        self.config.has(DEPTH_MULTI)
     }
 
     /// The configured number of acquisition candidates.
@@ -909,6 +1317,9 @@ impl Sampler for GpEi {
         if space.is_empty() {
             return Ok(Assignment::new());
         }
+        if self.uses_extended_path() {
+            return self.sample_extended(study, trial, space);
+        }
         // Expected Improvement is a scalar acquisition: a multi-objective study
         // is not modeled, and falls back to the space-filling draw.
         let [direction] = study.directions() else {
@@ -979,6 +1390,11 @@ impl Sampler for GpEi {
         Ok(None)
     }
 
+    /// `true` exactly when [`GpEi::with_constraints`] is on.
+    fn reads_constraints(&self) -> bool {
+        self.config.has(DEPTH_CONSTRAINTS)
+    }
+
     /// A no-op: GP-EI's only randomness is the acquisition candidate set, keyed on
     /// [`TrialMeta::sampler_seed`](atune_core::trial::TrialMeta::sampler_seed), so
     /// there is no auxiliary stream for a reseed to move — the same argument
@@ -986,5 +1402,7 @@ impl Sampler for GpEi {
     fn reseed(&self, _seed: u64) {}
 }
 
+#[cfg(test)]
+mod depth_tests;
 #[cfg(test)]
 mod tests;

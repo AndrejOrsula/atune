@@ -38,6 +38,10 @@ LOCK_SPECS = (
         Path(".github/release/python-docs-build-requirements.txt"),
     ),
     (
+        Path(".github/release/python-interop-requirements.in"),
+        Path(".github/release/python-interop-requirements.txt"),
+    ),
+    (
         Path(".github/release/python-benchmark-requirements.in"),
         Path(".github/release/python-benchmark-requirements.txt"),
     ),

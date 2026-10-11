@@ -228,6 +228,24 @@ jobs:
       - name: cargo test
         run: cargo test --locked --workspace --all-targets
 
+      # Explicit ignored gate: missing/wrong Optuna fails; no probe-and-skip.
+      # An owned venv isolates this lock from atune_py and the benchmark baseline.
+      - name: Optuna 5 interop round trips
+        shell: bash
+        run: |
+          set -euo pipefail
+          interop_dir="$(mktemp -d "${RUNNER_TEMP}/atune-optuna5.XXXXXX")"
+          trap 'rm -rf -- "${interop_dir}"; test ! -e "${interop_dir}"' EXIT
+          python -m venv "${interop_dir}/venv"
+          interop_python="${interop_dir}/venv/bin/python"
+          "${interop_python}" -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: -r .github/release/python-interop-requirements.txt
+          "${interop_python}" -c 'import sys, optuna; assert sys.version_info[:2] == (3, 10); assert optuna.__version__ == "5.0.0"; print(sys.version, optuna.__version__)'
+          ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune_cli \
+            --test optuna_export --test optuna_import --test optuna_rdb -- --ignored
+          ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune \
+            --features optuna-compat,optuna-rdb --lib optuna_compat -- --ignored
+
       # `--all-targets` deliberately EXCLUDES doctests, so this step is not
       # redundant: without it the doc examples — which are the executable
       # statement of several load-bearing contracts — are never even compiled.

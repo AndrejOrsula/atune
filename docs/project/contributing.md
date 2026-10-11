@@ -92,6 +92,20 @@ Four traps in that list, each of which has cost this project a bug:
   solo-feature test runs today — and so should you if you touched feature-gated
   code.
 
+The Optuna interop gate uses an isolated CPython 3.10 environment installed with
+`python -m pip install --require-hashes --only-binary=:all: -r .github/release/python-interop-requirements.txt`.
+Point `ATUNE_OPTUNA_PYTHON` at that environment's interpreter, then run:
+
+```sh
+ATUNE_OPTUNA_PYTHON=/path/to/venv/bin/python cargo test --locked -p atune_cli --test optuna_export --test optuna_import --test optuna_rdb -- --ignored
+ATUNE_OPTUNA_PYTHON=/path/to/venv/bin/python cargo test --locked -p atune --features optuna-compat,optuna-rdb --lib optuna_compat -- --ignored
+```
+
+These tests fail on a missing import or a version other than Optuna 5.0.0.
+The Rust workflow runs this gate on its self-hosted release runner, in an owned
+venv; the benchmark lock remains at its measured Optuna 4.9.0 baseline.
+Refresh-check Python locks with `UV_PYTHON=python3.10 python3 .github/release/check_python_locks.py`.
+
 ### Numerical validation
 
 For numerical work, pin each non-trivial algorithm with a multi-step exact
@@ -202,7 +216,8 @@ drift. Never hand-edit one: change the code, run
 1. **A page is one file plus one `nav:` line** in `mkdocs.yml`; either alone
    fails the build.
 1. **An example is one file per language** plus its `parity.toml` entry.
-1. **`docs/requirements.in` is capped at four direct dependencies.**
+1. **`docs/requirements.in` is capped at four direct dependencies.** Bounds
+   on transitive packages go in `docs/requirements-constraints.txt`.
 
 Build the site with `uv run --with-requirements docs/requirements.txt mkdocs serve` from an environment that has the wheel installed. Public documentation should cite sources its readers can access.
 

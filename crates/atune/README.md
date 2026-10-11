@@ -58,7 +58,14 @@ The same study as a runnable file, with its output printed, is
   move yourself.
 - **For reinforcement learning** — the multi-seed `SeedProtocol` (paired common
   random numbers, a choice of aggregate, a disjoint test-seed re-evaluation
-  stage), PBT/PB2 fork lineages, and an in-loop `online` tuner.
+  stage), PBT/PB2 fork lineages with opt-in restarts and recipe export,
+  checkpoint and recipe estimands with a per-trial resource ledger, and an
+  in-loop `online` tuner. Behind `pb2`, `InRunPopulation` controls members
+  sharing one run; `Ipbt` adds synchronous oversampling, stagnation-triggered
+  shrink-and-perturb restarts, doubled intervals, and restart-level BO. The host
+  applies its ordered weight actions and keeps archived winner checkpoints;
+  `snapshot`/`restore` persist the controller. See the
+  [population training guide](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
 - **Interoperability** — Optuna journal import and export plus RDB-SQLite export
   (`optuna-compat` / `optuna-rdb`), so an atune study opens in
   optuna-dashboard and an Optuna study imports into a backend that supports

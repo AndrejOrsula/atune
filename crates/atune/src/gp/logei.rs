@@ -87,6 +87,41 @@ pub fn std_normal_cdf(u: f64) -> f64 {
     0.5 * libm::erfc(-u / SQRT2)
 }
 
+/// `ln Φ(z)`, the log standard-normal cdf, finite deep into the lower tail.
+///
+/// The constrained acquisition's log probability of feasibility (Optuna's
+/// `LogPI`, `torch.special.log_ndtr`, in `optuna/_gp/acqf.py`). Three branches
+/// keep full relative precision: `ln(1 − Φ(−z))` through `ln_1p` for `z > 0`,
+/// `ln(½·erfc(−z/√2))` on `(−1, 0]`, and for `z ≤ −1` the scaled form
+/// `ln(½·erfcx(−z/√2)) − z²/2`, which stays finite where `Φ(z)` itself
+/// underflows to `0` (below `z ≈ −38`).
+///
+/// ```
+/// use atune::gp::{log_std_normal_cdf, std_normal_cdf};
+///
+/// assert!((log_std_normal_cdf(0.0) - 0.5_f64.ln()).abs() < 1e-15);
+/// assert!((log_std_normal_cdf(1.5) - std_normal_cdf(1.5).ln()).abs() < 1e-14);
+/// // Φ(−40) underflows, its logarithm does not: ≈ −804.608.
+/// assert_eq!(std_normal_cdf(-40.0), 0.0);
+/// assert!((log_std_normal_cdf(-40.0) + 804.608_442_013_753_8).abs() < 1e-9);
+/// ```
+#[must_use]
+pub fn log_std_normal_cdf(z: f64) -> f64 {
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    if z == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if z > 0.0 {
+        (-0.5 * libm::erfc(z / SQRT2)).ln_1p()
+    } else if z > -1.0 {
+        (0.5 * libm::erfc(-z / SQRT2)).ln()
+    } else {
+        (0.5 * erfcx(-z / SQRT2)).ln() - 0.5 * z * z
+    }
+}
+
 /// `ln(1 − eˣ)` for `x < 0` (Mächler 2012).
 ///
 /// Splits at `-ln 2` so that each side keeps full precision: nearer `0` the
@@ -188,7 +223,8 @@ pub fn log_ei(mean: f64, sigma: f64, best: f64, direction: Direction) -> f64 {
 )]
 mod tests {
     use super::{
-        HALF_LN_2PI, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_pdf, log1mexp, std_normal_cdf,
+        HALF_LN_2PI, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_cdf, log_std_normal_pdf,
+        log1mexp, std_normal_cdf,
     };
     use atune_core::study::Direction;
 
@@ -394,5 +430,25 @@ mod tests {
             log_ei(1.0, f64::NAN, 0.0, Direction::Maximize),
             f64::NEG_INFINITY
         );
+    }
+
+    /// `ln Φ` against a 50-dps `mpmath` `log(ncdf(z))` across all three branches,
+    /// including the deep tail where `Φ` underflows.
+    #[test]
+    fn log_std_normal_cdf_matches_the_reference() {
+        let cases: &[(f64, f64)] = &[
+            (-40.0, -804.608_442_013_753_788_166_6),
+            (-5.0, -15.064_998_393_988_725_736),
+            (-1.0, -1.841_021_645_009_263_505_8),
+            (-0.5, -1.175_911_761_593_618_608_9),
+            (3.0, -0.001_350_809_964_748_193_798_8),
+            (10.0, -7.619_853_024_160_526_066e-24),
+        ];
+        for &(z, want) in cases {
+            close(log_std_normal_cdf(z), want, 1e-12, &format!("ln Φ({z})"));
+        }
+        assert_eq!(log_std_normal_cdf(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(log_std_normal_cdf(f64::INFINITY), 0.0);
+        assert!(log_std_normal_cdf(f64::NAN).is_nan());
     }
 }

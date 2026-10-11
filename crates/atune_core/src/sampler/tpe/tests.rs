@@ -18,7 +18,8 @@
 )]
 
 use super::{
-    Draw, Obs, ParamEstimator, Tpe, decompose, normalize_loss, recency_weights, split_point,
+    Draw, Obs, ParamEstimator, Tpe, decompose, motpe_reference, normalize_loss, recency_weights,
+    split_multi_objective, split_point,
 };
 use crate::clock::ManualClock;
 use crate::error::Result;
@@ -233,6 +234,7 @@ fn model_group_samples_near_the_good_region() {
         obs.push(Obs {
             number: k,
             loss: objective,
+            losses: vec![objective],
             violation: 0.0,
             coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
             pending: false,
@@ -835,6 +837,7 @@ fn a_feasibility_first_split_samples_the_feasible_region() {
                 Obs {
                     number: k,
                     loss: (x - 0.25).powi(2),
+                    losses: vec![(x - 0.25).powi(2)],
                     violation: if tpe.constraints() {
                         (0.5 - x).max(0.0)
                     } else {
@@ -966,4 +969,752 @@ fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
     };
     assert_eq!(constraint_rows(Tpe::new()), 0);
     assert_eq!(constraint_rows(Tpe::new().with_constraints(true)), 5);
+}
+
+// ============================================================ OPT-IN SETTINGS
+
+/// The space every opt-in setting is exercised on: every numeric kind,
+/// including log, stepped, integer and log-integer, plus a categorical and a
+/// boolean.
+fn mixed_space() -> SpaceSchema {
+    SpaceSchema::new([
+        ParamSpec::new("cont", Distribution::float(-2.5, 6.0).unwrap()).unwrap(),
+        ParamSpec::new("log", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
+        ParamSpec::new("step", Distribution::float_step(0.0, 11.0, 3.0).unwrap()).unwrap(),
+        ParamSpec::new("ints", Distribution::int(-7, 7).unwrap()).unwrap(),
+        ParamSpec::new("intlog", Distribution::int_log(1, 1024).unwrap()).unwrap(),
+        ParamSpec::new(
+            "cat",
+            Distribution::cat_labels(["adam", "sgd", "rms"]).unwrap(),
+        )
+        .unwrap(),
+        ParamSpec::new("flag", Distribution::boolean()).unwrap(),
+    ])
+    .unwrap()
+}
+
+/// A deterministic objective over [`mixed_space`] that every parameter moves.
+fn mixed_objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+    let cont = ctx.suggest_f64("cont", -2.5..=6.0, Scale::Linear)?;
+    let log = ctx.suggest_f64("log", 1e-5..=1e-1, Scale::Log)?;
+    let step = ctx
+        .suggest("step", &Distribution::float_step(0.0, 11.0, 3.0)?)?
+        .as_f64()
+        .unwrap_or(0.0);
+    let ints = ctx.suggest_int("ints", -7..=7, Scale::Linear)?;
+    let intlog = ctx.suggest_int("intlog", 1..=1024, Scale::Log)?;
+    let cat = ctx.suggest_cat("cat", &["adam", "sgd", "rms"])?;
+    let flag = ctx.suggest_bool("flag")?;
+    let mut value = (cont - 1.0).powi(2) + (log.log10() + 3.0).powi(2) + (step - 6.0).powi(2) / 9.0;
+    value += (ints as f64 - 2.0).powi(2) / 4.0 + ((intlog as f64).log2() - 5.0).powi(2) / 4.0;
+    value += if cat == 1 { 0.0 } else { 1.0 };
+    value += if flag { 0.0 } else { 0.5 };
+    Ok(value.into())
+}
+
+/// Runs `sampler` on [`mixed_space`] for `trials` sequential trials.
+fn mixed_study(sampler: Tpe, seed: u64, trials: u64) -> Study {
+    let study = Study::builder()
+        .sampler(Arc::new(sampler))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(trials))
+        .create(
+            StudyConfig::new("opt-in")
+                .with_seed(seed)
+                .with_space(mixed_space()),
+        )
+        .unwrap();
+    study.optimize(mixed_objective).unwrap();
+    study
+}
+
+/// An FNV-1a digest of every sampled value's exact bits, in trial order.
+fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut eat = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (number, assignment) in map {
+        eat(&number.to_le_bytes());
+        for spec in &mixed_space() {
+            eat(spec.name().as_bytes());
+            match assignment.get(spec.name()) {
+                Some(ParamValue::F64(v)) => eat(&v.to_bits().to_le_bytes()),
+                Some(ParamValue::I64(v)) => eat(&v.to_le_bytes()),
+                Some(ParamValue::Cat(v)) => eat(&v.to_le_bytes()),
+                Some(ParamValue::Bool(v)) => eat(&[u8::from(*v)]),
+                None => eat(b"-"),
+            }
+        }
+    }
+    hash
+}
+
+/// THE DEFAULT-OUTPUT PIN. The seeded default trace over every parameter kind
+/// is the one the sampler produced before the opt-in kernels existed: the
+/// digest was captured from an earlier source revision, before any of them was written.
+/// A change here changes every default TPE study's seeded output and needs its
+/// own decision; regenerating the digest is not a repair.
+///
+/// Pinned on Linux x86-64 only: the trace runs through the platform's `exp`
+/// and `ln`, which other C libraries may round differently in the last bit.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_default_seeded_trace_is_pinned() {
+    let digest = trace_digest(&param_map(&mixed_study(Tpe::new(), 7, 40)));
+    assert_eq!(digest, 0xb17c_b523_674f_127b, "got {digest:#018x}");
+}
+
+/// Building the sampler with every opt-in setting explicitly off is the
+/// default sampler: equal configuration, and the same seeded trace bit for
+/// bit, through both the relative and the define-by-run independent path.
+#[test]
+fn opt_in_settings_explicitly_off_are_the_default() {
+    let off = Tpe::new()
+        .with_multivariate(false)
+        .with_discrete_kernels(false)
+        .with_log_scoring(false);
+    assert_eq!(off, Tpe::new());
+    assert!(!off.multivariate() && !off.discrete_kernels() && !off.log_scoring());
+    assert_eq!(
+        param_map(&mixed_study(Tpe::new(), 7, 40)),
+        param_map(&mixed_study(off, 7, 40))
+    );
+    assert_eq!(
+        param_map(&define_by_run_study(Tpe::new(), 3, 30)),
+        param_map(&define_by_run_study(off, 3, 30))
+    );
+}
+
+/// A define-by-run study (no declared space), so every parameter goes through
+/// [`Sampler::sample_independent`].
+fn define_by_run_study(sampler: Tpe, seed: u64, trials: u64) -> Study {
+    let study = Study::builder()
+        .sampler(Arc::new(sampler.with_startup_trials(5)))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(trials))
+        .create(StudyConfig::new("dbr-opt-in").with_seed(seed))
+        .unwrap();
+    study.optimize(mixed_objective).unwrap();
+    study
+}
+
+/// Every opt-in setting, alone and together, is deterministic for a seed,
+/// keeps every value in its support on both sampling paths, and — except log
+/// scoring, which changes nothing where nothing underflows — changes the
+/// trace.
+#[test]
+fn each_opt_in_setting_is_deterministic_and_stays_in_support() {
+    let configurations = [
+        ("multivariate", Tpe::new().with_multivariate(true), true),
+        ("discrete", Tpe::new().with_discrete_kernels(true), true),
+        ("log", Tpe::new().with_log_scoring(true), false),
+        (
+            "all",
+            Tpe::new()
+                .with_multivariate(true)
+                .with_discrete_kernels(true)
+                .with_log_scoring(true),
+            true,
+        ),
+    ];
+    let default = param_map(&mixed_study(Tpe::new(), 7, 40));
+    let space = mixed_space();
+    for (label, tpe, moves) in configurations {
+        for (first, second) in [
+            (mixed_study(tpe, 7, 40), mixed_study(tpe, 7, 40)),
+            (
+                define_by_run_study(tpe, 3, 30),
+                define_by_run_study(tpe, 3, 30),
+            ),
+        ] {
+            let trace = param_map(&first);
+            assert_eq!(trace, param_map(&second), "[{label}] same seed, same trace");
+            for (number, assignment) in &trace {
+                for spec in &space {
+                    let value = assignment.get(spec.name()).unwrap();
+                    assert!(
+                        spec.distribution().contains(value),
+                        "[{label}] trial {number}: {} = {value:?} outside its support",
+                        spec.name()
+                    );
+                }
+            }
+        }
+        let trace = param_map(&mixed_study(tpe, 7, 40));
+        if moves {
+            assert_ne!(trace, default, "[{label}] the setting must matter");
+        }
+    }
+}
+
+/// The constant liar still repels the sample from pending trials with every
+/// opt-in setting on: running trials enter the joint mixtures' bad set.
+#[test]
+fn constant_liar_repels_under_the_opt_in_kernels() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let mut base = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
+    for k in 0..30_u64 {
+        let x = f64::from(u32::try_from(k).unwrap()) / 30.0;
+        base.upsert(completed(k, "x", &dist, x, x));
+    }
+    let mut crowded = base.clone();
+    for k in 0..15_u64 {
+        crowded.upsert(running(100 + k, "x", &dist, 0.03));
+    }
+    let tpe = Tpe::new()
+        .with_startup_trials(0)
+        .with_ei_candidates(64)
+        .with_multivariate(true)
+        .with_discrete_kernels(true)
+        .with_log_scoring(true);
+    let probe = meta(1000, 42);
+    let x_of = |tpe: Tpe, view: &StudyView| {
+        tpe.sample_relative(view, &probe, &space)
+            .unwrap()
+            .get("x")
+            .and_then(ParamValue::as_f64)
+            .unwrap()
+    };
+    let without = x_of(tpe, &base);
+    let with = x_of(tpe, &crowded);
+    assert!(with > without, "with = {with}, without = {without}");
+    assert_eq!(x_of(tpe.with_constant_liar(false), &crowded), without);
+}
+
+/// The two-dimensional liar under the multivariate kernel: running trials
+/// enter the bad mixture of product kernels as joint rows, so crowding the
+/// good corner moves the joint proposal away from it.
+#[test]
+fn constant_liar_repels_the_joint_proposal_in_two_dimensions() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([
+        ParamSpec::new("x", dist.clone()).unwrap(),
+        ParamSpec::new("y", dist.clone()).unwrap(),
+    ])
+    .unwrap();
+    // A trial at `(x, y)`: complete with `objective`, or running without one.
+    let at = |number: u64, x: f64, y: f64, objective: Option<f64>| {
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+        trial.state = if objective.is_some() {
+            TrialState::Complete
+        } else {
+            TrialState::Running
+        };
+        for (name, value) in [("x", x), ("y", y)] {
+            trial.params.insert(name, ParamValue::F64(value));
+            trial.distributions.insert(name.to_owned(), dist.clone());
+        }
+        trial.values = objective.map(|value| vec![value]);
+        trial
+    };
+
+    // History: objective `x + y` on a 6 × 6 grid, so the good corner is the
+    // origin. The crowded view floods that corner with running trials.
+    let mut base = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
+    for i in 0..6_u32 {
+        for j in 0..6_u32 {
+            let (x, y) = (f64::from(i) / 6.0, f64::from(j) / 6.0);
+            base.upsert(at(u64::from(6 * i + j), x, y, Some(x + y)));
+        }
+    }
+    let mut crowded = base.clone();
+    for k in 0..15_u64 {
+        crowded.upsert(at(100 + k, 0.03, 0.03, None));
+    }
+
+    let tpe = Tpe::new()
+        .with_startup_trials(0)
+        .with_ei_candidates(64)
+        .with_multivariate(true);
+    let probe = meta(1000, 42);
+    let xy_of = |tpe: Tpe, view: &StudyView| {
+        let sampled = tpe.sample_relative(view, &probe, &space).unwrap();
+        let coordinate = |name| sampled.get(name).and_then(ParamValue::as_f64).unwrap();
+        (coordinate("x"), coordinate("y"))
+    };
+    let from_crowd = |(x, y): (f64, f64)| (x - 0.03).hypot(y - 0.03);
+
+    let without = xy_of(tpe, &base);
+    let with = xy_of(tpe, &crowded);
+    assert_ne!(with, without, "the liar must change the joint sample");
+    assert!(
+        from_crowd(with) > from_crowd(without),
+        "the liar must repel the joint sample from the crowd \
+         (with = {with:?}, without = {without:?})"
+    );
+    // The controls: with the liar off the running trials are invisible, and
+    // the crowded proposal is the joint kernel's, not the marginals'.
+    assert_eq!(xy_of(tpe.with_constant_liar(false), &crowded), without);
+    assert_ne!(
+        xy_of(tpe.with_multivariate(false), &crowded),
+        with,
+        "the multivariate kernel must produce the crowded proposal"
+    );
+}
+
+/// Log-space scoring equals the linear score wherever the linear sum is
+/// representable above its floor, for both default estimator kinds and the
+/// discrete kernels.
+#[test]
+fn log_scoring_equals_linear_scoring_where_nothing_underflows() {
+    let float = Distribution::float(0.0, 1.0).unwrap();
+    let good: Vec<(Draw, f64)> = (0..12)
+        .map(|k| (Draw::Unit(0.2 + 0.01 * f64::from(k)), 1.0))
+        .collect();
+    let bad: Vec<(Draw, f64)> = (0..30)
+        .map(|k| (Draw::Unit(f64::from(k) / 30.0), 1.0))
+        .collect();
+    let numeric = ParamEstimator::build(&float, &good, &bad, 1.0, 0.02);
+    let ints = Distribution::int(0, 20).unwrap();
+    let discrete = ParamEstimator::build_with(&ints, &good, &bad, 1.0, 0.02, true);
+    for k in 0..=20 {
+        let x = f64::from(k) / 20.0;
+        for estimator in [&numeric, &discrete] {
+            let linear = estimator.score_with(Draw::Unit(x), false);
+            let log = estimator.score_with(Draw::Unit(x), true);
+            assert!((linear - log).abs() < 1e-12, "x = {x}: {linear} vs {log}");
+        }
+    }
+    let cat = Distribution::cat_labels(["a", "b", "c"]).unwrap();
+    let good = [
+        (Draw::Cat(0), 1.0),
+        (Draw::Cat(0), 1.0),
+        (Draw::Cat(1), 1.0),
+    ];
+    let bad = [(Draw::Cat(2), 1.0), (Draw::Cat(1), 1.0)];
+    for estimator in [
+        ParamEstimator::build(&cat, &good, &bad, 1.0, 0.02),
+        ParamEstimator::build_with(&cat, &good, &bad, 1.0, 0.02, true),
+    ] {
+        for c in 0..3 {
+            let linear = estimator.score_with(Draw::Cat(c), false);
+            let log = estimator.score_with(Draw::Cat(c), true);
+            assert!((linear - log).abs() < 1e-12, "c = {c}: {linear} vs {log}");
+        }
+    }
+}
+
+/// Log scoring changes the sampler's proposal where the linear mixture hits
+/// its floor. The bad trials pack the middle of the interval at the bandwidth
+/// floor and the prior weight is tiny, so a candidate drawn near the good
+/// trials at the top of the interval sits many bandwidths from every bad
+/// component: the linear `g(x)` is floored to one constant for all of them and
+/// the argmax reduces to the peak of `l(x)`, while the log-space `g(x)` keeps
+/// falling away from the bad trials and pushes the argmax further from them.
+/// With the default prior weight the broad prior keeps `g(x)` above the floor
+/// and the two arms propose the same value — the control that pins the
+/// difference on the floor.
+#[test]
+fn log_scoring_moves_the_proposal_where_the_linear_mixture_floors() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    // 28 bad trials 0.005 apart on [0.43, 0.565], and the two best at 0.9 and
+    // 0.95: with 30 observations the bandwidth floor is 1/30.
+    let mut view = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
+    for k in 0..28_u64 {
+        let x = 0.005f64.mul_add(k as f64, 0.43);
+        view.upsert(completed(k, "x", &dist, x, 1.0 + x));
+    }
+    view.upsert(completed(28, "x", &dist, 0.9, 0.0));
+    view.upsert(completed(29, "x", &dist, 0.95, 0.0));
+
+    let probe = meta(1000, 42);
+    let x_of = |tpe: Tpe| {
+        tpe.with_startup_trials(0)
+            .with_ei_candidates(64)
+            .sample_relative(&view, &probe, &space)
+            .unwrap()
+            .get("x")
+            .and_then(ParamValue::as_f64)
+            .unwrap()
+    };
+
+    let tiny = Tpe::new().with_prior_weight(1e-30);
+    let linear = x_of(tiny);
+    let log = x_of(tiny.with_log_scoring(true));
+    assert_ne!(log, linear, "log scoring must change the floored argmax");
+    assert!(
+        log > linear && linear > 0.8,
+        "log scoring must push the proposal further from the bad trials \
+         (log = {log}, linear = {linear})"
+    );
+
+    let broad = Tpe::new();
+    assert_eq!(
+        x_of(broad.with_log_scoring(true)),
+        x_of(broad),
+        "with nothing floored the two scorings agree"
+    );
+}
+
+/// Discrete kernels score a grid point by its mass, so a good set piled on
+/// one integer makes that integer — not merely its neighbourhood — the
+/// argmax, and the sign is the default's: good beats bad.
+#[test]
+fn discrete_kernels_prefer_the_good_grid_point() {
+    let ints = Distribution::int(0, 10).unwrap();
+    let at = |v: i64| Draw::Unit(ints.to_unit(&ParamValue::I64(v)).unwrap());
+    let good: Vec<(Draw, f64)> = (0..10).map(|_| (at(3), 1.0)).collect();
+    let bad: Vec<(Draw, f64)> = (0..10).map(|_| (at(8), 1.0)).collect();
+    let estimator = ParamEstimator::build_with(&ints, &good, &bad, 1.0, 0.01, true);
+    let scores: Vec<f64> = (0..=10)
+        .map(|v| estimator.score_with(at(v), true))
+        .collect();
+    let best = (0..=10_usize)
+        .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+        .unwrap();
+    assert_eq!(best, 3, "scores {scores:?}");
+    assert!(scores[3] > 0.0 && scores[8] < 0.0);
+}
+
+/// THE MULTIVARIATE ORACLE. On a narrow diagonal valley, `(x − y)² +
+/// 0.01·(x + y − 4)²`, one mixture of product kernels follows the valley
+/// where a product of per-parameter marginals rates the off-diagonal corners
+/// of the good trials' box as highly as the diagonal. Over 64 fixed seeds,
+/// with the same split for both arms, multivariate TPE must find the better
+/// best value on a clear majority of seeds and on the geometric mean.
+///
+/// Both arms use `gamma = 1` (`n_good = ceil(√n)`), so the good set holds
+/// several trials. Under the default `gamma = 0.25` it holds one or two, a
+/// mixture of one or two product kernels is no better than their marginals,
+/// and the measured win rate at 50 trials is about 40% (25 of 64): the setting
+/// is not a free improvement on the default split, which is one reason it is
+/// opt-in. Measured here: 50 of 64 wins, mean `ln best` −4.16 against −2.94.
+#[test]
+fn multivariate_follows_a_correlated_valley() {
+    let space = SpaceSchema::new([
+        ParamSpec::new("x", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+        ParamSpec::new("y", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
+    ])
+    .unwrap();
+    let valley = |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+        let x = ctx.suggest_f64("x", -5.0..=5.0, Scale::Linear)?;
+        let y = ctx.suggest_f64("y", -5.0..=5.0, Scale::Linear)?;
+        Ok(0.01f64
+            .mul_add((x + y - 4.0).powi(2), (x - y).powi(2))
+            .into())
+    };
+    let base = Tpe::new().with_gamma(1.0);
+    let mut wins = 0_u32;
+    let (mut ln_marginal, mut ln_joint) = (0.0, 0.0);
+    for seed in 0..64_u64 {
+        let marginal = best_value(Arc::new(base), space.clone(), seed, 50, valley);
+        let joint = best_value(
+            Arc::new(base.with_multivariate(true)),
+            space.clone(),
+            seed,
+            50,
+            valley,
+        );
+        if joint < marginal {
+            wins += 1;
+        }
+        ln_marginal += marginal.max(1e-300).ln();
+        ln_joint += joint.max(1e-300).ln();
+    }
+    println!(
+        "[valley] multivariate wins {wins}/64; mean ln best {:.3} (joint) vs {:.3} (marginal)",
+        ln_joint / 64.0,
+        ln_marginal / 64.0
+    );
+    assert!(wins >= 40, "multivariate won only {wins} of 64 seeds");
+    assert!(
+        ln_joint < ln_marginal - 0.5,
+        "multivariate's geometric-mean best ({ln_joint}) must beat the marginal product's ({ln_marginal})"
+    );
+}
+
+/// MOTPE's partial nondomination front is cut by HSSP, with Optuna 5's
+/// componentwise 10% reference and uniform good-set weights. The default
+/// setting remains off, so multi-objective sampling keeps its historical
+/// uniform fallback.
+#[test]
+fn motpe_splits_a_partial_front_with_hssp() {
+    let make = |number: u64, losses: Vec<f64>, pending: bool| Obs {
+        number,
+        loss: losses[0],
+        losses,
+        violation: 0.0,
+        coords: BTreeMap::new(),
+        pending,
+    };
+    let observations = vec![
+        make(0, vec![1.0, 3.0], false),
+        make(1, vec![2.0, 2.0], false),
+        make(2, vec![3.0, 1.0], false),
+        make(3, vec![4.0, 4.0], false),
+        make(4, vec![0.0, 0.0], true),
+    ];
+    assert!(!Tpe::new().hssp());
+    let (good, bad) = split_multi_objective(observations, 2).unwrap();
+    assert_eq!(
+        good.iter().map(|obs| obs.number).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(
+        bad.iter().map(|obs| obs.number).collect::<Vec<_>>(),
+        [2, 3, 4],
+        "pending observations stay in the bad set even with optimistic liar values"
+    );
+    let reference = motpe_reference(&[vec![1.0, 3.0], vec![2.0, 2.0], vec![3.0, 1.0]], 2);
+    assert!((reference[0] - 3.3).abs() < 1e-12);
+    assert!((reference[1] - 3.3).abs() < 1e-12);
+}
+
+/// A seeded two-objective view with a fully co-occurring float parameter.
+fn motpe_view(dist: &Distribution, space: &SpaceSchema) -> StudyView {
+    let mut view = StudyView::new(
+        STUDY,
+        vec![Direction::Minimize, Direction::Minimize],
+        Some(space.clone()),
+    );
+    for number in 0..20_u64 {
+        let x = (number as f64) / 20.0;
+        let mut trial =
+            FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![x, 1.0 - x]);
+        trial.params.insert("x", ParamValue::F64(x));
+        trial.distributions.insert("x".to_owned(), dist.clone());
+        view.upsert(trial);
+    }
+    view
+}
+
+/// The public builder routes a multi-objective `StudyView` through MOTPE rather
+/// than the default random fallback, and still returns a supported parameter
+/// that differs from the fallback's.
+#[test]
+fn motpe_samples_from_a_multi_objective_view() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let view = motpe_view(&dist, &space);
+    let tpe = Tpe::new()
+        .with_hssp(true)
+        .with_startup_trials(0)
+        .with_gamma(0.5)
+        .with_ei_candidates(32);
+    let sampled = tpe.sample_relative(&view, &meta(100, 5), &space).unwrap();
+    let value = sampled.get("x").and_then(ParamValue::as_f64).unwrap();
+    assert!((0.0..=1.0).contains(&value), "MOTPE returned x={value}");
+    let fallback = Tpe::new()
+        .with_startup_trials(0)
+        .with_gamma(0.5)
+        .with_ei_candidates(32)
+        .sample_relative(&view, &meta(100, 5), &space)
+        .unwrap();
+    assert_ne!(sampled, fallback, "HSSP must replace the fallback's draw");
+}
+
+/// The opt-in flag's explicit false form preserves default seeded samples in
+/// multi-objective studies.
+#[test]
+fn motpe_disabled_matches_default_seeded_output() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let view = motpe_view(&dist, &space);
+    let trial = meta(100, 5);
+    let default = Tpe::new().sample_relative(&view, &trial, &space).unwrap();
+    let explicitly_disabled = Tpe::new()
+        .with_hssp(false)
+        .sample_relative(&view, &trial, &space)
+        .unwrap();
+    assert_eq!(default, explicitly_disabled);
+}
+
+/// MOTPE repeats the same seeded proposal sequence as histories grow, across
+/// separate sampler instances and independently rebuilt views.
+#[test]
+fn motpe_is_deterministic_across_repeated_sequences() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let run = || {
+        let mut view = motpe_view(&dist, &space);
+        let tpe = Tpe::new()
+            .with_hssp(true)
+            .with_startup_trials(0)
+            .with_gamma(0.5)
+            .with_ei_candidates(32);
+        let mut sequence = Vec::new();
+        for offset in 0..6_u64 {
+            let number = 100 + offset;
+            let sampled = tpe
+                .sample_relative(&view, &meta(number, 5), &space)
+                .unwrap();
+            let x = sampled.get("x").and_then(ParamValue::as_f64).unwrap();
+            sequence.push(sampled);
+
+            let trial_number = 20 + offset;
+            let mut trial = FrozenTrial::new(
+                TrialId::new(trial_number + 1),
+                TrialNumber::new(trial_number),
+                STUDY,
+                0,
+            );
+            trial.state = TrialState::Complete;
+            trial.values = Some(vec![x, 1.0 - x]);
+            trial.params.insert("x", ParamValue::F64(x));
+            trial.distributions.insert("x".to_owned(), dist.clone());
+            view.upsert(trial);
+        }
+        sequence
+    };
+
+    assert_eq!(run(), run());
+}
+
+/// When constraint reading is enabled, MOTPE keeps feasible trials ahead of
+/// every infeasible trial, then fills any remaining good slots by violation.
+#[test]
+fn motpe_preserves_feasibility_first_ordering() {
+    let make = |number: u64, losses: Vec<f64>, violation: f64| Obs {
+        number,
+        loss: losses[0],
+        losses,
+        violation,
+        coords: BTreeMap::new(),
+        pending: false,
+    };
+    let observations = vec![
+        make(0, vec![3.0, 3.0], 0.0),
+        make(1, vec![0.0, 0.0], 0.5),
+        make(2, vec![2.0, 2.0], 0.25),
+        make(3, vec![1.0, 1.0], 0.8),
+    ];
+    let (good, bad) = split_multi_objective(observations, 2).unwrap();
+    assert_eq!(
+        good.iter().map(|obs| obs.number).collect::<Vec<_>>(),
+        [0, 2]
+    );
+    assert_eq!(bad.iter().map(|obs| obs.number).collect::<Vec<_>>(), [1, 3]);
+}
+
+/// MOTPE's boundary selection reaches the exact WFG path through HSSP above
+/// three objectives and remains stable on repeated splits.
+#[test]
+fn motpe_boundary_selection_supports_more_than_three_objectives() {
+    let rows = [
+        vec![1.0, 4.0, 4.0, 4.0],
+        vec![4.0, 1.0, 4.0, 4.0],
+        vec![4.0, 4.0, 1.0, 4.0],
+        vec![4.0, 4.0, 4.0, 1.0],
+        vec![2.0, 2.0, 2.0, 2.0],
+    ];
+    let make = |number: u64, losses: Vec<f64>| Obs {
+        number,
+        loss: losses[0],
+        losses,
+        violation: 0.0,
+        coords: BTreeMap::new(),
+        pending: false,
+    };
+    let observations: Vec<_> = rows
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(number, row)| make(number as u64, row))
+        .collect();
+    let first = split_multi_objective(observations.clone(), 2).unwrap();
+    let second = split_multi_objective(observations, 2).unwrap();
+    assert_eq!(
+        first.0.iter().map(|obs| obs.number).collect::<Vec<_>>(),
+        second.0.iter().map(|obs| obs.number).collect::<Vec<_>>()
+    );
+    assert_eq!(first.0.len(), 2);
+    assert_eq!(first.1.len(), 3);
+}
+
+/// THE MOTPE SELECTION ORACLE, through the sampler's `with_hssp` gate, on a
+/// four-objective partial front with a hand-derived HSSP cut.
+///
+/// The front is `A = (2, 2, 2, 2)` (trial 5), `C = (1.99, 2.01, 2.01, 2.01)`
+/// (trial 0), `D = (1.5, 3, 3, 3)` (trial 6) and the four unit corners
+/// `(1, 4, 4, 4)`… (trials 1–4); thirteen dominated trials follow. Twenty
+/// trials at `gamma = 0.25` give two good slots, so the seven-point front is
+/// cut by HSSP against the reference `4.4` in every objective. `A` has the
+/// largest box (`2.4⁴ ≈ 33.18`); after it, `C` adds only `0.01 · 2.39³ ≈
+/// 0.137`, a corner `0.064`, and `D` adds `2.9 · 1.4³ − 2.4 · 1.4³ = 1.372`.
+/// HSSP therefore picks `{A, D}` = trials `{5, 6}`, while the two largest
+/// boxes `{A, C}` or the two lowest front trial numbers `{0, 1}` are the
+/// plausible wrong cuts.
+///
+/// The good set's weights are uniform and two recency weights are both `1`,
+/// so the MOTPE proposal equals bit for bit the single-objective proposal on
+/// the same trials whose objective makes `{5, 6}` the best two. With the flag
+/// off the study is drawn uniformly, exactly as [`Random`] draws it.
+#[test]
+fn motpe_hssp_cuts_a_four_objective_front_through_the_sampler() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let mut rows = vec![
+        (0.15, vec![1.99, 2.01, 2.01, 2.01]),
+        (0.1, vec![1.0, 4.0, 4.0, 4.0]),
+        (0.2, vec![4.0, 1.0, 4.0, 4.0]),
+        (0.25, vec![4.0, 4.0, 1.0, 4.0]),
+        (0.3, vec![4.0, 4.0, 4.0, 1.0]),
+        (0.8, vec![2.0, 2.0, 2.0, 2.0]),
+        (0.85, vec![1.5, 3.0, 3.0, 3.0]),
+    ];
+    for k in 0..13_u32 {
+        let worse = 0.1f64.mul_add(f64::from(k), 5.0);
+        rows.push((0.025f64.mul_add(f64::from(k), 0.35), vec![worse; 4]));
+    }
+    // A view over `rows`, recording `values(number, losses)` as each trial's
+    // objective vector.
+    let view_of = |directions: usize, values: &dyn Fn(u64, &[f64]) -> Vec<f64>| {
+        let mut view = StudyView::new(
+            STUDY,
+            vec![Direction::Minimize; directions],
+            Some(space.clone()),
+        );
+        for (number, (x, losses)) in (0_u64..).zip(&rows) {
+            let mut trial =
+                FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+            trial.state = TrialState::Complete;
+            trial.values = Some(values(number, losses));
+            trial.params.insert("x", ParamValue::F64(*x));
+            trial.distributions.insert("x".to_owned(), dist.clone());
+            view.upsert(trial);
+        }
+        view
+    };
+    let front = view_of(4, &|_, losses| losses.to_vec());
+    let best_two = |good: [u64; 2]| {
+        view_of(1, &move |number, _| {
+            vec![if good.contains(&number) { 0.0 } else { 1.0 }]
+        })
+    };
+
+    let probe = meta(1000, 42);
+    let tpe = Tpe::new().with_ei_candidates(64);
+    let sample = |tpe: Tpe, view: &StudyView| tpe.sample_relative(view, &probe, &space).unwrap();
+
+    let hssp = sample(tpe.with_hssp(true), &front);
+    assert_eq!(
+        hssp,
+        sample(tpe, &best_two([5, 6])),
+        "HSSP must cut the front to the hand-derived {{A, D}}"
+    );
+    for wrong in [[0, 5], [0, 1]] {
+        assert_ne!(
+            hssp,
+            sample(tpe, &best_two(wrong)),
+            "the oracle must tell {{A, D}} from {wrong:?}"
+        );
+    }
+
+    let off = sample(tpe, &front);
+    assert_eq!(
+        off,
+        Random::new()
+            .sample_relative(&front, &probe, &space)
+            .unwrap()
+    );
+    assert_ne!(hssp, off, "the flag must route the study through HSSP");
 }

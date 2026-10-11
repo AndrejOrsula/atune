@@ -2,7 +2,7 @@
 //!
 //! Three layers, from exact fixtures to a live Optuna cross-check:
 //!
-//! - **Committed-fixture import** (always runs, no Python): replay the Optuna
+//! - **Committed-fixture import** (always runs; new pins need Python stdlib): replay the Optuna
 //!   4.9.0 journals under `tests/fixtures/` — the granular `optimize` form, the
 //!   multi-objective form, and the `add_trial` template form (which also carries
 //!   a non-finite `Infinity` value) — into a `MemStorage` and assert the exact
@@ -13,9 +13,9 @@
 //!   storage, and assert the reconstruction matches — including a pruned trial,
 //!   an intermediate curve, a categorical, a bool, and non-finite (`+inf`, `NaN`,
 //!   `-inf`) objective values.
-//! - **Real-Optuna round-trip** (gated, probe-and-skip like the export round-trip): if
-//!   `python3 -c "import optuna"` succeeds, generate a fresh journal with
-//!   `optuna.optimize`, import it, and spot-check trial count and a param/value.
+//! - **Real-Optuna round-trip** (explicit ignored gate, pinned Optuna 5.0.0):
+//!   generate a journal with `optuna.optimize`, import and spot-check its trials.
+//!   Missing/wrong Optuna fails when invoked through `ATUNE_OPTUNA_PYTHON`.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,6 +26,8 @@
     // exact digits are the point, so they read better without artificial groups.
     clippy::unreadable_literal
 )]
+
+mod interop_support;
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -463,22 +465,11 @@ fn cli_import_of_missing_journal_is_a_usage_error() {
         .code(2);
 }
 
-// ------------------------------------------------------------ real optuna 4.9
-
-/// `true` if `python3 -c "import optuna"` succeeds — the gate for the round-trip.
-fn optuna_importable() -> bool {
-    Command::new("python3")
-        .args(["-c", "import optuna"])
-        .status()
-        .is_ok_and(|status| status.success())
-}
+// ------------------------------------------------------------ real optuna 5.0
 
 #[test]
-fn optuna_4_9_optimize_journal_imports() {
-    if !optuna_importable() {
-        eprintln!("skipping optuna import round-trip: `python3 -c import optuna` failed");
-        return;
-    }
+#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_0_optimize_journal_imports() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("opt.journal");
 
@@ -497,7 +488,7 @@ def objective(t):
     return x + n
 study.optimize(objective, n_trials=6)
 "#;
-    let status = Command::new("python3")
+    let status = Command::new(interop_support::pinned_python())
         .arg("-c")
         .arg(script)
         .arg(&journal)
@@ -530,4 +521,146 @@ study.optimize(objective, n_trials=6)
     assert!(t0.single_objective_value().is_some());
     // The reported intermediate survived.
     assert_eq!(t0.intermediates.first().map(|(s, _)| *s), Some(0));
+}
+
+/// Pins source bytes before importing them.
+fn assert_fixture_sha256(name: &str, expected: &str) {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(fixture(name)).expect("read fixture");
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    assert_eq!(digest, expected, "fixture {name} changed");
+}
+
+fn assert_constrained_fixture(
+    name: &str,
+    origin: &str,
+    xs: &[f64],
+    ns: &[i64],
+    kinds: Option<&[&str]>,
+    values: &[[f64; 2]],
+) -> optuna_compat::ImportReport {
+    let (storage, report) = import_fixture(name);
+    assert_eq!(
+        (
+            report.studies,
+            report.parsed,
+            report.committed,
+            report.trials
+        ),
+        (1, 4, 4, 4)
+    );
+    let config = storage.study_config(STUDY).unwrap();
+    assert_eq!(
+        config.name(),
+        if kinds.is_some() {
+            "optuna5-constrained"
+        } else {
+            "rustuna-constrained"
+        }
+    );
+    assert_eq!(
+        config.directions(),
+        [Direction::Minimize, Direction::Maximize]
+    );
+    assert_eq!(
+        storage.study_user_attrs(STUDY).unwrap(),
+        serde_json::from_value(serde_json::json!({"origin": origin})).unwrap()
+    );
+    let reader = atune::study::StudyReader::new(storage, STUDY).unwrap();
+    let snapshot = reader.snapshot();
+    for (i, trial) in snapshot.view().all().enumerate() {
+        assert_eq!(trial.number.get(), u64::try_from(i).unwrap());
+        assert_eq!(trial.state, TrialState::Complete);
+        assert_eq!(*trial.params.get("x").unwrap(), ParamValue::F64(xs[i]));
+        assert_eq!(*trial.params.get("n").unwrap(), ParamValue::I64(ns[i]));
+        assert_eq!(trial.params.len(), if kinds.is_some() { 3 } else { 2 });
+        if let Some(kinds) = kinds {
+            let Distribution::Cat { choices } = &trial.distributions["kind"] else {
+                panic!("categorical distribution");
+            };
+            assert_eq!(
+                choices.label(trial.params.get("kind").unwrap().as_cat().unwrap()),
+                Some(kinds[i])
+            );
+        }
+        assert_eq!(trial.objective_value(), Some(&values[i][..]));
+        assert_eq!(
+            trial.user_attrs,
+            serde_json::from_value(serde_json::json!({"note": format!("t{i}")})).unwrap()
+        );
+        // Named c0 then c1: the documented lexical suffix order.
+        let n = i32::try_from(ns[i]).unwrap();
+        assert_eq!(trial.constraints, vec![xs[i] - 1.0, 0.5 - f64::from(n)]);
+    }
+    report
+}
+
+#[test]
+fn optuna5_constrained_fixture_is_pinned_and_imports() {
+    let name = "optuna5_constrained_v1.journal";
+    assert_fixture_sha256(
+        name,
+        "bdf4f9ba7e896d41b00d70a6e485c45dc39dfa8e095f498ad0326f2edd4dcf15",
+    );
+    let report = assert_constrained_fixture(
+        name,
+        "optuna 5.0.0",
+        &[
+            -1.6947668425041713,
+            1.9119580479864107,
+            -0.9262440795925153,
+            -0.47623546740584644,
+        ],
+        &[4, 3, 2, 1],
+        Some(&["b", "a", "b", "b"]),
+        &[
+            [2.8722346504515586, 5.0],
+            [3.655583577260006, 3.0],
+            [0.8579280949801859, 3.0],
+            [0.226800220415265, 2.0],
+        ],
+    );
+    assert_eq!(report.skipped_total(), 0);
+    assert_eq!(report.incompatible, 0);
+}
+
+#[test]
+fn rustuna_constrained_fixture_keeps_discarded_trial_and_ignores_dummies() {
+    let name = "rustuna_constrained_v1.journal";
+    assert_fixture_sha256(
+        name,
+        "c26fdd57ad2b1e88cf021ee9b07f036b482bb189b1d267e7ea6d35756827d6eb",
+    );
+    let report = assert_constrained_fixture(
+        name,
+        "rustuna 0.1.1",
+        &[
+            -1.8787305565395949,
+            -1.42943137319691,
+            -0.9100108913903266,
+            -1.4991176468599354,
+        ],
+        &[2, 3, 2, 1],
+        None,
+        &[
+            [3.5296285040755757, 2.0],
+            [2.0432740506796034, 3.0],
+            [0.8281198224490168, 2.0],
+            [2.24735371912687, 1.0],
+        ],
+    );
+    assert_eq!(report.skipped_total(), 1);
+    assert_eq!(report.incompatible, 0);
+    assert!(
+        report
+            .skipped_notes()
+            .iter()
+            .any(|note| note.contains("DISCARD_TRIALS (op 10)") && note.contains("trials kept"))
+    );
 }

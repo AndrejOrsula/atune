@@ -197,7 +197,7 @@ jobs:
           "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$GITHUB_WORKSPACE/$PYTHON_RUNTIME_REQUIREMENTS"
           "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
-          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           echo "staged and installed: $wheel" >> "$GITHUB_STEP_SUMMARY"
 
       - name: type-check the installed wheel
@@ -227,6 +227,7 @@ jobs:
               "atune/__init__.pyi",
               "atune/samplers.pyi",
               "atune/schedulers.pyi",
+              "atune/pb2.pyi",
               "atune/py.typed",
           }
           with zipfile.ZipFile(sys.argv[1]) as wheel:
@@ -251,7 +252,8 @@ jobs:
           PY
           (
             cd "$fixture"
-            PYTHONPATH='' "$typing_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+            PYTHONPATH='' "$typing_python" -c \
+              'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
             PYTHONPATH='' "$typing_python" -m mypy --config-file mypy.ini .
             PYTHONPATH='' "$typing_pyright" --project pyrightconfig.json
           )
@@ -791,7 +793,7 @@ jobs:
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$PYTHON_RUNTIME_REQUIREMENTS"
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$wheel"
-          "$wheel_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$wheel_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           sdist_venv="$RUNNER_TEMP/atune-release-sdist-venv"
           python -m venv "$sdist_venv"
           "$sdist_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
@@ -831,6 +833,7 @@ jobs:
               "atune/__init__.pyi",
               "atune/samplers.pyi",
               "atune/schedulers.pyi",
+              "atune/pb2.pyi",
               "atune/py.typed",
           }
           with tarfile.open(sys.argv[1], "r:gz") as archive:
@@ -867,7 +870,7 @@ jobs:
           PIP_BUILD_CONSTRAINT="$compat_constraints" PIP_CONSTRAINT="$compat_constraints" \
           PIP_FIND_LINKS="$builder_wheels" PIP_NO_INDEX=1 "$sdist_venv/bin/python" -m pip install \
             --disable-pip-version-check --no-deps "$sdist"
-          "$sdist_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$sdist_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           "$sdist_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$PYTHON_TYPING_REQUIREMENTS"
           sdist_fixture="$(mktemp -d "$RUNNER_TEMP/atune-sdist-typing-fixture.XXXXXX")"
@@ -1028,7 +1031,7 @@ jobs:
             --require-hashes --only-binary=:all: -r "$PYTHON_DOCS_BUILD_REQUIREMENTS"
           uv pip install --python "$docs_python" --require-hashes --only-binary=:all: -r docs/requirements.txt
           "$docs_python" -m pip install --disable-pip-version-check --no-index --no-deps --force-reinstall "$docs_wheel"
-          "$docs_python" -c 'import atune, atune.samplers, atune.schedulers; print(atune.__file__)'
+          "$docs_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           ATUNE_DOCS_REQUIRE_ARTEFACTS=1 \
           ATUNE_DOCS_RUSTDOC="$CARGO_TARGET_DIR/doc" \
           ATUNE_DOCS_DEMO="$ATUNE_STAGE/docs/demo" \

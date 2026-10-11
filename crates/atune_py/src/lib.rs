@@ -52,15 +52,19 @@ use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome, Stud
 use atune_facade::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune_facade::study::StudyConfig;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyModule};
+use pyo3::types::{PyAny, PyDict, PyModule};
 
+mod callback;
+mod constraints;
 mod convert;
 mod dto;
 mod enums;
 mod errors;
 mod frozen;
+mod history;
 mod objective;
 mod ownership;
+mod pb2;
 mod report;
 mod sampler;
 mod scheduler;
@@ -70,7 +74,7 @@ mod trial;
 #[cfg(test)]
 mod tests;
 
-use convert::direction_from_str;
+use convert::directions_from_py;
 use errors::{AtuneError, Paused, Pruned, err_to_py};
 use sampler::Sampler;
 use scheduler::Scheduler;
@@ -80,6 +84,11 @@ use study::{HandleSettings, Study};
 ///
 /// `direction` is `"minimize"` (default) or `"maximize"`, **or a list of them**
 /// for a multi-objective study; `metric_names` optionally names the objectives.
+/// `search_space` optionally declares fixed atune distribution descriptions
+/// (the dict shape `FrozenTrial.distributions` returns). Population and GP
+/// models require a declared space; omission preserves their independent
+/// fallback. `Auto` carries its explicit space into the study automatically.
+///
 /// `sampler` is an opaque handle from `atune.samplers` (default: uniform
 /// `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
 /// prune nothing). `storage` is a spec string opened through the facade's
@@ -95,6 +104,13 @@ use study::{HandleSettings, Study};
 /// `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
 /// `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
 /// leaves the study single-seed, byte-for-byte as before.
+///
+/// `resource_unit` names what `Trial.report` steps count and is stored with the
+/// study: `"steps"` (environment steps, the default), `"episodes"`,
+/// `"walltime"` (milliseconds, labelled `"walltime_ms"`), or any other
+/// non-empty name as a custom unit. The resource ledger and
+/// [`optimize(max_resource=...)`](study::Study::optimize) count in it. A reopen
+/// keeps the stored unit, and an explicit different one raises.
 ///
 /// Two settings belong to the handle rather than to the stored study, so
 /// [`load_study`] accepts them too and a reopened study needs them again.
@@ -115,8 +131,9 @@ use study::{HandleSettings, Study};
 /// its stored name is the `name` given here. [`load_study`] is the same reopen
 /// without the create.
 ///
-/// **Two arguments accept Optuna's spelling as well as atune's.**
-/// `pruner=` is accepted for `scheduler=`, and `study_name=` for `name=`, so
+/// **Three arguments accept Optuna's spelling as well as atune's.**
+/// `directions=` is accepted for `direction=`, `pruner=` for `scheduler=`,
+/// and `study_name=` for `name=`, so
 /// that the two most common mechanical edits in a migrated script do not have to
 /// be made. The **canonical** names are atune's — `scheduler` (a scheduler
 /// is the superset of a pruner: it can also pause and fork) and `name` — and
@@ -127,6 +144,8 @@ use study::{HandleSettings, Study};
 #[pyo3(signature = (
     direction=None,
     *,
+    directions=None,
+    search_space=None,
     sampler=None,
     scheduler=None,
     pruner=None,
@@ -143,6 +162,7 @@ use study::{HandleSettings, Study};
     risk_lambda=1.0,
     fan_sync_steps=None,
     target_value=None,
+    resource_unit=None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -150,7 +170,9 @@ use study::{HandleSettings, Study};
 )]
 fn create_study(
     direction: Option<&Bound<'_, PyAny>>,
-    sampler: Option<PyRef<'_, Sampler>>,
+    directions: Option<&Bound<'_, PyAny>>,
+    search_space: Option<&Bound<'_, PyDict>>,
+    sampler: Option<&Bound<'_, Sampler>>,
     scheduler: Option<PyRef<'_, Scheduler>>,
     pruner: Option<PyRef<'_, Scheduler>>,
     storage: Option<&str>,
@@ -166,7 +188,9 @@ fn create_study(
     risk_lambda: f64,
     fan_sync_steps: Option<Vec<u64>>,
     target_value: Option<f64>,
+    resource_unit: Option<&str>,
 ) -> PyResult<Study> {
+    let resource_unit = resource_unit.map(resource_unit_from_py).transpose()?;
     let settings = HandleSettings {
         fan_sync_steps: fan_sync_steps.unwrap_or_default(),
         target_value,
@@ -180,37 +204,43 @@ fn create_study(
     // sequence of them for multi-objective. A Python `str` is itself iterable of
     // characters, so a plain string must be tried *before* the sequence
     // extraction to avoid it lowering to a list of one-character directions.
-    let directions = match direction {
-        None => vec![atune_facade::study::Direction::Minimize],
-        Some(direction) => {
-            if let Ok(single) = direction.extract::<String>() {
-                vec![direction_from_str(&single)?]
-            } else if let Ok(list) = direction.extract::<Vec<String>>() {
-                if list.is_empty() {
-                    return Err(AtuneError::new_err("direction list must not be empty"));
-                }
-                list.iter()
-                    .map(|entry| direction_from_str(entry))
-                    .collect::<PyResult<Vec<_>>>()?
-            } else {
-                return Err(AtuneError::new_err(
-                    "direction must be a string or a sequence of strings",
-                ));
-            }
-        }
-    };
+    let direction = one_spelling("direction", direction, "directions", directions)?;
+    let directions = directions_from_py(direction)?;
 
     settings.validate(n_seeds, directions.len())?;
+    let explicit_space = search_space.map(history::space_from_py).transpose()?;
     let spec = storage.unwrap_or(":memory:");
     let backend = atune_facade::open_storage(spec).map_err(err_to_py)?;
+    let sampler_handle = sampler.map(Bound::borrow);
     let sampler = sampler_or_default(sampler);
     let scheduler = scheduler_or_default(scheduler);
     let mut config = StudyConfig::new(name)
         .with_seed(seed)
         .with_directions(directions)
         .map_err(err_to_py)?;
+    let automatic_space = sampler_handle
+        .as_ref()
+        .and_then(|handle| handle.declared_space())
+        .cloned();
+    if let (Some(explicit), Some(automatic)) = (&explicit_space, &automatic_space)
+        && explicit != automatic
+    {
+        return Err(AtuneError::new_err(
+            "search_space must match Auto's search_space",
+        ));
+    }
+    let requested_space = explicit_space.or(automatic_space);
+    if let Some(space) = &requested_space {
+        config = config.with_space(space.clone());
+    }
+    if let Some(handle) = &sampler_handle {
+        handle.validate_config(&config)?;
+    }
     if let Some(names) = metric_names {
         config = config.with_metric_names(names).map_err(err_to_py)?;
+    }
+    if let Some(unit) = &resource_unit {
+        config = config.with_resource_unit(unit.clone());
     }
     // Build a protocol only when a knob departs from the single-seed default, so
     // an ordinary study is byte-for-byte unchanged.
@@ -229,6 +259,27 @@ fn create_study(
         StudyCreateOutcome::Created(id) => id,
         StudyCreateOutcome::Occupied if load_if_exists => {
             let id = resolve_load(locator, spec, Some(name))?;
+            let stored_config = backend.study_config(id).map_err(err_to_py)?;
+            if requested_space
+                .as_ref()
+                .is_some_and(|space| Some(space) != stored_config.space())
+            {
+                return Err(AtuneError::new_err(
+                    "search_space must match the stored study search_space",
+                ));
+            }
+            if let Some(unit) = &resource_unit
+                && unit != stored_config.resource_unit()
+            {
+                return Err(AtuneError::new_err(format!(
+                    "resource_unit={:?} must match the stored study resource_unit {:?}",
+                    unit.label(),
+                    stored_config.resource_unit().label()
+                )));
+            }
+            if let Some(handle) = &sampler_handle {
+                handle.validate_config(&stored_config)?;
+            }
             return load_resolved(spec, backend, id, Some(name), sampler, scheduler, settings);
         }
         StudyCreateOutcome::Occupied => {
@@ -255,6 +306,27 @@ fn create_study(
         .load(id)
         .map_err(err_to_py)?;
     Ok(Study::new(study, backend, sampler, scheduler, settings))
+}
+
+/// The [`ResourceUnit`](atune_facade::study::ResourceUnit) a
+/// `create_study(resource_unit=...)` string names: `"steps"` (environment
+/// steps, the default), `"episodes"`, `"walltime"` (milliseconds; its label
+/// `"walltime_ms"` is accepted too), or any other non-empty name as a custom
+/// unit.
+fn resource_unit_from_py(unit: &str) -> PyResult<atune_facade::study::ResourceUnit> {
+    use atune_facade::study::ResourceUnit;
+    Ok(match unit {
+        "steps" => ResourceUnit::Steps,
+        "episodes" => ResourceUnit::Episodes,
+        "walltime" | "walltime_ms" => ResourceUnit::Walltime,
+        "" => {
+            return Err(AtuneError::new_err(
+                "resource_unit= must be \"steps\", \"episodes\", \"walltime\", or a non-empty \
+                 custom unit name",
+            ));
+        }
+        custom => ResourceUnit::Custom(custom.to_owned()),
+    })
 }
 
 /// Loads the one study `storage` holds.
@@ -314,7 +386,7 @@ fn load_study(
     storage: &str,
     name: Option<&str>,
     study_name: Option<&str>,
-    sampler: Option<PyRef<'_, Sampler>>,
+    sampler: Option<&Bound<'_, Sampler>>,
     scheduler: Option<PyRef<'_, Scheduler>>,
     pruner: Option<PyRef<'_, Scheduler>>,
     fan_sync_steps: Option<Vec<u64>>,
@@ -325,6 +397,11 @@ fn load_study(
     let backend = atune_facade::open_storage(storage).map_err(err_to_py)?;
     let locator = StudyLocator::new(backend.as_ref());
     let existing = resolve_load(locator, storage, name)?;
+    if let Some(handle) = &sampler {
+        handle
+            .borrow()
+            .validate_config(&backend.study_config(existing).map_err(err_to_py)?)?;
+    }
     load_resolved(
         storage,
         backend,
@@ -416,10 +493,10 @@ fn one_spelling<T>(
 
 /// The core sampler an optional handle names, or the default uniform `Random`.
 fn sampler_or_default(
-    handle: Option<PyRef<'_, Sampler>>,
+    handle: Option<&Bound<'_, Sampler>>,
 ) -> Arc<dyn atune_facade::sampler::Sampler> {
     match handle {
-        Some(handle) => handle.inner(),
+        Some(handle) => handle.borrow().inner(),
         None => Arc::new(atune_facade::Random::new()),
     }
 }
@@ -594,6 +671,10 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<report::ReevalReport>()?;
     module.add_class::<report::ReevalEntry>()?;
     module.add_class::<report::LineageNode>()?;
+    module.add_class::<report::ResourceLedger>()?;
+    module.add_class::<report::LedgerEntry>()?;
+    module.add_function(wrap_pyfunction!(callback::max_trials_callback, module)?)?;
+    module.add_function(wrap_pyfunction!(history::create_trial, module)?)?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
     module.add_function(wrap_pyfunction!(load_study, module)?)?;
 
@@ -612,7 +693,11 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     samplers.add_function(wrap_pyfunction!(sampler::qmc, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::dehb, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::nsga2, &samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::nsga3, &samplers)?)?;
     samplers.add_function(wrap_pyfunction!(sampler::cmaes, &samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::gp_ei, &samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::carbs, &samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::auto, &samplers)?)?;
 
     let schedulers = add_registered_submodule(
         module,
@@ -630,6 +715,15 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     schedulers.add_function(wrap_pyfunction!(scheduler::patient, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::wilcoxon, &schedulers)?)?;
     schedulers.add_function(wrap_pyfunction!(scheduler::pbt, &schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::pb2, &schedulers)?)?;
+
+    let pb2 = add_registered_submodule(
+        module,
+        "pb2",
+        "Storage-free population controllers. The host owns learners and checkpoints.",
+    )?;
+    pb2.add_class::<pb2::InRunPopulation>()?;
+    pb2.add_class::<pb2::Ipbt>()?;
 
     Ok(())
 }
@@ -644,7 +738,7 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// Two callers, and the second is why this is `pub` rather than `#[cfg(test)]`:
 /// this crate's own embedded-Python tests, and `atune_dev`'s `pystub`
-/// generator, which reads the live module to write the three package stubs.
+/// generator, which reads the live module to write the four package stubs.
 /// Building the wheel first would push that generator out of the fast `rust.yml`
 /// gate, which is the one thing it must not need.
 ///

@@ -40,6 +40,29 @@
 //! an entirely single-valued space, all score `0.0` by construction — there is
 //! nothing to distinguish.
 //!
+//! # Conditional parameters (opt-in)
+//!
+//! The default evaluator assesses only the intersection search space, so a
+//! parameter that exists under one branch of a define-by-run space is dropped.
+//! [`PedAnova::with_conditional`] switches to conditional PED-ANOVA (Ito et
+//! al., [*Conditional PED-ANOVA: Hyperparameter Importance in Hierarchical &
+//! Dynamic Search Spaces*](https://arxiv.org/abs/2601.20800), Theorem 4.2 and
+//! Algorithm 1; Optuna's `optuna/importance/_ped_anova/evaluator.py`). Every
+//! parameter any completed trial recorded is assessed. Each one partitions the
+//! region into *regimes* by its recorded distribution, absence being one
+//! regime of its own, and drops a regime of fewer than two trials:
+//!
+//! ```text
+//! importance[p] = quantile^2 * sum_i (alpha_i^2 / beta_i) * pearson_i(p)
+//! alpha_i       = n_top in regime i / n_top
+//! beta_i        = n_region in regime i / n_region
+//! ```
+//!
+//! The absent regime and a single-valued regime contribute nothing. With one
+//! regime holding every trial (`alpha = beta = 1`) the sum reduces to the
+//! default formula, so on a fixed search space both modes agree bit for bit.
+//! Both modes select the top set the same way (above).
+//!
 //! # Determinism
 //!
 //! PED-ANOVA has no random component, and neither does this module: the result
@@ -96,6 +119,149 @@ const MIN_N_TOP_TRIALS: usize = 2;
 /// vanishing positive number rather than a hard zero.
 const PDF_FLOOR: f64 = 1e-12;
 
+/// The minimum number of region trials a conditional regime needs before its
+/// densities are fitted (`_min_n_trials_in_regime` in Optuna). Smaller regimes
+/// are dropped and contribute nothing.
+const MIN_N_TRIALS_IN_REGIME: usize = 2;
+
+/// PED-ANOVA evaluator settings.
+///
+/// [`PedAnova::new`] (also [`Default`]) is the evaluator behind
+/// [`param_importances`]: same output, bit for bit. Each `with_*` setting is
+/// off by default.
+///
+/// # Example
+///
+/// A parameter that exists only under one categorical branch is assessed once
+/// [`with_conditional`](Self::with_conditional) is on; the default evaluator
+/// drops it from the intersection search space. Here `sub` is recorded only by
+/// the `kind = a` trials, and the two `a/p` trials are the best:
+///
+/// ```
+/// use atune::id::{StudyId, TrialId, TrialNumber};
+/// use atune::importance::PedAnova;
+/// use atune::prelude::*;
+/// use atune::space::Assignment;
+/// use std::collections::BTreeMap;
+///
+/// let kind = Distribution::cat_labels(["a", "b"])?;
+/// let sub = Distribution::cat_labels(["p", "q"])?;
+/// let mut view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+/// // (kind, sub under kind = a, objective)
+/// let rows = [(0, Some(0), 0.0), (0, Some(1), 1.0), (0, Some(0), 0.0), (0, Some(1), 1.0)]
+///     .into_iter()
+///     .chain([(1, None, 2.0); 4]);
+/// for (number, (k, branch, value)) in (0_u64..).zip(rows) {
+///     let (id, num) = (TrialId::new(number), TrialNumber::new(number));
+///     let mut trial = FrozenTrial::new(id, num, StudyId::new(1), 0);
+///     trial.state = TrialState::Complete;
+///     trial.values = Some(vec![value]);
+///     let mut params = Assignment::new();
+///     params.insert("kind", ParamValue::Cat(k));
+///     let mut dists = BTreeMap::from([("kind".to_owned(), kind.clone())]);
+///     if let Some(index) = branch {
+///         params.insert("sub", ParamValue::Cat(index));
+///         dists.insert("sub".to_owned(), sub.clone());
+///     }
+///     trial.params = params;
+///     trial.distributions = dists;
+///     view.upsert(trial);
+/// }
+///
+/// let default = atune::importance::param_importances(&view, 0)?;
+/// assert_eq!(default.len(), 1); // only `kind`
+///
+/// let conditional = PedAnova::new()
+///     .with_conditional(true)
+///     .param_importances(&view, 0)?;
+/// assert_eq!(conditional[0].0, "sub");
+/// assert!((conditional[0].1 - 1.0 / 72.0).abs() < 1e-9);
+/// assert!((conditional[1].1 - 1.0 / 144.0).abs() < 1e-9);
+/// # Ok::<(), atune::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PedAnova {
+    conditional: bool,
+}
+
+impl PedAnova {
+    /// The default evaluator, identical to [`param_importances`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { conditional: false }
+    }
+
+    /// Assess conditional parameters (absent from some completed trials, or
+    /// recorded with different distributions) by conditional PED-ANOVA instead
+    /// of dropping them; see the [module docs](self#conditional-parameters-opt-in).
+    ///
+    /// Off by default. Following Optuna's semantics, a trial missing the
+    /// parameter falls into the inactive regime, each distinct recorded
+    /// distribution is its own regime, a regime with fewer than two region
+    /// trials is dropped, and the result covers every parameter any completed
+    /// trial recorded, sorted most important first.
+    #[must_use]
+    pub const fn with_conditional(mut self, enabled: bool) -> Self {
+        self.conditional = enabled;
+        self
+    }
+
+    /// Whether conditional PED-ANOVA is enabled.
+    #[must_use]
+    pub const fn conditional(&self) -> bool {
+        self.conditional
+    }
+
+    /// Raw importances for one objective, most important first, under these
+    /// settings. With default settings this is [`param_importances`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] if `objective` is not a valid objective index for
+    /// the study.
+    pub fn param_importances(
+        &self,
+        view: &StudyView,
+        objective: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        if self.conditional {
+            evaluate_conditional(view, objective, true)
+        } else {
+            evaluate(view, objective, true)
+        }
+    }
+
+    /// [`param_importances`](Self::param_importances) over a canonical,
+    /// hydrated snapshot, as [`param_importances_snapshot`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] if `objective` is not a valid objective index.
+    pub fn param_importances_snapshot(
+        &self,
+        snapshot: &StudySnapshot,
+        objective: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        self.param_importances(snapshot.view(), objective)
+    }
+
+    /// [`param_importances`](Self::param_importances) over one canonical
+    /// snapshot taken from `study`, as [`param_importances_study`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the snapshot cannot be read, or an
+    /// [`Error::OutOfRange`] when `objective` is not present.
+    pub fn param_importances_study(
+        &self,
+        study: &Study,
+        objective: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let snapshot = study.snapshot()?;
+        self.param_importances_snapshot(&snapshot, objective)
+    }
+}
+
 /// Raw (un-normalized) PED-ANOVA importances for one objective, most important
 /// first.
 ///
@@ -104,8 +270,10 @@ const PDF_FLOOR: f64 = 1e-12;
 /// recorded distribution, in every completed trial. A parameter that is
 /// single-valued, or absent from some trial, or whose distribution drifted
 /// between trials, is handled cleanly: single-valued parameters appear with
-/// importance `0.0`; the others are omitted. This mirrors Optuna's
-/// `PedAnovaImportanceEvaluator().evaluate(study)`.
+/// importance `0.0`; the others are omitted. This mirrors Optuna 4.x's
+/// `PedAnovaImportanceEvaluator().evaluate(study)`;
+/// [`PedAnova::with_conditional`] assesses the omitted conditional parameters
+/// instead.
 ///
 /// `objective` selects the objective for a multi-objective study (`0` for the
 /// usual single-objective case). The direction of *that* objective decides the
@@ -191,23 +359,7 @@ fn evaluate(
     objective: usize,
     evaluate_on_local: bool,
 ) -> Result<Vec<(String, f64)>> {
-    let directions = view.directions();
-    let direction = *directions.get(objective).ok_or_else(|| Error::OutOfRange {
-        param: "objective".to_owned(),
-        detail: format!(
-            "study has {} objective(s); asked for index {objective}",
-            directions.len()
-        ),
-    })?;
-
-    // Completed trials carrying a finite value for this objective and exactly
-    // the study's objective arity, in trial-number order (the determinism key).
-    let trials: Vec<(&FrozenTrial, f64)> = view
-        .completed()
-        .filter_map(|trial| {
-            objective_value(trial, objective, directions.len()).map(|value| (trial, value))
-        })
-        .collect();
+    let (direction, trials) = population(view, objective)?;
 
     // The intersection search space: parameters common to every such trial with
     // an identical recorded distribution.
@@ -259,6 +411,112 @@ fn evaluate(
     }
 
     Ok(sort_descending(importances))
+}
+
+/// The conditional evaluator behind [`PedAnova::with_conditional`]: Theorem
+/// 4.2 and Algorithm 1 of conditional PED-ANOVA, as Optuna's
+/// `PedAnovaImportanceEvaluator.evaluate` implements them. The top set and the
+/// early-outs are the default evaluator's, so a fixed search space gives the
+/// same bits as [`evaluate`].
+fn evaluate_conditional(
+    view: &StudyView,
+    objective: usize,
+    evaluate_on_local: bool,
+) -> Result<Vec<(String, f64)>> {
+    let (direction, trials) = population(view, objective)?;
+
+    // Every parameter any trial recorded (Optuna's `_resolve_params`), each
+    // starting at 0.0. The BTreeMap fixes the iteration order by name.
+    let mut importances: BTreeMap<String, f64> = trials
+        .iter()
+        .flat_map(|(trial, _)| trial.distributions.keys())
+        .map(|name| (name.clone(), 0.0))
+        .collect();
+    if importances.is_empty() || trials.len() <= MIN_N_TOP_TRIALS {
+        return Ok(sort_descending(importances));
+    }
+
+    let top = top_quantile(&trials, direction);
+    let mut in_top = vec![false; trials.len()];
+    for &index in &top {
+        in_top[index] = true;
+    }
+    let n_top = usize_to_f64(top.len());
+    let n_region = usize_to_f64(trials.len());
+    let quantile = n_top / n_region;
+
+    for (name, importance) in &mut importances {
+        let mut total = 0.0;
+        for (dist, members) in regimes(&trials, name) {
+            // The inactive regime and single-valued regimes carry no density.
+            let Some(dist) = dist.filter(|dist| !dist.is_single_valued()) else {
+                continue;
+            };
+            let value_of = |index: usize| trials[index].0.params.get(name).copied();
+            let region_values: Vec<ParamValue> = members
+                .iter()
+                .filter_map(|&index| value_of(index))
+                .collect();
+            let top_values: Vec<ParamValue> = members
+                .iter()
+                .filter(|&&index| in_top[index])
+                .filter_map(|&index| value_of(index))
+                .collect();
+            let n_top_regime = members.iter().filter(|&&index| in_top[index]).count();
+            if n_top_regime == 0 {
+                continue;
+            }
+            let alpha = usize_to_f64(n_top_regime) / n_top;
+            let beta = usize_to_f64(members.len()) / n_region;
+            let pearson = pearson_divergence(dist, &top_values, &region_values, evaluate_on_local);
+            total += alpha * alpha / beta * pearson;
+        }
+        *importance = total * (quantile * quantile);
+    }
+
+    Ok(sort_descending(importances))
+}
+
+/// Partitions `trials` (by index) into the regimes of parameter `name`: one per
+/// distinct recorded distribution, plus `None` for the trials that never
+/// recorded it. Regimes appear in order of first occurrence in trial-number
+/// order, as Optuna's insertion-ordered dict does, and those with fewer than
+/// [`MIN_N_TRIALS_IN_REGIME`] trials are dropped.
+fn regimes<'a>(
+    trials: &[(&'a FrozenTrial, f64)],
+    name: &str,
+) -> Vec<(Option<&'a Distribution>, Vec<usize>)> {
+    let mut regimes: Vec<(Option<&'a Distribution>, Vec<usize>)> = Vec::new();
+    for (index, (trial, _)) in trials.iter().enumerate() {
+        let dist = trial.distributions.get(name);
+        match regimes.iter_mut().find(|(key, _)| *key == dist) {
+            Some((_, members)) => members.push(index),
+            None => regimes.push((dist, vec![index])),
+        }
+    }
+    regimes.retain(|(_, members)| members.len() >= MIN_N_TRIALS_IN_REGIME);
+    regimes
+}
+
+/// The objective's direction and the trials importance is computed over:
+/// completed trials carrying a finite value for this objective and exactly the
+/// study's objective arity, in trial-number order (the determinism key).
+fn population(view: &StudyView, objective: usize) -> Result<(Direction, Vec<(&FrozenTrial, f64)>)> {
+    let directions = view.directions();
+    let direction = *directions.get(objective).ok_or_else(|| Error::OutOfRange {
+        param: "objective".to_owned(),
+        detail: format!(
+            "study has {} objective(s); asked for index {objective}",
+            directions.len()
+        ),
+    })?;
+    let trials = view
+        .completed()
+        .filter_map(|trial| {
+            objective_value(trial, objective, directions.len()).map(|value| (trial, value))
+        })
+        .collect();
+    Ok((direction, trials))
 }
 
 /// The finite objective value at index `objective`, if this trial has one and

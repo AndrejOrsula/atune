@@ -24,7 +24,7 @@
 # Candidate imports. The generator emits only names used by each module, in this
 # order, so strict checkers do not report package-only imports in sibling stubs.
 imports = [
-  "from collections.abc import Callable, Sequence",
+  "from collections.abc import Callable, Iterable, Sequence",
   "from enum import Enum",
   "from typing import Any, TypeAlias, TypeVar",
   "",
@@ -52,6 +52,7 @@ prelude = [
 [submodules]
 samplers = "crates/atune_py/python/atune/samplers.pyi"
 schedulers = "crates/atune_py/python/atune/schedulers.pyi"
+pb2 = "crates/atune_py/python/atune/pb2.pyi"
 
 # ---------------------------------------------------------------------------
 # atune
@@ -63,7 +64,7 @@ returns = "Study"
 # `atune.schedulers` produce. The package stub imports those typed siblings, so
 # the annotations preserve the actual handle classes instead of falling back to
 # `Any`.
-params = { direction = "str | Sequence[str] | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float", fan_sync_steps = "Sequence[int] | None", target_value = "float | None" }
+params = { direction = "str | Sequence[str] | None", directions = "str | Sequence[str] | None", search_space = "dict[str, dict[str, Any]] | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", storage = "str | None", seed = "int", name = "str | None", study_name = "str | None", metric_names = "Sequence[str] | None", load_if_exists = "bool", n_seeds = "int", n_test_seeds = "int", aggregate = "str", pairing = "str", risk_lambda = "float", fan_sync_steps = "Sequence[int] | None", target_value = "float | None", resource_unit = "str | None" }
 
 # The reopen half of one-study-per-storage-spec. The recorded knobs (`direction`,
 # `seed`, `metric_names`, the multi-seed group) are deliberately absent from the
@@ -98,6 +99,10 @@ params = { params = "dict[str, float | int | bool | str]" }
 [symbols."atune.Study.lineage"]
 returns = "list[LineageNode]"
 
+[symbols."atune.Study.recipe"]
+returns = "dict[str, JSONValue]"
+params = { trial_number = "int" }
+
 # The run loop. `n_trials=None` means "until something else stops the study";
 # `timeout` is seconds, as Optuna's is; `catch` is a sequence of exception
 # *types* (validated, so a non-type raises); a callback is Optuna's
@@ -106,7 +111,7 @@ returns = "list[LineageNode]"
 # same thing in both libraries.
 [symbols."atune.Study.optimize"]
 returns = "None"
-params = { objective = "Callable[[Trial], float | Sequence[float]]", n_trials = "int | None", timeout = "float | None", n_jobs = "int", catch = "Sequence[type[BaseException]] | None", callbacks = "Sequence[Callable[[Study, FrozenTrial], None]] | None" }
+params = { objective = "Callable[[Trial], float | Sequence[float]]", n_trials = "int | None", timeout = "float | None", n_jobs = "int", catch = "Sequence[type[BaseException]] | None", callbacks = "Sequence[Callable[[Study, FrozenTrial], None]] | None", max_resource = "int | None" }
 
 # The cooperative stop, callable from an objective or a callback. Outside a run
 # it does nothing, so there is nothing for it to return or raise.
@@ -115,7 +120,7 @@ returns = "None"
 
 [symbols."atune.Study.param_importance"]
 returns = "dict[str, float]"
-params = { objective = "int", normalize = "bool" }
+params = { objective = "int", normalize = "bool", conditional = "bool" }
 
 [symbols."atune.Study.pareto_front"]
 returns = "list[FrozenTrial]"
@@ -123,6 +128,19 @@ returns = "list[FrozenTrial]"
 [symbols."atune.Study.reevaluate"]
 returns = "ReevalReport"
 params = { objective = "Callable[[Trial], float | Sequence[float]]", top_k = "int" }
+
+# The two population-based estimands rank the same top-k trials `reevaluate`
+# does and return the same report shape.
+[symbols."atune.Study.evaluate_checkpoints"]
+returns = "ReevalReport"
+params = { objective = "Callable[[Trial], float | Sequence[float]]", top_k = "int" }
+
+[symbols."atune.Study.replay_recipes"]
+returns = "ReevalReport"
+params = { objective = "Callable[[Trial], float | Sequence[float]]", top_k = "int" }
+
+[symbols."atune.Study.resource_ledger"]
+returns = "ResourceLedger"
 
 [symbols."atune.Study.tell"]
 returns = "None"
@@ -151,6 +169,9 @@ params = { states = "Sequence[str | TrialState] | None" }
 [symbols."atune.Study.name"]
 returns = "str"
 
+[symbols."atune.Study.resource_unit"]
+returns = "str"
+
 # `StudyDirection` members, one per objective. Each *is* the lowercase label
 # `create_study` accepts, because the enum subclasses `str`.
 [symbols."atune.Study.directions"]
@@ -164,9 +185,8 @@ returns = "StudyDirection"
 returns = "list[str] | None"
 
 # Numeric columns are numpy arrays; state and categorical columns are Python
-# lists. All columns have equal length. numpy is a hard runtime dependency of
-# the wheel (`pyproject.toml`), so naming its types costs a type checker nothing
-# it does not already have.
+# lists. All columns have equal length. Dataframe users install the optional
+# NumPy extra; runtime import and optimization never load NumPy.
 [symbols."atune.Study.trials_dataframe"]
 returns = "dict[str, numpy.typing.NDArray[Any] | list[Any]]"
 
@@ -192,6 +212,17 @@ returns = "str | None"
 
 [symbols."atune.Trial.parent_step"]
 returns = "int | None"
+
+# `mode` and `shrink`/`noise` are str and float, `seed` an int.
+[symbols."atune.Trial.restart"]
+returns = "dict[str, str | int | float] | None"
+
+[symbols."atune.Trial.evaluation"]
+returns = "str | None"
+
+# The parsed `atune.recipe` dict, the shape `Study.recipe` returns.
+[symbols."atune.Trial.recipe"]
+returns = "dict[str, JSONValue] | None"
 
 [symbols."atune.Trial.record_checkpoint"]
 returns = "None"
@@ -331,6 +362,15 @@ returns = "float"
 [symbols."atune.LineageNode.is_fork"]
 returns = "bool"
 
+[symbols."atune.LineageNode.is_restart"]
+returns = "bool"
+
+[symbols."atune.LineageNode.restart"]
+returns = "str | None"
+
+[symbols."atune.LineageNode.fork_step"]
+returns = "int | None"
+
 [symbols."atune.LineageNode.number"]
 returns = "int"
 
@@ -339,6 +379,36 @@ returns = "int | None"
 
 [symbols."atune.LineageNode.value"]
 returns = "float | None"
+
+# --- atune.ResourceLedger / LedgerEntry ------------------------------------
+
+[symbols."atune.ResourceLedger.unit"]
+returns = "str"
+
+[symbols."atune.ResourceLedger.total"]
+returns = "int"
+
+[symbols."atune.ResourceLedger.trials"]
+returns = "list[LedgerEntry]"
+
+[symbols."atune.LedgerEntry.number"]
+returns = "int"
+
+[symbols."atune.LedgerEntry.state"]
+returns = "TrialState"
+
+[symbols."atune.LedgerEntry.trained"]
+returns = "int"
+
+[symbols."atune.LedgerEntry.lineage"]
+returns = "int"
+
+[symbols."atune.LedgerEntry.age"]
+returns = "int"
+
+# Stage name (`"configuration"`, `"checkpoint"`, `"recipe"`) to replicate count.
+[symbols."atune.LedgerEntry.evaluations"]
+returns = "dict[str, int]"
 
 # ---------------------------------------------------------------------------
 # atune.samplers
@@ -353,7 +423,9 @@ returns = "float | None"
 
 [symbols."atune.samplers.CmaEs"]
 returns = "Sampler"
-params = { sigma0 = "float", popsize = "int | None" }
+# `source_trials` holds `atune.FrozenTrial`s; a sibling stub cannot import the
+# package stub's classes without the package stub importing itself.
+params = { sigma0 = "float", popsize = "int | None", use_separable_cma = "bool", with_margin = "bool", active = "bool", source_trials = "Sequence[Any] | None" }
 
 [symbols."atune.samplers.Dehb"]
 returns = "Sampler"
@@ -370,8 +442,13 @@ params = { search_space = "dict[str, Sequence[Any]]" }
 returns = "Sampler"
 params = { population_size = "int", crossover_eta = "float", mutation_eta = "float", swapping_prob = "float", mutation_prob = "float | None" }
 
+[symbols."atune.samplers.Nsga3"]
+returns = "Sampler"
+params = { population_size = "int", dividing_parameter = "int", reference_points = "Sequence[Sequence[float]] | None", crossover_eta = "float", mutation_eta = "float", swapping_prob = "float", mutation_prob = "float | None" }
+
 [symbols."atune.samplers.Qmc"]
 returns = "Sampler"
+params = { qmc_type = "str", scramble = "bool", seed = "int | None" }
 
 [symbols."atune.samplers.Random"]
 returns = "Sampler"
@@ -379,7 +456,7 @@ params = { seed = "int | None" }
 
 [symbols."atune.samplers.Tpe"]
 returns = "Sampler"
-params = { seed = "int | None", n_startup_trials = "int", n_ei_candidates = "int", gamma = "float", prior_weight = "float", constant_liar = "bool" }
+params = { seed = "int | None", n_startup_trials = "int", n_ei_candidates = "int", gamma = "float", prior_weight = "float", constant_liar = "bool", constraints = "bool", multivariate = "bool", discrete_kernels = "bool", log_scoring = "bool", hssp = "bool" }
 
 # ---------------------------------------------------------------------------
 # atune.schedulers
@@ -403,7 +480,11 @@ params = { patience = "int", scheduler = "Scheduler" }
 
 [symbols."atune.schedulers.Pbt"]
 returns = "Scheduler"
-params = { interval = "int", bottom_fraction = "float", top_fraction = "float", perturb_down = "float", perturb_up = "float", frozen = "Sequence[str] | None", horizon = "int | None", tie_break = "str" }
+params = { interval = "int", bottom_fraction = "float", top_fraction = "float", perturb_down = "float", perturb_up = "float", frozen = "Sequence[str] | None", horizon = "int | None", tie_break = "str", restart = "str | None", shrink = "float | None", noise = "float | None" }
+
+[symbols."atune.schedulers.Pb2"]
+returns = "Scheduler"
+params = { interval = "int", bottom_fraction = "float", top_fraction = "float", frozen = "Sequence[str] | None", horizon = "int | None", tie_break = "str", restart = "str | None", shrink = "float | None", noise = "float | None", beta = "float | None", candidates = "int", gp_exploit = "bool", variance_aware = "bool", estimated_noise = "bool", round_time = "bool", segments = "bool", start_fitness = "bool", sibling_diversity = "bool", trust_region = "float | None" }
 
 [symbols."atune.schedulers.Percentile"]
 returns = "Scheduler"
@@ -412,3 +493,120 @@ params = { percentile = "float", n_startup_trials = "int", n_warmup_steps = "int
 [symbols."atune.schedulers.Wilcoxon"]
 returns = "Scheduler"
 params = { alpha = "float", min_pairs = "int" }
+
+
+[symbols."atune.Trial.set_constraint"]
+returns = "None"
+params = { key = "str", value = "Any" }
+
+[symbols."atune.Trial.constraints"]
+returns = "dict[str, float]"
+
+[symbols."atune.create_trial"]
+returns = "FrozenTrial"
+params = { state = "str | TrialState", value = "float | None", values = "Sequence[float] | None", params = "dict[str, float | int | bool | str] | None", distributions = "dict[str, dict[str, Any]] | None", user_attrs = "dict[str, JSONValue] | None", intermediate_values = "dict[int, float] | None", constraints = "dict[str, Any] | None" }
+
+[symbols."atune.Study.add_trial"]
+returns = "None"
+params = { trial = "FrozenTrial" }
+
+[symbols."atune.Study.add_trials"]
+returns = "None"
+params = { trials = "Iterable[FrozenTrial]" }
+
+[symbols."atune.MaxTrialsCallback"]
+returns = "Callable[[Study, FrozenTrial], None]"
+params = { n_trials = "int", states = "Sequence[str | TrialState] | None" }
+
+[symbols."atune.samplers.GpEi"]
+returns = "Sampler"
+params = { n_startup_trials = "int | None", n_candidates = "int", refinement_rounds = "int", ard = "bool", mixed_space = "bool", constraints = "bool", pending_points = "bool", multi_objective = "bool" }
+
+[symbols."atune.samplers.Carbs"]
+returns = "Sampler"
+params = { n_startup_trials = "int | None", n_candidates = "int", search_radius = "float", cost_objective = "int" }
+
+[symbols."atune.samplers.Auto"]
+returns = "Sampler"
+params = { search_space = "dict[str, dict[str, Any]]", n_trials = "int | None", directions = "Sequence[str] | None", gp_cost_budget = "int | None" }
+
+# Storage-free population controllers (atune.pb2).
+
+[symbols."atune.pb2.InRunPopulation.__init__"]
+returns = "None"
+params = { search_space = "dict[str, dict[str, Any]]", members = "int", direction = "str", explore = "str", quantile = "float", ready_reports = "int", resample_probability = "float", candidates = "int", start_fitness_input = "bool", max_observations = "int", trust_region = "float | None", initial = "dict[int, dict[str, float | int]] | None", seed = "int" }
+
+[symbols."atune.pb2.InRunPopulation.members"]
+returns = "int"
+
+[symbols."atune.pb2.InRunPopulation.observations"]
+returns = "int"
+
+[symbols."atune.pb2.InRunPopulation.params"]
+returns = "dict[str, float | int]"
+params = { member = "int" }
+
+[symbols."atune.pb2.InRunPopulation.lineage"]
+returns = "list[dict[str, Any]]"
+params = { member = "int" }
+
+[symbols."atune.pb2.InRunPopulation.best"]
+returns = "int | None"
+
+[symbols."atune.pb2.InRunPopulation.report"]
+returns = "None"
+params = { member = "int", progress = "float", fitness = "float", feasible = "bool" }
+
+[symbols."atune.pb2.InRunPopulation.decide"]
+returns = "list[dict[str, Any]]"
+
+[symbols."atune.pb2.Ipbt.__init__"]
+returns = "None"
+params = { search_space = "dict[str, dict[str, Any]]", members = "int", budget = "float", initial_step = "float", direction = "str", oversample = "int", quantile = "float", patience = "int", slow_window = "int", shrink = "float", perturb = "float", random_params_on_restart = "float", random_weights_on_restart = "float", step_multiplier = "float", history = "int", candidates = "int", seed = "int" }
+
+[symbols."atune.pb2.Ipbt.members"]
+returns = "int"
+
+[symbols."atune.pb2.Ipbt.slots"]
+returns = "int"
+
+[symbols."atune.pb2.Ipbt.round"]
+returns = "dict[str, Any] | None"
+
+[symbols."atune.pb2.Ipbt.params"]
+returns = "dict[str, float | int]"
+params = { slot = "int" }
+
+[symbols."atune.pb2.Ipbt.report_start"]
+returns = "None"
+params = { slot = "int", fitness = "float" }
+
+[symbols."atune.pb2.Ipbt.report"]
+returns = "None"
+params = { slot = "int", fitness = "float", feasible = "bool" }
+
+[symbols."atune.pb2.Ipbt.decide"]
+returns = "list[dict[str, Any]]"
+
+[symbols."atune.pb2.Ipbt.best"]
+returns = "dict[str, Any] | None"
+
+[symbols."atune.pb2.Ipbt.restarts"]
+returns = "int"
+
+[symbols."atune.pb2.Ipbt.clock"]
+returns = "float"
+
+[symbols."atune.pb2.InRunPopulation.snapshot"]
+returns = "bytes"
+
+[symbols."atune.pb2.InRunPopulation.restore"]
+returns = "None"
+params = { snapshot = "bytes" }
+
+[symbols."atune.pb2.Ipbt.snapshot"]
+returns = "bytes"
+
+[symbols."atune.pb2.Ipbt.restore"]
+returns = "None"
+params = { snapshot = "bytes" }

@@ -43,7 +43,7 @@
 //! alone was to wait for `docs.yml`. Measured: it does not. The Python half of the
 //! map is the module's `__all__` and its classes' members, which
 //! `append_to_inittab!` + `Python::initialize()` deliver in-process exactly as they
-//! do for `pystub`. That leaves the full **eleven-generator** registry checkable in
+//! do for `pystub`. That leaves the full **twelve-generator** registry checkable in
 //! the fast per-push gate.
 //!
 //! # Where a Rust re-export's page actually lives
@@ -154,21 +154,22 @@ const SYNTHETIC_SUBCOMMAND: &str = "help";
 /// bound exists so a cyclic `pub use` is an error rather than a hang.
 const MAX_HOPS: usize = 8;
 
-/// The two Python submodules that have no `mkdocstrings` anchors of their own,
+/// The three Python submodules that have no `mkdocstrings` anchors of their own,
 /// and the section heading each one's symbols are pointed at instead.
 ///
 /// `mkdocstrings` resolves `::: atune.samplers` by looking for a file, and a
 /// `#[pymodule]` submodule of a compiled package has none — measured, not assumed.
-/// `docs/api/python.md` therefore documents the two by hand under
-/// ``## `atune.samplers` `` / ``## `atune.schedulers` ``, and those headings are
+/// `docs/api/python.md` therefore documents the three by hand under
+/// ``## `atune.samplers` ``, ``## `atune.schedulers` ``, and ``## `atune.pb2` ``. These headings are
 /// the honest target for a submodule symbol: the section that describes it. The
 /// anchors are written here rather than read off the page, because a page is not a
 /// registry; `mkdocs build --strict` validates them on every build through
 /// `validation.links.anchors`, so a renamed heading is a red build rather than a
 /// dead link.
-const SUBMODULE_SECTIONS: [(&str, &str); 2] = [
+const SUBMODULE_SECTIONS: [(&str, &str); 3] = [
     ("atune.samplers", "atunesamplers"),
     ("atune.schedulers", "atuneschedulers"),
+    ("atune.pb2", "atunepb2"),
 ];
 
 /// Generates the API-link map.
@@ -1664,7 +1665,7 @@ fn top_level_public_kinds(tokens: proc_macro2::TokenStream) -> BTreeSet<Kind> {
 ///
 /// The top-level module's members carry a `mkdocstrings` anchor each — one per
 /// class, function and member, minted from the live object's canonical path — and
-/// `mkdocs build --strict` validates every one of them. The two `#[pymodule]`
+/// `mkdocs build --strict` validates every one of them. The `#[pymodule]`
 /// submodules have no `:::` block to mint anchors from, so their symbols
 /// point at the section that documents them.
 ///
@@ -1703,11 +1704,16 @@ fn python_symbols() -> Result<BTreeMap<String, String>> {
                 Some(anchor) => format!("{PYTHON_PAGE}#{anchor}"),
                 None => format!("{PYTHON_PAGE}#{dotted}"),
             };
-            symbols.insert(dotted.clone(), target);
-            // A submodule's symbols all land on the one section anchor, so their
-            // members would add nothing; the top module's members each have an
-            // anchor of their own.
+            symbols.insert(dotted.clone(), target.clone());
+            // Compiled submodule classes have public methods too. Preserve
+            // every dotted lookup even though they share the section anchor.
+            // Top-level class members each have an anchor of their own.
             if anchor.is_some() {
+                if let super::pystub::MemberKind::Class { members, .. } = &member.kind {
+                    for nested in members {
+                        symbols.insert(format!("{dotted}.{}", nested.name), target.clone());
+                    }
+                }
                 continue;
             }
             match &member.kind {
@@ -1779,7 +1785,7 @@ fn resolve_aliases(
 /// restate it: **a symbol that is a `#[pymodule]` submodule, or lives under one,
 /// resolves to that submodule's section anchor and to nothing else.** A
 /// `mkdocstrings` anchor is minted from a `:::` directive, `docs/api/python.md`
-/// carries none for either submodule, and `mkdocs build --strict` only notices
+/// carries none for these submodules, and `mkdocs build --strict` only notices
 /// when a page happens to name the symbol — so the check has to be here, where it
 /// runs on every symbol on every build.
 fn check_submodules_use_their_section(symbols: &BTreeMap<String, String>) -> Result<()> {
@@ -2514,9 +2520,9 @@ mod tests {
             cli.get("atune run").map(String::as_str),
             Some("reference/cli.md#atune-run")
         );
-        // Twelve subcommands plus the root (since grown by `doctor`),
-        // and no synthesised `help`.
-        assert_eq!(cli.len(), 13, "{:?}", cli.keys().collect::<Vec<_>>());
+        // Thirteen subcommands plus the root (since grown by `doctor` and
+        // `recipe`), and no synthesised `help`.
+        assert_eq!(cli.len(), 14, "{:?}", cli.keys().collect::<Vec<_>>());
         assert!(!cli.contains_key("atune help"));
     }
 
@@ -2608,6 +2614,20 @@ mod tests {
             python.get("atune.samplers.Tpe").map(String::as_str),
             Some("api/python.md#atunesamplers")
         );
+        for symbol in [
+            "atune.pb2.InRunPopulation.__init__",
+            "atune.pb2.InRunPopulation.lineage",
+            "atune.pb2.InRunPopulation.snapshot",
+            "atune.pb2.Ipbt.round",
+            "atune.pb2.Ipbt.decide",
+            "atune.pb2.Ipbt.restore",
+        ] {
+            assert_eq!(
+                python.get(symbol).map(String::as_str),
+                Some("api/python.md#atunepb2"),
+                "{symbol}"
+            );
+        }
     }
 
     #[test]

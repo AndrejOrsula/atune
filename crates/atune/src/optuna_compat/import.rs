@@ -7,12 +7,17 @@
 //! study that `atune best`/`trials`/`report` — and a resumed `atune run` — can
 //! use.
 //!
-//! **Verified against Optuna 4.9.0** (installed on the build machine; the op
-//! codes, the `distribution_to_json` shapes and the state/direction integers
-//! were read off its own output, not from memory). Optuna guarantees that
-//! journal files "created since v3.1 remain usable in v4.0 and beyond", so the
-//! wire format the importer targets is frozen upstream — the fidelity job is a
-//! one-time one.
+//! Verified against Optuna 5.0.0 and rustuna 0.1.1 journal fixtures.
+//! Constraint vectors use system attr `constraints`; named `constraints:<key>`
+//! entries override matching list indices, as in Optuna 5. Numeric keys (ASCII
+//! unsigned decimals of any length) sort by value, with lexical ties; remaining
+//! keys sort lexically after them. Every non-empty constraint declaration in a
+//! study must have the same key set. The old user attr `atune:constraints` is a
+//! read alias, used only when no system constraints are declared.
+//! rustuna's `*_attr_str` maps retain user strings and parse decimal constraints;
+//! their companion dummy attrs are ignored. Op 10 `DISCARD_TRIALS` is validated,
+//! skipped and counted, keeping trials visible like Optuna 5/default rustuna.
+//! Empty parameter names return typed `Error::Incompatible` before publication.
 //!
 //! # The two shapes of `CREATE_TRIAL` this unifies
 //!
@@ -60,7 +65,8 @@
 //!   atune's own `Paused` was exported as `RUNNING` and cannot be told apart
 //!   from a genuinely running trial.
 //! - **Sampler/scheduler system attrs** (op 3 `SET_STUDY_SYSTEM_ATTR`, op 9
-//!   `SET_TRIAL_SYSTEM_ATTR`, and any template `system_attrs`) are skipped:
+//!   `SET_TRIAL_SYSTEM_ATTR`, and template `system_attrs`) are skipped apart
+//!   from trial constraints:
 //!   atune keeps that state as typed [`StateBlob`](atune_core::storage::StateBlob)s,
 //!   not a pickled junk drawer, and a foreign sampler's state has no home here.
 //! - **Reserved trial fields** atune exports for provenance —
@@ -69,7 +75,7 @@
 //!   and are dropped, as is the multi-seed replicate fan
 //!   (`atune:tune_replicates` / `atune:test_replicates`), which is a per-trial
 //!   state-blob side channel out of scope for this import. Constraint vectors
-//!   (`atune:constraints`) are restored as typed constraint state.
+//!   (system attrs or the legacy `atune:constraints` alias) restore typed state.
 //! - **User attrs** round-trip as portable JSON at study and trial scope.
 //!   `atune:` is reserved for bridge-generated provenance; known keys are
 //!   interpreted as above and unknown reserved keys are reported as semantic
@@ -98,7 +104,7 @@ use atune_core::storage::{
 use atune_core::study::{Direction, ResourceUnit, StudyConfig};
 use serde_json::Value;
 
-// Optuna `JournalOperation` op codes (verified against Optuna 4.9.0).
+// Optuna `JournalOperation` op codes (verified against Optuna 5.0.0).
 const OP_CREATE_STUDY: i64 = 0;
 const OP_DELETE_STUDY: i64 = 1;
 const OP_SET_STUDY_USER_ATTR: i64 = 2;
@@ -109,6 +115,7 @@ const OP_SET_TRIAL_STATE_VALUES: i64 = 6;
 const OP_SET_TRIAL_INTERMEDIATE_VALUE: i64 = 7;
 const OP_SET_TRIAL_USER_ATTR: i64 = 8;
 const OP_SET_TRIAL_SYSTEM_ATTR: i64 = 9;
+const OP_DISCARD_TRIALS: i64 = 10;
 
 // Optuna `TrialState` integers.
 const STATE_COMPLETE: i64 = 1;
@@ -312,13 +319,14 @@ impl ImportReport {
 ///
 /// # Errors
 ///
-/// [`Error::Storage`] if a line cannot be read or is malformed (including a
-/// ragged non-empty constraint width within one non-deleted source study, even
-/// when a row with that width would otherwise be skipped as incompatible), or
-/// if the destination backend faults while publishing the batch;
-/// [`Error::Unsupported`] if the destination lacks the atomic import
-/// capability. Only typed [`Error::Incompatible`] entries are counted in the
-/// returned [`ImportReport`] and skipped.
+/// [`Error::Storage`] if a line cannot be read or is malformed, or if the
+/// destination backend faults while publishing the batch;
+/// [`Error::Unsupported`] if the destination lacks atomic import capability.
+/// Empty parameter names and inconsistent non-empty constraint key sets or
+/// widths within a non-deleted source study abort with [`Error::Incompatible`]
+/// before publication, including schemas on otherwise skipped source rows.
+/// Other trial-local typed incompatibilities are counted in [`ImportReport`]
+/// and skipped.
 pub fn import_journal<R: BufRead>(reader: R, storage: &dyn Storage) -> Result<ImportReport> {
     import_journal_with_options(reader, storage, ImportOptions::default())
 }
@@ -334,7 +342,8 @@ pub fn import_journal<R: BufRead>(reader: R, storage: &dyn Storage) -> Result<Im
 ///
 /// Returns [`Error::ResourceLimit`] for an invalid or exceeded input limit,
 /// [`Error::Storage`] for malformed source or backend failures, and
-/// [`Error::Unsupported`] when the destination lacks atomic import support.
+/// [`Error::Unsupported`] when the destination lacks atomic import support, or
+/// [`Error::Incompatible`] for empty parameter names or inconsistent constraints.
 pub fn import_journal_with_options<R: BufRead>(
     reader: R,
     storage: &dyn Storage,
@@ -868,6 +877,7 @@ struct PendingTrial {
     /// ascending by step.
     intermediates: BTreeMap<u64, f64>,
     user_attrs: Vec<(String, Value)>,
+    system_attrs: Vec<(String, Value)>,
 }
 
 impl PendingTrial {
@@ -879,6 +889,7 @@ impl PendingTrial {
             params: Vec::new(),
             intermediates: BTreeMap::new(),
             user_attrs: Vec::new(),
+            system_attrs: Vec::new(),
         }
     }
 }
@@ -1173,10 +1184,7 @@ fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportRepor
                 .studies
                 .get_mut(index)
                 .ok_or_else(|| malformed("SET_STUDY_USER_ATTR references an unknown study_id"))?;
-            let attrs = op
-                .get("user_attr")
-                .and_then(Value::as_object)
-                .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no object user_attr"))?;
+            let attrs = attr_map(op, "user_attr", "user_attr_str")?;
             for (key, value) in attrs {
                 model.admission.admit_entries(1)?;
                 model.admission.admit_bytes(key.len())?;
@@ -1192,9 +1200,7 @@ fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportRepor
                     "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
                 ));
             }
-            op.get("system_attr")
-                .and_then(Value::as_object)
-                .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no object system_attr"))?;
+            attr_map(op, "system_attr", "system_attr_str")?;
             report.incompatible(
                 "study system attr",
                 "Optuna sampler state has no atune representation",
@@ -1246,10 +1252,7 @@ fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportRepor
                 .trials
                 .get_mut(trial_id)
                 .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR references an unknown trial_id"))?;
-            let attrs = op
-                .get("user_attr")
-                .and_then(Value::as_object)
-                .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR has no object user_attr"))?;
+            let attrs = attr_map(op, "user_attr", "user_attr_str")?;
             for (key, value) in attrs {
                 model.admission.admit_entries(1)?;
                 model.admission.admit_bytes(key.len())?;
@@ -1260,18 +1263,22 @@ fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportRepor
         Some(OP_SET_TRIAL_SYSTEM_ATTR) => {
             let trial_id = trial_index(op)
                 .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id"))?;
-            if model.trials.get(trial_id).is_none() {
-                return Err(malformed(
-                    "SET_TRIAL_SYSTEM_ATTR references an unknown trial_id",
-                ));
-            }
-            op.get("system_attr")
-                .and_then(Value::as_object)
-                .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR has no object system_attr"))?;
-            report.incompatible(
-                "trial system attr",
-                "Optuna sampler state has no atune representation",
-            );
+            let trial = model
+                .trials
+                .get_mut(trial_id)
+                .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id"))?;
+            let attrs = attr_map(op, "system_attr", "system_attr_str")?;
+            retain_system_attrs(
+                trial,
+                attrs,
+                op.get("system_attr_str").is_some(),
+                report,
+                &mut model.admission,
+            )?;
+        }
+        Some(OP_DISCARD_TRIALS) => {
+            validate_discard_trials(op, model.trials.len())?;
+            report.note("DISCARD_TRIALS (op 10) skipped; trials kept, matching Optuna 5 and rustuna default replay");
         }
         Some(other) => report.incompatible(
             &format!("op code {other}"),
@@ -1282,13 +1289,106 @@ fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportRepor
     Ok(())
 }
 
+/// Selects rustuna string attrs in preference to its JSON dummy map.
+fn attr_map<'a>(
+    op: &'a Value,
+    field: &str,
+    string_field: &str,
+) -> Result<&'a serde_json::Map<String, Value>> {
+    let string_values = op.get(string_field);
+    let attrs = string_values
+        .or_else(|| op.get(field))
+        .and_then(Value::as_object)
+        .ok_or_else(|| malformed(format!("operation has no object {field}/{string_field}")))?;
+    if string_values.is_some() && attrs.values().any(|value| !value.is_string()) {
+        return Err(malformed(format!(
+            "{string_field} contains a non-string value"
+        )));
+    }
+    Ok(attrs)
+}
+
+fn validate_param_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(incompatible(
+            "parameter name",
+            "empty parameter names are unsupported by atune's search space",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_discard_trials(op: &Value, trials: usize) -> Result<()> {
+    let ids = op
+        .get("trial_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| malformed("DISCARD_TRIALS has no array trial_ids"))?;
+    for id in ids {
+        let id = id
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or_else(|| malformed("DISCARD_TRIALS has an invalid trial id"))?;
+        if id >= trials {
+            return Err(malformed("DISCARD_TRIALS references an unknown trial_id"));
+        }
+    }
+    Ok(())
+}
+
+fn retain_system_attrs(
+    trial: &mut PendingTrial,
+    attrs: &serde_json::Map<String, Value>,
+    string_values: bool,
+    report: &mut ImportReport,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    for (key, value) in attrs {
+        if key == "constraints" || key.starts_with("constraints:") {
+            admission.admit_entries(1)?;
+            admission.admit_bytes(key.len())?;
+            admission.admit_json(value)?;
+            let value = if string_values {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| malformed("constraint attr is not a string"))?;
+                let parsed = if key == "constraints" {
+                    preflight_json_entries(
+                        text,
+                        admission.max_entries.saturating_sub(admission.entries),
+                    )?;
+                    serde_json::from_str(text)
+                        .map_err(|_| malformed("constraints string is not a JSON list"))?
+                } else {
+                    let number = text
+                        .parse::<f64>()
+                        .map_err(|_| malformed("named constraint is not a decimal number"))?;
+                    serde_json::Number::from_f64(number)
+                        .map(Value::Number)
+                        .ok_or_else(|| malformed("named constraint is non-finite"))?
+                };
+                admission.admit_json(&parsed)?;
+                parsed
+            } else {
+                value.clone()
+            };
+            trial.system_attrs.push((key.clone(), value));
+        } else {
+            report.incompatible(
+                "trial system attr",
+                "Optuna sampler state has no atune representation",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Builds a [`PendingParam`] from a `SET_TRIAL_PARAM` op's fields.
 fn param_from_op(op: &Value, admission: &mut ModelAdmission) -> Result<PendingParam> {
     let name = op
         .get("param_name")
         .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| malformed("SET_TRIAL_PARAM has no non-empty param_name"))?;
+        .ok_or_else(|| malformed("SET_TRIAL_PARAM has no string param_name"))?;
+    validate_param_name(name)?;
     let distribution_text = op
         .get("distribution")
         .and_then(Value::as_str)
@@ -1394,6 +1494,9 @@ fn populate_template(
         .get("params")
         .and_then(Value::as_object)
         .ok_or_else(|| malformed("template trial has no object params"))?;
+    for name in distributions.keys().chain(params.keys()) {
+        validate_param_name(name)?;
+    }
     for (name, internal) in params {
         let distribution_text = distributions
             .get(name)
@@ -1462,12 +1565,7 @@ fn populate_template(
         let system = system
             .as_object()
             .ok_or_else(|| malformed("template system_attrs is not an object"))?;
-        if !system.is_empty() {
-            report.incompatible(
-                "trial system attr",
-                "Optuna sampler state has no atune representation",
-            );
-        }
+        retain_system_attrs(trial, system, false, report, admission)?;
     }
     Ok(())
 }
@@ -1527,8 +1625,8 @@ fn parse_directions(
 /// first incompatibility. A malformed field must win over a later semantic
 /// incompatibility; otherwise malformed source data would be reported as a
 /// harmless skip. Once all trials have been validated, the source rows are
-/// checked for one exact non-empty constraint width per non-deleted source
-/// study. That schema pass includes rows whose other fields were skipped as
+/// checked for one exact non-empty constraint width and key set per non-deleted
+/// source study. That schema pass includes rows whose other fields were skipped as
 /// typed incompatibilities.
 fn stage_trials(
     studies: &[PendingStudy],
@@ -1562,6 +1660,7 @@ fn stage_trials(
         }
     }
     validate_constraint_widths(studies, &constraint_widths)?;
+    validate_constraint_keys(studies, trials, max_model_entries)?;
     Ok(staged)
 }
 
@@ -1569,8 +1668,8 @@ fn stage_trials(
 ///
 /// An empty vector is represented by `None` and remains undeclared. The first
 /// non-empty vector in each source study establishes that study's width; a
-/// later non-empty vector with another width is malformed source data rather
-/// than a trial-local incompatibility. Widths come from every non-deleted
+/// later non-empty vector with another width aborts with a study-wide typed
+/// incompatibility. Widths come from every non-deleted
 /// source row, including rows whose other fields returned
 /// `Error::Incompatible`. Keeping this pass after per-trial staging lets any
 /// malformed field win over a cross-trial incompatibility.
@@ -1587,9 +1686,10 @@ fn validate_constraint_widths(
         })?;
         match expected {
             Some(expected) if *expected != width => {
-                return Err(malformed(format!(
-                    "study {study} has ragged constraint widths: expected {expected}, got {width}"
-                )));
+                return Err(incompatible(
+                    format!("study {study} constraints"),
+                    format!("ragged constraint widths: expected {expected}, got {width}"),
+                ));
             }
             None => *expected = Some(width),
             Some(_) => {}
@@ -1608,14 +1708,7 @@ fn source_constraint_width(
     trial: &PendingTrial,
     max_model_entries: usize,
 ) -> Result<Option<usize>> {
-    let mut width = None;
-    for (key, value) in &trial.user_attrs {
-        if key == "atune:constraints" {
-            width =
-                parse_constraints(value, max_model_entries)?.map(|constraints| constraints.len());
-        }
-    }
-    Ok(width)
+    Ok(effective_constraints(trial, max_model_entries)?.map(|(_, values)| values.len()))
 }
 
 /// Semantically validates one complete source trial without touching storage.
@@ -2009,7 +2102,9 @@ fn trial_metadata(
                 );
             }
             "atune:constraints" => {
-                constraints = parse_constraints(value, max_model_entries)?;
+                if trial.system_attrs.is_empty() {
+                    constraints = parse_constraints(value, max_model_entries)?;
+                }
             }
             // Provenance the round trip re-derives; dropped silently.
             "atune:trial_id" | "atune:aggregate" | "atune:exported_by" => {}
@@ -2036,7 +2131,100 @@ fn trial_metadata(
             }
         }
     }
+    if !trial.system_attrs.is_empty() {
+        constraints = effective_constraints(trial, max_model_entries)?.map(|(_, values)| values);
+    }
     Ok((error, constraints, user_attrs))
+}
+
+fn validate_constraint_keys(
+    studies: &[PendingStudy],
+    trials: &[PendingTrial],
+    limit: usize,
+) -> Result<()> {
+    let mut expected = vec![None; studies.len()];
+    for trial in trials {
+        if studies.get(trial.study).is_some_and(|study| !study.deleted)
+            && let Some((keys, _)) = effective_constraints(trial, limit)?
+        {
+            let schema = &mut expected[trial.study];
+            match schema {
+                Some(previous) if *previous != keys => {
+                    return Err(incompatible(
+                        format!("study {} constraints", trial.study),
+                        format!(
+                            "inconsistent constraint key set: expected {previous:?}, got {keys:?}"
+                        ),
+                    ));
+                }
+                None => *schema = Some(keys),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merge the effective list with last-written named entries, like Optuna 5.
+fn effective_constraints(
+    trial: &PendingTrial,
+    limit: usize,
+) -> Result<Option<(Vec<String>, Vec<f64>)>> {
+    let mut list = None;
+    let mut named = BTreeMap::new();
+    let attrs = if trial.system_attrs.is_empty() {
+        &trial.user_attrs
+    } else {
+        &trial.system_attrs
+    };
+    for (key, value) in attrs {
+        if (!trial.system_attrs.is_empty() && key == "constraints")
+            || (trial.system_attrs.is_empty() && key == "atune:constraints")
+        {
+            list = parse_constraints(value, limit)?;
+        } else if !trial.system_attrs.is_empty()
+            && let Some(key) = key.strip_prefix("constraints:")
+        {
+            let number = tolerant_f64(value)
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| malformed("named constraint is not a finite number"))?;
+            named.insert(key.to_owned(), number);
+        }
+    }
+    let mut merged: BTreeMap<String, f64> = list
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| (index.to_string(), value))
+        .collect();
+    merged.extend(named);
+    if merged.is_empty() {
+        return Ok(None);
+    }
+    if merged.len() > limit {
+        return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, limit));
+    }
+    let mut entries: Vec<_> = merged.into_iter().collect();
+    entries.sort_by(|(a, _), (b, _)| constraint_key_cmp(a, b));
+    Ok(Some(entries.into_iter().unzip()))
+}
+
+/// Arbitrary-length unsigned decimal keys first, numeric value then lexical tie.
+fn constraint_key_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let numeric = |key: &str| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit());
+    match (numeric(a), numeric(b)) {
+        (true, true) => {
+            let left = a.trim_start_matches('0');
+            let right = b.trim_start_matches('0');
+            left.len()
+                .cmp(&right.len())
+                .then_with(|| left.cmp(right))
+                .then_with(|| a.cmp(b))
+        }
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
 }
 
 /// Parses the finite constraint vector emitted by atune's exporters.
@@ -2048,7 +2236,7 @@ fn trial_metadata(
 fn parse_constraints(value: &Value, max_model_entries: usize) -> Result<Option<Vec<f64>>> {
     let values = value
         .as_array()
-        .ok_or_else(|| malformed("atune:constraints is not an array"))?;
+        .ok_or_else(|| malformed("constraints is not an array"))?;
     if values.len() > max_model_entries {
         return Err(resource_limit(
             IMPORT_MODEL_ENTRIES_RESOURCE,
@@ -2057,10 +2245,10 @@ fn parse_constraints(value: &Value, max_model_entries: usize) -> Result<Option<V
     }
     let mut constraints = Vec::with_capacity(values.len());
     for value in values {
-        let constraint = tolerant_f64(value)
-            .ok_or_else(|| malformed("atune:constraints contains a non-number"))?;
+        let constraint =
+            tolerant_f64(value).ok_or_else(|| malformed("constraints contains a non-number"))?;
         if !constraint.is_finite() {
-            return Err(malformed("atune:constraints contains a non-finite value"));
+            return Err(malformed("constraints contains a non-finite value"));
         }
         constraints.push(constraint);
     }
@@ -2435,7 +2623,7 @@ mod tests {
     use super::{
         DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES,
         DEFAULT_IMPORT_MAX_OPERATIONS, DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions,
-        JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError, import_journal,
+        JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError, constraint_key_cmp, import_journal,
         import_journal_with_options, sanitize_non_finite,
     };
     use atune_core::error::{Error, Result};
@@ -2452,6 +2640,7 @@ mod tests {
     };
     use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyReader};
     use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
+    use serde_json::Value as JsonValue;
     use std::io::{self, BufRead, Cursor, Read};
     use std::sync::{Arc, Mutex};
 
@@ -2989,7 +3178,9 @@ mod tests {
         let storage = MemStorage::new();
         let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
-        assert!(matches!(error, Error::Storage(reason) if reason.contains("constraint")));
+        assert!(
+            matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint"))
+        );
         assert_eq!(storage.study_count().unwrap(), 0);
         assert_eq!(storage.trial_count().unwrap(), 0);
         assert_eq!(
@@ -3026,7 +3217,7 @@ mod tests {
         let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
         assert!(
-            matches!(error, Error::Storage(reason) if reason.contains("ragged constraint widths"))
+            matches!(error, Error::Incompatible { reason, .. } if reason.contains("ragged constraint widths"))
         );
         assert_eq!(storage.study_count().unwrap(), 0);
         assert_eq!(storage.trial_count().unwrap(), 0);
@@ -3069,7 +3260,7 @@ mod tests {
         let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
         assert!(
-            matches!(error, Error::Storage(reason) if reason.contains("ragged constraint widths"))
+            matches!(error, Error::Incompatible { reason, .. } if reason.contains("ragged constraint widths"))
         );
         assert_eq!(storage.study_count().unwrap(), 0);
         assert_eq!(storage.trial_count().unwrap(), 0);
@@ -3487,6 +3678,221 @@ mod tests {
             distribution = distribution,
             internal = internal,
         )
+    }
+
+    /// Template helper exercising native system constraint attrs.
+    fn system_template(system: JsonValue) -> String {
+        let mut op: JsonValue =
+            serde_json::from_str(&template_trial_line("1.0", "{}", "{}", "{}")).unwrap();
+        op["system_attrs"] = system;
+        format!("{op}\n")
+    }
+
+    #[test]
+    fn system_constraint_list_and_named_keys_merge_in_numeric_then_lexical_order() {
+        let first = system_template(serde_json::json!({
+            "constraints": [-1.0, -2.0], "constraints:1": -3.0,
+            "constraints:10": -10.0, "constraints:2": -4.0,
+            "constraints:a": -5.0, "constraints:z": -6.0,
+            "sampler": {"foreign": true}
+        }));
+        let text = format!(
+            "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{{\"op_code\":9,\"trial_id\":0,\"system_attr\":{{\"constraints:2\":-7.0}}}}\n"
+        );
+        let storage = Arc::new(MemStorage::new());
+        let report = import_journal(Cursor::new(text), storage.as_ref()).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.skipped_total(), 1);
+        let reader = StudyReader::new(storage, StudyId::new(0)).unwrap();
+        assert_eq!(
+            reader.snapshot().view().all().next().unwrap().constraints,
+            vec![-1.0, -3.0, -7.0, -10.0, -5.0, -6.0]
+        );
+        let mut keys = [
+            "10",
+            "2",
+            "01",
+            "1",
+            "18446744073709551616",
+            "9999999999999999999",
+            "a",
+            "",
+            "0",
+        ];
+        keys.sort_by(|a, b| constraint_key_cmp(a, b));
+        assert_eq!(
+            keys,
+            [
+                "0",
+                "01",
+                "1",
+                "2",
+                "10",
+                "9999999999999999999",
+                "18446744073709551616",
+                "",
+                "a"
+            ]
+        );
+    }
+
+    #[test]
+    fn inconsistent_constraint_keys_abort_even_with_equal_width_and_skipped_trial() {
+        for incompatible_trial in [false, true] {
+            let first = system_template(serde_json::json!({"constraints:a": -1.0}));
+            let mut second: JsonValue =
+                serde_json::from_str(&system_template(serde_json::json!({"constraints:b": -2.0})))
+                    .unwrap();
+            if incompatible_trial {
+                second["params"] = serde_json::json!({"x": 0});
+                second["distributions"] =
+                    serde_json::json!({"x": "{\"name\":\"FutureDistribution\",\"attributes\":{}}"});
+            }
+            let text = format!(
+                "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{second}\n"
+            );
+            let storage = MemStorage::new();
+            let error = import_journal(Cursor::new(text), &storage).unwrap_err();
+            assert!(
+                matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint key set"))
+            );
+            assert_eq!(storage.study_count().unwrap(), 0);
+            assert_eq!(storage.trial_count().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn canonical_constraints_win_over_legacy_alias_and_user_keys_stay_metadata() {
+        let mut op: JsonValue =
+            serde_json::from_str(&system_template(serde_json::json!({"constraints": [-1.0]})))
+                .unwrap();
+        op["user_attrs"] = serde_json::json!({"atune:constraints": [99.0, 100.0], "constraints": [5.0], "constraints:metadata": 6.0});
+        let text = format!("{{\"op_code\":0,\"study_name\":\"alias\",\"directions\":[1]}}\n{op}\n");
+        let storage = Arc::new(MemStorage::new());
+        import_journal(Cursor::new(text), storage.as_ref()).unwrap();
+        let reader = StudyReader::new(storage, StudyId::new(0)).unwrap();
+        let snapshot = reader.snapshot();
+        let trial = snapshot.view().all().next().unwrap();
+        assert_eq!(trial.constraints, vec![-1.0]);
+        assert_eq!(trial.user_attrs["constraints"], serde_json::json!([5.0]));
+        assert_eq!(
+            trial.user_attrs["constraints:metadata"],
+            serde_json::json!(6.0)
+        );
+        assert!(!trial.user_attrs.contains_key("atune:constraints"));
+    }
+
+    #[test]
+    fn empty_parameter_names_are_explicit_incompatibilities_in_both_forms() {
+        let distribution = "{\"name\":\"FloatDistribution\",\"attributes\":{\"low\":0,\"high\":1,\"step\":null,\"log\":false}}";
+        let granular = format!(
+            "{{\"op_code\":4,\"study_id\":0}}\n{{\"op_code\":5,\"trial_id\":0,\"param_name\":\"\",\"param_value_internal\":0.5,\"distribution\":{}}}\n",
+            serde_json::to_string(distribution).unwrap()
+        );
+        let template = template_trial_line(
+            "1.0",
+            &serde_json::json!({"": distribution}).to_string(),
+            "{\"\":0.5}",
+            "{}",
+        );
+        let orphan_distribution = template_trial_line(
+            "1.0",
+            &serde_json::json!({"": distribution}).to_string(),
+            "{}",
+            "{}",
+        );
+        for trial in [granular, template, orphan_distribution] {
+            let text =
+                format!("{{\"op_code\":0,\"study_name\":\"empty\",\"directions\":[1]}}\n{trial}");
+            let storage = MemStorage::new();
+            let error = import_journal(Cursor::new(text), &storage).unwrap_err();
+            assert!(
+                matches!(error, Error::Incompatible { reason, .. } if reason.contains("empty parameter names"))
+            );
+            assert_eq!(storage.study_count().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn discard_trials_is_validated_and_counted_without_removing_trials() {
+        let start = format!(
+            "{{\"op_code\":0,\"study_name\":\"discard\",\"directions\":[1]}}\n{}",
+            system_template(serde_json::json!({}))
+        );
+        let storage = MemStorage::new();
+        let report = import_journal(
+            Cursor::new(format!("{start}{{\"op_code\":10,\"trial_ids\":[0]}}\n")),
+            &storage,
+        )
+        .unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.skipped_total(), 1);
+        assert!(report.skipped_notes()[0].contains("trials kept"));
+        for fields in [
+            serde_json::json!({}),
+            serde_json::json!({"trial_ids": null}),
+            serde_json::json!({"trial_ids": ["0"]}),
+            serde_json::json!({"trial_ids": [-1]}),
+            serde_json::json!({"trial_ids": [1]}),
+        ] {
+            let mut op = fields;
+            op["op_code"] = serde_json::json!(10);
+            let storage = MemStorage::new();
+            let error =
+                import_journal(Cursor::new(format!("{start}{op}\n")), &storage).unwrap_err();
+            assert!(matches!(error, Error::Storage(reason) if reason.contains("DISCARD_TRIALS")));
+            assert_eq!(storage.study_count().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn naive_offset_and_z_datetimes_are_accepted_and_remain_import_time() {
+        for timestamp in [
+            "2026-10-10T13:09:04.577408+00:00",
+            "2026-10-10T15:09:04.577408+02:00",
+            "2026-10-10T13:09:04.577408Z",
+            "2026-10-10T13:09:04.577408",
+        ] {
+            let mut op: JsonValue =
+                serde_json::from_str(&system_template(serde_json::json!({}))).unwrap();
+            op["datetime_start"] = serde_json::json!(timestamp);
+            op["datetime_complete"] = serde_json::json!(timestamp);
+            let text =
+                format!("{{\"op_code\":0,\"study_name\":\"datetime\",\"directions\":[1]}}\n{op}\n");
+            let storage = MemStorage::new();
+            assert_eq!(
+                import_journal(Cursor::new(text), &storage)
+                    .unwrap()
+                    .committed,
+                1
+            );
+            assert_eq!(
+                storage
+                    .get_trial(TrialId::new(0))
+                    .unwrap()
+                    .created_at_millis,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_rustuna_string_attrs_and_constraints_abort_before_mutation() {
+        let start = "{\"op_code\":0,\"study_name\":\"strings\",\"directions\":[1]}\n{\"op_code\":4,\"study_id\":0}\n";
+        for op in [
+            serde_json::json!({"op_code":8,"trial_id":0,"user_attr_str":{"x":null},"user_attr":{"rustuna":null}}),
+            serde_json::json!({"op_code":9,"trial_id":0,"system_attr_str":{"constraints:c":"garbage"}}),
+            serde_json::json!({"op_code":9,"trial_id":0,"system_attr_str":{"constraints:c":"NaN"}}),
+            serde_json::json!({"op_code":9,"trial_id":0,"system_attr":{"constraints:c":"1.0"}}),
+            serde_json::json!({"op_code":9,"trial_id":0,"system_attr":{"constraints":[null]}}),
+        ] {
+            let storage = MemStorage::new();
+            assert!(matches!(
+                import_journal(Cursor::new(format!("{start}{op}\n")), &storage),
+                Err(Error::Storage(_))
+            ));
+            assert_eq!(storage.study_count().unwrap(), 0);
+        }
     }
 
     fn template_trial_line(

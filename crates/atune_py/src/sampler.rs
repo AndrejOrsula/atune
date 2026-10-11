@@ -1,11 +1,12 @@
 //! The opaque sampler handle and its `atune.samplers` factories.
 //!
-//! `create_study(sampler=...)` takes an opaque [`Sampler`] handle. The
-//! define-by-run samplers are here:
-//! `Random`/`Tpe` plus `Qmc`/`Dehb`/`Nsga2`/`CmaEs`, each a factory returning
-//! the same handle type.
+//! `create_study(sampler=...)` takes an opaque [`Sampler`] handle. All factories
+//! return the same handle type. Population and GP samplers need a declared
+//! `create_study(search_space=...)` to propose jointly; without it, they use
+//! their core independent fallback. `Random`, `Tpe`, and `Qmc` also support
+//! spaces discovered through `suggest_*` calls.
 //!
-//! [`Grid`](grid) is the one exception to define-by-run, because
+//! [`Grid`](grid) accepts its space directly because
 //! [`Grid::new`](atune_facade::Grid) needs the whole space up front to enumerate
 //! it — so, exactly as Optuna's `GridSampler(search_space)` does, it takes the
 //! space as an argument instead of discovering it.
@@ -39,12 +40,45 @@ use crate::errors::{AtuneError, err_to_py};
 #[pyclass(name = "Sampler", frozen, module = "atune.samplers")]
 pub(crate) struct Sampler {
     inner: Arc<dyn atune_facade::sampler::Sampler>,
+    declared_space: Option<atune_facade::space::SpaceSchema>,
+    directions: Option<Vec<atune_facade::study::Direction>>,
 }
 
 impl Sampler {
     /// The wrapped core sampler, cloned (an `Arc` bump).
     pub(crate) fn inner(&self) -> Arc<dyn atune_facade::sampler::Sampler> {
         Arc::clone(&self.inner)
+    }
+
+    /// Explicit Auto inputs belong to the study, not only to selection.
+    pub(crate) fn declared_space(&self) -> Option<&atune_facade::space::SpaceSchema> {
+        self.declared_space.as_ref()
+    }
+
+    /// Refuses a create/load that would silently contradict Auto's inputs.
+    pub(crate) fn validate_config(
+        &self,
+        config: &atune_facade::study::StudyConfig,
+    ) -> PyResult<()> {
+        if self
+            .directions
+            .as_ref()
+            .is_some_and(|directions| directions != config.directions())
+        {
+            return Err(AtuneError::new_err(
+                "Auto directions must match the study directions",
+            ));
+        }
+        if self
+            .declared_space
+            .as_ref()
+            .is_some_and(|space| Some(space) != config.space())
+        {
+            return Err(AtuneError::new_err(
+                "Auto search_space must match the stored study search_space",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -90,6 +124,8 @@ fn reject_sampler_seed(factory: &str, seed: Option<u64>) -> PyResult<()> {
 pub(crate) fn random(seed: Option<u64>) -> PyResult<Sampler> {
     reject_sampler_seed("Random", seed)?;
     Ok(Sampler {
+        declared_space: None,
+        directions: None,
         inner: Arc::new(atune_facade::Random::new()),
     })
 }
@@ -114,8 +150,8 @@ pub(crate) fn random(seed: Option<u64>) -> PyResult<Sampler> {
 /// leaves five records, four of them `complete`.
 ///
 /// `search_space` is a dict of `name -> choices`, as Optuna's
-/// `GridSampler(search_space)` takes it — this is the one sampler here that needs
-/// a space, because a grid cannot be enumerated before it is known. There is no
+/// `GridSampler(search_space)` takes it — a grid cannot be enumerated before its
+/// space is known. There is no
 /// `seed`: the order is fixed, not random.
 ///
 /// **Each axis is a categorical over the values given, so the objective must
@@ -167,6 +203,8 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
     }
     let space = atune_facade::space::SpaceSchema::new(specs).map_err(err_to_py)?;
     Ok(Sampler {
+        declared_space: None,
+        directions: None,
         inner: Arc::new(atune_facade::Grid::new(space).map_err(err_to_py)?),
     })
 }
@@ -178,6 +216,14 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
 /// seeded per trial number from the study seed, so it is single-worker
 /// deterministic and replayable (the history-dependent-sampler clause) and a
 /// per-sampler seed could only contradict that.
+/// `constraints=True` opts into feasibility-first splits using the canonical
+/// values recorded by `Trial.set_constraint`; default False preserves the
+/// existing seeded trajectory. `multivariate`, `discrete_kernels`,
+/// `log_scoring` and `hssp` are the core builder's opt-in modelling settings
+/// (one joint mixture of product kernels, grid-mass and Aitchison–Aitken
+/// kernels, log-space scoring, and Optuna 5's multi-objective split with
+/// hypervolume subset selection); each defaults to False and leaves the seeded
+/// trajectory unchanged.
 #[pyfunction]
 #[pyo3(
     name = "Tpe",
@@ -189,7 +235,17 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
         gamma=0.25,
         prior_weight=1.0,
         constant_liar=true,
+        constraints=false,
+        multivariate=false,
+        discrete_kernels=false,
+        log_scoring=false,
+        hssp=false,
     )
+)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "one keyword per Optuna-familiar TPE knob; a Python signature, not a Rust API"
 )]
 pub(crate) fn tpe(
     seed: Option<u64>,
@@ -198,6 +254,11 @@ pub(crate) fn tpe(
     gamma: f64,
     prior_weight: f64,
     constant_liar: bool,
+    constraints: bool,
+    multivariate: bool,
+    discrete_kernels: bool,
+    log_scoring: bool,
+    hssp: bool,
 ) -> PyResult<Sampler> {
     reject_sampler_seed("Tpe", seed)?;
     let sampler = atune_facade::Tpe::new()
@@ -205,24 +266,64 @@ pub(crate) fn tpe(
         .with_ei_candidates(n_ei_candidates)
         .with_gamma(gamma)
         .with_prior_weight(prior_weight)
-        .with_constant_liar(constant_liar);
+        .with_constant_liar(constant_liar)
+        .with_constraints(constraints)
+        .with_multivariate(multivariate)
+        .with_discrete_kernels(discrete_kernels)
+        .with_log_scoring(log_scoring)
+        .with_hssp(hssp);
     Ok(Sampler {
+        declared_space: None,
+        directions: None,
         inner: Arc::new(sampler),
     })
 }
 
-/// The scrambled-Sobol quasi-random sampler (`atune.samplers.Qmc`).
+/// The quasi-random sampler (`atune.samplers.Qmc`).
 ///
 /// A low-discrepancy sequence that fills the space more evenly than uniform
-/// `Random`. Seedless: the point index is derived from the trial number, so the
-/// sequence is a pure function of the study seed (see
+/// `Random`. The point index is derived from the trial number, so the sequence
+/// is a pure function of the study seed (see
 /// [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+/// `qmc_type` is `"sobol"` (the default) or `"halton"`; the default sequence is
+/// unscrambled. `scramble=True` randomizes it (a linear matrix scramble plus a
+/// digital shift for Sobol, digit permutations for Halton) and needs `seed`,
+/// because a sampler does not see the study seed; `seed` without `scramble`
+/// raises rather than being ignored. The keywords are Optuna's `QMCSampler`
+/// spellings.
 #[pyfunction]
-#[pyo3(name = "Qmc", signature = ())]
-pub(crate) fn qmc() -> Sampler {
-    Sampler {
-        inner: Arc::new(atune_facade::Qmc::new()),
+#[pyo3(name = "Qmc", signature = (*, qmc_type="sobol", scramble=false, seed=None))]
+pub(crate) fn qmc(qmc_type: &str, scramble: bool, seed: Option<u64>) -> PyResult<Sampler> {
+    let sequence = match qmc_type {
+        "sobol" => atune_facade::sampler::QmcSequence::Sobol,
+        "halton" => atune_facade::sampler::QmcSequence::Halton,
+        other => {
+            return Err(AtuneError::new_err(format!(
+                "Qmc: qmc_type must be \"sobol\" or \"halton\", got {other:?}"
+            )));
+        }
+    };
+    let mut sampler = atune_facade::Qmc::new().with_sequence(sequence);
+    match (scramble, seed) {
+        (true, Some(seed)) => sampler = sampler.with_scramble(seed),
+        (true, None) => {
+            return Err(AtuneError::new_err(
+                "Qmc: scramble=True needs seed=; atune samplers do not see the study seed, \
+                 so a scrambled sequence is seeded explicitly",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(AtuneError::new_err(
+                "Qmc: seed= only seeds the scramble; pass scramble=True or drop seed",
+            ));
+        }
+        (false, None) => {}
     }
+    Ok(Sampler {
+        declared_space: None,
+        directions: None,
+        inner: Arc::new(sampler),
+    })
 }
 
 /// The differential-evolution-Hyperband sampler (`atune.samplers.Dehb`).
@@ -255,6 +356,8 @@ pub(crate) fn dehb(
     .with_mutation_factor(mutation_factor)
     .with_crossover_prob(crossover_prob);
     Ok(Sampler {
+        declared_space: None,
+        directions: None,
         inner: Arc::new(dehb),
     })
 }
@@ -265,7 +368,8 @@ pub(crate) fn dehb(
 /// are the SBX / polynomial-mutation distribution indices, `swapping_prob` the
 /// categorical uniform-crossover swap probability, and `mutation_prob` the
 /// per-gene mutation probability — `None` keeps the customary `1/d`. Seedless.
-/// An out-of-range population size surfaces the core error.
+/// An out-of-range population size surfaces the core error. Recorded canonical
+/// constraints are always used for feasibility-first survival.
 ///
 /// `population_size`, `swapping_prob` and `mutation_prob` are spelled as Optuna's
 /// `NSGAIISampler` spells them. `crossover_eta` and `mutation_eta` are
@@ -304,7 +408,60 @@ pub(crate) fn nsga2(
         nsga2 = nsga2.with_mutation_rate(rate);
     }
     Ok(Sampler {
+        declared_space: None,
+        directions: None,
         inner: Arc::new(nsga2),
+    })
+}
+
+/// The NSGA-III many-objective sampler (`atune.samplers.Nsga3`).
+///
+/// NSGA-II's variation and feasibility-first ranking with Deb and Jain's
+/// reference-point niching in place of crowding distance. `dividing_parameter`
+/// sets the Das–Dennis lattice (Optuna's default 3); `reference_points`
+/// replaces it with explicit points, one coordinate per objective. The other
+/// keywords are [`nsga2`]'s. Seedless; an invalid size, lattice or point set
+/// surfaces the core error.
+#[pyfunction]
+#[pyo3(
+    name = "Nsga3",
+    signature = (
+        *,
+        population_size=50,
+        dividing_parameter=3,
+        reference_points=None,
+        crossover_eta=20.0,
+        mutation_eta=20.0,
+        swapping_prob=0.5,
+        mutation_prob=None,
+    )
+)]
+pub(crate) fn nsga3(
+    population_size: usize,
+    dividing_parameter: usize,
+    reference_points: Option<Vec<Vec<f64>>>,
+    crossover_eta: f64,
+    mutation_eta: f64,
+    swapping_prob: f64,
+    mutation_prob: Option<f64>,
+) -> PyResult<Sampler> {
+    let mut nsga3 = atune_facade::Nsga3::with_population_size(population_size)
+        .map_err(err_to_py)?
+        .with_dividing_parameter(dividing_parameter)
+        .map_err(err_to_py)?
+        .with_crossover_eta(crossover_eta)
+        .with_mutation_eta(mutation_eta)
+        .with_swapping_prob(swapping_prob);
+    if let Some(points) = reference_points {
+        nsga3 = nsga3.with_reference_points(points).map_err(err_to_py)?;
+    }
+    if let Some(rate) = mutation_prob {
+        nsga3 = nsga3.with_mutation_rate(rate);
+    }
+    Ok(Sampler {
+        declared_space: None,
+        directions: None,
+        inner: Arc::new(nsga3),
     })
 }
 
@@ -314,19 +471,208 @@ pub(crate) fn nsga2(
 /// landscape into a covariance matrix. `sigma0` is the initial global
 /// step size (in the unit hypercube); `popsize` overrides the default
 /// `4 + ⌊3 ln d⌋` offspring per generation when given. Seedless — its draws come
-/// from the trial's derived seed.
+/// from the trial's derived seed. It models only a declared space: pass
+/// `create_study(search_space=...)`, or every parameter is drawn independently.
 ///
-/// Both keywords are spelled as Optuna's `CmaEsSampler` spells them; the
-/// Rust builder's own names are `with_initial_sigma`/`with_population_size`,
-/// which is the one place the two languages differ on this sampler.
+/// `sigma0`, `popsize`, `use_separable_cma` and `with_margin` are spelled as
+/// Optuna's `CmaEsSampler` spells them; the Rust builder's own names are
+/// `with_initial_sigma`/`with_population_size`/`with_separable`/`with_margin`.
+/// `active=True` adds the negative-weight (active) covariance update, which
+/// Optuna has no keyword for. The three modes default to False, leaving the
+/// seeded trajectory unchanged; combining `with_margin` with
+/// `use_separable_cma` raises, as in Optuna. `source_trials` (Optuna's keyword)
+/// warm-starts the initial mean, step size and covariance from an earlier
+/// study's trials, typically `other_study.trials` (WS-CMA-ES,
+/// `Cmaes::with_warm_start`): only completed single-objective trials whose
+/// parameter set equals this study's space are used. It raises with
+/// `use_separable_cma`, as in Optuna, and when no source trial is completed
+/// with one finite value; too few matching sources raise at the first sample.
 #[pyfunction]
-#[pyo3(name = "CmaEs", signature = (*, sigma0=0.2, popsize=None))]
-pub(crate) fn cmaes(sigma0: f64, popsize: Option<usize>) -> Sampler {
-    let mut cmaes = atune_facade::cmaes::Cmaes::new().with_initial_sigma(sigma0);
+#[pyo3(
+    name = "CmaEs",
+    signature = (*, sigma0=0.2, popsize=None, use_separable_cma=false, with_margin=false, active=false, source_trials=None)
+)]
+pub(crate) fn cmaes(
+    sigma0: f64,
+    popsize: Option<usize>,
+    use_separable_cma: bool,
+    with_margin: bool,
+    active: bool,
+    source_trials: Option<Vec<Bound<'_, crate::frozen::FrozenTrial>>>,
+) -> PyResult<Sampler> {
+    let mut cmaes = atune_facade::cmaes::Cmaes::new()
+        .with_initial_sigma(sigma0)
+        .with_active(active)
+        .with_separable(use_separable_cma)
+        .map_err(err_to_py)?
+        .with_margin(with_margin)
+        .map_err(err_to_py)?;
     if let Some(lambda) = popsize {
         cmaes = cmaes.with_population_size(lambda);
     }
-    Sampler {
-        inner: Arc::new(cmaes),
+    if let Some(trials) = source_trials {
+        cmaes = cmaes
+            .with_warm_start(trials.iter().map(|trial| trial.get().inner.clone()))
+            .map_err(err_to_py)?;
     }
+    Ok(Sampler {
+        declared_space: None,
+        directions: None,
+        inner: Arc::new(cmaes),
+    })
+}
+
+/// Gaussian-process log expected improvement (`atune.samplers.GpEi`).
+///
+/// `n_startup_trials` is the QMC warmup floor (at least two), as Optuna's
+/// `GPSampler` keyword is. `None` keeps Rust's dimension-dependent floor.
+/// `n_candidates` and `refinement_rounds` control acquisition search. Seedless;
+/// randomness comes from the study seed. It is not Optuna's `GPSampler`
+/// implementation. Declare `create_study(search_space=...)` to activate its
+/// joint model. Five opt-in settings, each False by default so the seeded
+/// trajectory is unchanged: `ard` (one lengthscale per axis, fitted under
+/// Optuna's prior), `mixed_space` (a Hamming kernel for categoricals and a
+/// discrete search), `constraints` (log EI plus the log probability that the
+/// values recorded by `Trial.set_constraint` are feasible), `pending_points`
+/// (condition on running trials at the posterior mean, the kriging believer,
+/// rather than Optuna's Monte Carlo fantasies), and `multi_objective` (log
+/// expected hypervolume improvement over every objective).
+#[pyfunction]
+#[pyo3(
+    name = "GpEi",
+    signature = (
+        *,
+        n_startup_trials=None,
+        n_candidates=512,
+        refinement_rounds=8,
+        ard=false,
+        mixed_space=false,
+        constraints=false,
+        pending_points=false,
+        multi_objective=false,
+    )
+)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "one keyword per opt-in GP setting; a Python signature, not a Rust API"
+)]
+pub(crate) fn gp_ei(
+    n_startup_trials: Option<usize>,
+    n_candidates: usize,
+    refinement_rounds: usize,
+    ard: bool,
+    mixed_space: bool,
+    constraints: bool,
+    pending_points: bool,
+    multi_objective: bool,
+) -> Sampler {
+    let mut sampler = atune_facade::gp::GpEi::new()
+        .with_candidates(n_candidates)
+        .with_refinement_rounds(refinement_rounds)
+        .with_ard(ard)
+        .with_mixed_space(mixed_space)
+        .with_constraints(constraints)
+        .with_pending_points(pending_points)
+        .with_multi_objective(multi_objective);
+    if let Some(warmup) = n_startup_trials {
+        sampler = sampler.with_warmup(warmup);
+    }
+    Sampler {
+        declared_space: None,
+        directions: None,
+        inner: Arc::new(sampler),
+    }
+}
+
+/// Cost-aware regional Bayesian search (`atune.samplers.Carbs`).
+///
+/// Requires exactly two objectives: performance and a strictly positive,
+/// explicitly returned cost with minimize direction. `cost_objective` names
+/// the cost index (default 1); no elapsed-clock cost is inferred. Seedless.
+/// `n_startup_trials=None` keeps Rust's dimension-dependent QMC warmup floor.
+/// Declare `create_study(search_space=...)` to activate regional GP search.
+#[pyfunction]
+#[pyo3(name = "Carbs", signature = (*, n_startup_trials=None, n_candidates=24, search_radius=0.25, cost_objective=1))]
+pub(crate) fn carbs(
+    n_startup_trials: Option<usize>,
+    n_candidates: usize,
+    search_radius: f64,
+    cost_objective: usize,
+) -> PyResult<Sampler> {
+    if !search_radius.is_finite() || search_radius <= 0.0 || cost_objective > 1 {
+        return Err(AtuneError::new_err(
+            "Carbs requires a positive finite search_radius and cost_objective 0 or 1",
+        ));
+    }
+    let mut sampler = atune_facade::carbs::Carbs::new()
+        .with_candidates(n_candidates)
+        .with_search_radius(search_radius)
+        .with_cost_objective(cost_objective);
+    if let Some(warmup) = n_startup_trials {
+        sampler = sampler.with_warmup(warmup);
+    }
+    Ok(Sampler {
+        declared_space: None,
+        directions: None,
+        inner: Arc::new(sampler),
+    })
+}
+
+/// Selects one sampler from explicit space, budget, and directions.
+///
+/// `search_space` uses atune's distribution description dicts, exactly the
+/// shape `FrozenTrial.distributions` returns. Selection calls the facade's
+/// static rule ladder once; it does not learn, and it switches during
+/// `optimize` only under `gp_cost_budget`. Pass matching distributions and
+/// directions to the study/objective.
+/// The factory is seedless; determinism comes from `create_study(seed=...)`.
+///
+/// `gp_cost_budget` (opt-in, `None` by default) bounds GP-EI's per-ask cost
+/// when the ladder picks GP-EI: it serves asks while the estimate
+/// `n³ + n²·d` (n completed trials, capped at GP-EI's training cap, d the
+/// dimension) fits the budget, then TPE serves every later ask. The switch
+/// reads no clock and happens at most once. The Rust default calibration,
+/// `DEFAULT_GP_COST_BUDGET`, is `17_301_504` (the cost at 256 trials in 8
+/// dimensions). Other picks ignore it.
+#[pyfunction]
+#[pyo3(
+    name = "Auto",
+    signature = (search_space, *, n_trials=None, directions=None, gp_cost_budget=None)
+)]
+pub(crate) fn auto(
+    search_space: &Bound<'_, PyDict>,
+    n_trials: Option<u64>,
+    directions: Option<Vec<String>>,
+    gp_cost_budget: Option<u64>,
+) -> PyResult<Sampler> {
+    let space = crate::history::space_from_py(search_space)?;
+    let directions = directions
+        .unwrap_or_else(|| vec!["minimize".to_owned()])
+        .iter()
+        .map(|direction| crate::convert::direction_from_str(direction))
+        .collect::<PyResult<Vec<_>>>()?;
+    if directions.is_empty() {
+        return Err(AtuneError::new_err("directions must not be empty"));
+    }
+    let budget = n_trials.map_or_else(
+        atune_facade::Budget::unbounded,
+        atune_facade::Budget::trials,
+    );
+    let mut settings = atune_facade::auto_sampler::AutoSamplerSettings::new();
+    if let Some(cost_budget) = gp_cost_budget {
+        settings = settings.with_gp_cost_budget(cost_budget);
+    }
+    Ok(Sampler {
+        inner: atune_facade::auto_sampler::auto_sampler_with(
+            &space,
+            &budget,
+            &directions,
+            &atune_facade::space::SpacePolicy::new(),
+            &settings,
+        )
+        .map_err(err_to_py)?,
+        declared_space: Some(space),
+        directions: Some(directions),
+    })
 }
