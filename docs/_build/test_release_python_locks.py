@@ -34,3 +34,46 @@ def test_freshness_uses_a_true_upgrade_command(
     assert "--upgrade" in captured
     custom = captured[captured.index("--custom-compile-command") + 1]
     assert "--upgrade" in custom
+
+
+def test_a_python_floor_reaches_the_command_and_its_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_path = Path(".github/release/python-overhead-requirements.in")
+    lock_path = Path(".github/release/python-overhead-requirements.txt")
+    assert (input_path, lock_path) in locks.LOCK_SPECS
+    committed = (locks.ROOT / lock_path).read_text(encoding="utf-8")
+    captured: list[str] = []
+
+    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
+        captured.extend(command)
+        Path(command[-1]).write_text(committed, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    monkeypatch.chdir(locks.ROOT)
+    assert locks.check_freshness(input_path, lock_path) == []
+    floor = captured.index("--python-version")
+    assert captured[floor + 1] == "3.11"
+    assert floor < captured.index(input_path.as_posix())
+    custom = captured[captured.index("--custom-compile-command") + 1]
+    assert "--python-version 3.11 " in custom
+    assert custom in committed
+
+
+def test_inputs_without_a_floor_keep_the_plain_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_path, lock_path = locks.LOCK_SPECS[0]
+    assert input_path not in locks.PYTHON_FLOORS
+    committed = lock_path.read_text(encoding="utf-8")
+    captured: list[str] = []
+
+    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
+        captured.extend(command)
+        Path(command[-1]).write_text(committed, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    assert locks.check_freshness(input_path, lock_path) == []
+    assert "--python-version" not in captured

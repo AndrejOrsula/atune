@@ -334,6 +334,7 @@ dependencies = [
  "eframe",
  "egui",
  "js-sys",
+ "libm",
  "log",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -73,6 +73,17 @@ jobs:
         with:
           python-version: ${{ matrix.platform.python }}
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
+      # maturin-action runs `cargo metadata` on the host even when it builds
+      # inside the manylinux container, so the host needs the toolchain too.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.platform.target }}
+
       - name: Build abi3 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
@@ -84,13 +95,12 @@ jobs:
           args: --release --locked --out dist --manifest-path ${{ env.MANIFEST }}
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
-          sccache: "true"
 
       - name: validate the exact wheel filename and WHEEL tags
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
           python - "$wheel" "${{ matrix.platform.os }}" "${{ matrix.platform.arch }}" <<'PY'
           import re
           import sys
@@ -146,30 +156,49 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
-          python -m venv "$RUNNER_TEMP/atune-wheel-smoke"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
+          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-wheel-smoke"
           smoke_python="$RUNNER_TEMP/atune-wheel-smoke/bin/python"
           if [ "$RUNNER_OS" = Windows ]; then
             smoke_python="$RUNNER_TEMP/atune-wheel-smoke/Scripts/python.exe"
           fi
+          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
+          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
+          "$smoke_python" -m ensurepip --upgrade --default-pip
           "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-runtime-requirements.txt
           "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
           "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
 
+      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
+      # system Node can predate pyright's syntax; no `cache` input, so no Actions
+      # storage.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # The consumer fixture in crates/atune_py/tests/typing must resolve
+      # `atune` from the installed wheel. Pyright's `reportMissingModuleSource`
+      # is off there because the native extension registers the runtime
+      # submodules without Python source; their `.pyi` files are still checked.
+      # `--no-deps` keeps the fixture lock's Python 3.10 NumPy pin.
       - name: type-check the installed wheel
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
           typing_venv="$RUNNER_TEMP/atune-typing-venv"
-          python -m venv "$typing_venv"
+          python -m venv --clear --without-pip "$typing_venv"
           typing_python="$typing_venv/bin/python"
           typing_pyright="$typing_venv/bin/pyright"
           if [ "$RUNNER_OS" = Windows ]; then
             typing_python="$typing_venv/Scripts/python.exe"
             typing_pyright="$typing_venv/Scripts/pyright.exe"
           fi
+          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
+          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
+          "$typing_python" -m ensurepip --upgrade --default-pip
           "$typing_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r crates/atune_py/tests/typing/requirements.txt
           "$typing_python" -m pip install --disable-pip-version-check --force-reinstall --no-deps "$wheel"
@@ -215,7 +244,15 @@ jobs:
             PYTHONPATH='' "$typing_pyright" --project pyrightconfig.json
           )
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      # only a release event hands files over through Actions storage;
+      # a manual run keeps them on this runner.
+      - name: retain the wheel on this runner
+        if: github.event_name != 'release'
+        shell: bash
+        run: bash .github/release/retain_outputs.sh wheel dist/*
+
+      - if: github.event_name == 'release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-abi3-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: dist
@@ -246,6 +283,16 @@ jobs:
       - name: verify release Python lock freshness
         run: python3 .github/release/check_python_locks.py
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
+      # maturin-action runs `cargo metadata` on the host even when it builds
+      # inside the manylinux container, so the host needs the toolchain too.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
@@ -254,11 +301,19 @@ jobs:
           rust-toolchain: ${{ env.RUST_VERSION }}
           args: --out dist --manifest-path ${{ env.MANIFEST }}
 
+      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
+      # system Node can predate pyright's syntax; no `cache` input, so no Actions
+      # storage.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
       - name: install and import the source distribution
         shell: bash
         run: |
           set -euxo pipefail
-          sdist="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.tar.gz')"
+          sdist="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.tar.gz')"
           python - "$sdist" <<'PY'
           import re
           import sys
@@ -295,13 +350,16 @@ jobs:
               raise SystemExit(f"sdist missing typing members: {missing}")
           print(f"validated sdist filename and typing members: {archive.name}")
           PY
-          python -m venv "$RUNNER_TEMP/atune-sdist-smoke"
+          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-sdist-smoke"
           smoke_python="$RUNNER_TEMP/atune-sdist-smoke/bin/python"
           smoke_pyright="$RUNNER_TEMP/atune-sdist-smoke/bin/pyright"
           if [ "$RUNNER_OS" = Windows ]; then
             smoke_python="$RUNNER_TEMP/atune-sdist-smoke/Scripts/python.exe"
             smoke_pyright="$RUNNER_TEMP/atune-sdist-smoke/Scripts/pyright.exe"
           fi
+          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
+          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
+          "$smoke_python" -m ensurepip --upgrade --default-pip
           "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-runtime-requirements.txt
           "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
@@ -356,7 +414,15 @@ jobs:
             PYTHONPATH='' "$smoke_pyright" --project pyrightconfig.json
           )
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      # only a release event hands files over through Actions storage;
+      # a manual run keeps them on this runner.
+      - name: retain the sdist on this runner
+        if: github.event_name != 'release'
+        shell: bash
+        run: bash .github/release/retain_outputs.sh sdist dist/*
+
+      - if: github.event_name == 'release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdist
           path: dist

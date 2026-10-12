@@ -23,28 +23,20 @@ honestly.
 
 ## Why one seed is not enough
 
-The concrete version of the problem, from this project's own RL work: a
-soft actor-critic recipe on CartPole, at a fixed budget, returned mean scores of
-roughly **183, 86 and 119** on seeds 0, 1 and 2. Same code, same configuration,
-same budget. Any two configurations compared on one seed apiece at that budget
-are being compared on noise. [RL evidence](../explanation/rl-evidence.md#one-number-and-what-it-is-not)
-says where that number comes from and what it does not show.
+The same code and configuration, trained at the same budget on three seeds,
+can return mean scores that differ by a factor of two ([RL evidence](../explanation/rl-evidence.md#one-number-and-what-it-is-not)
+has this project's CartPole numbers and their limits). Any two configurations
+compared on one seed apiece at that budget are being compared on noise.
 
 ## The protocol
 
 atune makes the fix a property of the study rather than something you build
-around it. A study can declare:
-
-| Setting | What it does |
-|---|---|
-| **Tune seeds**, *k* | Each trial is evaluated *k* times, once per seed. The trial's objective — the one number the sampler ranks — is an aggregate over those *k* results. Per-seed results are kept, never lost to the aggregate. |
-| **Test seeds**, *m* | A disjoint set, used by nothing during the search. They exist for the final stage only, so a configuration is never tested on a seed it was tuned on. |
-| **Pairing** | `paired` (the default) uses the *same* tune seeds for every trial — common random numbers, which controls shared seed effects (configuration-by-seed interactions remain). `independent` gives each trial its own. |
-| **Aggregate** | `mean`, `median`, `iqm` (the interquartile mean, which trims outliers once there are enough seeds) or a mean penalised by the spread. |
-
-Then, after the search, a **re-evaluation** stage takes the best few trials by
-their tune score and runs them again on the held-out seeds. Here is a study with
-all of that switched on:
+around it. A study declares tune seeds (each trial runs once per seed, and the
+sampler ranks an aggregate of the results), disjoint test seeds that the search
+never touches, whether trials share their seeds, and the aggregate;
+[Use a multi-seed evaluation protocol](../howto/multi-seed-rl-protocol.md#declare-the-protocol)
+covers each choice. After the search, a re-evaluation stage runs the best few
+trials again on the test seeds. Here is a study with all of that switched on:
 
 {{ code_block("multiseed", section="study") }}
 

@@ -212,6 +212,6 @@ pub use online_bench::{
 };
 pub use pbt_bench::{Member, PbtReport, ScheduleProblem, random_search_best, run_pbt, tuned_pbt};
 pub use problem::{CostProblem, Curve, Problem};
-pub use sampler::SamplerKind;
+pub use sampler::{OptIn, SamplerConfig, SamplerKind};
 pub use scheduler_bench::{BenchReport, TrialOutcome, run as run_scheduler};
 pub use synthetic::{LabeledCurve, LearningCurve};

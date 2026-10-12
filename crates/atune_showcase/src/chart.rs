@@ -4,7 +4,7 @@
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
-use crate::controller::{Controller, TrialOutcome, TrialRecord};
+use crate::controller::{Controller, DEFAULT_BUDGET, TrialOutcome, TrialRecord};
 
 /// The smallest gap the log-scale chart resolves; smaller gaps (and a custom
 /// function's values below its grid's lowest point) sit on this floor.
@@ -214,6 +214,16 @@ pub fn paint_params(
             FontId::proportional(13.0),
             palette.text,
         );
+        if bound.label != bound.name {
+            // A named parameter (CartPole's) says what it is inside its strip.
+            painter.text(
+                pos2(strip.left() + 4.0, strip.top() + 3.0),
+                Align2::LEFT_TOP,
+                bound.label,
+                FontId::proportional(11.0),
+                palette.weak,
+            );
+        }
         for minimizer in minimizers {
             if let Some(value) = minimizer.get(index) {
                 let at = y(*value);
@@ -257,19 +267,28 @@ fn inner(area: Rect, left: f32) -> Option<Rect> {
     (plot.width() >= 60.0 && plot.height() >= 40.0).then_some(plot)
 }
 
-/// Maps a record to its x position: trial numbers from 0 to the budget.
+/// The last trial number on the trial axis: the budget's last up to the
+/// default budget, and past it the last created so far, so a large budget's
+/// trials are not squeezed against the axis's start (budgets have no upper
+/// limit).
+fn axis_last(controller: &Controller) -> u64 {
+    controller
+        .config()
+        .budget
+        .min(DEFAULT_BUDGET)
+        .max(controller.trials_created())
+        .saturating_sub(1)
+        .max(1)
+}
+
+/// Maps a record to its x position: trial numbers from 0 to [`axis_last`].
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "trial numbers are at most a few hundred"
+    reason = "a trial axis is drawn to f32 screen precision"
 )]
 fn trial_axis(controller: &Controller, plot: Rect) -> impl Fn(&TrialRecord) -> f32 {
-    let span = controller
-        .config()
-        .budget
-        .max(controller.trials_created())
-        .saturating_sub(1)
-        .max(1) as f32;
+    let span = axis_last(controller) as f32;
     move |record: &TrialRecord| plot.left() + plot.width() * (record.number as f32 / span).min(1.0)
 }
 
@@ -284,18 +303,13 @@ fn frame(painter: &Painter, plot: Rect, controller: &Controller, palette: Palett
     trial_ticks(painter, plot, controller, palette);
 }
 
-/// Trial-number ticks at the start, middle, and end of the budget.
+/// Trial-number ticks at the start, middle, and end of the trial axis.
 #[allow(
     clippy::cast_precision_loss,
-    reason = "trial numbers are at most a few hundred"
+    reason = "a trial axis is drawn to f32 screen precision"
 )]
 fn trial_ticks(painter: &Painter, plot: Rect, controller: &Controller, palette: Palette) {
-    let last = controller
-        .config()
-        .budget
-        .max(controller.trials_created())
-        .saturating_sub(1)
-        .max(1);
+    let last = axis_last(controller);
     for (number, align) in [
         (0, Align2::LEFT_TOP),
         (last / 2, Align2::CENTER_TOP),
@@ -347,9 +361,31 @@ fn short_gap(gap: f64) -> String {
 mod tests {
     use egui::{Context, RawInput, Rect, pos2, vec2};
 
-    use super::{ChartKind, Palette, decade_label, paint_gap, paint_params, short_gap};
+    use super::{ChartKind, Palette, axis_last, decade_label, paint_gap, paint_params, short_gap};
     use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
     use crate::problem::Problem;
+
+    /// The trial axis spans a budget up to the default one, and past it grows
+    /// with the trials created, so a large budget's first trials spread out.
+    #[test]
+    fn the_trial_axis_grows_past_the_default_budget() {
+        let config = |budget| {
+            RunConfig::demo(
+                Problem::Rastrigin,
+                SamplerChoice::Random,
+                SchedulerChoice::None,
+            )
+            .with_budget(budget)
+        };
+        assert_eq!(axis_last(&Controller::new(config(24)).unwrap()), 23);
+        assert_eq!(axis_last(&Controller::new(config(100)).unwrap()), 99);
+        let mut large = Controller::new(config(100_000)).unwrap();
+        assert_eq!(axis_last(&large), 99);
+        large.start();
+        while large.records().len() < 150 && large.tick() {}
+        assert_eq!(large.trials_created(), 150);
+        assert_eq!(axis_last(&large), 149);
+    }
 
     #[test]
     fn chart_slugs_round_trip() {

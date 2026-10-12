@@ -245,7 +245,6 @@ nav:
       - project/versioning-and-stability.md
       - project/contributing.md
       - project/release-evidence.md
-      - project/parity-gate.md
   - API:
       - api/python.md
       - api/rust.md

@@ -27,13 +27,18 @@ arm, `cmaes` installed):
     kurobako solver --name optuna-tpe command -- python3 crates/atune_bench/bench/optuna_solver.py --sampler TPESampler
 
 `--sampler` takes the Optuna sampler class name (`TPESampler`,
-`RandomSampler`, `QMCSampler`, `CmaEsSampler`, ...). `--sampler-kwargs` takes a
-JSON object forwarded to the sampler's constructor. `GPSampler` is deliberately
-not part of the suite: it requires `torch`, which the benchmark environment
-does not carry.
+`RandomSampler`, `QMCSampler`, `CmaEsSampler`, ...). `--sampler-kwargs` (alias
+`--kwargs`) takes a JSON object forwarded to the sampler's constructor, e.g.
+`--sampler-kwargs '{"multivariate": true}'`; the seed is always kurobako's.
+`--probe` builds the sampler once and checks the packages it needs at run time
+(`cmaes` for `CmaEsSampler`; `torch` and `scipy` for `GPSampler`), exiting
+non-zero if anything is missing, so `run_suite.sh` can drop an unusable arm
+before the run. `GPSampler` is not a default suite arm, because the reference
+environment does not carry `torch`; `OPTIN_ARMS=1` adds it where it imports.
 """
 
 import argparse
+import importlib
 import json
 import signal
 import sys
@@ -55,6 +60,46 @@ def _silence_stale_logging_hook() -> None:
     optuna.study.Study._log_completed_trial = lambda self, *args, **kwargs: None
 
 
+# The packages a sampler imports lazily, on its first trial rather than at
+# construction: a probe that only constructed it would pass and the run would
+# then die in the middle of a study.
+_RUNTIME_MODULES = {
+    "CmaEsSampler": ("cmaes",),
+    "GPSampler": ("torch", "scipy"),
+    "QMCSampler": ("scipy",),
+}
+
+
+def _parse_kwargs(text: str) -> dict:
+    """Decode `--sampler-kwargs`, which must be a JSON object without `seed`."""
+    try:
+        kwargs = json.loads(text)
+    except json.JSONDecodeError as err:
+        raise SystemExit(f"--sampler-kwargs is not JSON: {err}")
+    if not isinstance(kwargs, dict):
+        raise SystemExit("--sampler-kwargs must be a JSON object")
+    if "seed" in kwargs:
+        raise SystemExit(
+            "--sampler-kwargs must not set `seed`: kurobako seeds each study"
+        )
+    return kwargs
+
+
+def _sampler_class(sampler_name: str):
+    try:
+        return getattr(optuna.samplers, sampler_name)
+    except AttributeError:
+        raise SystemExit(f"unknown Optuna sampler `{sampler_name}`")
+
+
+def _probe(sampler_name: str, sampler_kwargs: dict) -> None:
+    """Construct the sampler once and import what it needs at run time."""
+    sampler_cls = _sampler_class(sampler_name)
+    for module in _RUNTIME_MODULES.get(sampler_name, ()):
+        importlib.import_module(module)
+    sampler_cls(seed=0, **sampler_kwargs)
+
+
 def _build_factory(sampler_name: str, sampler_kwargs: dict) -> OptunaSolverFactory:
     """A factory that creates one seeded Optuna study per kurobako study.
 
@@ -63,10 +108,7 @@ def _build_factory(sampler_name: str, sampler_kwargs: dict) -> OptunaSolverFacto
     the repeats of a study differ only through the seed kurobako chose — the
     same contract `atune-solver` honours.
     """
-    try:
-        sampler_cls = getattr(optuna.samplers, sampler_name)
-    except AttributeError:
-        raise SystemExit(f"unknown Optuna sampler `{sampler_name}`")
+    sampler_cls = _sampler_class(sampler_name)
 
     def create_study(seed: int) -> optuna.Study:
         return optuna.create_study(sampler=sampler_cls(seed=seed, **sampler_kwargs))
@@ -77,8 +119,17 @@ def _build_factory(sampler_name: str, sampler_kwargs: dict) -> OptunaSolverFacto
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sampler", default="TPESampler")
-    parser.add_argument("--sampler-kwargs", default="{}")
+    parser.add_argument("--sampler-kwargs", "--kwargs", default="{}")
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="check that the sampler builds and its run-time packages import, then exit",
+    )
     args = parser.parse_args()
+    sampler_kwargs = _parse_kwargs(args.sampler_kwargs)
+    if args.probe:
+        _probe(args.sampler, sampler_kwargs)
+        return
 
     # kurobako closes the solver's pipe as soon as a study ends, which lands on
     # whatever this process writes next as EPIPE. Python's default handler turns
@@ -93,7 +144,7 @@ def main() -> None:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     _silence_stale_logging_hook()
 
-    factory = _build_factory(args.sampler, json.loads(args.sampler_kwargs))
+    factory = _build_factory(args.sampler, sampler_kwargs)
     runner = solver.SolverRunner(factory)
     runner.run()
 

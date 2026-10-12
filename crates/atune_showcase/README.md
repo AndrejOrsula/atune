@@ -1,11 +1,12 @@
 # atune_showcase — the live browser demo
 
 Internal (`publish = false`) crate behind the documentation site's live demo at
-`/<version>/demo/`. A seeded atune study minimizes a
-two-dimensional test function one trial at a time in the browser:
+`/<version>/demo/`. A seeded atune study tunes a real reinforcement learner, or
+minimizes a two-dimensional test function, one trial at a time in the browser:
 
-| Function | Box | Global minimum |
+| Problem | Box | Best value |
 |---|---|---|
+| CartPole (the default) | log10 step size × log10 noise in \[−2.5, 0\]² | lower bound 0 (balancing for all 500 steps from the first epoch on); no location is claimed |
 | Rastrigin | \[−5.12, 5.12\]² | 0 at the origin |
 | Ackley | \[−5, 5\]² | 0 at the origin |
 | Rosenbrock | \[−2, 2\] × \[−1, 3\] | 0 at (1, 1) |
@@ -20,50 +21,52 @@ expression. The page's link carries the formula in its `f` query key.
 Any of the nine catalog samplers (Random, Grid, QMC, TPE, CMA-ES, GP-EI,
 NSGA-II, DEHB, CARBS) runs under any of the schedulers (none, Median, ASHA,
 Hyperband, Wilcoxon, Patient, PBT, PB2, Freeze-thaw), from a seed and a budget
-of 4 to 256 trials the visitor sets (seed 42 and 64 trials by default), at one
-of six speeds. The page shows the function's heatmap with the sampled points; a
+of at least 4 trials the visitor sets, with no upper limit, at one of six
+speeds; it opens at seed 42, 100 trials and the fastest speed. GP-EI,
+CARBS and the model map fit their Gaussian processes to the most recent 512
+completed trials, so a trial's cost stops growing there, and Grid's lattice
+stops at atune's 1024 × 1024 points. The page shows the problem's heatmap with the sampled points; a
 model map of what a Gaussian process fitted to the completed trials predicts
 (its mean, standard deviation, or expected improvement; for GP-EI, the model
 GP-EI itself fits); TPE's good set and CMA-ES's search distribution on the
 heatmap; a chart of the values (CARBS: value against cost with its Pareto
-front), each trial's gap to the minimum, or x and y per trial; and a table of
-every trial's parameters, value, outcome and per-trial seed. Every setting has
+front), each trial's gap to the minimum, or x and y per trial; for CartPole,
+the best policy balancing the pole; and a table of every trial's parameters,
+value, outcome and per-trial seed. Every setting has
 a query key, and the page's share link carries them all. It states facts about
 each run and never ranks the samplers.
 
-Without a scheduler, a trial evaluates `f(x, y)` once. With one (or with DEHB,
-which assigns fidelities), a trial is a simulated nine-step training run whose
-loss falls from the function's ceiling to exactly `f(x, y)` with seeded noise
-(`training`), so pruners can stop it, PBT and PB2 can fork it from a
-checkpoint, and Freeze-thaw can pause and resume it. Every step is integer
-hashing and basic float arithmetic, so the curves replay identically in the
-browser.
+Without a scheduler, a test-function trial evaluates `f(x, y)` once. With one
+(or with DEHB, which assigns fidelities), a trial is a simulated nine-step
+training run whose loss falls from the function's ceiling to exactly `f(x, y)`
+with seeded noise (`training`), so pruners can stop it, PBT and PB2 can fork it
+from a checkpoint, and Freeze-thaw can pause and resume it. Every step is
+integer hashing and basic float arithmetic, so the curves replay identically in
+the browser.
 
-## Layout
+## CartPole
 
-| Module | Role |
-|---|---|
-| `controller` | Owns the study and builds the chosen sampler and scheduler. `tick` runs at most one `ask`/train/`tell` transaction; Start, Pause, Resume, Step, Reset and a change of function, sampler, scheduler, seed or budget act between transactions, and a new configuration is built before the old run is replaced. No window, clock or browser, so host tests drive the exact sequence. |
-| `problem` | The objectives: the four shown functions, the `(x − 1.25)²` regression fixture, and a custom landscape, with declared bounds so CMA-ES sees the whole space. |
-| `formula` | The custom-function language: a bounded recursive-descent parser (4096 bytes, nesting 32) compiled to a fixed-stack postfix program. |
-| `landscape` | A parsed formula scanned on a 129 × 129 grid of \[−5, 5\]² (finite everywhere, with its lowest point and ceiling) and the brush strokes that append to it. |
-| `training` | The simulated training curve a scheduled trial reports from. |
-| `heatmap` | Pure geometry: sampled value fields, their color ramps and marching-squares contours, and the unit-square mapping. |
-| `belief` | What a run has learned, from public atune state only: the Gaussian process over the completed trials, TPE's good set, and CMA-ES's search ellipses. |
-| `chart` | The gap-to-minimum (log scale) and per-parameter charts beside `atune_gui`'s history chart. |
-| `app` | `Session`: frame pacing at six speeds, the view settings, the custom function and its brush, and egui painting of the heatmap, the model map (computed a few rows per frame within a time slice) and the chart, with hover readings. Renders headless in tests. |
-| `web` | Wasm only. Wires the semantic DOM controls and the share link, the eframe canvas, pausing when the page is hidden, and the portfolio embed's `wasm-demo-ready`/`wasm-demo-error` messages. |
+The default problem trains a linear policy for Gymnasium's CartPole-v1
+with Augmented Random Search. Each trial varies log10 step size (`x`) and
+log10 noise (`y`), and minimizes mean episode shortfall over nine training
+epochs. Zero is a lower bound: it requires all evaluation episodes to balance
+for all 500 steps from the first epoch. The implementation details and
+determinism constraints live in [`cartpole.rs`](src/cartpole.rs).
 
 The `atune_showcase` binary is the only browser entry point (`data-bin` in
-`index.html`). Natively it runs all 405 function, sampler and scheduler
-combinations (the custom function with its default formula) to completion and prints one `run=function/sampler/scheduler`
+`index.html`). Natively it runs all 486 problem, sampler and scheduler
+combinations (CartPole, the four functions, and the custom function with its
+default formula) to completion, in about 75 s for a release build on a busy
+32-thread host, and prints
+one `run=function/sampler/scheduler`
 summary line each, with the sequence digest the page exposes as `data-digest`;
 `--trials` also prints every trial, tab-separated, as the page's table formats
 it; `--seed N` and `--budget N` change the run as the page's fields do, and
 `--run function/sampler/scheduler` (repeatable) selects runs. The page reads the
 same slugs from its `function`, `sampler` and `scheduler` query keys, and the
 rest of its settings from `f`, `seed`, `trials`, `pace`, `map`, `chart` and
-`contours`.
+`contours`. Without a `function` key it runs `cartpole`; a link with explicit
+keys opens the same run as before.
 
 ## Build and serve
 
@@ -93,9 +96,13 @@ fragment, so links made before the split still open the viewer.
 
 `scripts/browser_check.py` serves an assembled tree under a versioned path and
 drives headless Chrome through the gallery harness's `cdp_capture.py` client.
-It checks that a cross-section of runs (`RUNS`, and `CONFIGURED_RUNS` with seed
-7 and 100 trials) list the host's trials exactly as the page's table formats
-them; Pause, Resume, Reset and every setting's effect on the run; the custom
+It checks that a cross-section of runs (`RUNS`, CartPole under no scheduler,
+pruners, PBT and Freeze-thaw included, and `CONFIGURED_RUNS` with seed 7 and
+324 trials) list the host's trials exactly as the page's table formats them;
+the default CartPole page (its copy, its landscape trained in the page, its
+policy panel in every layout, a capture mid-run and done, and the in-page time
+per training run); Pause, Resume, Reset and every setting's effect on the run;
+the custom
 formula's typing, links and brush; the share link and query fallbacks; legacy
 gallery forwarding and the portfolio embed; keyboard reach and the 320 px and
 390 px layouts; and the dark, reduced-motion page. The scenario functions are
@@ -104,14 +111,18 @@ flags, so `report.json` records each run's WebGL2 renderer.
 
 ```console
 $ cargo run -p atune_showcase -- --trials > host.txt
-$ cargo run -p atune_showcase -- --trials --seed 7 --budget 100 \
-    --run rastrigin/tpe/none --run rosenbrock/grid/none \
-    --run himmelblau/gp/asha --run ackley/cmaes/none > configured.txt
+$ cargo run -p atune_showcase -- --trials --seed 7 --budget 324 \
+    --run cartpole/tpe/asha --run rastrigin/tpe/none \
+    --run rosenbrock/grid/none --run himmelblau/gp/asha \
+    --run ackley/cmaes/none > configured.txt
 $ python3 crates/atune_showcase/scripts/browser_check.py --site "$OUT" \
     --host host.txt --configured configured.txt --out evidence
 ```
 
 Bit-exactness is per platform for samplers that use transcendental functions
-(`docs/concepts/determinism.md`): only the unscheduled Rastrigin Random
-digest must equal the host's; the other runs match the host to the displayed
-precision and repeat bit for bit within the browser build.
+(`docs/concepts/determinism.md`): only the unscheduled Rastrigin Random and
+CartPole Random digests must equal the host's; the other runs match the host to
+the displayed precision and repeat bit for bit within the browser build. The
+test functions take `cos` and `exp` from the pure-Rust `libm` crate on both
+targets, because glibc's `cos` and the wasm build's differ in the last bit at
+some points (trial 97 of the default Rastrigin Random run).

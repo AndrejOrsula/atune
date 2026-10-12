@@ -46,6 +46,10 @@ LOCK_SPECS = (
         Path(".github/release/python-benchmark-requirements.txt"),
     ),
     (
+        Path(".github/release/python-overhead-requirements.in"),
+        Path(".github/release/python-overhead-requirements.txt"),
+    ),
+    (
         Path(".github/release/sbom-tool-requirements.in"),
         Path(".github/release/sbom-tool-requirements.txt"),
     ),
@@ -54,6 +58,14 @@ LOCK_SPECS = (
         Path(".github/release/sbom-validator-requirements.txt"),
     ),
 )
+
+# Inputs whose packages need a newer Python than the interpreter uv finds
+# (CI's is 3.10): universal resolution starts at this floor instead, and the
+# floor is part of the lock's recorded compile command.
+PYTHON_FLOORS = {
+    # rustuna 0.1.1 requires Python 3.11 or newer.
+    Path(".github/release/python-overhead-requirements.in"): "3.11",
+}
 
 COMPAT_BUILD_CONSTRAINTS = Path(".github/release/python-build-constraints-compat.txt")
 
@@ -164,9 +176,14 @@ def check_compatibility_constraints() -> list[str]:
 def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
     relative_input = input_path.as_posix()
     relative_lock = lock_path.as_posix()
-    compile_command = (
-        "uv pip compile --upgrade --universal --generate-hashes --only-binary=:all: "
-        f"{relative_input} --output-file {relative_lock}"
+    floor = PYTHON_FLOORS.get(input_path)
+    floor_args = ["--python-version", floor] if floor else []
+    compile_command = " ".join(
+        [
+            "uv pip compile --upgrade --universal --generate-hashes --only-binary=:all:",
+            *floor_args,
+            f"{relative_input} --output-file {relative_lock}",
+        ]
     )
     with tempfile.TemporaryDirectory(prefix="atune-python-lock-") as directory:
         candidate = Path(directory) / lock_path.name
@@ -178,6 +195,7 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
             "--universal",
             "--generate-hashes",
             "--only-binary=:all:",
+            *floor_args,
             relative_input,
             "--custom-compile-command",
             compile_command,

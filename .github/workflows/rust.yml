@@ -140,10 +140,6 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-
       # `atune_py` builds `pyo3` with `extension-module` OFF by default,
       # so it links `libpython` for EVERY workspace build — `cargo clippy
       # --workspace`, `cargo test --workspace` and `cargo doc --workspace` all
@@ -542,10 +538,6 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-
       - name: cargo check (wasm32-unknown-unknown)
         run: cargo check --locked -p atune_core --target wasm32-unknown-unknown --no-default-features
 
@@ -621,10 +613,6 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-
       # `--ignored` runs *only* the ignored cases, which is the point: the fast
       # loop already ran the rest, and running them twice would double the cost
       # of the tier that exists because cost is the problem.
@@ -637,8 +625,7 @@ jobs:
   #
   # Tests that need a machine this repository does not own: a real shared
   # suites are already written, so this job schedules them and retains enough
-  # environment identity to make a current result auditable. Historical /
-  # runs do not prove the current commit or deployment.
+  # environment identity to make a current result auditable.
   #
   # Manual on purpose: a hosted runner has neither prerequisite, so a scheduled
   # run would fail for the wrong reason every time and teach everyone to ignore
@@ -740,17 +727,11 @@ jobs:
           RUST_BACKTRACE: "1"
 
       # Retention is the deliverable: an earlier campaign's evidence lived in /tmp
-      # and a reboot would have taken it. Ninety days outlives any plausible
-      # question about which sibling commit a claim was made against.
+      # and a reboot would have taken it. It stays on this runner.
       - name: retain the live evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: live-tier-${{ github.run_id }}
-          path: |
-            live-environment.txt
-            live-nfs.log
-          retention-days: 90
+        run: |
+          bash .github/release/retain_outputs.sh --allow-missing live-tier live-environment.txt live-nfs.log
 
   deny:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -801,10 +782,6 @@ jobs:
           test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
           rustc --version
           cargo --version
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
 
       # A pinned version, installed here, rather than a floating major action
       # tag,
@@ -930,14 +907,10 @@ jobs:
       # still security-sensitive until a maintainer reviews it.
       - name: retain successful redacted secret-scan evidence
         if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gitleaks-evidence-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/gitleaks-version.txt
-            ${{ runner.temp }}/gitleaks-history.json
-            ${{ runner.temp }}/gitleaks-worktree.json
-            ${{ runner.temp }}/gitleaks-commits.txt
-            ${{ runner.temp }}/gitleaks-metadata.json
-          if-no-files-found: error
-          retention-days: 90
+        run: |
+          bash .github/release/retain_outputs.sh gitleaks-evidence \
+            "$RUNNER_TEMP/gitleaks-version.txt" \
+            "$RUNNER_TEMP/gitleaks-history.json" \
+            "$RUNNER_TEMP/gitleaks-worktree.json" \
+            "$RUNNER_TEMP/gitleaks-commits.txt" \
+            "$RUNNER_TEMP/gitleaks-metadata.json"

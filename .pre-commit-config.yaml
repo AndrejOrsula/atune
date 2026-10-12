@@ -69,9 +69,10 @@ repos:
         # Rust trait terminology, imported serde module names, mathematical
         # theta-index variables, inventory nouns, and a close-match fixture are
         # identifiers or deliberate test input rather than prose misspellings.
+        # The benchmark's `OptIn` setting type is an identifier as well.
         args:
           - --ignore-words-list
-          - assertin,crate,implementor,implementors,ot,paeth,ratatui,ser,statics,studdy,thi
+          - assertin,crate,implementor,implementors,optin,ot,paeth,ratatui,ser,statics,studdy,thi
         exclude: Cargo.lock
 
   - repo: https://github.com/pycqa/isort

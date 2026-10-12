@@ -9,10 +9,12 @@
 //! build replays.
 //!
 //! Every sampler and scheduler the facade ships is offered. Without a
-//! scheduler a trial is one exact evaluation of the problem. With one, or with
-//! DEHB, a trial is the simulated training run of [`crate::training`]: it
-//! reports after every step, and the scheduler's answer is executed through
-//! the public ask/tell API. A prune becomes `tell_pruned`, a pause becomes
+//! scheduler a trial is one exact evaluation of the problem; for cart-pole that
+//! evaluation is itself a full training run of [`crate::cartpole`]. With a
+//! scheduler, or with DEHB, a trial reports after every step: a test function
+//! from the simulated training curve of [`crate::training`], cart-pole from
+//! its real training epochs, with the policy's state as its checkpoint. The
+//! scheduler's answer is executed through the public ask/tell API. A prune becomes `tell_pruned`, a pause becomes
 //! `tell_paused`, a fork materializes at `tell`, and `ask` hands back paused
 //! trials, so one transaction may also be a fork child or a resumed trial.
 
@@ -29,8 +31,10 @@ use atune::scheduler::{
     WilcoxonPruner,
 };
 use atune::space::{Distribution, ParamSpec, SpaceSchema};
+use atune_core::space::MAX_GRID_POINTS;
 use atune_core::study::StudySnapshot;
 
+use crate::cartpole::{self, Learner};
 use crate::landscape;
 use crate::problem::Problem;
 use crate::training::{self, STEPS};
@@ -39,17 +43,19 @@ use crate::training::{self, STEPS};
 pub const DEFAULT_SEED: u64 = 42;
 
 /// The browser demo's default trial budget.
-pub const DEFAULT_BUDGET: u64 = 64;
+pub const DEFAULT_BUDGET: u64 = 100;
 
-/// The smallest trial budget the page offers: a 2 × 2 Grid lattice.
+/// The smallest trial budget the page offers: a 2 × 2 Grid lattice. A budget
+/// has no upper limit: GP-EI, CARBS and the model map fit their
+/// Gaussian processes to the most recent `atune::gp::MAX_TRAIN` trials, so a
+/// trial's cost stops growing there.
 pub const MIN_BUDGET: u64 = 4;
 
-/// The largest trial budget the page offers. GP-EI and CARBS refit a Gaussian
-/// process on every trial, so the slowest trial of a full run still fits a
-/// frame or two in the browser.
-pub const MAX_BUDGET: u64 = 256;
+/// The most points per axis of Grid's lattice: the side of the largest square
+/// within atune's grid bound, [`MAX_GRID_POINTS`] (2²⁰, so 1024).
+pub const MAX_GRID_SIDE: u64 = MAX_GRID_POINTS.isqrt();
 
-/// NSGA-II's generation size: four generations fit the budget.
+/// NSGA-II's generation size: six generations fit the default budget.
 pub const NSGA2_POPULATION: usize = 16;
 
 /// How many steps apart PBT, PB2 and freeze-thaw decide.
@@ -430,6 +436,9 @@ pub struct TrialRecord {
     pub outcome: TrialOutcome,
     /// Where its trial came from.
     pub origin: TrialOrigin,
+    /// For cart-pole, the trained policy's weights when the transaction
+    /// ended.
+    pub policy: Option<[f64; cartpole::WEIGHTS]>,
 }
 
 impl TrialRecord {
@@ -465,7 +474,7 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    /// A browser demo run with the defaults: seed 42, 64 trials.
+    /// A browser demo run with the defaults: seed 42, 100 trials.
     #[must_use]
     pub const fn demo(
         problem: Problem,
@@ -488,8 +497,8 @@ impl RunConfig {
         self
     }
 
-    /// The same run with another trial budget, clamped to
-    /// [`MIN_BUDGET`]`..=`[`MAX_BUDGET`].
+    /// The same run with another trial budget, raised to at least
+    /// [`MIN_BUDGET`].
     #[must_use]
     pub const fn with_budget(mut self, budget: u64) -> Self {
         self.budget = clamp_budget(budget);
@@ -497,14 +506,17 @@ impl RunConfig {
     }
 
     /// Points per axis of the Grid sampler's lattice: the largest square the
-    /// budget holds, and at least 2.
+    /// budget holds, at least 2 and at most [`MAX_GRID_SIDE`].
     #[must_use]
     pub const fn grid_side(&self) -> u64 {
-        let mut side = 2;
-        while (side + 1) * (side + 1) <= self.budget {
-            side += 1;
+        let side = self.budget.isqrt();
+        if side < 2 {
+            2
+        } else if side > MAX_GRID_SIDE {
+            MAX_GRID_SIDE
+        } else {
+            side
         }
-        side
     }
 
     /// The sampler's sentence for this run: [`SamplerChoice::description`],
@@ -518,6 +530,10 @@ impl RunConfig {
         let points = side * side;
         let fit = match points.cmp(&self.budget) {
             core::cmp::Ordering::Equal => "the whole budget".to_owned(),
+            core::cmp::Ordering::Less if self.budget.isqrt() > MAX_GRID_SIDE => format!(
+                "the most atune's Grid enumerates, fewer than the {}-trial budget, so the run ends after them",
+                self.budget
+            ),
             core::cmp::Ordering::Less => format!(
                 "the largest square lattice within the {}-trial budget, so the run ends after them",
                 self.budget
@@ -545,9 +561,25 @@ impl RunConfig {
             || matches!(self.sampler, SamplerChoice::Dehb)
     }
 
+    /// The scheduler's sentence for this run: [`SchedulerChoice::description`],
+    /// with cart-pole's parameters named by what they are.
+    #[must_use]
+    pub fn scheduler_note(&self) -> String {
+        let text = self.scheduler.description();
+        if self.problem.is_learner() {
+            text.replace("its x and y", "its log10 step size and log10 noise")
+                .replace("the new x and y", "the new log10 step size and log10 noise")
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// What one trial of this run is, as the page explains it.
     #[must_use]
     pub fn trial_note(&self) -> String {
+        if self.problem.is_learner() {
+            return self.policy_trial_note();
+        }
         if !self.trains() {
             return "Each trial evaluates f(x, y) once, so its value is exact.".to_owned();
         }
@@ -560,6 +592,32 @@ impl RunConfig {
         let mut note = format!(
             "Each trial is a simulated {STEPS}-step training run at its point: the loss starts near {start} and falls, with seeded noise, to exactly f(x, y) at step {STEPS}. A trial stopped early keeps its last reported loss, which lies above f(x, y); the heatmap draws it hollow."
         );
+        if self.sampler.has_cost() && self.scheduler != SchedulerChoice::None {
+            note.push(' ');
+            note.push_str(self.scheduler.label());
+            note.push_str(
+                " ranks a single objective, so it leaves this two-objective CARBS study alone: every trial trains to the end.",
+            );
+        }
+        note
+    }
+
+    /// [`Self::trial_note`] for cart-pole: every trial is a real training run.
+    fn policy_trial_note(&self) -> String {
+        let episodes = 2 * cartpole::DIRECTIONS;
+        let mut note = format!(
+            "Each trial is a full training run in your browser: Augmented Random Search trains a fresh linear policy for {STEPS} epochs of {} iterations, each iteration {episodes} episodes at the trial's step size and noise in {} random directions, and after every epoch evaluates it on {} fixed episodes. The trial's value is the mean shortfall from 500 steps over its epochs: the area above its learning curve.",
+            cartpole::ITERATIONS,
+            cartpole::DIRECTIONS,
+            cartpole::EVAL_EPISODES,
+        );
+        if self.trains() {
+            note.push_str(
+                " The trial reports that mean so far after every epoch and checkpoints the policy's weights with it, so the scheduler decides on real learning curves: a pruned trial stops training, a PBT or PB2 fork trains on from its parent's weights and running mean with its own step size and noise, and Freeze-thaw resumes paused weights. A trial stopped early keeps its last reported value; the heatmap draws it hollow.",
+            );
+        } else {
+            note.push_str(" It reports once, after the last epoch.");
+        }
         if self.sampler.has_cost() && self.scheduler != SchedulerChoice::None {
             note.push(' ');
             note.push_str(self.scheduler.label());
@@ -975,72 +1033,99 @@ impl Controller {
                 return Err(message);
             }
         };
-        let value = evaluate(problem, &params);
-        if !value.is_finite() {
-            let message = format!("the objective returned a non-finite value ({value})");
-            let _ = study.tell_failed(ctx, &message);
-            return Err(message);
-        }
-        let cost = config.sampler.has_cost().then(|| cost_at(problem, &params));
-        let objectives = |performance: f64| {
-            let mut values = vec![performance];
-            values.extend(cost);
-            values
-        };
         let resumed = paused.remove(&number);
         let origin = if resumed.is_some() {
             TrialOrigin::Resume
         } else {
             TrialOrigin::Fresh
         };
+        // A test function is evaluated once up front: its value is the
+        // simulated curve's target. Cart-pole's value comes from training.
+        let mut trainer = if problem.is_learner() {
+            let [x, y] = params[..] else {
+                let message = format!("CartPole needs two parameters, got {params:?}");
+                let _ = study.tell_failed(ctx, &message);
+                return Err(message);
+            };
+            Trainer::Policy {
+                learner: Learner::new(),
+                hyper: cartpole::Hyper::at(x, y),
+            }
+        } else {
+            let value = evaluate(problem, &params);
+            if !value.is_finite() {
+                let message = format!("the objective returned a non-finite value ({value})");
+                let _ = study.tell_failed(ctx, &message);
+                return Err(message);
+            }
+            Trainer::Simulated {
+                value,
+                start_loss: fresh_loss(problem, value),
+                start: 0,
+            }
+        };
+        let cost = config.sampler.has_cost().then(|| cost_at(problem, &params));
+        let objectives = |performance: f64| {
+            let mut values = vec![performance];
+            values.extend(cost);
+            values
+        };
         let mut record = TrialRecord {
             number,
             sampler_seed: meta.sampler_seed,
             params,
-            value,
+            value: f64::NAN,
             cost,
             best_so_far: None,
             outcome: TrialOutcome::Complete,
             origin,
+            policy: None,
         };
         if !config.trains() {
+            let value = match &mut trainer {
+                Trainer::Simulated { value, .. } => *value,
+                Trainer::Policy { learner, hyper } => {
+                    for _ in 0..STEPS {
+                        let _ = learner.train_epoch(*hyper);
+                    }
+                    record.policy = Some(learner.weights);
+                    learner.value()
+                }
+            };
+            record.value = value;
             study
                 .tell(ctx, Outcome::from(objectives(value)))
                 .map_err(|error| format!("recording the trial failed: {error}"))?;
             return Ok(record);
         }
 
-        let checkpoint = match ctx.parent_checkpoint().map(str::parse::<f64>) {
-            None => None,
-            Some(Ok(loss)) if loss.is_finite() => Some(loss),
-            Some(_) => {
-                let message = format!("trial {number} has an unreadable checkpoint");
-                let _ = study.tell_failed(ctx, &message);
-                return Err(message);
-            }
-        };
         let fidelity = dehb
             .and_then(|dehb| dehb.target_fidelity(number))
             .unwrap_or(STEPS);
-        let (start_loss, start, segment) = plan_segment(
-            problem,
-            value,
-            checkpoint,
-            ctx.parent_step(),
-            resumed,
-            fidelity,
-        );
-        let mut reported = start_loss;
+        let restored =
+            if let (Some(text), Some(step)) = (ctx.parent_checkpoint(), ctx.parent_step()) {
+                if trainer.restore(text, step).is_none() {
+                    let message = format!("trial {number} has an unreadable checkpoint");
+                    let _ = study.tell_failed(ctx, &message);
+                    return Err(message);
+                }
+                Some(step)
+            } else {
+                None
+            };
+        let (start, segment) = plan_segment(restored, resumed, fidelity);
+        let mut reported = None;
         for step in start + 1..=segment.end {
-            let loss = training::loss(value, start_loss, start, segment.horizon, step);
-            reported = training::reported(value, loss, meta.sampler_seed, step);
-            record.value = reported;
-            if let Err(error) = ctx.record_checkpoint(step, format!("{loss:?}")) {
+            let (value, checkpoint) = trainer.train(segment.horizon, meta.sampler_seed, step);
+            reported = Some(value);
+            record.value = value;
+            record.policy = trainer.policy();
+            if let Err(error) = ctx.record_checkpoint(step, checkpoint) {
                 let message = format!("recording a checkpoint failed: {error}");
                 let _ = study.tell_failed(ctx, &message);
                 return Err(message);
             }
-            match ctx.report(step, &objectives(reported)) {
+            match ctx.report(step, &objectives(value)) {
                 Ok(()) => {}
                 Err(Error::TrialPruned) => {
                     record.outcome = TrialOutcome::Pruned { step };
@@ -1064,9 +1149,11 @@ impl Controller {
                 }
             }
         }
-        record.value = reported;
+        let value = reported.unwrap_or_else(|| trainer.current());
+        record.value = value;
+        record.policy = trainer.policy();
         study
-            .tell(ctx, Outcome::from(objectives(reported)))
+            .tell(ctx, Outcome::from(objectives(value)))
             .map_err(|error| format!("recording the trial failed: {error}"))?;
         Ok(record)
     }
@@ -1091,31 +1178,104 @@ fn suggest_point(ctx: &mut TrialCtx<'_>, problem: &Problem) -> Result<Vec<f64>, 
         .collect()
 }
 
-/// Where a trial's training starts: its starting loss, its starting step,
-/// and the segment it trains. A fresh trial trains from the ceiling (never
-/// below its own `value`, which only a custom function can exceed it with) to
-/// its `fidelity`; a fork for nine more steps from its parent's checkpoint; a
-/// resumed trial to its old horizon.
-fn plan_segment(
-    problem: &Problem,
-    value: f64,
-    checkpoint: Option<f64>,
-    parent_step: Option<u64>,
+/// What a scheduled trial trains: a test function's simulated curve toward
+/// its value, or a cart-pole policy.
+enum Trainer {
+    /// [`crate::training`]'s curve from `start_loss` at step `start` to
+    /// `value`.
+    Simulated {
+        value: f64,
+        start_loss: f64,
+        start: u64,
+    },
+    /// A real ARS run at fixed hyperparameters.
+    Policy {
+        learner: Learner,
+        hyper: cartpole::Hyper,
+    },
+}
+
+impl Trainer {
+    /// Continues from a checkpoint written at `step`: a simulated loss, or a
+    /// learner's state. `None` when the text is not one.
+    fn restore(&mut self, text: &str, step: u64) -> Option<()> {
+        match self {
+            Self::Simulated {
+                start_loss, start, ..
+            } => {
+                let loss = text.parse::<f64>().ok().filter(|loss| loss.is_finite())?;
+                *start_loss = loss;
+                *start = step;
+            }
+            Self::Policy { learner, .. } => *learner = Learner::from_checkpoint(text)?,
+        }
+        Some(())
+    }
+
+    /// Trains through `step` of a segment that converges at `horizon`:
+    /// returns the value to report and the checkpoint to record.
+    fn train(&mut self, horizon: u64, trial_seed: u64, step: u64) -> (f64, String) {
+        match self {
+            Self::Simulated {
+                value,
+                start_loss,
+                start,
+            } => {
+                let loss = training::loss(*value, *start_loss, *start, horizon, step);
+                (
+                    training::reported(*value, loss, trial_seed, step),
+                    format!("{loss:?}"),
+                )
+            }
+            Self::Policy { learner, hyper } => {
+                let value = learner.train_epoch(*hyper);
+                (value, learner.checkpoint())
+            }
+        }
+    }
+
+    /// The value before any step of this segment trains.
+    fn current(&self) -> f64 {
+        match self {
+            Self::Simulated { start_loss, .. } => *start_loss,
+            Self::Policy { learner, .. } => learner.value(),
+        }
+    }
+
+    /// The policy's weights, for cart-pole.
+    const fn policy(&self) -> Option<[f64; cartpole::WEIGHTS]> {
+        match self {
+            Self::Simulated { .. } => None,
+            Self::Policy { learner, .. } => Some(learner.weights),
+        }
+    }
+}
+
+/// The loss a fresh simulated trial starts from: the ceiling, never below its
+/// own `value` (which only a custom function can exceed it with).
+fn fresh_loss(problem: &Problem, value: f64) -> f64 {
+    problem.ceiling().max(value)
+}
+
+/// Where a scheduled trial's training starts and the segment it trains,
+/// given the step its checkpoint was `restored` from: a fresh trial from step
+/// 0 to its `fidelity`; a fork for nine more steps from its parent's
+/// checkpoint; a resumed trial to its old segment's end.
+const fn plan_segment(
+    restored: Option<u64>,
     resumed: Option<Segment>,
     fidelity: u64,
-) -> (f64, u64, Segment) {
-    match (checkpoint, parent_step, resumed) {
-        (Some(loss), Some(step), Some(segment)) => (loss, step, segment),
-        (Some(loss), Some(step), None) => (
-            loss,
+) -> (u64, Segment) {
+    match (restored, resumed) {
+        (Some(step), Some(segment)) => (step, segment),
+        (Some(step), None) => (
             step,
             Segment {
                 horizon: step + STEPS,
                 end: step + STEPS,
             },
         ),
-        _ => (
-            problem.ceiling().max(value),
+        (None, _) => (
             0,
             Segment {
                 horizon: STEPS,
@@ -1170,19 +1330,18 @@ fn space(config: &RunConfig) -> atune::Result<SpaceSchema> {
 /// The intervals per axis of Grid's lattice: one fewer than its points.
 #[allow(
     clippy::cast_precision_loss,
-    reason = "the side is at most 16, exact in f64"
+    reason = "the side is at most 1024, exact in f64"
 )]
 fn grid_intervals(config: &RunConfig) -> f64 {
     (config.grid_side() - 1) as f64
 }
 
-/// Clamps a requested budget into [`MIN_BUDGET`]`..=`[`MAX_BUDGET`].
+/// Raises a requested budget to at least [`MIN_BUDGET`]; there is no upper
+/// limit.
 #[must_use]
 pub const fn clamp_budget(budget: u64) -> u64 {
     if budget < MIN_BUDGET {
         MIN_BUDGET
-    } else if budget > MAX_BUDGET {
-        MAX_BUDGET
     } else {
         budget
     }
@@ -1232,8 +1391,8 @@ mod tests {
     use crate::landscape::Landscape;
 
     use super::{
-        Controller, DEFAULT_BUDGET, PauseReason, Problem, RunConfig, SamplerChoice,
-        SchedulerChoice, Status, TrialOrigin, TrialOutcome, cost_at,
+        Controller, DEFAULT_BUDGET, MAX_GRID_SIDE, MIN_BUDGET, PauseReason, Problem, RunConfig,
+        SamplerChoice, SchedulerChoice, Status, TrialOrigin, TrialOutcome, clamp_budget, cost_at,
     };
 
     fn controller(config: RunConfig) -> Controller {
@@ -1279,15 +1438,38 @@ mod tests {
         for record in run.records() {
             assert_eq!(record.params.len(), config.problem.bounds().len());
             for (value, bound) in record.params.iter().zip(config.problem.bounds()) {
+                // Grid's stepped lattice may land a rounding past a bound
+                // (`-2.5 + 7 · (2.5 / 7)` is `5.6e-17`), which atune's
+                // `Distribution::contains` allows.
+                let slack = 1e-12 * (bound.high - bound.low);
                 assert!(
-                    (bound.low..=bound.high).contains(value),
+                    (bound.low - slack..=bound.high + slack).contains(value),
                     "{key}: {value} outside {bound:?}"
                 );
             }
             // Recompute independently of the controller's evaluation call.
             let f = reference(&config.problem, &record.params);
             let tolerance = 1e-9 * f.abs().max(1.0);
-            if config.trains() {
+            assert_eq!(
+                record.policy.is_some(),
+                config.problem.is_learner(),
+                "{key}"
+            );
+            if config.problem.is_learner() {
+                // Real training reports any value in [0, 500]; a fresh,
+                // full-length run is the same fixed-seed training as the
+                // heatmap's, so it ends bit for bit at f.
+                assert!((0.0..=500.0).contains(&record.value), "{key}: {record:?}");
+                let full = record.outcome == TrialOutcome::Complete
+                    && record.origin == TrialOrigin::Fresh
+                    && config.sampler != SamplerChoice::Dehb;
+                if full {
+                    assert_eq!(record.value.to_bits(), f.to_bits(), "{key}: {record:?}");
+                }
+                if !config.trains() {
+                    assert_eq!(record.outcome, TrialOutcome::Complete, "{key}");
+                }
+            } else if config.trains() {
                 // Reports never fall below f, and a full run ends exactly at it.
                 assert!(record.value >= f - tolerance, "{key}: {record:?}");
                 let full =
@@ -1394,6 +1576,7 @@ mod tests {
     fn reference(problem: &Problem, params: &[f64]) -> f64 {
         use core::f64::consts::{E, PI};
         match (problem, params) {
+            (Problem::Cartpole, [x, y]) => crate::cartpole::objective(*x, *y),
             (Problem::Custom(landscape), [x, y])
                 if landscape.source() == crate::landscape::DEFAULT_FORMULA =>
             {
@@ -1435,40 +1618,55 @@ mod tests {
             .collect()
     }
 
-    /// Every combination the page offers, at a shortened budget that still
-    /// passes the GP-EI and CARBS warmups, NSGA-II's first generation, and
-    /// several population intervals. The native binary runs the full 64-trial
-    /// matrix the browser check compares against.
+    /// Every combination the page offers for `problem`, at a shortened budget
+    /// that still passes the GP-EI and CARBS warmups, NSGA-II's first
+    /// generation, and several population intervals, run twice. The native
+    /// binary runs the full 100-trial matrix the browser check compares
+    /// against.
+    fn check_matrix(problem: &Problem) {
+        for sampler in SamplerChoice::ALL {
+            for scheduler in SchedulerChoice::ALL {
+                let config = RunConfig {
+                    budget: 24,
+                    ..RunConfig::demo(problem.clone(), sampler, scheduler)
+                };
+                assert_eq!(
+                    RunConfig::demo(problem.clone(), sampler, scheduler).budget,
+                    DEFAULT_BUDGET
+                );
+                let first = check_run(&config);
+                let second = check_run(&config);
+                assert_eq!(sequence(&first), sequence(&second), "{}", config.key());
+                assert_eq!(first.sequence_digest(), second.sequence_digest());
+            }
+        }
+    }
+
     #[test]
     fn every_function_sampler_and_scheduler_completes_and_repeats() {
         let problems = Problem::SHOWN
             .into_iter()
             .chain([Problem::custom(Landscape::default_landscape())]);
         for problem in problems {
-            for sampler in SamplerChoice::ALL {
-                for scheduler in SchedulerChoice::ALL {
-                    let config = RunConfig {
-                        budget: 24,
-                        ..RunConfig::demo(problem.clone(), sampler, scheduler)
-                    };
-                    assert_eq!(
-                        RunConfig::demo(problem.clone(), sampler, scheduler).budget,
-                        DEFAULT_BUDGET
-                    );
-                    let first = check_run(&config);
-                    let second = check_run(&config);
-                    assert_eq!(sequence(&first), sequence(&second), "{}", config.key());
-                    assert_eq!(first.sequence_digest(), second.sequence_digest());
-                }
-            }
+            check_matrix(&problem);
         }
     }
 
-    /// The runs (Rastrigin, no scheduler) keep their sequence. Random's
-    /// digest is the one the browser check compares bit for bit.
+    /// Cart-pole's matrix trains real policies, so it runs beside the test
+    /// functions' rather than after them.
+    #[test]
+    fn every_cartpole_sampler_and_scheduler_completes_and_repeats() {
+        check_matrix(&Problem::Cartpole);
+    }
+
+    /// The runs (Rastrigin, no scheduler) keep their sequence: at the
+    /// former 64-trial default, Random's digest still matches its former value.
     #[test]
     fn unscheduled_random_keeps_its_digest() {
-        let run = check_run(&rastrigin(SamplerChoice::Random));
+        let run = check_run(&RunConfig {
+            budget: 64,
+            ..rastrigin(SamplerChoice::Random)
+        });
         assert_eq!(
             format!("{:016x}", run.sequence_digest()),
             "8b9c6acdf20f80b1"
@@ -1504,6 +1702,54 @@ mod tests {
         assert_eq!(digests.len(), SamplerChoice::ALL.len());
     }
 
+    /// A budget has no upper limit; Grid's lattice stops at atune's
+    /// grid bound, and every sampler still builds and runs its first trials.
+    #[test]
+    fn budgets_have_no_upper_limit_and_grid_stops_at_the_atune_bound() {
+        assert_eq!(MAX_GRID_SIDE, 1024);
+        assert_eq!(clamp_budget(0), MIN_BUDGET);
+        assert_eq!(clamp_budget(3), MIN_BUDGET);
+        assert_eq!(clamp_budget(257), 257);
+        assert_eq!(clamp_budget(u64::MAX), u64::MAX);
+        for (budget, side) in [
+            (4, 2),
+            (8, 2),
+            (9, 3),
+            (100, 10),
+            (324, 18),
+            (1024 * 1024, 1024),
+            (1025 * 1025 - 1, 1024),
+            (1025 * 1025, 1024),
+            (u64::MAX, 1024),
+        ] {
+            let config = rastrigin(SamplerChoice::Grid).with_budget(budget);
+            assert_eq!(config.grid_side(), side, "{budget}");
+        }
+        let capped = rastrigin(SamplerChoice::Grid).with_budget(u64::MAX);
+        assert!(
+            capped.sampler_note().contains("1024 × 1024")
+                && capped
+                    .sampler_note()
+                    .contains("the most atune's Grid enumerates"),
+            "{}",
+            capped.sampler_note()
+        );
+        let full = rastrigin(SamplerChoice::Grid).with_budget(1024 * 1024);
+        assert!(full.sampler_note().contains("the whole budget"));
+        for sampler in SamplerChoice::ALL {
+            for budget in [257, 1024 * 1024, u64::MAX] {
+                let config = rastrigin(sampler).with_budget(budget);
+                assert_eq!(config.budget, budget);
+                let mut run = controller(config);
+                assert!(run.start());
+                for _ in 0..3 {
+                    assert!(run.tick(), "{sampler:?} at {budget}: {:?}", run.status());
+                }
+                assert_eq!(run.status(), &Status::Running);
+            }
+        }
+    }
+
     #[test]
     fn grid_visits_every_lattice_point_once() {
         let run = check_run(&rastrigin(SamplerChoice::Grid));
@@ -1512,7 +1758,7 @@ mod tests {
             .iter()
             .map(|record| (record.params[0].to_bits(), record.params[1].to_bits()))
             .collect();
-        assert_eq!(points.len(), 64);
+        assert_eq!(points.len(), 100);
     }
 
     #[test]
@@ -1767,7 +2013,7 @@ mod tests {
                 panic!("expected failure, got {:?}", run.status());
             };
             assert!(message.contains("non-finite"), "{message}");
-            assert!(run.records().len() < 64);
+            assert!(run.records().len() < 100);
             assert!(!run.start() && !run.tick() && !run.step());
             let failed = run.study.view().map(|view| {
                 view.all()
@@ -1815,7 +2061,7 @@ mod tests {
             "wins",
         ];
         let mut texts: Vec<String> = Vec::new();
-        let problems = Problem::SHOWN
+        let problems = Problem::BUILT_IN
             .into_iter()
             .chain([Problem::custom(Landscape::default_landscape())]);
         for problem in problems {
@@ -1823,8 +2069,10 @@ mod tests {
             for sampler in SamplerChoice::ALL {
                 texts.push(sampler.description().to_owned());
                 for scheduler in SchedulerChoice::ALL {
-                    texts.push(scheduler.description().to_owned());
-                    texts.push(RunConfig::demo(problem.clone(), sampler, scheduler).trial_note());
+                    let config = RunConfig::demo(problem.clone(), sampler, scheduler);
+                    texts.push(config.scheduler_note());
+                    texts.push(config.sampler_note());
+                    texts.push(config.trial_note());
                 }
             }
         }
@@ -1842,17 +2090,143 @@ mod tests {
         let config = RunConfig::demo(problem.clone(), SamplerChoice::Cmaes, SchedulerChoice::Pbt);
         assert_eq!(config.key(), "custom/cmaes/pbt");
         let run = check_run(&config);
-        assert_eq!(run.records().len(), 64);
+        assert_eq!(run.records().len(), 100);
         let note = config.trial_note();
         // The grid spans −5 to 30, so the curve starts 8.75 above 30.
         assert!(note.contains("starts near 39"), "{note}");
         // A fresh trial never starts below its own value, even where a custom
         // function exceeds the scanned ceiling between grid points.
-        let (start, step, segment) = super::plan_segment(&problem, 1e6, None, None, None, 9);
-        assert_eq!(start.to_bits(), 1e6_f64.to_bits());
+        assert_eq!(
+            super::fresh_loss(&problem, 1e6).to_bits(),
+            1e6_f64.to_bits()
+        );
+        let (step, segment) = super::plan_segment(None, None, 9);
         assert_eq!((step, segment.horizon, segment.end), (0, 9, 9));
-        let (start, _, _) = super::plan_segment(&problem, 0.0, None, None, None, 9);
-        assert_eq!(start.to_bits(), problem.ceiling().to_bits());
+        assert_eq!(
+            super::fresh_loss(&problem, 0.0).to_bits(),
+            problem.ceiling().to_bits()
+        );
+    }
+
+    fn cartpole(sampler: SamplerChoice, scheduler: SchedulerChoice) -> RunConfig {
+        RunConfig::demo(Problem::Cartpole, sampler, scheduler)
+    }
+
+    /// An unscheduled cart-pole trial is the heatmap's fixed-seed training run,
+    /// and its record carries the trained policy.
+    #[test]
+    fn an_unscheduled_cartpole_trial_is_one_full_training_run() {
+        let run = check_run(&cartpole(SamplerChoice::Random, SchedulerChoice::None));
+        for record in run.records() {
+            let (learner, value) = crate::cartpole::train(record.params[0], record.params[1]);
+            assert_eq!(record.value.to_bits(), value.to_bits());
+            assert_eq!(record.policy, Some(learner.weights));
+        }
+        let best = run.best().expect("a finished run has a best trial");
+        assert!(
+            best.value < 100.0,
+            "random search found no policy: {best:?}"
+        );
+        let note = cartpole(SamplerChoice::Random, SchedulerChoice::None).trial_note();
+        assert!(note.contains("full training run"), "{note}");
+        assert!(note.contains("area above its learning curve"), "{note}");
+        assert!(note.contains("after the last epoch"), "{note}");
+    }
+
+    /// Schedulers act on real training: pruners stop cart-pole runs, PBT and
+    /// PB2 fork them from their parents' weights, and Freeze-thaw resumes
+    /// them from their own.
+    #[test]
+    fn schedulers_act_on_real_cartpole_training() {
+        let outcomes = |scheduler| {
+            let run = check_run(&cartpole(SamplerChoice::Tpe, scheduler));
+            let count = |keep: &dyn Fn(&super::TrialRecord) -> bool| {
+                run.records().iter().filter(|record| keep(record)).count()
+            };
+            (
+                count(&|r| matches!(r.outcome, TrialOutcome::Pruned { .. })),
+                count(&|r| matches!(r.outcome, TrialOutcome::Paused { .. })),
+                count(&|r| matches!(r.origin, TrialOrigin::Fork { .. })),
+                count(&|r| r.origin == TrialOrigin::Resume),
+            )
+        };
+        for pruner in [
+            SchedulerChoice::Median,
+            SchedulerChoice::Asha,
+            SchedulerChoice::Hyperband,
+        ] {
+            let (pruned, paused, forks, _) = outcomes(pruner);
+            assert!(pruned > 0, "{pruner:?} pruned nothing");
+            assert_eq!((paused, forks), (0, 0), "{pruner:?}");
+        }
+        for population in [SchedulerChoice::Pbt, SchedulerChoice::Pb2] {
+            let (_, _, forks, _) = outcomes(population);
+            assert!(forks > 0, "{population:?} forked nothing");
+        }
+        let (_, paused, _, _) = outcomes(SchedulerChoice::FreezeThaw);
+        assert!(paused > 0, "freeze-thaw paused nothing");
+        // Some freeze-thaw run resumes a paused policy from its own weights.
+        let resumed = SamplerChoice::ALL.into_iter().any(|sampler| {
+            check_run(&cartpole(sampler, SchedulerChoice::FreezeThaw))
+                .records()
+                .iter()
+                .any(|record| record.origin == TrialOrigin::Resume)
+        });
+        assert!(resumed, "no freeze-thaw CartPole run resumed a trial");
+        let note = cartpole(SamplerChoice::Tpe, SchedulerChoice::Pbt).trial_note();
+        assert!(note.contains("parent's weights"), "{note}");
+        let pbt = cartpole(SamplerChoice::Tpe, SchedulerChoice::Pbt).scheduler_note();
+        assert!(pbt.contains("log10 step size and log10 noise"), "{pbt}");
+        assert!(!pbt.contains("x and y"), "{pbt}");
+    }
+
+    /// A fork trains on from its parent's checkpointed weights and shortfall
+    /// sum: replaying the parent's epochs, then the child's at its own
+    /// hyperparameters, gives the child's reported running mean and policy
+    /// bit for bit.
+    #[test]
+    fn a_cartpole_fork_continues_its_parents_weights() {
+        let run = check_run(&cartpole(SamplerChoice::Random, SchedulerChoice::Pbt));
+        let records = run.records();
+        let mut checked = 0;
+        for record in records {
+            let TrialOrigin::Fork { parent } = record.origin else {
+                continue;
+            };
+            let parent = records
+                .iter()
+                .find(|r| r.number == parent)
+                .expect("the parent ran first");
+            let snapshot = run.snapshot().expect("a finished run has a snapshot");
+            let child = snapshot
+                .view()
+                .all()
+                .find(|trial| trial.number.get() == record.number)
+                .expect("the child is in the study");
+            // The child reports from the step after the one it forked at.
+            let (Some(&(first, _)), Some(&(last, _))) =
+                (child.intermediates.first(), child.intermediates.last())
+            else {
+                continue;
+            };
+            if parent.origin != TrialOrigin::Fresh || record.outcome != TrialOutcome::Complete {
+                continue;
+            }
+            let mut learner = crate::cartpole::Learner::new();
+            let before = crate::cartpole::Hyper::at(parent.params[0], parent.params[1]);
+            for _ in 1..first {
+                let _ = learner.train_epoch(before);
+            }
+            let after = crate::cartpole::Hyper::at(record.params[0], record.params[1]);
+            let mut value = f64::NAN;
+            for _ in first..=last {
+                value = learner.train_epoch(after);
+            }
+            assert_eq!(value.to_bits(), record.value.to_bits(), "{record:?}");
+            assert_eq!(record.policy, Some(learner.weights));
+            checked += 1;
+        }
+        assert!(checked > 0, "no fork of a fresh parent to check");
     }
 
     #[test]

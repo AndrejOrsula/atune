@@ -1,14 +1,14 @@
 //! The `atune_showcase` binary.
 //!
 //! In the browser (`trunk build`, `data-bin="atune_showcase"`) it starts the
-//! live demo. Natively it runs every function (the four built-ins and the
-//! default custom formula), sampler, and scheduler combination the page offers
-//! to completion and prints one summary line per run, including the sequence
-//! digest the browser build exposes as `data-digest`, so the two can be
-//! compared. With `--trials` it also prints every trial as the page's trial
+//! live demo. Natively it runs every problem (`CartPole`, the four built-in
+//! functions and the default custom formula), sampler, and scheduler
+//! combination the page offers to completion and prints one summary line per
+//! run, including the sequence digest the browser build exposes as
+//! `data-digest`, so the two can be compared. With `--trials` it also prints every trial as the page's trial
 //! table formats it. `--seed N` and `--budget N` run every combination from
 //! another study seed or trial budget, as the page's Seed and Trials fields
-//! do (the defaults are 42 and 64). `--run function/sampler/scheduler`, given
+//! do (the defaults are 42 and 100). `--run function/sampler/scheduler`, given
 //! once or more, runs only those combinations.
 
 #[cfg(target_arch = "wasm32")]
@@ -53,7 +53,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    let problems = Problem::SHOWN
+    let problems = Problem::BUILT_IN
         .into_iter()
         .chain([Problem::custom(Landscape::default_landscape())]);
     for problem in problems {

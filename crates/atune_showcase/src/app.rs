@@ -11,21 +11,33 @@
 //! trials, the model map of [`crate::belief`], and a chart. The model map is
 //! computed a few rows per frame within a time slice, so a large fit never
 //! stalls the page.
+//!
+//! For `CartPole` the heatmap is itself expensive, one training run per
+//! cell, so it is sampled a few cells per frame the same way and kept for the
+//! rest of the process; its contour lines follow a lightly smoothed copy of
+//! the cells, its colors the cells themselves. A fourth panel, a strip across
+//! the canvas's bottom, replays the best completed trial's policy: the cart
+//! and pole drawn from [`cartpole::replay`] at a fixed 50 steps per second of
+//! real time, looping after a one-second hold on the last step, switching to
+//! a new best trial's policy as soon as there is one, and frozen on the last
+//! step under reduced motion.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use atune_gui::StudyObservation;
+use egui::epaint::TextShape;
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, TextureHandle,
     pos2, vec2,
 };
 
 use crate::belief::{self, Belief, ModelMap};
+use crate::cartpole;
 use crate::chart::{self, ChartKind, Palette};
 use crate::controller::{
     Controller, SamplerChoice, SearchDistribution, Status, TrialOutcome, TrialRecord,
 };
-use crate::heatmap::{self, Field, Ramp, Shaded};
+use crate::heatmap::{self, Field, Ramp, Sampling, Shaded};
 use crate::landscape::{BrushKind, BrushSize, Landscape, MAX_STROKE};
 use crate::problem::Problem;
 
@@ -114,6 +126,26 @@ impl Pace {
 /// The time a frame may spend computing the model map, in seconds.
 pub const MODEL_SLICE: f64 = 0.006;
 
+/// The time a frame may spend sampling a learner's heatmap, in seconds.
+pub const LANDSCAPE_SLICE: f64 = 0.008;
+
+/// How many binomial blur passes a learner's contour lines are traced on
+/// ([`heatmap::Field::smoothed`]); the heatmap's colors stay the raw cells.
+pub const LEARNER_SMOOTHING: usize = 2;
+
+/// How many simulation steps the policy panel replays per second of real
+/// time: the environment's own rate, one step per 0.02 s.
+pub const POLICY_RATE: f64 = 50.0;
+
+/// How long the policy panel holds the last step before looping, in seconds.
+pub const POLICY_HOLD: f64 = 1.0;
+
+/// The learner's heatmap, once sampled: the same fixed-seed training at
+/// every cell for the whole process, so switching back to `CartPole` (or
+/// opening a new run of it) does not train the grid again. `CartPole` is the
+/// only learner problem.
+static LEARNER_LANDSCAPE: OnceLock<Shaded> = OnceLock::new();
+
 /// What the canvas shows besides the function and its trials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
@@ -162,6 +194,8 @@ pub struct Painted {
     pub model: Option<Rect>,
     /// The chart's area.
     pub chart: Option<Rect>,
+    /// The policy animation's area, for a learner problem.
+    pub policy: Option<Rect>,
 }
 
 /// The function heatmap, built once per function.
@@ -179,6 +213,24 @@ struct ModelPicture {
     texture: TextureHandle,
     contours: Vec<[[f64; 2]; 2]>,
     marker: Option<[f64; 2]>,
+}
+
+/// A learner's heatmap being sampled cell by cell, and the partial picture
+/// shown meanwhile (re-uploaded when cells have been added).
+struct LandscapeJob {
+    sampling: Sampling,
+    texture: Option<(usize, TextureHandle)>,
+    seconds: f64,
+}
+
+/// The best policy's replay: whose it is (generation, trial number and
+/// value bits), its states from [`cartpole::replay`], and when it started.
+struct Replay {
+    key: (u64, u64, u64),
+    number: u64,
+    params: Vec<f64>,
+    states: Vec<cartpole::State>,
+    started: f64,
 }
 
 /// A model map being computed row by row.
@@ -220,7 +272,10 @@ pub struct Session {
     last_step: Option<f64>,
     observation: Option<(u64, u64, StudyObservation)>,
     function_map: Option<FunctionMap>,
+    landscape: Option<LandscapeJob>,
+    landscape_seconds: Option<f64>,
     model: ModelState,
+    replay: Option<Replay>,
     painted: Painted,
 }
 
@@ -264,7 +319,10 @@ impl Session {
             last_step: None,
             observation: None,
             function_map: None,
+            landscape: None,
+            landscape_seconds: None,
             model: ModelState::default(),
+            replay: None,
             painted: Painted::default(),
         }
     }
@@ -387,22 +445,24 @@ impl Session {
     }
 
     /// Paints every panel into the remaining space of `ui`, computing the
-    /// whole model map at once. Returns whether the canvas wants another
-    /// frame (an animation, or a model map in progress).
+    /// whole model map (and a learner's whole heatmap) at once. Returns
+    /// whether the canvas wants another frame (an animation, or a map in
+    /// progress).
     pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         self.show_timed(ui, &|| 0.0)
     }
 
-    /// [`Self::show`], computing the model map only while `clock` (seconds)
-    /// stays within [`MODEL_SLICE`] of the frame's start.
+    /// [`Self::show`], sampling a learner's heatmap only while `clock`
+    /// (seconds) stays within [`LANDSCAPE_SLICE`] of the frame's start and
+    /// computing the model map only within [`MODEL_SLICE`] after that.
     pub fn show_timed(&mut self, ui: &mut egui::Ui, clock: &dyn Fn() -> f64) -> bool {
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
-        let panels = layout(rect, self.view.map != ModelMap::Off);
+        let learner = self.controller.config().problem.is_learner();
+        let panels = layout(rect, self.view.map != ModelMap::Off, learner);
         let palette = palette(ui.visuals().dark_mode);
         self.refresh_observation();
-        self.refresh_function_map(ui.ctx());
-        let mut busy = false;
+        let mut busy = self.refresh_function_map(ui.ctx(), clock, palette);
         if panels.model.is_some() {
             busy |= self.refresh_model(ui.ctx(), clock);
         }
@@ -415,12 +475,36 @@ impl Session {
             self.show_model(ui, area, plot, palette);
         }
         let chart = self.show_chart(ui, panels.chart, palette);
+        let policy = panels
+            .policy
+            .filter(|area| area.width() >= 60.0 && area.height() >= 60.0);
+        if let Some(area) = policy {
+            busy |= self.show_policy(ui, area, palette);
+        }
         self.painted = Painted {
             function: function_plot,
             model: model_plot,
             chart,
+            policy,
         };
         busy
+    }
+
+    /// How long, by the frames' clock, this session spent sampling the
+    /// learner's heatmap it finished: one fixed-seed training run per cell.
+    /// `None` until it finishes one (or when the process had one cached).
+    #[must_use]
+    pub const fn landscape_seconds(&self) -> Option<f64> {
+        self.landscape_seconds
+    }
+
+    /// The landscape still being sampled, as `(done, total)` cells, while a
+    /// learner's heatmap is in progress.
+    #[must_use]
+    pub fn landscape_progress(&self) -> Option<(usize, usize)> {
+        self.landscape
+            .as_ref()
+            .map(|job| (job.sampling.done(), job.sampling.total()))
     }
 
     fn refresh_observation(&mut self) {
@@ -450,30 +534,90 @@ impl Session {
     }
 
     /// Builds the function's heatmap texture and contours once per function.
-    fn refresh_function_map(&mut self, ctx: &egui::Context) {
+    /// A learner's heatmap is sampled cell by cell within [`LANDSCAPE_SLICE`]
+    /// of `clock`, its partial picture uploaded each frame, and kept for the
+    /// process once done. Returns whether cells remain.
+    fn refresh_function_map(
+        &mut self,
+        ctx: &egui::Context,
+        clock: &dyn Fn() -> f64,
+        palette: Colors,
+    ) -> bool {
         let problem = &self.controller.config().problem;
         if self
             .function_map
             .as_ref()
             .is_some_and(|map| &map.problem == problem)
         {
-            return;
+            self.landscape = None;
+            return false;
         }
-        self.function_map = heatmap::shaded(problem, heatmap::GRID).map(|shaded| {
-            let range = shaded.field.range();
-            let raster = shaded.field.colorize(range.0, range.1, Ramp::Value);
-            let texture = upload(ctx, "function-map", &raster);
-            let contours = shaded
-                .field
-                .contours(&heatmap::contour_levels(range.0, range.1));
-            FunctionMap {
-                problem: problem.clone(),
-                texture,
-                shaded,
-                range,
-                contours,
+        if !problem.is_learner() {
+            self.landscape = None;
+            self.function_map = heatmap::shaded(problem, heatmap::grid(problem))
+                .map(|shaded| function_map(ctx, problem, shaded));
+            return false;
+        }
+        if let Some(shaded) = LEARNER_LANDSCAPE.get() {
+            self.landscape = None;
+            self.function_map = Some(function_map(ctx, problem, shaded.clone()));
+            return false;
+        }
+        self.function_map = None;
+        if self
+            .landscape
+            .as_ref()
+            .is_none_or(|job| job.sampling.problem() != problem)
+        {
+            self.landscape =
+                Sampling::new(problem, heatmap::grid(problem)).map(|sampling| LandscapeJob {
+                    sampling,
+                    texture: None,
+                    seconds: 0.0,
+                });
+        }
+        let Some(job) = &mut self.landscape else {
+            return false;
+        };
+        let start = clock();
+        let mut now = start;
+        while job.sampling.step() {
+            now = clock();
+            if now - start >= LANDSCAPE_SLICE {
+                break;
             }
-        });
+        }
+        job.seconds += now - start;
+        if job.sampling.done() == job.sampling.total() {
+            self.landscape_seconds = Some(job.seconds);
+            let Some(shaded) = self.landscape.take().and_then(|job| job.sampling.finish()) else {
+                return false;
+            };
+            let _ = LEARNER_LANDSCAPE.set(shaded.clone());
+            self.function_map = Some(function_map(ctx, problem, shaded));
+            return false;
+        }
+        if job
+            .texture
+            .as_ref()
+            .is_none_or(|(done, _)| *done != job.sampling.done())
+        {
+            // Until every cell is known, shade on the problem's full range
+            // (its best value to its ceiling) so colors do not shift as
+            // cells arrive; cells not yet trained show the empty color.
+            let partial = job.sampling.partial();
+            let low = problem.shade(problem.optimum());
+            let high = problem.shade(problem.ceiling());
+            let mut raster = partial.colorize(low, high, Ramp::Value);
+            let empty = palette.empty;
+            for (pixel, value) in raster.pixels.iter_mut().zip(&partial.values) {
+                if !value.is_finite() {
+                    *pixel = [empty.r(), empty.g(), empty.b()];
+                }
+            }
+            job.texture = Some((job.sampling.done(), upload(ctx, "function-map", &raster)));
+        }
+        true
     }
 
     /// Keeps the model map in step with the run: starts a job when the run
@@ -568,29 +712,21 @@ impl Session {
         }
         let painter = ui.painter_at(area);
         let problem = self.controller.config().problem.clone();
-        let subtitle = match drawing {
-            Some(BrushKind::Valley) => "click or drag to dig a valley".to_owned(),
-            Some(BrushKind::Hill) => "click or drag to raise a hill".to_owned(),
-            None => self.function_map.as_ref().map_or_else(String::new, |map| {
-                format!(
-                    "darker is lower · {} to {}",
-                    compact(map.shaded.min_value),
-                    compact(map.shaded.max_value)
-                )
-            }),
-        };
-        titles(
-            &painter,
-            area,
-            plot,
-            &format!("{}: f(x, y)", problem.label()),
-            &subtitle,
-            palette,
-        );
+        let (title, subtitle) = self.function_titles(&problem, drawing);
+        titles(&painter, area, plot, &title, &subtitle, palette);
         if let Some(map) = &self.function_map {
             painter.image(map.texture.id(), plot, UNIT_UV, Color32::WHITE);
             if self.view.contours {
                 paint_contours(&painter, plot, &map.contours, palette.contour);
+            }
+        } else if let Some(job) = &self.landscape {
+            match &job.texture {
+                Some((_, texture)) => {
+                    painter.image(texture.id(), plot, UNIT_UV, Color32::WHITE);
+                }
+                None => {
+                    painter.rect_filled(plot, 0.0, palette.empty);
+                }
             }
         }
         frame_and_axes(&painter, plot, &problem, palette);
@@ -647,18 +783,50 @@ impl Session {
         animating
     }
 
+    /// The function panel's title and subtitle: the brush's instruction while
+    /// drawing, else the value range, or a learner's sampling progress.
+    fn function_titles(&self, problem: &Problem, drawing: Option<BrushKind>) -> (String, String) {
+        let subtitle = match drawing {
+            Some(BrushKind::Valley) => "click or drag to dig a valley".to_owned(),
+            Some(BrushKind::Hill) => "click or drag to raise a hill".to_owned(),
+            None => match (&self.function_map, &self.landscape) {
+                (Some(map), _) => format!(
+                    "darker is lower · {} to {}",
+                    compact(map.shaded.min_value),
+                    compact(map.shaded.max_value)
+                ),
+                (None, Some(job)) => format!(
+                    "computing the landscape… {} of {} training runs",
+                    job.sampling.done(),
+                    job.sampling.total()
+                ),
+                (None, None) => String::new(),
+            },
+        };
+        let title = if problem.is_learner() {
+            format!("{}: mean shortfall over training", problem.label())
+        } else {
+            format!("{}: f(x, y)", problem.label())
+        };
+        (title, subtitle)
+    }
+
     /// What the function tooltip says at `pointer`: the nearest trial within
     /// reach, else the function's value there.
     fn function_reading(&self, problem: &Problem, plot: Rect, pointer: Pos2) -> Vec<String> {
         if let Some(record) = nearest(self.controller.records(), problem, plot, pointer) {
             return trial_lines(problem, record);
         }
-        let Some([x, y]) = pointer_params(problem, plot, pointer) else {
+        let Some(point) = pointer_params(problem, plot, pointer) else {
             return Vec::new();
         };
         vec![
-            format!("x = {x:.3}, y = {y:.3}"),
-            format!("f(x, y) = {}", compact(problem.evaluate(&[x, y]))),
+            point_line(problem, point),
+            format!(
+                "{} = {}",
+                value_name(problem),
+                compact(problem.evaluate(&point))
+            ),
         ]
     }
 
@@ -682,13 +850,14 @@ impl Session {
                 format!(
                     "{whose} · {} trials · {}",
                     picture.belief.points(),
-                    map.reading()
+                    learner_text(&problem, map.reading())
                 )
             }
             None if ready => format!("appears after {} completed trials", belief::MIN_POINTS),
             None => "fitting…".to_owned(),
         };
-        titles(&painter, area, plot, map.title(), &subtitle, palette);
+        let title = learner_text(&problem, map.title());
+        titles(&painter, area, plot, &title, &subtitle, palette);
         let ramp = match map {
             ModelMap::Deviation => Ramp::Deviation,
             ModelMap::Improvement => Ramp::Improvement,
@@ -724,13 +893,17 @@ impl Session {
                 lines.push(format!("model: {} ± {}", compact(mean), compact(sd)));
                 return Some(lines);
             }
-            let [x, y] = pointer_params(&problem, plot, pointer)?;
-            let unit = heatmap::unit_point(&problem, &[x, y])?;
+            let point = pointer_params(&problem, plot, pointer)?;
+            let unit = heatmap::unit_point(&problem, &point)?;
             let (mean, sd) = picture.belief.predict(unit);
             Some(vec![
-                format!("x = {x:.3}, y = {y:.3}"),
+                point_line(&problem, point),
                 format!("model: {} ± {}", compact(mean), compact(sd)),
-                format!("f(x, y) = {}", compact(problem.evaluate(&[x, y]))),
+                format!(
+                    "{} = {}",
+                    value_name(&problem),
+                    compact(problem.evaluate(&point))
+                ),
             ])
         });
         if let Some(lines) = reading {
@@ -749,10 +922,16 @@ impl Session {
         // CARBS minimizes value and cost together, so its study has two
         // objectives and no single best-so-far line.
         let pareto = config.sampler.has_cost();
-        let reference = if problem.optimum_is_known() {
+        let reference = if problem.is_learner() {
+            "0, the lower bound"
+        } else if problem.optimum_is_known() {
             "the global minimum"
         } else {
             "the grid's lowest value"
+        };
+        let params = match problem.bounds() {
+            [bx, by] if problem.is_learner() => format!("{} and {} per trial", bx.label, by.label),
+            _ => "x and y per trial; dashed = the minimizers' coordinates".to_owned(),
         };
         let (title, subtitle) = match self.view.chart {
             ChartKind::Values if pareto => (
@@ -767,10 +946,7 @@ impl Session {
                 "Gap to the minimum".to_owned(),
                 format!("value − {reference}, log scale; line = best so far"),
             ),
-            ChartKind::Params => (
-                "Where each trial looked".to_owned(),
-                "x and y per trial; dashed = the minimizers' coordinates".to_owned(),
-            ),
+            ChartKind::Params => ("Where each trial looked".to_owned(), params),
         };
         painter.text(
             pos2(area.left() + 4.0, area.top() + 2.0),
@@ -828,6 +1004,100 @@ impl Session {
             }
         }
         Some(area)
+    }
+
+    /// The policy panel: the best completed trial's policy balancing the pole
+    /// from [`cartpole::eval_start`]`(0)`, replayed at [`POLICY_RATE`] and
+    /// looped after [`POLICY_HOLD`], or a placeholder before the first
+    /// completed trial. Under reduced motion it shows the last step only.
+    /// Returns whether the animation wants another frame.
+    fn show_policy(&mut self, ui: &egui::Ui, area: Rect, palette: Colors) -> bool {
+        let now = ui.input(|input| input.time);
+        let generation = self.controller.generation();
+        let best = self
+            .controller
+            .best()
+            .and_then(|best| best.policy.map(|weights| (best, weights)));
+        let key = best.map(|(best, _)| (generation, best.number, best.value.to_bits()));
+        if self.replay.as_ref().map(|replay| replay.key) != key {
+            self.replay = best.map(|(best, weights)| Replay {
+                key: (generation, best.number, best.value.to_bits()),
+                number: best.number,
+                params: best.params.clone(),
+                states: cartpole::replay(&weights),
+                started: now,
+            });
+        }
+        let painter = ui.painter_at(area);
+        let problem = &self.controller.config().problem;
+        let scene = Rect::from_min_max(
+            pos2(area.left() + 6.0, area.top() + TITLE_HEIGHT),
+            pos2(area.right() - 6.0, area.bottom() - 2.0),
+        );
+        let Some(replay) = &self.replay else {
+            panel_titles(
+                &painter,
+                area,
+                "Best policy",
+                "appears after the first completed trial",
+                palette,
+            );
+            paint_cartpole(&painter, scene, None, palette);
+            return false;
+        };
+        let params = problem
+            .bounds()
+            .iter()
+            .zip(&replay.params)
+            .map(|(bound, value)| format!("{} {value:.2}", bound.label))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        panel_titles(
+            &painter,
+            area,
+            &format!("Best policy · trial {}", replay.number),
+            &params,
+            palette,
+        );
+        let steps = replay.states.len().saturating_sub(1);
+        let (step, animating) = if self.reduced_motion || steps == 0 {
+            (steps, false)
+        } else {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "an episode has at most 500 steps"
+            )]
+            let cycle = steps as f64 / POLICY_RATE + POLICY_HOLD;
+            let elapsed = (now - replay.started).max(0.0) % cycle;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a non-negative step count below 500 plus the hold"
+            )]
+            let step = ((elapsed * POLICY_RATE).floor() as usize).min(steps);
+            (step, true)
+        };
+        paint_cartpole(&painter, scene, replay.states.get(step), palette);
+        let ending = if steps < cartpole::MAX_STEPS as usize {
+            "the pole falls"
+        } else {
+            "balanced to the limit"
+        };
+        painter.text(
+            pos2(area.right() - 4.0, area.top() + 2.0),
+            Align2::RIGHT_TOP,
+            format!("step {step} of {steps}"),
+            FontId::proportional(14.0),
+            palette.text,
+        );
+        painter.text(
+            pos2(area.right() - 4.0, area.top() + 19.0),
+            Align2::RIGHT_TOP,
+            ending,
+            FontId::proportional(11.0),
+            palette.weak,
+        );
+        animating
     }
 
     /// Collects a stroke over the heatmap: a click adds one term, a drag one
@@ -963,6 +1233,8 @@ const GAP: f32 = 12.0;
 /// The smallest chart beside the maps, and below them.
 const CHART_MIN_WIDTH: f32 = 300.0;
 const CHART_MIN_HEIGHT: f32 = 200.0;
+/// The policy panel's height: a strip across the canvas's bottom.
+pub const POLICY_HEIGHT: f32 = 200.0;
 
 /// The canvas theme's colors.
 #[derive(Debug, Clone, Copy)]
@@ -1012,20 +1284,33 @@ pub struct Panels {
     pub model: Option<Rect>,
     /// The chart's area.
     pub chart: Rect,
+    /// The policy animation's strip across the bottom, when it is shown.
+    pub policy: Option<Rect>,
 }
 
 /// Lays the panels out: the maps and the chart in one row when the canvas is
 /// wide enough for full-height maps (or nearly), else the maps above the
-/// chart, side by side when two fit at a readable size.
+/// chart, side by side when two fit at a readable size. The policy panel,
+/// when shown, is a strip [`POLICY_HEIGHT`] tall across the canvas's bottom,
+/// and the other panels share the rest as without it.
 #[must_use]
-pub fn layout(rect: Rect, model: bool) -> Panels {
+pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
+    let (rect, policy) = if policy {
+        let top = (rect.bottom() - POLICY_HEIGHT).max(rect.top());
+        (
+            Rect::from_min_max(rect.min, pos2(rect.right(), (top - GAP).max(rect.top()))),
+            Some(Rect::from_min_max(pos2(rect.left(), top), rect.max)),
+        )
+    } else {
+        (rect, None)
+    };
     let maps = if model { 2.0 } else { 1.0 };
     let extra_width = MAP_LEFT + MAP_RIGHT;
     let extra_height = TITLE_HEIGHT + MAP_BOTTOM;
     let full = rect.height() - extra_height + extra_width;
     let room = (rect.width() - CHART_MIN_WIDTH - GAP * maps) / maps;
     let width = full.min(room);
-    if width >= 0.75 * full && width >= 200.0 {
+    if width >= 0.75 * full && width >= 200.0 && rect.height() >= CHART_MIN_HEIGHT {
         let function = Rect::from_min_size(rect.min, vec2(width, rect.height()));
         let model = model.then(|| {
             Rect::from_min_size(
@@ -1038,6 +1323,7 @@ pub fn layout(rect: Rect, model: bool) -> Panels {
             function,
             model,
             chart: Rect::from_min_max(pos2(left, rect.top()), rect.max),
+            policy,
         };
     }
     let side_by_side = model && (rect.width() - GAP) / 2.0 >= 260.0;
@@ -1069,6 +1355,7 @@ pub fn layout(rect: Rect, model: bool) -> Panels {
         function,
         model,
         chart: Rect::from_min_max(pos2(rect.left(), top.min(rect.bottom())), rect.max),
+        policy,
     }
 }
 
@@ -1167,6 +1454,118 @@ fn upload(ctx: &egui::Context, name: &str, raster: &heatmap::Raster) -> TextureH
     ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
 }
 
+/// Builds a finished function heatmap: texture, range and contours.
+fn function_map(ctx: &egui::Context, problem: &Problem, shaded: Shaded) -> FunctionMap {
+    let range = shaded.field.range();
+    let raster = shaded.field.colorize(range.0, range.1, Ramp::Value);
+    let texture = upload(ctx, "function-map", &raster);
+    // A learner's cells are noisy training runs: its contours follow a
+    // lightly smoothed copy, its colors the raw cells.
+    let levels = heatmap::contour_levels(range.0, range.1);
+    let contours = if problem.is_learner() {
+        shaded.field.smoothed(LEARNER_SMOOTHING).contours(&levels)
+    } else {
+        shaded.field.contours(&levels)
+    };
+    FunctionMap {
+        problem: problem.clone(),
+        texture,
+        shaded,
+        range,
+        contours,
+    }
+}
+
+/// A non-map panel's title and subtitle at its top left, as the chart's.
+fn panel_titles(painter: &Painter, area: Rect, title: &str, subtitle: &str, palette: Colors) {
+    painter.text(
+        pos2(area.left() + 4.0, area.top() + 2.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(14.0),
+        palette.text,
+    );
+    painter.text(
+        pos2(area.left() + 4.0, area.top() + 19.0),
+        Align2::LEFT_TOP,
+        subtitle,
+        FontId::proportional(11.0),
+        palette.weak,
+    );
+}
+
+/// The cart on its rail and the pole on the cart, at `state` (or the rail
+/// alone), to scale: the rail's end posts are the ±2.4 m limits, with a tick
+/// every metre, and the drawing is as large as the scene allows.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "cart positions and angles within the episode's limits fit f32"
+)]
+fn paint_cartpole(
+    painter: &Painter,
+    scene: Rect,
+    state: Option<&cartpole::State>,
+    palette: Colors,
+) {
+    const CART_WIDTH: f32 = 0.5;
+    const CART_HEIGHT: f32 = 0.25;
+    const WHEEL: f32 = 0.07;
+    let limit = cartpole::X_LIMIT as f32;
+    let pole = 2.0 * cartpole::HALF_LENGTH as f32;
+    let ground = scene.bottom() - 14.0;
+    let room = (ground - scene.top() - 4.0).max(1.0);
+    let scale = ((scene.width() - 16.0) / (2.0 * limit))
+        .min(room / (pole + CART_HEIGHT + 2.0 * WHEEL))
+        .max(1.0);
+    let centre = scene.center().x;
+    let (left, right) = (centre - limit * scale, centre + limit * scale);
+    painter.rect_filled(
+        Rect::from_min_max(pos2(left, ground), pos2(right, ground + 3.0)),
+        1.5,
+        palette.grid,
+    );
+    for x in [left, right] {
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x - 1.5, ground - 14.0), pos2(x + 1.5, ground + 3.0)),
+            1.0,
+            palette.weak,
+        );
+    }
+    for metre in -2_i8..=2 {
+        let x = centre + f32::from(metre) * scale;
+        painter.line_segment(
+            [pos2(x, ground + 5.0), pos2(x, ground + 10.0)],
+            Stroke::new(1.0, palette.weak),
+        );
+    }
+    let Some(&[x, _, theta, _]) = state else {
+        return;
+    };
+    let cart_x = centre + x as f32 * scale;
+    let wheel = (WHEEL * scale).max(2.5);
+    let body = Rect::from_min_max(
+        pos2(
+            cart_x - 0.5 * CART_WIDTH * scale,
+            ground - 2.0 * wheel - CART_HEIGHT * scale,
+        ),
+        pos2(cart_x + 0.5 * CART_WIDTH * scale, ground - 2.0 * wheel),
+    );
+    painter.rect_filled(body, 4.0, palette.line);
+    for side in [-0.3, 0.3] {
+        let hub = pos2(cart_x + side * CART_WIDTH * scale, ground - wheel);
+        painter.circle_filled(hub, wheel, palette.text);
+        painter.circle_filled(hub, 0.4 * wheel, palette.empty);
+    }
+    let pivot = pos2(cart_x, body.top());
+    let theta = theta as f32;
+    let tip = pivot + vec2(theta.sin(), -theta.cos()) * pole * scale;
+    let thickness = (0.06 * scale).max(3.0);
+    painter.line_segment([pivot, tip], Stroke::new(thickness, BEST));
+    painter.circle_filled(tip, 0.5 * thickness, BEST);
+    painter.circle_filled(pivot, 0.9 * thickness, palette.text);
+    painter.circle_filled(pivot, 0.4 * thickness, palette.empty);
+}
+
 /// A panel's title and subtitle above its plot.
 fn titles(painter: &Painter, area: Rect, plot: Rect, title: &str, subtitle: &str, palette: Colors) {
     let left = plot.left().min(area.left() + MAP_LEFT);
@@ -1187,7 +1586,8 @@ fn titles(painter: &Painter, area: Rect, plot: Rect, title: &str, subtitle: &str
 }
 
 /// The plot's frame, tick labels at both ends and the centre of each axis,
-/// and the axis names.
+/// and the axis names. An axis with a label (`CartPole`'s) prints the label
+/// centred along it, the y label turned upright, in place of the centre tick.
 fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, palette: Colors) {
     painter.rect_stroke(
         plot,
@@ -1196,35 +1596,54 @@ fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, palette: Col
         egui::StrokeKind::Outside,
     );
     let small = FontId::proportional(11.0);
-    if let [bx, by] = problem.bounds() {
-        for (t, text, align) in [
-            (0.0, format!("{}", bx.low), Align2::LEFT_TOP),
-            (0.5, tick(bx.low, bx.high), Align2::CENTER_TOP),
-            (1.0, format!("{}", bx.high), Align2::RIGHT_TOP),
-        ] {
-            let x = plot.left() + plot.width() * t;
-            painter.text(
-                pos2(x, plot.bottom() + 4.0),
-                align,
-                text,
-                small.clone(),
-                palette.weak,
-            );
+    let [bx, by] = problem.bounds() else {
+        return;
+    };
+    let named_x = bx.label != bx.name;
+    let named_y = by.label != by.name;
+    for (t, text, align) in [
+        (0.0, format!("{}", bx.low), Align2::LEFT_TOP),
+        (0.5, tick(bx.low, bx.high), Align2::CENTER_TOP),
+        (1.0, format!("{}", bx.high), Align2::RIGHT_TOP),
+    ] {
+        if named_x && t > 0.0 && t < 1.0 {
+            continue;
         }
-        for (t, text, align) in [
-            (0.0, format!("{}", by.low), Align2::RIGHT_BOTTOM),
-            (0.5, tick(by.low, by.high), Align2::RIGHT_CENTER),
-            (1.0, format!("{}", by.high), Align2::RIGHT_TOP),
-        ] {
-            let y = plot.bottom() - plot.height() * t;
-            painter.text(
-                pos2(plot.left() - 4.0, y),
-                align,
-                text,
-                small.clone(),
-                palette.weak,
-            );
+        let x = plot.left() + plot.width() * t;
+        painter.text(
+            pos2(x, plot.bottom() + 4.0),
+            align,
+            text,
+            small.clone(),
+            palette.weak,
+        );
+    }
+    for (t, text, align) in [
+        (0.0, format!("{}", by.low), Align2::RIGHT_BOTTOM),
+        (0.5, tick(by.low, by.high), Align2::RIGHT_CENTER),
+        (1.0, format!("{}", by.high), Align2::RIGHT_TOP),
+    ] {
+        if named_y && t > 0.0 && t < 1.0 {
+            continue;
         }
+        let y = plot.bottom() - plot.height() * t;
+        painter.text(
+            pos2(plot.left() - 4.0, y),
+            align,
+            text,
+            small.clone(),
+            palette.weak,
+        );
+    }
+    if named_x {
+        painter.text(
+            pos2(plot.center().x, plot.bottom() + 4.0),
+            Align2::CENTER_TOP,
+            bx.label,
+            small.clone(),
+            palette.text,
+        );
+    } else {
         painter.text(
             pos2(plot.center().x + 14.0, plot.bottom() + 4.0),
             Align2::LEFT_TOP,
@@ -1232,6 +1651,17 @@ fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, palette: Col
             small.clone(),
             palette.text,
         );
+    }
+    if named_y {
+        // Turned a quarter counterclockwise about its top-left corner, the
+        // text reads upwards with its top edge at that corner's x.
+        let galley = painter.layout_no_wrap(by.label.to_owned(), small, palette.text);
+        let size = galley.size();
+        let corner = pos2(plot.left() - 6.0 - size.y, plot.center().y + 0.5 * size.x);
+        painter.add(
+            TextShape::new(corner, galley, palette.text).with_angle(-core::f32::consts::FRAC_PI_2),
+        );
+    } else {
         painter.text(
             pos2(plot.left() - 4.0, plot.center().y - 14.0),
             Align2::RIGHT_CENTER,
@@ -1368,7 +1798,7 @@ fn trial_lines(problem: &Problem, record: &TrialRecord) -> Vec<String> {
         .bounds()
         .iter()
         .zip(&record.params)
-        .map(|(bound, value)| format!("{} = {value:.4}", bound.name))
+        .map(|(bound, value)| format!("{} = {value:.4}", bound.label))
         .collect::<Vec<_>>()
         .join(", ");
     vec![
@@ -1376,6 +1806,35 @@ fn trial_lines(problem: &Problem, record: &TrialRecord) -> Vec<String> {
         at,
         format!("value = {:.4}", record.value),
     ]
+}
+
+/// A point's coordinates as the tooltip names them: `x` and `y`, or a
+/// learner's parameter labels.
+fn point_line(problem: &Problem, [x, y]: [f64; 2]) -> String {
+    match problem.bounds() {
+        [bx, by] => format!("{} = {x:.3}, {} = {y:.3}", bx.label, by.label),
+        _ => format!("x = {x:.3}, y = {y:.3}"),
+    }
+}
+
+/// A model map's text for `problem`: a learner's heatmap shows the mean
+/// shortfall over training, not an `f(x, y)`.
+fn learner_text(problem: &Problem, text: &str) -> String {
+    if problem.is_learner() {
+        text.replace("predicted f(x, y)", "predicted value")
+            .replace("f(x, y)", "the heatmap")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// What the tooltip calls the function's value at a point.
+const fn value_name(problem: &Problem) -> &'static str {
+    if problem.is_learner() {
+        "mean shortfall over training"
+    } else {
+        "f(x, y)"
+    }
 }
 
 fn tooltip(ui: &mut egui::Ui, lines: &[String]) {
@@ -1502,7 +1961,7 @@ mod tests {
             );
         }
         assert_eq!(fast.controller.status(), &Status::Done);
-        assert_eq!(fast.controller.records().len(), 64);
+        assert_eq!(fast.controller.records().len(), 100);
     }
 
     #[test]
@@ -1522,7 +1981,7 @@ mod tests {
         // Without a clock, time stands still and one call finishes the run.
         assert_eq!(s.advance(0.032), None);
         assert_eq!(s.controller.status(), &Status::Done);
-        assert_eq!(s.controller.records().len(), 64);
+        assert_eq!(s.controller.records().len(), 100);
     }
 
     #[test]
@@ -1541,24 +2000,39 @@ mod tests {
     fn layouts_fit_the_canvas() {
         // A desktop canvas: two full-height maps and the chart in one row.
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1232.0, 424.0));
-        let panels = layout(rect, true);
+        let panels = layout(rect, true, false);
         let model = panels.model.unwrap();
         assert!(panels.function.right() < model.left() && model.right() < panels.chart.left());
         assert!((panels.function.height() - 424.0).abs() < 1e-3);
         assert!(panels.chart.width() >= 300.0);
+        assert_eq!(panels.policy, None);
+        // CartPole's policy panel is a strip across the bottom; the page
+        // gives its canvas that much more height, so the other panels keep
+        // their size.
+        let below = super::POLICY_HEIGHT + super::GAP;
+        let taller = Rect::from_min_size(rect.min, rect.size() + vec2(0.0, below));
+        let learner = layout(taller, true, true);
+        let policy = learner.policy.unwrap();
+        assert_eq!(
+            (learner.function, learner.model, learner.chart),
+            (panels.function, panels.model, panels.chart)
+        );
+        assert!(learner.chart.bottom() < policy.top());
+        assert!((policy.height() - super::POLICY_HEIGHT).abs() < 1e-3);
+        assert!((policy.width() - taller.width()).abs() < 1e-3 && taller.contains_rect(policy));
         // Without the model, the chart takes the rest of the row.
-        let single = layout(rect, false);
+        let single = layout(rect, false, false);
         assert!(single.model.is_none() && single.chart.width() > 700.0);
         // A tablet: two maps side by side above the chart.
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 590.0));
-        let panels = layout(rect, true);
+        let panels = layout(rect, true, false);
         let model = panels.model.unwrap();
         assert!(panels.function.right() < model.left());
         assert!(model.bottom() < panels.chart.top() && panels.chart.height() >= 200.0);
         // Phones: everything stacked, nothing outside the canvas.
         for (width, height) in [(270.0, 720.0), (340.0, 860.0)] {
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
-            let panels = layout(rect, true);
+            let panels = layout(rect, true, false);
             let model = panels.model.unwrap();
             assert!(panels.function.bottom() < model.top(), "{width}");
             assert!(model.bottom() < panels.chart.top(), "{width}");
@@ -1567,6 +2041,15 @@ mod tests {
                 assert!(rect.contains_rect(panel), "{width}: {panel:?}");
             }
             assert!(super::map_plot(panels.function).is_some(), "{width}");
+            // The page gives CartPole's canvas room for the policy strip,
+            // so the maps keep their size.
+            let taller = Rect::from_min_size(rect.min, rect.size() + vec2(0.0, below));
+            let learner = layout(taller, true, true);
+            let policy = learner.policy.unwrap();
+            assert_eq!(learner.function, panels.function, "{width}");
+            assert!(learner.chart.bottom() < policy.top(), "{width}");
+            assert!(learner.chart.height() >= 200.0, "{width}: {learner:?}");
+            assert!(taller.contains_rect(policy), "{width}: {policy:?}");
         }
     }
 
@@ -1882,6 +2365,84 @@ mod tests {
         assert_eq!(compact(1234.6), "1235");
         assert_eq!(compact(2.0e-6), "2.00e-6");
         assert_eq!(compact(3.5e7), "3.50e7");
+    }
+
+    /// Renders `s` once with a clock that jumps a second per reading, so the
+    /// learner's heatmap gains one cell per frame. Returns whether the canvas
+    /// wants another frame.
+    fn render_timed(ctx: &Context, s: &mut Session, size: egui::Vec2, time: f64) -> bool {
+        let now = Cell::new(0.0);
+        let clock = || {
+            now.set(now.get() + 1.0);
+            now.get()
+        };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut busy = false;
+        let _ = ctx.run_ui(input, |ui| busy = s.show_timed(ui, &clock));
+        busy
+    }
+
+    /// The cart-pole heatmap fills a cell per expiring frame, its partial
+    /// picture shown meanwhile, and the policy panel replays the best
+    /// completed trial at 50 steps per second (a static frame under reduced
+    /// motion), in every layout.
+    #[test]
+    fn cartpole_samples_its_landscape_and_replays_the_best_policy() {
+        let config = RunConfig::demo(Problem::Cartpole, SamplerChoice::Tpe, SchedulerChoice::None);
+        let ctx = Context::default();
+        let mut s = session_of(config, Pace::Fast);
+        let size = vec2(1232.0, 424.0 + super::POLICY_HEIGHT + super::GAP);
+        assert!(
+            render_timed(&ctx, &mut s, size, 0.0),
+            "the landscape is pending"
+        );
+        // Another test of this process may have finished the landscape.
+        if super::LEARNER_LANDSCAPE.get().is_none() {
+            assert_eq!(s.landscape_progress(), Some((1, 49 * 49)));
+            assert!(render_timed(&ctx, &mut s, size, 0.0));
+            assert_eq!(s.landscape_progress(), Some((2, 49 * 49)));
+            assert!(s.function_map.is_none());
+        }
+        let painted = *s.painted();
+        assert!(painted.function.is_some() && painted.policy.is_some());
+        assert!(s.replay.is_none(), "no trial, no policy");
+
+        s.controller.start();
+        while s.controller.tick() {}
+        let best = s.controller.best().unwrap().clone();
+        let _ = render_timed(&ctx, &mut s, size, 10.0);
+        let replay = s.replay.as_ref().expect("a completed trial has a policy");
+        assert_eq!(replay.number, best.number);
+        assert_eq!(
+            replay.states,
+            crate::cartpole::replay(&best.policy.unwrap())
+        );
+        let steps = replay.states.len() - 1;
+        assert!(steps > 0);
+        // Half a second in (step 25), the replay still wants frames.
+        assert!(render_timed(&ctx, &mut s, size, 10.5));
+        let replay = s.replay.as_ref().unwrap();
+        assert!((replay.started - 10.0).abs() < 1e-9);
+
+        // Reduced motion: the last step, and no frame wanted for it.
+        s.reduced_motion = true;
+        let busy = render_timed(&ctx, &mut s, size, 11.0);
+        assert_eq!(busy, s.landscape_progress().is_some());
+
+        for size in [vec2(700.0, 802.0), vec2(270.0, 932.0), vec2(340.0, 1072.0)] {
+            let _ = render_timed(&ctx, &mut s, size, 12.0);
+            let painted = *s.painted();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+            let policy = painted.policy.expect("the policy panel fits");
+            let chart = painted.chart.expect("the chart fits");
+            assert!(screen.contains_rect(policy), "{size:?}: {policy:?}");
+            assert!(chart.bottom() < policy.top(), "{size:?}");
+            assert!(painted.function.is_some(), "{size:?}");
+        }
     }
 
     #[test]

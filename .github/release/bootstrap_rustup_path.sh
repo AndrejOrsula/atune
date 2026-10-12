@@ -11,7 +11,9 @@
 # CARGO_HOME and RUSTUP_HOME under RUNNER_TEMP, installed with
 # --no-modify-path so no shell profile changes, and published through
 # GITHUB_ENV and GITHUB_PATH. The shared install stays untouched. Outside a
-# runner (no RUNNER_TEMP) the unusable proxy is still an error.
+# runner (no RUNNER_TEMP) the unusable proxy is still an error. One runner kept
+# RUNNER_TEMP between jobs, and a later job found a toolchain without rustc
+# that rustup reported "unchanged", so the job-local homes start empty.
 
 set -euo pipefail
 
@@ -44,6 +46,7 @@ if [[ -e "${candidate}" || -L "${candidate}" ]]; then
     printf '::warning::rustup proxy exists but is not executable: %s; using a job-local rustup\n' "${candidate}"
     export CARGO_HOME="${RUNNER_TEMP}/atune-cargo-home"
     export RUSTUP_HOME="${RUNNER_TEMP}/atune-rustup-home"
+    rm -rf -- "${CARGO_HOME}" "${RUSTUP_HOME}"
     mkdir -p "${CARGO_HOME}" "${RUSTUP_HOME}"
     curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location \
         --silent --show-error --fail https://sh.rustup.rs |

@@ -1,9 +1,5 @@
 # Versioning and stability
 
-!!! warning "Nothing is published"
-    No version is on crates.io or PyPI; the manifests' `0.1.0` describes the
-    tree, not a release.
-
 ## What a version number means
 
 Every crate in the workspace carries the same version, and the internal
@@ -25,10 +21,7 @@ written as `atune = "0.1"` will not silently pick up `0.2`.
 
 ## What is stable today
 
-Almost nothing. Apart from the one declared facade subset in the next section,
-no API is frozen, and the pre-1.0 period exists precisely so that the seams can
-still move. What *is* already guaranteed is narrower and more useful than a
-stability promise:
+The guarantees are narrower than a general API stability promise:
 
 - **The four plugin seams are frozen in shape**, not in signature: a
   {{ api("atune::Storage") }}, {{ api("atune::Sampler") }},
@@ -46,6 +39,18 @@ stability promise:
   Optuna itself guarantees it. See [Optuna interop](../howto/optuna-interop.md).
 - **Determinism is asserted, within a version.** See the section below, which is
   the one stability question that bites people who record results.
+
+## The surfaces, and what each one commits to
+
+| Surface | What it is | Pre-1.0 expectation |
+|---|---|---|
+| `atune` (Rust facade) | The crate to depend on | The main API surface; outside the [pinned subset](#the-facade-subset-oniro-builds-on), anything may change with a minor bump |
+| `atune_core` | The model layer and the four seams | Depend on it directly only when implementing a seam |
+| `atune_derive` | `#[derive(Space)]` | Generated code names the facade, so the two travel together |
+| `atune_cli` (binary `atune`) | The command-line tool | Flags and subcommands may change; the [CLI reference](../reference/cli.md) is generated from the code, so it cannot describe a flag that no longer exists |
+| `atune` on PyPI | The Python package | Mirrors the facade's shape rather than its exact API |
+| Cargo features | Part of the public API | Adding one is additive; removing or renaming one is breaking. The [feature reference](../reference/features.md) is generated from the manifests |
+| The journal file | The on-disk study | Versioned, with the compatibility rule above |
 
 ## The facade subset Oniro builds on
 
@@ -112,31 +117,18 @@ seed range while earlier trials recorded wider distributions. The compatibility
 check accepts that bound drift, so such a study degrades — growth stops — rather
 than corrupting.
 
-## The surfaces, and what each one commits to
-
-| Surface | What it is | Pre-1.0 expectation |
-|---|---|---|
-| `atune` (Rust facade) | The crate to depend on | The main API surface; outside the [pinned subset](#the-facade-subset-oniro-builds-on), anything may change with a minor bump |
-| `atune_core` | The model layer and the four seams | Depend on it directly only when implementing a seam |
-| `atune_derive` | `#[derive(Space)]` | Generated code names the facade, so the two travel together |
-| `atune_cli` (binary `atune`) | The command-line tool | Flags and subcommands may change; the [CLI reference](../reference/cli.md) is generated from the code, so it cannot describe a flag that no longer exists |
-| `atune` on PyPI | The Python package | Mirrors the facade's shape rather than its exact API |
-| Cargo features | Part of the public API | Adding one is additive; removing or renaming one is breaking. The [feature reference](../reference/features.md) is generated from the manifests |
-| The journal file | The on-disk study | Versioned, with the compatibility rule above |
-
-Python wheel support:
-
-- **The wheels are `abi3-py310` for GIL-enabled CPython**, so one wheel per
-  platform serves every GIL-enabled CPython from 3.10 upward. Free-threaded
-  builds, including `cp314t`, are not shipped. Raising that floor is a breaking
-  change for whoever is below it.
-
 ## Rust version
 
 The workspace sets `rust-version = 1.92` and edition 2024. An older toolchain
 refuses the build outright rather than failing halfway through it. An MSRV
 increase is recorded in the [changelog](changelog.md) as a breaking change,
 because for a consumer pinned to an older toolchain it is one.
+
+## Python wheel support
+
+Wheels use `abi3-py310` for GIL-enabled CPython 3.10 and newer. Free-threaded
+CPython builds, including `cp314t`, are not shipped; raising the supported
+floor is a breaking change.
 
 ## The publish order, and why it is not one command
 

@@ -19,7 +19,11 @@
 //!   it is a *pick*, so it has no behaviour of its own to pin.
 //!
 //! Every kind is built with its default configuration; the point of the gate is
-//! to guard *those* defaults, so the harness deliberately exposes no knobs.
+//! to guard *those* defaults, so [`SamplerKind`] deliberately exposes no knobs.
+//! The opt-in settings (off by default in every sampler) live apart, in
+//! [`SamplerConfig`] and [`OptIn`]: only `atune-solver --opt-in` reads them, to
+//! put each on an external benchmark next to its Optuna counterpart, and the
+//! in-tree gate never does.
 //!
 //! # Why CARBS is not a kind
 //!
@@ -56,6 +60,7 @@
 //! Rules 4–7 land on [`Qmc`], [`Tpe`], [`GpEi`] or [`Cmaes`], each of which does
 //! have its own kind here.
 
+use atune::auto_sampler::{AutoSamplerSettings, DEFAULT_GP_COST_BUDGET, auto_sampler_with};
 use atune::sampler::{Cmaes, GpEi};
 use atune_core::sampler::{Qmc, Random, Sampler, Tpe};
 use atune_core::space::SpaceSchema;
@@ -224,10 +229,308 @@ impl SamplerKind {
     }
 }
 
+/// One opt-in sampler setting an external benchmark arm can switch on.
+///
+/// Every setting is **off by default** in the sampler itself, and
+/// [`SamplerKind::build_for`] never applies
+/// one; a [`SamplerConfig`] carries them explicitly so `atune-solver --opt-in`
+/// can put each next to its Optuna counterpart. Only the single-objective,
+/// sequential settings are here: kurobako studies are single-objective and the
+/// adapter does not advertise `CONCURRENT`, so TPE's HSSP split and GP-EI's
+/// pending, constrained and multi-objective acquisitions would be inert, and
+/// CMA-ES warm start has no source study to start from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OptIn {
+    /// [`Tpe::with_log_scoring`]: mixtures summed with `logsumexp`.
+    LogScoring,
+    /// [`Tpe::with_multivariate`]: one mixture of product kernels per group
+    /// (Optuna `TPESampler(multivariate=True)`).
+    Multivariate,
+    /// [`Tpe::with_discrete_kernels`]: grid-cell mass for integer and stepped
+    /// values, Aitchison–Aitken kernels for categoricals.
+    DiscreteKernels,
+    /// [`Qmc::with_scramble`], seeded by the study seed (Optuna
+    /// `QMCSampler(scramble=True, seed=seed)`).
+    Scramble,
+    /// [`Qmc::halton`]: the Halton sequence instead of Sobol (Optuna
+    /// `QMCSampler(qmc_type="halton")`).
+    Halton,
+    /// [`GpEi::with_ard`]: one Matérn-5/2 lengthscale per dimension, by MAP.
+    Ard,
+    /// [`GpEi::with_mixed_space`]: Hamming distance on categorical axes and
+    /// exhaustive refinement of small discrete axes.
+    MixedSpace,
+    /// [`Cmaes::with_active`]: negative recombination weights.
+    Active,
+    /// [`Cmaes::with_separable`]: sep-CMA-ES (Optuna `use_separable_cma=True`).
+    Separable,
+    /// [`Cmaes::with_margin`]: CMA-ES with Margin (Optuna `with_margin=True`).
+    Margin,
+    /// [`AutoSamplerSettings::with_gp_cost_budget`]: route `auto`'s GP-EI pick
+    /// to TPE once the per-ask cost estimate exceeds the budget
+    /// ([`DEFAULT_GP_COST_BUDGET`] unless an explicit value is given).
+    GpCostBudget,
+}
+
+impl OptIn {
+    /// Every setting, grouped by the sampler kind it applies to.
+    pub const ALL: [Self; 11] = [
+        Self::LogScoring,
+        Self::Multivariate,
+        Self::DiscreteKernels,
+        Self::Scramble,
+        Self::Halton,
+        Self::Ard,
+        Self::MixedSpace,
+        Self::Active,
+        Self::Separable,
+        Self::Margin,
+        Self::GpCostBudget,
+    ];
+
+    /// The flag label (`log-scoring`, `multivariate`, …), named after the
+    /// sampler's builder method.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LogScoring => "log-scoring",
+            Self::Multivariate => "multivariate",
+            Self::DiscreteKernels => "discrete-kernels",
+            Self::Scramble => "scramble",
+            Self::Halton => "halton",
+            Self::Ard => "ard",
+            Self::MixedSpace => "mixed-space",
+            Self::Active => "active",
+            Self::Separable => "separable",
+            Self::Margin => "margin",
+            Self::GpCostBudget => "gp-cost-budget",
+        }
+    }
+
+    /// The sampler kind this setting belongs to.
+    #[must_use]
+    pub const fn kind(self) -> SamplerKind {
+        match self {
+            Self::LogScoring | Self::Multivariate | Self::DiscreteKernels => SamplerKind::Tpe,
+            Self::Scramble | Self::Halton => SamplerKind::Sobol,
+            Self::Ard | Self::MixedSpace => SamplerKind::Gp,
+            Self::Active | Self::Separable | Self::Margin => SamplerKind::Cmaes,
+            Self::GpCostBudget => SamplerKind::Auto,
+        }
+    }
+
+    /// Parses a flag label.
+    ///
+    /// # Errors
+    ///
+    /// A message listing every accepted label.
+    pub fn parse(label: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|opt| opt.label() == label)
+            .ok_or_else(|| {
+                let known: Vec<&str> = Self::ALL.iter().map(|opt| opt.label()).collect();
+                format!("unknown opt-in `{label}` (want {})", known.join("|"))
+            })
+    }
+}
+
+/// A sampler kind plus the opt-in settings it runs with.
+///
+/// [`SamplerConfig::new`] carries none, and then
+/// [`build_for`](SamplerConfig::build_for) is exactly
+/// [`SamplerKind::build_for`], so a recipe without opt-ins keeps its seeded
+/// output bit for bit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplerConfig {
+    /// The sampler kind.
+    kind: SamplerKind,
+    /// The opt-in settings, each of which applies to `kind`.
+    opt_ins: std::collections::BTreeSet<OptIn>,
+    /// An explicit routing budget for [`OptIn::GpCostBudget`], or `None` for
+    /// [`DEFAULT_GP_COST_BUDGET`].
+    gp_cost_budget: Option<u64>,
+}
+
+impl SamplerConfig {
+    /// `kind` with every opt-in setting off.
+    #[must_use]
+    pub const fn new(kind: SamplerKind) -> Self {
+        Self {
+            kind,
+            opt_ins: std::collections::BTreeSet::new(),
+            gp_cost_budget: None,
+        }
+    }
+
+    /// Switches `opt_in` on. Repeating a setting is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// When `opt_in` belongs to another sampler kind, or the combination is one
+    /// the sampler refuses (CMA-ES `separable` with `margin`, as in Optuna).
+    pub fn with_opt_in(mut self, opt_in: OptIn) -> Result<Self, String> {
+        if opt_in.kind() != self.kind {
+            return Err(format!(
+                "opt-in `{}` applies to --sampler {}, not --sampler {}",
+                opt_in.label(),
+                opt_in.kind().label(),
+                self.kind.label()
+            ));
+        }
+        self.opt_ins.insert(opt_in);
+        if self.kind == SamplerKind::Cmaes {
+            self.cmaes()?;
+        }
+        Ok(self)
+    }
+
+    /// Switches [`OptIn::GpCostBudget`] on with an explicit per-ask budget in
+    /// [`atune::auto_sampler::gp_ask_cost`] units.
+    ///
+    /// # Errors
+    ///
+    /// When the kind is not [`SamplerKind::Auto`].
+    pub fn with_gp_cost_budget(self, budget: u64) -> Result<Self, String> {
+        let mut config = self.with_opt_in(OptIn::GpCostBudget)?;
+        config.gp_cost_budget = Some(budget);
+        Ok(config)
+    }
+
+    /// The sampler kind.
+    #[must_use]
+    pub const fn kind(&self) -> SamplerKind {
+        self.kind
+    }
+
+    /// The opt-in settings, in [`OptIn::ALL`] order.
+    pub fn opt_ins(&self) -> impl Iterator<Item = OptIn> + '_ {
+        self.opt_ins.iter().copied()
+    }
+
+    /// Whether `opt_in` is on.
+    #[must_use]
+    pub fn has(&self, opt_in: OptIn) -> bool {
+        self.opt_ins.contains(&opt_in)
+    }
+
+    /// The opt-in labels joined by `,`, or `None` when there are none; with an
+    /// explicit routing budget, `gp-cost-budget=<n>`.
+    #[must_use]
+    pub fn opt_in_label(&self) -> Option<String> {
+        if self.opt_ins.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = self
+            .opt_ins()
+            .map(|opt| match (opt, self.gp_cost_budget) {
+                (OptIn::GpCostBudget, Some(budget)) => format!("{}={budget}", opt.label()),
+                _ => opt.label().to_owned(),
+            })
+            .collect();
+        Some(labels.join(","))
+    }
+
+    /// The configured TPE (meaningful for [`SamplerKind::Tpe`]).
+    #[must_use]
+    pub fn tpe(&self) -> Tpe {
+        Tpe::new()
+            .with_log_scoring(self.has(OptIn::LogScoring))
+            .with_multivariate(self.has(OptIn::Multivariate))
+            .with_discrete_kernels(self.has(OptIn::DiscreteKernels))
+    }
+
+    /// The configured QMC sampler for a study seeded `seed` (meaningful for
+    /// [`SamplerKind::Sobol`]); `seed` is read only by `scramble`.
+    #[must_use]
+    pub fn qmc(&self, seed: u64) -> Qmc {
+        let qmc = if self.has(OptIn::Halton) {
+            Qmc::halton()
+        } else {
+            Qmc::new()
+        };
+        if self.has(OptIn::Scramble) {
+            qmc.with_scramble(seed)
+        } else {
+            qmc
+        }
+    }
+
+    /// The configured GP-EI (meaningful for [`SamplerKind::Gp`]).
+    #[must_use]
+    pub fn gp(&self) -> GpEi {
+        GpEi::new()
+            .with_ard(self.has(OptIn::Ard))
+            .with_mixed_space(self.has(OptIn::MixedSpace))
+    }
+
+    /// A fresh configured CMA-ES (meaningful for [`SamplerKind::Cmaes`]).
+    ///
+    /// # Errors
+    ///
+    /// The sampler's refusal of `separable` with `margin`.
+    pub fn cmaes(&self) -> Result<Cmaes, String> {
+        Cmaes::new()
+            .with_active(self.has(OptIn::Active))
+            .with_separable(self.has(OptIn::Separable))
+            .and_then(|cmaes| cmaes.with_margin(self.has(OptIn::Margin)))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The configured `auto` settings (meaningful for [`SamplerKind::Auto`]).
+    #[must_use]
+    pub fn auto_settings(&self) -> AutoSamplerSettings {
+        if self.has(OptIn::GpCostBudget) {
+            AutoSamplerSettings::new()
+                .with_gp_cost_budget(self.gp_cost_budget.unwrap_or(DEFAULT_GP_COST_BUDGET))
+        } else {
+            AutoSamplerSettings::new()
+        }
+    }
+
+    /// Builds a fresh sampler for a study of this shape seeded `seed`.
+    ///
+    /// Without opt-ins this is [`SamplerKind::build_for`] itself, so the
+    /// default path cannot drift. `seed` is read only by `scramble`.
+    ///
+    /// # Errors
+    ///
+    /// The CMA-ES refusal [`cmaes`](Self::cmaes) reports, which
+    /// [`with_opt_in`](Self::with_opt_in) already rejects up front.
+    pub fn build_for(
+        &self,
+        space: &SpaceSchema,
+        budget: &Budget,
+        directions: &[Direction],
+        seed: u64,
+    ) -> Result<Arc<dyn Sampler>, String> {
+        if self.opt_ins.is_empty() {
+            return Ok(self.kind.build_for(space, budget, directions));
+        }
+        Ok(match self.kind {
+            SamplerKind::Random => Arc::new(Random::new()),
+            SamplerKind::Sobol => Arc::new(self.qmc(seed)),
+            SamplerKind::Tpe => Arc::new(self.tpe()),
+            SamplerKind::Gp => Arc::new(self.gp()),
+            SamplerKind::Cmaes => Arc::new(self.cmaes()?),
+            // As in `SamplerKind::build_for`: the bench harness carries no
+            // growth policy, so the fallible arm is unreachable.
+            SamplerKind::Auto => auto_sampler_with(
+                space,
+                budget,
+                directions,
+                &atune::space::SpacePolicy::new(),
+                &self.auto_settings(),
+            )
+            .unwrap_or_else(|_| Arc::new(Tpe::new())),
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
-    use super::{SINGLE_OBJECTIVE, SamplerKind};
+    use super::{OptIn, SINGLE_OBJECTIVE, SamplerConfig, SamplerKind};
     use crate::problem::Problem;
     use atune_core::space::SpaceSchema;
     use atune_core::study::Budget;
@@ -296,6 +599,52 @@ mod tests {
             VARIANTS,
             "ALL_KINDS does not list every variant of the enum"
         );
+    }
+
+    /// Opt-in labels round-trip, are unique, and each names a kind whose
+    /// configuration accepts it and builds.
+    #[test]
+    fn opt_in_labels_round_trip_and_build_for_their_kind() {
+        let problem = Problem::shifted_sphere(2);
+        let space = problem.schema().unwrap();
+        for (index, opt_in) in OptIn::ALL.into_iter().enumerate() {
+            assert_eq!(OptIn::parse(opt_in.label()).unwrap(), opt_in);
+            assert!(
+                !OptIn::ALL[..index]
+                    .iter()
+                    .any(|seen| seen.label() == opt_in.label()),
+                "duplicate label {}",
+                opt_in.label()
+            );
+            let config = SamplerConfig::new(opt_in.kind())
+                .with_opt_in(opt_in)
+                .unwrap();
+            let sampler = config
+                .build_for(&space, &Budget::trials(16), SINGLE_OBJECTIVE, 5)
+                .unwrap();
+            assert_eq!(suggested_points(&*sampler, &problem, 5, 16).len(), 16);
+        }
+        assert!(OptIn::parse("nope").unwrap_err().contains("log-scoring|"));
+    }
+
+    /// A configuration without opt-ins draws exactly what the bare kind draws,
+    /// for every kind: the default solver path is the historical one.
+    #[test]
+    fn an_empty_config_draws_the_kind_default() {
+        let problem = Problem::shifted_sphere(2);
+        let space = problem.schema().unwrap();
+        let budget = Budget::trials(24);
+        for kind in SamplerKind::ALL_KINDS {
+            let configured = SamplerConfig::new(kind)
+                .build_for(&space, &budget, SINGLE_OBJECTIVE, 11)
+                .unwrap();
+            let bare = kind.build_for(&space, &budget, SINGLE_OBJECTIVE);
+            assert_eq!(
+                suggested_points(&*configured, &problem, 11, 24),
+                suggested_points(&*bare, &problem, 11, 24),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

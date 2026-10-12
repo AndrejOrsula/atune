@@ -1,21 +1,26 @@
-//! The objective functions the demo optimizes.
+//! The objectives the demo optimizes.
 //!
 //! Each problem declares its box-bounded parameters, so model-based samplers
-//! (CMA-ES, GP-EI) see the whole search space up front. The built-in
+//! (CMA-ES, GP-EI) see the whole search space up front. The test
 //! functions evaluate in closed form, so a test can recompute every reported
-//! value independently; the custom function is a user formula.
+//! value independently; the custom function is a user formula; and
+//! Cart-pole is a real training run of [`crate::cartpole`].
 
 use core::f64::consts::{E, PI};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::cartpole;
 use crate::landscape::{self, Landscape};
 
 /// One box-bounded continuous parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bound {
-    /// The parameter name the study records.
+    /// The parameter name the study records, the trial table's column and
+    /// the share link's reading of it: `x` or `y`.
     pub name: &'static str,
+    /// What the parameter is, as the page labels axes and readings.
+    pub label: &'static str,
     /// Inclusive lower bound.
     pub low: f64,
     /// Inclusive upper bound.
@@ -25,6 +30,12 @@ pub struct Bound {
 /// A minimization problem.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Problem {
+    /// CartPole-v1 balanced by a linear policy that Augmented Random Search
+    /// trains: `x = log10` step size and `y = log10` exploration noise
+    /// on `[-2.5, 0]²`, and the value is the run's mean shortfall from 500
+    /// steps over its [`crate::training::STEPS`] epochs (the area above its
+    /// learning curve). 0 is a lower bound; no location of it is claimed.
+    Cartpole,
     /// The 2-D Rastrigin function on `[-5.12, 5.12]²`; global minimum 0 at
     /// the origin, surrounded by a regular grid of local minima.
     Rastrigin,
@@ -48,11 +59,13 @@ const fn square(low: f64, high: f64) -> [Bound; 2] {
     [
         Bound {
             name: "x",
+            label: "x",
             low,
             high,
         },
         Bound {
             name: "y",
+            label: "y",
             low,
             high,
         },
@@ -66,20 +79,39 @@ const CUSTOM: [Bound; 2] = square(landscape::LOW, landscape::HIGH);
 const ROSENBROCK: [Bound; 2] = [
     Bound {
         name: "x",
+        label: "x",
         low: -2.0,
         high: 2.0,
     },
     Bound {
         name: "y",
+        label: "y",
         low: -1.0,
         high: 3.0,
     },
 ];
 const QUADRATIC: [Bound; 1] = [Bound {
     name: "x",
+    label: "x",
     low: -5.0,
     high: 5.0,
 }];
+/// Cart-pole's box: `x` and `y` keep the table and link semantics, and
+/// the labels say what they are.
+const CARTPOLE: [Bound; 2] = [
+    Bound {
+        name: "x",
+        label: "log10 step size",
+        low: -2.5,
+        high: 0.0,
+    },
+    Bound {
+        name: "y",
+        label: "log10 noise",
+        low: -2.5,
+        high: 0.0,
+    },
+];
 
 /// Himmelblau's four global minima (value 0), to six decimals.
 const HIMMELBLAU_MINIMA: [[f64; 2]; 4] = [
@@ -90,13 +122,27 @@ const HIMMELBLAU_MINIMA: [[f64; 2]; 4] = [
 ];
 
 impl Problem {
-    /// The functions the browser offers, in display order.
+    /// The test functions the browser offers, in display order, after
+    /// Cart-pole.
     pub const SHOWN: [Self; 4] = [
         Self::Rastrigin,
         Self::Ackley,
         Self::Rosenbrock,
         Self::Himmelblau,
     ];
+
+    /// Every built-in problem the browser offers, in display order: cart-pole
+    /// (the default), then the test functions.
+    pub const BUILT_IN: [Self; 5] = [
+        Self::Cartpole,
+        Self::Rastrigin,
+        Self::Ackley,
+        Self::Rosenbrock,
+        Self::Himmelblau,
+    ];
+
+    /// The slug of [`Self::Cartpole`].
+    pub const CARTPOLE_SLUG: &'static str = "cartpole";
 
     /// The slug of [`Self::Custom`].
     pub const CUSTOM_SLUG: &'static str = "custom";
@@ -111,6 +157,7 @@ impl Problem {
     #[must_use]
     pub const fn slug(&self) -> &'static str {
         match self {
+            Self::Cartpole => Self::CARTPOLE_SLUG,
             Self::Rastrigin => "rastrigin",
             Self::Ackley => "ackley",
             Self::Rosenbrock => "rosenbrock",
@@ -129,10 +176,17 @@ impl Problem {
         }
     }
 
-    /// Parses a [`Self::slug`] of a [shown](Self::SHOWN) built-in problem.
+    /// Whether a trial trains a policy ([`Self::Cartpole`]) rather than
+    /// evaluating a formula.
+    #[must_use]
+    pub const fn is_learner(&self) -> bool {
+        matches!(self, Self::Cartpole)
+    }
+
+    /// Parses a [`Self::slug`] of a [built-in](Self::BUILT_IN) problem.
     #[must_use]
     pub fn from_slug(slug: &str) -> Option<Self> {
-        Self::SHOWN
+        Self::BUILT_IN
             .into_iter()
             .find(|problem| problem.slug() == slug)
     }
@@ -141,6 +195,7 @@ impl Problem {
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
+            Self::Cartpole => "CartPole",
             Self::Rastrigin => "Rastrigin",
             Self::Ackley => "Ackley",
             Self::Rosenbrock => "Rosenbrock",
@@ -154,6 +209,7 @@ impl Problem {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
+            Self::Cartpole => "cartpole-ars",
             Self::Rastrigin => "rastrigin-2d",
             Self::Ackley => "ackley-2d",
             Self::Rosenbrock => "rosenbrock-2d",
@@ -163,10 +219,14 @@ impl Problem {
         }
     }
 
-    /// The closed form, as the page prints it.
+    /// The closed form, as the page prints it; for cart-pole, what a value
+    /// is.
     #[must_use]
     pub fn formula(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
+            Self::Cartpole => {
+                "value = mean over epochs 1…9 of (500 − mean evaluation episode length after that epoch)"
+            }
             Self::Rastrigin => "f(x, y) = 20 + x² + y² − 10 cos(2πx) − 10 cos(2πy)",
             Self::Ackley => {
                 "f(x, y) = −20 exp(−0.2 √(0.5 (x² + y²))) − exp(0.5 (cos 2πx + cos 2πy)) + e + 20"
@@ -181,8 +241,8 @@ impl Problem {
     }
 
     /// The closed form in the custom formula language, so a built-in function
-    /// can seed a custom one; `None` for the custom function itself and the
-    /// one-dimensional fixture.
+    /// can seed a custom one; `None` for cart-pole, the custom function itself
+    /// and the one-dimensional fixture.
     #[must_use]
     pub const fn expression(&self) -> Option<&'static str> {
         Some(match self {
@@ -192,14 +252,18 @@ impl Problem {
             }
             Self::Rosenbrock => "(1 - x)^2 + 100*(y - x^2)^2",
             Self::Himmelblau => "(x^2 + y - 11)^2 + (x + y^2 - 7)^2",
-            Self::ShiftedQuadratic | Self::Custom(_) => return None,
+            Self::Cartpole | Self::ShiftedQuadratic | Self::Custom(_) => return None,
         })
     }
 
-    /// One factual sentence on the function's shape and minima.
+    /// One factual sentence on the function's shape and minima; for
+    /// Cart-pole, on what a trial trains and what its value is.
     #[must_use]
     pub fn description(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
+            Self::Cartpole => {
+                "CartPole-v1: every trial trains a linear policy with Augmented Random Search in your browser, at a step size α and an exploration noise ν with log10 α and log10 ν in [−2.5, 0]. After each epoch, 3 fixed evaluation episodes measure the policy's shortfall from 500 steps; the trial's value is the mean shortfall over its epochs, the area above its learning curve, so learning fast scores lower than learning late. 0 is a lower bound: the policy would have to balance the pole for all 500 steps from the first epoch on. The page claims no location for it."
+            }
             Self::Rastrigin => {
                 "Rastrigin on [−5.12, 5.12]²: the global minimum is 0 at the origin, surrounded by a regular grid of local minima."
             }
@@ -230,6 +294,7 @@ impl Problem {
     #[must_use]
     pub const fn bounds(&self) -> &'static [Bound] {
         match self {
+            Self::Cartpole => &CARTPOLE,
             Self::Rastrigin => &RASTRIGIN,
             Self::Ackley => &ACKLEY,
             Self::Rosenbrock => &ROSENBROCK,
@@ -239,8 +304,10 @@ impl Problem {
         }
     }
 
-    /// Whether [`Self::optimum`] and [`Self::minimizers`] are the exact global
-    /// minimum, rather than the custom function's lowest scanned point.
+    /// Whether [`Self::optimum`] is the exact global minimum value, rather
+    /// than the custom function's lowest scanned value. For cart-pole the
+    /// value 0 is exact but [`Self::minimizers`] is empty: no location is
+    /// claimed.
     #[must_use]
     pub const fn optimum_is_known(&self) -> bool {
         !matches!(self, Self::Custom(_))
@@ -256,27 +323,32 @@ impl Problem {
         }
     }
 
-    /// Every global minimizer of a two-parameter problem, or the custom
-    /// function's lowest scanned point; empty for the one-dimensional fixture.
+    /// Every global minimizer of a two-parameter test function, or the custom
+    /// function's lowest scanned point; empty for cart-pole, whose best value
+    /// is reached in a region of training runs the page does not claim, and
+    /// for the one-dimensional fixture.
     #[must_use]
     pub fn minimizers(&self) -> &[[f64; 2]] {
         match self {
             Self::Rastrigin | Self::Ackley => &[[0.0, 0.0]],
             Self::Rosenbrock => &[[1.0, 1.0]],
             Self::Himmelblau => &HIMMELBLAU_MINIMA,
-            Self::ShiftedQuadratic => &[],
+            Self::Cartpole | Self::ShiftedQuadratic => &[],
             Self::Custom(landscape) => landscape.lowest(),
         }
     }
 
     /// An upper bound of the function over its box: the loss a simulated
     /// training run starts from (`training`), so every curve descends. For a
-    /// built-in function it is analytic; for the custom function it is a
-    /// margin above the highest scanned value, and the controller still starts
-    /// a trial no lower than its own value.
+    /// built-in function it is analytic (cart-pole's value is at most 500);
+    /// for the custom function it is a margin above the highest scanned
+    /// value, and the controller still starts a trial no lower than its own
+    /// value.
     #[must_use]
     pub fn ceiling(&self) -> f64 {
         match self {
+            // An episode lasts at least one step.
+            Self::Cartpole => f64::from(cartpole::MAX_STEPS),
             // Per axis, x² ≤ 5.12² and 10 − 10 cos(2πx) ≤ 20.
             Self::Rastrigin => 2.0 * (5.12 * 5.12 + 20.0),
             // Both exponential terms are subtracted and positive.
@@ -292,9 +364,10 @@ impl Problem {
 
     /// Compresses a value for the heatmap's color ramp. Rosenbrock and
     /// Himmelblau span three orders of magnitude, so they take a logarithm; the
-    /// others a square root (of the height above the lowest scanned value, for
-    /// the custom function), which keeps the shallow basins near the optimum
-    /// distinguishable from the high ridges at the box edges.
+    /// others (cart-pole included) a square root (of the height above the
+    /// lowest scanned value, for the custom function), which keeps the shallow
+    /// basins near the optimum distinguishable from the high ridges at the box
+    /// edges.
     #[must_use]
     pub fn shade(&self, value: f64) -> f64 {
         match self {
@@ -305,17 +378,21 @@ impl Problem {
     }
 
     /// Evaluates the objective at `params` (one value per [`Self::bounds`]
-    /// entry, in order).
+    /// entry, in order). For cart-pole this is a whole fixed-seed training run
+    /// ([`cartpole::objective`]), a millisecond or so.
     #[must_use]
     pub fn evaluate(&self, params: &[f64]) -> f64 {
         match (self, params) {
+            (Self::Cartpole, [x, y]) => cartpole::objective(*x, *y),
+            // `libm`'s `cos` and `exp`, not the platform's, so the browser
+            // evaluates every point bit for bit as the host does.
             (Self::Rastrigin, _) => params
                 .iter()
-                .map(|v| 10.0 + v * v - 10.0 * (2.0 * PI * v).cos())
+                .map(|v| 10.0 + v * v - 10.0 * libm::cos(2.0 * PI * v))
                 .sum(),
             (Self::Ackley, [x, y]) => {
-                -20.0 * (-0.2 * (0.5 * (x * x + y * y)).sqrt()).exp()
-                    - (0.5 * ((2.0 * PI * x).cos() + (2.0 * PI * y).cos())).exp()
+                -20.0 * libm::exp(-0.2 * (0.5 * (x * x + y * y)).sqrt())
+                    - libm::exp(0.5 * (libm::cos(2.0 * PI * x) + libm::cos(2.0 * PI * y)))
                     + E
                     + 20.0
             }
@@ -398,9 +475,11 @@ mod tests {
 
     #[test]
     fn slugs_round_trip_and_the_fixture_is_not_offered() {
-        for problem in Problem::SHOWN {
+        for problem in Problem::BUILT_IN {
             assert_eq!(Problem::from_slug(problem.slug()), Some(problem));
         }
+        assert_eq!(Problem::BUILT_IN[0], Problem::Cartpole);
+        assert_eq!(Problem::BUILT_IN[1..], Problem::SHOWN);
         assert_eq!(Problem::from_slug("quadratic"), None);
         assert_eq!(Problem::ShiftedQuadratic.minimizers().len(), 0);
     }
@@ -460,6 +539,31 @@ mod tests {
         assert!(problem.ceiling() > 4.9);
         assert!(problem.shade(problem.optimum()).abs() < 1e-12);
         assert!(problem.evaluate(&[0.0]).is_nan());
+    }
+
+    #[test]
+    fn cartpole_labels_its_axes_and_claims_no_minimizer() {
+        let problem = Problem::Cartpole;
+        assert_eq!(Problem::from_slug("cartpole"), Some(Problem::Cartpole));
+        assert!(problem.is_learner() && !Problem::Rastrigin.is_learner());
+        let [bx, by] = problem.bounds() else {
+            panic!("two-dimensional");
+        };
+        assert_eq!((bx.name, by.name), ("x", "y"), "Keeps x and y");
+        assert_eq!((bx.label, by.label), ("log10 step size", "log10 noise"));
+        assert_eq!((bx.low, bx.high, by.low, by.high), (-2.5, 0.0, -2.5, 0.0));
+        assert!(problem.optimum_is_known());
+        assert_eq!(problem.optimum().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(problem.minimizers(), &[] as &[[f64; 2]]);
+        assert_eq!(problem.expression(), None);
+        assert!((problem.ceiling() - 500.0).abs() < 1e-12);
+        assert_eq!(
+            problem.evaluate(&[-1.5, -1.5]).to_bits(),
+            crate::cartpole::objective(-1.5, -1.5).to_bits()
+        );
+        assert!(problem.evaluate(&[0.0]).is_nan());
+        let description = problem.description();
+        assert!(description.contains("claims no location"), "{description}");
     }
 
     #[test]

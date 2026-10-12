@@ -210,7 +210,7 @@
 //!   only a rate metric like kurobako's `AUC` sees the tail at all.
 
 use crate::harness::{record, suggest};
-use crate::sampler::SamplerKind;
+use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
 use atune_core::sampler::Random;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Budget, Direction, StudyView};
@@ -242,6 +242,111 @@ const DIRECTIONS: &[Direction] = &[Direction::Minimize];
 /// middling benchmark budget: comfortably past the 8-trial floor below which
 /// `auto` prefers a space-filling design.
 pub const DEFAULT_BUDGET_TRIALS: u64 = 100;
+
+// --------------------------------------------------------------- command line
+
+/// The `atune-solver` usage line, also printed for `--help`.
+///
+/// Lists every label [`SamplerKind::parse`] accepts, `qmc` included: a flag the
+/// parser takes but the help hides is a flag nobody can discover.
+pub const USAGE: &str = "usage: atune-solver \
+    [--sampler random|sobol|qmc|tpe|gp|cmaes|auto] [--budget <trials>] \
+    [--opt-in <setting>]... [--gp-cost-budget <units>]\n\
+    opt-in settings (each off by default; one per flag, repeatable):\n  \
+    tpe: log-scoring, multivariate, discrete-kernels\n  \
+    sobol: scramble, halton\n  \
+    gp: ard, mixed-space\n  \
+    cmaes: active, separable, margin (separable excludes margin)\n  \
+    auto: gp-cost-budget (DEFAULT_GP_COST_BUDGET unless --gp-cost-budget is given)";
+
+/// Everything the `atune-solver` command line can say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolverArgs {
+    /// The sampler every session runs, with its opt-in settings.
+    pub config: SamplerConfig,
+    /// The declared trial budget, read only by `--sampler auto`.
+    pub budget: u64,
+}
+
+impl SolverArgs {
+    /// Parses the flags (without the program name), defaulting to TPE, no
+    /// opt-ins and [`DEFAULT_BUDGET_TRIALS`].
+    ///
+    /// Hand-rolled rather than `clap`: a handful of flags do not justify a
+    /// dependency on the benchmark path, and the error strings are the whole
+    /// user interface. Opt-ins are checked against the sampler after every
+    /// flag is read, so flag order does not matter.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the bad flag or value, or [`USAGE`] for `--help`.
+    pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+        let mut args = args.into_iter();
+        let mut kind = SamplerKind::Tpe;
+        let mut budget = DEFAULT_BUDGET_TRIALS;
+        let mut opt_ins = Vec::new();
+        let mut gp_cost_budget = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--sampler" | "-s" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "--sampler needs a value".to_owned())?;
+                    kind = SamplerKind::parse(&value).map_err(|bad| {
+                        format!("unknown sampler `{bad}` (want random|sobol|qmc|tpe|gp|cmaes|auto)")
+                    })?;
+                }
+                "--budget" | "-b" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "--budget needs a value".to_owned())?;
+                    let trials: u64 = value
+                        .parse()
+                        .map_err(|_| format!("invalid budget `{value}` (want a trial count)"))?;
+                    // A zero budget describes a study that runs no trials,
+                    // which no recipe means; rejecting it keeps `auto`'s rule
+                    // ladder from being handed a shape that cannot occur.
+                    if trials == 0 {
+                        return Err("--budget must be at least 1".to_owned());
+                    }
+                    budget = trials;
+                }
+                "--opt-in" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "--opt-in needs a value".to_owned())?;
+                    opt_ins.push(OptIn::parse(&value)?);
+                }
+                "--gp-cost-budget" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "--gp-cost-budget needs a value".to_owned())?;
+                    gp_cost_budget = Some(value.parse::<u64>().map_err(|_| {
+                        format!("invalid GP cost budget `{value}` (want a non-negative integer)")
+                    })?);
+                }
+                "--help" | "-h" => return Err(USAGE.to_owned()),
+                other => return Err(format!("unexpected argument `{other}`")),
+            }
+        }
+        let mut config = SamplerConfig::new(kind);
+        for opt_in in opt_ins {
+            config = config.with_opt_in(opt_in)?;
+        }
+        if let Some(units) = gp_cost_budget {
+            config = config
+                .with_gp_cost_budget(units)
+                .map_err(|_| "--gp-cost-budget applies to --sampler auto only".to_owned())?;
+        }
+        Ok(Self { config, budget })
+    }
+
+    /// The adapter these flags describe.
+    #[must_use]
+    pub fn adapter(&self) -> Adapter {
+        Adapter::with_config(self.config.clone()).with_budget(Budget::trials(self.budget))
+    }
+}
 
 // ---------------------------------------------------------------- wire format
 
@@ -521,8 +626,8 @@ impl<'de> Deserialize<'de> for NullableF64Vec {
 /// [`spec_message`](Adapter::spec_message).
 #[derive(Debug)]
 pub struct Adapter {
-    /// Which sampler every session runs.
-    kind: SamplerKind,
+    /// Which sampler every session runs, with its opt-in settings.
+    config: SamplerConfig,
     /// The budget every session assumes, for the one kind that needs it
     /// ([`SamplerKind::Auto`]); see [`DEFAULT_BUDGET_TRIALS`].
     budget: Budget,
@@ -534,9 +639,16 @@ impl Adapter {
     /// A fresh adapter that will run `kind` for every session it is asked to
     /// create, assuming [`DEFAULT_BUDGET_TRIALS`].
     #[must_use]
-    pub fn new(kind: SamplerKind) -> Self {
+    pub const fn new(kind: SamplerKind) -> Self {
+        Self::with_config(SamplerConfig::new(kind))
+    }
+
+    /// A fresh adapter that will run `config` (a kind plus its opt-in
+    /// settings) for every session, assuming [`DEFAULT_BUDGET_TRIALS`].
+    #[must_use]
+    pub const fn with_config(config: SamplerConfig) -> Self {
         Self {
-            kind,
+            config,
             budget: Budget::trials(DEFAULT_BUDGET_TRIALS),
             sessions: BTreeMap::new(),
         }
@@ -562,10 +674,15 @@ impl Adapter {
             "version".to_owned(),
             format!("atune_bench={}", env!("CARGO_PKG_VERSION")),
         );
-        attrs.insert("sampler".to_owned(), self.kind.label().to_owned());
+        attrs.insert("sampler".to_owned(), self.config.kind().label().to_owned());
+        // Only a configured arm carries the attribute, so the default spec
+        // stays byte-identical to the one the captured fixtures pin.
+        if let Some(opt_in) = self.config.opt_in_label() {
+            attrs.insert("opt_in".to_owned(), opt_in);
+        }
         SolverMessage::SolverSpecCast {
             spec: SolverSpec {
-                name: format!("atune-{}", self.kind.label()),
+                name: format!("atune-{}", self.config.kind().label()),
                 attrs,
                 // The kinds every atune sampler handles through the transform
                 // layer. `Concurrent`/`MultiObjective`/`Conditional` are
@@ -595,7 +712,7 @@ impl Adapter {
                 random_seed,
                 problem,
             } => {
-                match Session::new(self.kind, &self.budget, random_seed, &problem) {
+                match Session::new(&self.config, &self.budget, random_seed, &problem) {
                     Ok(session) => {
                         self.sessions.insert(solver_id, session);
                     }
@@ -730,14 +847,16 @@ impl Session {
     /// [`SamplerKind::Auto`]'s pick is a function of the translated space —
     /// which only exists once kurobako has sent the problem — together with the
     /// declared `budget` and the session's (always single-objective)
-    /// directions.
+    /// directions, and because the `scramble` opt-in is seeded by the study
+    /// seed, as Optuna's `QMCSampler(scramble=True, seed=seed)` is.
     ///
     /// # Errors
     ///
     /// A human-readable message if any variable's range/distribution cannot be
-    /// represented (an unbounded continuous range, or a name collision).
+    /// represented (an unbounded continuous range, or a name collision), or if
+    /// the sampler refuses its configuration.
     fn new(
-        kind: SamplerKind,
+        config: &SamplerConfig,
         budget: &Budget,
         seed: u64,
         problem: &ProblemSpec,
@@ -745,7 +864,7 @@ impl Session {
         let (schema, encodings) = translate(&problem.params_domain)?;
         let view = StudyView::new(STUDY, DIRECTIONS.to_vec(), Some(schema.clone()));
         Ok(Self {
-            sampler: kind.build_for(&schema, budget, DIRECTIONS),
+            sampler: config.build_for(&schema, budget, DIRECTIONS, seed)?,
             schema,
             encodings,
             seed,
@@ -956,10 +1075,14 @@ fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), S
 )]
 mod tests {
     use super::{
-        Adapter, Capability, Domain, EvaluatedTrial, KurobakoDistribution, NextTrial,
-        NullableF64Vec, ProblemSpec, Range, SolverMessage, Steps, Variable, translate,
+        Adapter, Capability, DEFAULT_BUDGET_TRIALS, Domain, EvaluatedTrial, KurobakoDistribution,
+        NextTrial, NullableF64Vec, ProblemSpec, Range, SolverArgs, SolverMessage, Steps, Variable,
+        translate,
     };
-    use crate::sampler::SamplerKind;
+    use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
+    use atune::auto_sampler::{DEFAULT_GP_COST_BUDGET, gp_ask_cost};
+    use atune_core::sampler::QmcSequence;
+    use atune_core::study::Budget;
 
     fn var(name: &str, range: Range, dist: KurobakoDistribution) -> Variable {
         Variable {
@@ -1306,5 +1429,352 @@ mod tests {
         assert!(json.contains(r#""id":4"#), "{json}");
         // Non-finite params become null, exactly as kurobako expects.
         assert!(json.contains("null"), "{json}");
+    }
+
+    // ------------------------------------------------------ opt-in settings
+
+    /// Parses an `atune-solver` command line given as words.
+    fn args(words: &[&str]) -> Result<SolverArgs, String> {
+        SolverArgs::parse(words.iter().map(|w| (*w).to_owned()))
+    }
+
+    /// No flags is TPE with no opt-in and the default budget, so the default
+    /// recipe builds exactly `SamplerKind::build_for` (see
+    /// `SamplerConfig::build_for`) and its spec carries no `opt_in` attribute.
+    #[test]
+    fn no_flags_is_the_default_sampler_without_opt_ins() {
+        let parsed = args(&[]).unwrap();
+        assert_eq!(parsed.config, SamplerConfig::new(SamplerKind::Tpe));
+        assert_eq!(parsed.budget, DEFAULT_BUDGET_TRIALS);
+        assert_eq!(parsed.config.opt_ins().count(), 0);
+        let SolverMessage::SolverSpecCast { spec } = parsed.adapter().spec_message() else {
+            panic!("spec_message must be a SOLVER_SPEC_CAST");
+        };
+        assert!(!spec.attrs.contains_key("opt_in"), "{:?}", spec.attrs);
+    }
+
+    /// Every opt-in parses for its own sampler, in either flag order, and is
+    /// refused with a message naming both samplers for every other kind.
+    #[test]
+    fn each_opt_in_is_accepted_only_by_its_own_sampler() {
+        for opt_in in OptIn::ALL {
+            assert_eq!(OptIn::parse(opt_in.label()).unwrap(), opt_in);
+            for kind in SamplerKind::ALL_KINDS {
+                let before = args(&["--sampler", kind.label(), "--opt-in", opt_in.label()]);
+                let after = args(&["--opt-in", opt_in.label(), "--sampler", kind.label()]);
+                if kind == opt_in.kind() {
+                    let parsed = before.unwrap();
+                    assert!(parsed.config.has(opt_in), "{opt_in:?} on {kind:?}");
+                    assert_eq!(parsed.config.opt_ins().collect::<Vec<_>>(), [opt_in]);
+                    assert_eq!(after.unwrap(), parsed, "flag order must not matter");
+                } else {
+                    let expected = format!(
+                        "opt-in `{}` applies to --sampler {}, not --sampler {}",
+                        opt_in.label(),
+                        opt_in.kind().label(),
+                        kind.label()
+                    );
+                    assert_eq!(before.unwrap_err(), expected);
+                    assert_eq!(after.unwrap_err(), expected);
+                }
+            }
+        }
+        // `qmc` is `sobol`, so it takes the QMC settings too.
+        assert!(
+            args(&["--sampler", "qmc", "--opt-in", "halton"])
+                .unwrap()
+                .config
+                .has(OptIn::Halton)
+        );
+    }
+
+    /// The command-line mistakes an opt-in recipe can make fail loudly.
+    #[test]
+    fn bad_opt_in_flags_are_clean_failures() {
+        for (words, expected) in [
+            (
+                &["--opt-in", "nope"][..],
+                "unknown opt-in `nope` (want log-scoring|",
+            ),
+            (&["--opt-in"][..], "--opt-in needs a value"),
+            (
+                &[
+                    "--sampler",
+                    "cmaes",
+                    "--opt-in",
+                    "separable",
+                    "--opt-in",
+                    "margin",
+                ][..],
+                "with_separable",
+            ),
+            (
+                &["--sampler", "tpe", "--gp-cost-budget", "5"][..],
+                "--gp-cost-budget applies to --sampler auto only",
+            ),
+            (
+                &["--sampler", "auto", "--gp-cost-budget", "lots"][..],
+                "invalid GP cost budget `lots`",
+            ),
+            (&["--gp-cost-budget"][..], "--gp-cost-budget needs a value"),
+        ] {
+            let err = args(words).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "{words:?}: `{err}` lacks `{expected}`"
+            );
+        }
+        // A repeated setting is idempotent rather than an error.
+        let twice = args(&["--opt-in", "multivariate", "--opt-in", "multivariate"]).unwrap();
+        assert_eq!(twice.config.opt_ins().count(), 1);
+        // `--help` is the usage string, which lists every setting.
+        let usage = args(&["--help"]).unwrap_err();
+        for opt_in in OptIn::ALL {
+            assert!(usage.contains(opt_in.label()), "usage lacks {opt_in:?}");
+        }
+    }
+
+    /// Each parsed opt-in reaches the configuration of the sampler the session
+    /// builds, and nothing else does.
+    #[test]
+    fn each_opt_in_reaches_the_sampler_configuration() {
+        let config = |words: &[&str]| args(words).unwrap().config;
+
+        let tpe = config(&[
+            "--opt-in",
+            "log-scoring",
+            "--opt-in",
+            "multivariate",
+            "--opt-in",
+            "discrete-kernels",
+        ])
+        .tpe();
+        assert!(tpe.log_scoring() && tpe.multivariate() && tpe.discrete_kernels());
+        let only = config(&["--opt-in", "multivariate"]).tpe();
+        assert!(only.multivariate() && !only.log_scoring() && !only.discrete_kernels());
+        let plain = config(&[]).tpe();
+        assert!(!plain.log_scoring() && !plain.multivariate() && !plain.discrete_kernels());
+
+        let sobol = |words: &[&str]| {
+            let mut all = vec!["--sampler", "sobol"];
+            all.extend_from_slice(words);
+            config(&all).qmc(9)
+        };
+        assert_eq!(sobol(&[]).sequence(), QmcSequence::Sobol);
+        assert_eq!(sobol(&[]).scramble_seed(), None);
+        assert_eq!(sobol(&["--opt-in", "scramble"]).scramble_seed(), Some(9));
+        assert_eq!(
+            sobol(&["--opt-in", "halton"]).sequence(),
+            QmcSequence::Halton
+        );
+        let both = sobol(&["--opt-in", "halton", "--opt-in", "scramble"]);
+        assert_eq!(
+            (both.sequence(), both.scramble_seed()),
+            (QmcSequence::Halton, Some(9))
+        );
+
+        let gp = config(&[
+            "--sampler",
+            "gp",
+            "--opt-in",
+            "ard",
+            "--opt-in",
+            "mixed-space",
+        ])
+        .gp();
+        assert!(gp.ard() && gp.mixed_space());
+        assert!(!config(&["--sampler", "gp"]).gp().ard());
+        assert!(
+            !config(&["--sampler", "gp", "--opt-in", "ard"])
+                .gp()
+                .mixed_space()
+        );
+
+        let cmaes = |words: &[&str]| {
+            let mut all = vec!["--sampler", "cmaes"];
+            all.extend_from_slice(words);
+            config(&all).cmaes().unwrap()
+        };
+        let plain = cmaes(&[]);
+        assert!(!plain.active() && !plain.separable() && !plain.margin());
+        assert!(cmaes(&["--opt-in", "active"]).active());
+        assert!(cmaes(&["--opt-in", "separable"]).separable());
+        let margin = cmaes(&["--opt-in", "margin", "--opt-in", "active"]);
+        assert!(margin.margin() && margin.active() && !margin.separable());
+
+        let auto = |words: &[&str]| {
+            let mut all = vec!["--sampler", "auto"];
+            all.extend_from_slice(words);
+            config(&all).auto_settings().gp_cost_budget()
+        };
+        assert_eq!(auto(&[]), None);
+        assert_eq!(
+            auto(&["--opt-in", "gp-cost-budget"]),
+            Some(DEFAULT_GP_COST_BUDGET)
+        );
+        assert_eq!(auto(&["--gp-cost-budget", "704"]), Some(704));
+        let explicit = config(&["--sampler", "auto", "--gp-cost-budget", "704"]);
+        assert_eq!(
+            explicit.opt_in_label().as_deref(),
+            Some("gp-cost-budget=704")
+        );
+    }
+
+    /// The asked points of a `trials`-long single-objective session through
+    /// `adapter`, each evaluated by an off-centre sphere over its encoding.
+    fn solve(mut adapter: Adapter, domain: &[Variable], seed: u64, trials: u64) -> Vec<Vec<f64>> {
+        adapter.handle(SolverMessage::CreateSolverCast {
+            solver_id: 0,
+            random_seed: seed,
+            problem: ProblemSpec {
+                params_domain: Domain(domain.to_vec()),
+                steps: Steps::Max(1),
+            },
+        });
+        let mut points = Vec::new();
+        for id in 0..trials {
+            let reply = adapter
+                .handle(SolverMessage::AskCall {
+                    solver_id: 0,
+                    next_trial_id: id,
+                })
+                .unwrap();
+            let SolverMessage::AskReply { trial, .. } = reply else {
+                panic!("trial {id}: expected ASK_REPLY, got {reply:?}");
+            };
+            let objective = trial
+                .params
+                .0
+                .iter()
+                .map(|v| (v - 0.7).powi(2))
+                .sum::<f64>();
+            let tell = adapter
+                .handle(SolverMessage::TellCall {
+                    solver_id: 0,
+                    trial: EvaluatedTrial {
+                        id,
+                        values: NullableF64Vec(vec![objective]),
+                        current_step: 1,
+                    },
+                })
+                .unwrap();
+            assert!(matches!(tell, SolverMessage::TellReply), "{tell:?}");
+            points.push(trial.params.0);
+        }
+        points
+    }
+
+    /// Every opt-in arm the suite runs changes a seeded session against the
+    /// same kind's default — the setting is live in the sampler the adapter
+    /// actually drives, not only in its configuration — while the default
+    /// configuration replays itself exactly.
+    ///
+    /// `log-scoring` is the one setting absent here: where no mixture
+    /// component underflows it agrees with the linear sum to rounding (see
+    /// `Tpe::with_log_scoring`), so a short session cannot be expected to
+    /// differ; its wiring is asserted by configuration in
+    /// `each_opt_in_reaches_the_sampler_configuration`.
+    #[test]
+    fn each_opt_in_changes_a_seeded_session() {
+        let float = |name: &str| var(name, continuous(-2.0, 2.0), KurobakoDistribution::Uniform);
+        let int = |name: &str| {
+            var(
+                name,
+                Range::Discrete { low: -3, high: 4 },
+                KurobakoDistribution::Uniform,
+            )
+        };
+        let cat = |name: &str| {
+            var(
+                name,
+                Range::Categorical {
+                    choices: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                },
+                KurobakoDistribution::Uniform,
+            )
+        };
+        let continuous3 = [float("x"), float("y"), float("z")];
+        let mixed = [float("x"), int("n"), int("m"), cat("c")];
+
+        let run = |words: &[&str], domain: &[Variable], trials: u64| {
+            solve(args(words).unwrap().adapter(), domain, 3, trials)
+        };
+        for (kind, opt_in_words, domain, trials) in [
+            (
+                "tpe",
+                &["--opt-in", "multivariate"][..],
+                &continuous3[..],
+                30,
+            ),
+            ("tpe", &["--opt-in", "discrete-kernels"][..], &mixed[..], 30),
+            ("sobol", &["--opt-in", "scramble"][..], &continuous3[..], 4),
+            ("sobol", &["--opt-in", "halton"][..], &continuous3[..], 4),
+            ("gp", &["--opt-in", "ard"][..], &continuous3[..], 12),
+            ("gp", &["--opt-in", "mixed-space"][..], &mixed[..], 12),
+            ("cmaes", &["--opt-in", "active"][..], &continuous3[..], 40),
+            (
+                "cmaes",
+                &["--opt-in", "separable"][..],
+                &continuous3[..],
+                40,
+            ),
+            ("cmaes", &["--opt-in", "margin"][..], &mixed[..], 40),
+        ] {
+            let default = run(&["--sampler", kind], domain, trials);
+            assert_eq!(
+                default,
+                run(&["--sampler", kind], domain, trials),
+                "{kind}: the default session must replay exactly"
+            );
+            let mut words = vec!["--sampler", kind];
+            words.extend_from_slice(opt_in_words);
+            assert_ne!(
+                run(&words, domain, trials),
+                default,
+                "{kind} {opt_in_words:?} drew the default session"
+            );
+        }
+
+        // Auto's routing: on a declared budget where `auto` picks GP-EI, a
+        // budget that caps GP-EI at 8 completed trials hands the tail to TPE,
+        // while the calibrated default does not bind at this length.
+        let auto = |words: &[&str]| {
+            let parsed = args(words).unwrap();
+            let adapter = Adapter::with_config(parsed.config).with_budget(Budget::trials(24));
+            solve(adapter, &continuous3, 3, 20)
+        };
+        let default = auto(&["--sampler", "auto"]);
+        let cap = gp_ask_cost(8, 3).to_string();
+        let routed = auto(&["--sampler", "auto", "--gp-cost-budget", &cap]);
+        assert_eq!(routed[..9], default[..9], "GP-EI serves trials 0..=8");
+        assert_ne!(routed, default, "TPE must serve the tail");
+        assert_eq!(
+            auto(&["--sampler", "auto", "--opt-in", "gp-cost-budget"]),
+            default,
+            "DEFAULT_GP_COST_BUDGET binds only past 256 trials"
+        );
+    }
+
+    /// A configured arm reports its settings in the spec's attributes and keeps
+    /// the kind's name, so a result records what ran.
+    #[test]
+    fn a_configured_spec_names_its_opt_ins() {
+        let parsed = args(&[
+            "--sampler",
+            "cmaes",
+            "--opt-in",
+            "margin",
+            "--opt-in",
+            "active",
+        ])
+        .unwrap();
+        let SolverMessage::SolverSpecCast { spec } = parsed.adapter().spec_message() else {
+            panic!("spec_message must be a SOLVER_SPEC_CAST");
+        };
+        assert_eq!(spec.name, "atune-cmaes");
+        assert_eq!(
+            spec.attrs.get("opt_in").map(String::as_str),
+            Some("active,margin")
+        );
     }
 }

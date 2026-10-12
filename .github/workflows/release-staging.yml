@@ -70,6 +70,11 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: bootstrap rustup PATH
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ matrix.rust }}
@@ -135,7 +140,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
           python - "$wheel" "${{ matrix.platform.os }}" "${{ matrix.platform.arch }}" <<'PY'
           import re
           import sys
@@ -188,31 +193,45 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
-          python -m venv "$RUNNER_TEMP/atune-wheel-staging"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
+          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-wheel-staging"
           smoke_python="$RUNNER_TEMP/atune-wheel-staging/bin/python"
           if [ "$RUNNER_OS" = Windows ]; then
             smoke_python="$RUNNER_TEMP/atune-wheel-staging/Scripts/python.exe"
           fi
+          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
+          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
+          "$smoke_python" -m ensurepip --upgrade --default-pip
           "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$GITHUB_WORKSPACE/$PYTHON_RUNTIME_REQUIREMENTS"
           "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
           "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           echo "staged and installed: $wheel" >> "$GITHUB_STEP_SUMMARY"
 
+      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
+      # system Node can predate pyright's syntax; no `cache` input, so no Actions
+      # storage.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
       - name: type-check the installed wheel
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
           typing_venv="$RUNNER_TEMP/atune-typing-venv"
-          python -m venv "$typing_venv"
+          python -m venv --clear --without-pip "$typing_venv"
           typing_python="$typing_venv/bin/python"
           typing_pyright="$typing_venv/bin/pyright"
           if [ "$RUNNER_OS" = Windows ]; then
             typing_python="$typing_venv/Scripts/python.exe"
             typing_pyright="$typing_venv/Scripts/pyright.exe"
           fi
+          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
+          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
+          "$typing_python" -m ensurepip --upgrade --default-pip
           "$typing_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$GITHUB_WORKSPACE/$PYTHON_TYPING_REQUIREMENTS"
           "$typing_python" -m pip install --disable-pip-version-check --force-reinstall --no-deps "$wheel"
@@ -262,7 +281,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' dist '*.whl')"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
           python - "$wheel" "dist/wheel-staging-${{ matrix.platform.os }}-${{ matrix.platform.arch }}.json" \
             "${{ matrix.platform.os }}" "${{ matrix.platform.arch }}" \
             "${{ matrix.platform.target }}" "${{ matrix.platform.python }}" <<'PY'
@@ -325,6 +344,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
@@ -455,6 +478,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
+
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
@@ -657,7 +684,7 @@ jobs:
                   --config 'patch.crates-io.atune_derive.path="crates/atune_derive"'
                 ;;
             esac
-            archive="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$CARGO_TARGET_DIR/package" "$package-*.crate")"
+            archive="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' "$CARGO_TARGET_DIR/package" "$package-*.crate")"
             cp "$archive" "$ATUNE_STAGE/artifacts/"
             tar -xzf "$archive" -C "$package_dir"
           done
@@ -668,7 +695,7 @@ jobs:
           set -euxo pipefail
           package_dir="$ATUNE_STAGE/packages"
           for package in atune_core atune_derive atune atune_cli; do
-            archive="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts" "$package-*.crate")"
+            archive="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' "$ATUNE_STAGE/artifacts" "$package-*.crate")"
             listing="$(tar -tzf "$archive")"
             printf '%s\n' "$listing" | grep -Eq "^$package-[^/]+/Cargo.toml$"
             printf '%s\n' "$listing" | grep -Eq "^$package-[^/]+/src/"
@@ -782,20 +809,30 @@ jobs:
           # the isolated PEP 517 install below performs the actual Cargo build.
           "$build_venv/bin/maturin" sdist --manifest-path crates/atune_py/Cargo.toml --out "$ATUNE_STAGE/artifacts"
 
+      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
+      # system Node can predate pyright's syntax; no `cache` input, so no Actions
+      # storage.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
       - name: install a tested native wheel and the sdist in isolated environments
         shell: bash
         run: |
           set -euxo pipefail
-          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts" '*manylinux*x86_64.whl')"
-          sdist="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts" '*.tar.gz')"
+          wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' "$ATUNE_STAGE/artifacts" '*manylinux*x86_64.whl')"
+          sdist="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' "$ATUNE_STAGE/artifacts" '*.tar.gz')"
           wheel_venv="$RUNNER_TEMP/atune-release-wheel-venv"
-          python -m venv "$wheel_venv"
+          python -m venv --clear --without-pip "$wheel_venv"
+          "$wheel_venv/bin/python" -m ensurepip --upgrade --default-pip
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$PYTHON_RUNTIME_REQUIREMENTS"
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$wheel"
           "$wheel_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
           sdist_venv="$RUNNER_TEMP/atune-release-sdist-venv"
-          python -m venv "$sdist_venv"
+          python -m venv --clear --without-pip "$sdist_venv"
+          "$sdist_venv/bin/python" -m ensurepip --upgrade --default-pip
           "$sdist_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$PYTHON_RUNTIME_REQUIREMENTS"
           # Keep pip's normal isolated PEP 517 build: the sdist is the artifact
@@ -1087,7 +1124,7 @@ jobs:
             python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1"
           }
           one_file() {
-            python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).rglob(sys.argv[2]) if x.is_file()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$1" "$2"
+            python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).rglob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' "$1" "$2"
           }
           package_dir="$ATUNE_STAGE/packages"
           sbom_rust="$ATUNE_STAGE/sbom-rust"
@@ -1109,7 +1146,7 @@ jobs:
           cargo_binary_sha256="$(hash_file "$cargo_tool_home/bin/cargo-cyclonedx")"
 
           for package in atune_core atune_derive atune atune_cli; do
-            package_root="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_dir()); raise SystemExit(f"expected one {sys.argv[2]}, got {len(p)}") if len(p) != 1 else print(p[0])' "$package_dir" "$package-*")"
+            package_root="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_dir()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' "$package_dir" "$package-*")"
             python3 - "$package_root" "$package_dir" "$package" <<'PY'
           import sys
           from pathlib import Path
@@ -1153,7 +1190,7 @@ jobs:
           # The documentation lock is universal and hash-locked; include its
           # actual build closure in the same tool-generated Python BOM.
           uv pip install --python "$python_bin" --require-hashes -r docs/requirements.txt
-          staged_wheel="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob("*manylinux*x86_64.whl") if x.is_file()); raise SystemExit(f"expected one staged atune wheel, got {len(p)}") if len(p) != 1 else print(p[0])' "$ATUNE_STAGE/artifacts")"
+          staged_wheel="$(python3 -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob("*manylinux*x86_64.whl") if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one staged atune wheel, got {len(p)}")' "$ATUNE_STAGE/artifacts")"
           "$python_bin" -m pip install --disable-pip-version-check \
             --no-index --no-deps --force-reinstall "$staged_wheel"
           "$python_bin" -m pip freeze --all | sort > "$ATUNE_STAGE/sbom-python-environment.txt"

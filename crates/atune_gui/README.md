@@ -1,35 +1,7 @@
 # `atune_gui`
 
-The study viewer for [`atune`](https://github.com/AndrejOrsula/atune): one
-egui/eframe crate with two entry points — a native desktop window and a
-WebAssembly build that runs in a browser.
-
-It is **read-only**. Nothing here creates a study, changes one, or drives an
-optimisation; it is a rendering layer over the study-reading APIs, so pointing it
-at a running study's journal is safe.
-
-This crate is `publish = false` and never goes to crates.io.
-
-## The views
-
-Nine, each a separate chart (or, for the findings, a report) over the same
-study:
-
-| View | What it shows |
-|---|---|
-| Optimization history | Best-so-far and per-trial values, with running trials marked |
-| Per-seed bands | One band per replicate of a multi-seed trial, so seed spread is visible rather than averaged away |
-| Parallel coordinates | Every trial as a line across the parameter axes |
-| Parameter importance | PED-ANOVA importance, closed-form and deterministic |
-| Pareto front | The non-dominated set of a multi-objective study, with the dominated cloud behind it |
-| PBT lineage | The fork genealogy of a population-based-training study as a tree |
-| Slice plot | One parameter against the objective, holding the rest as they were |
-| Bounds over time | The range each trial was actually drawn from — the strip that makes a grown open bound visible |
-| Doctor findings | The advisory engine's sampler-independent findings, exactly as `atune doctor` and the report print them |
-
-The per-seed bands, the lineage tree and the bounds strip are the views that
-exist because atune's model has something to show that a generic dashboard does
-not: replicate fans, trials that fork, and search spaces that grow.
+Native and browser study viewer. It is read-only; the library exposes charts
+that `atune_showcase` also uses. This crate is `publish = false`.
 
 ## Run it
 
@@ -66,23 +38,6 @@ renders the embedded demo studies only. The published docs serve it at
 `demo/gallery/`; the live optimization demo at `demo/` is
 [`atune_showcase`](../atune_showcase/README.md), which reuses this crate's
 history chart through `StudyObservation`.
-
-## The demo study
-
-The bundled demo is built entirely from constants — no random numbers, no clock,
-no I/O — so it is identical on every machine and every run, which is what lets
-the tests use it as a fixture. It is three studies: a single-objective
-population-based-training run with a fork tree, replicate fans and running
-trials, a two-objective study with a clear Pareto front, and an open-range
-study whose recorded bounds widen mid-run (grown 10 → 80). It is a fixture
-chosen to light up every view, not an approximation of a real result, and the
-interface labels it as a demo.
-
-## How it is tested
-
-Every chart's data-to-geometry step is a **pure function** that returns
-coordinates in a normalised plot box; the app shell only maps that box onto the
-screen. The charts are unit-tested without a window or GPU.
 
 ## Deterministic visual evidence
 

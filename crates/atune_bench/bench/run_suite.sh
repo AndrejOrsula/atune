@@ -23,6 +23,16 @@
 # Usage:
 #   BUDGET=100 REPEATS=20 PYTHON=/path/to/venv/bin/python ./run_suite.sh out/
 #
+# Optional switches (both off by default, which runs exactly the default arms):
+#   OPTIN_ARMS=1     also run the opt-in arms: atune's opt-in sampler settings
+#                    (`atune-solver --opt-in`, each off by default in atune) and
+#                    their Optuna counterparts. GP_COST_BUDGET=<units> replaces
+#                    DEFAULT_GP_COST_BUDGET in `atune-auto-cost`; the default
+#                    only binds past ~256 trials.
+#   ARMS_ONLY=globs  keep only the arms whose name matches one of these
+#                    comma- or space-separated shell globs (e.g. '*tpe*');
+#                    `kurobako-random`, the aggregate's baseline, is always kept.
+#
 set -euo pipefail
 
 OUT=${1:-$(pwd)/kurobako-out}
@@ -36,6 +46,9 @@ PARALLELISM=${PARALLELISM:-$(nproc)}
 PYTHON=${PYTHON:-}
 REPO_ROOT=${REPO_ROOT:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}
 SOLVER=${SOLVER:-}
+OPTIN_ARMS=${OPTIN_ARMS:-0}
+ARMS_ONLY=${ARMS_ONLY:-}
+GP_COST_BUDGET=${GP_COST_BUDGET:-}
 
 # Snapshot the source tree before the default output directory is created. This
 # keeps generated files from turning an otherwise clean source tree into a dirty
@@ -84,8 +97,20 @@ echo "solver:   $SOLVER"
 # `--` before the program path is required: kurobako's own argument parser would
 # otherwise claim the solver's flags.
 solvers=()
-add_atune () { # label, sampler flag value
-    solvers+=("$(kurobako solver --name "atune-$1" command -- "$SOLVER" --sampler "$2" --budget "$BUDGET")")
+arm_patterns=()
+[[ -n "$ARMS_ONLY" ]] && IFS=', ' read -r -a arm_patterns <<< "$ARMS_ONLY"
+arm_selected () { # arm name
+    [[ ${#arm_patterns[@]} -eq 0 ]] && return 0
+    local pattern
+    for pattern in "${arm_patterns[@]}"; do
+        # shellcheck disable=SC2053 # the right-hand side is a glob on purpose
+        [[ "$1" == $pattern ]] && return 0
+    done
+    return 1
+}
+add_atune () { # label, sampler flag value, extra atune-solver flags...
+    arm_selected "atune-$1" || return 0
+    solvers+=("$(kurobako solver --name "atune-$1" command -- "$SOLVER" --sampler "$2" --budget "$BUDGET" "${@:3}")")
 }
 add_atune random random
 add_atune sobol  sobol
@@ -94,6 +119,25 @@ add_atune gp     gp
 add_atune cmaes  cmaes
 add_atune auto   auto
 
+# Opt-in arms: settings that are off by default in atune (plan -),
+# each named for the Optuna arm it pairs with below. Only single-objective,
+# sequential settings apply to a kurobako study.
+if [[ "$OPTIN_ARMS" == 1 ]]; then
+    add_atune tpe-optin tpe --opt-in log-scoring --opt-in multivariate --opt-in discrete-kernels
+    add_atune tpe-multivariate tpe --opt-in multivariate
+    add_atune sobol-scrambled  sobol --opt-in scramble
+    add_atune halton           sobol --opt-in halton
+    add_atune gp-ard           gp --opt-in ard
+    add_atune cmaes-active     cmaes --opt-in active
+    add_atune cmaes-separable  cmaes --opt-in separable
+    add_atune cmaes-margin     cmaes --opt-in margin
+    if [[ -n "$GP_COST_BUDGET" ]]; then
+        add_atune auto-cost auto --gp-cost-budget "$GP_COST_BUDGET"
+    else
+        add_atune auto-cost auto --opt-in gp-cost-budget
+    fi
+fi
+
 # kurobako's own uniform-random solver: a third-party baseline that shares none
 # of atune's code, so a bug in atune's Random arm cannot hide the comparison.
 solvers+=("$(kurobako solver --name kurobako-random random)")
@@ -101,8 +145,9 @@ solvers+=("$(kurobako solver --name kurobako-random random)")
 optuna_note="the Optuna reference arms were SKIPPED (no usable Python given)"
 if [[ -n "$PYTHON" ]] && "$PYTHON" -c "import optuna, kurobako" 2>/dev/null; then
     bridge="$REPO_ROOT/crates/atune_bench/bench/optuna_solver.py"
-    add_optuna () { # label, Optuna sampler class
-        solvers+=("$(kurobako solver --name "optuna-$1" command -- "$PYTHON" "$bridge" --sampler "$2")")
+    add_optuna () { # label, Optuna sampler class, extra bridge flags...
+        arm_selected "optuna-$1" || return 0
+        solvers+=("$(kurobako solver --name "optuna-$1" command -- "$PYTHON" "$bridge" --sampler "$2" "${@:3}")")
     }
     add_optuna random RandomSampler
     add_optuna qmc    QMCSampler
@@ -113,6 +158,31 @@ if [[ -n "$PYTHON" ]] && "$PYTHON" -c "import optuna, kurobako" 2>/dev/null; the
         add_optuna cmaes CmaEsSampler
     fi
     optuna_note="Optuna $("$PYTHON" -c 'import optuna;print(optuna.__version__)') reference arms included"
+    if [[ "$OPTIN_ARMS" == 1 ]]; then
+        # Each counterpart is probed first (the class exists, takes these
+        # keywords, and its extra packages import: `cmaes`, or `torch` and
+        # `scipy` for GPSampler), and dropped with a note rather than failing
+        # the suite.
+        add_optuna_probed () { # label, Optuna sampler class, JSON keywords
+            arm_selected "optuna-$1" || return 0
+            if "$PYTHON" "$bridge" --sampler "$2" --sampler-kwargs "$3" --probe 2>/dev/null; then
+                add_optuna "$1" "$2" --sampler-kwargs "$3"
+            else
+                echo "note:     optuna-$1 SKIPPED ($2 with $3 is unusable in $PYTHON)"
+            fi
+        }
+        # Optuna 5's TPESampler defaults to `multivariate=None`, which means
+        # multivariate for a single objective, so `optuna-tpe` above is already
+        # multivariate there; both settings are pinned here so each pairing
+        # holds on any Optuna version.
+        add_optuna_probed tpe-multivariate TPESampler   '{"multivariate": true}'
+        add_optuna_probed tpe-independent  TPESampler   '{"multivariate": false}'
+        add_optuna_probed qmc-scrambled    QMCSampler   '{"scramble": true}'
+        add_optuna_probed qmc-halton       QMCSampler   '{"qmc_type": "halton"}'
+        add_optuna_probed gp               GPSampler    '{}'
+        add_optuna_probed cmaes-separable  CmaEsSampler '{"use_separable_cma": true}'
+        add_optuna_probed cmaes-margin     CmaEsSampler '{"with_margin": true}'
+    fi
 fi
 echo "arms:     ${#solvers[@]} ($optuna_note)"
 
@@ -155,11 +225,12 @@ problems=(
 # failure to paper over, but kurobako has no per-cell capability negotiation, so
 # an arm that refuses would abort the whole run. Those arms therefore skip this
 # sub-matrix, and their absence from the integer problem's rows is the honest
-# record of a sampler that declines to pretend.
+# record of a sampler that declines to pretend. `atune-cmaes-margin` stays:
+# CMA-ES with Margin adapts integer axes, which is what it is for.
 problems_discrete=(
     "$(kurobako problem sigopt --dim 6 --int=0 --int=1 --int=2 --int=3 --int=4 --int=5 sphere)"
 )
-needs_continuous_axis=("atune-cmaes")
+needs_continuous_axis=("atune-cmaes" "atune-cmaes-active" "atune-cmaes-separable")
 
 solvers_discrete=()
 for arm in "${solvers[@]}"; do

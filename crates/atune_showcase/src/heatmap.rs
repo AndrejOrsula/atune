@@ -8,6 +8,21 @@ use crate::problem::{Bound, Problem};
 /// The function heatmap's resolution per axis.
 pub const GRID: usize = 128;
 
+/// A learner problem's heatmap resolution per axis. Each cell is a whole
+/// fixed-seed training run, so the grid is coarse and is sampled a few cells
+/// per frame ([`Sampling`]).
+pub const LEARNER_GRID: usize = 49;
+
+/// The heatmap resolution per axis for `problem`.
+#[must_use]
+pub const fn grid(problem: &Problem) -> usize {
+    if problem.is_learner() {
+        LEARNER_GRID
+    } else {
+        GRID
+    }
+}
+
 /// How many contour levels a map draws, evenly spaced between its lowest and
 /// highest shade.
 pub const CONTOURS: usize = 9;
@@ -88,6 +103,53 @@ impl Field {
             let (row, col) = (index / self.size, index % self.size);
             [(col as f64 + 0.5) / size, 1.0 - (row as f64 + 0.5) / size]
         })
+    }
+
+    /// The field blurred `passes` times by the 3 × 3 binomial kernel
+    /// `[1 2 1]ᵀ[1 2 1] / 16`, each finite cell renormalized over its finite
+    /// neighbours inside the grid; a non-finite cell stays a gap. A
+    /// learner's contour lines follow this copy, so they trace the
+    /// landscape's trend instead of ringing every noisy cell; its colors
+    /// stay the raw cells.
+    #[must_use]
+    pub fn smoothed(&self, passes: usize) -> Self {
+        let n = self.size;
+        let mut values = self.values.clone();
+        if values.len() != n * n {
+            return self.clone();
+        }
+        for _ in 0..passes {
+            let source = values.clone();
+            for row in 0..n {
+                for col in 0..n {
+                    if !source[row * n + col].is_finite() {
+                        continue;
+                    }
+                    let (mut sum, mut weight) = (0.0, 0.0);
+                    for (dr, wr) in [(-1_isize, 1.0), (0, 2.0), (1, 1.0)] {
+                        for (dc, wc) in [(-1_isize, 1.0), (0, 2.0), (1, 1.0)] {
+                            let (Some(r), Some(c)) =
+                                (row.checked_add_signed(dr), col.checked_add_signed(dc))
+                            else {
+                                continue;
+                            };
+                            if r >= n || c >= n {
+                                continue;
+                            }
+                            let value = source[r * n + c];
+                            if value.is_finite() {
+                                sum += wr * wc * value;
+                                weight += wr * wc;
+                            }
+                        }
+                    }
+                    if weight > 0.0 {
+                        values[row * n + col] = sum / weight;
+                    }
+                }
+            }
+        }
+        Self { size: n, values }
     }
 
     /// Colors the field on `ramp`, mapping `low` to its start and `high` to
@@ -219,22 +281,108 @@ pub struct Shaded {
 /// (see [`raster`]); `None` for a problem without exactly two parameters.
 #[must_use]
 pub fn shaded(problem: &Problem, size: usize) -> Option<Shaded> {
-    let [bx, by] = match problem.bounds() {
-        [bx, by] => [*bx, *by],
-        _ => return None,
-    };
-    let (mut min_value, mut max_value) = (f64::INFINITY, f64::NEG_INFINITY);
-    let field = Field::sample(size, |[u, v]| {
-        let value = problem.evaluate(&[lerp(bx, u), lerp(by, v)]);
-        min_value = min_value.min(value);
-        max_value = max_value.max(value);
-        problem.shade(value)
-    });
-    Some(Shaded {
-        field,
-        min_value,
-        max_value,
-    })
+    let mut sampling = Sampling::new(problem, size)?;
+    while sampling.step() {}
+    sampling.finish()
+}
+
+/// A [`shaded`] heatmap sampled one cell at a time, row by row from the top,
+/// for a problem whose every evaluation is expensive: the caller spreads the
+/// cells over frames and shows [`Self::partial`] meanwhile. The finished
+/// result is the one [`shaded`] returns, bit for bit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sampling {
+    problem: Problem,
+    bounds: [Bound; 2],
+    size: usize,
+    values: Vec<f64>,
+    min_value: f64,
+    max_value: f64,
+}
+
+impl Sampling {
+    /// A `size × size` sampling of `problem` with no cell done; `None` for a
+    /// problem without exactly two parameters.
+    #[must_use]
+    pub fn new(problem: &Problem, size: usize) -> Option<Self> {
+        let [bx, by] = match problem.bounds() {
+            [bx, by] => [*bx, *by],
+            _ => return None,
+        };
+        Some(Self {
+            problem: problem.clone(),
+            bounds: [bx, by],
+            size,
+            values: Vec::with_capacity(size * size),
+            min_value: f64::INFINITY,
+            max_value: f64::NEG_INFINITY,
+        })
+    }
+
+    /// The problem being sampled.
+    #[must_use]
+    pub const fn problem(&self) -> &Problem {
+        &self.problem
+    }
+
+    /// How many cells are done.
+    #[must_use]
+    pub fn done(&self) -> usize {
+        self.values.len()
+    }
+
+    /// How many cells there are.
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.size * self.size
+    }
+
+    /// Samples the next cell. Returns whether one was left to sample.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "grid indices are at most a few hundred"
+    )]
+    pub fn step(&mut self) -> bool {
+        let index = self.values.len();
+        if index >= self.total() {
+            return false;
+        }
+        let (row, col) = (index / self.size, index % self.size);
+        let size = self.size as f64;
+        let u = (col as f64 + 0.5) / size;
+        let v = 1.0 - (row as f64 + 0.5) / size;
+        let [bx, by] = self.bounds;
+        let value = self.problem.evaluate(&[lerp(bx, u), lerp(by, v)]);
+        self.min_value = self.min_value.min(value);
+        self.max_value = self.max_value.max(value);
+        self.values.push(self.problem.shade(value));
+        true
+    }
+
+    /// The shaded cells so far, every cell not yet sampled NaN.
+    #[must_use]
+    pub fn partial(&self) -> Field {
+        let mut values = self.values.clone();
+        values.resize(self.total(), f64::NAN);
+        Field {
+            size: self.size,
+            values,
+        }
+    }
+
+    /// The finished heatmap, or `None` while cells remain.
+    #[must_use]
+    pub fn finish(self) -> Option<Shaded> {
+        let finished = self.values.len() == self.total();
+        finished.then_some(Shaded {
+            field: Field {
+                size: self.size,
+                values: self.values,
+            },
+            min_value: self.min_value,
+            max_value: self.max_value,
+        })
+    }
 }
 
 /// Samples a two-parameter problem at pixel centres and colors the values.
@@ -371,7 +519,8 @@ fn unlerp(bound: Bound, value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTOURS, Field, GRID, Ramp, color, contour_levels, param_point, raster, shaded, unit_point,
+        CONTOURS, Field, GRID, LEARNER_GRID, Ramp, Sampling, color, contour_levels, grid, lerp,
+        param_point, raster, shaded, unit_point,
     };
     use crate::problem::Problem;
 
@@ -529,6 +678,57 @@ mod tests {
         assert_eq!(color(-3.0), color(0.0));
         assert_eq!(color(7.0), color(1.0));
         assert_eq!(color(f64::NAN), color(0.0));
+    }
+
+    /// The learner's landscape fills a cell at a time, top row first, each
+    /// cell the fixed-seed training run at its centre, and finishes as
+    /// [`shaded`] would.
+    #[test]
+    fn smoothing_keeps_constants_and_spreads_a_spike() {
+        let flat = Field {
+            size: 4,
+            values: vec![3.0; 16],
+        };
+        assert_eq!(flat.smoothed(2), flat);
+        let mut values = vec![0.0; 25];
+        values[12] = 16.0;
+        values[4] = f64::NAN;
+        let spike = Field { size: 5, values };
+        let bits = |field: &Field| field.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&spike.smoothed(0)), bits(&spike));
+        let once = spike.smoothed(1);
+        assert_eq!(once.values[12].to_bits(), 4.0_f64.to_bits());
+        assert_eq!(once.values[7].to_bits(), 2.0_f64.to_bits());
+        assert_eq!(once.values[6].to_bits(), 1.0_f64.to_bits());
+        assert!(once.values[4].is_nan(), "a gap stays a gap");
+        assert_eq!(once.values[3].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(once.values[24].to_bits(), 0.0_f64.to_bits());
+        let twice = spike.smoothed(2);
+        assert!(twice.values[12] < once.values[12] && twice.values[24] > 0.0);
+    }
+
+    #[test]
+    fn a_sampling_fills_cell_by_cell_and_finishes_as_shaded() {
+        assert_eq!(grid(&Problem::Cartpole), LEARNER_GRID);
+        assert_eq!(grid(&Problem::Ackley), GRID);
+        let problem = Problem::Cartpole;
+        let mut sampling = Sampling::new(&problem, 3).unwrap();
+        assert_eq!((sampling.done(), sampling.total()), (0, 9));
+        assert!(sampling.step() && sampling.step());
+        let partial = sampling.partial();
+        assert_eq!(partial.values.len(), 9);
+        assert!(partial.values[2..].iter().all(|v| v.is_nan()));
+        // The top-left cell: the first column's and the last row's centres.
+        let &[bx, by] = problem.bounds() else {
+            panic!("two-dimensional");
+        };
+        let value = crate::cartpole::objective(lerp(bx, 0.5 / 3.0), lerp(by, 1.0 - 0.5 / 3.0));
+        assert_eq!(partial.values[0].to_bits(), problem.shade(value).to_bits());
+        assert_eq!(sampling.clone().finish(), None);
+        while sampling.step() {}
+        assert!(!sampling.step());
+        assert_eq!(sampling.finish(), shaded(&problem, 3));
+        assert_eq!(Sampling::new(&Problem::ShiftedQuadratic, 3), None);
     }
 
     #[test]

@@ -2,10 +2,12 @@
 
 The on-disk format of a `.atj` study file, record by record.
 
-A journal is a plain append-only text file, one JSON object per line, and that is
-the whole design: a study is the log of the mutations that produced it, so
-resuming is a replay and there is nothing to migrate, lock or repair. It also
-means the file is readable with the tools you already have — `wc -l` counts the
+A journal is a plain text file, one JSON object per line: a study is the log of
+the mutations that produced it, so resuming is a replay and there is nothing to
+migrate. Records are only ever added, but a writer publishes them by staging a
+complete copy and renaming it into place under a renewable lease, and a torn
+final record is skipped on open and removed by the next write (see
+[Storage](../concepts/storage.md)). The file stays readable with the tools you already have — `wc -l` counts the
 records, `tail -f` follows a run, `grep '"kind":"set-values"'` lists the finished
 trials.
 

@@ -3,11 +3,21 @@
 //! `solver_cli.rs` proves the binary speaks a protocol we wrote down. This file
 //! proves it speaks the one kurobako 0.2.10 actually spoke: the fixtures in
 //! `tests/fixtures/kurobako-0.2.10/` are the exact bytes kurobako sent during a
-//! live benchmark run on 2026-07-25 (that directory's `README.md` records the
-//! version, the recipes and the invariants). They exist because a description
-//! of *another repository's* behaviour decays silently, and CI has no kurobako
-//! binary to contradict it, so the wire format is pinned as data instead of
-//! prose.
+//! live benchmark run on 2026-07-25 (Linux, `kurobako_problems=0.1.14`,
+//! `--seed 3`, from which kurobako derived `random_seed` 15502951449190938183 for
+//! each study). They exist because a description of *another repository's*
+//! behaviour decays silently, and CI has no kurobako binary to contradict it, so
+//! the wire format is pinned as data instead of prose.
+//!
+//! | Fixture | Problem | Protocol case |
+//! |---|---|---|
+//! | `uniform.jsonl` | sigopt Ackley(dim=2) | `CONTINUOUS` + `UNIFORM` |
+//! | `ln.jsonl` | the same problem and seed through kurobako's `ln` wrapper | `CONTINUOUS` + `LOG_UNIFORM` |
+//! | `discrete.jsonl` | sigopt integer Sphere(dim=3) | `DISCRETE`, half-open `[low, high)` |
+//!
+//! To recapture, build `atune-solver` and follow the live-run recipe in the
+//! `kurobako` module docs (`src/kurobako.rs`), which also list the protocol cases
+//! that need temporary external problems and so have no fixture.
 //!
 //! The three claims the live run established, and where each is asserted here:
 //!
@@ -787,10 +797,15 @@ fn the_budget_flag_selects_what_auto_picks() {
 fn a_bad_flag_is_a_clean_failure() {
     let exe = env!("CARGO_BIN_EXE_atune-solver");
     for (args, expected) in [
-        (["--sampler", "carbs"], "unknown sampler `carbs`"),
-        (["--sampler", "nope"], "unknown sampler `nope`"),
-        (["--budget", "0"], "--budget must be at least 1"),
-        (["--budget", "many"], "invalid budget `many`"),
+        (&["--sampler", "carbs"][..], "unknown sampler `carbs`"),
+        (&["--sampler", "nope"][..], "unknown sampler `nope`"),
+        (&["--budget", "0"][..], "--budget must be at least 1"),
+        (&["--budget", "many"][..], "invalid budget `many`"),
+        (&["--opt-in", "nope"][..], "unknown opt-in `nope`"),
+        (
+            &["--sampler", "tpe", "--opt-in", "margin"][..],
+            "opt-in `margin` applies to --sampler cmaes, not --sampler tpe",
+        ),
     ] {
         let output = Command::new(exe).args(args).output().expect("run");
         assert!(!output.status.success(), "{args:?} should have failed");

@@ -34,6 +34,11 @@ atune = { workspace = true, features = ["cmaes", "gp", "pb2", "carbs"] }
 # OS-free.
 atune_gui = { path = "../atune_gui", default-features = false }
 egui = { version = "0.35", default-features = false }
+# The test functions' `cos` and `exp`: the same pure-Rust code natively and in
+# the wasm build, so host and browser evaluate them bit for bit alike (glibc's
+# `cos` and wasm's differ in the last bit at some points). Already in the lock
+# through `atune`'s `gp` feature.
+libm = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { version = "0.35", default-features = false, features = [

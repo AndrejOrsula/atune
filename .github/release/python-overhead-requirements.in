@@ -1,0 +1,4 @@
+# Python references for the overhead protocol (bench/overhead.py).
+# rustuna needs Python 3.11 or newer; check_python_locks.py resolves from 3.11.
+optuna==5.0.0
+rustuna==0.1.1

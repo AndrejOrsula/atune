@@ -48,9 +48,7 @@ on:
 # exempt it from workflow-level cancellation of its own run — so with a blanket
 # `cancel-in-progress: true`, a second dispatch could kill the first
 # mid-`mike deploy --push`, or between that push and `mike set-default --push`,
-# leaving `gh-pages` with a new version and a stale root redirect. Found in
-# review; the next deploy repairs it, but the invariant the deploy job claims
-# was not the one in force.
+# leaving `gh-pages` with a new version and a stale root redirect.
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -106,10 +104,6 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
 
       # Not only for the wheel. `atune_py` builds `pyo3` with `extension-module`
       # OFF by default, so every workspace build — including `cargo dev`, which is
@@ -580,6 +574,8 @@ jobs:
       - name: upload the deploy inputs
         # Same set as the `deploy` job's condition, minus the ref test the job
         # itself makes: staging on a run that will not deploy costs an upload.
+        # A deployment is a publication, so this is the one exception: a
+        # release event or the owner's explicit deploy dispatch.
         if: >-
           github.event_name == 'release'
           || (github.event_name == 'workflow_dispatch' && inputs.deploy)
@@ -589,15 +585,6 @@ jobs:
           path: deploy-inputs/
           if-no-files-found: error
           retention-days: 1
-
-      # The built site, for a human to download and open on a pull request. This
-      # is the only way to look at a documentation change before it is deployed.
-      - name: upload the built site
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: site
-          path: site/
-          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # Publish. `mike` runs its own `mkdocs build` and commits THAT output, which is

@@ -1,17 +1,21 @@
 //! The live atune browser demo.
 //!
-//! A seeded study minimizes a 2-D test function (Rastrigin, Ackley,
-//! Rosenbrock, Himmelblau, or a custom formula) at a chosen pace while the
-//! page draws the sampled points over the function's heatmap, a model map, and
-//! a chart of the run. Every catalog sampler runs under every scheduler from a
+//! A seeded study tunes a real reinforcement learner in the page (the default
+//! `cartpole` problem,: Augmented Random Search training a CartPole-v1
+//! policy, one full training run per trial) or minimizes a 2-D test function
+//! (Rastrigin, Ackley, Rosenbrock, Himmelblau, or a custom formula) at a chosen
+//! pace while the page draws the sampled points over the problem's heatmap, a
+//! model map, a chart of the run and, for cart-pole, the best policy balancing
+//! the pole. Every catalog sampler runs under every scheduler from a
 //! seed and budget the visitor sets; the page states facts about each run and
 //! never ranks the samplers.
 //!
 //! - [`controller`] owns the study and runs at most one `ask`/train/`tell`
 //!   transaction per call. It has no window, clock, or browser dependency, so
 //!   host tests drive the exact sequence the browser replays.
-//! - [`problem`], [`training`], [`heatmap`], [`formula`], [`landscape`], and
-//!   [`belief`] have no window, clock, or browser dependency.
+//! - [`problem`], [`cartpole`], [`training`], [`heatmap`], [`formula`],
+//!   [`landscape`], and [`belief`] have no window, clock, or browser
+//!   dependency.
 //! - [`app`] paints a [`Session`](app::Session) into any `egui::Ui`, with
 //!   [`chart`]'s gap and parameter charts and `atune_gui`'s read-only history
 //!   chart through [`StudyObservation`](atune_gui::StudyObservation).
@@ -21,6 +25,7 @@
 
 pub mod app;
 pub mod belief;
+pub mod cartpole;
 pub mod chart;
 pub mod controller;
 pub mod formula;

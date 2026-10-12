@@ -213,7 +213,7 @@ fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "trial counts are at most the 256-trial budget; the split is clamped into [1, n - 1] first"
+    reason = "trial counts stay far below 2^52, exact in f64; the split is clamped into [1, n - 1] first"
 )]
 pub fn tpe_good(controller: &Controller) -> Option<Vec<u64>> {
     let config = controller.config();

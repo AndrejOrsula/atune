@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = (
     ROOT / ".github/workflows/rust.yml",
     ROOT / ".github/workflows/docs.yml",
+    ROOT / ".github/workflows/bench.yml",
+    ROOT / ".github/workflows/release-staging.yml",
+    ROOT / ".github/workflows/wheels.yml",
 )
 HELPER = ROOT / ".github/release/bootstrap_rustup_path.sh"
 
@@ -151,6 +154,25 @@ def test_present_unusable_cargo_proxy_fails_clearly_and_is_untouched(
     assert not github_path.exists()
 
 
+def _fake_rustup_installer(tmp_path: Path) -> Path:
+    """A fake `curl` whose installer records its arguments and creates the
+    proxy where rustup-init would, so the tests need no network."""
+    fake_bin = tmp_path / "fake bin"
+    fake_bin.mkdir()
+    _write_executable(
+        fake_bin / "curl",
+        "#!/usr/bin/env bash\n"
+        "cat <<'INSTALLER'\n"
+        'printf "%s\\n" "$@" > "$RUNNER_TEMP/installer-args"\n'
+        'printf "%s\\n" "$CARGO_HOME" "$RUSTUP_HOME" > "$RUNNER_TEMP/installer-env"\n'
+        'mkdir -p "$CARGO_HOME/bin"\n'
+        'printf "#!/bin/sh\\n" > "$CARGO_HOME/bin/rustup"\n'
+        'chmod +x "$CARGO_HOME/bin/rustup"\n'
+        "INSTALLER\n",
+    )
+    return fake_bin
+
+
 def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     tmp_path: Path,
 ) -> None:
@@ -166,21 +188,7 @@ def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     runner_temp.mkdir()
     github_path = tmp_path / "github path"
     github_env = tmp_path / "github env"
-    # A fake `curl` whose installer records its arguments and creates the
-    # proxy where rustup-init would, so the test needs no network.
-    fake_bin = tmp_path / "fake bin"
-    fake_bin.mkdir()
-    _write_executable(
-        fake_bin / "curl",
-        "#!/usr/bin/env bash\n"
-        "cat <<'INSTALLER'\n"
-        'printf "%s\\n" "$@" > "$RUNNER_TEMP/installer-args"\n'
-        'printf "%s\\n" "$CARGO_HOME" "$RUSTUP_HOME" > "$RUNNER_TEMP/installer-env"\n'
-        'mkdir -p "$CARGO_HOME/bin"\n'
-        'printf "#!/bin/sh\\n" > "$CARGO_HOME/bin/rustup"\n'
-        'chmod +x "$CARGO_HOME/bin/rustup"\n'
-        "INSTALLER\n",
-    )
+    fake_bin = _fake_rustup_installer(tmp_path)
 
     result = _run_helper(
         path_entries=(fake_bin, Path("/usr/bin"), Path("/bin")),
@@ -207,6 +215,45 @@ def test_unusable_cargo_proxy_on_a_runner_gets_a_job_local_rustup(
     )
     assert candidate.read_bytes() == before
     assert sorted(path.name for path in home.iterdir()) == []
+
+
+def test_job_local_rustup_starts_from_empty_homes(tmp_path: Path) -> None:
+    # A self-hosted runner kept RUNNER_TEMP between jobs: a later job found a 1.92.0
+    # toolchain without rustc, and rustup reported it "unchanged" instead of
+    # reinstalling it.  Leftovers from an earlier job must not survive.
+    cargo_home = tmp_path / "shared cargo home"
+    (cargo_home / "bin").mkdir(parents=True)
+    (cargo_home / "bin" / "rustup").write_text("not executable", encoding="utf-8")
+    home = tmp_path / "runner home"
+    home.mkdir()
+    runner_temp = tmp_path / "runner temp"
+    stale_toolchain = (
+        runner_temp
+        / "atune-rustup-home"
+        / "toolchains"
+        / "1.92.0-x86_64-unknown-linux-gnu"
+    )
+    (stale_toolchain / "lib").mkdir(parents=True)
+    (stale_toolchain / "lib" / "librustc_driver.so").write_text("", encoding="utf-8")
+    stale_cargo = runner_temp / "atune-cargo-home" / "bin" / "cargo"
+    stale_cargo.parent.mkdir(parents=True)
+    stale_cargo.write_text("", encoding="utf-8")
+    fake_bin = _fake_rustup_installer(tmp_path)
+
+    result = _run_helper(
+        path_entries=(fake_bin, Path("/usr/bin"), Path("/bin")),
+        cargo_home=cargo_home,
+        github_path=tmp_path / "github path",
+        home=home,
+        runner_temp=runner_temp,
+        github_env=tmp_path / "github env",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not stale_toolchain.exists()
+    assert not stale_cargo.exists()
+    assert (runner_temp / "atune-rustup-home").is_dir()
+    assert (runner_temp / "atune-cargo-home" / "bin" / "rustup").is_file()
 
 
 def test_absent_cargo_proxy_leaves_pinned_action_installation_unchanged(

@@ -70,7 +70,7 @@ use atune_core::Result;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::pareto::{dominates, hypervolume, is_feasible};
-use atune_core::sampler::{Nsga2, Sampler};
+use atune_core::sampler::{Nsga2, Nsga3, Sampler, Tpe};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use std::f64::consts::FRAC_PI_2;
@@ -751,21 +751,63 @@ pub enum MoSearcher {
     /// Uniform independent sampling — the baseline every claim is measured
     /// against.
     Random,
-    /// The Tree-structured Parzen Estimator. Recorded honestly rather than
-    /// omitted: TPE is *not* multi-objective-aware (it models one scalar
-    /// objective), so what it does on a multi-objective study is a real question
-    /// a reader will ask.
+    /// The Tree-structured Parzen Estimator at its **defaults**. Recorded
+    /// honestly rather than omitted: default [`Tpe`] is *not*
+    /// multi-objective-aware — with more than one direction it falls back to
+    /// the uniform [`Random`](atune_core::sampler::Random) draw (the legacy
+    /// behavior [`Tpe::with_hssp`] documents), so on these problems it samples
+    /// exactly what [`Random`](MoSearcher::Random) samples. The MOTPE split is
+    /// the opt-in [`TpeHssp`](MoSearcher::TpeHssp).
     Tpe,
     /// The real [`Nsga2`].
     Nsga2,
     /// The regression sentinel: NSGA-II with **crowding distance deleted**
     /// ([`CrowdlessNsga2`]).
     CrowdBlind,
+    /// [`Tpe`] with the opt-in Optuna 5-style multi-objective split
+    /// ([`Tpe::with_hssp`]): nondomination-rank fronts, HSSP (exact
+    /// hypervolume subset selection) on the partial front — MOTPE. Measured by
+    /// the `atune-mo-suite` harness, not gated by the oracle.
+    TpeHssp,
+    /// The opt-in reference-point [`Nsga3`], at the same population as
+    /// [`Nsga2`](MoSearcher::Nsga2). Measured by the `atune-mo-suite` harness,
+    /// not gated by the oracle.
+    Nsga3,
 }
 
 impl MoSearcher {
     /// Every searcher, in a fixed order.
     pub const ALL: [Self; 4] = [Self::Random, Self::Tpe, Self::Nsga2, Self::CrowdBlind];
+
+    /// The arms the `atune-mo-suite` measurement harness runs by default, in a
+    /// fixed order: the baseline, both TPE configurations, and both genetic
+    /// algorithms. Separate from [`ALL`](MoSearcher::ALL), which is the
+    /// oracle's gated set and stays unchanged.
+    pub const MEASURED: [Self; 5] = [
+        Self::Random,
+        Self::Tpe,
+        Self::TpeHssp,
+        Self::Nsga2,
+        Self::Nsga3,
+    ];
+
+    /// Every searcher this module can build, in a fixed order.
+    pub const EVERY: [Self; 6] = [
+        Self::Random,
+        Self::Tpe,
+        Self::TpeHssp,
+        Self::Nsga2,
+        Self::Nsga3,
+        Self::CrowdBlind,
+    ];
+
+    /// The searcher whose [`label`](MoSearcher::label) is `label`, if any.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::EVERY
+            .into_iter()
+            .find(|searcher| searcher.label() == label)
+    }
 
     /// The lowercase label used in reports and assertion messages.
     #[must_use]
@@ -775,6 +817,8 @@ impl MoSearcher {
             Self::Tpe => "tpe",
             Self::Nsga2 => "nsga2",
             Self::CrowdBlind => "nsga2-no-crowding",
+            Self::TpeHssp => "tpe-hssp",
+            Self::Nsga3 => "nsga3",
         }
     }
 
@@ -790,6 +834,8 @@ impl MoSearcher {
             Self::Tpe => SamplerKind::Tpe.build(),
             Self::Nsga2 => Arc::new(Nsga2::with_population_size(population)?),
             Self::CrowdBlind => Arc::new(CrowdlessNsga2::with_population_size(population)?),
+            Self::TpeHssp => Arc::new(Tpe::new().with_hssp(true)),
+            Self::Nsga3 => Arc::new(Nsga3::with_population_size(population)?),
         })
     }
 }
@@ -1117,8 +1163,8 @@ pub fn run(searcher: MoSearcher, problem: &MoProblem, budget: u64, seed: u64) ->
     run_with_population(searcher, problem, budget, seed, POPULATION)
 }
 
-/// [`run`] with an explicit NSGA-II population size (ignored by the samplers that
-/// have no population).
+/// [`run`] with an explicit NSGA-II/NSGA-III population size (ignored by the
+/// samplers that have no population).
 ///
 /// Drives the **real** [`Study`] loop — single worker,
 /// [`ManualClock`], [`MemStorage`](atune_core::storage::MemStorage) — rather than
@@ -1347,6 +1393,35 @@ mod tests {
             let b = run(searcher, &problem, 48, 3).unwrap();
             assert_eq!(a, b, "{} is not reproducible", searcher.label());
         }
+    }
+
+    #[test]
+    fn the_measured_arms_are_reproducible_and_labelled_uniquely() {
+        let problem = MoProblem::zdt1(6).unwrap();
+        for searcher in [MoSearcher::TpeHssp, MoSearcher::Nsga3] {
+            let a = run(searcher, &problem, 48, 3).unwrap();
+            let b = run(searcher, &problem, 48, 3).unwrap();
+            assert_eq!(a, b, "{} is not reproducible", searcher.label());
+            assert_eq!(a.evaluations(), 48);
+        }
+        for searcher in MoSearcher::EVERY {
+            assert_eq!(MoSearcher::from_label(searcher.label()), Some(searcher));
+        }
+        assert_eq!(MoSearcher::from_label("motpe"), None);
+    }
+
+    /// Default TPE has no multi-objective model: on a multi-objective study it
+    /// draws exactly what uniform random search draws, and only the opt-in HSSP
+    /// split departs from it. The measurement harness depends on knowing which
+    /// arm is MOTPE.
+    #[test]
+    fn default_tpe_is_random_on_a_multi_objective_study_and_hssp_is_not() {
+        let problem = MoProblem::zdt1(6).unwrap();
+        let random = run(MoSearcher::Random, &problem, 48, 5).unwrap();
+        let tpe = run(MoSearcher::Tpe, &problem, 48, 5).unwrap();
+        let motpe = run(MoSearcher::TpeHssp, &problem, 48, 5).unwrap();
+        assert_eq!(tpe.values, random.values);
+        assert_ne!(motpe.values, random.values);
     }
 
     /// The feasibility **rates** count what actually happened, including nothing.

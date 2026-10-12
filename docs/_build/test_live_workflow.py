@@ -533,6 +533,7 @@ def test_secret_scan_is_pinned_redacted_and_covers_full_history() -> None:
         if step.get("name") == "retain successful redacted secret-scan evidence"
     )
     assert retained["if"] == "success()"
+    assert "retain_outputs.sh gitleaks-evidence" in retained["run"]
 
 
 def test_staging_and_release_wheel_matrices_match() -> None:

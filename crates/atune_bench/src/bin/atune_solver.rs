@@ -20,87 +20,35 @@
 //!   GP-EI sampler, `cmaes` the CMA-ES one, and `auto` the rule-based picker
 //!   (which can resolve to an exhaustive `Grid` — see [`atune_bench::kurobako`]
 //!   for what the adapter does when a grid runs out).
-//! - `--budget <trials>` (default [`DEFAULT_BUDGET_TRIALS`]) — the trial budget
+//! - `--budget <trials>` (default `DEFAULT_BUDGET_TRIALS`, 100) — the trial budget
 //!   the recipe will actually run. **kurobako never transmits its budget to a
 //!   solver**, so it cannot be discovered; only `--sampler auto` reads it (its
 //!   rule ladder is budget-dependent), and for every other sampler it is inert.
 //!   A recipe that runs `kurobako studies --budget 200` should pass
 //!   `--budget 200` here too, or `auto` decides for the wrong study.
+//! - `--opt-in <setting>` (repeatable; none by default) — switches on one of
+//!   the sampler's opt-in settings, which are off by default:
+//!   `log-scoring`, `multivariate`, `discrete-kernels` (tpe); `scramble`,
+//!   `halton` (sobol); `ard`, `mixed-space` (gp); `active`, `separable`,
+//!   `margin` (cmaes); `gp-cost-budget` (auto). A setting of another sampler is
+//!   an error, as is `separable` with `margin`. Without the flag, seeded output
+//!   is unchanged.
+//! - `--gp-cost-budget <units>` — `gp-cost-budget` with an explicit budget
+//!   instead of `DEFAULT_GP_COST_BUDGET` (`--sampler auto` only).
 //!
-//! All translation, sampling and history live in the library, so this file stays
-//! a thin, untestable-by-nature I/O shell while the logic is unit-tested next to
-//! the protocol (and the binary itself is driven end to end by
+//! Flag parsing ([`atune_bench::kurobako::SolverArgs`]), translation, sampling
+//! and history live in the library, so this file stays a thin,
+//! untestable-by-nature I/O shell while the logic is unit-tested next to the
+//! protocol (and the binary itself is driven end to end by
 //! `tests/solver_cli.rs` and `tests/kurobako_wire.rs`).
 
-use atune_bench::SamplerKind;
-use atune_bench::kurobako::{Adapter, DEFAULT_BUDGET_TRIALS, SolverMessage};
-use atune_core::study::Budget;
+use atune_bench::kurobako::{SolverArgs, SolverMessage};
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
-/// The one-line usage string, also printed for `--help`.
-///
-/// Lists every label [`SamplerKind::parse`] accepts, `qmc` included: a flag the
-/// parser takes but the help hides is a flag nobody can discover, and the README
-/// documents it.
-const USAGE: &str = "usage: atune-solver \
-    [--sampler random|sobol|qmc|tpe|gp|cmaes|auto] [--budget <trials>]";
-
-/// Everything the command line can say.
-#[derive(Debug, Clone, Copy)]
-struct Options {
-    /// The sampler every session runs.
-    kind: SamplerKind,
-    /// The declared trial budget, read only by `--sampler auto`.
-    budget: u64,
-}
-
-/// Reads the flags, defaulting to TPE and [`DEFAULT_BUDGET_TRIALS`].
-///
-/// Hand-rolled rather than `clap`: two flags do not justify a dependency on the
-/// benchmark path, and the error strings are the whole user interface here.
-fn parse_options() -> Result<Options, String> {
-    let mut args = std::env::args().skip(1);
-    let mut options = Options {
-        kind: SamplerKind::Tpe,
-        budget: DEFAULT_BUDGET_TRIALS,
-    };
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--sampler" | "-s" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--sampler needs a value".to_owned())?;
-                options.kind = SamplerKind::parse(&value).map_err(|bad| {
-                    format!("unknown sampler `{bad}` (want random|sobol|qmc|tpe|gp|cmaes|auto)")
-                })?;
-            }
-            "--budget" | "-b" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--budget needs a value".to_owned())?;
-                let trials: u64 = value
-                    .parse()
-                    .map_err(|_| format!("invalid budget `{value}` (want a trial count)"))?;
-                // A zero budget describes a study that runs no trials, which no
-                // recipe means; rejecting it keeps `auto`'s rule ladder from
-                // being handed a shape that cannot occur.
-                if trials == 0 {
-                    return Err("--budget must be at least 1".to_owned());
-                }
-                options.budget = trials;
-            }
-            "--help" | "-h" => return Err(USAGE.to_owned()),
-            other => return Err(format!("unexpected argument `{other}`")),
-        }
-    }
-    Ok(options)
-}
-
 /// The stdio message loop.
 fn run() -> Result<(), String> {
-    let options = parse_options()?;
-    let mut adapter = Adapter::new(options.kind).with_budget(Budget::trials(options.budget));
+    let mut adapter = SolverArgs::parse(std::env::args().skip(1))?.adapter();
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

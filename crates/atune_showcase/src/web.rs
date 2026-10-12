@@ -26,8 +26,8 @@ use crate::app::{Pace, Session, View, compact};
 use crate::belief::{self, ModelMap};
 use crate::chart::ChartKind;
 use crate::controller::{
-    Controller, MAX_BUDGET, MIN_BUDGET, PauseReason, RunConfig, SamplerChoice, SchedulerChoice,
-    Status, TrialOrigin, TrialOutcome, TrialRecord, clamp_budget,
+    Controller, MIN_BUDGET, PauseReason, RunConfig, SamplerChoice, SchedulerChoice, Status,
+    TrialOrigin, TrialOutcome, TrialRecord, clamp_budget,
 };
 use crate::landscape::{self, BrushKind, BrushSize, Landscape};
 use crate::problem::Problem;
@@ -69,7 +69,8 @@ struct Requested {
 
 /// Reads the run and view from the query keys the share link writes:
 /// `function`, `f`, `sampler`, `scheduler`, `seed`, `trials`, `pace`, `map`,
-/// `chart` and `contours`. None of them is a gallery key (`view`, `study`,
+/// `chart` and `contours`. Without a `function` key the page runs `CartPole`
+/// every other key keeps its default from before. None of them is a gallery key (`view`, `study`,
 /// `trial`, `param`), which `index.html` forwards to the gallery.
 fn requested(search: &str) -> Requested {
     // `URLSearchParams` reads `+` as a space, as the form encoding that
@@ -90,16 +91,28 @@ fn requested(search: &str) -> Requested {
             };
             Problem::custom(landscape)
         }
-        slug => slug
-            .and_then(Problem::from_slug)
-            .unwrap_or(Problem::Rastrigin),
+        slug => known(
+            "function",
+            slug.map(str::to_owned),
+            Problem::from_slug,
+            &mut problems,
+        )
+        .unwrap_or(Problem::Cartpole),
     };
-    let sampler = first("sampler")
-        .and_then(|slug| SamplerChoice::from_slug(&slug))
-        .unwrap_or(SamplerChoice::Tpe);
-    let scheduler = first("scheduler")
-        .and_then(|slug| SchedulerChoice::from_slug(&slug))
-        .unwrap_or(SchedulerChoice::None);
+    let sampler = known(
+        "sampler",
+        first("sampler"),
+        SamplerChoice::from_slug,
+        &mut problems,
+    )
+    .unwrap_or(SamplerChoice::Tpe);
+    let scheduler = known(
+        "scheduler",
+        first("scheduler"),
+        SchedulerChoice::from_slug,
+        &mut problems,
+    )
+    .unwrap_or(SchedulerChoice::None);
     let mut config = RunConfig::demo(problem, sampler, scheduler);
     if let Some(text) = first("seed") {
         match parse_seed(&text) {
@@ -116,7 +129,7 @@ fn requested(search: &str) -> Requested {
                 config = config.with_budget(trials);
                 if config.budget != trials {
                     problems.push(format!(
-                        "The link asked for {trials} trials; a run takes {MIN_BUDGET} to {MAX_BUDGET}, so this one takes {}.",
+                        "The link asked for {trials} trials; a run takes at least {MIN_BUDGET}, so this one takes {}.",
                         config.budget
                     ));
                 }
@@ -129,23 +142,45 @@ fn requested(search: &str) -> Requested {
     }
     let defaults = View::default();
     let view = View {
-        map: first("map")
-            .and_then(|slug| ModelMap::from_slug(&slug))
-            .unwrap_or(defaults.map),
-        chart: first("chart")
-            .and_then(|slug| ChartKind::from_slug(&slug))
+        map: known(
+            "model map",
+            first("map"),
+            ModelMap::from_slug,
+            &mut problems,
+        )
+        .unwrap_or(defaults.map),
+        chart: known("chart", first("chart"), ChartKind::from_slug, &mut problems)
             .unwrap_or(defaults.chart),
         contours: first("contours").map_or(defaults.contours, |text| {
             !matches!(text.as_str(), "0" | "off" | "false" | "no")
         }),
     };
+    let pace = known("speed", first("pace"), Pace::from_slug, &mut problems);
     Requested {
         config,
-        pace: first("pace").and_then(|slug| Pace::from_slug(&slug)),
+        pace,
         view,
         formula_problem,
         problems,
     }
+}
+
+/// Parses a query value with `parse`, adding a sentence to `problems` when a
+/// value is present but not one the page offers.
+fn known<T>(
+    what: &str,
+    text: Option<String>,
+    parse: impl Fn(&str) -> Option<T>,
+    problems: &mut Vec<String>,
+) -> Option<T> {
+    let text = text?;
+    let parsed = parse(&text);
+    if parsed.is_none() {
+        problems.push(format!(
+            "The link's {what} {text:?} was not used: the page offers no such {what}."
+        ));
+    }
+    parsed
 }
 
 fn parse_seed(text: &str) -> Option<u64> {
@@ -157,7 +192,7 @@ fn seed_rule() -> String {
 }
 
 fn budget_rule() -> String {
-    format!("a run takes a whole number of trials from {MIN_BUDGET} to {MAX_BUDGET}.")
+    format!("a run takes a whole number of trials, at least {MIN_BUDGET}.")
 }
 
 async fn run() -> Result<(), String> {
@@ -172,11 +207,9 @@ async fn run() -> Result<(), String> {
         .ok()
         .flatten()
         .is_some_and(|query| query.matches());
-    let pace = request.pace.unwrap_or(if reduced_motion {
-        Pace::Slow
-    } else {
-        Pace::Normal
-    });
+    // The fastest pace by default, reduced motion included: a run then
+    // fills in within a few frames rather than animating trial by trial.
+    let pace = request.pace.unwrap_or(Pace::Max);
     let controller = Controller::new(request.config).map_err(|error| error.to_string())?;
     let mut session = Session::new(controller, pace, reduced_motion);
     session.view = request.view;
@@ -413,7 +446,7 @@ fn wire_run(
                 }
                 (clamped != trials).then(|| {
                     format!(
-                        "A run takes {MIN_BUDGET} to {MAX_BUDGET} trials, so {trials} became {clamped}."
+                        "A run takes at least {MIN_BUDGET} trials, so {trials} became {clamped}."
                     )
                 })
             }
@@ -674,6 +707,9 @@ struct Dom {
     progress: Element,
     canvas: Element,
     rows: Element,
+    column_x: Element,
+    column_y: Element,
+    chart_params: Element,
     /// A sentence about the last seed or trial count that could not be used
     /// as given, shared with the handlers that set it.
     notice: Shared<Option<String>>,
@@ -738,6 +774,9 @@ impl Dom {
             progress: element(document, "atune-progress")?,
             canvas: element(document, "atune_canvas")?,
             rows: element(document, "atune-trials")?,
+            column_x: element(document, "atune-column-x")?,
+            column_y: element(document, "atune-column-y")?,
+            chart_params: element(document, "atune-chart-params")?,
             notice: Rc::new(RefCell::new(None)),
             user_changed: false,
             written_formula: None,
@@ -800,6 +839,19 @@ impl Dom {
         let _ = self
             .progress
             .set_attribute("max", &config.budget.to_string());
+        // The table keeps its `x` and `y` columns; for CartPole the
+        // headers and the chart option also say what the parameters are.
+        let [column_x, column_y, chart] = match config.problem.bounds() {
+            [bx, by] if config.problem.is_learner() => [
+                format!("x: {}", bx.label),
+                format!("y: {}", by.label),
+                "log10 step size and noise".to_owned(),
+            ],
+            _ => ["x".to_owned(), "y".to_owned(), "x and y".to_owned()],
+        };
+        self.column_x.set_text_content(Some(&column_x));
+        self.column_y.set_text_content(Some(&column_y));
+        self.chart_params.set_text_content(Some(&chart));
     }
 
     fn sync_run(&mut self, session: &Session) {
@@ -823,7 +875,7 @@ impl Dom {
         self.reset
             .set_disabled(status == &Status::Ready && done == 0);
         let problem = &config.problem;
-        let note = if problem.landscape().is_some() {
+        let note = if problem.landscape().is_some() || problem.is_learner() {
             problem.description().into_owned()
         } else {
             format!("{} {}.", problem.description(), problem.formula())
@@ -832,7 +884,7 @@ impl Dom {
         self.sampler_note
             .set_text_content(Some(&config.sampler_note()));
         self.scheduler_note
-            .set_text_content(Some(config.scheduler.description()));
+            .set_text_content(Some(&config.scheduler_note()));
         self.trial_note.set_text_content(Some(&config.trial_note()));
 
         // The running sentence has no trial count, so the live region speaks
@@ -885,7 +937,9 @@ impl Dom {
             &best.map_or_else(|| "—".to_owned(), |best| compact(best.value)),
         ));
         self.stat_gap_label
-            .set_text_content(Some(if problem.optimum_is_known() {
+            .set_text_content(Some(if problem.is_learner() {
+                "Gap to lower bound"
+            } else if problem.optimum_is_known() {
                 "Gap to minimum"
             } else {
                 "Gap to grid minimum"
@@ -953,6 +1007,7 @@ impl Dom {
             self.attribute("root", "data-chart", view.chart.slug().to_owned());
             self.attribute("root", "data-contours", u8::from(view.contours).to_string());
             self.attribute("stage", "data-map", view.map.slug().to_owned());
+            self.attribute("stage", "data-function", config.problem.slug().to_owned());
             let link = share_query(session);
             let _ = self.share.set_attribute("href", &link);
             let _ = self.formula_link.set_attribute("href", &link);
@@ -982,6 +1037,22 @@ impl Dom {
         self.attribute("root", "data-plot", rect(painted.function));
         self.attribute("root", "data-model-plot", rect(painted.model));
         self.attribute("root", "data-chart-plot", rect(painted.chart));
+        self.attribute("root", "data-policy-plot", rect(painted.policy));
+        self.attribute(
+            "root",
+            "data-landscape-ms",
+            session
+                .landscape_seconds()
+                .map_or_else(String::new, |seconds| format!("{:.0}", seconds * 1000.0)),
+        );
+        self.attribute(
+            "root",
+            "data-landscape",
+            session.landscape_progress().map_or_else(
+                || "ready".to_owned(),
+                |(done, total)| format!("{done}/{total}"),
+            ),
+        );
         self.attribute(
             "root",
             "data-model-points",
@@ -1087,6 +1158,11 @@ fn canvas_label(session: &Session) -> String {
     let problem = &config.problem;
     let function = if problem.landscape().is_some() {
         "your custom function".to_owned()
+    } else if problem.is_learner() {
+        format!(
+            "the {} landscape, each cell the value of one full training run,",
+            problem.label()
+        )
     } else {
         format!("the {} function", problem.label())
     };
@@ -1104,7 +1180,15 @@ fn canvas_label(session: &Session) -> String {
         }
         ChartKind::Values => "a chart of each trial's value with the best value so far",
         ChartKind::Gap => "a log-scale chart of each trial's gap to the minimum",
+        ChartKind::Params if problem.is_learner() => {
+            "a chart of each trial's log10 step size and log10 noise"
+        }
         ChartKind::Params => "a chart of each trial's x and y",
+    };
+    let policy = if problem.is_learner() {
+        ", and an animation of the best completed trial's policy balancing the pole"
+    } else {
+        ""
     };
     let drawing = if problem.landscape().is_some() && session.brush.kind.is_some() {
         " With drawing on, a click or drag on the heatmap adds valleys or hills to the formula."
@@ -1112,7 +1196,7 @@ fn canvas_label(session: &Session) -> String {
         ""
     };
     format!(
-        "Heatmap of {function} with the sampled points{model}, and {chart}. The same values are listed in the trial table below.{drawing}"
+        "Heatmap of {function} with the sampled points{model}, and {chart}{policy}. The same values are listed in the trial table below.{drawing}"
     )
 }
 
@@ -1132,7 +1216,11 @@ fn model_note(config: &RunConfig, map: ModelMap) -> String {
     note.push_str(match map {
         ModelMap::Off => "",
         ModelMap::Mean => {
-            " It shows the predicted value in the colors of f(x, y); the diamond marks the predicted lowest point."
+            if config.problem.is_learner() {
+                " It shows the predicted value in the heatmap's colors; the diamond marks the predicted lowest point."
+            } else {
+                " It shows the predicted value in the colors of f(x, y); the diamond marks the predicted lowest point."
+            }
         }
         ModelMap::Deviation => {
             " It shows the model's standard deviation, which is largest far from every trial."
@@ -1235,7 +1323,13 @@ fn best_sentence(controller: &Controller) -> String {
         ),
         all => format!("at {} points (the white crosses)", all.len()),
     };
-    let reference = if problem.optimum_is_known() {
+    let reference = if problem.is_learner() {
+        format!(
+            "{} is a lower bound: it would mean balancing the pole for all {} steps from the first epoch on.",
+            problem.optimum(),
+            crate::cartpole::MAX_STEPS
+        )
+    } else if problem.optimum_is_known() {
         format!("The global minimum is {} {minimum}.", problem.optimum())
     } else {
         format!(
@@ -1251,7 +1345,7 @@ fn best_sentence(controller: &Controller) -> String {
                 .bounds()
                 .iter()
                 .zip(&best.params)
-                .map(|(bound, value)| format!("{} = {value:.4}", bound.name))
+                .map(|(bound, value)| format!("{} = {value:.4}", bound.label))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(

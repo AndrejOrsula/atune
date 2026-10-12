@@ -38,7 +38,7 @@ about a type:
   [a space-exhausted error](../reference/errors.md#errorspaceexhausted). That is a
   normal end rather than a failure: the search is over.
 - **`Qmc` is stateless without being memoryless.** The *n*-th Sobol point is a
-  pure function of *n*, so it belongs in the first grade — but it is *placed*
+  pure function of *n* (and of the scramble seed, fixed at construction), so it belongs in the first grade — but it is *placed*
   with the previous *n* − 1 in mind, and that is where its lower-discrepancy
   coverage comes from. Statelessness is a property of what a sampler reads, not
   of how much it knows.

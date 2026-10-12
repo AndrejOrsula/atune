@@ -46,6 +46,14 @@ path = "src/bin/atune_bench.rs"
 # target under `cargo doc`; suppress it (rust-lang/cargo#6313).
 doc = false
 
+# The multi-objective measurement harness: every ZDT/DTLZ problem x every
+# multi-objective arm x a seed block, with paired win rates and Wilcoxon
+# signed-rank p-values. A measurement, never a gate.
+[[bin]]
+name = "atune-mo-suite"
+path = "src/bin/atune_mo_suite.rs"
+doc = false
+
 [dependencies]
 # Without `overhead`, the workspace's `default-features = false` entry keeps
 # `atune_core` WITHOUT `system`: the harness lives entirely at the sampler seam

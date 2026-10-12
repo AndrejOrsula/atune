@@ -33,9 +33,12 @@ class PublicBenchmarkTableTests(unittest.TestCase):
         document = self.docs_path.read_text()
         generated = self.expected_block()
         rendered = SUMMARIZE.replace_public_ackley_table(document, generated)
+        begin = document.index(SUMMARIZE.PUBLIC_ACKLEY_BEGIN)
+        end = document.index(SUMMARIZE.PUBLIC_ACKLEY_END, begin)
 
-        self.assertIn(
-            "It is here because it is a problem where atune's arms lose", rendered
+        self.assertTrue(rendered.startswith(document[:begin]))
+        self.assertTrue(
+            rendered.endswith(document[end + len(SUMMARIZE.PUBLIC_ACKLEY_END) :])
         )
         self.assertTrue(SUMMARIZE.public_ackley_table_matches(rendered, generated))
         self.assertEqual(
@@ -405,7 +408,8 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
         self.assertIn("$RUNNER_TEMP/atune-benchmark-page", workflow)
         self.assertIn('ARTIFACTS="$RUNNER_TEMP/kurobako-out"', workflow)
         self.assertIn('ARTIFACTS="$RUNNER_TEMP/atune-benchmark-page"', workflow)
-        self.assertIn("${{ runner.temp }}/atune-benchmark-docs.md", workflow)
+        self.assertIn('"$RUNNER_TEMP/atune-benchmark-docs.md"', workflow)
+        self.assertIn("retain_outputs.sh --allow-missing benchmark-page", workflow)
         for output in ("summary.json", "benchmark.html"):
             self.assertIn(output, workflow)
             self.assertIn(f'cp \\"$candidate_dir/{output}\\"', workflow)
@@ -434,16 +438,17 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("KUROBAKO_PIN=${KUROBAKO_PIN:-0.2.10}", suite)
         self.assertNotIn("0.2.10", suite)
 
-    def test_reproduction_recipes_use_hash_locked_reference_packages(self):
+    def test_reproduction_recipe_lives_in_harness_readme(self):
         readme = (HERE / "README.md").read_text()
         docs = (HERE.parents[2] / "docs/explanation/benchmarks.md").read_text()
         lock_input = (
             HERE.parents[2] / ".github/release/python-benchmark-requirements.in"
         ).read_text()
 
-        for text in (readme, docs):
-            self.assertIn("python-benchmark-requirements.txt", text)
-            self.assertIn("--require-hashes", text)
+        self.assertIn("python-benchmark-requirements.txt", readme)
+        self.assertIn("--require-hashes", readme)
+        self.assertIn("crate benchmark README", docs)
+        self.assertIn("#running-it", docs)
         for pin in (
             "optuna==4.9.0",
             "kurobako==0.2.1",

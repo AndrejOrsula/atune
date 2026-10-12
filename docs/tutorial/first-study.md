@@ -99,7 +99,7 @@ parameters off it:
 {{ code_block("rastrigin", section="parity") }}
 
 `cargo dev check-parity` runs both arms and compares this block field by field,
-floats bit for bit; the [parity gate](../project/parity-gate.md) explains the
+floats bit for bit; the [parity gate](../project/contributing.md#the-parity-gate) explains the
 format.
 
 ## What to change next

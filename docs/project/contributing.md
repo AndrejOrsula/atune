@@ -9,10 +9,9 @@ Everything here is runnable locally. There is no gate that only exists in CI.
 
 ## Core project rules
 
-1. **No new unreviewed `unsafe`.** Workspace crates forbid it except
-   `atune_py`, which sets `unsafe_code = "deny"` and documents its four
-   hand-written binding operations at the operation sites. Any widening needs a
-   soundness argument and focused tests.
+1. **No new unreviewed `unsafe`.** Workspace crates forbid it except for the
+   reviewed operations in `atune_py`.
+   Any widening needs a soundness argument and focused tests.
 1. **No panics on library paths.** `Result` and `thiserror`; `unwrap`/`expect`
    only in tests or provably-infallible spots that carry a comment saying why.
 1. **`atune_core` stays browser-clean.** No clock, no filesystem, no threads in
@@ -198,14 +197,36 @@ on stable.
 
 ## The parity gate
 
-Gate 13 has its own page: [the parity gate](parity-gate.md).
+Gate 13 runs the Rust and Python arms of every pair in `examples/parity.toml`.
+Each prints a canonical `atune-parity/1` block (study, seed, trial count,
+sampler, and the winning trial's number, value, and parameters); the header and
+strings must be byte-equal, keys in the same ascending order, and floats equal as
+raw `f64` bits. A failure names the pair, the first differing key, and both bit
+patterns. In order:
+
+1. **One arm of a pair changed.** Change the other to the same operation order,
+   with no fused multiply-add on either side (`f64::mul_add` has no pre-3.13
+   Python counterpart).
+1. **A sampler, scheduler, or seed derivation changed on purpose.** Re-bless with
+   `ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden` and read the
+   golden diff; it is the record of the behavior change.
+1. **Only `best.value` differs in the last bits.** Run both arms on one machine:
+   `f64::cos` and `math.cos` use the platform libm, and the goldens name the
+   platform they were blessed on.
+1. **The trial count differs.** A history-dependent sampler or scheduler is
+   running in parallel; parity examples using one run with parallelism one.
+1. **None of the above.** A real determinism bug; fix it.
+
+Never add a tolerance or delete a pair to quiet the gate. Every Rust and Python
+example under `examples/` appears in `examples/parity.toml` as a `[[pair]]` or
+an `[[unpaired]]` entry with a reason; an objective that cannot be spelled
+identically in both languages may use `compare = "params-only"` (parameters and
+trial number bit-equal, value within a declared tolerance), also with a reason.
 
 ## Generated pages are not edited
 
-`cargo dev generate-all` writes the outputs listed in
-`crates/atune_dev/README.md` from the code's own registries; gate 9 fails on
-drift. Never hand-edit one: change the code, run
-`cargo dev generate-all --mode write`, and commit both.
+See [`atune_dev`'s generator guide](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_dev/README.md#where-the-sources-of-truth-live)
+for output ownership and regeneration. Never hand-edit generated pages.
 
 ## Documentation rules
 
@@ -232,7 +253,7 @@ Commit messages follow the repository's existing convention: a type and scope,
 then what changed — `docs(guide): …`, `feat(core): …`, `fix(cli): …`.
 
 Report a bug as a GitHub issue with the smallest reproduction you can manage,
-including the version or commit, the platform, and whether it reproduces with a
+including the version or commit, platform, and whether it reproduces with a
 single thread. Report a suspected vulnerability
 privately through [GitHub security advisories](https://github.com/AndrejOrsula/atune/security/advisories/new).
 

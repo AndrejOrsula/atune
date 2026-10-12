@@ -5,20 +5,24 @@ Usage (after `trunk build` of the showcase into SITE and of the gallery into
 SITE/gallery):
 
     cargo run -p atune_showcase -- --trials > HOST
-    cargo run -p atune_showcase -- --trials --seed 7 --budget 100 --run rastrigin/tpe/none --run rosenbrock/grid/none \
-        --run himmelblau/gp/asha --run ackley/cmaes/none > CONFIGURED
+    cargo run -p atune_showcase -- --trials --seed 7 --budget 324 --run cartpole/tpe/asha --run rastrigin/tpe/none \
+        --run rosenbrock/grid/none --run himmelblau/gp/asha --run ackley/cmaes/none > CONFIGURED
     python3 crates/atune_showcase/scripts/browser_check.py --site SITE --host HOST --configured CONFIGURED --out OUT
 
-The host prints every function × sampler × scheduler combination, the
-default custom formula included; the check runs a cross-section of them
-(`RUNS`: every sampler, every scheduler, every function, and mixed
-combinations) in the browser, then types, applies, links and draws custom
-functions, and runs the `CONFIGURED_RUNS` with the seed, trial count,
-speed and view set from the query and from the controls. Every browser
-run must list the host's trials exactly as the page's table formats them. Bit-exactness is
-per platform for samplers that use transcendental functions
-(`docs/concepts/determinism.md`), so only the unscheduled Rastrigin
-Random digest must equal the host's; other digests must repeat exactly within
+The host prints every problem × sampler × scheduler combination, CartPole
+and the default custom formula included; the check runs a cross-section of
+them (`RUNS`: every sampler, every scheduler, every problem, real CartPole
+training under no scheduler, pruners, PBT and Freeze-thaw, and mixed
+combinations) in the browser, checks the default CartPole page (its
+landscape computed in the page, the policy panel, the copy) and captures it
+mid-run and done, then types, applies, links and draws custom functions
+and runs the `CONFIGURED_RUNS` with the seed, trial count, speed and
+view set from the query and from the controls. Every browser run must
+list the host's trials exactly as the page's table formats them.
+Bit-exactness is per platform for samplers that use transcendental functions
+(`docs/concepts/determinism.md`), so only the unscheduled Random digests
+(`EXACT_RUNS`: Rastrigin's, and CartPole's, whose training is basic
+arithmetic) must equal the host's; other digests must repeat exactly within
 the browser build (Pause/Resume and Reset).
 
 The site is served from a loopback origin under a versioned path
@@ -60,9 +64,9 @@ VERSION_PATH = "/0.1.0/demo/"
 # Trial, x, y, value, best so far, outcome, trial seed.
 TABLE_COLUMNS = 7
 # The browser runs, as `function/sampler/scheduler`: every sampler alone on
-# Rastrigin, TPE under every scheduler, TPE on every function, and mixed
+# Rastrigin, TPE under every scheduler, TPE on every function, mixed
 # combinations that pair the remaining samplers with schedulers on other
-# functions.
+# functions, and CartPole trained unscheduled, pruned, forked and paused.
 RUNS = (
     *(
         f"rastrigin/{sampler}/none"
@@ -102,16 +106,42 @@ RUNS = (
     "ackley/cmaes/patient",
     "custom/tpe/none",
     "custom/gp/asha",
+    "cartpole/random/none",
+    "cartpole/tpe/none",
+    "cartpole/tpe/asha",
+    "cartpole/cmaes/median",
+    "cartpole/random/pbt",
+    "cartpole/gp/freeze-thaw",
+    "cartpole/dehb/hyperband",
 )
 DEFAULT_FORMULA = "0.1*(x^2 + y^2) - 3*exp(-((x - 2)^2 + (y + 1)^2)/2)"
 RANDOM_RUN = "rastrigin/random/none"
+# The default page's run (no `function` key) and its Random run.
+DEFAULT_RUN = "cartpole/tpe/none"
+CARTPOLE_RANDOM_RUN = "cartpole/random/none"
+# The runs whose digest must equal the host's bit for bit.
+EXACT_RUNS = (RANDOM_RUN, CARTPOLE_RANDOM_RUN)
+# What each scheduled CartPole run must show in its outcomes: real training
+# stopped by a pruner, forked by PBT, paused by Freeze-thaw.
+CARTPOLE_EVENTS = {
+    "cartpole/tpe/asha": "pruned at step",
+    "cartpole/cmaes/median": "pruned at step",
+    "cartpole/random/pbt": "fork of",
+    "cartpole/gp/freeze-thaw": "paused at step",
+    "cartpole/dehb/hyperband": "pruned at step",
+}
+# The learner's landscape: 49 × 49 cells, one training run each.
+LANDSCAPE_CELLS = 49 * 49
 # The runs repeated with another seed and trial count, against the host's
-# `--seed CONFIGURED_SEED --budget CONFIGURED_BUDGET --run ...` output: Grid's
-# 10 × 10 lattice fills the budget exactly, and GP-EI under ASHA and CMA-ES
-# exercise the model map and the search-distribution overlay.
+# `--seed CONFIGURED_SEED --budget CONFIGURED_BUDGET --run ...` output: the
+# budget is past the old 256-trial cap, Grid's 18 × 18 lattice fills it
+# exactly, GP-EI under ASHA and CMA-ES
+# exercise the model map and the search-distribution overlay, and CartPole
+# under ASHA prunes real training.
 CONFIGURED_SEED = 7
-CONFIGURED_BUDGET = 100
+CONFIGURED_BUDGET = 324
 CONFIGURED_RUNS = (
+    "cartpole/tpe/asha",
     "rastrigin/tpe/none",
     "rosenbrock/grid/none",
     "himmelblau/gp/asha",
@@ -451,11 +481,19 @@ def scenario_runs(
             )
             final["host_digest"] = digests[key]
             final["renderer"] = renderer(page)
-            if key == RANDOM_RUN:
+            if key in EXACT_RUNS:
                 check(
                     final["digest"] == digests[key],
                     f"{key}: digest {final['digest']} != host {digests[key]}",
                 )
+            if key in CARTPOLE_EVENTS:
+                event = CARTPOLE_EVENTS[key]
+                check(
+                    any(event in row[5] for row in table),
+                    f"{key}: no outcome says {event!r}",
+                )
+            if key.startswith("cartpole/"):
+                final["policy"] = policy_panel(page, key)
             best_rows = page.evaluate(
                 "document.querySelectorAll('#atune-trials tr.best').length"
             )
@@ -477,6 +515,133 @@ def scenario_runs(
             results[key] = final
         finally:
             page.disconnect()
+    return results
+
+
+def policy_panel(page: DevTools, what: str) -> list[float]:
+    """The policy panel's rectangle: painted, a strip below the maps and the
+    chart, in the canvas."""
+
+    frames(page)
+    canvas = page.evaluate(
+        "(() => { const r = document.getElementById('atune_canvas').getBoundingClientRect(); "
+        "return [r.width, r.height]; })()"
+    )
+    panel = plot(page, "policyPlot")
+    chart = plot(page, "chartPlot")
+    heatmap = plot(page, "plot")
+    check(
+        isinstance(canvas, list)
+        and panel is not None
+        and chart is not None
+        and heatmap is not None
+        and panel[2] >= 250
+        and panel[3] >= 150
+        and panel[0] >= 0
+        and panel[1] >= chart[1] + chart[3]
+        and panel[1] >= heatmap[1] + heatmap[3]
+        and panel[0] + panel[2] <= canvas[0] + 0.5
+        and panel[1] + panel[3] <= canvas[1] + 0.5,
+        f"{what}: policy panel {panel} against chart {chart} in canvas {canvas}",
+    )
+    return panel
+
+
+def scenario_default(browser: Browser, expect: str, out: Path, timeout: float) -> dict:
+    """The page without a query: CartPole with TPE. Its landscape is
+    trained in the page a few cells per frame, the policy panel waits for the
+    first completed trial, and the run, captured mid-run and done, repeats the
+    browser's own `DEFAULT_RUN` digest."""
+
+    results: dict[str, object] = {}
+    page = browser.page(VERSION_PATH)
+    try:
+        ready(page, timeout)
+        start = state(page)
+        shown = controls(page)
+        check(
+            start["run"] == DEFAULT_RUN
+            and shown["function"] == "cartpole"
+            and "CartPole" in str(start["status"])
+            and dataset(page)["budget"] == "100"
+            and shown["budget"] == "100"
+            and dataset(page)["pace"] == "max"
+            and shown["pace"] == str(PACES.index("max"))
+            and shown["pace_label"] == "as fast as possible",
+            f"the default page runs {start} with controls {shown}",
+        )
+        copy = page.evaluate(
+            "(() => { const t = (s) => document.querySelector(s).textContent; return {"
+            "lead: t('.lead'), note: t('#atune-function-note'), "
+            "trial: t('#atune-trial-note'), x: t('#atune-column-x'), "
+            "y: t('#atune-column-y'), groups: [...document.querySelectorAll("
+            "'#atune-function optgroup')].map(g => g.label), "
+            "first: document.querySelector('#atune-function option').value, "
+            "stage: document.getElementById('atune-stage').dataset.function, "
+            "minimum: getComputedStyle(document.querySelector('.legend-minimum')).display}; })()"
+        )
+        check(
+            isinstance(copy, dict)
+            and "real reinforcement learner" in copy["lead"]
+            and "full training run" in copy["lead"]
+            and "stops or forks runs" in copy["lead"]
+            and "Augmented Random Search" in copy["note"]
+            and "full training run" in copy["trial"]
+            and copy["x"] == "x: log10 step size"
+            and copy["y"] == "y: log10 noise"
+            and copy["groups"] == ["Reinforcement learning", "Test functions"]
+            and copy["first"] == "cartpole"
+            and copy["stage"] == "cartpole"
+            and copy["minimum"] == "none",
+            f"default page copy: {copy}",
+        )
+        progress = str(dataset(page).get("landscape", ""))
+        check(
+            progress == "ready" or progress.endswith(f"/{LANDSCAPE_CELLS}"),
+            f"landscape state {progress!r}",
+        )
+        policy_panel(page, "before the first trial")
+        # The default pace finishes within a few frames, so the mid-run
+        # capture slows the run down first; the pace never changes the trials.
+        slide(page, "quick")
+        click(page, "atune-toggle")
+        wait_for(
+            page,
+            "Number(document.getElementById('atune-showcase').dataset.trials) >= 12",
+            timeout,
+            "a dozen trials at 15 trials/s",
+        )
+        results["mid_run"] = capture(page, out, "default-cartpole-mid-run", (1280, 800))
+        mid = state(page)
+        check(mid["state"] == "running", f"mid-run state {mid}")
+        slide(page, "max")
+        final = run_to_done(page, timeout)
+        check(
+            final["trials"] == 100 and final["digest"] == expect,
+            f"the default run made {final['trials']} rows, digest {final['digest']} "
+            f"(the browser's {DEFAULT_RUN} run: {expect})",
+        )
+        wait_for(
+            page,
+            "document.getElementById('atune-showcase').dataset.landscape === 'ready'",
+            timeout,
+            "the CartPole landscape",
+        )
+        cost = page.evaluate(
+            "Number(document.getElementById('atune-showcase').dataset.landscapeMs)"
+        )
+        check(
+            isinstance(cost, (int, float)) and cost > 0,
+            f"no landscape timing: {cost!r}",
+        )
+        results["landscape_ms"] = cost
+        results["ms_per_training_run"] = round(cost / LANDSCAPE_CELLS, 3)
+        results["policy"] = policy_panel(page, "after the run")
+        results["done"] = capture(page, out, "default-cartpole-tpe-done", (1280, 800))
+        check(final["errors"] == 0, "console errors on the default page")
+        results["digest"] = final["digest"]
+    finally:
+        page.disconnect()
     return results
 
 
@@ -826,6 +991,8 @@ def scenario_custom(browser: Browser, out: Path, timeout: float) -> dict:
 
 
 def scenario_hidden(browser: Browser, expect: str, timeout: float) -> dict:
+    # No `function` key: the default CartPole problem, whose Random run must
+    # equal the host's.
     page = browser.page(f"{VERSION_PATH}?sampler=random&pace=slow")
     set_visibility = (
         "(() => {{ Object.defineProperty(document, 'visibilityState', "
@@ -969,7 +1136,7 @@ def scenario_settings(browser: Browser, expect: str, timeout: float) -> dict:
         ready(page, timeout)
         start = state(page)
         check(
-            dataset(page)["budget"] == "64" and dataset(page)["seed"] == "42",
+            dataset(page)["budget"] == "100" and dataset(page)["seed"] == "42",
             f"defaults: {dataset(page)}",
         )
         type_into(page, "atune-budget", "12")
@@ -981,19 +1148,27 @@ def scenario_settings(browser: Browser, expect: str, timeout: float) -> dict:
             and controls(page)["run_error"] == "",
             f"trials 12: {data}",
         )
-        type_into(page, "atune-budget", "1000")
+        type_into(page, "atune-budget", "100000")
         shown = controls(page)
         check(
-            dataset(page)["budget"] == "256"
-            and shown["budget"] == "256"
-            and "1000 became 256" in str(shown["run_error"]),
-            f"trials 1000: {shown}",
+            dataset(page)["budget"] == "100000"
+            and shown["budget"] == "100000"
+            and shown["run_error"] == "",
+            f"trials 100000 (no upper limit): {shown}",
+        )
+        type_into(page, "atune-budget", "3")
+        shown = controls(page)
+        check(
+            dataset(page)["budget"] == "4"
+            and shown["budget"] == "4"
+            and "3 became 4" in str(shown["run_error"]),
+            f"trials 3: {shown}",
         )
         type_into(page, "atune-budget", "")
         shown = controls(page)
         check(
-            dataset(page)["budget"] == "256"
-            and shown["budget"] == "256"
+            dataset(page)["budget"] == "4"
+            and shown["budget"] == "4"
             and "was not used" in str(shown["run_error"]),
             f"an empty trial count: {shown}",
         )
@@ -1058,7 +1233,7 @@ def scenario_settings(browser: Browser, expect: str, timeout: float) -> dict:
             and all(
                 part in share
                 for part in (
-                    "function=rastrigin",
+                    "function=cartpole",
                     "sampler=tpe",
                     "scheduler=none",
                     "seed=42",
@@ -1102,23 +1277,27 @@ def scenario_settings(browser: Browser, expect: str, timeout: float) -> dict:
         linked.disconnect()
 
     # A link's unusable values fall back and say so.
-    page = browser.page(f"{VERSION_PATH}?trials=1000&seed=x&map=nope&pace=max")
+    page = browser.page(f"{VERSION_PATH}?trials=2&seed=x&map=nope&sampler=typo")
     try:
         ready(page, timeout)
         data = dataset(page)
         error = str(controls(page)["run_error"])
         check(
-            data["budget"] == "256"
+            data["budget"] == "4"
             and data["seed"] == "42"
             and data["map"] == "mean"
-            and "asked for 1000 trials" in error
-            and "seed" in error,
+            and data["pace"] == "max"
+            and state(page)["run"] == "cartpole/tpe/none"
+            and "asked for 2 trials" in error
+            and "seed" in error
+            and 'model map "nope" was not used' in error
+            and 'sampler "typo" was not used' in error,
             f"a link with unusable values: {data} {error!r}",
         )
         results["bad_link"] = error
         click(page, "atune-toggle")
         done = run_to_done(page, timeout)
-        check(done["trials"] == 256, f"max pace ran {done['trials']} of 256")
+        check(done["trials"] == 4, f"the default pace ran {done['trials']} of 4")
     finally:
         page.disconnect()
     results["default_digest"] = expect
@@ -1139,7 +1318,7 @@ def scenario_models(browser: Browser, out: Path, timeout: float) -> dict:
             choose(page, "atune-chart", chart)
             wait_for(
                 page,
-                "Number(document.getElementById('atune-showcase').dataset.modelPoints) === 64",
+                "Number(document.getElementById('atune-showcase').dataset.modelPoints) === 100",
                 timeout,
                 f"the {model} map",
             )
@@ -1343,7 +1522,7 @@ def scenario_narrow(browser: Browser, expect: str, out: Path, timeout: float) ->
             final = run_to_done(page, timeout)
             check(
                 final["digest"] == expect,
-                f"{width}px: TPE digest {final['digest']} did not repeat",
+                f"{width}px: CartPole TPE digest {final['digest']} did not repeat",
             )
             overflow = page.evaluate(
                 "document.documentElement.scrollWidth - document.documentElement.clientWidth"
@@ -1359,12 +1538,16 @@ def scenario_narrow(browser: Browser, expect: str, out: Path, timeout: float) ->
                 ".map(e => e.id || e.tagName)"
             )
             check(cut == [], f"{width}px: controls cut off: {cut}")
-            panels = [plot(page, name) for name in ("plot", "modelPlot", "chartPlot")]
+            panels = [
+                plot(page, name)
+                for name in ("plot", "modelPlot", "chartPlot", "policyPlot")
+            ]
             check(
                 all(panel is not None for panel in panels)
                 and all(panel[2] <= width for panel in panels),
                 f"{width}px: panels {panels}",
             )
+            policy_panel(page, f"{width}px")
             results[width] = capture(page, out, f"narrow-{width}-done", (width, height))
         finally:
             page.disconnect()
@@ -1381,12 +1564,11 @@ def scenario_dark_reduced_motion(browser: Browser, out: Path, timeout: float) ->
     )
     try:
         ready(page, timeout)
+        # the fastest pace is the default under reduced motion too.
         pace = dataset(page)["pace"]
-        check(
-            pace == "slow", f"reduced motion did not default to the slow pace: {pace}"
-        )
+        check(pace == "max", f"reduced motion did not keep the default pace: {pace}")
         label = controls(page)["pace_label"]
-        check(label == "2 trials/s", f"the speed label reads {label!r}")
+        check(label == "as fast as possible", f"the speed label reads {label!r}")
         background = page.evaluate(
             "getComputedStyle(document.documentElement).backgroundColor"
         )
@@ -1421,7 +1603,7 @@ def main() -> int:
         "--configured",
         type=Path,
         required=True,
-        help="`atune_showcase --trials --seed 7 --budget 100 --run ...` output",
+        help="`atune_showcase --trials --seed 7 --budget 324 --run ...` output",
     )
     parser.add_argument("--chrome", default="google-chrome")
     parser.add_argument("--timeout", type=float, default=60.0)
@@ -1429,10 +1611,10 @@ def main() -> int:
 
     host = read_host(args.host)
     if (
-        len(host[0]) != 5 * 9 * 9
+        len(host[0]) != 6 * 9 * 9
         or not set(RUNS) <= set(host[0])
         or set(host[1]) != set(host[0])
-        or any(len(rows) < 64 for rows in host[1].values())
+        or any(len(rows) < 100 for rows in host[1].values())
         or any(len(row) != TABLE_COLUMNS for rows in host[1].values() for row in rows)
     ):
         parser.error(f"{args.host} is not `atune_showcase --trials` output")
@@ -1473,14 +1655,17 @@ def main() -> int:
             report["pause_resume_reset"] = scenario_pause_resume_reset(
                 browser, runs, args.timeout
             )
+            report["default"] = scenario_default(
+                browser, str(runs[DEFAULT_RUN]["digest"]), args.out, args.timeout
+            )
             report["hidden"] = scenario_hidden(
-                browser, host[0][RANDOM_RUN], args.timeout
+                browser, host[0][CARTPOLE_RANDOM_RUN], args.timeout
             )
             report["routes"] = scenario_routes(browser, args.timeout)
             report["keyboard"] = scenario_keyboard(browser, args.timeout)
             report["narrow"] = scenario_narrow(
                 browser,
-                str(runs["rastrigin/tpe/none"]["digest"]),
+                str(runs[DEFAULT_RUN]["digest"]),
                 args.out,
                 args.timeout,
             )
@@ -1492,7 +1677,7 @@ def main() -> int:
                 browser, configured, args.out, args.timeout
             )
             report["settings"] = scenario_settings(
-                browser, str(runs["rastrigin/tpe/none"]["digest"]), args.timeout
+                browser, str(runs[DEFAULT_RUN]["digest"]), args.timeout
             )
             report["models"] = scenario_models(browser, args.out, args.timeout)
             report["result"] = "passed"

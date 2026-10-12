@@ -62,11 +62,13 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.MSRV }}
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       # The quality gate: determinism, the quality ordering, and the pinned TPE
       # baseline (crates/atune_bench/tests/regression.rs), plus the solver-adapter
@@ -83,12 +85,8 @@ jobs:
           set -o pipefail
           cargo run --locked -p atune_bench --bin atune-bench -- 300 12 | tee curves.txt
 
-      - name: upload curves
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: atune-sampler-curves
-          path: curves.txt
-          if-no-files-found: error
+      - name: retain curves
+        run: bash .github/release/retain_outputs.sh sampler-curves curves.txt
 
   # ---------------------------------------------------------------------------
   # Best-effort: install kurobako and drive atune as a real solver over the
@@ -96,8 +94,7 @@ jobs:
   # toolchain, so the *install* is continue-on-error and the job never gates the
   # workflow — the in-repo `regression` job above is the gate. But once kurobako
   # IS installed, the run itself is allowed to fail: a job that cannot go red is
-  # a job nobody reads, and that is precisely how the adapter's protocol bugs
-  # once survived here unseen.
+  # a job nobody reads.
   # ---------------------------------------------------------------------------
   kurobako:
     # Same reason as `regression`: this is the nightly protocol smoke test at
@@ -120,17 +117,18 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # Use the workflow's declared interpreter for candidate runs; the
-      # historical summary did not record its Python environment.
+      # Use the workflow's declared interpreter for candidate runs.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.10.12"
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.CURRENT_RUST }}
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       - name: build the atune-solver adapter
         run: cargo build --locked --release -p atune_bench --bin atune-solver
@@ -172,12 +170,9 @@ jobs:
       # job notice — a suite run without a Python silently drops those arms and
       # stays green.
       #
-      # NOT `continue-on-error`, and it used to be. The job's rule two steps up is
-      # "anything after a successful install is a real finding and is allowed to
-      # fail the run"; this step runs only after a successful kurobako install, so
-      # swallowing its failure restored the exact hole the comment above says the
-      # step exists to close — the suite would run with `PYTHON=` and drop the arms
-      # this job is here to exercise.
+      # Not `continue-on-error`: it runs only after a successful kurobako install,
+      # and a swallowed failure would run the suite with `PYTHON=` and silently
+      # drop the Optuna arms this job exists to exercise.
       - name: install the Optuna reference arm
         id: optuna
         if: steps.install.outputs.installed == 'true'
@@ -215,36 +210,21 @@ jobs:
           echo "----- kurobako report -----"
           cat "$RUNNER_TEMP/kurobako-out/report.md"
 
-      - name: upload kurobako results (best-effort)
+      - name: retain kurobako results (best-effort)
         if: steps.install.outputs.installed == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: atune-kurobako-report
-          path: |
-            ${{ runner.temp }}/kurobako-out/report.md
-            ${{ runner.temp }}/kurobako-out/summary.json
-            ${{ runner.temp }}/kurobako-out/benchmark.html
-          if-no-files-found: warn
+        run: |
+          bash .github/release/retain_outputs.sh --allow-missing kurobako-report "$RUNNER_TEMP/kurobako-out/report.md" \
+            "$RUNNER_TEMP/kurobako-out/summary.json" "$RUNNER_TEMP/kurobako-out/benchmark.html"
 
   # ---------------------------------------------------------------------------
-  # Regenerate the PUBLISHED benchmark page.
+  # Regenerate the benchmark page as a candidate.
   #
-  # `/<version>/bench/` is deployed by `docs.yml` from the committed
-  # `crates/atune_bench/bench/benchmark.html`, so what a reader sees is only as
-  # fresh as that file. This job runs the suite at its publishing budget and
-  # produces the candidate replacement.
-  #
-  # **The gap, stated rather than papered over.** This job does not publish. It
-  # cannot: publishing means replacing a committed file, and a CI job that commits
-  # to `main` is a change to the repository's trust model, not a documentation
-  # decision — that is the author's call. So the page is kept as current as a
-  # documentation change can keep it: the page is regenerated on a schedule, the
-  # candidate and a comparison against every committed generated output are
-  # published as artefacts, and refreshing what readers see is a reviewed copy
-  # plus one commit. The two ways to close it fully are (a) let this job commit
-  # the regenerated outputs to `main`, or (b) let it open a pull request with
-  # them; both need the author to widen what CI may write.
+  # `docs.yml` serves the committed `crates/atune_bench/bench/benchmark.html` at
+  # `/<version>/bench/`. This job runs the suite at its publishing budget and
+  # produces the candidate page and a comparison against every committed
+  # generated output; it never commits, so updating what readers see is a
+  # reviewed copy plus one commit.
   # ---------------------------------------------------------------------------
   page:
     # Only the weekly schedule and manual dispatch. The nightly cron above is the
@@ -257,24 +237,23 @@ jobs:
     # reporting steps below carry `if: always`: without them a timeout would
     # discard a partial run *and* the summary explaining why, which is the
     # opposite of a useful failure mode. The committed page stands either way.
-    # (Corrected after a review pointed out that the comment here claimed a
-    # behaviour GitHub does not have.)
     timeout-minutes: 330
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      # Use the workflow's declared interpreter for candidate runs; the
-      # historical summary did not record its Python environment.
+      # Use the workflow's declared interpreter for candidate runs.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.10.12"
 
+      - name: bootstrap rustup PATH
+        shell: bash
+        run: bash .github/release/bootstrap_rustup_path.sh
+
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: ${{ env.CURRENT_RUST }}
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       - name: build the atune-solver adapter
         run: cargo build --locked --release -p atune_bench --bin atune-solver
@@ -407,16 +386,11 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: upload the regenerated page
+      # `--allow-missing`: on a cancelled or partial run some of these do not
+      # exist, and the point of `if: always` is to keep whatever does.
+      - name: retain the regenerated page
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: atune-benchmark-page
-          path: |
-            ${{ runner.temp }}/atune-benchmark-page/benchmark.html
-            ${{ runner.temp }}/atune-benchmark-page/summary.json
-            ${{ runner.temp }}/atune-benchmark-page/report.md
-            ${{ runner.temp }}/atune-benchmark-docs.md
-          # `warn`, not `error`: on a cancelled or partial run some of these do
-          # not exist, and the point of `if: always` is to keep whatever does.
-          if-no-files-found: warn
+        run: |
+          bash .github/release/retain_outputs.sh --allow-missing benchmark-page \
+            "$RUNNER_TEMP/atune-benchmark-page/benchmark.html" "$RUNNER_TEMP/atune-benchmark-page/summary.json" \
+            "$RUNNER_TEMP/atune-benchmark-page/report.md" "$RUNNER_TEMP/atune-benchmark-docs.md"

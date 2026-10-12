@@ -15,7 +15,7 @@ binding that is not there.
 
 The same objects are documented one layer down in the [Rust API](rust.md) —
 `atune.Study` is a handle on `atune::Study`. Both surfaces share one
-implementation, and the [parity gate](../project/parity-gate.md) checks that
+implementation, and the [parity gate](../project/contributing.md#the-parity-gate) checks that
 they produce bit-identical results.
 
 The wheel uses a mixed package: the import shim and native extension sit beside
@@ -48,8 +48,8 @@ install `atune[dataframe]` for this operation. Import and optimization do not lo
     file. The factories are listed below because the API page imports the
     compiled module for its runtime reference.
 
-    `Sampler`, `Random`, `Grid`, `Tpe`, `Qmc`, `Dehb`, `Nsga2`, `CmaEs`,
-    `GpEi`, `Auto`, `Carbs` —
+    `Sampler`, `Random`, `Grid`, `Tpe`, `Qmc`, `Dehb`, `Nsga2`, `Nsga3`,
+    `CmaEs`, `GpEi`, `Auto`, `Carbs` —
     each returns an opaque handle for `create_study(sampler=...)`. Their
     parameters and defaults are in
     [`crates/atune_dev/pystub_types.toml`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_dev/pystub_types.toml),
@@ -66,7 +66,7 @@ install `atune[dataframe]` for this operation. Import and optimization do not lo
     compiled module for its runtime reference.
 
     `Scheduler`, `Median`, `Percentile`, `Asha`, `Hyperband`, `Patient`,
-    `Wilcoxon`, `Pbt` — each returns an opaque handle for
+    `Wilcoxon`, `Pbt`, `Pb2` — each returns an opaque handle for
     `create_study(scheduler=...)`.
 
 ## `atune.pb2`
