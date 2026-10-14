@@ -166,6 +166,16 @@ limits.
   `tell(..., state="pruned"/"failed")`.
   NumPy is optional: install `atune[dataframe]` for dataframe export. Importing
   atune and optimizing do not import NumPy.
+- **Optuna reading snapshot**: install `atune[optuna]` and call
+  `atune.optuna.to_optuna_study(study)` to copy trials into an independent
+  in-memory `optuna.Study` for Optuna's reading tools and plots. atune storage
+  stays the source of truth; nothing written to the copy flows back. Optuna
+  imports only when the adapter is called. Plotting also needs Plotly, and
+  the default importance evaluator needs scikit-learn. Small CPU Lightning,
+  Stable-Baselines3 and CleanRL-style examples live in `examples/python/` and
+  run against hash-pinned dependencies in private CI.
+  `FrozenTrial.categorical_labels` exposes the exact stored choice labels and
+  selected label used by the adapter, including custom Rust labels.
 
 The Rust library carries more than this — the trial-level `FreezeThaw`
 scheduler, the Optuna journal/RDB interop, the network

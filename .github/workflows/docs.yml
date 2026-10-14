@@ -218,6 +218,15 @@ jobs:
           # `numpy` is the runtime import `atune_py`'s dataframe test exercises.
           uv pip install --require-hashes --only-binary=:all: -r .github/release/python-docs-build-requirements.txt
 
+      # Gate 11 discovers every Python example, including the CPU callbacks.
+      - name: install optional Python example dependencies
+        run: |
+          set -euo pipefail
+          uv pip install --require-hashes --only-binary=:all: \
+            --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
+            -r .github/release/python-adoption-requirements.txt -r .github/release/python-callback-requirements.txt
+          python -c 'import optuna, torch; assert optuna.__version__ == "5.0.0"; assert torch.__version__ == "2.7.1+cpu"; assert torch.version.cuda is None'
+
       # A real wheel, not `maturin develop`: it is what a user installs, it is
       # what `mkdocstrings` should be documenting, and the deploy job installs the
       # same file without needing a Rust toolchain at all.

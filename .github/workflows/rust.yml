@@ -21,18 +21,15 @@ on:
     inputs:
       live_tier:
         description: >-
-          Run the live NFS test with the configured gymnasium_rs checkout. The job fails if a required environment is unavailable.
+          Run the environment-gated NFS journal test. The job refuses rather
+          than reporting a pass it did not earn when the runner lacks NFS.
         type: boolean
         default: false
       live_runner:
         description: >-
-          Runner label for the configured NFS directory and pinned gymnasium_rs checkout.
+          The runner label carrying ATUNE_NFS_DIR.
         type: string
         default: self-hosted
-      gymnasium_rs_commit:
-        description: Full pinned gymnasium_rs commit expected on the live runner.
-        type: string
-        default: ""
 
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
@@ -241,6 +238,40 @@ jobs:
             --test optuna_export --test optuna_import --test optuna_rdb -- --ignored
           ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune \
             --features optuna-compat,optuna-rdb --lib optuna_compat -- --ignored
+
+      # Installed-wheel adoption gate: dependencies and the CPU torch build
+      # are hash-pinned. All owned outputs disappear with the venv; needs
+      # no Actions cache or artifact upload for these local assertions.
+      - name: Optuna adapter and CPU training callbacks
+        timeout-minutes: 15
+        shell: bash
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          MPLBACKEND: Agg
+        run: |
+          set -euo pipefail
+          adoption_dir="$(mktemp -d "${RUNNER_TEMP}/atune-adoption.XXXXXX")"
+          trap 'rm -rf -- "${adoption_dir}"; test ! -e "${adoption_dir}"' EXIT
+          export PIP_CACHE_DIR="${adoption_dir}/pip-cache"
+          export MPLCONFIGDIR="${adoption_dir}/matplotlib"
+          python -m venv "${adoption_dir}/venv"
+          adoption_python="${adoption_dir}/venv/bin/python"
+          "${adoption_python}" -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r .github/release/python-adoption-requirements.txt -r .github/release/python-callback-requirements.txt
+          "${adoption_python}" -c 'import sys, optuna, torch; assert sys.version_info[:2] == (3, 10); assert optuna.__version__ == "5.0.0"; assert torch.__version__ == "2.7.1+cpu"; assert torch.version.cuda is None; print(sys.version, optuna.__version__, torch.__version__)'
+          "${adoption_python}" -m maturin build --locked -m crates/atune_py/Cargo.toml \
+            --interpreter "${adoption_python}" --out "${adoption_dir}/wheels"
+          wheels=("${adoption_dir}"/wheels/*.whl)
+          test "${#wheels[@]}" -eq 1
+          "${adoption_python}" -m pip install --no-deps "${wheels[0]}"
+          export PYTHONPATH=""
+          export TMPDIR="${adoption_dir}"
+          "${adoption_python}" -m pytest crates/atune_py/tests/test_optuna_adapter.py -q
+          "${adoption_python}" examples/python/lightning_callback.py
+          "${adoption_python}" examples/python/sb3_callback.py
+          "${adoption_python}" examples/python/cleanrl_loop.py
 
       # `--all-targets` deliberately EXCLUDES doctests, so this step is not
       # redundant: without it the doc examples — which are the executable
@@ -623,14 +654,14 @@ jobs:
 
   # ---------------------------------------------------------------- live tier
   #
-  # Tests that need a machine this repository does not own: a real shared
-  # suites are already written, so this job schedules them and retains enough
-  # environment identity to make a current result auditable.
+  # The journal test needs a real shared filesystem (`ATUNE_NFS_DIR`) on a
+  # machine this repository does not own. Retain enough environment identity
+  # to make a current result auditable.
   #
-  # Manual on purpose: a hosted runner has neither prerequisite, so a scheduled
+  # Manual on purpose: a hosted runner has no NFS mount, so a scheduled
   # run would fail for the wrong reason every time and teach everyone to ignore
   # it. The owner dispatches it from a machine (or self-hosted runner) that has
-  # them, and the logs are retained as evidence. An
+  # it, and the log is retained as evidence. An
   # unavailable prerequisite means the claim stays open — never a silent pass.
   live:
     if: github.event_name == 'workflow_dispatch' && inputs.live_tier
@@ -676,7 +707,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: refuse to pretend — both prerequisites must be real and pinned
+      - name: refuse to pretend — the NFS prerequisite must be real
         id: live_preflight
         run: |
           set -euo pipefail
@@ -694,24 +725,15 @@ jobs:
           test -w "${nfs_dir}" || { echo "ATUNE_NFS_DIR=${nfs_dir} is not writable"; exit 1; }
           nfs_type=$(findmnt --raw --target "${nfs_dir}" --noheadings --output FSTYPE)
           case "${nfs_type}" in nfs|nfs4) ;; *) echo "ATUNE_NFS_DIR=${nfs_dir} is ${nfs_type}, not nfs or nfs4"; exit 1 ;; esac
-          test -n "${GYMNASIUM_RS_REPO}" || { echo "GYMNASIUM_RS_REPO is unset"; exit 1; }
-          git -C "${GYMNASIUM_RS_REPO}" rev-parse --is-inside-work-tree >/dev/null
-          printf '%s\n' "${EXPECTED_GYMNASIUM_RS_COMMIT}" | grep -Eq '^[0-9a-f]{40}$' || { echo "gymnasium_rs_commit must be a full lowercase commit SHA"; exit 1; }
-          test "$(git -C "${GYMNASIUM_RS_REPO}" rev-parse HEAD)" = "${EXPECTED_GYMNASIUM_RS_COMMIT}" || { echo "GYMNASIUM_RS_REPO is not at the pinned commit"; exit 1; }
-          test -z "$(git -C "${GYMNASIUM_RS_REPO}" status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" || { echo "GYMNASIUM_RS_REPO is dirty"; exit 1; }
           {
             echo "atune_commit=$(git rev-parse HEAD)"
             echo "rustc=$(rustc --version)"
             echo "cargo=$(cargo --version)"
             echo "nfs_directory=${nfs_dir}"
             findmnt --raw --target "${nfs_dir}" --noheadings --output TARGET,FSTYPE,SOURCE,OPTIONS
-            echo "gymnasium_rs_commit=$(git -C "${GYMNASIUM_RS_REPO}" rev-parse HEAD)"
-            git -C "${GYMNASIUM_RS_REPO}" submodule status --recursive
           } | tee live-environment.txt
         env:
           ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
-          GYMNASIUM_RS_REPO: ${{ vars.GYMNASIUM_RS_REPO }}
-          EXPECTED_GYMNASIUM_RS_COMMIT: ${{ inputs.gymnasium_rs_commit }}
 
       - name: live tier — the real shared filesystem
         run: |
@@ -728,10 +750,11 @@ jobs:
 
       # Retention is the deliverable: an earlier campaign's evidence lived in /tmp
       # and a reboot would have taken it. It stays on this runner.
-      - name: retain the live evidence
+      - name: retain the NFS live evidence
         if: always()
         run: |
           bash .github/release/retain_outputs.sh --allow-missing live-tier live-environment.txt live-nfs.log
+            live-environment.txt live-nfs.log
 
   deny:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

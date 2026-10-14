@@ -40,6 +40,9 @@
     reason = "a failing assertion is the point of a test"
 )]
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
@@ -114,7 +117,7 @@ fn canonical(storage: &JournalStorage, study: StudyId) -> String {
 
 /// Rewrites complete JSONL records while preserving their line framing.
 fn rewrite_log(path: &Path, edit: impl FnOnce(&mut [Value])) {
-    let text = std::fs::read_to_string(path).unwrap();
+    let text = String::from_utf8(journal_support::virtual_bytes(path)).unwrap();
     let mut lines: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -125,7 +128,7 @@ fn rewrite_log(path: &Path, edit: impl FnOnce(&mut [Value])) {
         rewritten.push_str(&serde_json::to_string(&line).unwrap());
         rewritten.push('\n');
     }
-    std::fs::write(path, rewritten).unwrap();
+    journal_support::write_v6(path, rewritten.as_bytes());
 }
 
 /// Rewrites the parsed state of a syntactically valid snapshot.
@@ -161,7 +164,7 @@ fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
     let path = dir.join("reference.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
     let storage = JournalStorage::with_options(&path, options(&clock)).unwrap();
-    let header_len = std::fs::metadata(&path).unwrap().len();
+    let header_len = journal_support::logical_len(&path);
 
     let study = storage
         .create_study(StudyConfig::new("recover").with_seed(9))
@@ -170,7 +173,7 @@ fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
     let op = |storage: &JournalStorage, points: &mut Vec<Point>| {
         let (deltas, _) = storage.sync(study, Cursor::BEGIN).unwrap();
         points.push(Point {
-            len: std::fs::metadata(&path).unwrap().len(),
+            len: journal_support::logical_len(&path),
             state: canonical(storage, study),
             trials: deltas.len(),
         });
@@ -208,6 +211,9 @@ fn build_reference(dir: &TempDir) -> (PathBuf, u64, Vec<Point>) {
         op(&storage, &mut points);
     }
     drop(storage);
+    // The legacy truncation sweep remains a v5 compatibility test. V6's
+    // published extent truncation is separately required to fail hard.
+    journal_support::write_legacy(&path);
     (path, header_len, points)
 }
 
@@ -329,8 +335,8 @@ fn a_header_only_file_opens_to_an_empty_journal() {
     drop(JournalStorage::open(&path).unwrap());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap().lines().count(),
-        1,
-        "a fresh journal is a single header line"
+        2,
+        "a fresh v6 journal is a header and bounded empty head"
     );
 
     let resumed = JournalStorage::open(&path).unwrap();
@@ -418,7 +424,7 @@ fn a_sequence_gap_deep_in_the_file_is_a_clean_error() {
     drop(storage);
 
     // Append a record that skips ahead in the sequence.
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = journal_support::legacy_bytes(&path);
     bytes.extend_from_slice(
         b"{\"record\":\"op\",\"seq\":99,\"worker\":0,\"at_millis\":0,\"op\":{\"kind\":\"heartbeat\",\"trial\":0,\"at_millis\":0}}\n",
     );
@@ -703,7 +709,7 @@ fn journal_persists_study_and_trial_user_attrs_through_snapshot_replay() {
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .contains("\"format\":5")
+            .contains("\"format\":6")
     );
     drop(storage);
 

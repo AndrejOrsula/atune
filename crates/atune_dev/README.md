@@ -29,6 +29,11 @@ its source data, then run `cargo dev generate-all --mode write`; generated
 outputs are never hand-edited. The implementation and repository gates are
 maintained in code and [Contributing](../../docs/project/contributing.md).
 
+The optional Python Optuna adapter keeps annotations in its shipped `.py`
+source. `pystub` loads that source beside the embedded native API and checks
+its exports and parameters against `pystub_types.toml`; `api-links` uses the
+same surface. No fifth stub or installed Optuna is needed for generation.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-APACHE)

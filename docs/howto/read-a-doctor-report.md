@@ -47,8 +47,8 @@ $ atune run --study demo.atj --trials 24 --seed 3 --sampler tpe --param 'x=unifo
 >   -- python3 -c 'import sys; x=float(sys.argv[1]); print((100-x)**2)' {x}
 atune run: study `demo` (new), 24 trials on 1 worker(s), sampler tpe
 atune run: done — 24 trial(s): 24 complete, 0 pruned, 0 failed
-best trial #18: f = 0.0017210245458255408
-  x = 99.95851476713545
+best trial #13: f = 0.08175962013442058
+  x = 99.71406360823704
 
 $ atune doctor --study demo.atj --sampler tpe
 24 completed trial(s), 1 finding(s) that likely cost you budget:

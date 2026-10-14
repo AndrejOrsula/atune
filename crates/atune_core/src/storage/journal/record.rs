@@ -1,10 +1,10 @@
 //! The on-disk record format: one JSON object per line.
 //!
-//! A journal is JSON Lines. The **first** line is a [`Header`]; every line
-//! after it is an [`OpRecord`] describing exactly one mutation. Both are
-//! internally tagged with `"record"`, so `head -1` tells you which format you
-//! are looking at and `grep '"kind":"report"'` finds every intermediate value
-//! in a study without a parser.
+//! The virtual journal stream begins with a [`Header`], followed by JSON Lines
+//! [`OpRecord`] values. V1-v5 store that stream directly; v6 stores operations
+//! in checksummed immutable extents and publishes a bounded tip head. Physical
+//! v6 data files may contain unpublished tails, so a raw `grep` is not a
+//! committed-history query.
 //!
 //! # Why the floats are special
 //!
@@ -63,7 +63,11 @@ use super::admission::{self, JournalLimits};
 ///   user-attribute mutations are durable lifecycle payloads, and snapshots
 ///   mirror both attribute maps. v1-v4 records and snapshots remain readable;
 ///   omitted maps default to empty and omitted ops simply never apply.
-pub(super) const FORMAT_VERSION: u32 = 5;
+/// - **v6**: bounded generation-fenced heads point into immutable append-only
+///   per-writer data files; extents chain by back-pointers. Writable legacy
+///   journals migrate once after all older handles stop. Virtual offsets stay
+///   in the header-and-operation stream; unreferenced tails never replay.
+pub(super) const FORMAT_VERSION: u32 = 6;
 
 // =========================================================================
 // floats
@@ -440,8 +444,8 @@ impl From<OutboxEffectKey> for OutboxEffectKeyRepr {
 /// One mutation.
 ///
 /// There is exactly one variant per mutating [`Storage`](crate::storage::Storage)
-/// method, and the kebab-case tag is the method's name: `grep '"kind":"transition"'`
-/// is a complete audit of a study's state machine.
+/// method, and the kebab-case tag is the method's name. A state-machine audit
+/// must follow the published head; raw data files can include unpublished ops.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(super) enum Op {

@@ -363,7 +363,11 @@ fn below_warmup_carbs_equals_qmc() {
     let carbs = Carbs::new()
         .sample_relative(&view, &meta(2), &space)
         .unwrap();
-    let qmc = Qmc::new().sample_relative(&view, &meta(2), &space).unwrap();
+    // CARBS keeps the established sorted-axis QMC warmup.
+    let qmc = Qmc::new()
+        .with_schema_order(false)
+        .sample_relative(&view, &meta(2), &space)
+        .unwrap();
     assert_eq!(
         carbs, qmc,
         "below the warmup floor CARBS must be the Qmc draw"
@@ -391,6 +395,7 @@ fn extreme_objective_spread_falls_back_to_qmc() {
         .sample_relative(&view, &meta(12), &space)
         .unwrap();
     let qmc = Qmc::new()
+        .with_schema_order(false)
         .sample_relative(&view, &meta(12), &space)
         .unwrap();
     assert_eq!(got, qmc, "a refused finite-target model falls back to QMC");

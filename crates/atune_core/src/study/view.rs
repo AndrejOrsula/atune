@@ -8,7 +8,8 @@ use crate::storage::Cursor;
 use crate::study::Direction;
 use crate::trial::{FrozenTrial, TrialDelta, TrialState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+mod trials;
+use trials::Trials;
 
 /// A consistent, incrementally maintained view of a study.
 ///
@@ -37,7 +38,7 @@ pub struct StudyView {
     space: Option<SpaceSchema>,
     /// Keyed by trial number: within one study the number is a stable
     /// bijection with the id, and it is the order everything must iterate in.
-    trials: BTreeMap<TrialNumber, FrozenTrial>,
+    trials: Trials,
     cursor: Cursor,
 }
 
@@ -49,7 +50,7 @@ impl StudyView {
             study,
             directions,
             space,
-            trials: BTreeMap::new(),
+            trials: Trials::default(),
             cursor: Cursor::BEGIN,
         }
     }
@@ -98,7 +99,7 @@ impl StudyView {
     /// The trial with this number, if the view has it.
     #[must_use]
     pub fn get(&self, number: TrialNumber) -> Option<&FrozenTrial> {
-        self.trials.get(&number)
+        self.trials.get(number)
     }
 
     /// The trials a **sampler** may learn from: `Complete` and `Pruned`.
@@ -107,6 +108,14 @@ impl StudyView {
     pub fn visible(&self) -> impl Iterator<Item = &FrozenTrial> {
         self.all()
             .filter(|trial| matches!(trial.state, TrialState::Complete | TrialState::Pruned))
+    }
+
+    /// Colocated scalar records for the single-float sampler marginal.
+    pub(crate) fn scalar_float_history<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = (u64, TrialState, Option<f64>, f64, Option<f64>)> + 'a {
+        self.trials.scalar_float_history(name)
     }
 
     /// The successfully completed trials only.
@@ -120,8 +129,7 @@ impl StudyView {
     /// A paused trial still occupies a slot in the population and still holds
     /// a checkpoint, so parallel-repulsion samplers must see it.
     pub fn running(&self) -> impl Iterator<Item = &FrozenTrial> {
-        self.all()
-            .filter(|trial| matches!(trial.state, TrialState::Running | TrialState::Paused))
+        self.trials.pending_values()
     }
 
     /// The failed trials.
@@ -326,6 +334,23 @@ impl StudyView {
         Ok(())
     }
 
+    /// Reads the cached visible intersection, validating only surviving names.
+    /// Kept private to the crate so Random remains a stateless unit struct.
+    pub(crate) fn intersection_space(&self) -> Result<SpaceSchema> {
+        let mut schema = SpaceSchema::empty();
+        if let Some(common) = self.trials.common() {
+            for (name, distribution) in common {
+                schema.declare(name, distribution.clone())?;
+            }
+        }
+        Ok(schema)
+    }
+
+    /// Assignment names across every state, for growth-policy discovery.
+    pub(crate) fn parameter_names(&self) -> impl Iterator<Item = &str> {
+        self.trials.names()
+    }
+
     /// Inserts or replaces a trial without touching the cursor.
     ///
     /// The escape hatch for building a view by hand — tests, and the study
@@ -376,6 +401,92 @@ mod tests {
         view.upsert(pruned);
         view.upsert(trial(5, TrialState::Paused, None));
         view
+    }
+
+    #[test]
+    fn cloned_view_shares_finished_records_and_updates_are_isolated() {
+        let mut view = populated();
+        let snapshot = view.clone();
+        let finished = TrialNumber::new(0);
+        assert!(std::ptr::eq(
+            view.get(finished).unwrap(),
+            snapshot.get(finished).unwrap()
+        ));
+        view.upsert(trial(6, TrialState::Running, None));
+        view.upsert(trial(2, TrialState::Complete, Some(0.1)));
+        assert!(std::ptr::eq(
+            view.get(finished).unwrap(),
+            snapshot.get(finished).unwrap()
+        ));
+        assert!(snapshot.get(TrialNumber::new(6)).is_none());
+        assert_eq!(
+            snapshot.get(TrialNumber::new(2)).unwrap().state,
+            TrialState::Running
+        );
+    }
+
+    #[test]
+    fn persistent_trials_preserve_the_legacy_serde_map() {
+        #[derive(serde::Serialize)]
+        struct LegacyView<'a> {
+            study: StudyId,
+            directions: &'a [Direction],
+            space: Option<&'a crate::space::SpaceSchema>,
+            trials: std::collections::BTreeMap<TrialNumber, &'a FrozenTrial>,
+            cursor: Cursor,
+        }
+        let mut view = populated();
+        view.upsert(trial(u64::MAX - 1000, TrialState::Complete, Some(2.0)));
+        let legacy = LegacyView {
+            study: view.study(),
+            directions: view.directions(),
+            space: view.space(),
+            trials: view.all().map(|trial| (trial.number, trial)).collect(),
+            cursor: view.cursor(),
+        };
+        let encoded = serde_json::to_string(&view).unwrap();
+        assert_eq!(encoded, serde_json::to_string(&legacy).unwrap());
+        let decoded: StudyView = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(view, decoded);
+        assert_eq!(
+            view.intersection_space().unwrap(),
+            decoded.intersection_space().unwrap()
+        );
+    }
+
+    #[test]
+    fn cached_parameter_names_include_all_states_and_remove_replaced_names() {
+        let mut view = populated();
+        for (number, state) in [
+            (0, TrialState::Complete),
+            (1, TrialState::Failed),
+            (2, TrialState::Running),
+            (3, TrialState::Paused),
+            (4, TrialState::Pruned),
+        ] {
+            let mut record = trial(number, state, None);
+            record
+                .params
+                .insert(format!("p{number}"), crate::space::ParamValue::Bool(true));
+            view.upsert(record);
+        }
+        let snapshot = view.clone();
+        view.upsert(trial(1, TrialState::Failed, None));
+        view.upsert(trial(0, TrialState::Running, None));
+        assert_eq!(
+            view.parameter_names().collect::<Vec<_>>(),
+            ["p2", "p3", "p4"]
+        );
+        assert_eq!(
+            snapshot.parameter_names().collect::<Vec<_>>(),
+            ["p0", "p1", "p2", "p3", "p4"]
+        );
+        let decoded: StudyView =
+            serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        assert_eq!(
+            view.parameter_names().collect::<Vec<_>>(),
+            decoded.parameter_names().collect::<Vec<_>>()
+        );
     }
 
     #[test]

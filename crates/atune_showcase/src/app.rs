@@ -1250,29 +1250,61 @@ struct Colors {
 }
 
 fn palette(dark: bool) -> Colors {
+    // Text, axes, the best-so-far line and empty plots copy the demo kit v1
+    // tokens (`demo-kit/tokens.css`: text, muted, border, accent,
+    // surface-2); points, references and contours are data colors.
     if dark {
         Colors {
-            text: Color32::from_rgb(0xe6, 0xe7, 0xea),
-            weak: Color32::from_rgb(0xa2, 0xa7, 0xb3),
-            grid: Color32::from_rgb(0x34, 0x38, 0x43),
+            text: Color32::from_rgb(0xd4, 0xd4, 0xd4),
+            weak: Color32::from_rgb(0xb0, 0xb0, 0xb0),
+            grid: Color32::from_rgb(0x4a, 0x4a, 0x4a),
             point: Color32::from_rgb(0x9a, 0x9f, 0xab),
-            line: Color32::from_rgb(0x4e, 0x9a, 0xf1),
+            line: Color32::from_rgb(0x7c, 0x91, 0xd9),
             reference: Color32::from_rgb(0xc8, 0xcb, 0xd2),
             contour: Color32::from_black_alpha(90),
-            empty: Color32::from_rgb(0x20, 0x23, 0x2b),
+            empty: Color32::from_rgb(0x3c, 0x3c, 0x3c),
         }
     } else {
         Colors {
-            text: Color32::from_rgb(0x1b, 0x1d, 0x22),
-            weak: Color32::from_rgb(0x5a, 0x5f, 0x6b),
-            grid: Color32::from_rgb(0xd4, 0xd6, 0xdc),
+            text: Color32::from_rgb(0x22, 0x22, 0x26),
+            weak: Color32::from_rgb(0x5b, 0x5b, 0x65),
+            grid: Color32::from_rgb(0xd7, 0xd7, 0xd7),
             point: Color32::from_rgb(0x7a, 0x80, 0x8c),
-            line: Color32::from_rgb(0x1f, 0x6f, 0xd1),
+            line: Color32::from_rgb(0x53, 0x69, 0xc1),
             reference: Color32::from_rgb(0x5a, 0x5f, 0x6b),
             contour: Color32::from_black_alpha(80),
-            empty: Color32::from_rgb(0xec, 0xed, 0xf1),
+            empty: Color32::from_rgb(0xe7, 0xe7, 0xe7),
         }
     }
+}
+
+/// Copies the demo kit v1 tokens into egui's style for one scheme: the
+/// canvas background is `--demo-surface`, like the page's panels, and
+/// egui's own text, strokes, links and selection take the kit's text,
+/// border and accent.
+pub fn apply_kit(style: &mut egui::Style, dark: bool) {
+    let colors = palette(dark);
+    let (surface, background, accent) = if dark {
+        (
+            Color32::from_rgb(0x2f, 0x2f, 0x2f),
+            Color32::from_rgb(0x1f, 0x1f, 0x1f),
+            Color32::from_rgb(0x7c, 0x91, 0xd9),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xf0, 0xf0, 0xf0),
+            Color32::WHITE,
+            Color32::from_rgb(0x53, 0x69, 0xc1),
+        )
+    };
+    let visuals = &mut style.visuals;
+    visuals.panel_fill = surface;
+    visuals.window_fill = surface;
+    visuals.extreme_bg_color = background;
+    visuals.hyperlink_color = accent;
+    visuals.selection.bg_fill = accent;
+    visuals.widgets.noninteractive.fg_stroke.color = colors.text;
+    visuals.widgets.noninteractive.bg_stroke.color = colors.grid;
 }
 
 /// The canvas's panels.

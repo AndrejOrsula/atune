@@ -84,12 +84,14 @@ structural costs, not throughput guarantees:
 | Backend | Reach | What it buys | What it costs |
 |---|---|---|---|
 | In memory | Threads in one process | Nothing to configure, nothing left behind, and it is the reference the others are calibrated against | The study dies with the process |
-| Journal file | Processes on a shared filesystem | Resume is replay; no daemon; a study you can `grep`; crash tolerance by construction; designed for NFS with a mount-specific live test | Reading replays the log; broad summaries still materialize history, and there are no indexed queries; an untested NFS export is not certified |
+| Journal file | Processes on a shared filesystem | Resume is replay; no daemon; immutable JSONL records; crash tolerance by construction; designed for NFS with a mount-specific live test | Reading replays the log; broad summaries still materialize history, and there are no indexed queries; an untested NFS export is not certified |
 | SQLite | Many workers on **one host** | Indexed targeted queries and real SQL for tooling | Broad summaries still materialize required history; it does not work over NFS, and the bundled engine costs a C compile |
 | Remote | Many machines, no shared filesystem | Wraps *any* other backend and serves it over TCP | A round trip per operation, and **no authentication and no encryption** — it binds to localhost unless you say otherwise |
 
-The Journal stages its full current image on every mutation, so `N` mutations
-copy up to `O(N²)` bytes as the log grows: prefer SQLite for a long local-disk run.
+Journal v6 writes one immutable extent plus a bounded head per append,
+independent of history length. Unpublished tails never replay. Writable v1–v5 journals migrate once;
+stop all older handles before upgrading. Keep the `<journal>.d/` data directory
+with the canonical head when copying or deleting a study.
 Observers (`StudyReader::refresh`, `atune top`) rehydrate the full snapshot on
 every refresh. The `atune_core::storage::journal` module documentation owns the
 lease cadence; `atune_core::telemetry::Metric` documents the journal metrics.

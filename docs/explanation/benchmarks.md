@@ -24,7 +24,11 @@ published results; their tests print the current numbers.
 
 The tables below reflect committed artifacts, not a fresh run. Their source
 and run provenance appear in the generated table headers; the historical run
-does not record a complete environment. The [benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it)
+does not record a complete environment. The run predates the current sampler
+defaults: its `atune-tpe`, `atune-sobol`, `atune-gp`, and `atune-cmaes` arms ran
+the earlier defaults (univariate TPE, sorted-name Sobol, GP-EI's random-candidate
+search, CMA-ES without Optuna initialization), which the suite now runs as the
+`-legacy` arms. The [benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it)
 owns the reproduction recipe and candidate-review process.
 
 ### Cross-problem aggregate

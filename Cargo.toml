@@ -76,9 +76,10 @@ rand_chacha = { version = "0.10", default-features = false, features = [
     "std",
 ] }
 # Proc-macro toolchain for `atune_derive`'s `#[derive(Space)]`. Same majors
-# oniro_derive uses; `syn` needs `full` (to parse arbitrary field types and the
-# range/expr attribute arguments) and `extra-traits` (AST `Debug`/`PartialEq`
-# for diagnostics). Host-only — the derive never compiles for `wasm32`.
+# the sibling derive crate uses; `syn` needs `full` (to parse arbitrary field
+# types and the range/expr attribute arguments) and `extra-traits` (AST
+# `Debug`/`PartialEq` for diagnostics). Host-only — the derive never compiles
+# for `wasm32`.
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "3", features = ["full", "extra-traits"] }

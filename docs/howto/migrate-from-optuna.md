@@ -140,8 +140,9 @@ Where a **keyword** means exactly what Optuna's means it is spelled Optuna's way
 `sigma0`, `popsize`, `mutation_prob`, `population_size`, `n_startup_trials`,
 `n_warmup_steps`, `n_min_trials`, `n_ei_candidates`, `Tpe(multivariate=)`,
 `CmaEs(use_separable_cma=, with_margin=, source_trials=)`, `Qmc(qmc_type=, scramble=, seed=)`
-and `Nsga3(dividing_parameter=)`; those settings are off by default here, and a
-scrambled `Qmc` needs its own `seed`. Three places keep atune's
+and `Nsga3(dividing_parameter=)`. `Tpe(multivariate=)` is on by default here
+(`multivariate=False` gives the univariate model); the other settings are off by
+default, and a scrambled `Qmc` needs its own `seed`. Three places keep atune's
 spelling or defaults on purpose, because the quantity is *not* the same one:
 
 - `Wilcoxon(min_pairs=)` counts paired observations, not Optuna's
@@ -178,7 +179,9 @@ PED-ANOVA unless you pass `conditional=True` (Optuna 5's default evaluator);
 | `create_trial`, `study.add_trial(s)` | Terminal immutable history; atune distribution dicts, new destination numbers/timestamps. Pruned values derive from the last intermediate; failed values are absent. `add_trials` is sequential, not atomic | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
 | `MaxTrialsCallback(n_trials, states=…)` | Same count semantics, including existing history; `states=None` counts all, default counts complete. Callbacks require `n_jobs=1` | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
 | GP sampler; automatic selection; cost-aware search | `GpEi`, `Auto(search_space, n_trials=…, directions=…)`, `Carbs`. Declare `create_study(search_space=…)` for GP-EI, CMA-ES and population models; Auto carries its explicit space and selects once, and its opt-in `gp_cost_budget=` hands GP-EI's asks to TPE once a deterministic per-ask cost estimate exceeds it. Carbs requires performance and an explicitly returned positive minimize cost | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
-| Optional analysis dependencies | NumPy loads only for `trials_dataframe`; install `atune[dataframe]`. Optuna loads only when your code imports it | [optional example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| Optional analysis dependencies | NumPy loads only for `trials_dataframe`; install `atune[dataframe]`. Optuna loads when the snapshot adapter is called or your code imports it | [optional example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| Optuna reading tools and plots | `atune.optuna.to_optuna_study(study)` returns an independent in-memory `optuna.Study`; install `atune[optuna]`, plus Plotly for plots. Nothing written to the snapshot flows back | [snapshot example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| Lightning / Stable-Baselines3 / single-file training callbacks | Report metrics through `trial.report` and let pruning leave the objective; [CPU callback guide](training-callbacks.md) | [Lightning](https://github.com/AndrejOrsula/atune/blob/main/examples/python/lightning_callback.py), [Stable-Baselines3](https://github.com/AndrejOrsula/atune/blob/main/examples/python/sb3_callback.py), [single-file loop](https://github.com/AndrejOrsula/atune/blob/main/examples/python/cleanrl_loop.py) |
 
 {{ code_block("migrate", section="surface", languages=["python"]) }}
 {{ code_block("migrate", section="optional", languages=["python"]) }}
@@ -189,8 +192,6 @@ PED-ANOVA unless you pass `conditional=True` (Optuna 5's default evaluator);
 |---|---|
 | `BruteForceSampler`, `PartialFixedSampler` | Nothing equivalent. The Python samplers and Rust-only schedulers are in the [catalogue](../reference/catalog.md#samplers) |
 | `ThresholdPruner`, a *named* `NopPruner` | Nothing equivalent; omitting `scheduler=` is the no-op |
-| `optuna.visualization` | [`atune report`](../reference/cli.md#atune-report), [`atune top`](../reference/cli.md#atune-top) and the GUI — from outside Python, over the study file |
-| `optuna.integration` | Nothing. A callback and `atune.Trial`'s own accessors are the seam |
 | `optuna.logging.set_verbosity` | Nothing. The library emits `tracing` events; the binaries choose what to print |
 | RDB-server storage (`postgresql://`, `mysql://`) | A journal or SQLite file, moved with [`atune export`](optuna-interop.md); or [`atune serve`](../reference/cli.md#atune-serve) for many machines |
 | `delete_study`, `copy_study`, `get_all_study_names`, `get_all_study_summaries` | Nothing to enumerate: one spec, one study. Delete the file |

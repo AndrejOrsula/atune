@@ -251,18 +251,23 @@ pub const DEFAULT_BUDGET_TRIALS: u64 = 100;
 /// parser takes but the help hides is a flag nobody can discover.
 pub const USAGE: &str = "usage: atune-solver \
     [--sampler random|sobol|qmc|tpe|gp|cmaes|auto] [--budget <trials>] \
-    [--opt-in <setting>]... [--gp-cost-budget <units>]\n\
-    opt-in settings (each off by default; one per flag, repeatable):\n  \
-    tpe: log-scoring, multivariate, discrete-kernels\n  \
-    sobol: scramble, halton\n  \
-    gp: ard, mixed-space\n  \
-    cmaes: active, separable, margin (separable excludes margin)\n  \
-    auto: gp-cost-budget (DEFAULT_GP_COST_BUDGET unless --gp-cost-budget is given)";
+    [--opt-in <setting>]... [--opt-out <setting>]... [--gp-cost-budget <units>]\n\
+    sampler settings (one per flag, repeatable; --opt-in of an on-by-default \
+    setting is a no-op, --opt-out takes only on-by-default ones):\n  \
+    tpe: on by default log-scoring, multivariate, discrete-kernels, linear-split, \
+    optuna-bandwidth, sharpening\n  \
+    sobol: on by default schema-order; off by default scramble, halton\n  \
+    gp: on by default optuna-search; off by default ard, mixed-space\n  \
+    cmaes: on by default optuna-init; off by default active, separable, margin \
+    (separable excludes margin)\n  \
+    auto: off by default gp-cost-budget (DEFAULT_GP_COST_BUDGET unless \
+    --gp-cost-budget is given)";
 
 /// Everything the `atune-solver` command line can say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolverArgs {
-    /// The sampler every session runs, with its opt-in settings.
+    /// The sampler every session runs, with its opted-in and opted-out
+    /// settings.
     pub config: SamplerConfig,
     /// The declared trial budget, read only by `--sampler auto`.
     pub budget: u64,
@@ -270,12 +275,13 @@ pub struct SolverArgs {
 
 impl SolverArgs {
     /// Parses the flags (without the program name), defaulting to TPE, no
-    /// opt-ins and [`DEFAULT_BUDGET_TRIALS`].
+    /// opt-ins or opt-outs and [`DEFAULT_BUDGET_TRIALS`].
     ///
     /// Hand-rolled rather than `clap`: a handful of flags do not justify a
     /// dependency on the benchmark path, and the error strings are the whole
-    /// user interface. Opt-ins are checked against the sampler after every
-    /// flag is read, so flag order does not matter.
+    /// user interface. Opt-ins and opt-outs are checked against the sampler
+    /// after every flag is read, so flag order does not matter; a setting
+    /// given to both is refused.
     ///
     /// # Errors
     ///
@@ -285,6 +291,7 @@ impl SolverArgs {
         let mut kind = SamplerKind::Tpe;
         let mut budget = DEFAULT_BUDGET_TRIALS;
         let mut opt_ins = Vec::new();
+        let mut opt_outs = Vec::new();
         let mut gp_cost_budget = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -317,6 +324,14 @@ impl SolverArgs {
                         .ok_or_else(|| "--opt-in needs a value".to_owned())?;
                     opt_ins.push(OptIn::parse(&value)?);
                 }
+                "--opt-out" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "--opt-out needs a value".to_owned())?;
+                    opt_outs.push(
+                        OptIn::parse(&value).map_err(|e| e.replacen("opt-in", "opt-out", 1))?,
+                    );
+                }
                 "--gp-cost-budget" => {
                     let value = args
                         .next()
@@ -329,9 +344,15 @@ impl SolverArgs {
                 other => return Err(format!("unexpected argument `{other}`")),
             }
         }
+        if let Some(both) = opt_ins.iter().find(|opt| opt_outs.contains(opt)) {
+            return Err(SamplerConfig::conflict(*both));
+        }
         let mut config = SamplerConfig::new(kind);
         for opt_in in opt_ins {
             config = config.with_opt_in(opt_in)?;
+        }
+        for opt_out in opt_outs {
+            config = config.with_opt_out(opt_out)?;
         }
         if let Some(units) = gp_cost_budget {
             config = config
@@ -626,7 +647,8 @@ impl<'de> Deserialize<'de> for NullableF64Vec {
 /// [`spec_message`](Adapter::spec_message).
 #[derive(Debug)]
 pub struct Adapter {
-    /// Which sampler every session runs, with its opt-in settings.
+    /// Which sampler every session runs, with its opted-in and opted-out
+    /// settings.
     config: SamplerConfig,
     /// The budget every session assumes, for the one kind that needs it
     /// ([`SamplerKind::Auto`]); see [`DEFAULT_BUDGET_TRIALS`].
@@ -643,7 +665,7 @@ impl Adapter {
         Self::with_config(SamplerConfig::new(kind))
     }
 
-    /// A fresh adapter that will run `config` (a kind plus its opt-in
+    /// A fresh adapter that will run `config` (a kind plus its opt-in and opt-out
     /// settings) for every session, assuming [`DEFAULT_BUDGET_TRIALS`].
     #[must_use]
     pub const fn with_config(config: SamplerConfig) -> Self {
@@ -679,6 +701,9 @@ impl Adapter {
         // stays byte-identical to the one the captured fixtures pin.
         if let Some(opt_in) = self.config.opt_in_label() {
             attrs.insert("opt_in".to_owned(), opt_in);
+        }
+        if let Some(opt_out) = self.config.opt_out_label() {
+            attrs.insert("opt_out".to_owned(), opt_out);
         }
         SolverMessage::SolverSpecCast {
             spec: SolverSpec {
@@ -1465,7 +1490,12 @@ mod tests {
                 if kind == opt_in.kind() {
                     let parsed = before.unwrap();
                     assert!(parsed.config.has(opt_in), "{opt_in:?} on {kind:?}");
-                    assert_eq!(parsed.config.opt_ins().collect::<Vec<_>>(), [opt_in]);
+                    if opt_in.is_default() {
+                        // Already on: a no-op that leaves the default recipe.
+                        assert_eq!(parsed.config, SamplerConfig::new(kind), "{opt_in:?}");
+                    } else {
+                        assert_eq!(parsed.config.opt_ins().collect::<Vec<_>>(), [opt_in]);
+                    }
                     assert_eq!(after.unwrap(), parsed, "flag order must not matter");
                 } else {
                     let expected = format!(
@@ -1525,35 +1555,140 @@ mod tests {
             );
         }
         // A repeated setting is idempotent rather than an error.
-        let twice = args(&["--opt-in", "multivariate", "--opt-in", "multivariate"]).unwrap();
+        let twice = args(&["-s", "sobol", "--opt-in", "halton", "--opt-in", "halton"]).unwrap();
         assert_eq!(twice.config.opt_ins().count(), 1);
+        let twice = args(&["--opt-out", "multivariate", "--opt-out", "multivariate"]).unwrap();
+        assert_eq!(twice.config.opt_outs().count(), 1);
         // `--help` is the usage string, which lists every setting.
         let usage = args(&["--help"]).unwrap_err();
+        assert!(usage.contains("--opt-out <setting>"), "{usage}");
         for opt_in in OptIn::ALL {
             assert!(usage.contains(opt_in.label()), "usage lacks {opt_in:?}");
+        }
+    }
+
+    /// `--opt-out` takes exactly the on-by-default settings of the chosen
+    /// sampler, in either flag order, records them in the solver spec, and
+    /// refuses everything else with a message naming the problem.
+    #[test]
+    fn opt_out_takes_only_on_by_default_settings() {
+        for opt in OptIn::ALL {
+            for kind in SamplerKind::ALL_KINDS {
+                let before = args(&["--sampler", kind.label(), "--opt-out", opt.label()]);
+                let after = args(&["--opt-out", opt.label(), "--sampler", kind.label()]);
+                if kind != opt.kind() {
+                    let expected = format!(
+                        "opt-out `{}` applies to --sampler {}, not --sampler {}",
+                        opt.label(),
+                        opt.kind().label(),
+                        kind.label()
+                    );
+                    assert_eq!(before.unwrap_err(), expected);
+                    assert_eq!(after.unwrap_err(), expected);
+                } else if opt.is_default() {
+                    let parsed = before.unwrap();
+                    assert!(!parsed.config.has(opt), "{opt:?} opted out");
+                    assert_eq!(parsed.config.opt_outs().collect::<Vec<_>>(), [opt]);
+                    assert_eq!(after.unwrap(), parsed, "flag order must not matter");
+                    let SolverMessage::SolverSpecCast { spec } = parsed.adapter().spec_message()
+                    else {
+                        panic!("spec_message must be a SOLVER_SPEC_CAST");
+                    };
+                    assert_eq!(
+                        spec.attrs.get("opt_out").map(String::as_str),
+                        Some(opt.label())
+                    );
+                    assert!(!spec.attrs.contains_key("opt_in"), "{:?}", spec.attrs);
+                } else {
+                    let err = before.unwrap_err();
+                    assert!(err.contains("already off by default"), "{opt:?}: {err}");
+                    assert_eq!(after.unwrap_err(), err);
+                }
+            }
+        }
+        for (words, expected) in [
+            (
+                &["--opt-out", "nope"][..],
+                "unknown opt-out `nope` (want log-scoring|",
+            ),
+            (&["--opt-out"][..], "--opt-out needs a value"),
+            (
+                &["--opt-in", "multivariate", "--opt-out", "multivariate"][..],
+                "`multivariate` is given to both --opt-in and --opt-out",
+            ),
+            (
+                &["--opt-out", "sharpening", "--opt-in", "sharpening"][..],
+                "`sharpening` is given to both --opt-in and --opt-out",
+            ),
+            (
+                &["--sampler", "auto", "--opt-out", "gp-cost-budget"][..],
+                "(--sampler auto has none)",
+            ),
+            (
+                &["--sampler", "gp", "--opt-out", "ard"][..],
+                "(want optuna-search)",
+            ),
+        ] {
+            let err = args(words).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "{words:?}: `{err}` lacks `{expected}`"
+            );
         }
     }
 
     /// Each parsed opt-in reaches the configuration of the sampler the session
     /// builds, and nothing else does.
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one end-to-end configuration test covers every CLI opt-in mapping"
+    )]
     fn each_opt_in_reaches_the_sampler_configuration() {
         let config = |words: &[&str]| args(words).unwrap().config;
 
-        let tpe = config(&[
-            "--opt-in",
-            "log-scoring",
-            "--opt-in",
-            "multivariate",
-            "--opt-in",
-            "discrete-kernels",
-        ])
-        .tpe();
-        assert!(tpe.log_scoring() && tpe.multivariate() && tpe.discrete_kernels());
-        let only = config(&["--opt-in", "multivariate"]).tpe();
-        assert!(only.multivariate() && !only.log_scoring() && !only.discrete_kernels());
+        // TPE's six settings are on by default; `--opt-in` of one changes
+        // nothing and `--opt-out` turns exactly that one off.
         let plain = config(&[]).tpe();
-        assert!(!plain.log_scoring() && !plain.multivariate() && !plain.discrete_kernels());
+        assert_eq!(plain, atune_core::sampler::Tpe::new());
+        assert!(
+            plain.log_scoring()
+                && plain.multivariate()
+                && plain.discrete_kernels()
+                && plain.linear_split()
+                && plain.optuna_bandwidth()
+                && plain.sharpening()
+                && !plain.hssp()
+        );
+        assert_eq!(config(&["--opt-in", "multivariate"]).tpe(), plain);
+        let flags = |tpe: &atune_core::sampler::Tpe| {
+            [
+                tpe.log_scoring(),
+                tpe.multivariate(),
+                tpe.discrete_kernels(),
+                tpe.linear_split(),
+                tpe.optuna_bandwidth(),
+                tpe.sharpening(),
+            ]
+        };
+        let labels = [
+            "log-scoring",
+            "multivariate",
+            "discrete-kernels",
+            "linear-split",
+            "optuna-bandwidth",
+            "sharpening",
+        ];
+        for (index, label) in labels.into_iter().enumerate() {
+            let mut want = [true; 6];
+            want[index] = false;
+            assert_eq!(flags(&config(&["--opt-out", label]).tpe()), want, "{label}");
+        }
+        let mut all_out = Vec::new();
+        for label in labels {
+            all_out.extend(["--opt-out", label]);
+        }
+        assert_eq!(flags(&config(&all_out).tpe()), [false; 6]);
 
         let sobol = |words: &[&str]| {
             let mut all = vec!["--sampler", "sobol"];
@@ -1567,6 +1702,10 @@ mod tests {
             sobol(&["--opt-in", "halton"]).sequence(),
             QmcSequence::Halton
         );
+        assert!(sobol(&[]).schema_order());
+        assert_eq!(sobol(&["--opt-in", "schema-order"]), sobol(&[]));
+        assert!(!sobol(&["--opt-out", "schema-order"]).schema_order());
+        assert!(!sobol(&["--opt-in", "halton", "--opt-out", "schema-order"]).schema_order());
         let both = sobol(&["--opt-in", "halton", "--opt-in", "scramble"]);
         assert_eq!(
             (both.sequence(), both.scramble_seed()),
@@ -1579,11 +1718,39 @@ mod tests {
             "--opt-in",
             "ard",
             "--opt-in",
+            "optuna-search",
+        ])
+        .gp();
+        assert!(gp.ard() && gp.optuna_search());
+        let cmaes = config(&[
+            "--sampler",
+            "cmaes",
+            "--opt-in",
+            "separable",
+            "--opt-in",
+            "optuna-init",
+        ])
+        .cmaes()
+        .unwrap();
+        assert!(cmaes.separable() && cmaes.optuna_init());
+
+        let gp = config(&[
+            "--sampler",
+            "gp",
+            "--opt-in",
+            "ard",
+            "--opt-in",
             "mixed-space",
         ])
         .gp();
-        assert!(gp.ard() && gp.mixed_space());
+        assert!(gp.ard() && gp.mixed_space() && gp.optuna_search());
         assert!(!config(&["--sampler", "gp"]).gp().ard());
+        assert!(config(&["--sampler", "gp"]).gp().optuna_search());
+        assert!(
+            !config(&["--sampler", "gp", "--opt-out", "optuna-search"])
+                .gp()
+                .optuna_search()
+        );
         assert!(
             !config(&["--sampler", "gp", "--opt-in", "ard"])
                 .gp()
@@ -1597,6 +1764,10 @@ mod tests {
         };
         let plain = cmaes(&[]);
         assert!(!plain.active() && !plain.separable() && !plain.margin());
+        assert!(plain.optuna_init());
+        assert!(!cmaes(&["--opt-out", "optuna-init"]).optuna_init());
+        let active = cmaes(&["--opt-in", "active", "--opt-out", "optuna-init"]);
+        assert!(active.active() && !active.optuna_init());
         assert!(cmaes(&["--opt-in", "active"]).active());
         assert!(cmaes(&["--opt-in", "separable"]).separable());
         let margin = cmaes(&["--opt-in", "margin", "--opt-in", "active"]);
@@ -1674,9 +1845,8 @@ mod tests {
     /// `Tpe::with_log_scoring`), so a short session cannot be expected to
     /// differ; its wiring is asserted by configuration in
     /// `each_opt_in_reaches_the_sampler_configuration`.
-    #[test]
-    fn each_opt_in_changes_a_seeded_session() {
-        let float = |name: &str| var(name, continuous(-2.0, 2.0), KurobakoDistribution::Uniform);
+    /// Two integers, a categorical, and a float, for the mixed-space arms.
+    fn mixed_domain() -> Vec<Variable> {
         let int = |name: &str| {
             var(
                 name,
@@ -1684,33 +1854,73 @@ mod tests {
                 KurobakoDistribution::Uniform,
             )
         };
-        let cat = |name: &str| {
-            var(
-                name,
-                Range::Categorical {
-                    choices: vec!["a".into(), "b".into(), "c".into(), "d".into()],
-                },
-                KurobakoDistribution::Uniform,
-            )
+        let cat = Range::Categorical {
+            choices: vec!["a".into(), "b".into(), "c".into(), "d".into()],
         };
+        vec![
+            var("x", continuous(-2.0, 2.0), KurobakoDistribution::Uniform),
+            int("n"),
+            int("m"),
+            var("c", cat, KurobakoDistribution::Uniform),
+        ]
+    }
+
+    #[test]
+    fn each_opt_in_changes_a_seeded_session() {
+        let float = |name: &str| var(name, continuous(-2.0, 2.0), KurobakoDistribution::Uniform);
         let continuous3 = [float("x"), float("y"), float("z")];
-        let mixed = [float("x"), int("n"), int("m"), cat("c")];
+        let mixed = mixed_domain();
 
         let run = |words: &[&str], domain: &[Variable], trials: u64| {
             solve(args(words).unwrap().adapter(), domain, 3, trials)
         };
         for (kind, opt_in_words, domain, trials) in [
+            // TPE's settings are on by default, so each is shown by its
+            // opt-out.
             (
                 "tpe",
-                &["--opt-in", "multivariate"][..],
+                &["--opt-out", "multivariate"][..],
                 &continuous3[..],
                 30,
             ),
-            ("tpe", &["--opt-in", "discrete-kernels"][..], &mixed[..], 30),
+            (
+                "tpe",
+                &["--opt-out", "discrete-kernels"][..],
+                &mixed[..],
+                30,
+            ),
+            (
+                "tpe",
+                &["--opt-out", "linear-split"][..],
+                &continuous3[..],
+                30,
+            ),
+            (
+                "tpe",
+                &["--opt-out", "optuna-bandwidth"][..],
+                &continuous3[..],
+                30,
+            ),
+            (
+                "tpe",
+                &["--opt-out", "sharpening"][..],
+                &continuous3[..],
+                40,
+            ),
             ("sobol", &["--opt-in", "scramble"][..], &continuous3[..], 4),
             ("sobol", &["--opt-in", "halton"][..], &continuous3[..], 4),
+            (
+                "sobol",
+                &["--opt-out", "schema-order"][..],
+                &[
+                    continuous3[2].clone(),
+                    continuous3[0].clone(),
+                    continuous3[1].clone(),
+                ][..],
+                4,
+            ),
             ("gp", &["--opt-in", "ard"][..], &continuous3[..], 12),
-            ("gp", &["--opt-in", "mixed-space"][..], &mixed[..], 12),
+            ("gp", &["--opt-out", "optuna-search"][..], &mixed[..], 12),
             ("cmaes", &["--opt-in", "active"][..], &continuous3[..], 40),
             (
                 "cmaes",
@@ -1734,10 +1944,40 @@ mod tests {
                 "{kind} {opt_in_words:?} drew the default session"
             );
         }
+    }
 
-        // Auto's routing: on a declared budget where `auto` picks GP-EI, a
-        // budget that caps GP-EI at 8 completed trials hands the tail to TPE,
-        // while the calibrated default does not bind at this length.
+    /// Twelve trials leave the default GP search two model-guided asks, so
+    /// `mixed-space` is shown against the earlier search, which models from
+    /// trial 8 on this four-parameter space.
+    #[test]
+    fn mixed_space_changes_the_earlier_gp_search() {
+        let mixed = mixed_domain();
+        let run = |words: &[&str]| solve(args(words).unwrap().adapter(), &mixed, 3, 12);
+        let earlier = ["--sampler", "gp", "--opt-out", "optuna-search"];
+        let mixed_earlier = [
+            "--sampler",
+            "gp",
+            "--opt-out",
+            "optuna-search",
+            "--opt-in",
+            "mixed-space",
+        ];
+        assert_ne!(
+            run(&mixed_earlier),
+            run(&earlier),
+            "gp --opt-in mixed-space drew the earlier search's session"
+        );
+    }
+
+    /// Auto's routing: on a declared budget where `auto` picks GP-EI, a
+    /// budget that caps GP-EI at 8 completed trials hands the tail to TPE,
+    /// while the calibrated default does not bind at this length.
+    #[test]
+    fn a_gp_cost_budget_routes_only_autos_tail() {
+        let continuous3: Vec<_> = ["x", "y", "z"]
+            .iter()
+            .map(|name| var(name, continuous(-2.0, 2.0), KurobakoDistribution::Uniform))
+            .collect();
         let auto = |words: &[&str]| {
             let parsed = args(words).unwrap();
             let adapter = Adapter::with_config(parsed.config).with_budget(Budget::trials(24));
@@ -1753,6 +1993,51 @@ mod tests {
             default,
             "DEFAULT_GP_COST_BUDGET binds only past 256 trials"
         );
+    }
+
+    #[test]
+    fn optuna_search_and_init_change_and_replay_seeded_sessions() {
+        let domain: Vec<_> = ["x", "y", "z"]
+            .iter()
+            .map(|name| var(name, continuous(-2.0, 2.0), KurobakoDistribution::Uniform))
+            .collect();
+        for (kind, settings, trials) in [
+            ("gp", ["ard", "optuna-search"], 12),
+            ("cmaes", ["separable", "optuna-init"], 40),
+        ] {
+            let words = [
+                "--sampler",
+                kind,
+                "--opt-in",
+                settings[0],
+                "--opt-in",
+                settings[1],
+            ];
+            let actual = solve(args(&words).unwrap().adapter(), &domain, 3, trials);
+            assert_eq!(
+                actual,
+                solve(args(&words).unwrap().adapter(), &domain, 3, trials)
+            );
+            // The second setting is on by default: naming it is a no-op, and
+            // opting out of it restores the earlier default's session.
+            let implied = ["--sampler", kind, "--opt-in", settings[0]];
+            assert_eq!(
+                actual,
+                solve(args(&implied).unwrap().adapter(), &domain, 3, trials)
+            );
+            let legacy = [
+                "--sampler",
+                kind,
+                "--opt-in",
+                settings[0],
+                "--opt-out",
+                settings[1],
+            ];
+            assert_ne!(
+                actual,
+                solve(args(&legacy).unwrap().adapter(), &domain, 3, trials)
+            );
+        }
     }
 
     /// A configured arm reports its settings in the spec's attributes and keeps
@@ -1776,5 +2061,64 @@ mod tests {
             spec.attrs.get("opt_in").map(String::as_str),
             Some("active,margin")
         );
+    }
+
+    /// The adapter preserves kurobako's parameter vector order into
+    /// `SpaceSchema`; the default schema order uses it for dimension
+    /// assignment, and `--opt-out schema-order` restores sorted names.
+    #[test]
+    fn schema_order_qmc_adapter_maps_dimensions_to_domain_order() {
+        let domain: Vec<_> = (0..11)
+            .map(|index| {
+                var(
+                    &format!("p{index}"),
+                    continuous(0.0, 1.0),
+                    KurobakoDistribution::Uniform,
+                )
+            })
+            .collect();
+        let plain = solve(
+            args(&[
+                "--sampler",
+                "sobol",
+                "--opt-in",
+                "halton",
+                "--opt-out",
+                "schema-order",
+            ])
+            .unwrap()
+            .adapter(),
+            &domain,
+            0,
+            2,
+        );
+        let schema_order = solve(
+            args(&["--sampler", "sobol", "--opt-in", "halton"])
+                .unwrap()
+                .adapter(),
+            &domain,
+            0,
+            2,
+        );
+        let named = solve(
+            args(&[
+                "--sampler",
+                "sobol",
+                "--opt-in",
+                "halton",
+                "--opt-in",
+                "schema-order",
+            ])
+            .unwrap()
+            .adapter(),
+            &domain,
+            0,
+            2,
+        );
+        assert_eq!(named, schema_order);
+        assert_eq!(plain[1][2], 1.0 / 7.0);
+        assert_eq!(plain[1][10], 0.2);
+        assert_eq!(schema_order[1][2], 0.2);
+        assert_eq!(schema_order[1][10], 1.0 / 31.0);
     }
 }

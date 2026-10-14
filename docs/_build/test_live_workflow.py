@@ -299,47 +299,32 @@ def test_cli_example_machine_numbers_ignore_inherited_locale(
     assert result.stdout.strip().splitlines()[-1] == expected
 
 
-def test_live_test_pipelines_cannot_hide_a_cargo_failure() -> None:
+def test_nfs_live_test_pipeline_cannot_hide_a_cargo_failure() -> None:
     script = named_step("live tier — the real shared filesystem")["run"]
-    assert "cargo test --locked -p atune_core --test journal_nfs" in script
-    assert "2>&1 | tee live-nfs.log" in script
-    assert re.search(r"(?m)^\s*set\s+(?:[-+][^\s]+\s+)*pipefail\b", script)
+    assert "set -o pipefail" in script
+    assert "cargo test --locked" in script
+    assert "2>&1 | tee" in script
     assert "status=$?" in script
     assert 'exit "${status}"' in script
     assert "exit_code=%s" in script
 
-def test_live_preflight_and_artifact_cover_the_external_identity() -> None:
-    preflight = named_step(
-        "refuse to pretend — both prerequisites must be real and pinned"
-    )
+
+def test_nfs_live_preflight_and_artifact_cover_the_filesystem_identity() -> None:
+    preflight = named_step("refuse to pretend — the NFS prerequisite must be real")
     script = preflight["run"]
     for required in (
         "/proc/self/mountinfo",
+        "nfs|nfs4",
         "ATUNE_NFS_DIR",
-        'findmnt --raw --target "${ATUNE_NFS_DIR}"',
-        'test "$nfs_type" = nfs4',
-        "vers=4.2",
-        "EXPECTED_GYMNASIUM_RS_COMMIT",
-        "grep -Eq '^[0-9a-f]{40}$'",
-        'git -C "${GYMNASIUM_RS_REPO}" rev-parse HEAD',
-        'git -C "${GYMNASIUM_RS_REPO}" status',
+        'findmnt --raw --target "${nfs_dir}"',
     ):
         assert required in script
-    for retired_private_sibling in (
-        "EXPECTED_ONIRO_COMMIT",
-        "ONIRO_CLI",
-        "ONIRO_REPO",
-    ):
-        assert retired_private_sibling not in script
 
-    retained_step = named_step("retain the live evidence")
-    retained = retained_step.get("run", "") + retained_step.get("with", {}).get(
-        "path", ""
-    )
+    retained = named_step("retain the NFS live evidence")["run"]
+    assert "retain_outputs.sh --allow-missing" in retained
     assert "live-environment.txt" in retained
     assert "live-nfs.log" in retained
-    assert "live-oniro.log" not in retained
-    assert "target/tmp/spike-*" not in retained
+
 
 def test_every_workflow_tee_pipeline_enables_pipefail() -> None:
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):

@@ -1,0 +1,6 @@
+# Linux x86_64 / CPython 3.10 CPU examples. No CUDA dependency or GPU execution.
+torch==2.7.1+cpu
+lightning==2.5.5
+stable-baselines3==2.7.0
+gymnasium==1.2.0
+numpy==2.2.6

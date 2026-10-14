@@ -11,9 +11,10 @@
 //!    uniform Random on *smooth* problems, by a documented margin. The claims
 //!    are scoped to where they are genuinely true — see [`quality_ordering`].
 //! 3. **A pinned TPE baseline.** The TPE best-value curve on the sphere is
-//!    stored as a golden; the test fails if a change makes TPE **worse** than
-//!    the baseline by more than a tolerance. This is what turns a silent quality
-//!    regression in the sampler into a red build.
+//!    stored as a golden, for the default and for the earlier default (every
+//!    promoted setting off, keys `tpe-legacy/…`); the test fails if a change
+//!    makes either **worse** than its baseline by more than a tolerance. This is
+//!    what turns a silent quality regression in the sampler into a red build.
 //!
 //! # Regenerating the baseline (like the journal golden)
 //!
@@ -38,8 +39,10 @@
 )]
 
 use atune_bench::{Problem, SamplerKind, optimize};
+use atune_core::sampler::{Sampler, Tpe};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The matched budget every comparison uses.
 const BUDGET: usize = 120;
@@ -160,16 +163,41 @@ fn quality_ordering() {
 
 // ------------------------------------------------------- 3. pinned TPE baseline
 
-/// The cases the baseline pins: TPE's full best-value curve on the centred and
-/// shifted 2-D spheres at a fixed seed.
-fn baseline_cases() -> Vec<(String, Problem)> {
-    vec![
-        ("tpe/sphere2d/seed0".to_owned(), Problem::sphere(2)),
-        (
-            "tpe/shifted_sphere2d/seed0".to_owned(),
+/// TPE's earlier default: every setting the default turns on, off.
+fn legacy_tpe() -> Arc<dyn Sampler> {
+    Arc::new(
+        Tpe::new()
+            .with_multivariate(false)
+            .with_discrete_kernels(false)
+            .with_log_scoring(false)
+            .with_linear_split(false)
+            .with_optuna_bandwidth(false)
+            .with_sharpening(false),
+    )
+}
+
+/// Builds the sampler a baseline case runs.
+type MakeSampler = fn() -> Arc<dyn Sampler>;
+
+/// The cases the baseline pins: the full best-value curve on the centred and
+/// shifted 2-D spheres at a fixed seed, for the default TPE (`tpe/…`) and the
+/// earlier default (`tpe-legacy/…`, the curves pinned before the promotion).
+fn baseline_cases() -> Vec<(String, Problem, MakeSampler)> {
+    let default: MakeSampler = || SamplerKind::Tpe.build();
+    let mut cases = Vec::new();
+    for (prefix, build) in [("tpe", default), ("tpe-legacy", legacy_tpe)] {
+        cases.push((
+            format!("{prefix}/sphere2d/seed0"),
+            Problem::sphere(2),
+            build,
+        ));
+        cases.push((
+            format!("{prefix}/shifted_sphere2d/seed0"),
             Problem::shifted_sphere(2),
-        ),
-    ]
+            build,
+        ));
+    }
+    cases
 }
 
 /// The golden path, next to this test.
@@ -181,8 +209,8 @@ fn baseline_path() -> PathBuf {
 fn compute_baseline() -> BTreeMap<String, Vec<f64>> {
     baseline_cases()
         .into_iter()
-        .map(|(key, problem)| {
-            let curve = optimize(&*SamplerKind::Tpe.build(), &problem, 0, BUDGET).unwrap();
+        .map(|(key, problem, build)| {
+            let curve = optimize(&*build(), &problem, 0, BUDGET).unwrap();
             (key, curve.values().to_vec())
         })
         .collect()
@@ -211,11 +239,11 @@ fn tpe_curve_is_no_worse_than_the_pinned_baseline() {
     });
     let baseline: BTreeMap<String, Vec<f64>> = serde_json::from_str(&raw).unwrap();
 
-    for (key, problem) in baseline_cases() {
+    for (key, problem, build) in baseline_cases() {
         let expected = baseline
             .get(&key)
             .unwrap_or_else(|| panic!("baseline is missing case `{key}`; re-bless"));
-        let curve = optimize(&*SamplerKind::Tpe.build(), &problem, 0, BUDGET).unwrap();
+        let curve = optimize(&*build(), &problem, 0, BUDGET).unwrap();
         let actual = curve.values();
         assert_eq!(
             actual.len(),

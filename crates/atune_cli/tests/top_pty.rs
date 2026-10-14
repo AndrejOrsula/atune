@@ -155,20 +155,29 @@ fn reserve(
 /// Captures every directory entry's bytes and kind for the read-only proof.
 fn directory_snapshot(dir: &Path) -> BTreeMap<String, (bool, Vec<u8>)> {
     let mut snapshot = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).expect("read fixture directory") {
-        let entry = entry.expect("read fixture directory entry");
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path).expect("stat fixture entry");
-        let is_file = metadata.file_type().is_file();
-        let bytes = if is_file {
-            std::fs::read(&path).expect("read fixture entry")
-        } else {
-            Vec::new()
-        };
-        snapshot.insert(
-            entry.file_name().to_string_lossy().into_owned(),
-            (is_file, bytes),
-        );
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).expect("read fixture directory") {
+            let entry = entry.expect("read fixture directory entry");
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).expect("stat fixture entry");
+            let is_file = metadata.file_type().is_file();
+            let bytes = if is_file {
+                std::fs::read(&path).expect("read fixture entry")
+            } else {
+                Vec::new()
+            };
+            if metadata.is_dir() {
+                pending.push(path.clone());
+            }
+            snapshot.insert(
+                path.strip_prefix(dir)
+                    .expect("fixture descendant")
+                    .to_string_lossy()
+                    .into_owned(),
+                (is_file, bytes),
+            );
+        }
     }
     snapshot
 }

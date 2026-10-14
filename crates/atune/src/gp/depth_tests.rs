@@ -390,7 +390,11 @@ fn mixed_space_search_finds_the_good_category() {
         vec![penalty + (layers - 4.0).abs() * 0.3 + (x - 0.5).powi(2)]
     };
     let view = populated(&space, vec![Direction::Minimize], 24, objective, none);
-    let gp = GpEi::new().with_candidates(256).with_mixed_space(true);
+    // The candidate count is read only by the earlier random-candidate search.
+    let gp = GpEi::new()
+        .with_optuna_search(false)
+        .with_candidates(256)
+        .with_mixed_space(true);
     assert!(gp.mixed_space());
     let got = gp.sample_relative(&view, &meta(17, 24), &space).unwrap();
     assert_in_support(&space, &got);
@@ -400,6 +404,7 @@ fn mixed_space_search_finds_the_good_category() {
         gp.sample_relative(&view, &meta(17, 24), &space).unwrap()
     );
     let default = GpEi::new()
+        .with_optuna_search(false)
         .with_candidates(256)
         .sample_relative(&view, &meta(17, 24), &space)
         .unwrap();

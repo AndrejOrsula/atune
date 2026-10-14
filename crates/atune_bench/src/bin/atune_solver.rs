@@ -27,12 +27,19 @@
 //!   A recipe that runs `kurobako studies --budget 200` should pass
 //!   `--budget 200` here too, or `auto` decides for the wrong study.
 //! - `--opt-in <setting>` (repeatable; none by default) — switches on one of
-//!   the sampler's opt-in settings, which are off by default:
-//!   `log-scoring`, `multivariate`, `discrete-kernels` (tpe); `scramble`,
-//!   `halton` (sobol); `ard`, `mixed-space` (gp); `active`, `separable`,
-//!   `margin` (cmaes); `gp-cost-budget` (auto). A setting of another sampler is
-//!   an error, as is `separable` with `margin`. Without the flag, seeded output
-//!   is unchanged.
+//!   the sampler's off-by-default settings: `scramble`, `halton` (sobol);
+//!   `ard`, `mixed-space` (gp); `active`, `separable`, `margin` (cmaes);
+//!   `gp-cost-budget` (auto). An on-by-default setting is accepted as a no-op.
+//!   A setting of another sampler is an error, as is `separable` with
+//!   `margin`.
+//! - `--opt-out <setting>` (repeatable; none by default) — switches off one of
+//!   the sampler's on-by-default settings, restoring that part of its earlier
+//!   default: `log-scoring`, `multivariate`, `discrete-kernels`,
+//!   `linear-split`, `optuna-bandwidth`, `sharpening` (tpe); `schema-order`
+//!   (sobol); `optuna-search` (gp); `optuna-init` (cmaes). An off-by-default
+//!   setting, or one also given to `--opt-in`, is an error.
+//!
+//!   Without either flag, seeded output is the samplers' defaults, unchanged.
 //! - `--gp-cost-budget <units>` — `gp-cost-budget` with an explicit budget
 //!   instead of `DEFAULT_GP_COST_BUDGET` (`--sampler auto` only).
 //!

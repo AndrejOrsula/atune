@@ -8,6 +8,9 @@
     reason = "integration-test fixtures use direct assertions"
 )]
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::error::Error;
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::storage::{
@@ -74,6 +77,7 @@ fn observer_retains_absolute_source_and_fixed_sidecar_provenance() {
     assert!(paths.contains(&path));
     assert!(paths.contains(&dir.path.join("study.atj.lock")));
     assert!(paths.contains(&dir.path.join("study.atj.snapshot")));
+    assert!(paths.contains(&dir.path.join("study.atj.d")));
     assert!(!dir.path.join("study.atj.lock").exists());
     assert!(!dir.path.join("study.atj.snapshot").exists());
 }
@@ -129,7 +133,7 @@ fn append_bytes(path: &Path, bytes: &[u8]) {
 }
 
 fn duplicate_final_record(path: &Path) {
-    let bytes = fs::read(path).expect("read journal before duplicate");
+    let bytes = journal_support::virtual_bytes(path);
     assert!(bytes.ends_with(b"\n"), "journal records end with newlines");
     let end = bytes.len() - 1;
     let start = bytes[..end]
@@ -137,11 +141,11 @@ fn duplicate_final_record(path: &Path) {
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |offset| offset + 1);
     assert!(start < end, "journal has a final record");
-    append_bytes(path, &bytes[start..]);
+    journal_support::append_committed_payload(path, &bytes[start..]);
 }
 
 fn append_malformed_outbox_phase_record(path: &Path) {
-    let bytes = fs::read(path).expect("read journal before malformed outbox phase");
+    let bytes = journal_support::virtual_bytes(path);
     assert!(bytes.ends_with(b"\n"), "journal records end with newlines");
     let end = bytes.len() - 1;
     let start = bytes[..end]
@@ -161,7 +165,7 @@ fn append_malformed_outbox_phase_record(path: &Path) {
     record["op"]["phase"] = serde_json::json!("Corrupt");
     let mut malformed = serde_json::to_vec(&record).expect("serialize malformed outbox record");
     malformed.push(b'\n');
-    append_bytes(path, &malformed);
+    journal_support::append_committed_payload(path, &malformed);
 }
 
 #[test]
@@ -296,8 +300,9 @@ fn reader_observes_torn_tail_without_repairing_bytes() {
     let (writer, study, _token, _key) = terminal_with_intent(&path, FinalizationIntent::default());
     drop(writer);
 
-    append_bytes(&path, br#"{"record":"op""#);
-    let before = fs::read(&path).expect("read journal with torn tail");
+    let data_path = journal_support::tip_path(&path);
+    append_bytes(&data_path, br#"{"record":"op""#);
+    let before = fs::read(&data_path).expect("read data file with torn tail");
     assert!(!before.ends_with(b"\n"));
     let before_entries = directory_entries(&path);
     let read_only = Arc::new(JournalStorage::open_read_only(&path).expect("open read-only"));
@@ -307,7 +312,7 @@ fn reader_observes_torn_tail_without_repairing_bytes() {
     reader.refresh().expect("refresh torn-tail observation");
     assert_eq!(reader.view().len(), 1);
     assert_eq!(
-        fs::read(&path).expect("read journal after observer"),
+        fs::read(&data_path).expect("read data file after observer"),
         before
     );
     assert_eq!(directory_entries(&path), before_entries);

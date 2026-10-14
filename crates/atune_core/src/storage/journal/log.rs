@@ -1,7 +1,8 @@
-//! The JSONL file itself: opening, replaying and generation-bound publishing.
+//! Journal opening, virtual record replay, and generation-bound head publishing.
 
 use super::admission::{self, JournalLimits};
 use super::durable_dir;
+use super::extent::{self, DataWriter, Head, Pointer};
 use super::lock::FileLock;
 use super::record::{FORMAT_VERSION, Header, Line, OpRecord, decode_limited, encode_limited};
 use super::state::JournalState;
@@ -18,34 +19,19 @@ fn as_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// When the log asks the filesystem to make a publication durable.
+/// When the log asks the filesystem to make publication metadata durable.
 ///
-/// Both settings stage a complete JSONL image, call `sync_data` on that image,
-/// and publish it with one atomic `rename`, so no reader — in this process or
-/// another — can ever observe a half-written record or a stale-generation
-/// append. `Record` additionally syncs the containing directory after the
-/// rename where the platform exposes that operation. Neither setting can
-/// promise power-loss behavior for an arbitrary filesystem or NFS mount.
+/// Both settings sync each immutable extent and the bounded head before its
+/// generation-bound rename. New data files and their directories are synced
+/// before the first referencing head. Filesystem/NFS power-loss guarantees
+/// remain mount-specific.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
-    /// Sync the staged image after every record and request a containing-
-    /// directory sync after every publication.
-    ///
-    /// The default. Each mutation still stages the complete current image, so
-    /// its I/O grows with the image size; see the journal durability
-    /// documentation and size metrics. The directory sync is a best-effort
-    /// publication-durability request: arbitrary filesystems and NFS mounts
-    /// may not provide a power-loss guarantee.
+    /// Additionally request a containing-directory sync after each head rename.
     #[default]
     Record,
-    /// Leave publication metadata durability to the operating system.
-    ///
-    /// The generation-bound copy-on-write protocol still syncs every staged
-    /// image before its atomic rename: without that, a machine crash could
-    /// expose a torn prefix rather than lose only a tail. It does not request
-    /// a containing-directory sync after the journal rename, so the name's
-    /// power-loss durability remains filesystem policy. Snapshots retain their
-    /// own atomic, synced cache publication.
+    /// Leave metadata durability after head publication to the operating system.
+    /// Extent data, first-file directory entries, and staged heads remain synced.
     Os,
 }
 
@@ -54,13 +40,13 @@ pub enum Durability {
 pub(super) struct Log {
     /// The journal path, for error messages and re-opening.
     path: PathBuf,
-    /// Opened for reading and appending.
+    /// Opened canonical head or legacy stream for reading.
     file: File,
     /// Bytes read *and applied*. Always a record boundary.
     applied: u64,
     /// The sequence number of the last applied record; `0` = header only.
     ops: u64,
-    /// Bytes of an incomplete trailing record observed by the last catch-up.
+    /// Bytes of an incomplete legacy trailing record observed by the last catch-up.
     ///
     /// A worker killed mid-`write` leaves one. It is never applied, and it is
     /// excluded from the next staged image — otherwise the next record would
@@ -72,6 +58,10 @@ pub(super) struct Log {
     writable: bool,
     /// Finite local-input and image admission policy.
     limits: JournalLimits,
+    format: u32,
+    head: Option<Head>,
+    tip: Option<Pointer>,
+    data: Option<DataWriter>,
 }
 
 impl Log {
@@ -84,8 +74,8 @@ impl Log {
     /// # Errors
     ///
     /// [`Error::Storage`] if the file cannot be opened or created, if its
-    /// first line is not a journal header, or if that header declares a format
-    /// version this build does not understand.
+    /// first line is not a journal header. [`Error::Incompatible`] if its
+    /// header declares a format version this build does not understand.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn open(
         path: &Path,
@@ -125,7 +115,6 @@ impl Log {
             .metadata()
             .map_err(|err| Error::Storage(format!("journal {}: {err}", path.display())))?
             .len();
-        limits.check_u64_journal_bytes(len)?;
         let mut log = Self {
             path: path.to_path_buf(),
             file,
@@ -135,17 +124,33 @@ impl Log {
             header_line: String::new(),
             writable: true,
             limits,
+            format: 0,
+            head: None,
+            tip: None,
+            data: None,
         };
         if len == 0 {
             // Brand new, or created-but-never-written by a worker that died
             // between `create` and the first `write`. Publish the header
             // through the same generation-bound ticket as ordinary records.
             let line = encode_limited(&Line::Header(Header::current(now_millis, worker)), limits)?;
-            log.stage_bytes(&line, lock, durability)?;
+            limits.check_u64_journal_bytes(as_u64(line.len()))?;
+            let head = Head {
+                tip: None,
+                ops: 0,
+                bytes: as_u64(line.len()),
+            };
+            let mut bytes = line;
+            bytes.extend(extent::json_line(&head)?);
+            log.stage_head(&bytes, 0, lock)?;
             lock.assert_current()?;
             log.publish_staged(lock, durability)?;
         }
         log.read_header()?;
+        limits.check_u64_journal_bytes(log.len()?)?;
+        if log.format < FORMAT_VERSION {
+            log.migrate(lock, durability)?;
+        }
         Ok(log)
     }
 
@@ -161,8 +166,8 @@ impl Log {
     /// # Errors
     ///
     /// [`Error::Storage`] if the file does not exist or cannot be read, if its
-    /// first line is not a journal header, or if that header declares a format
-    /// version this build does not understand.
+    /// first line is not a journal header. [`Error::Incompatible`] if its
+    /// header declares a format version this build does not understand.
     /// Opens a journal read-only with finite admission limits.
     pub(super) fn open_read_only_with_limits(path: &Path, limits: JournalLimits) -> Result<Self> {
         limits.validate()?;
@@ -180,10 +185,13 @@ impl Log {
             header_line: String::new(),
             writable: false,
             limits,
+            format: 0,
+            head: None,
+            tip: None,
+            data: None,
         };
-        let len = log.len()?;
-        limits.check_u64_journal_bytes(len)?;
         log.read_header()?;
+        limits.check_u64_journal_bytes(log.len()?)?;
         Ok(log)
     }
 
@@ -204,13 +212,34 @@ impl Log {
         match decode_limited(&bytes, 0, self.limits)? {
             Line::Header(header) => {
                 if header.format > FORMAT_VERSION {
-                    return Err(Error::Storage(format!(
-                        "journal {}: format version {} was written by a newer atune ({}); this \
+                    return Err(Error::Incompatible {
+                        param: "<journal>".into(),
+                        reason: format!(
+                            "journal {}: format version {} was written by a newer atune ({}); this \
                          build understands up to {FORMAT_VERSION}",
-                        self.path.display(),
-                        header.format,
-                        header.atune
-                    )));
+                            self.path.display(),
+                            header.format,
+                            header.atune
+                        ),
+                    });
+                }
+                if header.format == 0 {
+                    return Err(Error::Incompatible {
+                        param: "<journal>".into(),
+                        reason: "unsupported format 0".into(),
+                    });
+                }
+                self.format = header.format;
+                if self.format == FORMAT_VERSION {
+                    let (head, _): (Head, _) = extent::read_metadata(&mut reader)?;
+                    self.validate_head(&head, as_u64(bytes.len()))?;
+                    self.head = Some(head);
+                    let mut trailing = [0_u8; 1];
+                    if reader.read(&mut trailing).map_err(extent::corrupt)? != 0 {
+                        return Err(extent::corrupt("bytes after the bounded head"));
+                    }
+                } else {
+                    self.head = None;
                 }
                 self.applied = as_u64(bytes.len());
                 self.header_line = String::from_utf8_lossy(&bytes).into_owned();
@@ -221,6 +250,220 @@ impl Log {
                 self.path.display()
             ))),
         }
+    }
+
+    fn validate_head(&self, head: &Head, header_bytes: u64) -> Result<()> {
+        self.limits.check_u64_records(head.ops)?;
+        self.limits.check_u64_journal_bytes(head.bytes)?;
+        if head.bytes < header_bytes
+            || (head.tip.is_none() && (head.ops != 0 || head.bytes != header_bytes))
+        {
+            return Err(extent::corrupt("invalid head totals"));
+        }
+        Ok(())
+    }
+
+    /// Walk only committed back-pointers, stopping at this reader's applied
+    /// tip. Strictly decreasing sequence/byte totals bound traversal and reject
+    /// cycles, gaps, and histories that dropped an already-applied extent.
+    fn chain(&self, stop: Option<&Pointer>) -> Result<Vec<(extent::Extent, Vec<u8>)>> {
+        let head = self
+            .head
+            .as_ref()
+            .ok_or_else(|| extent::corrupt("missing head"))?;
+        let mut pointer = head.tip.clone();
+        let mut ops = head.ops;
+        let mut bytes = head.bytes;
+        let mut chain = Vec::new();
+        while pointer.as_ref() != stop {
+            let tip = pointer
+                .as_ref()
+                .ok_or_else(|| extent::corrupt("applied tip is not reachable"))?;
+            let (extent, payload) = extent::read(&self.path, tip, self.limits)?;
+            if extent.last != ops
+                || extent.start.checked_add(extent.payload_len) != Some(bytes)
+                || extent.start < as_u64(self.header_line.len())
+                || extent.payload_len == 0
+            {
+                return Err(extent::corrupt("extent chain totals disagree"));
+            }
+            ops = extent.first - 1;
+            bytes = extent.start;
+            pointer.clone_from(&extent.previous);
+            chain.push((extent, payload));
+        }
+        if stop.is_some() {
+            if ops != self.ops || bytes != self.applied {
+                return Err(extent::corrupt("applied tip totals disagree"));
+            }
+        } else if ops != 0 || bytes != as_u64(self.header_line.len()) {
+            return Err(extent::corrupt("incomplete extent chain"));
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    fn extent_records(
+        &self,
+        extent: &extent::Extent,
+        payload: &[u8],
+    ) -> Result<Vec<(u64, OpRecord)>> {
+        let mut reader = std::io::Cursor::new(payload);
+        let mut offset = extent.start;
+        let mut seq = extent.first;
+        let mut records = Vec::new();
+        loop {
+            let (bytes, complete) = admission::read_line_limited(
+                &mut reader,
+                self.limits.record_bytes,
+                admission::RECORD_BYTES_RESOURCE,
+            )?;
+            if bytes.is_empty() {
+                break;
+            }
+            if !complete {
+                return Err(extent::corrupt("torn record in committed extent"));
+            }
+            let next = offset
+                .checked_add(as_u64(bytes.len()))
+                .ok_or_else(|| extent::corrupt("record offset overflow"))?;
+            if !bytes.iter().all(u8::is_ascii_whitespace) {
+                let Line::Op(record) = decode_limited(&bytes, offset, self.limits)? else {
+                    return Err(extent::corrupt("header in committed extent"));
+                };
+                if record.seq != seq {
+                    return Err(extent::corrupt("record sequence gap or repeat"));
+                }
+                records.push((next, record));
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| extent::corrupt("record sequence overflow"))?;
+            }
+            offset = next;
+        }
+        if seq.checked_sub(1) != Some(extent.last) || offset != extent.start + extent.payload_len {
+            return Err(extent::corrupt("extent record totals disagree"));
+        }
+        Ok(records)
+    }
+
+    fn catch_up_v6(&mut self, state: &mut JournalState) -> Result<u64> {
+        let chain = self.chain(self.tip.as_ref())?;
+        let mut count = 0;
+        for (extent, payload) in chain {
+            for (end, record) in self.extent_records(&extent, &payload)? {
+                if end <= self.applied {
+                    continue;
+                }
+                if record.seq != self.ops + 1 {
+                    return Err(extent::corrupt("reader sequence mismatch"));
+                }
+                state.apply(&record.op, record.at_millis, record.worker)?;
+                self.ops = record.seq;
+                self.applied = end;
+                count += 1;
+            }
+            // A snapshot may already cover several earlier extents. Skipping
+            // them must never move its virtual byte position backward.
+            self.applied = self.applied.max(extent.start + extent.payload_len);
+        }
+        let head = self
+            .head
+            .as_ref()
+            .ok_or_else(|| extent::corrupt("missing head"))?;
+        if self.ops != head.ops || self.applied != head.bytes {
+            return Err(extent::corrupt("reader totals mismatch"));
+        }
+        self.tip = head.tip.clone();
+        self.partial = 0;
+        Ok(count)
+    }
+
+    fn resume_v6(&mut self, ops: u64, offset: u64) -> Result<bool> {
+        if offset < self.applied {
+            return Ok(false);
+        }
+        let chain = self.chain(None)?;
+        let mut valid = ops == 0 && offset == as_u64(self.header_line.len());
+        for (extent, payload) in chain {
+            self.extent_records(&extent, &payload)?;
+            if offset < extent.start || offset > extent.start + extent.payload_len {
+                continue;
+            }
+            let mut position = extent.start;
+            let mut sequence = extent.first - 1;
+            for line in payload.split_inclusive(|byte| *byte == b'\n') {
+                position += as_u64(line.len());
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    sequence += 1;
+                }
+                if position == offset && sequence == ops {
+                    valid = true;
+                }
+            }
+        }
+        if valid {
+            self.applied = offset;
+            self.ops = ops;
+            // A snapshot may end inside a multi-record import extent. The
+            // next catch-up validates the chain and skips this virtual prefix.
+            self.tip = None;
+        }
+        Ok(valid)
+    }
+
+    pub(super) fn virtual_stream(&self) -> Result<Vec<u8>> {
+        if self.head.is_some() {
+            let mut stream = self.header_line.as_bytes().to_vec();
+            for (extent, payload) in self.chain(None)? {
+                self.extent_records(&extent, &payload)?;
+                stream.extend(payload);
+            }
+            Ok(stream)
+        } else {
+            let mut stream = Vec::new();
+            self.reader_from(0)?
+                .take(self.applied)
+                .read_to_end(&mut stream)
+                .map_err(|error| self.io("reading legacy prefix", &error))?;
+            Ok(stream)
+        }
+    }
+
+    /// Writable legacy opens migrate once under the lease. Operators must stop
+    /// all older handles before upgrading; read-only legacy opens never write.
+    fn migrate(&mut self, lock: &FileLock, durability: Durability) -> Result<()> {
+        self.catch_up(&mut JournalState::default())?;
+        let stream = self.virtual_stream()?;
+        let old_header_len = self.header_line.len();
+        let last = self.ops;
+        let Line::Header(mut header) = decode_limited(self.header_line.as_bytes(), 0, self.limits)?
+        else {
+            return Err(extent::corrupt("missing migration header"));
+        };
+        header.format = FORMAT_VERSION;
+        self.header_line = String::from_utf8(encode_limited(&Line::Header(header), self.limits)?)
+            .map_err(extent::corrupt)?;
+        self.format = FORMAT_VERSION;
+        self.applied = as_u64(self.header_line.len());
+        self.ops = 0;
+        if last == 0 {
+            self.limits.check_u64_journal_bytes(self.applied)?;
+            let head = Head {
+                tip: None,
+                ops: 0,
+                bytes: self.applied,
+            };
+            let mut publication = self.header_line.as_bytes().to_vec();
+            publication.extend(extent::json_line(&head)?);
+            self.stage_head(&publication, 0, lock)?;
+        } else {
+            self.stage_extent(&stream[old_header_len..], last, lock)?;
+        }
+        lock.assert_current()?;
+        self.publish_staged(lock, durability)?;
+        self.partial = 0;
+        Ok(())
     }
 
     /// The journal's identity: its header line, verbatim.
@@ -251,6 +494,9 @@ impl Log {
         self.limits.check_u64_records(ops)?;
         self.limits.check_u64_journal_bytes(byte_offset)?;
         self.refresh()?;
+        if self.head.is_some() {
+            return self.resume_v6(ops, byte_offset);
+        }
         let len = self.len()?;
         self.limits.check_u64_journal_bytes(len)?;
         if byte_offset > len || byte_offset < self.applied {
@@ -327,8 +573,22 @@ impl Log {
         Ok((applied == offset).then_some(ops))
     }
 
+    pub(super) fn seal_data(&mut self) {
+        self.data = None;
+    }
+
+    fn canonical_size(&self) -> Result<u64> {
+        self.file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .map_err(|error| self.io("reading canonical size", &error))
+    }
+
     /// The file's current length.
     pub(super) fn len(&self) -> Result<u64> {
+        if let Some(head) = &self.head {
+            return Ok(head.bytes);
+        }
         self.file
             .metadata()
             .map(|meta| meta.len())
@@ -337,12 +597,10 @@ impl Log {
 
     /// Applies every complete record that has appeared since the last call.
     ///
-    /// This is how a worker learns what the other workers did: nothing is
-    /// cached across the call except the byte offset, and the offset only ever
-    /// advances past records that were **complete** — a trailing fragment is
-    /// left for the next round (it may be the beginning of a record another
-    /// worker is writing right now) or excluded from the next complete-image
-    /// publish (it may be the stump of a worker that was killed).
+    /// V6 follows the published head back to the cached applied tip and applies
+    /// the new extents forward. Unpublished tails are ignored; short committed
+    /// extents are corruption. Legacy streams advance only past complete lines
+    /// and ignore an incomplete trailing record.
     ///
     /// # Errors
     ///
@@ -354,6 +612,9 @@ impl Log {
         // catch-up so handles created before that replacement follow the
         // canonical path rather than retaining an old file descriptor.
         self.refresh()?;
+        if self.head.is_some() {
+            return self.catch_up_v6(state);
+        }
         let len = self.len()?;
         self.limits.check_u64_journal_bytes(len)?;
         if len == self.applied {
@@ -440,10 +701,9 @@ impl Log {
     /// Appends one record.
     ///
     /// The caller must hold the append lock and must have caught up first, so
-    /// that the record's sequence number really is the next one. The complete
-    /// prefix through the last applied record and the new line are staged in
-    /// the lease's pre-created ticket. After the final lease check, the only
-    /// mutation of the canonical path is an atomic `rename` of that ticket.
+    /// that the record's sequence number really is the next one. One immutable
+    /// extent is appended and synced, then a bounded head is staged in the
+    /// lease's pre-created ticket. The ticket rename is the commit fence.
     ///
     /// # Errors
     ///
@@ -458,21 +718,21 @@ impl Log {
         durability: Durability,
         lock: &FileLock,
     ) -> Result<()> {
-        self.limits.check_u64_records(record.seq)?;
-        let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
-        self.stage_bytes(&bytes, lock, durability)?;
-        // The ticket was created before the lease was published. If takeover
-        // wins after this check, the breaker unlinks that ticket and the
-        // rename below fails; it cannot fall through to a successor ticket.
-        lock.assert_current()?;
-        self.publish_staged(lock, durability)?;
-        self.applied = self
-            .applied
-            .checked_add(as_u64(bytes.len()))
-            .ok_or_else(|| Error::Storage("journal: applied byte offset overflowed".to_owned()))?;
-        self.ops = record.seq;
-        self.partial = 0;
-        Ok(())
+        let result = (|| {
+            self.limits.check_u64_records(record.seq)?;
+            let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
+            let committed = self.stage_extent(&bytes, record.seq, lock)?;
+            // Takeover unlinks this generation's pre-created ticket. Only the
+            // bounded head is renamed; orphan data is never reader-visible.
+            lock.assert_current()?;
+            self.publish_staged(lock, durability)?;
+            self.adopt_committed(committed);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.data = None;
+        }
+        result
     }
 
     /// Stages an append in the current lease's pre-created ticket.
@@ -485,7 +745,12 @@ impl Log {
     ) -> Result<()> {
         self.limits.check_u64_records(record.seq)?;
         let bytes = encode_limited(&Line::Op(record.clone()), self.limits)?;
-        self.stage_bytes(&bytes, lock, durability)
+        let _ = durability;
+        let result = self.stage_extent(&bytes, record.seq, lock).map(|_| ());
+        if result.is_err() {
+            self.data = None;
+        }
+        result
     }
 
     /// Attempts the atomic publication of a staged append.
@@ -531,59 +796,90 @@ impl Log {
         self.publish_staged_with_observers(lock, Durability::Record, refresh, reconcile, size)
     }
 
-    /// Copies the complete applied prefix and appends one staged suffix.
-    /// `partial` is intentionally excluded, so torn-tail repair and record
-    /// publication happen in one generation-bound rename.
-    fn stage_bytes(&self, suffix: &[u8], lock: &FileLock, durability: Durability) -> Result<()> {
-        self.limits.check_record_bytes(suffix.len())?;
-        let projected = self
-            .applied
-            .checked_add(as_u64(suffix.len()))
-            .ok_or_else(|| {
-                admission::limit_error(admission::JOURNAL_BYTES_RESOURCE, self.limits.journal_bytes)
-            })?;
-        self.limits.check_u64_journal_bytes(projected)?;
+    /// Stages just the bounded head into the generation-bound ticket.
+    fn stage_head(&self, bytes: &[u8], extent_bytes: u64, lock: &FileLock) -> Result<()> {
         let mut ticket = OpenOptions::new()
-            .read(true)
             .write(true)
             .truncate(true)
             .open(lock.append_ticket_path())
-            .map_err(|err| {
-                if err.kind() == ErrorKind::NotFound {
+            .map_err(|error| {
+                if error.kind() == ErrorKind::NotFound {
                     Error::LeaseLost
                 } else {
-                    self.io("opening the append ticket", &err)
+                    self.io("opening the append ticket", &error)
                 }
             })?;
-        let mut prefix = self.reader_from(0)?.take(self.applied);
-        let copied = std::io::copy(&mut prefix, &mut ticket)
-            .map_err(|err| self.io("staging the journal prefix", &err))?;
-        if copied != self.applied {
-            return Err(Error::Storage(format!(
-                "journal {}: staging stopped at {copied} of {} bytes",
-                self.path.display(),
-                self.applied
-            )));
-        }
         ticket
-            .write_all(suffix)
-            .map_err(|err| self.io("staging a record", &err))?;
-        // The published object is a complete replacement image, not one
-        // append-only tail. It must be synced before rename under either
-        // public durability setting; otherwise a machine crash could expose a
-        // torn prefix rather than merely lose the final record. `Record` also
-        // syncs the containing directory after the rename.
-        let _ = durability;
+            .write_all(bytes)
+            .map_err(|error| self.io("staging the head", &error))?;
         ticket
-            .sync_data()
-            .map_err(|err| self.io("syncing a staged record", &err))?;
+            .sync_all()
+            .map_err(|error| self.io("syncing the head", &error))?;
         record(
             Metric::JournalBytesStaged,
             Outcome::Ok,
-            copied.saturating_add(as_u64(suffix.len())),
+            extent_bytes.saturating_add(as_u64(bytes.len())),
             OperationId::NONE,
         );
         Ok(())
+    }
+
+    fn stage_extent(&mut self, payload: &[u8], last: u64, lock: &FileLock) -> Result<Head> {
+        let bytes = self
+            .applied
+            .checked_add(as_u64(payload.len()))
+            .ok_or_else(|| extent::corrupt("logical byte overflow"))?;
+        self.limits.check_u64_records(last)?;
+        self.limits.check_u64_journal_bytes(bytes)?;
+        lock.assert_current()?;
+        if let Some(writer) = &self.data
+            && !writer.has_expected_length()?
+        {
+            self.data = None;
+        }
+        if self.data.is_none() {
+            self.data = Some(DataWriter::create(&self.path, lock)?);
+        }
+        let writer = self
+            .data
+            .as_mut()
+            .ok_or_else(|| extent::corrupt("missing data writer"))?;
+        let tip = writer.append(
+            &self.path,
+            self.tip.clone(),
+            self.ops + 1,
+            last,
+            self.applied,
+            payload,
+        )?;
+        let head = Head {
+            tip: Some(tip.clone()),
+            ops: last,
+            bytes,
+        };
+        let mut publication = self.header_line.as_bytes().to_vec();
+        publication.extend(extent::json_line(&head)?);
+        self.stage_head(&publication, tip.len, lock)?;
+        Ok(head)
+    }
+
+    /// The committed head belongs to our own rename. A successor may publish
+    /// again before our post-rename refresh, so its observed tip must never be
+    /// mistaken for the tip whose operations this handle actually applied.
+    pub(super) fn adopt_committed(&mut self, committed: Head) {
+        if self
+            .head
+            .as_ref()
+            .is_some_and(|observed| observed.tip != committed.tip)
+        {
+            // A different observed head after our rename proves takeover or
+            // uncertain visibility. Seal the writer without undoing its commit.
+            self.data = None;
+        }
+        self.applied = committed.bytes;
+        self.ops = committed.ops;
+        self.tip = committed.tip;
+        self.partial = 0;
     }
 
     /// Atomically replaces the canonical journal with the staged image.
@@ -593,23 +889,28 @@ impl Log {
             durability,
             Self::refresh,
             Self::reconcile,
-            Self::len,
+            Self::canonical_size,
         )
     }
 
-    /// Publishes a complete image produced by a private shadow journal.
+    /// Publishes the shadow suffix in one extent owned by this importer.
     ///
-    /// The image is copied into this lease's already-created append ticket;
-    /// the ticket is never created or replaced here.  This keeps the final
-    /// lease check and canonical rename on the source generation while still
-    /// allowing an importer to build and validate its whole result elsewhere.
+    /// The shadow's back-pointers never escape its private directory. Its
+    /// virtual suffix is copied into this writer's data file and only the new
+    /// head enters this lease's already-created publication ticket.
     pub(super) fn publish_image_from(
         &mut self,
         image: &Self,
         lock: &FileLock,
         durability: Durability,
     ) -> Result<()> {
-        if image.header_line != self.header_line {
+        let (Line::Header(source_header), Line::Header(image_header)) = (
+            decode_limited(self.header_line.as_bytes(), 0, self.limits)?,
+            decode_limited(image.header_line.as_bytes(), 0, image.limits)?,
+        ) else {
+            return Err(extent::corrupt("missing source or shadow header"));
+        };
+        if source_header != image_header {
             return Err(Error::Conflict(
                 "shadow journal header does not match the source journal".into(),
             ));
@@ -619,67 +920,38 @@ impl Log {
                 "shadow journal has an incomplete trailing record".into(),
             ));
         }
-        let image_bytes = image.applied;
-        let image_ops = image.ops;
-        self.limits.check_u64_records(image_ops)?;
-        self.limits.check_u64_journal_bytes(image_bytes)?;
-        if image_bytes < self.applied || image_ops < self.ops {
+        // The private shadow serializes its header canonically. Its operation
+        // prefix is identical, but valid source JSON whitespace can change the
+        // header width. Translate only that header width before slicing.
+        let image_prefix = self
+            .applied
+            .checked_sub(as_u64(self.header_line.len()))
+            .and_then(|bytes| bytes.checked_add(as_u64(image.header_line.len())))
+            .ok_or_else(|| extent::corrupt("shadow prefix offset overflow"))?;
+        if image.applied < image_prefix || image.ops < self.ops {
             return Err(Error::Conflict(
                 "shadow journal does not extend the source journal".into(),
             ));
         }
-        let image_len = image.len()?;
-        if image_len != image_bytes {
-            return Err(Error::Storage(
-                "shadow journal image is not a complete committed prefix".into(),
-            ));
+        let result = (|| {
+            let stream = image.virtual_stream()?;
+            let offset = usize::try_from(image_prefix).map_err(extent::corrupt)?;
+            let suffix = stream
+                .get(offset..)
+                .ok_or_else(|| extent::corrupt("short shadow stream"))?;
+            if suffix.is_empty() {
+                return Ok(());
+            }
+            let committed = self.stage_extent(suffix, image.ops, lock)?;
+            lock.assert_current()?;
+            self.publish_staged(lock, durability)?;
+            self.adopt_committed(committed);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.data = None;
         }
-
-        lock.assert_current()?;
-        let mut ticket = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(lock.append_ticket_path())
-            .map_err(|err| {
-                if err.kind() == ErrorKind::NotFound {
-                    Error::LeaseLost
-                } else {
-                    self.io("opening the append ticket", &err)
-                }
-            })?;
-        let mut source = image.reader_from(0)?.take(image_bytes);
-        let copied = std::io::copy(&mut source, &mut ticket)
-            .map_err(|err| self.io("staging the shadow journal image", &err))?;
-        if copied != image_bytes {
-            return Err(Error::Storage(format!(
-                "journal {}: shadow image stopped at {copied} of {image_bytes} bytes",
-                self.path.display()
-            )));
-        }
-        // The shadow has no writer once its state is handed to this method;
-        // rechecking its length catches an unexpected external replacement
-        // before the source ticket is made publishable.
-        if image.len()? != image_bytes {
-            return Err(Error::Storage(
-                "shadow journal changed while it was being staged".into(),
-            ));
-        }
-        ticket
-            .sync_data()
-            .map_err(|err| self.io("syncing a staged shadow image", &err))?;
-        lock.assert_current()?;
-        record(
-            Metric::JournalBytesStaged,
-            Outcome::Ok,
-            image_bytes,
-            OperationId::NONE,
-        );
-        self.publish_staged(lock, durability)?;
-        self.applied = image_bytes;
-        self.ops = image_ops;
-        self.partial = 0;
-        Ok(())
+        result
     }
 
     /// Atomically replaces the canonical journal and measures its new size.
@@ -718,13 +990,16 @@ impl Log {
         Reconcile: FnOnce(&mut Self) -> Result<()>,
         Size: FnOnce(&Self) -> Result<u64>,
     {
-        std::fs::rename(lock.append_ticket_path(), &self.path).map_err(|err| {
+        if let Err(error) = std::fs::rename(lock.append_ticket_path(), &self.path).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
                 Error::LeaseLost
             } else {
                 self.io("publishing the staged journal", &err)
             }
-        })?;
+        }) {
+            self.data = None;
+            return Err(error);
+        }
         if durability == Durability::Record {
             // The rename has already committed. A directory-sync failure can
             // only leave the name less durable after a power loss; it cannot
@@ -741,6 +1016,7 @@ impl Log {
                 0,
                 OperationId::NONE,
             );
+            self.data = None;
             return Err(Error::Storage(format!(
                 "journal {}: publication committed but local view is unknown; refresh failed: {refresh_error}; reconciliation failed: {reconcile_error}; reopen before retrying",
                 self.path.display()
@@ -755,7 +1031,7 @@ impl Log {
                     0,
                     OperationId::NONE,
                 );
-                // The rename already committed the complete image. Keep the
+                // The rename already committed the complete head. Keep the
                 // mutation successful so a caller does not retry it and
                 // mistake an observer-size failure for a failed publication.
                 None
@@ -787,26 +1063,22 @@ impl Log {
     /// copying, so the prefix remains the image that will be published if the
     /// shadow import succeeds.
     pub(super) fn copy_committed_prefix_to(&self, destination: &mut File) -> Result<u64> {
-        let committed = self.applied;
-        if self.len()? < committed {
-            return Err(Error::Storage(format!(
-                "journal {}: committed prefix disappeared while staging import",
-                self.path.display()
-            )));
-        }
-        let mut source = self.reader_from(0)?.take(committed);
-        let copied = std::io::copy(&mut source, destination)
-            .map_err(|err| self.io("staging the committed import prefix", &err))?;
-        if copied != committed {
-            return Err(Error::Storage(format!(
-                "journal {}: import prefix stopped at {copied} of {committed} bytes",
-                self.path.display()
-            )));
-        }
+        let stream = self.virtual_stream()?;
+        let Line::Header(mut header) = decode_limited(self.header_line.as_bytes(), 0, self.limits)?
+        else {
+            return Err(extent::corrupt("missing import header"));
+        };
+        header.format = 5;
+        let header = encode_limited(&Line::Header(header), self.limits)?;
+        let payload = &stream[self.header_line.len()..];
         destination
-            .sync_data()
-            .map_err(|err| self.io("syncing the committed import prefix", &err))?;
-        Ok(committed)
+            .write_all(&header)
+            .and_then(|()| destination.write_all(payload))
+            .map_err(|error| self.io("copying import stream", &error))?;
+        destination
+            .sync_all()
+            .map_err(|error| self.io("syncing import stream", &error))?;
+        Ok(as_u64(header.len()).saturating_add(as_u64(payload.len())))
     }
 
     /// Reopens the canonical path, following an atomic replacement by another
@@ -820,7 +1092,29 @@ impl Log {
         }
         .map_err(|err| self.io("re-opening the journal", &err))?;
         self.file = file;
-        Ok(())
+        // Every refresh revalidates the header, including unsupported versions.
+        let applied = self.applied;
+        let ops = self.ops;
+        let identity = self.header_line.clone();
+        let format = self.format;
+        let head = self.head.clone();
+        let validation = self.read_header().and_then(|()| {
+            if !identity.is_empty() && self.header_line != identity {
+                Err(Error::Storage(
+                    "journal header changed under a reader".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        self.applied = applied;
+        self.ops = ops;
+        if validation.is_err() {
+            self.header_line = identity;
+            self.format = format;
+            self.head = head;
+        }
+        validation
     }
 
     /// Flushes everything written so far to the storage device.

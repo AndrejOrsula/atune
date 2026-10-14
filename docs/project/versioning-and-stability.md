@@ -148,6 +148,11 @@ release-staging rehearsal packages all four crates bottom-up with temporary
 same-workspace patches and verifies each archive; authorization and artifact
 handling are in [Staging, authorization, and rollback](#staging-authorization-and-rollback).
 
+`atune_bench`, `atune_gui`, `atune_dev`, `atune_showcase` and
+`atune_plugin_example` are `publish = false` and are never released. They are
+internal tooling, a demo and a compile-checked example; their Rust API reference
+is published on this site rather than on `docs.rs`, because they will never
+appear there.
 
 ## Staging, authorization, and rollback
 

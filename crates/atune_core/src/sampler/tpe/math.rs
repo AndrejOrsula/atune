@@ -18,9 +18,9 @@
 //! | [`log_gauss_mass`] | `ln(Φ(b) − Φ(a))`, no cancellation or underflow | as [`ln_norm_cdf`], Gauss–Legendre on narrow cells |
 //! | [`log_sum_exp`] | `ln Σ exp(tᵢ)` without overflow or underflow | exact up to rounding |
 //!
-//! The last three serve only the opt-in kernels (multivariate mixtures,
-//! discrete kernels, log-space scoring); the default sampler never calls them,
-//! so they cannot move its seeded output.
+//! The last three serve only the multivariate mixtures, discrete kernels and
+//! log-space scoring (default settings); a sampler with all three off never
+//! calls them, so they cannot move its seeded output.
 //!
 //! The systematic error in [`erf`] is irrelevant to TPE, whose acquisition is
 //! a **ratio** `l(x) / g(x)` of densities built from the same approximation:

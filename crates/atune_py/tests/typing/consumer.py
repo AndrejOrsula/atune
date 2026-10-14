@@ -10,9 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import atune
 import numpy.typing
-from atune import Study
 from atune.pb2 import InRunPopulation, Ipbt
 from atune.samplers import (
     Auto,
@@ -37,6 +35,9 @@ from atune.schedulers import (
     Scheduler,
     Wilcoxon,
 )
+
+import atune
+from atune import Study
 
 samplers: tuple[Sampler, ...] = (
     CmaEs(),
@@ -78,6 +79,7 @@ study = build_study()
 study.optimize(objective, n_trials=1)
 
 frozen_trial: atune.FrozenTrial = study.trials[0]
+categorical_labels: dict[str, tuple[list[str], str]] = frozen_trial.categorical_labels
 constraints: list[float] | None = frozen_trial.constraints
 dataframe: dict[str, numpy.typing.NDArray[Any] | list[Any]] = study.trials_dataframe()
 

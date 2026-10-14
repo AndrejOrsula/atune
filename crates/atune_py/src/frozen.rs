@@ -135,6 +135,39 @@ impl FrozenTrial {
         user_attrs_dict(py, &self.inner.user_attrs)
     }
 
+    /// Stable categorical labels as `{name: (choices, selected_label)}`.
+    ///
+    /// Unlike [`params`](FrozenTrial::params), this read keeps storage labels
+    /// rather than typed scalar payloads. Rust-created histories may use a
+    /// custom label for a scalar, or several labels for the same scalar. The
+    /// Optuna reading adapter needs these exact labels to match file exports.
+    /// Boolean distributions are not categorical label sets and are omitted.
+    /// Returns a new dict and choice lists; inconsistent records raise.
+    #[getter]
+    fn categorical_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (name, param) in &self.inner.params {
+            let ParamValue::Cat(index) = param else {
+                continue;
+            };
+            let Some(Distribution::Cat { choices }) = self.inner.distributions.get(name) else {
+                return Err(crate::errors::AtuneError::new_err(format!(
+                    "categorical parameter {name:?} has no categorical distribution"
+                )));
+            };
+            let label = usize::try_from(*index)
+                .ok()
+                .and_then(|index| choices.as_slice().get(index))
+                .ok_or_else(|| {
+                    crate::errors::AtuneError::new_err(format!(
+                        "categorical parameter {name:?} has an invalid choice index"
+                    ))
+                })?;
+            dict.set_item(name, (choices.as_slice().to_vec(), label))?;
+        }
+        Ok(dict)
+    }
+
     /// The sampled parameters as a dict.
     ///
     /// A parameter reads back as the type it was suggested as: `suggest_float`

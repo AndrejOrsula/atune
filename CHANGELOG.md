@@ -15,6 +15,10 @@ full.
 
 ### Added
 
+- **Python adoption**: optional `atune[optuna]` reading snapshots through
+  `atune.optuna.to_optuna_study`, verified with Optuna 5.0.0's history,
+  importance and Pareto plots; CPU Lightning, Stable-Baselines3 and
+  CleanRL-style callback examples.
 - **Studies**: ask/tell, budgets, bounded retries, typed failure records,
   thread-parallel optimization, multi-objective Pareto fronts with exact
   hypervolume, constraints, a cooperative stop handle, and a target value.
@@ -22,9 +26,11 @@ full.
   define-by-run `suggest_*` calls, including open ranges that grow within
   explicit limits.
 - **Samplers**: Random, Grid, QMC (optionally scrambled), TPE, CMA-ES, GP-EI,
-  NSGA-II, NSGA-III, DEHB, CARBS, and a cost-aware automatic choice. Optuna 5
-  parity settings (multivariate and multi-objective TPE, CMA-ES modes, GP-EI
-  depth) are opt-in and leave default output unchanged.
+  NSGA-II, NSGA-III, DEHB, CARBS, and a cost-aware automatic choice, with
+  Optuna 5 parity settings for TPE, CMA-ES, GP-EI, and QMC. The defaults are
+  listed under Changed; the remaining settings (TPE's HSSP split, CMA-ES's
+  active, separable, margin, and warm-start modes, GP-EI's ARD, constrained,
+  pending-point, mixed-space, and multi-objective depth) are opt-in.
 - **Schedulers**: Median, ASHA, Hyperband, Wilcoxon, Patient, PBT, PB2 (with
   opt-in model fixes), and Freeze-thaw; restarts, lineage, recipes,
   checkpoint evaluation, and a resource ledger for population training; the
@@ -41,4 +47,26 @@ full.
 - **Determinism**: seeded, bit-reproducible decisions, asserted between Rust
   and Python by the parity gate.
 
+### Changed
+
+- The native journal is format v6: an append writes one immutable
+  extent to the writer's own data file under `<journal>.d/` plus a bounded
+  head, instead of rewriting the whole file, so append cost no longer grows
+  with history. A writable open migrates a v1–v5 journal once; stop every
+  older handle first. Read-only opens of older journals do not migrate.
+- Sampler defaults: `Tpe::new()` is multivariate, with discrete
+  kernels, log-space scoring, the linear good-set split, Optuna's bandwidths,
+  and sharpening on (it stands aside once an open range grows); `Qmc::new()` and `Qmc::halton()` assign dimensions in
+  definition order; `GpEi::new()` uses Optuna's startup and acquisition search;
+  `Cmaes::new()` uses Optuna initialization and saves snapshot v2. Seeded
+  output of these constructors, of `auto` and the CLI that build on them, and
+  of the matching Python keyword defaults (now `True`) changes. Each earlier
+  default stays reachable bit for bit through the setting's `with_*(false)`
+  builder or `False` keyword. A CMA-ES v1 state blob restored into the default
+  sampler is a typed `Error::Sampler` that names
+  `Cmaes::new().with_optuna_init(false)`. `atune-solver` gains `--opt-out`.
+- Univariate TPE (now `Tpe::new().with_multivariate(false)`) reads a
+  one-parameter marginal from compact per-subtree rows that `StudyView` clones
+  share, and splits without cloning observations: per ask at 10⁵ trials is
+  10.2× that at 10⁴, down from 16.7×, with seeded output unchanged bit for bit.
 <!-- --8<-- [end:body] -->

@@ -20,13 +20,14 @@
 //! the JSON field order, the `NaN`/`Infinity` spellings, and the sorted-by-name
 //! parameter maps. The volatile `atune` version string is compatibility-
 //! normalised. Nothing else varies — the
-//! clock is manual, the worker id is fixed, every timestamp is caller-controlled,
+//! writer data filename is normalized to the same width. The clock is manual,
+//! the worker id is fixed, every timestamp is caller-controlled,
 //! and no map is iterated in hash order.
 //!
 //! # Regenerating the golden
 //!
-//! The current golden lives at `tests/goldens/journal_full_study_v5.jsonl`
-//! (format v5, including portable user attributes). When a **deliberate** format change
+//! The current golden lives at `tests/goldens/journal_full_study_v6.jsonl` and its `.d` data file
+//! (format v6, immutable extents and a bounded head). When a **deliberate** format change
 //! lands (which requires a `FORMAT_VERSION` bump), or a
 //! deliberate change alters the valid operation schedule without
 //! changing the format, regenerate it with:
@@ -59,6 +60,9 @@
     reason = "a test may panic, compare exact float constants, and drive a long linear study"
 )]
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, WorkerId};
 use atune_core::seed_protocol::SeedProtocol;
@@ -70,11 +74,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The placeholder the volatile `atune` version string is normalised to.
-const VERSION_PLACEHOLDER: &str = "0.0.0-GOLDEN";
+const VERSION_PLACEHOLDER: &str = "0.0.0";
 
 /// The current committed golden, relative to the crate manifest.
 fn golden_path() -> PathBuf {
-    goldens_dir().join("journal_full_study_v5.jsonl")
+    goldens_dir().join("journal_full_study_v6.jsonl")
 }
 
 /// The previous-format compatibility fixture, kept verbatim.
@@ -284,6 +288,27 @@ fn normalise(bytes: &[u8]) -> String {
     text.replace(&from, &to)
 }
 
+const GOLDEN_DATA_NAME: &str = "data-0000000000000000-00000000-0000000000000000";
+
+/// Normalize only volatile version and exclusively-created writer filename.
+/// The replacement name has exactly the writer name's fixed width, preserving
+/// all extent offsets, lengths, checksums, and back-pointer framing.
+fn normalised_layout(path: &Path) -> (String, Vec<u8>) {
+    let name = journal_support::head(path)["tip"]["file"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(name.len(), GOLDEN_DATA_NAME.len());
+    assert_eq!(env!("CARGO_PKG_VERSION").len(), VERSION_PLACEHOLDER.len());
+    let canonical = normalise(&std::fs::read(path).unwrap()).replace(&name, GOLDEN_DATA_NAME);
+    let data =
+        String::from_utf8(std::fs::read(journal_support::data_dir(path).join(&name)).unwrap())
+            .unwrap()
+            .replace(&name, GOLDEN_DATA_NAME)
+            .into_bytes();
+    (canonical, data)
+}
+
 #[test]
 fn a_full_study_produces_the_byte_golden() {
     let dir = TempDir::new("full");
@@ -291,11 +316,17 @@ fn a_full_study_produces_the_byte_golden() {
     let clock = Arc::new(ManualClock::new(1_000_000));
     build_full_study(&path, &clock);
 
-    let produced = normalise(&std::fs::read(&path).unwrap());
+    let (produced, produced_data) = normalised_layout(&path);
 
     if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
         std::fs::create_dir_all(golden_path().parent().unwrap()).unwrap();
         std::fs::write(golden_path(), produced.as_bytes()).unwrap();
+        std::fs::create_dir_all(journal_support::data_dir(&golden_path())).unwrap();
+        std::fs::write(
+            journal_support::data_dir(&golden_path()).join(GOLDEN_DATA_NAME),
+            &produced_data,
+        )
+        .unwrap();
         eprintln!("blessed golden at {}", golden_path().display());
         return;
     }
@@ -306,6 +337,11 @@ fn a_full_study_produces_the_byte_golden() {
     )
     .expect("the golden is UTF-8");
 
+    assert_eq!(
+        produced_data,
+        std::fs::read(journal_support::data_dir(&golden_path()).join(GOLDEN_DATA_NAME)).unwrap(),
+        "immutable extent byte golden"
+    );
     if produced != golden {
         // Report the first differing line, which is far more useful than a
         // 3 KB blob diff.
@@ -389,7 +425,7 @@ fn the_golden_is_a_replayable_journal() {
 }
 
 /// The build routine is itself deterministic: two independent runs produce
-/// byte-identical journals (before any normalisation). If this ever fails, the
+/// byte-identical journals (after volatile filename normalisation). If this ever fails, the
 /// golden's stability rests on luck, not construction.
 #[test]
 fn the_build_is_reproducible_byte_for_byte() {
@@ -398,7 +434,7 @@ fn the_build_is_reproducible_byte_for_byte() {
         let path = dir.join("study.jsonl");
         let clock = Arc::new(ManualClock::new(1_000_000));
         build_full_study(&path, &clock);
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = normalised_layout(&path);
         (bytes, dir)
     };
     let (a, _da) = build();
@@ -517,7 +553,7 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
 /// no blob at all, which is why the ordinary v5 golden above is unchanged and
 /// needs no serde guard.
 fn policy_golden_path() -> PathBuf {
-    goldens_dir().join("journal_policy_v5.jsonl")
+    goldens_dir().join("journal_policy_v6.jsonl")
 }
 
 /// Drives a fixed two-parameter open study through the **public** surface:
@@ -642,22 +678,34 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
     let clock = Arc::new(ManualClock::new(1_000_000));
     build_policy_study(&path, &clock);
 
-    let produced = normalise(&std::fs::read(&path).unwrap());
+    let (produced, produced_data) = normalised_layout(&path);
 
     let repeated_path = dir.join("policy-repeated.jsonl");
     build_policy_study(&repeated_path, &Arc::new(ManualClock::new(1_000_000)));
     assert_eq!(
         produced,
-        normalise(&std::fs::read(repeated_path).unwrap()),
+        normalised_layout(&repeated_path).0,
         "the policy lifecycle schedule must be byte-identical before blessing"
     );
 
     if std::env::var_os("ATUNE_BLESS_JOURNAL_GOLDEN").is_some() {
         std::fs::write(policy_golden_path(), produced.as_bytes()).unwrap();
+        std::fs::create_dir_all(journal_support::data_dir(&policy_golden_path())).unwrap();
+        std::fs::write(
+            journal_support::data_dir(&policy_golden_path()).join(GOLDEN_DATA_NAME),
+            &produced_data,
+        )
+        .unwrap();
         eprintln!("blessed golden at {}", policy_golden_path().display());
         return;
     }
 
+    assert_eq!(
+        produced_data,
+        std::fs::read(journal_support::data_dir(&policy_golden_path()).join(GOLDEN_DATA_NAME))
+            .unwrap(),
+        "policy immutable extent bytes"
+    );
     let golden = String::from_utf8(
         std::fs::read(policy_golden_path())
             .expect("the policy golden must exist; regenerate with ATUNE_BLESS_JOURNAL_GOLDEN=1"),
@@ -699,4 +747,33 @@ fn the_policy_golden_journal_replays_its_policy() {
         Some(Open::around_int(256, Spread::Times(2.0)))
     );
     assert_eq!(study.policy_for("dropout").unwrap(), None);
+}
+
+#[test]
+fn committed_v6_fixture_replays_without_migration() {
+    let reader = JournalStorage::open_read_only(golden_path()).unwrap();
+    assert_eq!(
+        reader.study_config(StudyId::new(0)).unwrap().name(),
+        "golden"
+    );
+    assert_eq!(
+        reader
+            .sync(StudyId::new(0), atune_core::storage::Cursor::BEGIN)
+            .unwrap()
+            .0
+            .len(),
+        5
+    );
+}
+
+#[test]
+fn a_v5_journal_opens_read_only_without_migration() {
+    let path = goldens_dir().join("journal_full_study_v5.jsonl");
+    let before = std::fs::read(&path).unwrap();
+    let reader = JournalStorage::open_read_only(&path).unwrap();
+    assert_eq!(
+        reader.study_config(StudyId::new(0)).unwrap().name(),
+        "golden"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }

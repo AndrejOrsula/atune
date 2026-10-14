@@ -30,9 +30,9 @@ hand-written and is never touched.
 
 ## The file
 
-A journal is [JSON Lines](https://jsonlines.org): one JSON object per line, appended and never rewritten. The first line is a **header**; every line after it is one **operation**. Both carry a `record` field naming which they are, so `head -1` identifies a file and `grep` finds a record kind in it without a parser.
+Journal v6 publishes a header and bounded head at the canonical path. Operations retain [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. Each writer exclusively creates its own append-only data file. The head names the tip extent and totals; each extent names its predecessor. Readers walk only published back-pointers and apply forward. A raw data-file `grep` can include unpublished records.
 
-This build writes **format version 5** (`FORMAT_VERSION` in `crates/atune_core/src/storage/journal/record.rs`). A journal whose header names a *higher* version is refused rather than guessed at; a lower one still opens.
+This build writes **format version 6** (`FORMAT_VERSION` in `crates/atune_core/src/storage/journal/record.rs`). A journal whose header names a *higher* version is refused rather than guessed at; a lower one still opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles before upgrading writers. Logical offsets remain positions in the virtual header-and-operation stream. Failed or uncertain appends seal the data file; missing or short committed extents are corruption. Each append writes one extent plus a bounded head, committed through the generation-bound ticket rename. New-file data and both directories are synced before the first referencing head. No compaction or garbage collection is implemented.
 
 ### The header line
 
@@ -52,9 +52,33 @@ This build writes **format version 5** (`FORMAT_VERSION` in `crates/atune_core/s
 - `at_millis` — The writer's clock reading when it did.
 - `op` — What happened.
 
+### An extent pointer
+
+- `file` — The safe basename of one writer's data file under `<journal>.d/`.
+- `offset` — The physical byte offset of the immutable extent in that file.
+- `len` — The complete physical extent length, metadata newline plus payload.
+
+### The bounded head line
+
+- `tip` — The committed tip pointer, or null for a header-only history.
+- `ops` — The total committed operation sequence count.
+- `bytes` — The total logical bytes in the virtual header-and-operation stream.
+
+### An immutable extent header
+
+- `magic` — The literal format marker `atune.extent/6`.
+- `previous` — The previous committed extent, or null at the beginning of history.
+- `first` — The first operation sequence in this payload, inclusive.
+- `last` — The last operation sequence in this payload, inclusive.
+- `start` — The payload's starting logical byte offset in the virtual stream.
+- `payload_len` — The exact encoded JSONL payload length following this metadata line.
+- `checksum` — The unsigned FNV-1a 64-bit checksum of the payload bytes.
+
+Head and extent metadata lines are capped at 2,048 bytes including their newline. Extent payloads retain the configured journal and per-record admission caps. FNV-1a detects accidental corruption and torn writes; it is not authentication.
+
 ## The operations
 
-There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is that method's name — so `grep '"kind":"transition"'` is a complete audit of a study's state machine. 22 of them:
+There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is that method's name. A state-machine audit must follow the published head; raw data files can include unpublished operations. 22 of them:
 
 ### `"kind": "create-study"`
 
@@ -305,36 +329,67 @@ and everything else as a plain JSON number.
 
 ## A whole study, byte for byte
 
-`crates/atune_core/tests/goldens/journal_full_study_v5.jsonl` — the journal of a 5-trial study, committed and compared byte for byte by `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study that produced it. Regenerate it deliberately with `ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens`; the only field normalised is the writer's `atune` version, which would otherwise force a regeneration on every release.
+`crates/atune_core/tests/goldens/journal_full_study_v6.jsonl` — the journal of a 5-trial study, committed and compared byte for byte by `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study that produced it. Regenerate it deliberately with `ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens`; the only normalised values are the writer's `atune` version and fixed-width writer filename. Extent bytes, checksums, offsets, lengths, and back-pointers remain pinned.
 
-```json title="crates/atune_core/tests/goldens/journal_full_study_v5.jsonl"
-{"record":"header","format":5,"atune":"0.0.0-GOLDEN","created_at_millis":1000000,"created_by":0}
+```json title="crates/atune_core/tests/goldens/journal_full_study_v6.jsonl"
+{"record":"header","format":6,"atune":"0.0.0","created_at_millis":1000000,"created_by":0}
+{"tip":{"file":"data-0000000000000000-00000000-0000000000000000","offset":9160,"len":331},"ops":27,"bytes":4166}
+```
+
+```json title="crates/atune_core/tests/goldens/journal_full_study_v6.jsonl.d/data-0000000000000000-00000000-0000000000000000"
+{"magic":"atune.extent/6","previous":null,"first":1,"last":1,"start":90,"payload_len":239,"checksum":11805423599770331537}
 {"record":"op","seq":1,"worker":0,"at_millis":1000000,"op":{"kind":"create-study","study":0,"config":{"name":"golden","directions":["Minimize","Maximize"],"seed":167,"space":null,"resource_unit":"Steps","metric_names":["loss","reward"]}}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":0,"len":362},"first":2,"last":2,"start":329,"payload_len":132,"checksum":6273483532505398269}
 {"record":"op","seq":2,"worker":0,"at_millis":1000000,"op":{"kind":"set-study-user-attr","study":0,"key":"team","value":"control"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":362,"len":330},"first":3,"last":3,"start":461,"payload_len":115,"checksum":17949059053767199002}
 {"record":"op","seq":3,"worker":0,"at_millis":1000000,"op":{"kind":"create-trial","study":0,"trial":0,"number":0}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":692,"len":316},"first":4,"last":4,"start":576,"payload_len":124,"checksum":8124123066316402708}
 {"record":"op","seq":4,"worker":0,"at_millis":1000000,"op":{"kind":"transition","trial":0,"from":"Waiting","to":"Running"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":1008,"len":324},"first":5,"last":5,"start":700,"payload_len":552,"checksum":12161201457292993943}
 {"record":"op","seq":5,"worker":0,"at_millis":1000000,"op":{"kind":"params-batch","trial":0,"params":[{"name":"lr","dist":{"Float":{"low":0.00001,"high":0.1,"log":true,"step":null}},"value":{"F64":0.01}},{"name":"opt","dist":{"Cat":{"choices":{"version":1,"choices":[{"label":"adam","value":{"type":"string","value":"adam"}},{"label":"sgd","value":{"type":"string","value":"sgd"}}]}}},"value":{"Cat":0}},{"name":"layers","dist":{"Int":{"low":1,"high":8,"log":false,"step":1}},"value":{"I64":4}},{"name":"use_bn","dist":"Bool","value":{"Bool":true}}]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":1332,"len":754},"first":6,"last":6,"start":1252,"payload_len":152,"checksum":14057393430921405142}
 {"record":"op","seq":6,"worker":0,"at_millis":1000000,"op":{"kind":"set-trial-user-attr","trial":0,"key":"dataset","value":{"fold":2,"split":"train"}}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":2086,"len":355},"first":7,"last":7,"start":1404,"payload_len":111,"checksum":12025456614441431174}
 {"record":"op","seq":7,"worker":0,"at_millis":1000050,"op":{"kind":"heartbeat","trial":0,"at_millis":1000050}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":2441,"len":314},"first":8,"last":8,"start":1515,"payload_len":116,"checksum":1938700201154457292}
 {"record":"op","seq":8,"worker":0,"at_millis":1000050,"op":{"kind":"report","trial":0,"step":1,"values":[0.9,0.1]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":2755,"len":318},"first":9,"last":9,"start":1631,"payload_len":116,"checksum":18421679176321400045}
 {"record":"op","seq":9,"worker":0,"at_millis":1000050,"op":{"kind":"report","trial":0,"step":2,"values":[0.5,0.4]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":3073,"len":319},"first":10,"last":10,"start":1747,"payload_len":114,"checksum":11561302113925031518}
 {"record":"op","seq":10,"worker":0,"at_millis":1000050,"op":{"kind":"set-values","trial":0,"values":[0.42,0.58]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":3392,"len":319},"first":11,"last":11,"start":1861,"payload_len":126,"checksum":3587209604265566495}
 {"record":"op","seq":11,"worker":0,"at_millis":1000050,"op":{"kind":"transition","trial":0,"from":"Running","to":"Complete"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":3711,"len":330},"first":12,"last":12,"start":1987,"payload_len":116,"checksum":2163934545002085884}
 {"record":"op","seq":12,"worker":0,"at_millis":1001050,"op":{"kind":"create-trial","study":0,"trial":1,"number":1}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":4041,"len":320},"first":13,"last":13,"start":2103,"payload_len":125,"checksum":9701496543177914555}
 {"record":"op","seq":13,"worker":0,"at_millis":1001050,"op":{"kind":"transition","trial":1,"from":"Waiting","to":"Running"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":4361,"len":329},"first":14,"last":14,"start":2228,"payload_len":208,"checksum":10180553164403044043}
 {"record":"op","seq":14,"worker":0,"at_millis":1001050,"op":{"kind":"params-batch","trial":1,"params":[{"name":"lr","dist":{"Float":{"low":0.00001,"high":0.1,"log":true,"step":null}},"value":{"F64":0.05}}]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":4690,"len":413},"first":15,"last":15,"start":2436,"payload_len":118,"checksum":1606924981939238496}
 {"record":"op","seq":15,"worker":0,"at_millis":1001050,"op":{"kind":"report","trial":1,"step":1,"values":[1.2,0.05]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":5103,"len":322},"first":16,"last":16,"start":2554,"payload_len":124,"checksum":1264567823944544473}
 {"record":"op","seq":16,"worker":0,"at_millis":1001050,"op":{"kind":"transition","trial":1,"from":"Running","to":"Pruned"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":5425,"len":328},"first":17,"last":17,"start":2678,"payload_len":116,"checksum":12436364596112988900}
 {"record":"op","seq":17,"worker":0,"at_millis":1002050,"op":{"kind":"create-trial","study":0,"trial":2,"number":2}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":5753,"len":321},"first":18,"last":18,"start":2794,"payload_len":125,"checksum":9187280388936404744}
 {"record":"op","seq":18,"worker":0,"at_millis":1002050,"op":{"kind":"transition","trial":2,"from":"Waiting","to":"Running"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":6074,"len":329},"first":19,"last":19,"start":2919,"payload_len":143,"checksum":5644263864551661327}
 {"record":"op","seq":19,"worker":0,"at_millis":1002050,"op":{"kind":"set-error","trial":2,"message":"objective panicked: NaN loss at step 3"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":6403,"len":347},"first":20,"last":20,"start":3062,"payload_len":124,"checksum":8386915286371558673}
 {"record":"op","seq":20,"worker":0,"at_millis":1002050,"op":{"kind":"transition","trial":2,"from":"Running","to":"Failed"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":6750,"len":328},"first":21,"last":21,"start":3186,"payload_len":188,"checksum":7314121843354688030}
 {"record":"op","seq":21,"worker":0,"at_millis":1003050,"op":{"kind":"create-trial","study":0,"trial":3,"number":3,"template":{"fixed":{"lr":{"F64":0.001},"opt":{"Cat":1}},"parent":null}}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":7078,"len":392},"first":22,"last":22,"start":3374,"payload_len":177,"checksum":17075817932011471418}
 {"record":"op","seq":22,"worker":0,"at_millis":1003050,"op":{"kind":"put-state","scope":{"Sampler":0},"blob":{"kind":"tpe","version":1,"data":{"gamma":0.25,"observations":3}}}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":7470,"len":382},"first":23,"last":23,"start":3551,"payload_len":116,"checksum":17695267736029406871}
 {"record":"op","seq":23,"worker":0,"at_millis":1004050,"op":{"kind":"create-trial","study":0,"trial":4,"number":4}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":7852,"len":321},"first":24,"last":24,"start":3667,"payload_len":125,"checksum":10493196373587185347}
 {"record":"op","seq":24,"worker":0,"at_millis":1004050,"op":{"kind":"transition","trial":4,"from":"Waiting","to":"Running"}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":8173,"len":330},"first":25,"last":25,"start":3792,"payload_len":126,"checksum":11923258870654222687}
 {"record":"op","seq":25,"worker":0,"at_millis":1004050,"op":{"kind":"report","trial":4,"step":0,"values":["NaN","Infinity"]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":8503,"len":331},"first":26,"last":26,"start":3918,"payload_len":122,"checksum":6756855385206689664}
 {"record":"op","seq":26,"worker":0,"at_millis":1004050,"op":{"kind":"set-values","trial":4,"values":["NaN","-Infinity"]}}
+{"magic":"atune.extent/6","previous":{"file":"data-0000000000000000-00000000-0000000000000000","offset":8834,"len":326},"first":27,"last":27,"start":4040,"payload_len":126,"checksum":17168217925120672172}
 {"record":"op","seq":27,"worker":0,"at_millis":1004050,"op":{"kind":"transition","trial":4,"from":"Running","to":"Complete"}}
 ```
 

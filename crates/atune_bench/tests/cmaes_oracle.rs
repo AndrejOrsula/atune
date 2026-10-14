@@ -11,6 +11,12 @@
 //! > axis-aligned searcher (uniform random, Sobol, or a TPE whose densities are
 //! > per-dimension) has no representation for.
 //!
+//! The searchers are the samplers' earlier defaults (univariate TPE, sorted-name
+//! Sobol, CMA-ES without Optuna initialization; see
+//! [`Searcher`](atune_bench::cmaes_bench::Searcher)): the table below was
+//! measured on them, and the default TPE is multivariate, so it is not the
+//! per-dimension searcher the rotation argument needs.
+//!
 //! # The headline, in one line
 //!
 //! Take one 8-D ellipsoid with condition number `1e4`. Leave it axis-aligned and

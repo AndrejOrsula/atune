@@ -1435,13 +1435,6 @@ fn lifecycle_facts<'a, C: Deref<Target = Connection>>(
     let lifecycle = lifecycle_row(tx, trial)?;
     let managed = lifecycle.is_some();
     let row = study_row(tx, current.study)?;
-    let created: i64 = tx
-        .query_row(
-            "SELECT count(*) FROM trial WHERE study = ?1",
-            [to_i64(current.study.get())],
-            |row| row.get(0),
-        )
-        .map_err(|err| sql("counting lifecycle trials", &err))?;
     Ok(LifecycleFacts::new(
         LifecycleTrialFacts::new(
             trial,
@@ -1455,8 +1448,7 @@ fn lifecycle_facts<'a, C: Deref<Target = Connection>>(
         ),
         row.objectives,
         study_constraint_arity(tx, current.study)?,
-        u64::try_from(created)
-            .map_err(|_| Error::Storage("sqlite: trial count does not fit in u64".into()))?,
+        row.next_number,
         row.next_number,
         row.seq,
         TrialId::new(next_trial_id(tx)?),
@@ -2269,18 +2261,11 @@ fn reserve_lifecycle_trial_tx<C: Deref<Target = Connection>>(
     now: u64,
 ) -> Result<ReservationOutcome> {
     let row = study_row(tx, study)?;
-    let created: i64 = tx
-        .query_row(
-            "SELECT count(*) FROM trial WHERE study = ?1",
-            [to_i64(study.get())],
-            |row| row.get(0),
-        )
-        .map_err(|err| sql("counting durable study trials", &err))?;
-    let created = u64::try_from(created).map_err(|_| {
-        Error::Storage(format!(
-            "sqlite: durable trial count {created} does not fit in u64"
-        ))
-    })?;
+    // All creation paths allocate contiguous numbers and advance next_number
+    // in the same transaction. Trial rows are never deleted, so this existing
+    // counter is also the durable cardinality (including failed reservations).
+    // COUNT(*) walked every study trial on each lifecycle operation.
+    let created = row.next_number;
     if max_trials.is_some_and(|limit| created >= limit) {
         return Ok(ReservationOutcome::Exhausted);
     }

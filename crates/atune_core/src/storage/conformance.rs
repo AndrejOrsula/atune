@@ -3060,6 +3060,90 @@ pub fn check_sync_returns_deltas_after_the_cursor(new_storage: &dyn Fn() -> Box<
         }),
         &format!("{reread:?}"),
     );
+
+    check_sync_pages_after_cursor(CHECK, storage.as_ref(), study);
+}
+
+/// Compares paging after a nonzero cursor with a filtered full reread.
+fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: StudyId) {
+    // Coalesce updates to older records after a nonzero cursor, in an order
+    // different from trial-number order. An unrelated study must not leak in.
+    let active: Vec<_> = (0..5).map(|_| new_trial(check, storage, study)).collect();
+    let (_, before) = expect_ok(
+        check,
+        "sync before updates",
+        storage.sync(study, Cursor::BEGIN),
+    );
+    let other = single_objective(check, storage, "other-sync");
+    new_trial(check, storage, other);
+    for index in [4_usize, 1, 3, 1, 4] {
+        expect_ok(
+            check,
+            "heartbeat older trial",
+            storage.heartbeat(active[index], 42),
+        );
+        expect_ok(
+            check,
+            "report older trial",
+            storage.report(active[index], 1, &[0.25]),
+        );
+    }
+    let (full, head) = expect_ok(
+        check,
+        "full after updates",
+        storage.sync(study, Cursor::BEGIN),
+    );
+    let expected: Vec<_> = full
+        .iter()
+        .filter(|delta| delta.seq > before.get())
+        .collect();
+    expect_true(
+        check,
+        "only three distinct records changed",
+        expected.len() == 3,
+        &format!("{expected:?}"),
+    );
+    for page_size in [0_usize, 1, 2, 3, 10] {
+        let mut cursor = before;
+        let mut paged = Vec::new();
+        for _ in 0..=active.len() {
+            let page = expect_ok(
+                check,
+                "page after nonzero cursor",
+                storage.sync_limited(study, cursor, page_size),
+            );
+            expect_true(
+                check,
+                "bounded page and strict sequence order",
+                (page_size == 0 || page.deltas.len() <= page_size)
+                    && page.deltas.iter().all(|delta| delta.seq > cursor.get())
+                    && page.deltas.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+                &format!("{page:?}"),
+            );
+            expect_true(
+                check,
+                "continuations advance",
+                !page.more || page.cursor > cursor,
+                &format!("{page:?}"),
+            );
+            cursor = page.cursor;
+            paged.extend(page.deltas);
+            if !page.more {
+                break;
+            }
+        }
+        expect_true(
+            check,
+            "pages after cursor equal the filtered full feed",
+            cursor == head
+                && paged.len() == expected.len()
+                && paged
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.seq == b.seq && a.trial == b.trial),
+            &format!("page_size={page_size}: {paged:?} vs {expected:?}"),
+        );
+    }
 }
 
 /// A sync that has nothing new returns no deltas and the same cursor, however

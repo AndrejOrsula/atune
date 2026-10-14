@@ -42,6 +42,14 @@ LOCK_SPECS = (
         Path(".github/release/python-interop-requirements.txt"),
     ),
     (
+        Path(".github/release/python-adoption-requirements.in"),
+        Path(".github/release/python-adoption-requirements.txt"),
+    ),
+    (
+        Path(".github/release/python-callback-requirements.in"),
+        Path(".github/release/python-callback-requirements.txt"),
+    ),
+    (
         Path(".github/release/python-benchmark-requirements.in"),
         Path(".github/release/python-benchmark-requirements.txt"),
     ),
@@ -66,6 +74,20 @@ PYTHON_FLOORS = {
     # rustuna 0.1.1 requires Python 3.11 or newer.
     Path(".github/release/python-overhead-requirements.in"): "3.11",
 }
+
+# CPU torch has platform-specific wheels, so this lock describes the actual
+# self-hosted Linux/X64 CPython 3.10 example gate rather than all wheel targets.
+CALLBACK_INPUT = Path(".github/release/python-callback-requirements.in")
+CALLBACK_ARGS = [
+    "--python-version",
+    "3.10",
+    "--python-platform",
+    "x86_64-manylinux_2_28",
+    "--index",
+    "https://download.pytorch.org/whl/cpu",
+    "--index-strategy",
+    "unsafe-best-match",
+]
 
 COMPAT_BUILD_CONSTRAINTS = Path(".github/release/python-build-constraints-compat.txt")
 
@@ -178,10 +200,17 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
     relative_lock = lock_path.as_posix()
     floor = PYTHON_FLOORS.get(input_path)
     floor_args = ["--python-version", floor] if floor else []
+    resolution_args = (
+        CALLBACK_ARGS if input_path == CALLBACK_INPUT else ["--universal", *floor_args]
+    )
     compile_command = " ".join(
         [
-            "uv pip compile --upgrade --universal --generate-hashes --only-binary=:all:",
-            *floor_args,
+            (
+                "uv pip compile --upgrade --generate-hashes --only-binary=:all:"
+                if input_path == CALLBACK_INPUT
+                else "uv pip compile --upgrade --universal --generate-hashes --only-binary=:all:"
+            ),
+            *(CALLBACK_ARGS if input_path == CALLBACK_INPUT else floor_args),
             f"{relative_input} --output-file {relative_lock}",
         ]
     )
@@ -192,10 +221,9 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
             "pip",
             "compile",
             "--upgrade",
-            "--universal",
             "--generate-hashes",
             "--only-binary=:all:",
-            *floor_args,
+            *resolution_args,
             relative_input,
             "--custom-compile-command",
             compile_command,

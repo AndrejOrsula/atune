@@ -59,9 +59,11 @@
 //!
 //! `inspect_a_study.in/thermostat.atj` is a committed fixture, and reproducible
 //! rather than mysterious: it is what the first command of
-//! `examples/cli/tune_a_script.md` writes. Regenerate it by running that command
-//! in a scratch directory and copying the journal over — `TRYCMD=overwrite`
-//! rewrites expected *output*, never a case's input files.
+//! `examples/cli/tune_a_script.md` wrote under the earlier, univariate TPE
+//! default (the page says so). Regenerate it by running that command in a
+//! scratch directory and copying the journal over, then revise the page's prose
+//! about the trial table — `TRYCMD=overwrite` rewrites expected *output*, never
+//! a case's input files.
 
 /// The documentation directory, relative to this package's root — which is the
 /// working directory `cargo test` gives an integration test.

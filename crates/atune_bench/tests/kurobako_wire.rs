@@ -322,10 +322,13 @@ fn shifted_sphere(point: &[f64]) -> f64 {
 /// all" holds **if and only if** the callback runs, on every seed, with no
 /// distributional argument. The test states it that way: the same session told a
 /// **constant** objective — a control that carries no information about which
-/// point was better — must diverge from the honestly-evaluated one. Measured:
-/// it diverges at ask **6**, exactly CMA-ES's first generation boundary at
-/// `dim = 2` (population `4 + ⌊3·ln 2⌋ = 6`), which is the earliest ask at which
-/// a *correct* implementation could possibly differ.
+/// point was better — must diverge from the honestly-evaluated one. Measured
+/// on the earlier default (`--opt-out optuna-init`): it diverges at ask **6**,
+/// exactly CMA-ES's first generation boundary at `dim = 2` (population
+/// `4 + ⌊3·ln 2⌋ = 6`), which is the earliest ask at which a *correct*
+/// implementation could possibly differ. The default (Optuna initialization)
+/// spends ask 0 on one independent startup trial, so its boundary, and its
+/// divergence, is ask **7**.
 ///
 /// # The quality differential
 ///
@@ -335,7 +338,7 @@ fn shifted_sphere(point: &[f64]) -> f64 {
 ///
 /// | arm | best of 120 |
 /// |---|---|
-/// | `--sampler cmaes` | `0.00014287` |
+/// | `--sampler cmaes --opt-out optuna-init` | `0.00014287` |
 /// | `--sampler random` | `0.45700695` |
 ///
 /// — a **3199×** margin, asserted at 100× so the claim keeps a wide corridor
@@ -366,39 +369,50 @@ fn a_stateful_sampler_actually_learns_from_what_it_is_told() {
     const MARGIN: f64 = 100.0;
 
     let space = continuous_box(2);
-    let learned = drive(&["--sampler", "cmaes"], &space, ROUNDS, &shifted_sphere);
-
-    // With a constant objective there is nothing to learn, so a sampler that
-    // learns must diverge from the honest run — the mechanical claim.
-    let blind = drive(&["--sampler", "cmaes"], &space, ROUNDS, &|_| 1.0);
-    let first_divergence = learned
-        .points
-        .iter()
-        .zip(&blind.points)
-        .position(|(honest, constant)| honest != constant);
-    println!("cmaes diverges from the constant-feedback control at ask {first_divergence:?}");
-    assert_eq!(
-        first_divergence,
-        Some(6),
-        "the honest and constant-feedback runs must first differ at CMA-ES's first generation \
-         boundary (population 6 at dim 2); identical throughout means the reported objective \
-         reached the sampler nowhere, i.e. `after_trial` is not being called"
-    );
-
-    // And the quality that follows from it.
     let baseline = drive(&["--sampler", "random"], &space, ROUNDS, &shifted_sphere);
-    println!(
-        "cmaes best {:.8} vs random best {:.8} ({:.0}x)",
-        learned.best(),
-        baseline.best(),
-        baseline.best() / learned.best()
-    );
-    assert!(
-        learned.best() * MARGIN < baseline.best(),
-        "CMA-ES best {} is not {MARGIN}x better than random's {} — is `after_trial` still wired?",
-        learned.best(),
-        baseline.best()
-    );
+    // The earlier default first, whose figures the table records, then the
+    // default, one startup trial later.
+    for (words, boundary) in [
+        (&["--sampler", "cmaes", "--opt-out", "optuna-init"][..], 6),
+        (&["--sampler", "cmaes"][..], 7),
+    ] {
+        let learned = drive(words, &space, ROUNDS, &shifted_sphere);
+
+        // With a constant objective there is nothing to learn, so a sampler
+        // that learns must diverge from the honest run — the mechanical claim.
+        let blind = drive(words, &space, ROUNDS, &|_| 1.0);
+        let first_divergence = learned
+            .points
+            .iter()
+            .zip(&blind.points)
+            .position(|(honest, constant)| honest != constant);
+        println!(
+            "{words:?} diverges from the constant-feedback control at ask {first_divergence:?}"
+        );
+        assert_eq!(
+            first_divergence,
+            Some(boundary),
+            "{words:?}: the honest and constant-feedback runs must first differ at CMA-ES's \
+             first generation boundary (population 6 at dim 2, after any startup trial); \
+             identical throughout means the reported objective reached the sampler nowhere, \
+             i.e. `after_trial` is not being called"
+        );
+
+        // And the quality that follows from it.
+        println!(
+            "{words:?} best {:.8} vs random best {:.8} ({:.0}x)",
+            learned.best(),
+            baseline.best(),
+            baseline.best() / learned.best()
+        );
+        assert!(
+            learned.best() * MARGIN < baseline.best(),
+            "{words:?}: CMA-ES best {} is not {MARGIN}x better than random's {} — is \
+             `after_trial` still wired?",
+            learned.best(),
+            baseline.best()
+        );
+    }
 }
 
 /// A sampler that runs out of search space keeps answering instead of failing

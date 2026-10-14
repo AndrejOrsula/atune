@@ -36,6 +36,20 @@ value, outcome and per-trial seed. Every setting has
 a query key, and the page's share link carries them all. It states facts about
 each run and never ranks the samplers.
 
+The page shares the portfolio's look through its demo kit v1
+(<https://andrejorsula.github.io/demo-kit/v1/>): `demo-kit/` holds
+byte-identical copies of the kit's `theme.js` and `tokens.css`, which Trunk
+copies beside the page. The page's chrome takes the kit's tokens, and
+`app::apply_kit` copies them into egui. Both follow `window.demoTheme()`: an
+embedding portfolio page's scheme, else a `#light` or `#dark` fragment, else
+the scheme last chosen with the header's toggle or the portfolio's switcher
+(`localStorage` key `theme`), else dark; the system preference is not
+consulted. The toggle switches the page and the canvas live, and hides when the
+demo is embedded. The kit's font resolves against the portfolio host the demo is
+served from, the favicon is the portfolio's `/img/favicon.svg`, and the `demo-home` links
+back to the portfolio hide when the demo is embedded. Refresh the copies from
+the portfolio's `static/demo-kit/v1/` only when the kit changes.
+
 Without a scheduler, a test-function trial evaluates `f(x, y)` once. With one
 (or with DEHB, which assigns fidelities), a trial is a simulated nine-step
 training run whose loss falls from the function's ceiling to exactly `f(x, y)`
@@ -105,7 +119,7 @@ per training run); Pause, Resume, Reset and every setting's effect on the run;
 the custom
 formula's typing, links and brush; the share link and query fallbacks; legacy
 gallery forwarding and the portfolio embed; keyboard reach and the 320 px and
-390 px layouts; and the dark, reduced-motion page. The scenario functions are
+390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, and the status wording). The scenario functions are
 the authority. Chrome may pick a host GPU despite the requested SwiftShader
 flags, so `report.json` records each run's WebGL2 renderer.
 

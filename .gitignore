@@ -1,0 +1,42 @@
+## Rust & Cargo
+## NOTE: Cargo.lock IS committed — this workspace ships a binary (`atune`).
+/target/
+**/*.rs.bk
+**/*.pdb
+**/.cargo/config.toml
+!.cargo/config.toml
+
+## Documentation
+## `mkdocs build` writes the rendered site here; it is a build artefact, and
+## the deploy publishes it from CI.
+/site/
+## `trunk build` / `trunk serve` write the wasm bundle here, and
+## `crates/atune_gui/Trunk.toml` tells a developer to run `trunk serve` from
+## that directory. CI builds it into `$RUNNER_TEMP` instead (`docs.yml`), so
+## this covers the local case only — but locally it is 4.5 MB of build output
+## that would otherwise show up as untracked on every `git status`.
+/crates/atune_gui/dist/
+## The docs build imports `docs/_build/macros.py`, which leaves bytecode beside
+## it. Same for the Python examples' own test runner later on.
+.mypy_cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+## `maturin develop` installs the compiled extension beside the package sources.
+/crates/atune_py/python/atune/*.so
+/crates/atune_py/python/atune/*.pyd
+
+## Editors
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/*.code-snippets
+.idea/
+*.swp
+*.swo
+
+## OS noise
+.DS_Store
+Thumbs.db

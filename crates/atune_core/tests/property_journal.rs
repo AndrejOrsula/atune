@@ -57,6 +57,9 @@
 //!
 //! [`truncating_at_every_offset_recovers_the_exact_prefix`]: https://github.com/AndrejOrsula/atune
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -1064,7 +1067,7 @@ proptest! {
         }
         drop(journal);
 
-        let full = std::fs::read(&path)?;
+        let full = journal_support::legacy_bytes(&path);
         // The header is the one region a cut is *not* required to survive: a
         // half-written header is a file that was never a journal, and
         // `journal_recovery.rs` pins that case by hand.
@@ -1201,6 +1204,7 @@ proptest! {
 
             let case_log = work.join(&format!("case-{nth}.jsonl"));
             let case_snapshot = work.join(&format!("case-{nth}.jsonl.snapshot"));
+            journal_support::copy_data(&path, &case_log);
             if target_sidecar {
                 std::fs::write(&case_log, &log)?;
                 std::fs::write(&case_snapshot, &corrupted)?;

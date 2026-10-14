@@ -989,7 +989,8 @@ def trajectory(factory, directions, objective):
     s.optimize(objective, n_trials=5)
     return [(t.params, t.values) for t in s.trials]
 f = lambda t: t.suggest_float("x", -1, 1) ** 2
-factories = [lambda: atune.samplers.GpEi(n_startup_trials=2, n_candidates=16, refinement_rounds=1), lambda: atune.samplers.Auto(space, n_trials=16)]
+# The startup, candidate and refinement keywords drive the earlier search.
+factories = [lambda: atune.samplers.GpEi(n_startup_trials=2, n_candidates=16, refinement_rounds=1, optuna_search=False), lambda: atune.samplers.Auto(space, n_trials=16)]
 for factory in factories:
     assert trajectory(factory, ["minimize"], f) == trajectory(factory, ["minimize"], f)
 assert trajectory(factories[0], ["minimize"], f)[2:] != trajectory(atune.samplers.Qmc, ["minimize"], f)[2:]

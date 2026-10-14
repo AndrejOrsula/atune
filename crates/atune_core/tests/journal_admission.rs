@@ -9,6 +9,9 @@
     reason = "these tests use disposable files and assert exact error paths"
 )]
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::error::Error;
 use atune_core::storage::{JournalOptions, JournalStorage, Storage};
 use atune_core::study::StudyConfig;
@@ -77,8 +80,8 @@ fn exact_record_limit_reopens_and_one_byte_over_is_typed() {
         .expect("create study");
     drop(storage);
 
-    let lines = std::fs::read_to_string(&path)
-        .expect("read journal")
+    let lines = String::from_utf8(journal_support::virtual_bytes(&path))
+        .unwrap()
         .lines()
         .map(str::len)
         .collect::<Vec<_>>();
@@ -112,7 +115,7 @@ fn projected_record_and_image_limits_reject_before_publication() {
     );
     drop(storage);
 
-    let current = file_len(&path);
+    let current = journal_support::logical_len(&path);
     let image_limited = JournalStorage::with_options(
         &path,
         small
@@ -255,6 +258,7 @@ fn malformed_record_keeps_byte_offset_error_under_entry_cap() {
         .expect("create study");
     drop(storage);
 
+    journal_support::write_legacy(&path);
     let mut file = OpenOptions::new()
         .append(true)
         .open(&path)
@@ -277,6 +281,7 @@ fn hostile_length_prefix_is_bounded_before_json_decode() {
     let base = options().max_record_bytes(128);
     let storage = JournalStorage::with_options(&path, base.clone()).expect("open journal");
     drop(storage);
+    journal_support::write_legacy(&path);
     let mut file = OpenOptions::new()
         .append(true)
         .open(&path)
@@ -382,7 +387,7 @@ fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
     drop(storage);
     let mut file = OpenOptions::new()
         .append(true)
-        .open(&path)
+        .open(journal_support::tip_path(&path))
         .expect("append torn suffix");
     file.write_all(b"{\"record\":\"op\"")
         .expect("write torn suffix");

@@ -50,6 +50,9 @@
     reason = "a failing assertion is the point of a test"
 )]
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{Cursor, Durability, JournalOptions, JournalStorage, Storage};
@@ -251,7 +254,8 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
     let record =
         br#"{"record":"op","seq":3,"worker":0,"at_millis":0,"op":{"kind":"heartbeat","trial":0,"at_millis":777}}"#;
     let split = record.len() / 2;
-    raw_append(&path, &record[..split]);
+    let data_path = journal_support::tip_path(&path);
+    raw_append(&data_path, &record[..split]);
 
     // A reader must ignore the partial tail entirely.
     let reader = JournalStorage::with_options(&path, quiet_options(9)).unwrap();
@@ -269,15 +273,25 @@ fn a_torn_tail_from_a_non_atomic_append_is_never_applied() {
 
     // The concurrent client finishes the append: the rest of the record, then
     // its terminating newline.
-    raw_append(&path, &record[split..]);
-    raw_append(&path, b"\n");
+    raw_append(&data_path, &record[split..]);
+    raw_append(&data_path, b"\n");
 
-    // Now — and only now — the reader sees the heartbeat.
+    // A completed newline still cannot publish an orphan extent in v6.
+    assert_eq!(
+        reader.get_trial(TrialId::new(0)).unwrap().heartbeat_millis,
+        None
+    );
+    let sealed = std::fs::read(&data_path).unwrap();
+    let writer = JournalStorage::with_options(&path, quiet_options(0)).unwrap();
+    writer.heartbeat(TrialId::new(0), 777).unwrap();
+    assert_ne!(journal_support::tip_path(&path), data_path);
+    assert_eq!(std::fs::read(&data_path).unwrap(), sealed);
+    // Only a generation-fenced head publication makes the record visible.
     let after = reader.get_trial(TrialId::new(0)).unwrap();
     assert_eq!(
         after.heartbeat_millis,
         Some(777),
-        "a record becomes visible exactly when its final newline does"
+        "a record becomes visible only when its head is published"
     );
 }
 
@@ -344,7 +358,8 @@ fn a_reader_that_sees_the_file_shrink_fails_cleanly() {
     let err = reader.sync(study, Cursor::BEGIN).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("shrank"),
+        matches!(err, atune_core::error::Error::Storage(_))
+            && msg.contains("short committed metadata"),
         "a file that shrank under a reader must be a clean error, got: {msg}"
     );
 }

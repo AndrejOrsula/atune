@@ -14,7 +14,7 @@ use std::io::{self, BufRead, Read, Write};
 /// The default maximum encoded bytes in one JSONL header or operation line.
 pub(super) const DEFAULT_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
-/// The default maximum encoded bytes in one canonical Journal image.
+/// The default maximum encoded bytes in the virtual header-and-operation stream.
 pub(super) const DEFAULT_MAX_JOURNAL_BYTES: usize = 128 * 1024 * 1024;
 
 /// The default maximum encoded bytes in one snapshot side file.
@@ -39,7 +39,7 @@ pub(super) const RECORD_ENTRIES_RESOURCE: &str = "journal record entries";
 pub(super) struct JournalLimits {
     /// Maximum bytes in one header or operation line, including its newline.
     pub(super) record_bytes: usize,
-    /// Maximum bytes in the complete canonical Journal image.
+    /// Maximum bytes in the virtual header-and-operation stream.
     pub(super) journal_bytes: usize,
     /// Maximum bytes in the complete snapshot side file.
     pub(super) snapshot_bytes: usize,
@@ -94,7 +94,7 @@ impl JournalLimits {
         check_u64(RECORDS_RESOURCE, count, self.records)
     }
 
-    /// Refuses a canonical image length represented as `u64`.
+    /// Refuses a virtual record-stream length represented as `u64`.
     pub(super) fn check_u64_journal_bytes(self, size: u64) -> Result<()> {
         check_u64(JOURNAL_BYTES_RESOURCE, size, self.journal_bytes)
     }

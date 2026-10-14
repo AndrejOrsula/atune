@@ -51,20 +51,32 @@ retaining `kurobako-random`.
 
 ### Opt-in arms (`OPTIN_ARMS=1`)
 
-Off by default. This adds selected atune sampler settings and Optuna
+Off by default. This adds selected atune sampler configurations and Optuna
 counterparts; adapter details and supported flags are in the
-[crate README](../README.md#the-kurobako-solver-adapter-atune-solver).
+[crate README](../README.md#the-kurobako-solver-adapter-atune-solver). The
+default arms run each sampler's defaults: multivariate TPE with discrete
+kernels, log scoring, the linear split, Optuna bandwidths, and sharpening;
+declaration-order Sobol; GP-EI with Optuna startup and acquisition search; and
+CMA-ES with Optuna initialization. Arms that predate those defaults keep their
+meaning through `--opt-out`, and the `-legacy` arms run the earlier defaults.
 
 | atune arm | Setting | Optuna counterpart |
 |---|---|---|
-| `atune-tpe-optin` | TPE log scoring, multivariate, discrete kernels | `optuna-tpe` |
-| `atune-tpe-multivariate` | TPE multivariate | `optuna-tpe-multivariate` |
-| `atune-tpe` | default independent TPE | `optuna-tpe-independent` |
+| `atune-tpe-legacy` | earlier default: independent TPE, every promoted setting opted out | `optuna-tpe-independent` |
+| `atune-tpe-optin` | TPE log scoring, multivariate, discrete kernels only | `optuna-tpe` |
+| `atune-tpe-linear` | TPE linear split only | `optuna-tpe` |
+| `atune-tpe-optin-linear` | `atune-tpe-optin` plus the linear split | `optuna-tpe` |
+| `atune-tpe-optuna` | `atune-tpe-optin-linear` plus Optuna bandwidths | `optuna-tpe` |
+| `atune-tpe-sharpen` | `atune-tpe-optuna` plus sharpening (atune's own); the same sampler as `atune-tpe`, kept so earlier results stay comparable by name | `optuna-tpe` |
+| `atune-tpe-multivariate` | TPE multivariate only | `optuna-tpe-multivariate` |
+| `atune-sobol-legacy` | earlier default: Sobol with sorted-name dimensions | — (compare with `atune-sobol`) |
 | `atune-sobol-scrambled` | Sobol scramble | `optuna-qmc-scrambled` |
-| `atune-halton` | Halton | `optuna-qmc-halton` |
-| `atune-gp-ard` | GP ARD | `optuna-gp` |
+| `atune-halton` | Halton with declaration-order dimensions | `optuna-qmc-halton` |
+| `atune-gp-legacy` | earlier default: GP-EI QMC warmup and random-candidate search | — (compare with `atune-gp`) |
+| `atune-gp-ard` | GP ARD with the default Optuna startup and acquisition search | `optuna-gp` |
+| `atune-cmaes-legacy` | earlier default: CMA-ES without Optuna initialization | — (compare with `atune-cmaes`) |
 | `atune-cmaes-active` | active CMA-ES | `optuna-cmaes` |
-| `atune-cmaes-separable` | separable CMA-ES | `optuna-cmaes-separable` |
+| `atune-cmaes-separable` | separable CMA-ES with the default Optuna initialization and resampling | `optuna-cmaes-separable` |
 | `atune-cmaes-margin` | CMA-ES margin | `optuna-cmaes-margin` |
 | `atune-auto-cost` | auto GP cost budget | — (compare with `atune-auto`) |
 

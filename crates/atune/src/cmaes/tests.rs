@@ -31,7 +31,7 @@
 use super::linalg::{self, MAX_CONDITION};
 use super::{
     Cmaes, Config, Constants, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION, STATE_KIND,
-    STATE_VERSION, box_muller, default_population_size, is_continuous, standard_normals,
+    STATE_VERSION, Settings, box_muller, default_population_size, is_continuous, standard_normals,
 };
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Sampler;
@@ -42,6 +42,13 @@ use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 
 // ---- helpers ------------------------------------------------------------
+
+/// The earlier default sampler: [`Cmaes::new`] without Optuna
+/// initialization, the configuration these white-box tests and their
+/// hand-computed goldens were written for, bit for bit.
+fn legacy() -> Cmaes {
+    Cmaes::new().with_optuna_init(false)
+}
 
 /// A two-parameter continuous space — the workhorse.
 fn bowl_space() -> SpaceSchema {
@@ -405,7 +412,7 @@ fn the_mean_becomes_the_weighted_average_of_the_parents() {
             .unwrap();
     let v = view(Some(space.clone()));
     // lambda = 4 for d = 1 -> mu = 2.
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     let mut points = Vec::new();
     for n in 0..4_u64 {
         let a = cmaes.sample_relative(&v, &meta(n, 99), &space).unwrap();
@@ -445,7 +452,7 @@ fn the_step_size_follows_cumulative_step_size_adaptation() {
     ])
     .unwrap();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     let sigma0 = cmaes.initial_sigma();
 
     let mut points = Vec::new();
@@ -490,7 +497,7 @@ fn the_step_size_follows_cumulative_step_size_adaptation() {
 fn the_covariance_learns_the_landscape() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     // f = 100 x^2 + y^2: a valley 10x longer in y than in x.
     for n in 0..120_u64 {
         let a = cmaes.sample_relative(&v, &meta(n, 2026), &space).unwrap();
@@ -584,6 +591,37 @@ impl HandConstants {
         let c_mu = (1.0 - c_1)
             .min(2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((n + 2.0) * (n + 2.0) + mu_eff))
             .max(0.0);
+        let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
+        Self {
+            weights,
+            mu_eff,
+            c_sigma,
+            d_sigma,
+            c_c,
+            c_1,
+            c_mu,
+            chi_n,
+        }
+    }
+
+    /// Ros & Hansen's separable equations, derived independently of `Constants`.
+    fn separable(dim: usize, lambda: usize) -> Self {
+        let n = as_f64(dim);
+        let mu = (lambda / 2).max(1);
+        let raw: Vec<f64> = (1..=mu)
+            .map(|i| as_f64(mu + 1).ln() - as_f64(i).ln())
+            .collect();
+        let sum: f64 = raw.iter().sum();
+        let weights: Vec<f64> = raw.iter().map(|w| w / sum).collect();
+        let mu_eff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
+        let c_sigma = (mu_eff + 2.0) / (n + mu_eff + 3.0);
+        let d_sigma = 1.0 + c_sigma + 2.0 * (((mu_eff - 1.0) / (n + 1.0)).sqrt() - 1.0).max(0.0);
+        let c_c = 4.0 / (n + 4.0);
+        let c_1 = 2.0 / ((n + 1.3) * (n + 1.3) + mu_eff);
+        let c_mu_full = 2.0 / mu_eff / (n + 2.0_f64.sqrt()).powi(2)
+            + (1.0 - 1.0 / mu_eff)
+                * 1.0_f64.min((2.0 * mu_eff - 1.0) / ((n + 2.0).powi(2) + mu_eff));
+        let c_mu = c_mu_full * (n + 2.0) / 3.0;
         let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
         Self {
             weights,
@@ -730,6 +768,22 @@ impl Reference {
     /// happens here, because "rank by loss, stable" is itself one of the
     /// equations being pinned.
     fn advance(&mut self, k: &HandConstants, members: &[(Vec<f64>, f64)]) -> Advance {
+        self.advance_with_hsigma_generation_offset(k, members, 0)
+    }
+
+    /// The pinned `cmaes::SepCMA.tell` increments its generation before its
+    /// `h_sigma` test, adding one exponent generation relative to the historical
+    /// atune path.
+    fn advance_sep_cma(&mut self, k: &HandConstants, members: &[(Vec<f64>, f64)]) -> Advance {
+        self.advance_with_hsigma_generation_offset(k, members, 1)
+    }
+
+    fn advance_with_hsigma_generation_offset(
+        &mut self,
+        k: &HandConstants,
+        members: &[(Vec<f64>, f64)],
+        generation_offset: u64,
+    ) -> Advance {
         let dim = self.dim;
         let n = as_f64(dim);
 
@@ -777,7 +831,7 @@ impl Reference {
         let p_sigma_norm = p_sigma.iter().map(|v| v * v).sum::<f64>().sqrt();
 
         // h_σ = 1 iff ‖p_σ‖/√(1−(1−c_σ)^(2(g+1))) < (1.4 + 2/(d+1))·χ_d.
-        let exponent = i32::try_from(2 * (self.generation + 1)).unwrap();
+        let exponent = i32::try_from(2 * (self.generation + 1 + generation_offset)).unwrap();
         let correction = (1.0 - (1.0 - k.c_sigma).powi(exponent)).sqrt();
         let heaviside_ratio = p_sigma_norm / correction;
         let heaviside_threshold = (1.4 + 2.0 / (n + 1.0)) * k.chi_n;
@@ -1006,7 +1060,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
 
     let space = unit_square();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
 
     let lambda = default_population_size(2);
     assert_eq!(lambda, 6, "the golden is written for lambda = 6, mu = 3");
@@ -1090,7 +1144,7 @@ fn the_offspring_is_a_draw_from_the_learned_distribution() {
 
     let space = unit_square();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     let mut checked = 0_usize;
 
     for trial in 0..48_u64 {
@@ -1232,6 +1286,107 @@ fn the_heaviside_branch_fires_and_restores_the_lost_variance() {
     assert!(state.sigma > 0.2, "a long path must grow the step size");
 }
 
+/// The sep-CMA path length correction is independently checked over several
+/// generations, including a first step where the generation offset changes hσ.
+#[test]
+fn separable_multi_step_h_sigma_matches_hand_equations() {
+    let dim = 2;
+    let lambda = 4;
+    let mut state = super::CmaesState::default();
+    state.ensure_initialised(
+        &Config {
+            sigma0: super::DEFAULT_INITIAL_SIGMA,
+            sigma0_override: true,
+            lambda: Some(lambda),
+            settings: Settings {
+                separable: true,
+                optuna_init: true,
+                ..Settings::default()
+            },
+            ..Config::default()
+        },
+        &["x".to_owned(), "y".to_owned()],
+    );
+    let mut reference = Reference::start(dim, super::DEFAULT_INITIAL_SIGMA);
+    let constants = HandConstants::separable(dim, lambda);
+    let offsets = [[1.48, 1.48], [1.48, 1.48], [0.4, -0.6], [-0.3, 0.2]];
+    // Reference: cmaes 0.13.0 `SepCMA(mean=[.5,.5], sigma=.2,
+    // bounds=[[0,1],[0,1]], population_size=4)` with these four ranked points
+    // passed to `tell` for 12 generations. `_sepcma.py` yields h_sigma = 1
+    // in all 12; at generation 1 the historical atune exponent gives 0.
+    let expected_h_sigma = [1.0; 12];
+    // Independent cmaes 0.13.0 output from that same `tell` sequence. These
+    // values also pin step-size adaptation beyond merely testing the branch.
+    let expected_sigma = [
+        0.276_377_138_822_502_8,
+        0.343_953_943_681_072_1,
+        0.312_531_070_360_591_13,
+        0.246_408_918_298_123_53,
+        0.182_228_087_196_980_7,
+        0.130_927_309_721_749_68,
+        0.092_850_862_318_638_93,
+        0.065_461_879_159_605_44,
+        0.046_029_804_224_647_725,
+        0.032_327_351_158_500_72,
+        0.022_691_680_783_188_607,
+        0.015_924_193_212_682_288,
+    ];
+
+    for (generation, &expected) in expected_h_sigma.iter().enumerate() {
+        let members: Vec<(Vec<f64>, f64)> = offsets
+            .iter()
+            .enumerate()
+            .map(|(rank, offset)| {
+                let x = (0..dim)
+                    .map(|i| (reference.mean[i] + reference.sigma * offset[i]).clamp(0.0, 1.0))
+                    .collect();
+                (x, as_f64(rank))
+            })
+            .collect();
+        if generation == 0 {
+            // Mutation oracle: remove the SepCMA generation offset and the
+            // independently computed first h_sigma switches to zero.
+            let mut historical = Reference::start(dim, super::DEFAULT_INITIAL_SIGMA);
+            assert_eq!(historical.advance(&constants, &members).h_sigma, 0.0);
+        }
+        let advance = reference.advance_sep_cma(&constants, &members);
+        assert_eq!(advance.h_sigma, expected);
+        for (x, loss) in &members {
+            state.admit(*loss, x.clone());
+        }
+        assert_eq!(
+            state.generation, reference.generation,
+            "generation {generation}"
+        );
+        for i in 0..dim {
+            assert_close(state.p_sigma[i], reference.p_sigma[i], "separable p_sigma");
+            assert_close(state.p_c[i], reference.p_c[i], "separable p_c");
+            assert_close(state.mean[i], reference.mean[i], "separable mean");
+            assert_close(
+                linalg::at(&state.cov, dim, i, i),
+                reference.cov[i][i],
+                "separable C diagonal",
+            );
+        }
+        assert_close(state.sigma, reference.sigma, "separable sigma");
+        assert_close(
+            state.sigma,
+            expected_sigma[generation],
+            "cmaes SepCMA sigma",
+        );
+        assert!(state.cov.iter().all(|value| value.is_finite()));
+        // The independently written reference uses a full covariance helper;
+        // sep-CMA's contract zeroes its off-diagonals after each update.
+        for i in 0..dim {
+            for j in 0..dim {
+                if i != j {
+                    reference.cov[i][j] = 0.0;
+                }
+            }
+        }
+    }
+}
+
 // ---- every sampled configuration is legal --------------------------------
 
 /// Every generated value satisfies `Distribution::contains` for every kind.
@@ -1239,7 +1394,7 @@ fn the_heaviside_branch_fires_and_restores_the_lost_variance() {
 fn every_generated_config_is_inside_its_declared_support() {
     let space = mixed_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     for n in 0..200_u64 {
         let assignment = round(
             &cmaes,
@@ -1263,7 +1418,7 @@ fn every_generated_config_is_inside_its_declared_support() {
         }
     }
     // Even at an extreme step size, where every offspring is clamped.
-    let wild = Cmaes::new().with_initial_sigma(1e3);
+    let wild = legacy().with_initial_sigma(1e3);
     for n in 0..30_u64 {
         let assignment = round(&wild, &v, &space, n, 5, 1.0);
         for spec in &space {
@@ -1296,7 +1451,7 @@ fn only_the_continuous_dimensions_are_driven() {
 
     let space = mixed_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     round(&cmaes, &v, &space, 0, 3, 1.0);
     assert_eq!(cmaes.driven(), vec!["lr".to_owned(), "plain".to_owned()]);
     assert_eq!(cmaes.population_size(), Some(default_population_size(2)));
@@ -1310,7 +1465,7 @@ fn only_the_continuous_dimensions_are_driven() {
 fn the_discrete_parameters_are_the_independent_draw() {
     let space = mixed_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     let m = meta(9, 77);
     let assignment = cmaes.sample_relative(&v, &m, &space).unwrap();
     for spec in &space {
@@ -1373,7 +1528,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     // A space made only of such floats is the same clean refusal an
     // all-discrete space gets — not a NaN, and not a silent random search.
     let alone = SpaceSchema::new([ParamSpec::new("w", huge()).unwrap()]).unwrap();
-    let err = Cmaes::new()
+    let err = legacy()
         .sample_relative(&view(Some(alone.clone())), &meta(0, 1), &alone)
         .unwrap_err();
     assert!(err.to_string().contains("no continuous dimension"), "{err}");
@@ -1388,7 +1543,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     let v = view(Some(space.clone()));
     // A wild step size clamps almost every offspring onto a box bound, which is
     // what used to produce the coordinate `0.0`.
-    let cmaes = Cmaes::new().with_initial_sigma(1e3);
+    let cmaes = legacy().with_initial_sigma(1e3);
     for n in 0..60_u64 {
         let assignment = round(
             &cmaes,
@@ -1412,7 +1567,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     // …and the reviewer's end-to-end repro: a real study over that space now
     // finishes its budget instead of failing with `sampled F64(NaN)`.
     for sampler in [
-        Arc::new(Cmaes::new().with_initial_sigma(1e3)) as Arc<dyn Sampler>,
+        Arc::new(legacy().with_initial_sigma(1e3)) as Arc<dyn Sampler>,
         Arc::new(Random::new()) as Arc<dyn Sampler>,
     ] {
         let study = Study::builder()
@@ -1453,7 +1608,7 @@ fn an_all_discrete_space_is_a_clean_error() {
     ])
     .unwrap();
     let v = view(Some(space.clone()));
-    let err = Cmaes::new()
+    let err = legacy()
         .sample_relative(&v, &meta(0, 1), &space)
         .unwrap_err();
     let text = err.to_string();
@@ -1470,7 +1625,7 @@ fn too_many_dimensions_is_a_clean_error() {
         .collect();
     let space = SpaceSchema::new(specs).unwrap();
     let v = view(Some(space.clone()));
-    let err = Cmaes::new()
+    let err = legacy()
         .sample_relative(&v, &meta(0, 1), &space)
         .unwrap_err();
     assert!(err.to_string().contains("continuous dimensions"), "{err}");
@@ -1481,7 +1636,7 @@ fn too_many_dimensions_is_a_clean_error() {
         .collect();
     let space = SpaceSchema::new(specs).unwrap();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     assert_eq!(
         cmaes
             .sample_relative(&v, &meta(0, 1), &space)
@@ -1496,7 +1651,7 @@ fn too_many_dimensions_is_a_clean_error() {
 #[test]
 fn a_define_by_run_study_falls_back_to_independent_draws() {
     let v = view(None);
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     let space = cmaes.infer_relative_space(&v).unwrap();
     assert!(space.is_empty());
     assert!(
@@ -1526,7 +1681,7 @@ fn a_define_by_run_study_falls_back_to_independent_draws() {
 fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
 
     for n in 0..60_u64 {
         let value = match n % 3 {
@@ -1557,7 +1712,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
     assert!(linalg::all_finite(&decoded.p_c));
     assert!(decoded.population.is_empty(), "nothing scored");
     // And the restored sampler is usable: it validates and keeps sampling.
-    let fresh = Cmaes::new();
+    let fresh = legacy();
     fresh.restore_state(&parsed).unwrap();
     let a = fresh.sample_relative(&v, &meta(60, 8), &space).unwrap();
     assert!(
@@ -1569,7 +1724,7 @@ fn a_non_finite_objective_is_refused_and_the_state_stays_finite() {
 
     // A *mixture* of finite and non-finite results also stays finite: the finite
     // ones drive the search, the others are simply not admitted.
-    let mixed = Cmaes::new();
+    let mixed = legacy();
     for n in 0..90_u64 {
         let value = if n % 4 == 0 {
             f64::INFINITY
@@ -1638,7 +1793,7 @@ fn the_sanitizer_scrubs_a_poisoned_state() {
 fn a_mismatched_restore_is_a_clean_error() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     for n in 0..12_u64 {
         round(
             &cmaes,
@@ -1653,10 +1808,10 @@ fn a_mismatched_restore_is_a_clean_error() {
 
     // Wrong producer / wrong version.
     let foreign = StateBlob::new("dehb", 2, blob.data.clone());
-    let err = Cmaes::new().restore_state(&foreign).unwrap_err();
+    let err = legacy().restore_state(&foreign).unwrap_err();
     assert!(err.to_string().contains("cannot restore"), "{err}");
     let old = StateBlob::new(STATE_KIND, STATE_VERSION + 1, blob.data.clone());
-    assert!(Cmaes::new().restore_state(&old).is_err());
+    assert!(legacy().restore_state(&old).is_err());
 
     // A different space: same dimension, different parameter names. The restore
     // itself cannot see the space, so the rejection lands at the first sample —
@@ -1666,7 +1821,7 @@ fn a_mismatched_restore_is_a_clean_error() {
         ParamSpec::new("b", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap();
-    let resumed = Cmaes::new();
+    let resumed = legacy();
     resumed.restore_state(&blob).unwrap();
     let err = resumed
         .sample_relative(&view(Some(renamed.clone())), &meta(12, 5), &renamed)
@@ -1680,7 +1835,7 @@ fn a_mismatched_restore_is_a_clean_error() {
         ParamSpec::new("z", Distribution::float(-5.0, 5.0).unwrap()).unwrap(),
     ])
     .unwrap();
-    let resumed = Cmaes::new();
+    let resumed = legacy();
     resumed.restore_state(&blob).unwrap();
     assert!(
         resumed
@@ -1690,7 +1845,7 @@ fn a_mismatched_restore_is_a_clean_error() {
 
     // A blob saved under a different population size is refused at restore, by
     // the sampler that was explicitly configured for another one.
-    let configured = Cmaes::new().with_population_size(MIN_POPULATION);
+    let configured = legacy().with_population_size(MIN_POPULATION);
     let err = configured.restore_state(&blob).unwrap_err();
     assert!(err.to_string().contains("population size"), "{err}");
 }
@@ -1799,7 +1954,7 @@ fn corruptions() -> Vec<Corruption> {
 fn a_corrupt_blob_is_rejected_field_by_field() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     for n in 0..12_u64 {
         round(
             &cmaes,
@@ -1816,7 +1971,7 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
         let mut broken = good.clone();
         corrupt(&mut broken);
         let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &broken).unwrap();
-        let err = Cmaes::new()
+        let err = legacy()
             .restore_state(&blob)
             .expect_err("corruption '{needle}' must be refused");
         assert!(
@@ -1830,7 +1985,7 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
     let mut data = serde_json::to_value(&good).unwrap();
     data["sigma"] = serde_json::Value::Null;
     let blob = StateBlob::new(STATE_KIND, STATE_VERSION, data);
-    assert!(Cmaes::new().restore_state(&blob).is_err());
+    assert!(legacy().restore_state(&blob).is_err());
 }
 
 // ---- the state round-trip ------------------------------------------------
@@ -1841,7 +1996,7 @@ fn a_restored_sampler_draws_the_identical_next_offspring() {
     let space = mixed_space();
     let v = view(Some(space.clone()));
 
-    let original = Cmaes::new();
+    let original = legacy();
     for n in 0..40_u64 {
         round(
             &original,
@@ -1857,7 +2012,7 @@ fn a_restored_sampler_draws_the_identical_next_offspring() {
     let blob = original.state().unwrap().unwrap();
     let text = serde_json::to_string(&blob).unwrap();
     let parsed: StateBlob = serde_json::from_str(&text).unwrap();
-    let resumed = Cmaes::new();
+    let resumed = legacy();
     resumed.restore_state(&parsed).unwrap();
 
     let a = original
@@ -1892,7 +2047,7 @@ fn a_restored_sampler_draws_the_identical_next_offspring() {
 fn a_trial_that_evaluated_other_parameters_is_not_scored() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
 
     for n in 0..6_u64 {
         // Sample normally, then report a record carrying *different* values —
@@ -1915,7 +2070,7 @@ fn a_trial_that_evaluated_other_parameters_is_not_scored() {
 fn an_unusable_trial_still_releases_its_offspring() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     for n in 0..50_u64 {
         let a = cmaes.sample_relative(&v, &meta(n, 21), &space).unwrap();
         let mut trial = finished(n, a, 0.0);
@@ -1935,7 +2090,7 @@ fn an_unusable_trial_still_releases_its_offspring() {
 fn the_in_flight_cap_is_typed_backpressure_rather_than_eviction() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     // Fill the map directly: sampling 4096 offspring here would only be a
     // slower way to reach the same state.
     {
@@ -1977,7 +2132,7 @@ fn a_multi_objective_study_is_ignored_without_leaking() {
         vec![Direction::Minimize, Direction::Maximize],
         Some(space.clone()),
     );
-    let cmaes = Cmaes::new();
+    let cmaes = legacy();
     for n in 0..20_u64 {
         let a = cmaes.sample_relative(&v, &meta(n, 4), &space).unwrap();
         let mut trial = finished(n, a, 0.0);
@@ -2003,8 +2158,8 @@ fn the_direction_flips_the_ranking() {
 
     // Two samplers, identical draws, opposite directions and mirrored values:
     // the resulting means must agree.
-    let up = Cmaes::new();
-    let down = Cmaes::new();
+    let up = legacy();
+    let down = legacy();
     for n in 0..4_u64 {
         let a = up.sample_relative(&maximize, &meta(n, 61), &space).unwrap();
         let b = down
@@ -2028,7 +2183,7 @@ fn the_smallest_search_is_clean() {
         SpaceSchema::new([ParamSpec::new("x", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
             .unwrap();
     let v = view(Some(space.clone()));
-    let cmaes = Cmaes::new().with_population_size(MIN_POPULATION);
+    let cmaes = legacy().with_population_size(MIN_POPULATION);
     for n in 0..40_u64 {
         let drawn = cmaes.sample_relative(&v, &meta(n, 13), &space).unwrap();
         let x = f(&drawn, "x");
@@ -2056,7 +2211,7 @@ fn an_all_equal_generation_is_clean_and_deterministic() {
     let space = bowl_space();
     let v = view(Some(space.clone()));
     let run = || {
-        let cmaes = Cmaes::new();
+        let cmaes = legacy();
         for n in 0..60_u64 {
             round(&cmaes, &v, &space, n, 99, 7.0);
         }
@@ -2111,7 +2266,7 @@ fn a_single_worker_run_is_reproducible_and_non_constant() {
     let space = mixed_space();
     let v = view(Some(space.clone()));
     let trace = || {
-        let cmaes = Cmaes::new();
+        let cmaes = legacy();
         (0..48_u64)
             .map(|n| {
                 let drawn = cmaes.sample_relative(&v, &meta(n, 2026), &space).unwrap();
@@ -2219,7 +2374,7 @@ fn cmaes_beats_random_on_a_smooth_bowl() {
 
     let mut ratios = Vec::new();
     for seed in 0..SEEDS {
-        let cmaes = best_of(Arc::new(Cmaes::new()), seed);
+        let cmaes = best_of(Arc::new(legacy()), seed);
         let random = best_of(Arc::new(Random::new()), seed);
         assert!(cmaes.is_finite() && cmaes > 0.0, "seed {seed}: {cmaes}");
         // Measured 4096/4096 — the one claim on this fixture that really is

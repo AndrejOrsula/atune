@@ -302,10 +302,12 @@ def run_names() -> str:
         atune.schedulers.Pbt(4),  # no Optuna counterpart
     ]
 
-    # Optuna-spelled opt-in settings, each off by default. A scrambled QMC
-    # sequence needs its own `seed`: an atune sampler does not see the study seed.
+    # Optuna-spelled settings. TPE is multivariate by default, so its keyword
+    # here selects the univariate model; the others are off by default. A
+    # scrambled QMC sequence needs its own `seed`: an atune sampler does not see
+    # the study seed.
     options = [
-        atune.samplers.Tpe(multivariate=True),
+        atune.samplers.Tpe(multivariate=False),
         atune.samplers.CmaEs(use_separable_cma=True),
         atune.samplers.CmaEs(with_margin=True),
         atune.samplers.Qmc(qmc_type="halton", scramble=True, seed=0),
@@ -652,7 +654,18 @@ def run_optional_dependencies() -> str:
 
     study.optimize(prune, n_trials=1)
     require(study.trials[-1].state == "pruned", "Optuna TrialPruned recorded failed")
-    return "optimization imported neither dependency; imported Optuna sentinel pruned"
+    # --8<-- [start:snapshot]
+    from atune.optuna import to_optuna_study
+
+    study.optimize(lambda trial: trial.suggest_float("x", 0.0, 1.0), n_trials=3)
+    snapshot = to_optuna_study(study)
+    require(isinstance(snapshot, optuna.Study), "snapshot is not an Optuna Study")
+    require(len(snapshot.trials) == len(study.trials), "snapshot lost trials")
+    require(snapshot.trials[0].state.name == "PRUNED", "snapshot lost pruning")
+    snapshot.set_user_attr("copy_only", True)
+    require("copy_only" not in study.user_attrs, "snapshot wrote back")
+    # --8<-- [end:snapshot]
+    return "optimization imported neither dependency; Optuna sentinel and isolated snapshot checked"
 
 
 # --8<-- [end:optional]

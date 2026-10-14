@@ -4,8 +4,7 @@
 //! **Why an allow-list at all.** The workspace contains both public process
 //! contracts and internal test-harness switches: `ATUNE_BLESS_JOURNAL_GOLDEN`
 //! regenerates a byte golden, `ATUNE_NFS_*` and `ATUNE_CONC_*` drive multi-process
-//! journal tests, `ATUNE_SPIKE_SEED` seeds the Oniro spike. A generator that
-//! published every call site would present golden-blessing switches as public API,
+//! journal tests. Publishing every call site would expose golden-blessing switches,
 //! and one that published a curated list would drift the first time a variable was
 //! added. The answer is both halves at once, and it is **fail-closed in both
 //! directions**:

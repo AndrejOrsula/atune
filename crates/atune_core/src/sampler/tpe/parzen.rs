@@ -31,6 +31,100 @@ const PRIOR_SIGMA: f64 = 1.0;
 /// argmax when a candidate lands in the far tail of one estimator.
 pub(super) const DENSITY_FLOOR: f64 = 1e-12;
 
+/// How an estimator sets its observations' bandwidths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Bandwidth {
+    /// The default: neighbour gaps measured with the prior's mean among the
+    /// neighbours, clamped into `[floor, width]` by a floor the caller shares
+    /// between `l` and `g`.
+    Floor(f64),
+    /// Optuna's rule, per estimator: neighbour gaps among the observations
+    /// alone, the outermost using their inner gap, clamped into
+    /// `[width / min(100, n + 2), width]` for `n` observations.
+    Optuna,
+    /// Optuna's gaps with a lower floor for a mixture over this many
+    /// dimensions: see [`sharpened_sigmas`].
+    Sharpened(usize),
+}
+
+impl From<f64> for Bandwidth {
+    fn from(floor: f64) -> Self {
+        Self::Floor(floor)
+    }
+}
+
+/// Optuna's bandwidths for observations `mus` on `[lo, hi]`, in input order.
+///
+/// `_ParzenEstimator._calculate_numerical_distributions` in
+/// `optuna/samplers/_tpe/parzen_estimator.py` (Optuna 5.0.0) with its default
+/// `consider_endpoints=False` and `consider_magic_clip=True`: each sigma is the
+/// larger gap to the neighbouring observations, with `lo` and `hi` as the
+/// outer neighbours of a lone observation, and the clip's floor counts the
+/// prior as one more kernel.
+pub(crate) fn optuna_sigmas(mus: &[f64], lo: f64, hi: f64) -> Vec<f64> {
+    gap_sigmas(mus, lo, hi, magic_clip(mus.len(), hi - lo))
+}
+
+/// The coefficient of the sharpened floor, in widths.
+const SHARPEN_SCALE: f64 = 0.08;
+
+/// Optuna's gaps for observations `mus` on `[lo, hi]` in a mixture over
+/// `dims` dimensions, with a floor that shrinks as the observations' spacing
+/// does.
+///
+/// The floor is the smaller of Optuna's magic clip and
+/// `0.08 · width · (n + 2)^(−1/dims)`, the second scaling as the typical
+/// nearest-neighbour spacing of `n + 2` points in a `dims`-dimensional cube.
+/// It never exceeds Optuna's floor, so the kernels may only be sharper; they
+/// are sharpest relative to Optuna in few dimensions, where a handful of
+/// points already sits densely.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "observation and dimension counts are far below 2^53"
+)]
+pub(crate) fn sharpened_sigmas(mus: &[f64], lo: f64, hi: f64, dims: usize) -> Vec<f64> {
+    let n = mus.len();
+    let width = hi - lo;
+    let spacing = SHARPEN_SCALE * (n as f64 + 2.0).powf(-1.0 / dims.max(1) as f64) * width;
+    gap_sigmas(mus, lo, hi, spacing.min(magic_clip(n, width)))
+}
+
+/// Optuna's magic-clip floor for `n` observations on an interval of `width`;
+/// the prior counts as one more kernel.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "observation counts are far below 2^53"
+)]
+fn magic_clip(n: usize, width: f64) -> f64 {
+    width / 100.0_f64.min(n as f64 + 2.0)
+}
+
+/// Optuna's neighbour gaps for `mus` on `[lo, hi]`, clamped into
+/// `[floor, width]`, in input order.
+fn gap_sigmas(mus: &[f64], lo: f64, hi: f64, floor: f64) -> Vec<f64> {
+    let n = mus.len();
+    let width = hi - lo;
+    let floor = floor.min(width);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| mus[a].total_cmp(&mus[b]));
+    let mut extended = Vec::with_capacity(n + 2);
+    extended.push(lo);
+    extended.extend(order.iter().map(|&i| mus[i]));
+    extended.push(hi);
+    let mut sorted: Vec<f64> = (1..=n)
+        .map(|i| (extended[i] - extended[i - 1]).max(extended[i + 1] - extended[i]))
+        .collect();
+    if n >= 2 {
+        sorted[0] = extended[2] - extended[1];
+        sorted[n - 1] = extended[n] - extended[n - 1];
+    }
+    let mut sigmas = vec![width; n];
+    for (&index, sigma) in order.iter().zip(sorted) {
+        sigmas[index] = sigma.clamp(floor, width);
+    }
+    sigmas
+}
+
 /// One truncated-Gaussian component of a [`NumericParzen`].
 #[derive(Debug, Clone, Copy)]
 struct Component {
@@ -40,9 +134,16 @@ struct Component {
     sigma: f64,
     /// Mixture weight; the components' weights sum to 1.
     weight: f64,
-    /// The normal mass inside `[0, 1]`, `Φ((1−μ)/σ) − Φ((0−μ)/σ)`, floored
-    /// strictly positive so the truncated density integrates to 1.
-    mass: f64,
+    /// `ln σ`, computed once so a density evaluation takes no logarithm per
+    /// component (the value the expression would compute, so sums are
+    /// unchanged bit for bit; likewise the two below).
+    ln_sigma: f64,
+    /// The log of the normal mass inside `[0, 1]`,
+    /// `Φ((1−μ)/σ) − Φ((0−μ)/σ)`, floored strictly positive so the truncated
+    /// density integrates to 1.
+    ln_mass: f64,
+    /// The log of the mixture weight.
+    ln_weight: f64,
 }
 
 /// A mixture of truncated Gaussians on `[0, 1]`.
@@ -61,9 +162,10 @@ impl NumericParzen {
     /// `observations` are `(coordinate, weight)` pairs with coordinates in
     /// `[0, 1]`; the weights need not be normalized. `prior_weight` is the mass
     /// given to the prior Gaussian centred at `0.5` with the full-range sigma.
-    /// `sigma_min` is the bandwidth floor — the caller shrinks it as the study
-    /// accumulates evidence, so early estimates stay smooth and late ones can
-    /// sharpen onto a converging cluster.
+    /// `bandwidth` is the bandwidth rule: by default a floor the caller
+    /// shrinks as the study accumulates evidence, so early estimates stay
+    /// smooth and late ones can sharpen onto a converging cluster, or
+    /// [`Bandwidth::Optuna`].
     ///
     /// # The adaptive bandwidth
     ///
@@ -72,50 +174,70 @@ impl NumericParzen {
     /// the gaps to its two neighbours (an endpoint uses its single gap), which
     /// makes the estimate tight where points cluster and loose where they are
     /// sparse. Sigmas are clamped into `[sigma_min, 1]`, and the prior keeps the
-    /// full-range sigma `1`. All weights are normalized to sum to 1.
+    /// full-range sigma `1`. [`Bandwidth::Optuna`] replaces the gaps and the
+    /// clamp with [`optuna_sigmas`] on `[0, 1]`. All weights are normalized to
+    /// sum to 1.
     ///
     /// An empty observation set yields the prior alone — a broad bump at `0.5`,
     /// which is the honest "we know nothing yet" density.
-    pub(crate) fn build(observations: &[(f64, f64)], prior_weight: f64, sigma_min: f64) -> Self {
+    pub(crate) fn build(
+        observations: &[(f64, f64)],
+        prior_weight: f64,
+        bandwidth: impl Into<Bandwidth>,
+    ) -> Self {
+        let bandwidth = bandwidth.into();
         // A positive, in-range floor: a non-positive or NaN request would make a
         // component degenerate, so it is clamped defensively.
-        let sigma_min = if sigma_min.is_finite() && sigma_min > 0.0 {
-            sigma_min.min(PRIOR_SIGMA)
-        } else {
-            PRIOR_SIGMA
+        let sigma_min = match bandwidth {
+            Bandwidth::Floor(floor) if floor.is_finite() && floor > 0.0 => floor.min(PRIOR_SIGMA),
+            Bandwidth::Floor(_) | Bandwidth::Optuna | Bandwidth::Sharpened(_) => PRIOR_SIGMA,
         };
-        // Every mean, tagged with whether it is the prior (which keeps a fixed
-        // sigma) and its raw weight.
-        let mut means: Vec<(f64, f64, bool)> = Vec::with_capacity(observations.len() + 1);
-        for &(coord, weight) in observations {
-            // A coordinate can only have arrived through `to_unit`, so it is in
-            // `[0, 1]`; clamp defensively rather than trust it.
-            means.push((coord.clamp(0.0, 1.0), weight.max(0.0), false));
+        // A coordinate can only have arrived through `to_unit`, so it is in
+        // `[0, 1]`; clamp defensively rather than trust it.
+        let coords: Vec<f64> = observations
+            .iter()
+            .map(|&(coord, _)| coord.clamp(0.0, 1.0))
+            .collect();
+        let optuna = match bandwidth {
+            Bandwidth::Floor(_) => None,
+            Bandwidth::Optuna => Some(optuna_sigmas(&coords, 0.0, 1.0)),
+            Bandwidth::Sharpened(dims) => Some(sharpened_sigmas(&coords, 0.0, 1.0, dims)),
+        };
+        // Every mean and raw weight, tagged with its observation index.
+        // usize::MAX identifies the prior; every observation index is smaller.
+        // A plain index avoids Option's extra word in these sorted rows.
+        let mut means: Vec<(f64, f64, usize)> = Vec::with_capacity(observations.len() + 1);
+        for (index, (&coord, &(_, weight))) in coords.iter().zip(observations).enumerate() {
+            means.push((coord, weight.max(0.0), index));
         }
-        means.push((0.5, prior_weight.max(0.0), true));
-        means.sort_by(|a, b| a.0.total_cmp(&b.0));
+        means.push((0.5, prior_weight.max(0.0), usize::MAX));
+        // The index reproduces stable input order for equal means, including
+        // the appended prior. The total key allows an in-place unstable sort.
+        means.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
 
         let count = means.len();
         let mut components = Vec::with_capacity(count);
         let mut weight_sum = 0.0;
         for i in 0..count {
-            let (mu, weight, is_prior) = means[i];
-            let sigma = if is_prior {
-                PRIOR_SIGMA
-            } else {
-                let left = if i == 0 {
-                    // Gap to the right neighbour only.
-                    means.get(1).map_or(PRIOR_SIGMA, |n| n.0 - mu)
-                } else {
-                    mu - means[i - 1].0
-                };
-                let right = if i + 1 >= count {
-                    // Gap to the left neighbour only (already in `left`).
-                    left
-                } else {
-                    means[i + 1].0 - mu
-                };
-                left.max(right).clamp(sigma_min, PRIOR_SIGMA)
+            let (mu, weight, index) = means[i];
+            let sigma = match (index, &optuna) {
+                (usize::MAX, _) => PRIOR_SIGMA,
+                (index, Some(sigmas)) => sigmas[index],
+                (_, None) => {
+                    let left = if i == 0 {
+                        // Gap to the right neighbour only.
+                        means.get(1).map_or(PRIOR_SIGMA, |n| n.0 - mu)
+                    } else {
+                        mu - means[i - 1].0
+                    };
+                    let right = if i + 1 >= count {
+                        // Gap to the left neighbour only (already in `left`).
+                        left
+                    } else {
+                        means[i + 1].0 - mu
+                    };
+                    left.max(right).clamp(sigma_min, PRIOR_SIGMA)
+                }
             };
             let mass = (norm_cdf((1.0 - mu) / sigma) - norm_cdf(-mu / sigma)).max(DENSITY_FLOOR);
             weight_sum += weight;
@@ -123,7 +245,9 @@ impl NumericParzen {
                 mu,
                 sigma,
                 weight,
-                mass,
+                ln_sigma: sigma.ln(),
+                ln_mass: mass.ln(),
+                ln_weight: 0.0,
             });
         }
 
@@ -136,6 +260,7 @@ impl NumericParzen {
         };
         for component in &mut components {
             component.weight *= inv;
+            component.ln_weight = component.weight.ln();
         }
         Self { components }
     }
@@ -152,7 +277,7 @@ impl NumericParzen {
             // A truncated-normal density: the untruncated density divided by
             // the mass inside `[0, 1]`.
             let ln_component =
-                ln_norm_pdf(z) - component.sigma.ln() - component.mass.ln() + component.weight.ln();
+                ln_norm_pdf(z) - component.ln_sigma - component.ln_mass + component.ln_weight;
             density += ln_component.exp();
         }
         density.max(DENSITY_FLOOR).ln()
@@ -161,7 +286,7 @@ impl NumericParzen {
     /// The same log density computed in log space: `logsumexp` over the
     /// components' log terms, with no floor.
     ///
-    /// The opt-in [`with_log_scoring`](super::Tpe::with_log_scoring) path.
+    /// The [`with_log_scoring`](super::Tpe::with_log_scoring) path.
     /// Every term is the one [`log_density`](Self::log_density)
     /// exponentiates, so where no component underflows the two agree to
     /// rounding; where every component underflows (a candidate hundreds of
@@ -171,7 +296,7 @@ impl NumericParzen {
         let x = x.clamp(0.0, 1.0);
         log_sum_exp(self.components.iter().map(|component| {
             let z = (x - component.mu) / component.sigma;
-            ln_norm_pdf(z) - component.sigma.ln() - component.mass.ln() + component.weight.ln()
+            ln_norm_pdf(z) - component.ln_sigma - component.ln_mass + component.ln_weight
         }))
     }
 
@@ -210,7 +335,9 @@ impl NumericParzen {
             mu: 0.5,
             sigma: PRIOR_SIGMA,
             weight: 1.0,
-            mass: 1.0,
+            ln_sigma: 0.0,
+            ln_mass: 0.0,
+            ln_weight: 0.0,
         })
     }
 }
@@ -277,7 +404,7 @@ impl CategoricalParzen {
 
     /// The log probability of category `index`, unfloored.
     ///
-    /// The opt-in log-space counterpart of [`log_density`](Self::log_density):
+    /// The log-space counterpart of [`log_density`](Self::log_density):
     /// equal to it whenever the probability is above the floor, which the
     /// prior guarantees for any sane prior weight. An out-of-range index scores
     /// `f64::MIN`, finite and below every real category.
@@ -313,7 +440,7 @@ impl CategoricalParzen {
     reason = "tests may panic and compare exact constants"
 )]
 mod tests {
-    use super::{CategoricalParzen, NumericParzen};
+    use super::{Bandwidth, CategoricalParzen, NumericParzen, optuna_sigmas, sharpened_sigmas};
     use rand_chacha::ChaCha8Rng;
 
     fn rng(seed: u64) -> ChaCha8Rng {
@@ -403,5 +530,90 @@ mod tests {
         let parzen = CategoricalParzen::build(&[(0_u32, 1.0)], 2, 1.0);
         assert!(parzen.log_density(99).is_finite());
         assert!(parzen.log_density(99) <= parzen.log_density(0));
+    }
+
+    /// The sharpened floor is `0.08 · width · (n + 2)^(−1/dims)` below
+    /// Optuna's magic clip and the magic clip above it, over Optuna's gaps.
+    #[test]
+    fn sharpened_sigmas_lower_only_the_floor() {
+        let close = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} vs {want:?}");
+            }
+        };
+        let cluster = [0.5, 0.51, 0.52];
+        // Five kernels' spacing: 0.08/5 in one dimension, 0.08·5^(−1/8) in
+        // eight, both under the magic clip 1/5.
+        close(sharpened_sigmas(&cluster, 0.0, 1.0, 1), &[0.016; 3]);
+        let eight = 0.08 * 5.0_f64.powf(-1.0 / 8.0);
+        close(sharpened_sigmas(&cluster, 0.0, 1.0, 8), &[eight; 3]);
+        // Wide gaps are Optuna's, untouched.
+        close(
+            sharpened_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0, 2),
+            &optuna_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0),
+        );
+        // Where the clip is lower (98 observations, eight dimensions), the
+        // rule is Optuna's exactly; a zero dimension count reads as one.
+        let many: Vec<f64> = (0..98).map(|i| f64::from(i) / 97.0).collect();
+        assert_eq!(
+            sharpened_sigmas(&many, 0.0, 1.0, 8),
+            optuna_sigmas(&many, 0.0, 1.0)
+        );
+        assert_eq!(
+            sharpened_sigmas(&cluster, 0.0, 1.0, 0),
+            sharpened_sigmas(&cluster, 0.0, 1.0, 1)
+        );
+        assert_eq!(sharpened_sigmas(&[], 0.0, 1.0, 3), Vec::<f64>::new());
+        // The 1-D estimator takes the same sigmas.
+        let obs = [(0.5, 1.0), (0.51, 1.0), (0.52, 1.0)];
+        let sharp = NumericParzen::build(&obs, 1.0, Bandwidth::Sharpened(1));
+        let optuna = NumericParzen::build(&obs, 1.0, Bandwidth::Optuna);
+        assert!(sharp.log_density(0.51) > optuna.log_density(0.51));
+    }
+
+    /// Reference values from Optuna 5.0.0's `_ParzenEstimator` (defaults:
+    /// `consider_endpoints=False`, `consider_magic_clip=True`), including an
+    /// `IntDistribution(0, 5)` whose cell-extended width is 6, here scaled
+    /// to the unit grid's `[-0.1, 1.1]`.
+    #[test]
+    fn optuna_sigmas_match_optunas_parzen_estimator() {
+        let close = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} vs {want:?}");
+            }
+        };
+        close(optuna_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0), &[0.4, 0.3, 0.4]);
+        close(optuna_sigmas(&[0.7], 0.0, 1.0), &[0.7]);
+        close(optuna_sigmas(&[0.5, 0.51, 0.52], 0.0, 1.0), &[0.2; 3]);
+        close(
+            optuna_sigmas(&[0.0, 1.0, 0.3, 0.31], 0.0, 1.0),
+            &[0.3, 0.69, 0.3, 0.69],
+        );
+        close(
+            optuna_sigmas(&[0.2, 0.6, 0.8], -0.1, 1.1),
+            &[2.0 / 6.0 * 1.2, 2.0 / 6.0 * 1.2, 1.2 / 6.0 * 1.2],
+        );
+        assert_eq!(optuna_sigmas(&[], 0.0, 1.0), Vec::<f64>::new());
+    }
+
+    /// The Optuna rule ignores the prior's mean and sets each estimator's
+    /// floor from its own count, so a lone pair far from 0.5 keeps its gap.
+    #[test]
+    fn optuna_bandwidth_changes_the_numeric_estimator_only_when_chosen() {
+        let obs = [(0.1, 1.0), (0.2, 1.0)];
+        let floor = NumericParzen::build(&obs, 1.0, 0.01);
+        let optuna = NumericParzen::build(&obs, 1.0, Bandwidth::Optuna);
+        assert_eq!(
+            floor.log_density(0.15).to_bits(),
+            NumericParzen::build(&obs, 1.0, Bandwidth::Floor(0.01))
+                .log_density(0.15)
+                .to_bits()
+        );
+        // Floor: gaps 0.1 and 0.3 (to the prior's 0.5); Optuna: both 0.25,
+        // the floor `1 / min(100, 4)`.
+        assert!(optuna.log_density(0.15) < floor.log_density(0.15));
+        assert!(optuna.log_density(0.45) > floor.log_density(0.45));
     }
 }

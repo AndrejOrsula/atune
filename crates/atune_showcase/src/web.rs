@@ -22,7 +22,7 @@ use web_sys::{
     HtmlTextAreaElement,
 };
 
-use crate::app::{Pace, Session, View, compact};
+use crate::app::{self, Pace, Session, View, compact};
 use crate::belief::{self, ModelMap};
 use crate::chart::ChartKind;
 use crate::controller::{
@@ -239,13 +239,14 @@ async fn run() -> Result<(), String> {
                 // tooltips to delay.
                 cc.egui_ctx
                     .all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
-                // The canvas background matches the page's panels.
-                cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
-                    style.visuals.panel_fill = egui::Color32::from_rgb(0x17, 0x19, 0x1f);
-                });
-                cc.egui_ctx.style_mut_of(egui::Theme::Light, |style| {
-                    style.visuals.panel_fill = egui::Color32::WHITE;
-                });
+                // The demo kit's colors, and its scheme rather than the
+                // system's: `theme.js` also follows an embedding portfolio
+                // page and a `#light` or `#dark` fragment.
+                cc.egui_ctx
+                    .style_mut_of(egui::Theme::Dark, |style| app::apply_kit(style, true));
+                cc.egui_ctx
+                    .style_mut_of(egui::Theme::Light, |style| app::apply_kit(style, false));
+                follow_kit_theme(&cc.egui_ctx);
                 app_ctx.replace(Some(cc.egui_ctx.clone()));
                 Ok(Box::new(ShowcaseApp {
                     session: app_session,
@@ -262,6 +263,49 @@ async fn run() -> Result<(), String> {
         let _ = canvas.set_attribute("data-atune-ready", "true");
         post_to_parent(&[("type", "wasm-demo-ready"), ("build", BUILD)]);
     })
+}
+
+/// The demo kit's scheme: `window.demoTheme()` from `theme.js`, or `None`
+/// when the script is missing, which leaves egui on the system's.
+fn kit_theme() -> Option<egui::Theme> {
+    let window = web_sys::window()?;
+    let scheme = js_sys::Reflect::get(&window, &"demoTheme".into())
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?
+        .call0(&window)
+        .ok()?
+        .as_string()?;
+    match scheme.as_str() {
+        "dark" => Some(egui::Theme::Dark),
+        "light" => Some(egui::Theme::Light),
+        _ => None,
+    }
+}
+
+/// Sets egui's theme to the kit's scheme now and on every `demo-theme`
+/// event, which `theme.js` fires when the scheme changes.
+fn follow_kit_theme(ctx: &egui::Context) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let apply = {
+        let ctx = ctx.clone();
+        move || {
+            if let Some(theme) = kit_theme() {
+                ctx.set_theme(theme);
+                ctx.request_repaint();
+            }
+        }
+    };
+    apply();
+    let on_theme = Closure::<dyn Fn()>::new(apply);
+    if window
+        .add_event_listener_with_callback("demo-theme", on_theme.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        on_theme.forget();
+    }
 }
 
 /// eframe makes its canvas tabbable and swallows Tab while the canvas has
@@ -1236,8 +1280,9 @@ fn model_note(config: &RunConfig, map: ModelMap) -> String {
         if config.scheduler == SchedulerChoice::None {
             let _ = write!(
                 note,
-                " Gold rings mark TPE's good set, the ⌈{}·√n⌉ lowest values its density l(x) is fitted to, from trial {} on.",
-                belief::TPE_GAMMA,
+                " Gold rings mark TPE's good set, the min(⌈n/{}⌉, {}) lowest values its density l(x) is fitted to, from trial {} on.",
+                belief::TPE_SPLIT_DIVISOR,
+                belief::TPE_SPLIT_CAP,
                 belief::TPE_STARTUP + 1
             );
         } else {
@@ -1405,7 +1450,10 @@ fn report_startup_error(message: &str) {
         .and_then(|window| window.document())
         .and_then(|document| document.get_element_by_id("atune-status"))
     {
-        status.set_text_content(Some(&format!("The demo could not start: {message}")));
+        // The kit's wording; the cause is in the console line above.
+        status.set_text_content(Some(
+            "The atune demo is unavailable right now. Reload the page, or open it in a current browser with WebGL2 and WebAssembly enabled.",
+        ));
     }
     post_to_parent(&[
         ("type", "wasm-demo-error"),

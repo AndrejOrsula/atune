@@ -802,6 +802,68 @@ fn sqlite_reservation(
     }
 }
 
+#[test]
+fn trial_counter_matches_cardinality_for_mixed_creation_and_terminal_states() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("cardinality"))
+        .unwrap();
+    let other = storage
+        .create_study(StudyConfig::new("cardinality-other"))
+        .unwrap();
+    storage.create_trial(other, None).unwrap();
+    for index in 0..12_u64 {
+        if index % 2 == 0 {
+            let raw = storage.create_trial(study, None).unwrap();
+            assert_eq!(raw.number.get(), index);
+            storage
+                .try_transition(raw.id, TrialState::Waiting, TrialState::Running)
+                .unwrap();
+            storage
+                .try_transition(raw.id, TrialState::Running, TrialState::Failed)
+                .unwrap();
+        } else {
+            let reserved = sqlite_reservation(&storage, study, 12);
+            let token = sqlite_claim(&storage, reserved);
+            storage
+                .trial_lifecycle()
+                .unwrap()
+                .terminal_with_intent(
+                    TerminalRequest::new(token, TerminalOutcome::Failed("test".into())),
+                    FinalizationIntent::new(),
+                )
+                .unwrap();
+        }
+        storage
+            .read(|tx| {
+                let row = super::study_row(tx, study)?;
+                let count: i64 = tx
+                    .query_row(
+                        "SELECT count(*) FROM trial WHERE study = ?1",
+                        [to_i64(study.get())],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(row.next_number, index + 1);
+                assert_eq!(row.next_number, to_u64(count));
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        storage
+            .trial_lifecycle()
+            .unwrap()
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, Some(12)),)
+            .unwrap(),
+        ReservationOutcome::Exhausted
+    );
+    // Terminal failures still consume durable budget. A larger budget admits
+    // exactly the next contiguous trial, with the other study excluded.
+    let next = sqlite_reservation(&storage, study, 13);
+    assert_eq!(storage.get_trial(next.trial_id()).unwrap().number.get(), 12);
+}
+
 fn sqlite_claim(
     storage: &SqliteStorage,
     reservation: TrialReservation,

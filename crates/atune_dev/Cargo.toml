@@ -15,10 +15,10 @@ publish = false
 [[bin]]
 name = "atune_dev"
 path = "src/main.rs"
-
-# carry libraries that the doc gate already covers, while this crate is nothing
-# but its binary. `doc = false` would put its whole documentation — the
-# `GeneratedDoc` contract every future generator is written against — outside
+# Documented, unlike `atune_bench`'s bins: that crate carries a library that the
+# doc gate already covers, while this crate is nothing but its binary.
+# `doc = false` would put its whole documentation — the `GeneratedDoc` contract
+# every future generator is written against — outside
 # `cargo doc --workspace -D warnings`, and a broken link in it would never be
 doc = true
 

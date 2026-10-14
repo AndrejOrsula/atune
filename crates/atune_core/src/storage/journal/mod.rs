@@ -1,4 +1,4 @@
-//! The journal [`Storage`] backend — one file, no server. See [`JournalStorage`].
+//! The journal [`Storage`] backend — immutable extents, no server. See [`JournalStorage`].
 //!
 //! # Operating a shared-filesystem journal (the HPC path)
 //!
@@ -43,16 +43,16 @@
 //! ## The durability knob
 //!
 //! [`Durability`] chooses whether publication also requests a containing-
-//! directory sync. Both modes sync the complete staged image before rename;
+//! directory sync. Both modes sync the new extent and bounded head before rename;
 //! no mode can turn an arbitrary filesystem or NFS mount into power-loss
 //! evidence.
 //!
-//! - [`Durability::Record`] (the default) syncs every staged image and requests
+//! - [`Durability::Record`] (the default) syncs every extent and head and requests
 //!   a sync of the journal's containing directory after the atomic rename.
 //!   This is the strongest local request, but the call does not prove that a
 //!   particular filesystem or NFS export preserves the name across power loss.
-//! - [`Durability::Os`] also syncs every staged image: the complete-image
-//!   protocol needs that to prevent a torn prefix. It leaves the containing
+//! - [`Durability::Os`] also syncs every extent and head. A new data file's
+//!   directory entries are synced before its first head. It leaves the containing
 //!   directory's post-rename durability to filesystem policy. Snapshots have
 //!   their own synced, best-effort cache publication in either mode.
 //!
@@ -94,9 +94,9 @@
 //! automatically reclaimed, because it has no renewable epoch that can prove
 //! abandonment without trusting a cross-process wall clock. Remove such a
 //! legacy lock only through coordinated manual cleanup or a version-consistent
-//! migration. For a new lease, a killed worker leaves at most a torn final
-//! record (discarded on the next read and omitted from the next complete-image
-//! publish) and a reclaimable lease directory. The remaining workers keep
+//! migration. For a new lease, a killed worker may leave an unpublished torn
+//! extent (ignored because no published head reaches it) and a reclaimable
+//! lease directory. A torn committed extent is corruption. The remaining workers keep
 //! going once the local observation grace and lock wait permit reclaim; a fresh
 //! worker resumes by replay. The only other operator action, if the study is
 //! otherwise idle, is to let one worker run
@@ -128,7 +128,7 @@
 //! remote backend over a shared-fs journal there.
 //!
 //! The lease fence is generation-bound: every lease pre-creates a nonce-specific
-//! append ticket, and a mutation publishes a complete JSONL image by atomically
+//! append ticket, and a mutation publishes a bounded head by atomically
 //! renaming that ticket over the journal. A stale writer paused after its final
 //! identity/epoch check cannot recreate its removed ticket, so its attempted
 //! publication fails after takeover instead of poisoning replay.
@@ -138,6 +138,7 @@
 
 mod admission;
 mod durable_dir;
+mod extent;
 mod lock;
 mod log;
 mod record;
@@ -241,7 +242,7 @@ pub struct JournalOptions {
     requeue_on_failover: bool,
     /// Maximum encoded bytes in one JSONL header or operation line.
     max_record_bytes: usize,
-    /// Maximum encoded bytes in the complete canonical journal image.
+    /// Maximum encoded bytes in the virtual header-and-operation stream.
     max_journal_bytes: usize,
     /// Maximum encoded bytes in the snapshot side file.
     max_snapshot_bytes: usize,
@@ -399,7 +400,7 @@ impl JournalOptions {
         self.max_record_entries(entries)
     }
 
-    /// Caps the complete canonical JSONL image after one publication.
+    /// Caps the virtual header-and-operation stream after one publication.
     #[must_use]
     pub const fn max_journal_bytes(mut self, bytes: usize) -> Self {
         self.max_journal_bytes = bytes;
@@ -478,64 +479,53 @@ struct Inner {
     snapshot_ops: u64,
 }
 
-/// A study in one append-only file: `grep`-able, resumable, and shared between
-/// processes with no server.
+/// A resumable study shared between processes without a server.
 ///
-/// This is the flagship backend ([the four
-/// backends](https://andrejorsula.github.io/atune/latest/concepts/storage/)). A journal is
-/// **JSON Lines**: a versioned header record, then exactly one record per
-/// mutation. Each mutation stages the existing complete prefix plus one new
-/// record and atomically replaces the path, preserving the observable
-/// append-only format while giving the lease a real fencing point. That design
-/// buys all of:
+/// Journal v6 stores a versioned header and bounded head at `<path>`. Operations
+/// retain their JSON Lines encoding in immutable, checksummed extents under
+/// `<path>.d/`. Each extent names its predecessor; the head names the committed
+/// tip and records total operation count and logical bytes. Readers apply only
+/// extents reachable from that head, walking backward to their previously
+/// applied tip and then replaying forward.
 ///
-/// - **resume is replay.** Opening a journal folds its records into the same
-///   in-memory shape [`MemStorage`](crate::storage::MemStorage) keeps, so a
-///   resumed study is not *similar* to the one that was interrupted, it is the
-///   same one. Nothing has to be flushed on shutdown, because nothing is ever
-///   held back.
-/// - **multi-process with no coordinator.** A SLURM array of workers against
-///   one journal on a shared filesystem is the whole distribution story: zero
-///   servers, zero ports, zero database. Appends are serialised by an advisory
-///   lock built from the one primitive NFS actually guarantees (see
-///   [`JournalOptions::lock_grace_millis`] and the module source); readers
-///   never take it.
-/// - **a study you can read with `grep`.** Every record is one line of JSON
-///   tagged with its op: `grep '"kind":"set-values"' study.jsonl` is the whole
-///   result set, on a cluster login node, with no `atune` binary in sight.
-/// - **crash tolerance by construction.** A worker killed while staging leaves
-///   only an unreferenced ticket; a worker killed after publication leaves a
-///   complete image. A torn old tail is excluded from the next image, because
-///   a record that was never complete is a record that never happened.
+/// Each writer instance owns one exclusively created append-only data file,
+/// protected by the handle's in-process mutex. A mutation writes one extent
+/// plus a bounded head, independent of history length. Failed or uncertain
+/// appends seal that file; later writes use a new file and never repair bytes.
+/// The renewable lease serializes writers, and its generation-bound ticket
+/// rename fences publication after takeover.
+///
+/// Writable v1-v5 journals migrate once under the lease. Stop all older
+/// handles before upgrading writers. Read-only legacy opens keep the original
+/// format. Snapshots and cursors retain virtual record-stream offsets and
+/// sequence semantics. Compaction and garbage collection are not implemented.
 ///
 /// # Files
 ///
 /// | Path | What |
 /// |---|---|
-/// | `<path>` | the log — the only authoritative file |
-/// | `<path>.lock` | the renewable append-lease directory |
-/// | `<path>.lock.append-<generation>` | an ephemeral generation-bound publish ticket |
-/// | `<path>.snapshot` | an optimization: the replayed state as of op *n* |
+/// | `<path>` | authoritative header and bounded head |
+/// | `<path>.d/` | immutable extents in per-writer append-only files |
+/// | `<path>.lock` | renewable append-lease directory |
+/// | `<path>.lock.append-<generation>` | ephemeral generation-bound head ticket |
+/// | `<path>.snapshot` | optional replayed-state cache |
 ///
-/// Deleting a study means deleting all three. A snapshot left next to a
-/// *recreated* journal is normally recognised as unrelated (it carries the
-/// journal's header line) and ignored, but there is no reason to rely on that.
+/// Deleting a study requires deleting its head, data directory, and sidecars
+/// after all handles have stopped. Unreferenced extents are ignored, including
+/// torn tails beyond the published tip. Missing, short, or corrupt committed
+/// extents are hard errors.
 ///
 /// # Durability
 ///
-/// Exactly one complete image is published per mutating call, with the append
-/// lock held. If the current image is `B` bytes, one mutation copies `O(B)`
-/// bytes before adding its record. Over `N` mutations, cumulative copied
-/// volume is `Σ O(B_i)`, potentially `O(N²)` as the image grows. The
-/// `journal_bytes_staged` and `journal_canonical_size` metrics expose this
-/// work shape; they are not throughput measurements. Both durability settings
-/// sync the staged image before publication. [`Durability::Record`] additionally
-/// requests a containing-directory sync after the rename; [`Durability::Os`]
-/// leaves that metadata durability to the operating system. The publication is
-/// an atomic same-directory `rename`, so readers see either the previous
-/// complete image or the new one. Snapshots are likewise synced before they
-/// are published, and are either wholly there or wholly absent. These local
-/// sync calls are not evidence of power-loss behavior on a particular mount.
+/// Both settings sync extent data and the staged head before publication. A
+/// new file's first referencing head also waits for data-directory and parent-
+/// directory syncs. [`Durability::Record`] requests another parent-directory
+/// sync after the rename; [`Durability::Os`] leaves that publication metadata
+/// durability to the operating system. Readers see either complete head.
+/// Snapshots retain atomic synced publication. These requests do not establish
+/// a power-loss guarantee on an arbitrary filesystem or NFS mount.
+/// `journal_bytes_staged` counts extent plus head bytes, while
+/// `journal_canonical_size` measures the bounded canonical file.
 ///
 /// # Concurrency
 ///
@@ -602,10 +592,11 @@ impl JournalStorage {
     /// # Errors
     ///
     /// [`Error::Storage`] if the file cannot be created or read, if it is not
-    /// a journal, if its format version is newer than this build understands,
-    /// or if it is corrupt in a way replay cannot explain (a gap in the record
+    /// a journal, or if it is corrupt in a way replay cannot explain (a gap in the record
     /// sequence, an identity that does not match the one replay derives). A
-    /// *torn final record* is none of those: it is discarded. [`Error::ResourceLimit`]
+    /// torn legacy final record or unpublished v6 extent is ignored. A torn
+    /// committed extent is corruption. [`Error::Incompatible`] is returned for
+    /// a newer journal format. [`Error::ResourceLimit`]
     /// is returned when the finite byte, operation, snapshot, or record-entry
     /// limits are exceeded.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -621,8 +612,9 @@ impl JournalStorage {
         options.validate()?;
         let path = path.as_ref().to_path_buf();
         let backing_paths = journal_backing_paths(&path)?;
-        let lock_path = sibling(&path, ".lock");
-        let snapshot_path = sibling(&path, ".snapshot");
+        let resolved = resolve_journal_symlink(&path)?;
+        let lock_path = sibling(&resolved, ".lock");
+        let snapshot_path = sibling(&resolved, ".snapshot");
         let now = options.clock.now_millis();
 
         // Creating the file and writing its header is two steps, so it happens
@@ -635,7 +627,7 @@ impl JournalStorage {
             options.lock_grace_millis,
             options.lock_timeout_millis,
         )?;
-        let inner = Self::replay(&path, &snapshot_path, &options, now, &lock)?;
+        let inner = Self::replay(&resolved, &snapshot_path, &options, now, &lock)?;
         drop(lock);
 
         let failover_policy = FailoverPolicy::new(options.grace_millis(), options.worker)
@@ -671,8 +663,8 @@ impl JournalStorage {
     /// # Errors
     ///
     /// [`Error::Storage`] if the file does not exist or cannot be read, if it is
-    /// not a journal, or if its format version is newer than this build
-    /// understands. [`Error::ResourceLimit`] is returned when the finite byte,
+    /// not a journal. [`Error::Incompatible`] is returned for a newer journal
+    /// format. [`Error::ResourceLimit`] is returned when the finite byte,
     /// operation, snapshot, or record-entry limits are exceeded. A missing file
     /// is reported rather than created — the caller distinguishes "no study
     /// yet" by checking existence first if it wants a friendlier message.
@@ -689,18 +681,20 @@ impl JournalStorage {
     /// # Errors
     ///
     /// Returns [`Error::Storage`] when the path or its journal image cannot be
-    /// opened, read, or validated under the supplied options, or
+    /// opened, read, or validated under the supplied options,
+    /// [`Error::Incompatible`] for a newer journal format, or
     /// [`Error::ResourceLimit`] when a finite option cap is exceeded.
     pub fn open_read_only_with(path: impl AsRef<Path>, options: JournalOptions) -> Result<Self> {
         options.validate()?;
         let path = path.as_ref().to_path_buf();
         let backing_paths = journal_backing_paths(&path)?;
-        let lock_path = sibling(&path, ".lock");
-        let snapshot_path = sibling(&path, ".snapshot");
+        let resolved = resolve_journal_symlink(&path)?;
+        let lock_path = sibling(&resolved, ".lock");
+        let snapshot_path = sibling(&resolved, ".snapshot");
         // No lock is acquired: reads never take it (see the `Concurrency`
         // section), and the whole point of this constructor is to work without
         // write access to the directory.
-        let inner = Self::replay_read_only(&path, &snapshot_path, &options)?;
+        let inner = Self::replay_read_only(&resolved, &snapshot_path, &options)?;
 
         let failover_policy = FailoverPolicy::new(options.grace_millis(), options.worker)
             .with_requeue(options.requeue_on_failover);
@@ -831,13 +825,13 @@ impl JournalStorage {
         &self.path
     }
 
-    /// The append lock's path.
+    /// The append lock's path, beside the resolved target for a journal symlink.
     #[must_use]
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
     }
 
-    /// The snapshot side-file's path.
+    /// The snapshot side-file's path, beside the resolved target for a journal symlink.
     #[must_use]
     pub fn snapshot_path(&self) -> &Path {
         &self.snapshot_path
@@ -986,6 +980,9 @@ impl JournalStorage {
         // when the mutation actually happened rather than when the wait began.
         let now = self.options.clock.now_millis();
         let outcome = self.mutate_locked(&mut guard, &lock, plan, now);
+        if matches!(outcome, Err(Error::LeaseLost)) {
+            guard.log.seal_data();
+        }
         drop(lock);
         outcome
     }
@@ -1020,7 +1017,7 @@ impl JournalStorage {
             at_millis: now,
             op,
         };
-        // The append stages a complete prefix (excluding any torn tail), then
+        // The append syncs one immutable extent and a bounded head, then
         // checks the lease and atomically renames the generation-bound ticket.
         // A successor that takes over in the remaining instruction-sized gap
         // has already removed the ticket, so the stale publish cannot happen.
@@ -1081,6 +1078,22 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A symlink names the complete journal at its target, including its data and
+/// lease. Publishing over the alias would sever the link and split that state.
+fn resolve_journal_symlink(path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => path.canonicalize().map_err(|error| {
+            Error::Storage(format!("resolving journal {}: {error}", path.display()))
+        }),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(Error::Storage(format!(
+            "reading journal path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
 /// Protect both the opening spelling and the resolved source's fixed sidecars.
 fn journal_backing_paths(path: &Path) -> Result<Vec<PathBuf>> {
     let absolute = std::path::absolute(path)
@@ -1093,6 +1106,7 @@ fn journal_backing_paths(path: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut paths = Vec::new();
     for root in roots {
+        paths.push(sibling(&root, ".d"));
         paths.push(sibling(&root, ".lock"));
         paths.push(sibling(&root, ".snapshot"));
         paths.push(root);
@@ -1155,78 +1169,85 @@ fn create_private_import_directory(path: &Path) -> std::io::Result<()> {
 /// directory only when no unfamiliar sidecars remain.
 fn cleanup_import_shadow(directory: &Path, path: &Path) {
     let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(sibling(path, ".d"));
     let _ = std::fs::remove_file(sibling(path, ".snapshot"));
     let _ = std::fs::remove_dir(sibling(path, ".lock"));
     let _ = std::fs::remove_dir(directory);
 }
 
 /// Applies one import in a shadow journal while the source generation lease is
-/// held, then publishes the shadow's complete image exactly once.
+/// held, then copies its suffix into one extent and publishes the new head once.
 impl AtomicImportStorage for JournalStorage {
     fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
         self.ensure_writable()?;
         let mut guard = self.lock_inner()?;
-        let lock = FileLock::acquire(
-            &self.lock_path,
-            self.options.worker,
-            &self.options.clock,
-            self.options.lock_grace_millis,
-            self.options.lock_timeout_millis,
-        )?;
-        lock.assert_current()?;
-        Self::catch_up(&mut guard)?;
-        lock.assert_current()?;
+        let outcome = (|| {
+            let lock = FileLock::acquire(
+                &self.lock_path,
+                self.options.worker,
+                &self.options.clock,
+                self.options.lock_grace_millis,
+                self.options.lock_timeout_millis,
+            )?;
+            lock.assert_current()?;
+            Self::catch_up(&mut guard)?;
+            lock.assert_current()?;
 
-        let (shadow_dir, shadow_path, mut shadow_file) = create_import_shadow(&self.path)?;
-        let staged = guard
-            .log
-            .copy_committed_prefix_to(&mut shadow_file)
-            .map(|_| ());
-        drop(shadow_file);
-        if let Err(error) = staged {
-            cleanup_import_shadow(&shadow_dir, &shadow_path);
-            return Err(error);
-        }
-
-        let shadow_options = self.options.clone().snapshot_every(None);
-        let shadow = match JournalStorage::with_options(&shadow_path, shadow_options) {
-            Ok(shadow) => shadow,
-            Err(error) => {
-                cleanup_import_shadow(&shadow_dir, &shadow_path);
-                return Err(error);
-            }
-        };
-        let result = match apply_import_batch(&shadow, batch) {
-            Ok(result) => result,
-            Err(error) => {
-                drop(shadow);
-                cleanup_import_shadow(&shadow_dir, &shadow_path);
-                return Err(error);
-            }
-        };
-        let Ok(shadow_inner) = shadow.inner.into_inner() else {
-            cleanup_import_shadow(&shadow_dir, &shadow_path);
-            return Err(Error::Storage(
-                "journal import shadow mutex is poisoned".into(),
-            ));
-        };
-        let Inner {
-            log: shadow_log,
-            state: shadow_state,
-            snapshot_ops: _,
-        } = shadow_inner;
-
-        let publication = lock.assert_current().and_then(|()| {
-            guard
+            let (shadow_dir, shadow_path, mut shadow_file) = create_import_shadow(&self.path)?;
+            let staged = guard
                 .log
-                .publish_image_from(&shadow_log, &lock, self.options.durability)
-        });
-        drop(shadow_log);
-        cleanup_import_shadow(&shadow_dir, &shadow_path);
-        publication?;
+                .copy_committed_prefix_to(&mut shadow_file)
+                .map(|_| ());
+            drop(shadow_file);
+            if let Err(error) = staged {
+                cleanup_import_shadow(&shadow_dir, &shadow_path);
+                return Err(error);
+            }
 
-        guard.state = shadow_state;
-        Ok(result)
+            let shadow_options = self.options.clone().snapshot_every(None);
+            let shadow = match JournalStorage::with_options(&shadow_path, shadow_options) {
+                Ok(shadow) => shadow,
+                Err(error) => {
+                    cleanup_import_shadow(&shadow_dir, &shadow_path);
+                    return Err(error);
+                }
+            };
+            let result = match apply_import_batch(&shadow, batch) {
+                Ok(result) => result,
+                Err(error) => {
+                    drop(shadow);
+                    cleanup_import_shadow(&shadow_dir, &shadow_path);
+                    return Err(error);
+                }
+            };
+            let Ok(shadow_inner) = shadow.inner.into_inner() else {
+                cleanup_import_shadow(&shadow_dir, &shadow_path);
+                return Err(Error::Storage(
+                    "journal import shadow mutex is poisoned".into(),
+                ));
+            };
+            let Inner {
+                log: shadow_log,
+                state: shadow_state,
+                snapshot_ops: _,
+            } = shadow_inner;
+
+            let publication = lock.assert_current().and_then(|()| {
+                guard
+                    .log
+                    .publish_image_from(&shadow_log, &lock, self.options.durability)
+            });
+            drop(shadow_log);
+            cleanup_import_shadow(&shadow_dir, &shadow_path);
+            publication?;
+
+            guard.state = shadow_state;
+            Ok(result)
+        })();
+        if matches!(outcome, Err(Error::LeaseLost)) {
+            guard.log.seal_data();
+        }
+        outcome
     }
 }
 
@@ -1515,3 +1536,7 @@ impl TrialLifecycleStorage for JournalStorage {
         self.mutate(|state, _now| Ok((Some(state.plan_lifecycle_finalized_state(request)?), ())))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/journal.rs"]
+pub(crate) mod test_support;

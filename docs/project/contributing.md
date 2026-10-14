@@ -105,6 +105,18 @@ The Rust workflow runs this gate on its self-hosted release runner, in an owned
 venv; the benchmark lock remains at its measured Optuna 4.9.0 baseline.
 Refresh-check Python locks with `UV_PYTHON=python3.10 python3 .github/release/check_python_locks.py`.
 
+The installed-wheel adoption gate uses `python-adoption-requirements.txt` for
+Optuna 5.0.0, Plotly, the default importance evaluator and pytest;
+`python-callback-requirements.txt` pins Lightning, Stable-Baselines3, Gymnasium
+and CPU torch for Linux x86_64 / CPython 3.10 (glibc 2.28 or newer). Both locks
+live under `.github/release/`, include transitive hashes, and are refresh-checked
+by the same tool. Install with `--require-hashes --only-binary=:all:` and
+`--extra-index-url https://download.pytorch.org/whl/cpu`, then run
+`python -m pytest crates/atune_py/tests/test_optuna_adapter.py -q` and the
+[three callback examples](../howto/training-callbacks.md). Missing or wrong
+Optuna fails this gate; the optional dependency test uses an actual clean
+environment rather than skipping. Gate 11 needs these inputs for every example.
+
 ### Numerical validation
 
 For numerical work, pin each non-trivial algorithm with a multi-step exact

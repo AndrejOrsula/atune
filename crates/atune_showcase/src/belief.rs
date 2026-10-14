@@ -10,7 +10,7 @@
 //!   sampler's own. The page maps its posterior mean, standard deviation, or
 //!   expected improvement.
 //! - [`tpe_good`] is the set of trials TPE's density `l(x)` is fitted to: the
-//!   `⌈0.25·√n⌉` lowest values, by TPE's own split rule.
+//!   `min(⌈0.1·n⌉, 25)` lowest values, by TPE's own (linear) split rule.
 //! - [`ellipse`] traces CMA-ES's search distribution from the sampler's own
 //!   mean, step size and covariance
 //!   ([`Controller::cmaes_distribution`]).
@@ -24,16 +24,20 @@ use crate::controller::{Controller, SamplerChoice, SchedulerChoice, SearchDistri
 pub const MIN_POINTS: usize = 3;
 
 /// GP-EI's warmup: below this many completed trials it draws space-filling
-/// points instead of consulting its model (`GpEi::warmup` for two parameters).
-pub const GP_WARMUP: usize = 5;
+/// points instead of consulting its model (the earlier search's floor for two
+/// parameters, which the page builds GP-EI with).
+pub const GP_WARMUP: usize = atune::gp::MIN_WARMUP;
 
 /// TPE's uniform startup trials before its model takes over
 /// (`Tpe::new`'s default).
 pub const TPE_STARTUP: usize = 10;
 
-/// TPE's split quantile factor `γ` in `n_good = ⌈γ·√n⌉` (`Tpe::new`'s
-/// default).
-pub const TPE_GAMMA: f64 = 0.25;
+/// TPE's linear split: `n_good = min(⌈n / TPE_SPLIT_DIVISOR⌉, TPE_SPLIT_CAP)`
+/// (`Tpe::new`'s default, Optuna's `default_gamma`).
+pub const TPE_SPLIT_DIVISOR: usize = 10;
+
+/// The cap on TPE's linear split.
+pub const TPE_SPLIT_CAP: usize = 25;
 
 /// What the model map shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -204,17 +208,11 @@ fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
 /// startup.
 ///
 /// TPE ranks the completed and pruned trials by value (ties in trial order)
-/// and fits `l(x)` to the best `⌈γ·√n⌉`, at least one and at most `n − 1`.
+/// and fits `l(x)` to the best `min(⌈0.1·n⌉, 25)`, at most `n − 1`.
 /// Without a scheduler every trial completes and none is pending, so this is
 /// exactly TPE's split; a scheduler adds partial and pending trials to it, so
 /// the page shows the set only for unscheduled runs.
 #[must_use]
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "trial counts stay far below 2^52, exact in f64; the split is clamped into [1, n - 1] first"
-)]
 pub fn tpe_good(controller: &Controller) -> Option<Vec<u64>> {
     let config = controller.config();
     if config.sampler != SamplerChoice::Tpe || config.scheduler != SchedulerChoice::None {
@@ -233,9 +231,7 @@ pub fn tpe_good(controller: &Controller) -> Option<Vec<u64>> {
         return None;
     }
     observed.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let good = (TPE_GAMMA * (n as f64).sqrt())
-        .ceil()
-        .clamp(1.0, (n - 1) as f64) as usize;
+    let good = n.div_ceil(TPE_SPLIT_DIVISOR).min(TPE_SPLIT_CAP).min(n - 1);
     Some(observed[..good].iter().map(|(number, _)| *number).collect())
 }
 
@@ -354,9 +350,19 @@ mod tests {
             tpe_good(&run(SamplerChoice::Tpe, SchedulerChoice::Median, 20)),
             None
         );
-        // ⌈0.25·√n⌉: 1 up to 16 trials, 2 from 17 to 64.
-        for (trials, expected) in [(10, 1), (16, 1), (17, 2), (64, 2)] {
-            let controller = run(SamplerChoice::Tpe, SchedulerChoice::None, trials);
+        // min(⌈0.1·n⌉, 25): 1 at 10 trials, 2 from 11 to 20, 3 at 21, and
+        // 25 from 241 on.
+        // The cap needs more than the page's default budget of trials.
+        for (trials, expected) in [(10, 1), (11, 2), (20, 2), (21, 3), (64, 7), (250, 25)] {
+            let config = RunConfig::demo(
+                Problem::Rastrigin,
+                SamplerChoice::Tpe,
+                SchedulerChoice::None,
+            )
+            .with_budget(u64::try_from(trials).unwrap());
+            let mut controller = Controller::new(config).unwrap();
+            controller.start();
+            while controller.records().len() < trials && controller.tick() {}
             let good = tpe_good(&controller).unwrap();
             assert_eq!(good.len(), expected, "{trials} trials");
             let mut values: Vec<f64> = controller.records().iter().map(|r| r.value).collect();

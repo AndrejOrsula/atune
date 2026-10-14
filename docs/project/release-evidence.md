@@ -11,7 +11,6 @@ Local green output does not prove these surfaces:
 | Surface | Prerequisite | Required evidence |
 |---|---|---|
 | Real NFS | Linux; readable `/proc/self/mountinfo`; an absolute, canonicalizable, writable `ATUNE_NFS_DIR` whose filesystem type is exactly `nfs` or `nfs4` | Mount identity, commit, six-worker × 25-trial ignored-test log, explicit exit code |
-| Real Oniro | Unix; executable `ONIRO_CLI`; clean Oniro and gymnasium_rs trees at explicitly expected commits | Binary SHA-256, sibling commits/status, supported schema-1/schema-2 four-test log, explicit exit code, retained roots |
 | Self-hosted platform matrix | Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64 native self-hosted runners | Full gate logs, five native wheel installs, and production `manylinux_2_17` proof |
 | Hosted CI/Pages | Maintainer-enabled protected runs; final repository/site identity; Pages source set to GitHub Actions; `github-pages` environment allows the authorized default branch or release tag | Run IDs, immutable complete-version artifact, deployment commit, and public URL checks |
 | Fresh advisories | An online isolated advisory index | Exact cargo-deny version, index revision, lockfile, and full standard-fetch report; protected rerun remains a release gate |
@@ -24,16 +23,14 @@ Linux-only checks, and cross-compilation does not prove native imports. Fork
 pull requests never execute on the self-hosted runners. Canonical Pages
 deployment needs a runner and workflow in the canonical repository.
 
-The NFS and Oniro rows come from the Rust workflow's `live` job, dispatched
-manually onto a runner with the prerequisites (a scheduled run would fail for
-the wrong reason), or locally with `ATUNE_NFS_DIR=/path/to/nfs/scratch cargo test --locked -p atune_core --test
-journal_nfs -- --ignored --nocapture` and `ONIRO_CLI=/path/to/oniro cargo
-test --locked -p atune_oniro --test oniro_spike -- --ignored --nocapture`.
-The `live` job refuses to start without a Linux `nfs`/`nfs4` mount and clean
-Oniro and gymnasium_rs trees at the dispatched commits, and keeps manifests,
-exit codes, logs, and run roots for ninety days. A failure is a regression or
-a changed external contract; read the logs to tell which. Local substitutes
-do not close these evidence rows.
+The NFS row comes from the Rust workflow's `live` job, dispatched manually onto
+a runner with the prerequisites (a scheduled run would fail for the wrong
+reason), or locally with `ATUNE_NFS_DIR=/path/to/nfs/scratch cargo test
+--locked -p atune_core --test journal_nfs -- --ignored --nocapture`. The `live`
+job refuses to start without a Linux `nfs`/`nfs4` mount, and keeps manifests,
+exit codes, logs, and run roots for ninety days. A failure is a regression or a
+changed external contract; read the logs to tell which. Local substitutes do
+not close this evidence row.
 
 ## Python ownership safety runtimes
 

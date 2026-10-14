@@ -42,6 +42,34 @@ assert s.trials[0].constraints == [-1.0, 2.5, 0.0]
     });
 }
 
+#[test]
+fn categorical_labels_preserve_custom_rust_labels_and_selected_index() {
+    use atune_facade::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
+    crate::init_python();
+    let mut trial = fabricated_trial();
+    trial.params = atune_facade::space::Assignment::new();
+    trial.distributions.clear();
+    trial.params.insert("flag", ParamValue::Cat(1));
+    trial.distributions.insert(
+        "flag".into(),
+        Distribution::cat(
+            CatChoices::from_typed([
+                ("disabled", CatChoiceValue::Bool(false)),
+                ("off", CatChoiceValue::Bool(false)),
+            ])
+            .unwrap(),
+        ),
+    );
+    Python::attach(|py| {
+        let frozen = Py::new(py, crate::frozen::FrozenTrial::new(trial)).unwrap();
+        let labels = frozen.bind(py).getattr("categorical_labels").unwrap();
+        let flag: (Vec<String>, String) = labels.get_item("flag").unwrap().extract().unwrap();
+        assert_eq!(flag, (vec!["disabled".into(), "off".into()], "off".into()));
+        let params = frozen.bind(py).getattr("params").unwrap();
+        assert!(!params.get_item("flag").unwrap().extract::<bool>().unwrap());
+    });
+}
+
 /// Rebuilding an optimization handle must not erase absent-baseline poisoning
 /// while the Python wrapper retains the same sampler object.
 #[test]
@@ -452,11 +480,66 @@ n_front = len(study.best_trials)
     });
 }
 
-/// The opt-in sampler and importance keywords of plan tracks 5 and 6: each
-/// keyword left at its default reproduces the default trajectory, each opt-in
-/// drives a study, and the QMC seed/scramble pairing raises when misused.
+/// `linear_split`, `optuna_bandwidth` and `sharpening` reach the core builder:
+/// each, turned on from the earlier default (all six promoted keywords False),
+/// drives a full study and changes the seeded trajectory, so a silently
+/// ignored keyword fails; the six spelled True are the default, and
+/// `sharpening=False` moves the default's trajectory.
 #[test]
-fn track_5_and_6_opt_in_keywords_bind_and_default_off() {
+fn tpe_linear_split_and_bandwidth_keywords_change_the_trajectory() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"tpe_linear_split",
+            cr#"
+import atune
+
+def params(sampler):
+    study = atune.create_study(direction="minimize", sampler=sampler, seed=3)
+    study.optimize(lambda t: (t.suggest_float("x", -5.0, 5.0) - 1.0) ** 2, n_trials=14)
+    return [tuple(sorted(t.params.items())) for t in study.trials]
+
+promoted = ("multivariate", "discrete_kernels", "log_scoring", "linear_split",
+            "optuna_bandwidth", "sharpening")
+earlier = {name: False for name in promoted}
+legacy = params(atune.samplers.Tpe(**earlier))
+linear = params(atune.samplers.Tpe(**{**earlier, "linear_split": True}))
+moves = len(linear) == 14 and linear != legacy
+bandwidth = params(atune.samplers.Tpe(**{**earlier, "optuna_bandwidth": True}))
+moves = moves and len(bandwidth) == 14 and bandwidth != legacy
+default = params(atune.samplers.Tpe())
+same = params(atune.samplers.Tpe(**{name: True for name in promoted})) == default
+moves = moves and same and default != legacy
+# Sharpening needs the multivariate kernel and 30 observations to act.
+def joint(sampler):
+    study = atune.create_study(direction="minimize", sampler=sampler, seed=3)
+    study.optimize(lambda t: t.suggest_float("x", -5.0, 5.0) ** 2 + t.suggest_float("y", -5.0, 5.0) ** 2, n_trials=40)
+    return [tuple(sorted(t.params.items())) for t in study.trials]
+
+sharp = joint(atune.samplers.Tpe())
+plain = joint(atune.samplers.Tpe(sharpening=False))
+moves = moves and len(sharp) == 40 and sharp != plain
+moves = moves and joint(atune.samplers.Tpe(multivariate=True, sharpening=True)) == sharp
+moves = moves and (joint(atune.samplers.Tpe(**{**earlier, "sharpening": True}))
+                   == joint(atune.samplers.Tpe(**earlier)))
+"#,
+        );
+        let moves: bool = module.getattr("moves").unwrap().extract().unwrap();
+        assert!(moves);
+    });
+}
+
+/// The sampler and importance keywords of plan tracks 5 and 6: each keyword
+/// spelled at its default (True for the promoted ones) reproduces the default
+/// trajectory, each other value drives a study, and the QMC seed/scramble
+/// pairing raises when misused.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one embedded Python test exercises the related opt-in bindings"
+)]
+fn opt_in_keywords_bind_and_keep_their_defaults() {
     crate::init_python();
     Python::attach(|py| {
         let module = run(
@@ -479,31 +562,55 @@ def params(sampler, n=14, seed=3, space=None):
     study.optimize(objective, n_trials=n)
     return [tuple(sorted(t.params.items())) for t in study.trials]
 
-tpe_off = params(atune.samplers.Tpe(multivariate=False, discrete_kernels=False,
-                                    log_scoring=False, hssp=False)) == params(atune.samplers.Tpe())
-qmc_off = params(atune.samplers.Qmc(qmc_type="sobol", scramble=False)) == params(atune.samplers.Qmc())
+tpe_off = params(atune.samplers.Tpe(multivariate=True, discrete_kernels=True,
+                                    log_scoring=True, hssp=False, linear_split=True,
+                                    optuna_bandwidth=True, sharpening=True)) == params(atune.samplers.Tpe())
+qmc_off = (params(atune.samplers.Qmc(qmc_type="sobol", scramble=False, schema_order=True), space=declared)
+           == params(atune.samplers.Qmc(), space=declared))
 cma_off = params(atune.samplers.CmaEs(use_separable_cma=False, with_margin=False,
-                                      active=False), space=declared) == params(atune.samplers.CmaEs(), space=declared)
+                                      active=False, optuna_init=True), space=declared) == params(atune.samplers.CmaEs(), space=declared)
 gp_off = params(atune.samplers.GpEi(ard=False, mixed_space=False, constraints=False,
-                                    pending_points=False, multi_objective=False),
+                                    pending_points=False, multi_objective=False,
+                                    optuna_search=True),
                n=8, space=declared) == params(atune.samplers.GpEi(), n=8, space=declared)
-# A declared space switches both samplers from independent to relative draws.
+# The promoted keywords set False restore the earlier defaults, which differ.
+legacy_moves = [
+    params(atune.samplers.Tpe(multivariate=False, discrete_kernels=False, log_scoring=False,
+                              linear_split=False, optuna_bandwidth=False, sharpening=False))
+    != params(atune.samplers.Tpe()),
+    params(atune.samplers.CmaEs(optuna_init=False), space=declared)
+    != params(atune.samplers.CmaEs(), space=declared),
+    params(atune.samplers.GpEi(optuna_search=False), space=declared)
+    != params(atune.samplers.GpEi(), space=declared),
+]
+# A declared space switches both samplers from independent to relative draws;
+# GP-EI's default search draws its first ten trials independently either way.
 cma_relative = params(atune.samplers.CmaEs(), space=declared) != params(atune.samplers.CmaEs())
-gp_relative = params(atune.samplers.GpEi(), n=8, space=declared) != params(atune.samplers.GpEi(), n=8)
+gp_relative = params(atune.samplers.GpEi(), space=declared) != params(atune.samplers.GpEi())
 
 opt_in = [
     len(params(atune.samplers.Tpe(multivariate=True, discrete_kernels=True, log_scoring=True))),
     len(params(atune.samplers.Qmc(qmc_type="halton"))),
     len(params(atune.samplers.Qmc(scramble=True, seed=7))),
+    len(params(atune.samplers.Qmc(qmc_type="halton", schema_order=True))),
     len(params(atune.samplers.CmaEs(active=True, with_margin=True), space=declared)),
-    len(params(atune.samplers.CmaEs(use_separable_cma=True), space=declared)),
+    len(params(atune.samplers.CmaEs(use_separable_cma=True, optuna_init=True), space=declared)),
     len(params(atune.samplers.GpEi(ard=True, mixed_space=True, pending_points=True),
                space=declared)),
+    len(params(atune.samplers.GpEi(ard=True, optuna_search=True), space=declared)),
+    len(params(atune.samplers.Qmc(schema_order=False), space=declared)),
+    len(params(atune.samplers.CmaEs(optuna_init=False), space=declared)),
+    len(params(atune.samplers.GpEi(optuna_search=False), space=declared)),
 ]
 scrambled_repeat = params(atune.samplers.Qmc(scramble=True, seed=7)) == params(atune.samplers.Qmc(scramble=True, seed=7))
 # Each QMC setting changes the points, so a silently ignored keyword fails.
 scramble_moves = params(atune.samplers.Qmc(scramble=True, seed=7)) != params(atune.samplers.Qmc())
 halton_moves = params(atune.samplers.Qmc(qmc_type="halton")) != params(atune.samplers.Qmc())
+schema_order_moves = (params(atune.samplers.Qmc(qmc_type="halton", schema_order=False))
+                      != params(atune.samplers.Qmc(qmc_type="halton")))
+# Declared out of name order ("x" before "k"), Sobol's dimensions swap too.
+sobol_order_moves = (params(atune.samplers.Qmc(schema_order=False), space=declared)
+                     != params(atune.samplers.Qmc(), space=declared))
 
 errors = []
 for make in (lambda: atune.samplers.Qmc(scramble=True),
@@ -545,12 +652,16 @@ n_hssp = len(hssp.trials)
             "scrambled_repeat",
             "scramble_moves",
             "halton_moves",
+            "schema_order_moves",
+            "sobol_order_moves",
         ] {
             let ok: bool = module.getattr(name).unwrap().extract().unwrap();
             assert!(ok, "{name}");
         }
+        let legacy_moves: Vec<bool> = module.getattr("legacy_moves").unwrap().extract().unwrap();
+        assert_eq!(legacy_moves, [true; 3]);
         let opt_in: Vec<usize> = module.getattr("opt_in").unwrap().extract().unwrap();
-        assert_eq!(opt_in, [14; 6]);
+        assert_eq!(opt_in, [14; 11]);
         let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
         assert!(
             errors.iter().all(|e| e.as_deref() == Some("AtuneError")),
@@ -604,14 +715,20 @@ def bowl(trial):
     k = trial.suggest_int("k", 0, 8)
     return (x - 0.3) ** 2 + 4.0 * (y - 0.7) ** 2 + (k - 5) ** 2
 
-gp_constraints_move = (params(atune.samplers.GpEi(constraints=True), constrained, 14)
-                       != params(atune.samplers.GpEi(), constrained, 14))
-gp_multi_move = (params(atune.samplers.GpEi(multi_objective=True), two, 14, ("minimize", "minimize"))
-                 != params(atune.samplers.GpEi(), two, 14, ("minimize", "minimize")))
+# On the earlier default search, whose short warmup leaves more modelled trials.
+gp_constraints_move = (params(atune.samplers.GpEi(constraints=True, optuna_search=False), constrained, 14)
+                       != params(atune.samplers.GpEi(optuna_search=False), constrained, 14))
+gp_multi_move = (params(atune.samplers.GpEi(multi_objective=True, optuna_search=False), two, 14,
+                        ("minimize", "minimize"))
+                 != params(atune.samplers.GpEi(optuna_search=False), two, 14, ("minimize", "minimize")))
 cma_default = params(atune.samplers.CmaEs(), bowl, 30)
 cma_active_moves = params(atune.samplers.CmaEs(active=True), bowl, 30) != cma_default
 cma_margin_moves = params(atune.samplers.CmaEs(with_margin=True), bowl, 30) != cma_default
 cma_separable_moves = params(atune.samplers.CmaEs(use_separable_cma=True), bowl, 30) != cma_default
+cma_optuna_init_moves = (params(atune.samplers.CmaEs(use_separable_cma=True), bowl, 30)
+                         != params(atune.samplers.CmaEs(use_separable_cma=True, optuna_init=False), bowl, 30))
+gp_optuna_search_moves = (params(atune.samplers.GpEi(ard=True), bowl, 20)
+                          != params(atune.samplers.GpEi(ard=True, optuna_search=False), bowl, 20))
 "#,
         );
         for name in [
@@ -620,6 +737,8 @@ cma_separable_moves = params(atune.samplers.CmaEs(use_separable_cma=True), bowl,
             "cma_active_moves",
             "cma_margin_moves",
             "cma_separable_moves",
+            "cma_optuna_init_moves",
+            "gp_optuna_search_moves",
         ] {
             let ok: bool = module.getattr(name).unwrap().extract().unwrap();
             assert!(ok, "{name}");
@@ -2690,7 +2809,7 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
         assert_eq!(
             tpe_signature,
             "(*, seed=None, n_startup_trials=10, n_ei_candidates=24, \
-                                   gamma=0.25, prior_weight=1.0, constant_liar=True, constraints=False, multivariate=False, discrete_kernels=False, log_scoring=False, hssp=False)"
+                                   gamma=0.25, prior_weight=1.0, constant_liar=True, constraints=False, multivariate=True, discrete_kernels=True, log_scoring=True, hssp=False, linear_split=True, optuna_bandwidth=True, sharpening=True)"
         );
         assert!(
             optimize_doc_starts,

@@ -211,19 +211,24 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
 
 /// The Tree-structured Parzen Estimator sampler (`atune.samplers.Tpe`).
 ///
-/// The knobs map one-for-one onto the core `Tpe` builder; the defaults match
-/// Optuna's. `seed` raises for the same reason as [`random`]'s: TPE here is
+/// The knobs map one-for-one onto the core `Tpe` builder and share its
+/// defaults. `seed` raises for the same reason as [`random`]'s: TPE here is
 /// seeded per trial number from the study seed, so it is single-worker
 /// deterministic and replayable (the history-dependent-sampler clause) and a
 /// per-sampler seed could only contradict that.
 /// `constraints=True` opts into feasibility-first splits using the canonical
-/// values recorded by `Trial.set_constraint`; default False preserves the
-/// existing seeded trajectory. `multivariate`, `discrete_kernels`,
-/// `log_scoring` and `hssp` are the core builder's opt-in modelling settings
-/// (one joint mixture of product kernels, grid-mass and Aitchison–Aitken
-/// kernels, log-space scoring, and Optuna 5's multi-objective split with
-/// hypervolume subset selection); each defaults to False and leaves the seeded
-/// trajectory unchanged.
+/// values recorded by `Trial.set_constraint`; default False ignores them.
+/// `hssp=True` opts into Optuna 5's multi-objective split with hypervolume
+/// subset selection; default False samples multi-objective studies uniformly.
+/// `multivariate`, `discrete_kernels`, `log_scoring`, `linear_split`,
+/// `optuna_bandwidth` and `sharpening` default to True (one joint mixture of
+/// product kernels, grid-mass and Aitchison–Aitken kernels, log-space scoring,
+/// the `TPESampler` default split `min(ceil(0.1·n), 25)`, which ignores
+/// `gamma`, Optuna's per-estimator numeric bandwidths, and, with
+/// `multivariate`, candidates and scoring from dimension-aware sharpened
+/// kernels). They became defaults together; passing False for all six
+/// reproduces the earlier default's seeded trajectory, and False for one
+/// turns that ingredient back to its earlier behavior.
 #[pyfunction]
 #[pyo3(
     name = "Tpe",
@@ -236,10 +241,13 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
         prior_weight=1.0,
         constant_liar=true,
         constraints=false,
-        multivariate=false,
-        discrete_kernels=false,
-        log_scoring=false,
+        multivariate=true,
+        discrete_kernels=true,
+        log_scoring=true,
         hssp=false,
+        linear_split=true,
+        optuna_bandwidth=true,
+        sharpening=true,
     )
 )]
 #[expect(
@@ -259,6 +267,9 @@ pub(crate) fn tpe(
     discrete_kernels: bool,
     log_scoring: bool,
     hssp: bool,
+    linear_split: bool,
+    optuna_bandwidth: bool,
+    sharpening: bool,
 ) -> PyResult<Sampler> {
     reject_sampler_seed("Tpe", seed)?;
     let sampler = atune_facade::Tpe::new()
@@ -271,7 +282,10 @@ pub(crate) fn tpe(
         .with_multivariate(multivariate)
         .with_discrete_kernels(discrete_kernels)
         .with_log_scoring(log_scoring)
-        .with_hssp(hssp);
+        .with_hssp(hssp)
+        .with_linear_split(linear_split)
+        .with_optuna_bandwidth(optuna_bandwidth)
+        .with_sharpening(sharpening);
     Ok(Sampler {
         declared_space: None,
         directions: None,
@@ -290,10 +304,18 @@ pub(crate) fn tpe(
 /// digital shift for Sobol, digit permutations for Halton) and needs `seed`,
 /// because a sampler does not see the study seed; `seed` without `scramble`
 /// raises rather than being ignored. The keywords are Optuna's `QMCSampler`
-/// spellings.
+/// spellings. `schema_order=True`, the default, maps sequence dimensions in
+/// the declared search-space order, as Optuna and `SciPy` do;
+/// `schema_order=False` restores the earlier default, sorted-name order, and
+/// its seeded points.
 #[pyfunction]
-#[pyo3(name = "Qmc", signature = (*, qmc_type="sobol", scramble=false, seed=None))]
-pub(crate) fn qmc(qmc_type: &str, scramble: bool, seed: Option<u64>) -> PyResult<Sampler> {
+#[pyo3(name = "Qmc", signature = (*, qmc_type="sobol", scramble=false, seed=None, schema_order=true))]
+pub(crate) fn qmc(
+    qmc_type: &str,
+    scramble: bool,
+    seed: Option<u64>,
+    schema_order: bool,
+) -> PyResult<Sampler> {
     let sequence = match qmc_type {
         "sobol" => atune_facade::sampler::QmcSequence::Sobol,
         "halton" => atune_facade::sampler::QmcSequence::Halton,
@@ -303,7 +325,9 @@ pub(crate) fn qmc(qmc_type: &str, scramble: bool, seed: Option<u64>) -> PyResult
             )));
         }
     };
-    let mut sampler = atune_facade::Qmc::new().with_sequence(sequence);
+    let mut sampler = atune_facade::Qmc::new()
+        .with_sequence(sequence)
+        .with_schema_order(schema_order);
     match (scramble, seed) {
         (true, Some(seed)) => sampler = sampler.with_scramble(seed),
         (true, None) => {
@@ -469,7 +493,8 @@ pub(crate) fn nsga3(
 ///
 /// The reference continuous black-box optimizer: it learns the shape of the
 /// landscape into a covariance matrix. `sigma0` is the initial global
-/// step size (in the unit hypercube); `popsize` overrides the default
+/// step size (in the unit hypercube); when omitted it is 1/6, or 0.2 with
+/// `optuna_init=False`. `popsize` overrides the default
 /// `4 + ⌊3 ln d⌋` offspring per generation when given. Seedless — its draws come
 /// from the trial's derived seed. It models only a declared space: pass
 /// `create_study(search_space=...)`, or every parameter is drawn independently.
@@ -477,9 +502,14 @@ pub(crate) fn nsga3(
 /// `sigma0`, `popsize`, `use_separable_cma` and `with_margin` are spelled as
 /// Optuna's `CmaEsSampler` spells them; the Rust builder's own names are
 /// `with_initial_sigma`/`with_population_size`/`with_separable`/`with_margin`.
+/// `optuna_init=True`, the default, enables one independent startup trial,
+/// Optuna's unit-box sigma default, and `SepCMA` resampling when
+/// `use_separable_cma=True`; an explicit `sigma0` still overrides the Optuna
+/// default. `optuna_init=False` restores the earlier default's seeded
+/// trajectory, and is the only setting that restores its saved state.
 /// `active=True` adds the negative-weight (active) covariance update, which
-/// Optuna has no keyword for. The three modes default to False, leaving the
-/// seeded trajectory unchanged; combining `with_margin` with
+/// Optuna has no keyword for. `active`, `use_separable_cma` and `with_margin`
+/// default to False; combining `with_margin` with
 /// `use_separable_cma` raises, as in Optuna. `source_trials` (Optuna's keyword)
 /// warm-starts the initial mean, step size and covariance from an earlier
 /// study's trials, typically `other_study.trials` (WS-CMA-ES,
@@ -490,23 +520,31 @@ pub(crate) fn nsga3(
 #[pyfunction]
 #[pyo3(
     name = "CmaEs",
-    signature = (*, sigma0=0.2, popsize=None, use_separable_cma=false, with_margin=false, active=false, source_trials=None)
+    signature = (*, sigma0=None, popsize=None, use_separable_cma=false, with_margin=false, active=false, optuna_init=true, source_trials=None)
+)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "these independent booleans mirror the established Python sampler keyword API"
 )]
 pub(crate) fn cmaes(
-    sigma0: f64,
+    sigma0: Option<f64>,
     popsize: Option<usize>,
     use_separable_cma: bool,
     with_margin: bool,
     active: bool,
+    optuna_init: bool,
     source_trials: Option<Vec<Bound<'_, crate::frozen::FrozenTrial>>>,
 ) -> PyResult<Sampler> {
     let mut cmaes = atune_facade::cmaes::Cmaes::new()
-        .with_initial_sigma(sigma0)
         .with_active(active)
         .with_separable(use_separable_cma)
         .map_err(err_to_py)?
         .with_margin(with_margin)
-        .map_err(err_to_py)?;
+        .map_err(err_to_py)?
+        .with_optuna_init(optuna_init);
+    if let Some(sigma0) = sigma0 {
+        cmaes = cmaes.with_initial_sigma(sigma0);
+    }
     if let Some(lambda) = popsize {
         cmaes = cmaes.with_population_size(lambda);
     }
@@ -524,19 +562,25 @@ pub(crate) fn cmaes(
 
 /// Gaussian-process log expected improvement (`atune.samplers.GpEi`).
 ///
-/// `n_startup_trials` is the QMC warmup floor (at least two), as Optuna's
-/// `GPSampler` keyword is. `None` keeps Rust's dimension-dependent floor.
-/// `n_candidates` and `refinement_rounds` control acquisition search. Seedless;
-/// randomness comes from the study seed. It is not Optuna's `GPSampler`
-/// implementation. Declare `create_study(search_space=...)` to activate its
-/// joint model. Five opt-in settings, each False by default so the seeded
-/// trajectory is unchanged: `ard` (one lengthscale per axis, fitted under
-/// Optuna's prior), `mixed_space` (a Hamming kernel for categoricals and a
-/// discrete search), `constraints` (log EI plus the log probability that the
-/// values recorded by `Trial.set_constraint` are feasible), `pending_points`
-/// (condition on running trials at the posterior mean, the kriging believer,
-/// rather than Optuna's Monte Carlo fantasies), and `multi_objective` (log
-/// expected hypervolume improvement over every objective).
+/// Seedless; randomness comes from the study seed. It is not Optuna's
+/// `GPSampler` implementation. Declare `create_study(search_space=...)` to
+/// activate its joint model. `optuna_search=True`, the default, runs ten
+/// independent startup trials followed by 2048 Sobol candidates and up to ten
+/// bounded L-BFGS starts (combine with `ard=True` for an ARD model with this
+/// search). `optuna_search=False` restores the earlier default's search and
+/// seeded trajectory: a QMC warmup whose floor is `n_startup_trials` (at
+/// least two, as Optuna's `GPSampler` keyword is; `None` keeps Rust's
+/// dimension-dependent floor), then `n_candidates` random acquisition
+/// candidates polished by `refinement_rounds`. Those three keywords are read
+/// only with `optuna_search=False`; the default search's schedule is fixed.
+/// Five model settings, each False by default: `ard` (one lengthscale per
+/// axis, fitted under Optuna's prior), `mixed_space` (a Hamming kernel for
+/// categoricals and a discrete search), `constraints` (log EI plus the log
+/// probability that the values recorded by `Trial.set_constraint` are
+/// feasible), `pending_points` (condition on running trials at the posterior
+/// mean, the kriging believer, rather than Optuna's Monte Carlo fantasies),
+/// and `multi_objective` (log expected hypervolume improvement over every
+/// objective).
 #[pyfunction]
 #[pyo3(
     name = "GpEi",
@@ -550,6 +594,7 @@ pub(crate) fn cmaes(
         constraints=false,
         pending_points=false,
         multi_objective=false,
+        optuna_search=true,
     )
 )]
 #[expect(
@@ -566,6 +611,7 @@ pub(crate) fn gp_ei(
     constraints: bool,
     pending_points: bool,
     multi_objective: bool,
+    optuna_search: bool,
 ) -> Sampler {
     let mut sampler = atune_facade::gp::GpEi::new()
         .with_candidates(n_candidates)
@@ -574,7 +620,8 @@ pub(crate) fn gp_ei(
         .with_mixed_space(mixed_space)
         .with_constraints(constraints)
         .with_pending_points(pending_points)
-        .with_multi_objective(multi_objective);
+        .with_multi_objective(multi_objective)
+        .with_optuna_search(optuna_search);
     if let Some(warmup) = n_startup_trials {
         sampler = sampler.with_warmup(warmup);
     }

@@ -19,9 +19,10 @@
     reason = "tests may panic, compare exact constants, and cast small counts"
 )]
 
-use super::{Gp, GpEi, Kernel};
+use super::acquisition::{Axes, optuna_candidates};
+use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
-use atune_core::sampler::{Qmc, Sampler};
+use atune_core::sampler::{Qmc, Random, Sampler};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
@@ -345,18 +346,20 @@ fn same_seed_and_history_reproduce_the_proposal() {
     assert!(gp.state().unwrap().is_none());
 }
 
-/// Below the warmup floor the sampler draws exactly what [`Qmc`] would — the
-/// documented startup behaviour.
+/// With Optuna's search off, below the warmup floor the sampler draws exactly
+/// what the sorted-axis [`Qmc`] would — the documented startup behaviour of
+/// that configuration.
 #[test]
 fn below_the_warmup_floor_it_draws_from_qmc() {
     let space = unit_bowl_space();
-    let gp = GpEi::new(); // default warmup = max(5, 2*2) = 5
+    let gp = GpEi::new().with_optuna_search(false); // warmup = max(5, 2*2) = 5
     assert_eq!(gp.warmup(2), 5);
 
     // Only 3 completed trials: below the floor of 5.
     let view = populated_view(&space, 3);
     let got = gp.sample_relative(&view, &meta(7, 3), &space).unwrap();
     let want = Qmc::new()
+        .with_schema_order(false)
         .sample_relative(&view, &meta(7, 3), &space)
         .unwrap();
     assert_eq!(got, want, "warmup must delegate to Qmc verbatim");
@@ -377,6 +380,211 @@ fn above_the_warmup_floor_the_gp_drives() {
     for spec in &space {
         assert!(spec.distribution().contains(got.get(spec.name()).unwrap()));
     }
+}
+
+/// The Optuna-style mode makes exactly ten independent startup suggestions,
+/// then switches to a fitted GP proposal.
+#[test]
+fn optuna_search_has_ten_independent_startup_trials() {
+    assert_eq!(OPTUNA_STARTUP_TRIALS, 10);
+    let space = unit_bowl_space();
+    let gp = GpEi::new().with_ard(true).with_optuna_search(true);
+    let random = Random::new();
+    let startup_trials = u64::try_from(OPTUNA_STARTUP_TRIALS).unwrap();
+
+    let before_startup = populated_view(&space, startup_trials - 1);
+    let startup = gp
+        .sample_relative(&before_startup, &meta(91, 9), &space)
+        .unwrap();
+    assert_eq!(
+        startup,
+        random
+            .sample_relative(&before_startup, &meta(91, 9), &space)
+            .unwrap()
+    );
+
+    let mut pruned_history = populated_view(&space, startup_trials);
+    let mut pruned = pruned_history.get(TrialNumber::new(9)).unwrap().clone();
+    pruned.state = TrialState::Pruned;
+    pruned_history.upsert(pruned);
+    let still_starting = gp
+        .sample_relative(&pruned_history, &meta(91, 10), &space)
+        .unwrap();
+    assert_eq!(
+        still_starting,
+        random
+            .sample_relative(&pruned_history, &meta(91, 10), &space)
+            .unwrap(),
+        "pruned trials do not count toward Optuna's completed-trial startup"
+    );
+
+    let after_startup = populated_view(&space, startup_trials);
+    let modeled = gp
+        .sample_relative(&after_startup, &meta(91, 10), &space)
+        .unwrap();
+    assert_ne!(
+        modeled,
+        random
+            .sample_relative(&after_startup, &meta(91, 10), &space)
+            .unwrap(),
+        "the GP search must take over after ten completed trials"
+    );
+}
+
+/// The Optuna-style path evaluates a 2048-point Sobol set, reproducible from
+/// its seed and shifted by a different seed.
+#[test]
+fn optuna_search_uses_2048_deterministic_sobol_candidates() {
+    assert_eq!(OPTUNA_CANDIDATES, 2048);
+    let space = unit_bowl_space();
+    let study = view(Some(space.clone()));
+    let axes = Axes::new(&space, false);
+    let first = optuna_candidates(&study, &space, &axes, space.len(), 7).unwrap();
+    let replay = optuna_candidates(&study, &space, &axes, space.len(), 7).unwrap();
+    let shifted = optuna_candidates(&study, &space, &axes, space.len(), 8).unwrap();
+    assert_eq!(first.len(), OPTUNA_CANDIDATES);
+    assert_eq!(first, replay);
+    assert_ne!(first, shifted);
+
+    // Each Sobol dimension retains its one-dimensional stratification.
+    for axis in 0..space.len() {
+        let mut cells: Vec<_> = first
+            .iter()
+            .map(|point| (point[axis] * 2048.0).floor())
+            .collect();
+        cells.sort_by(f64::total_cmp);
+        assert_eq!(cells, (0..2048).map(f64::from).collect::<Vec<_>>());
+    }
+
+    // Without mixed-space search, candidate coordinates stay continuous even
+    // for integer distributions. Generating through those distributions would
+    // collapse the design to only two values on this axis.
+    let discrete = SpaceSchema::new([
+        ParamSpec::new("x", Distribution::int(0, 1).unwrap()).unwrap(),
+        ParamSpec::new("y", Distribution::float_log(1e-8, 1e8).unwrap()).unwrap(),
+    ])
+    .unwrap();
+    let candidates = optuna_candidates(
+        &study,
+        &discrete,
+        &Axes::new(&discrete, false),
+        discrete.len(),
+        7,
+    )
+    .unwrap();
+    assert_eq!(candidates, first);
+}
+
+/// Optuna's local search changes the proposal relative to the legacy seeded
+/// random-candidate and coordinate-refinement path, while remaining repeatable.
+#[test]
+fn optuna_search_changes_proposal_and_is_deterministic() {
+    let space = unit_bowl_space();
+    let study = populated_view(&space, 20);
+    let legacy = GpEi::new()
+        .with_ard(true)
+        .with_optuna_search(false)
+        .sample_relative(&study, &meta(717, 20), &space)
+        .unwrap();
+    let search = GpEi::new().with_ard(true).with_optuna_search(true);
+    let actual = search
+        .sample_relative(&study, &meta(717, 20), &space)
+        .unwrap();
+    let replay = search
+        .sample_relative(&study, &meta(717, 20), &space)
+        .unwrap();
+    assert_ne!(actual, legacy);
+    assert_eq!(actual, replay);
+}
+
+/// Explicitly on is the default, bit for bit, alone and beside every other
+/// model-depth setting; explicitly off is the earlier default and proposes
+/// differently.
+#[test]
+fn optuna_search_on_is_the_default_bit_for_bit() {
+    let space = unit_bowl_space();
+    let study = populated_view(&space, 20);
+    let bits = |point: &Assignment| {
+        point
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_f64().map(f64::to_bits)))
+            .collect::<Vec<_>>()
+    };
+    for ard in [false, true] {
+        for pending in [false, true] {
+            let base = GpEi::new().with_ard(ard).with_pending_points(pending);
+            let default = base
+                .clone()
+                .sample_relative(&study, &meta(717, 20), &space)
+                .unwrap();
+            let on = base
+                .clone()
+                .with_optuna_search(true)
+                .sample_relative(&study, &meta(717, 20), &space)
+                .unwrap();
+            assert_eq!(bits(&default), bits(&on), "ard={ard} pending={pending}");
+            let off = base
+                .with_optuna_search(false)
+                .sample_relative(&study, &meta(717, 20), &space)
+                .unwrap();
+            assert_ne!(bits(&default), bits(&off), "ard={ard} pending={pending}");
+        }
+    }
+}
+
+/// The search composes with the other model-depth settings: each
+/// combination proposes an in-bounds point and replays it exactly.
+#[test]
+fn optuna_search_composes_with_the_other_model_depth_settings() {
+    let space = unit_bowl_space();
+    let study = populated_view(&space, 20);
+    for flags in 0..8_u32 {
+        let sampler = GpEi::new()
+            .with_optuna_search(true)
+            .with_ard(flags & 1 != 0)
+            .with_mixed_space(flags & 2 != 0)
+            .with_pending_points(flags & 4 != 0);
+        let point = sampler
+            .sample_relative(&study, &meta(717, 20), &space)
+            .unwrap();
+        for spec in &space {
+            let value = point.get(spec.name()).and_then(ParamValue::as_f64).unwrap();
+            assert!(
+                spec.distribution().contains(&ParamValue::F64(value)),
+                "flags={flags}"
+            );
+        }
+        assert_eq!(
+            point,
+            sampler
+                .sample_relative(&study, &meta(717, 20), &space)
+                .unwrap(),
+            "flags={flags}"
+        );
+    }
+}
+
+#[test]
+fn optuna_candidates_vary_uniform_fallback_axes() {
+    let dimensions = atune_core::sampler::SOBOL_DIMENSIONS + 1;
+    let space = SpaceSchema::new((0..dimensions).map(|axis| {
+        ParamSpec::new(format!("p{axis}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+    }))
+    .unwrap();
+    let study = view(Some(space.clone()));
+    let points =
+        optuna_candidates(&study, &space, &Axes::new(&space, false), dimensions, 7).unwrap();
+    let fallback = dimensions - 1;
+    assert!(
+        points
+            .iter()
+            .skip(1)
+            .any(|point| point[fallback].to_bits() != points[0][fallback].to_bits())
+    );
+    assert_eq!(
+        points,
+        optuna_candidates(&study, &space, &Axes::new(&space, false), dimensions, 7).unwrap()
+    );
 }
 
 /// A define-by-run study (no declared space) yields an empty relative space and
@@ -504,4 +712,170 @@ fn usable_behind_a_trait_object() {
         .sample_relative(&view, &meta(1, 12), &space)
         .unwrap();
     assert_eq!(assignment.len(), 2);
+}
+
+/// Half-step padding is restricted to the Optuna acquisition path and shared
+/// by observed inputs, Sobol snapping, legal choices and the final decoding.
+#[test]
+fn optuna_search_pads_and_rounds_numeric_grids() {
+    let distributions = [
+        Distribution::int(-5, 1).unwrap(),
+        Distribution::float_step(-2.0, 2.0, 0.5).unwrap(),
+        Distribution::int_log(1, 9).unwrap(),
+        Distribution::int(3, 3).unwrap(),
+        Distribution::int(i64::MAX - 4, i64::MAX).unwrap(),
+    ];
+    let space = SpaceSchema::new(
+        distributions
+            .iter()
+            .enumerate()
+            .map(|(i, d)| ParamSpec::new(format!("p{i}"), d.clone()).unwrap()),
+    )
+    .unwrap();
+    let optuna = Axes::optuna(&space);
+    let legacy = Axes::new(&space, true);
+    for (axis, dist) in distributions.iter().enumerate() {
+        for value in dist.grid_values().unwrap() {
+            let coord = optuna.normalize(axis, &value).unwrap();
+            assert_eq!(optuna.decode(axis, coord).unwrap(), value);
+            assert_eq!(
+                legacy.normalize(axis, &value).unwrap(),
+                dist.to_unit(&value).unwrap()
+            );
+        }
+        for u in [0.0, 0.125, 0.5, 0.875, 1.0] {
+            assert!(dist.contains(&optuna.decode(axis, u).unwrap()));
+        }
+    }
+    close(
+        optuna.normalize(0, &ParamValue::I64(-5)).unwrap(),
+        0.5 / 7.0,
+        1e-14,
+        "integer low padding",
+    );
+    close(
+        optuna.normalize(0, &ParamValue::I64(1)).unwrap(),
+        6.5 / 7.0,
+        1e-14,
+        "integer high padding",
+    );
+    close(
+        optuna.normalize(1, &ParamValue::F64(0.0)).unwrap(),
+        0.5,
+        1e-14,
+        "step centre",
+    );
+    let expected = (3.0_f64.ln() - 0.5_f64.ln()) / (9.5_f64.ln() - 0.5_f64.ln());
+    close(
+        optuna.normalize(2, &ParamValue::I64(3)).unwrap(),
+        expected,
+        1e-14,
+        "padding before logarithm",
+    );
+    assert_eq!(optuna.normalize(3, &ParamValue::I64(3)).unwrap(), 0.5);
+}
+
+/// Controlled draws independently pin the exponential probabilities, the
+/// best candidate, sampling without replacement, and reserved warm starts.
+#[test]
+fn optuna_search_roulette_uses_ei_weights_without_replacement() {
+    use super::acquisition::optuna_start_indices;
+    struct FixedRng {
+        calls: usize,
+    }
+    impl rand::TryRng for FixedRng {
+        type Error = std::convert::Infallible;
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.calls += 1;
+            Ok(7_u64 << 61) // random::<f64>() = 7/8.
+        }
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(0)
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+            dest.fill(0);
+            Ok(())
+        }
+    }
+    // exp(logEI) = [16, 4, 2, 1]. Remove 16; draw 7/8 of 7
+    // selects weight 1. Remove it; draw 7/8 of 6 selects weight 2.
+    let scores = [16.0_f64.ln(), 4.0_f64.ln(), 2.0_f64.ln(), 0.0];
+    let mut rng = FixedRng { calls: 0 };
+    assert_eq!(optuna_start_indices(&scores, 7, &mut rng), vec![0, 3, 2]);
+    assert_eq!(
+        rng.calls, 3,
+        "duplicate batch draw is consumed before resampling"
+    );
+    let mut rng = FixedRng { calls: 0 };
+    assert_eq!(
+        optuna_start_indices(&[0.0, -1000.0, f64::NEG_INFINITY], 1, &mut rng),
+        vec![0]
+    );
+    assert_eq!(
+        rng.calls, 0,
+        "underflow must reduce starts without invalid draws"
+    );
+    assert_eq!(
+        optuna_start_indices(&[0.0, 0.0], 9, &mut rng),
+        vec![0],
+        "first tie wins"
+    );
+    assert_eq!(
+        optuna_start_indices(&[-0.0, 0.0], 9, &mut rng),
+        vec![0],
+        "signed zeros tie"
+    );
+    // exp(-745) is subnormal but vanishes after dividing by mass 2.
+    // NumPy counts nonzero probabilities after this normalization.
+    let mut rng = FixedRng { calls: 0 };
+    assert_eq!(
+        optuna_start_indices(&[0.0, 0.0, 0.0, -745.0], 0, &mut rng),
+        vec![0, 2, 1]
+    );
+}
+
+/// The assembled sampler used to return its unrefined continuous incumbent
+/// dozens of times. This trace exercises selection, fitting and refinement.
+#[test]
+fn optuna_search_does_not_replay_the_continuous_incumbent() {
+    let space = SpaceSchema::new((0..8).map(|i| {
+        ParamSpec::new(format!("p{i}"), Distribution::float(-5.12, 2.12).unwrap()).unwrap()
+    }))
+    .unwrap();
+    let mut history = view(Some(space.clone()));
+    let sampler = GpEi::new().with_ard(true).with_optuna_search(true);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut repeats = 0;
+    for number in 0..60 {
+        let params = sampler
+            .sample_relative(&history, &meta(20_260_725, number), &space)
+            .unwrap();
+        let point: Vec<f64> = space
+            .iter()
+            .map(|spec| params.get(spec.name()).unwrap().as_f64().unwrap())
+            .collect();
+        if !seen.insert(point.iter().map(|x| x.to_bits()).collect::<Vec<_>>()) {
+            repeats += 1;
+        }
+        let mut trial = FrozenTrial::new(
+            TrialId::new(number + 1),
+            TrialNumber::new(number),
+            STUDY,
+            20_260_725,
+        );
+        trial.state = TrialState::Complete;
+        trial.params = params;
+        trial.values = Some(vec![point.iter().map(|x| x * x).sum()]);
+        for spec in &space {
+            trial
+                .distributions
+                .insert(spec.name().to_owned(), spec.distribution().clone());
+        }
+        history.upsert(trial.clone());
+        sampler.after_trial(&history, &trial).unwrap();
+    }
+    assert!(
+        repeats <= 2,
+        "continuous incumbent replayed {repeats} times"
+    );
 }

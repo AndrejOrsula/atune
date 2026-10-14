@@ -67,7 +67,7 @@ use atune::cmaes::Cmaes;
 use atune_core::Result;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
-use atune_core::sampler::Sampler;
+use atune_core::sampler::{Qmc, Sampler, Tpe};
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use std::sync::Arc;
@@ -529,6 +529,13 @@ pub fn rayleigh(cov: &[Vec<f64>], direction: &[f64]) -> f64 {
 /// The three from the sampler-quality gate ([`SamplerKind`]) plus the two
 /// CMA-ES-specific ones: the real [`Cmaes`] and the covariance-free ablation
 /// ([`IsotropicEs`]) its regression sentinel measures against.
+///
+/// Sobol, TPE and CMA-ES run their **earlier defaults** (each promoted
+/// setting's `with_*(false)`: sorted-name QMC, univariate TPE, and CMA-ES
+/// without Optuna initialization). Those are the configurations the oracle's
+/// measured table and floors were taken on, and the ones the rotation argument
+/// needs: the default TPE is multivariate, so it *can* represent a rotated
+/// valley, and the ablation mirrors the earlier CMA-ES initialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Searcher {
     /// Uniform independent sampling — the baseline, and axis-aligned by
@@ -536,11 +543,12 @@ pub enum Searcher {
     Random,
     /// The Sobol low-discrepancy sequence — space-filling, and also axis-aligned.
     Sobol,
-    /// The Tree-structured Parzen Estimator: the strong learning baseline, whose
+    /// The univariate Tree-structured Parzen Estimator (the earlier default,
+    /// every promoted setting off): the strong learning baseline, whose
     /// densities are per-dimension, so it has no representation of a rotated
     /// valley.
     Tpe,
-    /// The real CMA-ES.
+    /// The real CMA-ES, without Optuna initialization (the earlier default).
     Cmaes,
     /// CMA-ES with the covariance update deleted (`C ≡ I`) — the sentinel.
     IsotropicEs,
@@ -594,12 +602,26 @@ impl Searcher {
     pub fn build(self) -> Arc<dyn Sampler> {
         match self {
             Self::Random => SamplerKind::Random.build(),
-            Self::Sobol => SamplerKind::Sobol.build(),
-            Self::Tpe => SamplerKind::Tpe.build(),
-            Self::Cmaes => Arc::new(Cmaes::new()),
+            Self::Sobol => Arc::new(Qmc::new().with_schema_order(false)),
+            Self::Tpe => Arc::new(
+                Tpe::new()
+                    .with_multivariate(false)
+                    .with_discrete_kernels(false)
+                    .with_log_scoring(false)
+                    .with_linear_split(false)
+                    .with_optuna_bandwidth(false)
+                    .with_sharpening(false),
+            ),
+            Self::Cmaes => Arc::new(earlier_cmaes()),
             Self::IsotropicEs => Arc::new(IsotropicEs::new()),
         }
     }
+}
+
+/// CMA-ES as the oracle measures it: the earlier default, without Optuna
+/// initialization.
+fn earlier_cmaes() -> Cmaes {
+    Cmaes::new().with_optuna_init(false)
 }
 
 // ====================================================================== the driver
@@ -653,14 +675,15 @@ pub fn run(searcher: Searcher, landscape: &Landscape, budget: u64, seed: u64) ->
     report_from_study(landscape, &study, searcher.label())
 }
 
-/// [`run`] for CMA-ES, handing back the sampler so a test can inspect the
-/// distribution it learned (generation count, step size, covariance).
+/// [`run`] for CMA-ES (the earlier default, as [`Searcher::Cmaes`]), handing
+/// back the sampler so a test can inspect the distribution it learned
+/// (generation count, step size, covariance).
 ///
 /// # Errors
 ///
 /// As [`run`].
 pub fn run_cmaes(landscape: &Landscape, budget: u64, seed: u64) -> Result<(RunReport, Arc<Cmaes>)> {
-    let cmaes = Arc::new(Cmaes::new());
+    let cmaes = Arc::new(earlier_cmaes());
     let study = build_study(
         landscape,
         seed,

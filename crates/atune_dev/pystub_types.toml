@@ -58,6 +58,12 @@ pb2 = "crates/atune_py/python/atune/pb2.pyi"
 # atune
 # ---------------------------------------------------------------------------
 
+# Pure Python keeps its annotations inline; introspection still validates its
+# public export and feeds api_links.yml. No sibling .pyi shadows this source.
+[symbols."atune.optuna.to_optuna_study"]
+returns = "optuna.Study"
+params = { study = "Study" }
+
 [symbols."atune.create_study"]
 returns = "Study"
 # `sampler`/`scheduler` are the opaque handles `atune.samplers` and
@@ -319,6 +325,9 @@ returns = "int"
 [symbols."atune.FrozenTrial.params"]
 returns = "dict[str, float | int | bool | str]"
 
+[symbols."atune.FrozenTrial.categorical_labels"]
+returns = "dict[str, tuple[list[str], str]]"
+
 [symbols."atune.FrozenTrial.user_attrs"]
 returns = "dict[str, JSONValue]"
 
@@ -425,7 +434,7 @@ returns = "dict[str, int]"
 returns = "Sampler"
 # `source_trials` holds `atune.FrozenTrial`s; a sibling stub cannot import the
 # package stub's classes without the package stub importing itself.
-params = { sigma0 = "float", popsize = "int | None", use_separable_cma = "bool", with_margin = "bool", active = "bool", source_trials = "Sequence[Any] | None" }
+params = { sigma0 = "float | None", popsize = "int | None", use_separable_cma = "bool", with_margin = "bool", active = "bool", optuna_init = "bool", source_trials = "Sequence[Any] | None" }
 
 [symbols."atune.samplers.Dehb"]
 returns = "Sampler"
@@ -448,7 +457,7 @@ params = { population_size = "int", dividing_parameter = "int", reference_points
 
 [symbols."atune.samplers.Qmc"]
 returns = "Sampler"
-params = { qmc_type = "str", scramble = "bool", seed = "int | None" }
+params = { qmc_type = "str", scramble = "bool", seed = "int | None", schema_order = "bool" }
 
 [symbols."atune.samplers.Random"]
 returns = "Sampler"
@@ -456,7 +465,7 @@ params = { seed = "int | None" }
 
 [symbols."atune.samplers.Tpe"]
 returns = "Sampler"
-params = { seed = "int | None", n_startup_trials = "int", n_ei_candidates = "int", gamma = "float", prior_weight = "float", constant_liar = "bool", constraints = "bool", multivariate = "bool", discrete_kernels = "bool", log_scoring = "bool", hssp = "bool" }
+params = { seed = "int | None", n_startup_trials = "int", n_ei_candidates = "int", gamma = "float", prior_weight = "float", constant_liar = "bool", constraints = "bool", multivariate = "bool", discrete_kernels = "bool", log_scoring = "bool", hssp = "bool", linear_split = "bool", optuna_bandwidth = "bool", sharpening = "bool" }
 
 # ---------------------------------------------------------------------------
 # atune.schedulers
@@ -520,7 +529,7 @@ params = { n_trials = "int", states = "Sequence[str | TrialState] | None" }
 
 [symbols."atune.samplers.GpEi"]
 returns = "Sampler"
-params = { n_startup_trials = "int | None", n_candidates = "int", refinement_rounds = "int", ard = "bool", mixed_space = "bool", constraints = "bool", pending_points = "bool", multi_objective = "bool" }
+params = { n_startup_trials = "int | None", n_candidates = "int", refinement_rounds = "int", ard = "bool", mixed_space = "bool", constraints = "bool", pending_points = "bool", multi_objective = "bool", optuna_search = "bool" }
 
 [symbols."atune.samplers.Carbs"]
 returns = "Sampler"

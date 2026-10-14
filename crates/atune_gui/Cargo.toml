@@ -9,8 +9,8 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# The GUI is a demo / visualization surface, not a published library API — like
-
+# The GUI is a demo / visualization surface, not a published library API; it
+# never ships to crates.io.
 publish = false
 # Two binaries (the native viewer and the browser gallery); `cargo run -p
 # atune_gui` means the native viewer.

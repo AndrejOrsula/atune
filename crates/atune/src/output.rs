@@ -53,6 +53,7 @@ struct PlanState {
 struct ProtectedPath {
     path: PathBuf,
     identity: Option<FileIdentity>,
+    directory: bool,
 }
 
 #[derive(Debug)]
@@ -163,6 +164,18 @@ impl OutputPlan {
 
         let mut planned = Vec::with_capacity(destinations.len());
         for requested in destinations {
+            let absolute = std::path::absolute(requested)
+                .map_err(|error| Error::Storage(format!("resolving output path: {error}")))?;
+            if protected.as_ref().is_some_and(|sources| {
+                sources
+                    .iter()
+                    .any(|source| source.directory && absolute.starts_with(&source.path))
+            }) {
+                return Err(Error::Conflict(format!(
+                    "output destination `{}` is inside a protected directory",
+                    requested.display()
+                )));
+            }
             let destination = Destination::capture(requested)?;
 
             if planned
@@ -329,21 +342,75 @@ impl StagedOutput {
 }
 
 fn capture_protected(paths: Vec<PathBuf>) -> Result<Vec<ProtectedPath>> {
-    paths
-        .into_iter()
-        .map(|path| {
-            let normalized = normalize_path(&path)?;
-            let metadata = optional_metadata(&normalized)?;
-            let identity = metadata
-                .as_ref()
-                .map(|_| identity_from_path(&normalized))
-                .transpose()?;
-            Ok(ProtectedPath {
-                path: normalized,
-                identity,
-            })
-        })
-        .collect()
+    let mut protected = Vec::new();
+    for path in paths {
+        let normalized = normalize_path(&path)?;
+        let metadata = optional_metadata(&normalized)?;
+        let resolved_metadata = metadata
+            .as_ref()
+            .map(|_| fs::metadata(&normalized))
+            .transpose()
+            .map_err(|error| Error::Storage(format!("reading protected source: {error}")))?;
+        let directory = resolved_metadata.as_ref().is_some_and(Metadata::is_dir)
+            || normalized.as_os_str().to_string_lossy().ends_with(".d");
+        if resolved_metadata.as_ref().is_some_and(Metadata::is_dir) {
+            let resolved = normalized.canonicalize().map_err(|error| {
+                Error::Storage(format!("resolving protected directory: {error}"))
+            })?;
+            capture_descendants(&resolved, &mut protected)?;
+            if resolved != normalized {
+                protected.push(ProtectedPath {
+                    identity: Some(identity_from_path(&resolved)?),
+                    path: resolved,
+                    directory: true,
+                });
+            }
+        }
+        let identity = metadata
+            .as_ref()
+            .map(|_| identity_from_path(&normalized))
+            .transpose()?;
+        protected.push(ProtectedPath {
+            path: normalized,
+            identity,
+            directory,
+        });
+    }
+    Ok(protected)
+}
+
+/// Extents are immutable but an output can be a hard-link alias outside the
+/// data directory. Capture files inside protected directories at preflight.
+fn capture_descendants(directory: &Path, protected: &mut Vec<ProtectedPath>) -> Result<()> {
+    for entry in fs::read_dir(directory).map_err(|error| {
+        Error::Storage(format!(
+            "reading protected directory {}: {error}",
+            directory.display()
+        ))
+    })? {
+        let entry = entry.map_err(|error| {
+            Error::Storage(format!(
+                "reading protected entry {}: {error}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            Error::Storage(format!(
+                "reading protected metadata {}: {error}",
+                path.display()
+            ))
+        })?;
+        if metadata.is_dir() {
+            capture_descendants(&path, protected)?;
+        }
+        protected.push(ProtectedPath {
+            identity: Some(identity_from_path(&path)?),
+            directory: metadata.is_dir(),
+            path,
+        });
+    }
+    Ok(())
 }
 
 impl Destination {
@@ -449,7 +516,9 @@ fn destinations_alias(left: &Destination, right: &Destination) -> bool {
 }
 
 fn protected_alias(source: &ProtectedPath, destination: &Destination) -> bool {
-    if source.path == destination.path {
+    if source.path == destination.path
+        || (source.directory && destination.path.starts_with(&source.path))
+    {
         return true;
     }
     match (&source.identity, &destination.initial) {
@@ -1235,6 +1304,49 @@ mod tests {
             OutputPlan::new(Some(vec![source]), &[alias.as_path()]),
             Err(Error::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn journal_data_descendants_are_protected_before_and_after_directory_creation() {
+        use crate::storage::{JournalStorage, Storage};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("study.atj");
+        let storage = JournalStorage::open(&path).unwrap();
+        let data = dir.path().join("study.atj.d");
+        let nested = data.join("nested").join("output");
+        assert!(matches!(
+            OutputPlan::new(storage.backing_paths(), &[nested.as_path()]),
+            Err(Error::Conflict(_))
+        ));
+        storage
+            .create_study(crate::study::StudyConfig::new("protected"))
+            .unwrap();
+        let extent = std::fs::read_dir(&data)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(matches!(
+            OutputPlan::new(storage.backing_paths(), &[extent.as_path()]),
+            Err(Error::Conflict(_))
+        ));
+        let hard_link = dir.path().join("extent-hard-link");
+        std::fs::hard_link(&extent, &hard_link).unwrap();
+        assert!(matches!(
+            OutputPlan::new(storage.backing_paths(), &[hard_link.as_path()]),
+            Err(Error::Conflict(_))
+        ));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("data-alias");
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            let alias_child = alias.join(extent.file_name().unwrap());
+            assert!(matches!(
+                OutputPlan::new(storage.backing_paths(), &[alias_child.as_path()]),
+                Err(Error::Conflict(_))
+            ));
+        }
     }
 
     #[cfg(unix)]

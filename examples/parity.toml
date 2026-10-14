@@ -83,3 +83,15 @@ reason = "the Optuna source-level mapping is a statement about the Python surfac
 [[unpaired]]
 rust = "custom_sampler"
 reason = "implementing the Sampler trait is a Rust-only exercise: the Python bindings expose sampler handles, not the trait"
+
+[[unpaired]]
+python = "lightning_callback.py"
+reason = "Lightning owns the Python training loop; its callback integration has no Rust arm"
+
+[[unpaired]]
+python = "sb3_callback.py"
+reason = "Stable-Baselines3 owns the Python PPO loop; its callback integration has no Rust arm"
+
+[[unpaired]]
+python = "cleanrl_loop.py"
+reason = "the single-file Python training loop demonstrates the CleanRL reporting seam, not cross-language algorithm parity"

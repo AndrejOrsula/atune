@@ -2053,7 +2053,7 @@ struct GrowthCache {
 impl GrowthCache {
     /// On-demand policy reads: consult the slot of every name this worker
     /// can currently see — the declared space, the policy already known,
-    /// and every name any visible trial records — memoising both presence
+    /// and every name any known trial records — memoising both presence
     /// and absence.
     fn refresh_policy(
         &mut self,
@@ -2065,11 +2065,9 @@ impl GrowthCache {
         let mut candidates: std::collections::BTreeSet<String> = declared
             .map(|space| space.names().map(str::to_owned).collect())
             .unwrap_or_default();
-        for trial in view.all() {
-            for (name, _) in &trial.params {
-                if !self.confirmed_closed.contains(name) && self.policy.get(name).is_none() {
-                    candidates.insert(name.to_owned());
-                }
+        for name in view.parameter_names() {
+            if !self.confirmed_closed.contains(name) && self.policy.get(name).is_none() {
+                candidates.insert(name.to_owned());
             }
         }
         for name in candidates {

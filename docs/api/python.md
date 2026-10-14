@@ -89,3 +89,11 @@ controller's new parameters. Both expose `snapshot() -> bytes` and
 learners and archives separately. See [Population-based
 training](../howto/population-based-training.md#populations-inside-one-run) for
 the host protocol and snapshot timing.
+
+## `atune.optuna`
+
+An optional, pure-Python adapter. Its inline annotations ship in the wheel;
+the generator validates its public export and generates its API link. Calling
+it requires `atune[optuna]`; importing the module does not load Optuna.
+
+::: atune.optuna.to_optuna_study

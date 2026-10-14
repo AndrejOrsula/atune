@@ -24,9 +24,10 @@
 #   BUDGET=100 REPEATS=20 PYTHON=/path/to/venv/bin/python ./run_suite.sh out/
 #
 # Optional switches (both off by default, which runs exactly the default arms):
-#   OPTIN_ARMS=1     also run the opt-in arms: atune's opt-in sampler settings
-#                    (`atune-solver --opt-in`, each off by default in atune) and
-#                    their Optuna counterparts. GP_COST_BUDGET=<units> replaces
+#   OPTIN_ARMS=1     also run the opt-in arms: atune sampler configurations
+#                    other than the defaults (`atune-solver --opt-in` and
+#                    `--opt-out`, including the `-legacy` arms that run each
+#                    sampler's earlier default) and their Optuna counterparts. GP_COST_BUDGET=<units> replaces
 #                    DEFAULT_GP_COST_BUDGET in `atune-auto-cost`; the default
 #                    only binds past ~256 trials.
 #   ARMS_ONLY=globs  keep only the arms whose name matches one of these
@@ -119,15 +120,38 @@ add_atune gp     gp
 add_atune cmaes  cmaes
 add_atune auto   auto
 
-# Opt-in arms: settings that are off by default in atune (plan -),
-# each named for the Optuna arm it pairs with below. Only single-objective,
-# sequential settings apply to a kurobako study.
+# Opt-in arms, each named for the Optuna arm it pairs with below. The default
+# arms above run each sampler's defaults (plan: TPE's six parity settings,
+# schema-order QMC, GP-EI's Optuna search, CMA-ES's Optuna initialization);
+# `--opt-out` switches a default off, so arms named before those defaults keep
+# their meaning and the `-legacy` arms run the earlier defaults. Only
+# single-objective, sequential settings apply to a kurobako study.
 if [[ "$OPTIN_ARMS" == 1 ]]; then
-    add_atune tpe-optin tpe --opt-in log-scoring --opt-in multivariate --opt-in discrete-kernels
-    add_atune tpe-multivariate tpe --opt-in multivariate
+    tpe_promoted=(log-scoring multivariate discrete-kernels linear-split optuna-bandwidth sharpening)
+    tpe_only () { # label, the promoted TPE settings to keep on...
+        local label=$1 keep setting wanted out=()
+        shift
+        for setting in "${tpe_promoted[@]}"; do
+            keep=0
+            for wanted in "$@"; do [[ "$setting" == "$wanted" ]] && keep=1; done
+            [[ $keep == 1 ]] || out+=(--opt-out "$setting")
+        done
+        add_atune "$label" tpe ${out[@]+"${out[@]}"}
+    }
+    tpe_only tpe-legacy
+    tpe_only tpe-optin log-scoring multivariate discrete-kernels
+    tpe_only tpe-multivariate multivariate
+    tpe_only tpe-linear linear-split
+    tpe_only tpe-optin-linear log-scoring multivariate discrete-kernels linear-split
+    tpe_only tpe-optuna log-scoring multivariate discrete-kernels linear-split optuna-bandwidth
+    # The same sampler as atune-tpe, kept so earlier results compare by name.
+    tpe_only tpe-sharpen "${tpe_promoted[@]}"
+    add_atune sobol-legacy     sobol --opt-out schema-order
     add_atune sobol-scrambled  sobol --opt-in scramble
     add_atune halton           sobol --opt-in halton
+    add_atune gp-legacy        gp --opt-out optuna-search
     add_atune gp-ard           gp --opt-in ard
+    add_atune cmaes-legacy     cmaes --opt-out optuna-init
     add_atune cmaes-active     cmaes --opt-in active
     add_atune cmaes-separable  cmaes --opt-in separable
     add_atune cmaes-margin     cmaes --opt-in margin

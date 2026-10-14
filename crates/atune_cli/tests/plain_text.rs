@@ -216,30 +216,14 @@ fn machine_outputs_and_shell_handshake_keep_their_existing_contracts() {
     assert_eq!(parsed["params"]["optimizer"], OSC_CONTROL);
     assert_no_raw_escape(&json.stdout, "json stdout");
 
-    let journal = std::fs::read(&study).expect("read journal");
-    let mut saw_control_name = false;
-    for line in journal
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let value: Value = serde_json::from_slice(line).expect("journal JSON line parses");
-        let has_control_name = value
-            .get("op")
-            .and_then(Value::as_object)
-            .and_then(|op| op.get("params"))
-            .and_then(Value::as_array)
-            .is_some_and(|params| {
-                params
-                    .iter()
-                    .any(|param| param.get("name").and_then(Value::as_str) == Some(CONTROL))
-            });
-        if has_control_name {
-            saw_control_name = true;
-            break;
-        }
-    }
+    let replayed = JournalStorage::open_read_only(&study).expect("replay committed journal");
+    let (trials, _) = replayed
+        .sync(StudyId::new(0), atune::storage::Cursor::BEGIN)
+        .expect("read persisted parameters");
     assert!(
-        saw_control_name,
+        trials
+            .iter()
+            .any(|delta| delta.trial.params.get(CONTROL).is_some()),
         "journal preserves the original parameter name"
     );
 

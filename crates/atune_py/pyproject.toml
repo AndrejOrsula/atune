@@ -14,6 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dataframe = ["numpy>=1.21"]
+optuna = ["optuna>=5,<6"]
 
 [tool.maturin]
 # The wheel build turns the extension-module feature on (it is off by default so

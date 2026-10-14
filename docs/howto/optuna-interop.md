@@ -20,6 +20,37 @@ Two formats, and the difference matters:
 
 ## Export an atune study to Optuna
 
+### In Python: an in-memory reading snapshot
+
+Install the optional extra `atune[optuna]` (Optuna 5), then call
+{{ api("atune.optuna.to_optuna_study") }} on an atune study. The result is an
+independent `optuna.Study` backed by `InMemoryStorage`, suitable for Optuna's
+reading tools. **atune storage stays the source of truth. Nothing written to
+the copy flows back.** Importing atune or `atune.optuna` does not import Optuna;
+calling the adapter without it raises an `ImportError` naming the extra.
+
+{{ code_block("migrate", section="snapshot", languages=["python"]) }}
+
+Optuna's `plot_optimization_history`, `plot_param_importances`, and
+`plot_pareto_front` accept the copy. Install Plotly for the default plotting
+backend and scikit-learn for the default importance evaluator. The
+[callback examples](training-callbacks.md) save temporary HTML history plots.
+The pinned adapter gate serializes all three figures.
+
+Trials retain their order, numbers, per-trial distributions, directions,
+values, user attributes and constraints. Categorical choices use string
+labels, matching the file converters; boolean distributions keep `False` and
+`True`. Paused trials map to `RUNNING`; multi-objective intermediate reports
+retain objective zero. The copy has fresh timestamps and omits worker, retry,
+checkpoint, lineage and per-seed payloads. NaN objectives map to `FAIL` with
+`atune:original_state` and `atune:objective_not_finite` attributes.
+
+Stop concurrent writers when attributes and trials must reflect one instant.
+For now, atune promises Optuna's reading interface only. The file converters
+below remain the route for persistent Optuna storage.
+
+### File converters
+
 The command is `atune export`, and the flags name the format. `--optuna PATH` writes
 a journal file; `--optuna-rdb PATH` writes the sqlite database. With neither, the
 journal goes to stdout. Both may be given at once, each naming its own output — see
@@ -116,7 +147,10 @@ Real round trips are an explicit ignored gate, run in CI using CPython 3.10 and
 that environment's interpreter and run the [interop gate](../project/contributing.md#the-gates).
 The tests fail if Optuna is missing or its version differs from `5.0.0`; they
 verify both constrained exports and warning-free NSGA-II/TPE continuation.
-This page has no runnable example of its own.
+The Python snapshot is exercised by the executable migration example and
+`crates/atune_py/tests/test_optuna_adapter.py`. The Rust workflow builds an
+installed wheel, requires Optuna 5.0.0, and runs that suite plus all three CPU
+callbacks with hash-pinned inputs.
 
 ## Next
 

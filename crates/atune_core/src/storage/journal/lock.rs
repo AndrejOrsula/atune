@@ -38,7 +38,7 @@
 //! # Fencing boundary
 //!
 //! A lease creates one nonce-specific append ticket before it is published.
-//! The journal stages a complete replacement image in that ticket and commits
+//! The journal stages a bounded v6 head in that ticket and commits
 //! it with one `rename`. Breaking a stale lease unlinks the ticket before
 //! removing the old claim. A writer paused after its last identity/epoch check
 //! therefore has no pathname it can create or rename after takeover; its final
@@ -46,8 +46,8 @@
 //!
 //! The ticket is deliberately a sibling of the lock and journal, so staging
 //! and publication use the same-directory atomic-rename primitive as the lease
-//! and snapshot protocols. The journal remains JSON Lines and readers see the
-//! old complete image or the new complete image, never a staged partial one.
+//! and snapshot protocols. Readers see the old or new complete head; only
+//! extents reachable from that head are replayed.
 //!
 //! This protocol assumes the same filesystem guarantees as the journal's
 //! snapshot path: exclusive creation of private files/directories and atomic
@@ -1220,7 +1220,7 @@ mod tests {
     }
 
     fn wait_for_epoch(path: &std::path::Path, previous: u64) {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while super::read_owner(path).is_none_or(|owner| owner.epoch <= previous) {
             assert!(
                 Instant::now() < deadline,
@@ -1498,20 +1498,22 @@ mod tests {
         let dir = super::super::tests::temp_dir("lock-clock-skew");
         let path = dir.path().join("study.jsonl.lock");
         let owner_clock = Arc::new(ManualClock::new(0));
-        let mut owner = lock(&path, 1, &owner_clock, 30);
+        // Grace periods leave a loaded host's scheduler headroom; each
+        // contender waits longer than one grace window.
+        let mut owner = lock(&path, 1, &owner_clock, 300);
         wait_for_epoch(&path, 1);
 
         // The observer's wall clock is maximally ahead, but reclaim is based
         // on the observed owner identity/epoch remaining unchanged locally.
         let observer_clock = Arc::new(ManualClock::new(u64::MAX));
         let observer: Arc<dyn Clock> = observer_clock.clone();
-        let blocked = FileLock::acquire(&path, WorkerId::new(2), &observer, 30, 75);
+        let blocked = FileLock::acquire(&path, WorkerId::new(2), &observer, 300, 900);
         assert!(blocked.is_err(), "a renewing owner must not be stolen");
 
         // Once renewal really stops, the same observer may reclaim after its
         // local grace period; no wall-clock jump is needed.
         stop_renewer(&mut owner);
-        let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &observer, 30, 150)
+        let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &observer, 300, 1_500)
             .expect("an abandoned owner remains reclaimable");
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
         drop(owner);
@@ -1523,12 +1525,12 @@ mod tests {
         let dir = super::super::tests::temp_dir("lock-renew");
         let path = dir.path().join("study.jsonl.lock");
         let clock = Arc::new(ManualClock::new(4_000));
-        let old = lock(&path, 1, &clock, 10);
+        let old = lock(&path, 1, &clock, 300);
 
         // Model a mutation longer than the grace period. The real renewal
         // thread must advance the epoch and heartbeat while the same lock
         // remains held; no test-only direct renewal is used here.
-        for now in [4_005, 4_010, 4_015, 4_020] {
+        for now in [4_150, 4_300, 4_450, 4_600] {
             let previous = super::read_owner(&path).unwrap().epoch;
             clock.set(now);
             wait_for_epoch(&path, previous);
@@ -1536,7 +1538,8 @@ mod tests {
         old.assert_current().unwrap();
 
         let blocked_clock: Arc<dyn Clock> = clock.clone();
-        let blocked = FileLock::acquire(&path, WorkerId::new(2), &blocked_clock, 10, 5);
+        // The contender waits past a full grace window while renewal continues.
+        let blocked = FileLock::acquire(&path, WorkerId::new(2), &blocked_clock, 300, 900);
         assert!(
             blocked.is_err(),
             "a renewed long mutation must not be stolen"

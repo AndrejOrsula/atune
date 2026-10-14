@@ -548,13 +548,13 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
         storage.snapshot().unwrap();
         let before_reopen = storage.ops().unwrap();
         assert!(
-            std::fs::read_to_string(&path)
+            String::from_utf8(storage.inner.lock().unwrap().log.virtual_stream().unwrap())
                 .unwrap()
                 .lines()
                 .any(|line| line.contains("lifecycle-claim"))
         );
         assert!(
-            std::fs::read_to_string(&path)
+            String::from_utf8(storage.inner.lock().unwrap().log.virtual_stream().unwrap())
                 .unwrap()
                 .lines()
                 .any(|line| line.contains("put-constraints"))
@@ -1420,7 +1420,11 @@ fn read_only_rejects_storage_and_snapshot_mutations_without_touching_files() {
 /// mid-write (an incomplete final line with no trailing newline).
 fn corrupt_tail(path: &Path, garbage: &[u8]) {
     use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let data_path = super::test_support::tip_path(path);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(data_path)
+        .unwrap();
     file.write_all(garbage).unwrap();
     file.flush().unwrap();
 }
@@ -1436,10 +1440,11 @@ fn a_torn_final_record_is_discarded_and_repaired() {
         (study, first)
     };
 
-    let before = std::fs::metadata(&path).unwrap().len();
+    let data_path = super::test_support::tip_path(&path);
+    let before = std::fs::read(&data_path).unwrap();
     // A worker died halfway through serializing the next record.
     corrupt_tail(&path, br#"{"record":"op","seq":9,"worker":0,"at_mil"#);
-    assert!(std::fs::metadata(&path).unwrap().len() > before);
+    assert!(std::fs::metadata(&data_path).unwrap().len() > before.len() as u64);
 
     // Opening does not choke on the stump; it replays the good prefix.
     let resumed = JournalStorage::open(&path).unwrap();
@@ -1450,25 +1455,13 @@ fn a_torn_final_record_is_discarded_and_repaired() {
     let second = resumed.create_trial(study, None).unwrap();
     assert_eq!(second.number.get(), 1);
     drop(resumed);
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().len(),
-        before + last_line_len(&path)
-    );
+    // The orphan tail stays untouched. The resumed writer uses its own file.
+    assert_eq!(&std::fs::read(&data_path).unwrap()[..before.len()], before);
+    assert_ne!(super::test_support::tip_path(&path), data_path);
 
     // And it all replays cleanly one more time.
     let again = JournalStorage::open(&path).unwrap();
     assert_eq!(again.get_trial(second.id).unwrap().number.get(), 1);
-}
-
-/// The byte length of the file's final line, newline included.
-fn last_line_len(path: &Path) -> u64 {
-    let bytes = std::fs::read(path).unwrap();
-    let without_final = &bytes[..bytes.len() - 1];
-    let start = without_final
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    (bytes.len() - start) as u64
 }
 
 #[test]
@@ -1634,7 +1627,7 @@ fn a_snapshot_offset_moved_to_another_valid_boundary_is_rejected() {
             snapshot["byte_offset"].as_u64().unwrap(),
         )
     };
-    let moved_offset = std::fs::metadata(&path).unwrap().len();
+    let moved_offset = super::test_support::logical_len(&path);
     assert!(moved_offset > snapshot_offset);
 
     rewrite_snapshot(&snapshot_path, |snapshot| {
@@ -1945,11 +1938,15 @@ fn a_sequence_gap_is_refused() {
         let storage = JournalStorage::open(&path).unwrap();
         storage.create_study(StudyConfig::new("g")).unwrap();
     }
-    // Append a record whose sequence number skips ahead.
-    corrupt_tail(
-        &path,
+    // Keep the legacy gap regression: v6 has a separate committed-extent test.
+    super::test_support::write_legacy(&path);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file,
         b"{\"record\":\"op\",\"seq\":99,\"worker\":0,\"at_millis\":0,\"op\":{\"kind\":\"heartbeat\",\"trial\":0,\"at_millis\":0}}\n",
-    );
+    ).unwrap();
     let err = JournalStorage::open(&path).unwrap_err();
     assert!(err.to_string().contains("gap or a repeat"), "{err}");
 }
@@ -2060,6 +2057,7 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
         },
     };
 
+    let reader = JournalStorage::open_read_only(&path).unwrap();
     // A: validation and staging succeed while the old generation is current.
     log.stage_append(&record, Durability::Record, &old).unwrap();
     old.assert_current().unwrap();
@@ -2098,6 +2096,11 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
     assert_ne!(after_successor, before);
     assert_eq!(std::fs::read(&path).unwrap(), after_successor);
 
+    assert_eq!(reader.ops().unwrap(), 2);
+    assert_eq!(
+        reader.get_trial(TrialId::new(0)).unwrap().worker,
+        Some(WorkerId::new(2))
+    );
     drop(old);
     drop(successor);
     let resumed = JournalStorage::with_options(
@@ -2284,10 +2287,20 @@ fn staged_bytes_and_canonical_size_match_each_fixed_image() {
         "header and two fixed mutations stage once each"
     );
     assert_eq!(canonical.len(), staged.len());
-    assert_eq!(staged, canonical, "each complete image becomes canonical");
-    assert!(staged.windows(2).all(|sizes| sizes[1] > sizes[0]));
+    assert_eq!(staged[0], canonical[0], "empty publication has no extent");
+    assert!(
+        staged[1..]
+            .iter()
+            .zip(&canonical[1..])
+            .all(|(staged, head)| staged > head)
+    );
+    assert!(
+        canonical
+            .iter()
+            .all(|size| *size <= 2 * super::extent::METADATA_BYTES as u64)
+    );
     assert_eq!(
-        staged.last().copied(),
+        canonical.last().copied(),
         Some(std::fs::metadata(&path).unwrap().len())
     );
 }
@@ -2456,7 +2469,7 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
                 ))
             },
             Log::reconcile,
-            Log::len,
+            |_| Ok(std::fs::metadata(&path).unwrap().len()),
         );
         assert!(
             result.is_ok(),
@@ -2881,8 +2894,8 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         "staged image grows beyond the pre-child canonical image"
     );
     assert!(
-        canonical[0].value.unwrap() > before,
-        "canonical-size event proves the published image grew"
+        canonical[0].value.unwrap() <= 2 * super::extent::METADATA_BYTES as u64,
+        "canonical-size event proves the head remains bounded"
     );
     assert_eq!(
         canonical[0].value,
@@ -2920,4 +2933,568 @@ fn plant_lock(path: &Path, worker: u64, at_millis: u64) {
         format!("atune-journal-lock worker={worker} at={at_millis}"),
     )
     .unwrap();
+}
+
+#[test]
+fn v6_append_writes_one_extent_and_bounded_head_at_small_and_large_history() {
+    let dir = temp_dir("v6-constant-append");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let study = storage.create_study(StudyConfig::new("constant")).unwrap();
+    let mut measured = Vec::new();
+    for history in 0..4097 {
+        if history == 0 || history == 4096 {
+            let data_path = super::test_support::tip_path(&path);
+            let before = std::fs::read(&data_path).unwrap();
+            let events = capture_metrics(|| {
+                storage
+                    .set_study_user_attr(study, "fixed", serde_json::json!(7))
+                    .unwrap();
+            });
+            let after = std::fs::read(&data_path).unwrap();
+            assert_eq!(
+                &after[..before.len()],
+                before,
+                "committed bytes must never be rewritten"
+            );
+            let extent_bytes = after.len() - before.len();
+            let head_bytes = std::fs::metadata(&path).unwrap().len();
+            assert!(head_bytes <= 2 * super::extent::METADATA_BYTES as u64);
+            let staged = events
+                .iter()
+                .find(|event| event.metric == "journal_bytes_staged")
+                .unwrap()
+                .value
+                .unwrap();
+            assert_eq!(staged, extent_bytes as u64 + head_bytes);
+            measured.push(staged);
+        } else {
+            storage
+                .set_study_user_attr(study, "fixed", serde_json::json!(7))
+                .unwrap();
+        }
+    }
+    assert!(
+        measured[1].abs_diff(measured[0]) < 128,
+        "only bounded integer widths may grow: {measured:?}"
+    );
+}
+
+#[test]
+fn v6_failed_partial_extent_rotates_without_rewriting_any_byte() {
+    let dir = temp_dir("v6-partial-rotate");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let study = storage.create_study(StudyConfig::new("rotate")).unwrap();
+    let data_path = super::test_support::tip_path(&path);
+    let before = std::fs::read(&data_path).unwrap();
+    let head = std::fs::read(&path).unwrap();
+    super::extent::fail_next_payload_write();
+    assert!(storage.create_trial(study, None).is_err());
+    let sealed = std::fs::read(&data_path).unwrap();
+    assert!(sealed.len() > before.len(), "failure leaves a torn extent");
+    assert_eq!(&sealed[..before.len()], before);
+    assert_eq!(std::fs::read(&path).unwrap(), head);
+    let reader = JournalStorage::open_read_only(&path).unwrap();
+    assert_eq!(
+        reader.ops().unwrap(),
+        1,
+        "unpublished torn extent is invisible"
+    );
+    let trial = storage.create_trial(study, None).unwrap();
+    assert_ne!(super::test_support::tip_path(&path), data_path);
+    assert_eq!(
+        std::fs::read(&data_path).unwrap(),
+        sealed,
+        "sealed file is never repaired"
+    );
+    assert_eq!(reader.get_trial(trial.id).unwrap().number.get(), 0);
+}
+
+#[test]
+fn v6_missing_short_and_corrupt_committed_extents_are_hard_errors() {
+    for fault in ["missing", "short", "checksum"] {
+        let dir = temp_dir(fault);
+        let path = dir.join("study.jsonl");
+        let storage = JournalStorage::open(&path).unwrap();
+        let study = storage.create_study(StudyConfig::new("corrupt")).unwrap();
+        let reader = JournalStorage::open_read_only(&path).unwrap();
+        storage.create_trial(study, None).unwrap();
+        let data_path = super::test_support::tip_path(&path);
+        let mut bytes = std::fs::read(&data_path).unwrap();
+        match fault {
+            "missing" => std::fs::remove_file(&data_path).unwrap(),
+            "short" => std::fs::write(&data_path, &bytes[..bytes.len() - 1]).unwrap(),
+            _ => {
+                let last = bytes.len() - 2;
+                bytes[last] ^= 1;
+                std::fs::write(&data_path, bytes).unwrap();
+            }
+        }
+        assert!(matches!(reader.ops(), Err(crate::error::Error::Storage(_))));
+        assert!(matches!(
+            JournalStorage::open_read_only(&path),
+            Err(crate::error::Error::Storage(_))
+        ));
+        assert!(matches!(
+            JournalStorage::open(&path),
+            Err(crate::error::Error::Storage(_))
+        ));
+    }
+}
+
+#[test]
+fn v1_through_v5_read_only_stay_legacy_and_writable_migrate_once() {
+    for version in 1..=5 {
+        let dir = temp_dir("legacy-migrate");
+        let path = dir.join("study.jsonl");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/goldens/journal_full_study_v{version}.jsonl"));
+        std::fs::copy(fixture, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let reader = JournalStorage::open_read_only(&path).unwrap();
+        let ops = reader.ops().unwrap();
+        drop(reader);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!super::test_support::data_dir(&path).exists());
+        let writer = JournalStorage::open(&path).unwrap();
+        assert_eq!(writer.ops().unwrap(), ops);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("{\"record\":\"header\",\"format\":6")
+        );
+        let migrated = super::test_support::virtual_bytes(&path);
+        let expected = String::from_utf8(before).unwrap().replacen(
+            &format!("\"format\":{version}"),
+            "\"format\":6",
+            1,
+        );
+        assert_eq!(migrated, expected.as_bytes());
+        drop(writer);
+        let head = std::fs::read(&path).unwrap();
+        let files = std::fs::read_dir(super::test_support::data_dir(&path))
+            .unwrap()
+            .count();
+        drop(JournalStorage::open(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), head);
+        assert_eq!(
+            std::fs::read_dir(super::test_support::data_dir(&path))
+                .unwrap()
+                .count(),
+            files
+        );
+    }
+}
+
+#[test]
+fn v6_reader_revalidates_newer_header_on_every_refresh() {
+    let dir = temp_dir("v6-refresh-version");
+    let path = dir.join("study.jsonl");
+    let storage = JournalStorage::open(&path).unwrap();
+    let reader = JournalStorage::open_read_only(&path).unwrap();
+    let newer =
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .replacen("\"format\":6", "\"format\":99", 1);
+    std::fs::write(&path, newer).unwrap();
+    assert!(matches!(
+        reader.ops(),
+        Err(crate::error::Error::Incompatible { .. })
+    ));
+    assert!(matches!(
+        storage.ops(),
+        Err(crate::error::Error::Incompatible { .. })
+    ));
+    assert!(matches!(
+        JournalStorage::open(&path),
+        Err(crate::error::Error::Incompatible { .. })
+    ));
+}
+
+#[test]
+fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
+    let dir = temp_dir("v6-post-rename-takeover");
+    let path = dir.join("study.jsonl");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    drop(
+        JournalStorage::with_options(
+            &path,
+            JournalOptions::new()
+                .clock(Arc::clone(&clock_dyn))
+                .snapshot_every(None),
+        )
+        .unwrap(),
+    );
+    let lock_path = dir.join("study.jsonl.lock");
+    let mut old = FileLock::acquire(&lock_path, WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+    let mut log = Log::open(
+        &path,
+        WorkerId::new(1),
+        clock.now_millis(),
+        &old,
+        Durability::Record,
+    )
+    .unwrap();
+    let first = OpRecord {
+        seq: 1,
+        worker: WorkerId::new(1),
+        at_millis: 1_000,
+        op: Op::CreateStudy {
+            study: crate::id::StudyId::new(0),
+            config: StudyConfig::new("post-rename"),
+        },
+    };
+    log.stage_append(&first, Durability::Record, &old).unwrap();
+    let committed: super::extent::Head =
+        serde_json::from_value(super::test_support::head(old.append_ticket_path())).unwrap();
+    let old_data_path =
+        super::test_support::data_dir(&path).join(&committed.tip.as_ref().unwrap().file);
+    let old_data = std::fs::read(&old_data_path).unwrap();
+    old.stop_renewer_for_test();
+    log.publish_append_with_refresh_and_size(
+        &old,
+        |log| {
+            clock.set(61_001);
+            let successor = FileLock::acquire(&lock_path, WorkerId::new(2), &clock_dyn, 10, 50)?;
+            let mut newer = Log::open(
+                &path,
+                WorkerId::new(2),
+                clock.now_millis(),
+                &successor,
+                Durability::Record,
+            )?;
+            newer.catch_up(&mut super::state::JournalState::default())?;
+            let second = OpRecord {
+                seq: 2,
+                worker: WorkerId::new(2),
+                at_millis: 61_001,
+                op: Op::CreateTrial {
+                    study: crate::id::StudyId::new(0),
+                    trial: TrialId::new(0),
+                    number: TrialNumber::new(0),
+                    template: None,
+                },
+            };
+            newer.append(&second, Durability::Record, &successor)?;
+            log.reconcile()
+        },
+        Log::reconcile,
+        |_| Ok(std::fs::metadata(&path).unwrap().len()),
+    )
+    .unwrap();
+    // Match the production append's post-publication bookkeeping, then apply
+    // only our own operation. Catch-up must still discover the successor's op.
+    log.adopt_committed(committed);
+    let mut state = super::state::JournalState::default();
+    state
+        .apply(&first.op, first.at_millis, first.worker)
+        .unwrap();
+    assert_eq!(log.catch_up(&mut state).unwrap(), 1);
+    assert_eq!(log.ops(), 2);
+    assert_eq!(
+        state.get_trial(TrialId::new(0)).unwrap().worker,
+        Some(WorkerId::new(2))
+    );
+    let next_lock = FileLock::acquire(&lock_path, WorkerId::new(1), &clock_dyn, 10, 50).unwrap();
+    let third = OpRecord {
+        seq: 3,
+        worker: WorkerId::new(1),
+        at_millis: 61_001,
+        op: Op::CreateTrial {
+            study: crate::id::StudyId::new(0),
+            trial: TrialId::new(1),
+            number: TrialNumber::new(1),
+            template: None,
+        },
+    };
+    log.append(&third, Durability::Record, &next_lock).unwrap();
+    assert_ne!(super::test_support::tip_path(&path), old_data_path);
+    assert_eq!(
+        std::fs::read(old_data_path).unwrap(),
+        old_data,
+        "takeover seals the predecessor's data file"
+    );
+}
+
+#[test]
+fn v6_empty_head_reopens_at_its_exact_logical_byte_cap() {
+    let dir = temp_dir("v6-logical-cap");
+    let path = dir.join("study.jsonl");
+    let options = JournalOptions::new().clock(Arc::new(ManualClock::new(0)));
+    drop(JournalStorage::with_options(&path, options.clone()).unwrap());
+    let logical = usize::try_from(super::test_support::logical_len(&path)).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > logical as u64);
+    let exact = options.clone().max_journal_bytes(logical);
+    drop(JournalStorage::open_read_only_with(&path, exact.clone()).unwrap());
+    drop(JournalStorage::with_options(&path, exact).unwrap());
+    assert!(matches!(
+        JournalStorage::open_read_only_with(&path, options.clone().max_journal_bytes(logical - 1)),
+        Err(crate::error::Error::ResourceLimit { .. })
+    ));
+    let fresh = dir.join("too-small.jsonl");
+    assert!(matches!(
+        JournalStorage::with_options(&fresh, options.max_journal_bytes(logical - 1)),
+        Err(crate::error::Error::ResourceLimit { .. })
+    ));
+    assert_eq!(
+        std::fs::metadata(fresh).unwrap().len(),
+        0,
+        "refused initial head was never published"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn v6_preserves_non_utf8_journal_paths() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = temp_dir("v6-non-utf8");
+    let path = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"study-\xff.atj".to_vec()));
+    let storage = JournalStorage::open(&path).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("opaque-path"))
+        .unwrap();
+    drop(storage);
+    let reader = JournalStorage::open_read_only(path).unwrap();
+    assert_eq!(reader.study_config(study).unwrap().name(), "opaque-path");
+}
+
+#[test]
+fn v6_snapshot_resume_applies_only_the_virtual_tail_across_many_extents() {
+    let dir = temp_dir("v6-snapshot-tail");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("snapshot-tail"))
+        .unwrap();
+    for _ in 0..3 {
+        storage.create_trial(study, None).unwrap();
+    }
+    let (repr, ops, offset) = {
+        let inner = storage.inner.lock().unwrap();
+        (inner.state.to_repr(), inner.log.ops(), inner.log.applied())
+    };
+    let latest = storage.create_trial(study, None).unwrap();
+    let limits = super::admission::JournalLimits::default();
+    let mut log = Log::open_read_only_with_limits(&path, limits).unwrap();
+    assert!(log.resume_at(ops, offset).unwrap());
+    let mut state = super::state::JournalState::from_repr_with_limits(repr, limits).unwrap();
+    assert_eq!(
+        log.catch_up(&mut state).unwrap(),
+        1,
+        "a valid snapshot must not fall back to full replay"
+    );
+    assert_eq!(state.get_trial(latest.id).unwrap().number.get(), 3);
+    assert_eq!(log.ops(), ops + 1);
+    assert_eq!(log.catch_up(&mut state).unwrap(), 0);
+}
+
+#[test]
+fn v6_snapshot_resume_accepts_a_position_inside_an_import_extent() {
+    use crate::storage::AtomicImportStorage;
+    let dir = temp_dir("v6-snapshot-import");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let batch = ImportBatch {
+        studies: (0..3)
+            .map(|number| ImportStudy {
+                config: StudyConfig::new(format!("import-{number}")),
+                user_attrs: UserAttrs::new(),
+            })
+            .collect(),
+        trials: Vec::new(),
+    };
+    storage.import_batch(&batch).unwrap();
+    let stream = super::test_support::virtual_bytes(&path);
+    let limits = super::admission::JournalLimits::default();
+    let mut state = super::state::JournalState::default();
+    let mut offset = 0;
+    for (index, line) in stream
+        .split_inclusive(|byte| *byte == b'\n')
+        .take(3)
+        .enumerate()
+    {
+        if index > 0 {
+            let super::record::Line::Op(record) =
+                super::record::decode_limited(line, offset, limits).unwrap()
+            else {
+                panic!("import operation");
+            };
+            state
+                .apply(&record.op, record.at_millis, record.worker)
+                .unwrap();
+        }
+        offset += line.len() as u64;
+    }
+    let mut log = Log::open_read_only_with_limits(&path, limits).unwrap();
+    assert!(log.resume_at(2, offset).unwrap());
+    assert_eq!(log.catch_up(&mut state).unwrap(), 1);
+    assert_eq!(state.list_studies().len(), 3);
+}
+
+#[test]
+fn v6_snapshot_resume_keeps_committed_legacy_blank_line_offsets() {
+    let dir = temp_dir("v6-snapshot-blank");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    storage
+        .create_study(StudyConfig::new("blank-offset"))
+        .unwrap();
+    drop(storage);
+    let mut legacy = super::test_support::legacy_bytes(&path);
+    legacy.extend(b"\n  \n");
+    std::fs::write(&path, legacy).unwrap();
+    let migrated =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let (repr, ops, offset) = {
+        let inner = migrated.inner.lock().unwrap();
+        (inner.state.to_repr(), inner.log.ops(), inner.log.applied())
+    };
+    let limits = super::admission::JournalLimits::default();
+    let mut log = Log::open_read_only_with_limits(&path, limits).unwrap();
+    assert!(log.resume_at(ops, offset).unwrap());
+    let mut state = super::state::JournalState::from_repr_with_limits(repr, limits).unwrap();
+    assert_eq!(log.catch_up(&mut state).unwrap(), 0);
+    assert_eq!(log.applied(), offset);
+}
+
+#[test]
+fn v6_import_preserves_a_valid_header_with_noncanonical_json_spacing() {
+    use crate::storage::AtomicImportStorage;
+    let dir = temp_dir("v6-import-header-spacing");
+    let path = dir.join("study.jsonl");
+    let options = JournalOptions::new().snapshot_every(None);
+    let storage = JournalStorage::with_options(&path, options.clone()).unwrap();
+    storage.create_study(StudyConfig::new("existing")).unwrap();
+    drop(storage);
+    let stream = String::from_utf8(super::test_support::virtual_bytes(&path))
+        .unwrap()
+        .replacen("\"format\":6", "\"format\": 6", 1);
+    super::test_support::write_v6(&path, stream.as_bytes());
+    let storage = JournalStorage::with_options(&path, options).unwrap();
+    let header = storage.inner.lock().unwrap().log.header_line().to_owned();
+    storage
+        .import_batch(&ImportBatch {
+            studies: vec![ImportStudy {
+                config: StudyConfig::new("imported"),
+                user_attrs: UserAttrs::new(),
+            }],
+            trials: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(storage.list_studies().unwrap().len(), 2);
+    assert_eq!(storage.inner.lock().unwrap().log.header_line(), header);
+    assert!(super::test_support::virtual_bytes(&path).starts_with(stream.as_bytes()));
+}
+
+#[cfg(unix)]
+#[test]
+fn v6_symlink_source_uses_the_resolved_head_data_and_lease() {
+    let dir = temp_dir("v6-symlink-source");
+    let path = dir.join("study.jsonl");
+    let alias = dir.join("alias.jsonl");
+    let original = JournalStorage::open(&path).unwrap();
+    let study = original.create_study(StudyConfig::new("alias")).unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let reader = JournalStorage::open_read_only(&alias).unwrap();
+    assert_eq!(reader.path(), alias);
+    assert_eq!(reader.study_config(study).unwrap().name(), "alias");
+    let writer = JournalStorage::open(&alias).unwrap();
+    assert_eq!(writer.path(), alias);
+    assert_eq!(writer.lock_path(), original.lock_path());
+    let trial = writer.create_trial(study, None).unwrap();
+    assert_eq!(original.get_trial(trial.id).unwrap().number.get(), 0);
+    assert_eq!(reader.get_trial(trial.id).unwrap().number.get(), 0);
+    assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+    assert!(!super::test_support::data_dir(&alias).exists());
+}
+
+#[test]
+fn journal_sync_visits_only_changed_trials() {
+    let mut state = super::state::JournalState::default();
+    let study = crate::id::StudyId::new(0);
+    state
+        .apply(
+            &Op::CreateStudy {
+                study,
+                config: StudyConfig::new("incremental-sync"),
+            },
+            0,
+            WorkerId::new(0),
+        )
+        .unwrap();
+    for id in 0..10_000 {
+        state
+            .apply(
+                &Op::CreateTrial {
+                    study,
+                    trial: TrialId::new(id),
+                    number: TrialNumber::new(id),
+                    template: None,
+                },
+                0,
+                WorkerId::new(0),
+            )
+            .unwrap();
+    }
+    let (_, cursor) = state.sync(study, Cursor::BEGIN).unwrap();
+    state
+        .apply(
+            &Op::Heartbeat {
+                trial: TrialId::new(7),
+                at_millis: 7,
+            },
+            7,
+            WorkerId::new(0),
+        )
+        .unwrap();
+    super::state::take_sync_visits();
+    let (deltas, _) = state.sync(study, cursor).unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].trial.id, TrialId::new(7));
+    assert_eq!(
+        super::state::take_sync_visits(),
+        1,
+        "incremental sync must not walk unchanged history"
+    );
+    for at_millis in [8, 9] {
+        state
+            .apply(
+                &Op::Heartbeat {
+                    trial: TrialId::new(7),
+                    at_millis,
+                },
+                at_millis,
+                WorkerId::new(0),
+            )
+            .unwrap();
+    }
+    let restored = super::state::JournalState::from_repr_with_limits(
+        state.to_repr(),
+        super::admission::JournalLimits::default(),
+    )
+    .unwrap();
+    super::state::take_sync_visits();
+    let (deltas, next) = restored.sync(study, cursor).unwrap();
+    assert_eq!(
+        deltas.len(),
+        1,
+        "multiple updates coalesce after a snapshot"
+    );
+    assert_eq!(deltas[0].trial.heartbeat_millis, Some(9));
+    assert_eq!(super::state::take_sync_visits(), 1);
+    let future = Cursor::new(u64::MAX);
+    let (deltas, next_future) = restored.sync(study, future).unwrap();
+    assert_eq!(deltas.len(), 0);
+    assert_eq!(next_future, future);
+    assert!(next.get() > cursor.get());
+    assert_eq!(super::state::take_sync_visits(), 0);
 }

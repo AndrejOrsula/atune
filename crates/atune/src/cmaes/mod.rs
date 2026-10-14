@@ -177,10 +177,12 @@
 //!
 //! # Opt-in settings
 //!
-//! Four variants from the CMA-ES literature, each **off by default**, so a
-//! sampler built with [`Cmaes::new`] samples exactly what it did before they
-//! existed and writes the same state blob. They mirror Optuna's
-//! `CmaEsSampler` options and its rules for combining them:
+//! Five settings mirror Optuna's `CmaEsSampler` options and its rules for
+//! combining them. Optuna initialization is **on by default**, promoted after
+//! paired benchmark-suite runs showed it losing no problem to the earlier
+//! default; the other four are **off by default**. A sampler built with
+//! `Cmaes::new().with_optuna_init(false)` samples exactly what the earlier
+//! default did and writes and restores the same version-1 state blob:
 //!
 //! | Setting | Algorithm | Optuna counterpart |
 //! |---|---|---|
@@ -188,6 +190,7 @@
 //! | [`with_separable`](Cmaes::with_separable) | sep-CMA-ES, a diagonal covariance (Ros & Hansen 2008) | `use_separable_cma=True` |
 //! | [`with_margin`](Cmaes::with_margin) | CMA-ES with margin for integer and stepped axes (Hamano et al. 2022) | `with_margin=True` |
 //! | [`with_warm_start`](Cmaes::with_warm_start) | WS-CMA-ES initialization from source trials (Nomura et al. 2021) | `source_trials=...` |
+//! | [`with_optuna_init`](Cmaes::with_optuna_init) (on by default) | Optuna's `σ₀ = 1/6`, one independent startup trial, and `SepCMA` bounded resampling | `CmaEsSampler` defaults |
 //!
 //! Margin and warm start cannot be combined with separable mode, as in
 //! Optuna; asking for either combination is an [`Error::Sampler`] from the
@@ -211,7 +214,11 @@
 //!   parameters, `c₁` uses the reference rank-one rate and `c_μ_full` is
 //!   multiplied by `(d + 2)/3` (Ros & Hansen 2008); at `d = 1` the factor is
 //!   `1` and the two modes coincide. [`MAX_DIMENSION`] still applies, because
-//!   the state blob keeps the full matrix layout.
+//!   the state blob keeps the full matrix layout. With [`Cmaes::with_optuna_init`],
+//!   the `h_σ` correction follows `SepCMA`'s increment-before-check generation
+//!   index; the historical default path is unchanged.
+//!   That combination also uses `SepCMA`'s recombination weights
+//!   `ln(μ + 1) − ln(i)`, rather than the historical `ln((λ + 1)/2) − ln(i)`.
 //! - **Margin.** Linear integer axes and stepped float axes with at least two
 //!   support points become CMA-ES-driven instead of independently drawn. Log
 //!   numeric axes use continuous coordinates and receive no margin. After
@@ -324,7 +331,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
-/// The default initial step size `σ₀`, in unit-hypercube coordinates.
+/// The initial step size `σ₀` without Optuna initialization, in
+/// unit-hypercube coordinates ([`Cmaes::new`] defaults to Optuna's `1/6`;
+/// this applies with [`Cmaes::with_optuna_init(false)`](Cmaes::with_optuna_init)).
 ///
 /// Hansen's rule of thumb is "about a quarter of the search interval"; the
 /// interval here is `[0, 1]` in every driven coordinate by construction, so
@@ -332,6 +341,8 @@ use std::sync::{Mutex, MutexGuard};
 /// `±2.5σ₀` of the initial mean, so the first generation covers it without
 /// wasting most of its draws on the clamp.
 pub const DEFAULT_INITIAL_SIGMA: f64 = 0.2;
+/// Optuna's default step size in unit-hypercube coordinates.
+const OPTUNA_INITIAL_SIGMA: f64 = 1.0 / 6.0;
 
 /// The largest number of CMA-ES-driven dimensions a space may declare.
 ///
@@ -407,6 +418,9 @@ const ACTIVE_EPS: f64 = 1e-8;
 const STATE_KIND: &str = "cmaes";
 /// The state blob schema version.
 const STATE_VERSION: u32 = 1;
+/// Optuna initialization changes the update equations. A separate version
+/// makes older readers reject the state instead of ignoring its new flag.
+const OPTUNA_STATE_VERSION: u32 = 2;
 
 /// The standard CMA-ES population size for `d` dimensions: `4 + ⌊3 ln d⌋`.
 ///
@@ -557,21 +571,26 @@ pub struct Cmaes {
 struct Config {
     /// The initial step size `σ₀`.
     sigma0: f64,
+    /// An explicit value from [`Cmaes::with_initial_sigma`], which takes
+    /// precedence over the Optuna-compatible default.
+    sigma0_override: bool,
     /// An explicit population size, or `None` for
     /// [`default_population_size`].
     lambda: Option<usize>,
-    /// The opt-in algorithm variants that change the search (all off by
-    /// default).
+    /// The algorithm variants that change the search (all off here;
+    /// [`Cmaes::new`] turns on Optuna initialization).
     settings: Settings,
     /// The usable source trials of [`Cmaes::with_warm_start`], or `None`.
     warm_start: Option<Vec<warm_start::Source>>,
 }
 
 impl Default for Config {
-    /// The standard defaults [`Cmaes::new`] documents.
+    /// The standard step size and population with every setting off — the
+    /// earlier default; [`Cmaes::new`] adds Optuna initialization.
     fn default() -> Self {
         Self {
             sigma0: DEFAULT_INITIAL_SIGMA,
+            sigma0_override: false,
             lambda: None,
             settings: Settings::default(),
             warm_start: None,
@@ -586,6 +605,10 @@ impl Default for Config {
 /// blob when it is the default, so a default sampler's blob is byte-for-byte
 /// the one it wrote before these settings existed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "these persisted opt-in flags are independent compatibility settings"
+)]
 struct Settings {
     /// Active covariance update with negative weights.
     #[serde(default)]
@@ -596,6 +619,18 @@ struct Settings {
     /// CMA-ES with margin on integer and stepped axes.
     #[serde(default)]
     margin: bool,
+    /// Optuna-compatible initialization and bounded offspring resampling.
+    #[serde(default, skip_serializing_if = "is_false")]
+    optuna_init: bool,
+}
+
+/// Keeps the pre-Optuna default state representation byte-identical.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Settings {
@@ -617,13 +652,33 @@ impl Default for Cmaes {
 }
 
 impl Cmaes {
-    /// A CMA-ES sampler with the standard defaults: `σ₀ = `
-    /// [`DEFAULT_INITIAL_SIGMA`], `λ = `[`default_population_size`]`(d)`, the
-    /// mean at the centre of the unit hypercube and `C = I`.
+    /// A CMA-ES sampler with the standard defaults: Optuna initialization
+    /// ([`with_optuna_init`](Cmaes::with_optuna_init)) **on**, so
+    /// `σ₀ = 1/6` and one independent startup trial, the other settings off,
+    /// `λ = `[`default_population_size`]`(d)`, the mean at the centre of the
+    /// unit hypercube and `C = I`.
+    ///
+    /// Optuna initialization became the default after the other settings.
+    /// `Cmaes::new().with_optuna_init(false)` is the earlier default
+    /// (`σ₀ = `[`DEFAULT_INITIAL_SIGMA`]), bit for bit, and the only
+    /// configuration that restores its version-1 state blobs.
+    ///
+    /// ```
+    /// use atune::cmaes::Cmaes;
+    ///
+    /// assert!(Cmaes::new().optuna_init());
+    /// assert!(!Cmaes::new().with_optuna_init(false).optuna_init());
+    /// ```
     #[must_use]
     pub fn new() -> Self {
         Self {
-            config: Config::default(),
+            config: Config {
+                settings: Settings {
+                    optuna_init: true,
+                    ..Settings::default()
+                },
+                ..Config::default()
+            },
             state: Mutex::new(CmaesState::default()),
         }
     }
@@ -637,7 +692,36 @@ impl Cmaes {
     pub fn with_initial_sigma(mut self, sigma: f64) -> Self {
         if sigma.is_finite() && sigma > 0.0 {
             self.config.sigma0 = sigma.clamp(SIGMA_MIN, SIGMA_MAX);
+            self.config.sigma0_override = true;
         }
+        self
+    }
+
+    /// Turns Optuna-compatible initialization on or off (on by default).
+    ///
+    /// On, the first trial is drawn independently while the study has no completed
+    /// trial. CMA-ES then uses `σ₀ = 1/6` in unit-hypercube coordinates. With
+    /// separable mode, out-of-bounds offspring are resampled up to `10·d` times
+    /// before clipping the final candidate. An explicit
+    /// [`with_initial_sigma`](Cmaes::with_initial_sigma) still takes precedence.
+    /// The setting changes the sampler
+    /// identity and cannot be changed when restoring its state. Its snapshots
+    /// use version 2 so older readers reject them; with it off every other
+    /// setting keeps the existing version-1 format. Off is the earlier
+    /// default (`σ₀ = `[`DEFAULT_INITIAL_SIGMA`], no independent startup
+    /// trial), which a version-1 blob needs:
+    ///
+    /// ```
+    /// use atune::cmaes::Cmaes;
+    ///
+    /// let legacy = Cmaes::new().with_optuna_init(false);
+    /// assert!(!legacy.optuna_init());
+    /// assert_eq!(legacy.initial_sigma(), atune::cmaes::DEFAULT_INITIAL_SIGMA);
+    /// assert!((Cmaes::new().initial_sigma() - 1.0 / 6.0).abs() < 1e-15);
+    /// ```
+    #[must_use]
+    pub const fn with_optuna_init(mut self, on: bool) -> Self {
+        self.config.settings.optuna_init = on;
         self
     }
 
@@ -817,7 +901,11 @@ impl Cmaes {
     /// The configured initial step size `σ₀`.
     #[must_use]
     pub const fn initial_sigma(&self) -> f64 {
-        self.config.sigma0
+        if self.config.settings.optuna_init && !self.config.sigma0_override {
+            OPTUNA_INITIAL_SIGMA
+        } else {
+            self.config.sigma0
+        }
     }
 
     /// Whether the active covariance update is on ([`Cmaes::with_active`]).
@@ -830,6 +918,12 @@ impl Cmaes {
     #[must_use]
     pub const fn separable(&self) -> bool {
         self.config.settings.separable
+    }
+
+    /// Whether Optuna-compatible initialization is on.
+    #[must_use]
+    pub const fn optuna_init(&self) -> bool {
+        self.config.settings.optuna_init
     }
 
     /// Whether CMA-ES with margin is on ([`Cmaes::with_margin`]).
@@ -1029,6 +1123,22 @@ impl Sampler for Cmaes {
         }
         let driven = self.driven_names(space)?;
 
+        // Optuna's startup threshold counts successfully completed trials.
+        // Keep this before CMA-ES initialization so the startup sample does
+        // not enter its first population.
+        if self.config.settings.optuna_init
+            && study.completed().next().is_none()
+            && !self.lock_state()?.initialised
+        {
+            for spec in space {
+                assignment.insert(
+                    spec.name(),
+                    Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?,
+                );
+            }
+            return Ok(assignment);
+        }
+
         let offspring = {
             let mut state = self.lock_state()?;
             if !state.initialised {
@@ -1173,7 +1283,21 @@ impl Sampler for Cmaes {
     /// serialized.
     fn state(&self) -> Result<Option<SamplerState>> {
         let state = self.lock_state()?;
-        Ok(Some(StateBlob::encode(STATE_KIND, STATE_VERSION, &*state)?))
+        // An initialized machine owns its equations even if a builder is
+        // later applied to the live sampler's configuration, so its own
+        // setting picks the version and the configuration it ran under can
+        // restore it; a blank machine follows the configuration.
+        let optuna_init = if state.initialised {
+            state.settings.optuna_init
+        } else {
+            self.optuna_init()
+        };
+        let version = if optuna_init {
+            OPTUNA_STATE_VERSION
+        } else {
+            STATE_VERSION
+        };
+        Ok(Some(StateBlob::encode(STATE_KIND, version, &*state)?))
     }
 
     /// Rebuilds the CMA-ES machine from a persisted blob so a reopened study
@@ -1198,7 +1322,7 @@ impl Sampler for Cmaes {
     /// claiming to be **uninitialised** really is blank rather than carrying a
     /// distribution the flag would have exempted from every check, and that the
     /// recorded `λ` matches an explicitly configured one, and that the opt-in
-    /// settings (active, separable, margin) match the configured ones, with
+    /// settings (active, separable, margin, Optuna initialization) match the configured ones, with
     /// margin's axis scaling and separable mode's diagonal covariance shaped
     /// accordingly. The one thing that
     /// cannot be checked here is the identity of the **driven parameters**,
@@ -1210,15 +1334,42 @@ impl Sampler for Cmaes {
     /// # Errors
     ///
     /// [`Error::Sampler`] if the blob is not a CMA-ES blob of the expected
-    /// version, fails any structural check, contradicts an explicitly configured
+    /// version (a version-1 blob, the legacy initialization, restores only
+    /// into [`with_optuna_init(false)`](Cmaes::with_optuna_init), and the
+    /// error says so), fails any structural check, contradicts an explicitly configured
     /// population size, or the lock is poisoned.
     /// [`Error::Storage`] if the payload cannot be
     /// decoded at all.
     fn restore_state(&self, blob: &SamplerState) -> Result<()> {
-        if !blob.is(STATE_KIND, STATE_VERSION) {
+        let version = if self.optuna_init() {
+            OPTUNA_STATE_VERSION
+        } else {
+            STATE_VERSION
+        };
+        // The two known versions are the two initializations, whose update
+        // equations differ: adopting one under the other would silently
+        // continue a different search, so the refusal names the builder that
+        // restores it.
+        if blob.kind == STATE_KIND && blob.version != version {
+            let builder = match blob.version {
+                STATE_VERSION => Some("Cmaes::new().with_optuna_init(false)"),
+                OPTUNA_STATE_VERSION => Some("Cmaes::new().with_optuna_init(true)"),
+                _ => None,
+            };
+            if let Some(builder) = builder {
+                return Err(Error::Sampler(format!(
+                    "cma-es cannot restore a {STATE_KIND}/v{} state blob into a sampler expecting \
+                     {STATE_KIND}/v{version}: v{STATE_VERSION} is the legacy initialization and \
+                     v{OPTUNA_STATE_VERSION} Optuna initialization (the default); restore it with \
+                     {builder}",
+                    blob.version
+                )));
+            }
+        }
+        if !blob.is(STATE_KIND, version) {
             return Err(Error::Sampler(format!(
                 "cma-es cannot restore a {}/v{} state blob (expected \
-                 {STATE_KIND}/v{STATE_VERSION})",
+                 {STATE_KIND}/v{version})",
                 blob.kind, blob.version
             )));
         }
@@ -1362,11 +1513,17 @@ impl Constants {
         // Optuna warns and ignores sep-CMA-ES in a one-dimensional space.
         let separable = settings.separable && dim > 1;
 
-        // w'_i = ln((λ+1)/2) − ln i, then normalized to sum to 1.
+        // SepCMA uses ln(μ+1); preserve the historical full-CMA weights on
+        // every path except the explicit Optuna-compatible separable mode.
+        let weight_base = if separable && settings.optuna_init {
+            f64::from(u16::try_from(mu + 1).unwrap_or(u16::MAX))
+        } else {
+            f64::midpoint(lambda_f, 1.0)
+        };
         let raw: Vec<f64> = (1..=mu)
             .map(|i| {
                 let i_f = f64::from(u16::try_from(i).unwrap_or(u16::MAX));
-                f64::midpoint(lambda_f, 1.0).ln() - i_f.ln()
+                weight_base.ln() - i_f.ln()
             })
             .collect();
         let sum: f64 = raw.iter().sum();
@@ -1594,7 +1751,11 @@ impl CmaesState {
         self.mu = (lambda / 2).max(1);
         self.generation = 0;
         self.mean = vec![0.5; dim];
-        self.sigma = config.sigma0.clamp(SIGMA_MIN, SIGMA_MAX);
+        self.sigma = if config.settings.optuna_init && !config.sigma0_override {
+            OPTUNA_INITIAL_SIGMA.clamp(SIGMA_MIN, SIGMA_MAX)
+        } else {
+            config.sigma0.clamp(SIGMA_MIN, SIGMA_MAX)
+        };
         self.cov = linalg::identity(dim);
         self.basis = linalg::identity(dim);
         self.scales = vec![1.0; dim];
@@ -1693,24 +1854,40 @@ impl CmaesState {
 
     /// Draws one offspring `x = clamp(m + σ·B·D·z)` from `rng`.
     fn draw_offspring(&self, rng: &mut ChaCha8Rng) -> Offspring {
-        let z = standard_normals(rng, self.dim);
         let decomposition = linalg::Decomposition {
             basis: self.basis.clone(),
             scales: self.scales.clone(),
             repaired: None,
         };
-        let step = decomposition.transform(self.dim, &z);
-        let x = (0..self.dim)
-            .map(|i| {
-                let mean = self.mean.get(i).copied().unwrap_or(0.5);
-                // `A_i = 1` off margin, and `s · 1.0` is exactly `s`.
-                let value = self.sigma.mul_add(
-                    step.get(i).copied().unwrap_or(0.0) * self.axis_scale(i),
-                    mean,
-                );
-                // `NaN.clamp` is `NaN`, so the finiteness test comes first. The
-                // sanitized state makes this unreachable; it is here so that no
-                // future change can leak a `NaN` into a parameter value.
+        let optuna_separable = self.settings.optuna_init && self.settings.separable && self.dim > 1;
+        let attempts = if optuna_separable {
+            self.dim.saturating_mul(10).saturating_add(1)
+        } else {
+            1
+        };
+        let mut last = Vec::new();
+        for _ in 0..attempts {
+            let z = standard_normals(rng, self.dim);
+            let step = decomposition.transform(self.dim, &z);
+            last = (0..self.dim)
+                .map(|i| {
+                    let mean = self.mean.get(i).copied().unwrap_or(0.5);
+                    // `A_i = 1` off margin, and `s · 1.0` is exactly `s`.
+                    self.sigma.mul_add(
+                        step.get(i).copied().unwrap_or(0.0) * self.axis_scale(i),
+                        mean,
+                    )
+                })
+                .collect();
+            if !optuna_separable || last.iter().all(|value| (0.0..=1.0).contains(value)) {
+                break;
+            }
+        }
+        let x = last
+            .into_iter()
+            .map(|value| {
+                // Keep default behavior bit-identical. In opt-in mode this is
+                // the fallback after bounded resampling.
                 if value.is_finite() {
                     value.clamp(0.0, 1.0)
                 } else {
@@ -1814,9 +1991,15 @@ impl CmaesState {
         // Heaviside step: is the path length what a converging search would show?
         // The exponent is bounded so the conversion is total; past ~2^20 the
         // correction factor is 1 to every last bit anyway.
+        // SepCMA increments its generation before testing h_sigma, so its
+        // first update uses exponent 4. Preserve the historical exponent 2
+        // unless the Optuna-compatible separable path is explicitly enabled.
+        let generation_offset =
+            u64::from(self.settings.optuna_init && self.settings.separable && self.dim > 1);
         let exponent = self
             .generation
             .saturating_add(1)
+            .saturating_add(generation_offset)
             .saturating_mul(2)
             .min(1 << 20);
         let exponent = i32::try_from(exponent).unwrap_or(i32::MAX);
@@ -2184,7 +2367,7 @@ impl CmaesState {
         if self.settings != config.settings {
             return fail(&format!(
                 "the state was saved under settings {:?} but this sampler is configured with \
-                 {:?}; active weights, separable mode and margin each define a different \
+                 {:?}; active weights, separable mode, margin and Optuna initialization each define a different \
                  search, so the saved distribution does not describe this one",
                 self.settings, config.settings
             ));

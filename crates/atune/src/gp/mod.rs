@@ -63,7 +63,10 @@
 //!
 //! # Acquisition optimization (deterministic)
 //!
-//! logEI is maximized over `[0, 1]^d` by a **seeded** candidate search: a
+//! By default GP-EI runs the Optuna-style startup and acquisition search of
+//! [`GpEi::with_optuna_search`] (see [below](self#model-depth-and-search)).
+//! With that setting off — the earlier default — logEI is maximized over
+//! `[0, 1]^d` by a **seeded** candidate search: a
 //! [`ChaCha8Rng`] keyed on the trial's
 //! [`sampler_seed`](atune_core::trial::TrialMeta::sampler_seed) (never ambient
 //! entropy) draws a candidate set, the incumbent best point is
@@ -104,11 +107,16 @@
 //! [`from_unit`](Distribution::from_unit), which is a coarse but honest v1
 //! (the opt-in [`GpEi::with_mixed_space`] is the kind-aware treatment).
 //!
-//! # Opt-in model depth
+//! # Model depth and search
 //!
-//! Five settings, each **off by default** so default seeded output and every
-//! golden is unchanged, follow Optuna's `GPSampler`
-//! (`optuna/samplers/_gp/sampler.py`, `optuna/_gp/`):
+//! Five model-depth settings and one acquisition-search setting follow
+//! Optuna's `GPSampler` (`optuna/samplers/_gp/sampler.py`, `optuna/_gp/`).
+//! The acquisition search, [`GpEi::with_optuna_search`], is **on by default**,
+//! promoted after paired benchmark-suite runs showed it losing no problem to
+//! the earlier default; `with_optuna_search(false)` restores the earlier
+//! default's search and seeded output bit for bit. The model-depth settings
+//! are each **off by default** (ARD lost problems against the promoted
+//! search, so it stays opt-in):
 //!
 //! - [`GpEi::with_ard`] — one lengthscale per dimension ([`ArdMatern52`]),
 //!   fitted by marginal likelihood plus Optuna's prior ([`Gp::fit_map`]).
@@ -122,10 +130,13 @@
 //!   (`optim_mixed.py`).
 //! - [`GpEi::with_multi_objective`] — one GP per objective and log expected
 //!   hypervolume improvement (`LogEHVI`).
+//! - [`GpEi::with_optuna_search`] (on by default) — ten independent startup
+//!   trials followed by 2048 seeded Sobol candidates and up to ten bounded
+//!   quasi-Newton starts.
 //!
-//! The settings compose, and a setting with nothing to act on (no constraint
-//! recorded, nothing running, one objective) reproduces the default proposal
-//! bit for bit.
+//! The settings compose, and a model-depth setting with nothing to act on (no
+//! constraint recorded, nothing running, one objective) reproduces the
+//! proposal without it bit for bit.
 //!
 //! [`Distribution::to_unit`]: atune_core::space::Distribution::to_unit
 //! [`Distribution::from_unit`]: atune_core::space::Distribution::from_unit
@@ -181,6 +192,16 @@ pub const DEFAULT_REFINEMENT_ROUNDS: usize = 8;
 /// so a 1-D study still collects a handful of space-filling points before the GP
 /// takes over.
 pub const MIN_WARMUP: usize = 5;
+
+/// The number of finished trials drawn independently before the Optuna-style
+/// GP search starts.
+pub const OPTUNA_STARTUP_TRIALS: usize = 10;
+
+/// The number of Sobol candidates evaluated by the Optuna-style search.
+pub const OPTUNA_CANDIDATES: usize = 2048;
+
+/// The maximum number of local quasi-Newton starts in the Optuna-style search.
+pub const OPTUNA_LOCAL_STARTS: usize = 10;
 
 /// The largest acquisition candidate set [`GpEi::with_candidates`] accepts.
 pub const MAX_CANDIDATES: usize = 8192;
@@ -926,7 +947,12 @@ impl Gp {
 /// ```
 /// use atune::sampler::GpEi;
 ///
-/// let gp = GpEi::new().with_candidates(1024).with_refinement_rounds(6);
+/// // The candidate count and refinement rounds drive the search used with
+/// // the Optuna-style search off.
+/// let gp = GpEi::new()
+///     .with_optuna_search(false)
+///     .with_candidates(1024)
+///     .with_refinement_rounds(6);
 /// assert_eq!(gp.candidates(), 1024);
 /// assert_eq!(gp.refinement_rounds(), 6);
 /// ```
@@ -948,8 +974,8 @@ struct Config {
     /// Where the GP hyperparameters come from — MLE (default) or the
     /// median heuristic.
     hyper_fit: HyperFit,
-    /// The opt-in model-depth settings, a set of `DEPTH_*` bits (all off by
-    /// default).
+    /// The model-depth and search settings, a set of `DEPTH_*` bits (only
+    /// [`DEPTH_OPTUNA_SEARCH`] on by default).
     depth: u8,
 }
 
@@ -963,6 +989,8 @@ const DEPTH_CONSTRAINTS: u8 = 1 << 2;
 const DEPTH_PENDING: u8 = 1 << 3;
 /// [`GpEi::with_multi_objective`]: log EHVI.
 const DEPTH_MULTI: u8 = 1 << 4;
+/// [`GpEi::with_optuna_search`]: Sobol candidates and bounded local search.
+const DEPTH_OPTUNA_SEARCH: u8 = 1 << 5;
 
 impl Config {
     /// Whether the `flag` setting is on.
@@ -989,9 +1017,21 @@ impl Default for GpEi {
 }
 
 impl GpEi {
-    /// A GP-EI sampler with the standard defaults ([`DEFAULT_CANDIDATES`],
-    /// [`DEFAULT_REFINEMENT_ROUNDS`], and the `max(`[`MIN_WARMUP`]`, 2·d)` warmup
-    /// floor).
+    /// A GP-EI sampler with the standard defaults: the Optuna-style startup
+    /// and acquisition search ([`with_optuna_search`](Self::with_optuna_search))
+    /// **on**, every model-depth setting off, and, for the search used with
+    /// it off, [`DEFAULT_CANDIDATES`], [`DEFAULT_REFINEMENT_ROUNDS`] and the
+    /// `max(`[`MIN_WARMUP`]`, 2·d)` warmup floor.
+    ///
+    /// The Optuna-style search became the default after the others; add
+    /// `.with_optuna_search(false)` for the earlier default's seeded output.
+    ///
+    /// ```
+    /// use atune::sampler::GpEi;
+    ///
+    /// assert!(GpEi::new().optuna_search());
+    /// assert!(!GpEi::new().with_optuna_search(false).optuna_search());
+    /// ```
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -1000,13 +1040,16 @@ impl GpEi {
                 refinement_rounds: DEFAULT_REFINEMENT_ROUNDS,
                 warmup: None,
                 hyper_fit: HyperFit::Mle,
-                depth: 0,
+                depth: DEPTH_OPTUNA_SEARCH,
             },
         }
     }
 
     /// Sets the number of random acquisition candidates, clamped to
     /// `1..=`[`MAX_CANDIDATES`].
+    ///
+    /// Read only with [`with_optuna_search(false)`](Self::with_optuna_search);
+    /// the default Optuna-style search uses [`OPTUNA_CANDIDATES`].
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
         self.config.candidates = if candidates < 1 {
@@ -1021,6 +1064,9 @@ impl GpEi {
 
     /// Sets the number of deterministic refinement rounds, clamped to
     /// `0..=`[`MAX_REFINEMENT_ROUNDS`].
+    ///
+    /// Read only with [`with_optuna_search(false)`](Self::with_optuna_search),
+    /// whose search these rounds polish.
     #[must_use]
     pub const fn with_refinement_rounds(mut self, rounds: usize) -> Self {
         self.config.refinement_rounds = if rounds > MAX_REFINEMENT_ROUNDS {
@@ -1034,6 +1080,10 @@ impl GpEi {
     /// Overrides the warmup floor: below this many completed trials the sampler
     /// draws from [`Qmc`] rather than fitting a GP. At least `2` (a GP needs two
     /// points for the median heuristic).
+    ///
+    /// Read only with [`with_optuna_search(false)`](Self::with_optuna_search);
+    /// the default search draws its first [`OPTUNA_STARTUP_TRIALS`]
+    /// independently instead.
     #[must_use]
     pub const fn with_warmup(mut self, warmup: usize) -> Self {
         self.config.warmup = Some(if warmup < 2 { 2 } else { warmup });
@@ -1075,6 +1125,45 @@ impl GpEi {
     pub const fn with_ard(mut self, on: bool) -> Self {
         self.config = self.config.with(DEPTH_ARD, on);
         self
+    }
+
+    /// Turns the Optuna-style startup and acquisition search on or off.
+    ///
+    /// On by default. On, the first [`OPTUNA_STARTUP_TRIALS`] completed trials
+    /// are sampled independently. Thereafter acquisition search evaluates
+    /// [`OPTUNA_CANDIDATES`] seeded Sobol points and refines up to
+    /// [`OPTUNA_LOCAL_STARTS`] starts with bounded L-BFGS. Off restores the
+    /// earlier default: a [`Qmc`] warmup, a seeded random candidate set and
+    /// coordinate refinement, bit for bit. It pairs with
+    /// [`with_ard`](Self::with_ard) for Optuna's ARD model.
+    ///
+    /// This overrides [`with_warmup`](Self::with_warmup),
+    /// [`with_candidates`](Self::with_candidates), and
+    /// [`with_refinement_rounds`](Self::with_refinement_rounds). It composes
+    /// with all model-depth settings. The Sobol implementation and derived
+    /// seeds are atune's, so this does not reproduce `SciPy`'s seeded points.
+    /// The best Sobol point, acquisition-weighted roulette samples without
+    /// replacement, and incumbent warm starts are all locally refined.
+    /// Continuous coordinates are preconditioned by their model lengthscales;
+    /// finite axes use discrete search and half-step padded numeric bounds.
+    /// Scalar unconstrained logEI uses analytic Matérn-5/2 gradients; other
+    /// acquisitions use bounded differences in the preconditioned space.
+    /// Bounded L-BFGS uses a projected Cauchy path, an approximate free-coordinate
+    /// correction and a strong-Wolfe line search; Optuna uses L-BFGS-B. Beyond
+    /// [`SOBOL_DIMENSIONS`](atune_core::sampler::SOBOL_DIMENSIONS),
+    /// candidate axes use QMC's deterministic uniform fallback.
+    /// Large discrete grids use deterministic moves at decreasing grid
+    /// strides; Optuna uses scalar Brent search on an interpolated acquisition.
+    #[must_use]
+    pub const fn with_optuna_search(mut self, on: bool) -> Self {
+        self.config = self.config.with(DEPTH_OPTUNA_SEARCH, on);
+        self
+    }
+
+    /// Whether the Optuna-style startup and acquisition search are on.
+    #[must_use]
+    pub const fn optuna_search(&self) -> bool {
+        self.config.has(DEPTH_OPTUNA_SEARCH)
     }
 
     /// Whether automatic relevance determination is on.
@@ -1238,9 +1327,12 @@ impl GpEi {
 
 /// The space-filling fallback used below the warmup floor and for any study
 /// GP-EI does not model (multi-objective, define-by-run): the deterministic
-/// [`Qmc`] draw.
+/// [`Qmc`] draw, in sorted-name dimension order. That order is GP-EI's own
+/// established fallback, kept when `Qmc`'s default became declaration order.
 fn warmup_draw(study: &StudyView, trial: &TrialMeta, space: &SpaceSchema) -> Result<Assignment> {
-    Qmc::new().sample_relative(study, trial, space)
+    Qmc::new()
+        .with_schema_order(false)
+        .sample_relative(study, trial, space)
 }
 
 /// Collects the completed trials as `(unit-space input, objective)` training

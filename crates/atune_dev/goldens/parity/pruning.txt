@@ -15,13 +15,13 @@
 # picks `__cos_fma`/`__exp_fma` by CPU ifunc, so two machines with the same
 # version can still differ by a ULP. If the parity gate ever reddens on a
 # float bit, this line is the first thing to compare.
-# Blessed on: linux/x86_64, ldd (Ubuntu GLIBC 2.35-0ubuntu3.14) 2.35
+# Blessed on: linux/x86_64, ldd (Ubuntu GLIBC 2.35-0ubuntu3.15) 2.35
 # Regenerate deliberately: ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden
 atune-parity/1
 study: pruning
 seed: 42
 trials: 60
 sampler: Tpe
-best.number: 19
-best.value: 0.2973653175503368
-best.param.x: 0.0010690212540404968
+best.number: 48
+best.value: 0.2968204036530273
+best.param.x: 0.0005241073567310197

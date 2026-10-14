@@ -16,6 +16,14 @@
 //!   **win-rate** over a seed sweep, asserted with real headroom below the measured
 //!   value, and the mean margin is printed, not asserted per-seed.
 //!
+//! # Which configuration the quality claims measure
+//!
+//! The win-rates and means below were measured on GP-EI's earlier default
+//! search (a QMC warmup, a seeded random candidate set, coordinate refinement),
+//! which is what the candidate-count and warmup knobs drive, so those arms set
+//! `with_optuna_search(false)` explicitly. The default Optuna search is pinned
+//! by the sampler's own tests.
+//!
 //! # Feature isolation
 //!
 //! GP-EI pulls `faer`, and it lives in the `atune` **facade**, never in
@@ -168,6 +176,7 @@ fn gp_ei_beats_random_on_an_off_grid_bowl() {
     for seed in SEEDS {
         let gp = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(256)
                 .with_hyperparameter_fit(HyperFit::MedianHeuristic),
             &problem,
@@ -254,6 +263,7 @@ fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
     for seed in SEEDS {
         let fit = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(256)
                 .with_hyperparameter_fit(HyperFit::MedianHeuristic),
             &problem,
@@ -266,6 +276,7 @@ fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
         // is the space-filling Qmc draw.
         let pure_qmc = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(256)
                 .with_hyperparameter_fit(HyperFit::MedianHeuristic)
                 .with_warmup(BUDGET + 1),
@@ -277,7 +288,7 @@ fn gp_fit_beats_pure_qmc_on_the_off_grid_bowl() {
         .final_best();
         // That arm must be exactly the standalone Qmc sequence — proof the fit
         // really is disabled, so any GP-fit advantage is the acquisition's doing.
-        let qmc = optimize(&Qmc::new(), &problem, seed, BUDGET)
+        let qmc = optimize(&Qmc::new().with_schema_order(false), &problem, seed, BUDGET)
             .unwrap()
             .final_best();
         assert_eq!(
@@ -332,6 +343,7 @@ fn a_run_is_reproducible() {
         // its seeded multi-start — is pinned by
         // [`gp_mle_default_run_is_reproducible`].
         let sampler = GpEi::new()
+            .with_optuna_search(false)
             .with_candidates(128)
             .with_hyperparameter_fit(HyperFit::MedianHeuristic);
         let a = optimize(&sampler, &problem, seed, 40).unwrap();
@@ -343,15 +355,16 @@ fn a_run_is_reproducible() {
     }
 }
 
-/// The warmup floor is exercised: with a budget below the floor the GP never
-/// fits, so GP-EI's curve equals the Qmc fallback's exactly.
+/// The warmup floor is exercised: with Optuna's search off and a budget below
+/// the floor the GP never fits, so GP-EI's curve equals the sorted-name Qmc
+/// fallback's exactly.
 #[test]
 fn below_warmup_gp_ei_equals_qmc() {
     use atune::sampler::Qmc;
     let problem = Problem::sphere(3); // floor = max(5, 2*3) = 6
     // A budget of 5 stays entirely under the warmup floor.
-    let gp = optimize(&GpEi::new(), &problem, 3, 5).unwrap();
-    let qmc = optimize(&Qmc::new(), &problem, 3, 5).unwrap();
+    let gp = optimize(&GpEi::new().with_optuna_search(false), &problem, 3, 5).unwrap();
+    let qmc = optimize(&Qmc::new().with_schema_order(false), &problem, 3, 5).unwrap();
     assert_eq!(gp, qmc, "below the warmup floor GP-EI must be the Qmc draw");
 }
 
@@ -406,6 +419,7 @@ fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
     for seed in SWEEP {
         let mle = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(96)
                 .with_hyperparameter_fit(HyperFit::Mle),
             &problem,
@@ -416,6 +430,7 @@ fn gp_mle_beats_median_heuristic_on_the_anisotropic_bowl() {
         .final_best();
         let heur = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(96)
                 .with_hyperparameter_fit(HyperFit::MedianHeuristic),
             &problem,
@@ -508,6 +523,7 @@ fn gp_mle_ablation_full_sweep() {
     for seed in SEEDS {
         let mle = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(256)
                 .with_hyperparameter_fit(HyperFit::Mle),
             &problem,
@@ -518,6 +534,7 @@ fn gp_mle_ablation_full_sweep() {
         .final_best();
         let heur = optimize(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(256)
                 .with_hyperparameter_fit(HyperFit::MedianHeuristic),
             &problem,

@@ -719,9 +719,13 @@ fn top_perf_origins(inputs: &[Vec<f64>], oriented_perf: &[f64], cap: usize) -> V
 }
 
 /// The space-filling fallback used below the warmup floor and whenever a fit is
-/// degenerate: the deterministic [`Qmc`] draw.
+/// degenerate: the deterministic [`Qmc`] draw, in sorted-name dimension order.
+/// That order is CARBS's own established fallback, kept when `Qmc`'s default
+/// became declaration order.
 fn warmup_draw(study: &StudyView, trial: &TrialMeta, space: &SpaceSchema) -> Result<Assignment> {
-    Qmc::new().sample_relative(study, trial, space)
+    Qmc::new()
+        .with_schema_order(false)
+        .sample_relative(study, trial, space)
 }
 
 impl Sampler for Carbs {

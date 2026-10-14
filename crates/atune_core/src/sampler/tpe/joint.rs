@@ -1,7 +1,7 @@
-//! The opt-in mixture of product kernels behind multivariate TPE and the
-//! discrete kernels.
+//! The mixture of product kernels behind multivariate TPE (the default) and
+//! the discrete kernels.
 //!
-//! The default estimators in [`parzen`](super::parzen) model one parameter at a
+//! The per-parameter estimators in [`parzen`](super::parzen) model one parameter at a
 //! time. [`JointParzen`] is Optuna's `_MixtureOfProductDistribution`
 //! (`optuna/samplers/_tpe/probability_distributions.py`, built by
 //! `_ParzenEstimator` in `parzen_estimator.py`), reimplemented in-house:
@@ -29,13 +29,15 @@
 //!
 //! Bandwidths follow the in-house adaptive rule the default estimator uses (the
 //! larger neighbour gap, the prior's mean included, clamped into
-//! `[sigma_min, width]`); the prior component sits at the centre of the
+//! `[sigma_min, width]`), or with [`Bandwidth::Optuna`] Optuna's per-estimator
+//! rule over the cell-extended support, or with [`Bandwidth::Sharpened`] the
+//! same gaps under a dimension-aware lower floor; the prior component sits at the centre of the
 //! support with the support's full width as its sigma, which on the unit
 //! interval is exactly the default prior.
 
 use crate::sampler::tpe::Draw;
 use crate::sampler::tpe::math::{ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf, norm_ppf};
-use crate::sampler::tpe::parzen::DENSITY_FLOOR;
+use crate::sampler::tpe::parzen::{Bandwidth, DENSITY_FLOOR, optuna_sigmas, sharpened_sigmas};
 use crate::space::{Distribution, ParamValue};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -190,6 +192,8 @@ enum Dim {
         /// Each component's log mass on the support, its truncation
         /// normalizer.
         log_mass: Vec<f64>,
+        /// `ln σ` per component, computed once rather than per evaluation.
+        ln_sigmas: Vec<f64>,
     },
     /// Categorical kernels.
     Categorical {
@@ -258,17 +262,18 @@ impl Dim {
                     mus,
                     sigmas,
                     log_mass,
+                    ln_sigmas,
                     ..
                 },
                 Query::Unit(_) | Query::Cell { .. },
             ) => {
-                let (Some(&mu), Some(&sigma), Some(&mass)) =
-                    (mus.get(k), sigmas.get(k), log_mass.get(k))
+                let (Some(&mu), Some(&sigma), Some(&mass), Some(&ln_sigma)) =
+                    (mus.get(k), sigmas.get(k), log_mass.get(k), ln_sigmas.get(k))
                 else {
                     return f64::NEG_INFINITY;
                 };
                 match query {
-                    Query::Unit(x) => ln_norm_pdf((x - mu) / sigma) - sigma.ln() - mass,
+                    Query::Unit(x) => ln_norm_pdf((x - mu) / sigma) - ln_sigma - mass,
                     // The cell mass over the cell width: the mean density
                     // across the cell. The width is shared by `l` and `g` at
                     // a point, so `log l − log g` is Optuna's mass ratio
@@ -407,8 +412,9 @@ impl JointParzen {
         specs: &[DimSpec],
         observations: &[(Vec<Draw>, f64)],
         prior_weight: f64,
-        sigma_min: f64,
+        bandwidth: impl Into<Bandwidth>,
     ) -> Self {
+        let bandwidth = bandwidth.into();
         let n = observations.len();
         let mut weights: Vec<f64> = observations.iter().map(|(_, w)| w.max(0.0)).collect();
         weights.push(prior_weight.max(0.0));
@@ -469,7 +475,13 @@ impl JointParzen {
                                 _ => prior_mu,
                             })
                             .collect();
-                        let mut sigmas = adaptive_sigmas(&mus, prior_mu, sigma_min, width);
+                        let mut sigmas = match bandwidth {
+                            Bandwidth::Floor(floor) => {
+                                adaptive_sigmas(&mus, prior_mu, floor, width)
+                            }
+                            Bandwidth::Optuna => optuna_sigmas(&mus, lo, hi),
+                            Bandwidth::Sharpened(dims) => sharpened_sigmas(&mus, lo, hi, dims),
+                        };
                         mus.push(prior_mu);
                         sigmas.push(width);
                         let log_mass = mus
@@ -479,11 +491,13 @@ impl JointParzen {
                                 log_gauss_mass((lo - mu) / sigma, (hi - mu) / sigma)
                             })
                             .collect();
+                        let ln_sigmas = sigmas.iter().map(|sigma| sigma.ln()).collect();
                         Dim::Numeric {
                             grid,
                             mus,
                             sigmas,
                             log_mass,
+                            ln_sigmas,
                         }
                     }
                 }
@@ -512,7 +526,7 @@ impl JointParzen {
     /// With `log_space` off, the components are exponentiated, summed, floored
     /// at the default estimators' density floor, and logged, as the default
     /// estimators do; with it on, the sum is a `logsumexp` with no floor (the
-    /// opt-in log-space scoring). A point outside every kernel's support in
+    /// log-space scoring). A point outside every kernel's support in
     /// log space scores `f64::MIN`, finite and below every real point.
     pub(crate) fn log_density(&self, draws: &[Draw], log_space: bool) -> f64 {
         let queries: Vec<Query> = self

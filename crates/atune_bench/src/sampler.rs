@@ -20,10 +20,12 @@
 //!
 //! Every kind is built with its default configuration; the point of the gate is
 //! to guard *those* defaults, so [`SamplerKind`] deliberately exposes no knobs.
-//! The opt-in settings (off by default in every sampler) live apart, in
-//! [`SamplerConfig`] and [`OptIn`]: only `atune-solver --opt-in` reads them, to
-//! put each on an external benchmark next to its Optuna counterpart, and the
-//! in-tree gate never does.
+//! The sampler settings live apart, in [`SamplerConfig`] and [`OptIn`]: only
+//! `atune-solver --opt-in`/`--opt-out` read them, to put each configuration on
+//! an external benchmark next to its Optuna counterpart, and the in-tree gate
+//! never does. Most settings are off by default; the
+//! [promoted](OptIn::is_default) ones are on by default and `--opt-out` turns
+//! them off, which reproduces the earlier default.
 //!
 //! # Why CARBS is not a kind
 //!
@@ -229,12 +231,14 @@ impl SamplerKind {
     }
 }
 
-/// One opt-in sampler setting an external benchmark arm can switch on.
+/// One sampler setting an external benchmark arm can switch on or off.
 ///
-/// Every setting is **off by default** in the sampler itself, and
-/// [`SamplerKind::build_for`] never applies
-/// one; a [`SamplerConfig`] carries them explicitly so `atune-solver --opt-in`
-/// can put each next to its Optuna counterpart. Only the single-objective,
+/// Most settings are **off by default** in the sampler itself;
+/// the [promoted](Self::is_default) ones
+/// are **on by default**. [`SamplerKind::build_for`] builds the sampler's own
+/// default; a [`SamplerConfig`] carries departures from it explicitly, so
+/// `atune-solver --opt-in` and `--opt-out` can put each configuration next to
+/// its Optuna counterpart. Only the single-objective,
 /// sequential settings are here: kurobako studies are single-objective and the
 /// adapter does not advertise `CONCURRENT`, so TPE's HSSP split and GP-EI's
 /// pending, constrained and multi-objective acquisitions would be inert, and
@@ -249,14 +253,27 @@ pub enum OptIn {
     /// [`Tpe::with_discrete_kernels`]: grid-cell mass for integer and stepped
     /// values, Aitchison–Aitken kernels for categoricals.
     DiscreteKernels,
+    /// [`Tpe::with_linear_split`]: the good set is `min(ceil(0.1·n), 25)`
+    /// (Optuna `TPESampler`'s default `gamma`).
+    LinearSplit,
+    /// [`Tpe::with_optuna_bandwidth`]: Optuna's per-estimator numeric
+    /// bandwidths (gaps among each estimator's observations, magic clip).
+    OptunaBandwidth,
+    /// [`Tpe::with_sharpening`]: twice the candidates, half from a sharpened
+    /// good-set mixture, scored by the sharpened ratio (atune's own).
+    Sharpening,
     /// [`Qmc::with_scramble`], seeded by the study seed (Optuna
     /// `QMCSampler(scramble=True, seed=seed)`).
     Scramble,
     /// [`Qmc::halton`]: the Halton sequence instead of Sobol (Optuna
     /// `QMCSampler(qmc_type="halton")`).
     Halton,
+    /// [`Qmc::with_schema_order`]: assign QMC dimensions by declaration order.
+    SchemaOrder,
     /// [`GpEi::with_ard`]: one Matérn-5/2 lengthscale per dimension, by MAP.
     Ard,
+    /// [`GpEi::with_optuna_search`]: Optuna-style startup and acquisition search.
+    OptunaSearch,
     /// [`GpEi::with_mixed_space`]: Hamming distance on categorical axes and
     /// exhaustive refinement of small discrete axes.
     MixedSpace,
@@ -264,6 +281,8 @@ pub enum OptIn {
     Active,
     /// [`Cmaes::with_separable`]: sep-CMA-ES (Optuna `use_separable_cma=True`).
     Separable,
+    /// [`Cmaes::with_optuna_init`]: Optuna's startup, sigma, and `SepCMA` resampling.
+    OptunaInit,
     /// [`Cmaes::with_margin`]: CMA-ES with Margin (Optuna `with_margin=True`).
     Margin,
     /// [`AutoSamplerSettings::with_gp_cost_budget`]: route `auto`'s GP-EI pick
@@ -274,16 +293,22 @@ pub enum OptIn {
 
 impl OptIn {
     /// Every setting, grouped by the sampler kind it applies to.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 17] = [
         Self::LogScoring,
         Self::Multivariate,
         Self::DiscreteKernels,
+        Self::LinearSplit,
+        Self::OptunaBandwidth,
+        Self::Sharpening,
         Self::Scramble,
         Self::Halton,
+        Self::SchemaOrder,
         Self::Ard,
+        Self::OptunaSearch,
         Self::MixedSpace,
         Self::Active,
         Self::Separable,
+        Self::OptunaInit,
         Self::Margin,
         Self::GpCostBudget,
     ];
@@ -296,12 +321,18 @@ impl OptIn {
             Self::LogScoring => "log-scoring",
             Self::Multivariate => "multivariate",
             Self::DiscreteKernels => "discrete-kernels",
+            Self::LinearSplit => "linear-split",
+            Self::OptunaBandwidth => "optuna-bandwidth",
+            Self::Sharpening => "sharpening",
             Self::Scramble => "scramble",
             Self::Halton => "halton",
+            Self::SchemaOrder => "schema-order",
             Self::Ard => "ard",
+            Self::OptunaSearch => "optuna-search",
             Self::MixedSpace => "mixed-space",
             Self::Active => "active",
             Self::Separable => "separable",
+            Self::OptunaInit => "optuna-init",
             Self::Margin => "margin",
             Self::GpCostBudget => "gp-cost-budget",
         }
@@ -311,12 +342,37 @@ impl OptIn {
     #[must_use]
     pub const fn kind(self) -> SamplerKind {
         match self {
-            Self::LogScoring | Self::Multivariate | Self::DiscreteKernels => SamplerKind::Tpe,
-            Self::Scramble | Self::Halton => SamplerKind::Sobol,
-            Self::Ard | Self::MixedSpace => SamplerKind::Gp,
-            Self::Active | Self::Separable | Self::Margin => SamplerKind::Cmaes,
+            Self::LogScoring
+            | Self::Multivariate
+            | Self::DiscreteKernels
+            | Self::LinearSplit
+            | Self::OptunaBandwidth
+            | Self::Sharpening => SamplerKind::Tpe,
+            Self::Scramble | Self::Halton | Self::SchemaOrder => SamplerKind::Sobol,
+            Self::Ard | Self::OptunaSearch | Self::MixedSpace => SamplerKind::Gp,
+            Self::Active | Self::Separable | Self::OptunaInit | Self::Margin => SamplerKind::Cmaes,
             Self::GpCostBudget => SamplerKind::Auto,
         }
+    }
+
+    /// Whether the sampler turns this setting on by default: the six
+    /// TPE parity settings, QMC schema order, GP-EI's Optuna search, and
+    /// CMA-ES Optuna initialization. Only these accept `--opt-out`, and an
+    /// `--opt-in` of one is a no-op.
+    #[must_use]
+    pub const fn is_default(self) -> bool {
+        matches!(
+            self,
+            Self::LogScoring
+                | Self::Multivariate
+                | Self::DiscreteKernels
+                | Self::LinearSplit
+                | Self::OptunaBandwidth
+                | Self::Sharpening
+                | Self::SchemaOrder
+                | Self::OptunaSearch
+                | Self::OptunaInit
+        )
     }
 
     /// Parses a flag label.
@@ -335,54 +391,119 @@ impl OptIn {
     }
 }
 
-/// A sampler kind plus the opt-in settings it runs with.
+/// A sampler kind plus the settings it departs from its default with.
 ///
 /// [`SamplerConfig::new`] carries none, and then
 /// [`build_for`](SamplerConfig::build_for) is exactly
-/// [`SamplerKind::build_for`], so a recipe without opt-ins keeps its seeded
-/// output bit for bit.
+/// [`SamplerKind::build_for`], so a recipe without opt-ins or opt-outs keeps
+/// its seeded output bit for bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SamplerConfig {
     /// The sampler kind.
     kind: SamplerKind,
-    /// The opt-in settings, each of which applies to `kind`.
+    /// The off-by-default settings switched on, each of which applies to
+    /// `kind`.
     opt_ins: std::collections::BTreeSet<OptIn>,
+    /// The [on-by-default](OptIn::is_default) settings switched off, each of
+    /// which applies to `kind`.
+    opt_outs: std::collections::BTreeSet<OptIn>,
     /// An explicit routing budget for [`OptIn::GpCostBudget`], or `None` for
     /// [`DEFAULT_GP_COST_BUDGET`].
     gp_cost_budget: Option<u64>,
 }
 
 impl SamplerConfig {
-    /// `kind` with every opt-in setting off.
+    /// `kind` with its sampler's default settings.
     #[must_use]
     pub const fn new(kind: SamplerKind) -> Self {
         Self {
             kind,
             opt_ins: std::collections::BTreeSet::new(),
+            opt_outs: std::collections::BTreeSet::new(),
             gp_cost_budget: None,
         }
     }
 
-    /// Switches `opt_in` on. Repeating a setting is a no-op.
+    /// Switches `opt_in` on. Repeating a setting is a no-op, and so is a
+    /// setting the sampler [already turns on](OptIn::is_default): it is not
+    /// recorded, so the configuration stays the default.
     ///
     /// # Errors
     ///
-    /// When `opt_in` belongs to another sampler kind, or the combination is one
-    /// the sampler refuses (CMA-ES `separable` with `margin`, as in Optuna).
+    /// When `opt_in` belongs to another sampler kind, when it was also opted
+    /// out, or when the combination is one the sampler refuses (CMA-ES
+    /// `separable` with `margin`, as in Optuna).
     pub fn with_opt_in(mut self, opt_in: OptIn) -> Result<Self, String> {
-        if opt_in.kind() != self.kind {
-            return Err(format!(
-                "opt-in `{}` applies to --sampler {}, not --sampler {}",
-                opt_in.label(),
-                opt_in.kind().label(),
-                self.kind.label()
-            ));
+        self.check_kind("opt-in", opt_in)?;
+        if self.opt_outs.contains(&opt_in) {
+            return Err(Self::conflict(opt_in));
         }
-        self.opt_ins.insert(opt_in);
+        if !opt_in.is_default() {
+            self.opt_ins.insert(opt_in);
+        }
         if self.kind == SamplerKind::Cmaes {
             self.cmaes()?;
         }
         Ok(self)
+    }
+
+    /// Switches the [on-by-default](OptIn::is_default) setting `opt_out` off,
+    /// restoring that part of the sampler's earlier default. Repeating a
+    /// setting is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// When `opt_out` belongs to another sampler kind or is off by default
+    /// already, or when the combination is one the sampler refuses. (An
+    /// earlier `--opt-in` of the same setting recorded nothing, so this call
+    /// cannot see it; [`SolverArgs::parse`](crate::kurobako::SolverArgs::parse)
+    /// refuses that pair from the command line.)
+    pub fn with_opt_out(mut self, opt_out: OptIn) -> Result<Self, String> {
+        self.check_kind("opt-out", opt_out)?;
+        if !opt_out.is_default() {
+            let promoted: Vec<&str> = OptIn::ALL
+                .iter()
+                .filter(|opt| opt.is_default() && opt.kind() == self.kind)
+                .map(|opt| opt.label())
+                .collect();
+            let want = if promoted.is_empty() {
+                format!("--sampler {} has none", self.kind.label())
+            } else {
+                format!("want {}", promoted.join("|"))
+            };
+            return Err(format!(
+                "opt-out `{}` is already off by default; only an on-by-default setting \
+                 can be opted out ({want})",
+                opt_out.label()
+            ));
+        }
+        self.opt_outs.insert(opt_out);
+        if self.kind == SamplerKind::Cmaes {
+            self.cmaes()?;
+        }
+        Ok(self)
+    }
+
+    /// Refuses a setting of another sampler kind.
+    fn check_kind(&self, flag: &str, setting: OptIn) -> Result<(), String> {
+        if setting.kind() == self.kind {
+            return Ok(());
+        }
+        Err(format!(
+            "{flag} `{}` applies to --sampler {}, not --sampler {}",
+            setting.label(),
+            setting.kind().label(),
+            self.kind.label()
+        ))
+    }
+
+    /// The message for a setting both opted in and out.
+    #[must_use]
+    pub fn conflict(setting: OptIn) -> String {
+        format!(
+            "`{}` is given to both --opt-in and --opt-out",
+            setting.label()
+        )
     }
 
     /// Switches [`OptIn::GpCostBudget`] on with an explicit per-ask budget in
@@ -403,15 +524,34 @@ impl SamplerConfig {
         self.kind
     }
 
-    /// The opt-in settings, in [`OptIn::ALL`] order.
+    /// The off-by-default settings switched on, in [`OptIn::ALL`] order.
     pub fn opt_ins(&self) -> impl Iterator<Item = OptIn> + '_ {
         self.opt_ins.iter().copied()
     }
 
-    /// Whether `opt_in` is on.
+    /// The on-by-default settings switched off, in [`OptIn::ALL`] order.
+    pub fn opt_outs(&self) -> impl Iterator<Item = OptIn> + '_ {
+        self.opt_outs.iter().copied()
+    }
+
+    /// Whether `setting` is on in the configured sampler: opted in, or on by
+    /// default and not opted out.
     #[must_use]
-    pub fn has(&self, opt_in: OptIn) -> bool {
-        self.opt_ins.contains(&opt_in)
+    pub fn has(&self, setting: OptIn) -> bool {
+        self.opt_ins.contains(&setting)
+            || (setting.is_default()
+                && setting.kind() == self.kind
+                && !self.opt_outs.contains(&setting))
+    }
+
+    /// The opt-out labels joined by `,`, or `None` when there are none.
+    #[must_use]
+    pub fn opt_out_label(&self) -> Option<String> {
+        if self.opt_outs.is_empty() {
+            return None;
+        }
+        let labels: Vec<&str> = self.opt_outs().map(OptIn::label).collect();
+        Some(labels.join(","))
     }
 
     /// The opt-in labels joined by `,`, or `None` when there are none; with an
@@ -438,6 +578,9 @@ impl SamplerConfig {
             .with_log_scoring(self.has(OptIn::LogScoring))
             .with_multivariate(self.has(OptIn::Multivariate))
             .with_discrete_kernels(self.has(OptIn::DiscreteKernels))
+            .with_linear_split(self.has(OptIn::LinearSplit))
+            .with_optuna_bandwidth(self.has(OptIn::OptunaBandwidth))
+            .with_sharpening(self.has(OptIn::Sharpening))
     }
 
     /// The configured QMC sampler for a study seeded `seed` (meaningful for
@@ -448,7 +591,8 @@ impl SamplerConfig {
             Qmc::halton()
         } else {
             Qmc::new()
-        };
+        }
+        .with_schema_order(self.has(OptIn::SchemaOrder));
         if self.has(OptIn::Scramble) {
             qmc.with_scramble(seed)
         } else {
@@ -461,6 +605,7 @@ impl SamplerConfig {
     pub fn gp(&self) -> GpEi {
         GpEi::new()
             .with_ard(self.has(OptIn::Ard))
+            .with_optuna_search(self.has(OptIn::OptunaSearch))
             .with_mixed_space(self.has(OptIn::MixedSpace))
     }
 
@@ -471,6 +616,7 @@ impl SamplerConfig {
     /// The sampler's refusal of `separable` with `margin`.
     pub fn cmaes(&self) -> Result<Cmaes, String> {
         Cmaes::new()
+            .with_optuna_init(self.has(OptIn::OptunaInit))
             .with_active(self.has(OptIn::Active))
             .with_separable(self.has(OptIn::Separable))
             .and_then(|cmaes| cmaes.with_margin(self.has(OptIn::Margin)))
@@ -490,8 +636,8 @@ impl SamplerConfig {
 
     /// Builds a fresh sampler for a study of this shape seeded `seed`.
     ///
-    /// Without opt-ins this is [`SamplerKind::build_for`] itself, so the
-    /// default path cannot drift. `seed` is read only by `scramble`.
+    /// Without opt-ins or opt-outs this is [`SamplerKind::build_for`] itself,
+    /// so the default path cannot drift. `seed` is read only by `scramble`.
     ///
     /// # Errors
     ///
@@ -504,7 +650,7 @@ impl SamplerConfig {
         directions: &[Direction],
         seed: u64,
     ) -> Result<Arc<dyn Sampler>, String> {
-        if self.opt_ins.is_empty() {
+        if self.opt_ins.is_empty() && self.opt_outs.is_empty() {
             return Ok(self.kind.build_for(space, budget, directions));
         }
         Ok(match self.kind {
@@ -625,6 +771,101 @@ mod tests {
             assert_eq!(suggested_points(&*sampler, &problem, 5, 16).len(), 16);
         }
         assert!(OptIn::parse("nope").unwrap_err().contains("log-scoring|"));
+    }
+
+    /// Opting out of every promoted setting of a kind draws exactly the
+    /// earlier default sampler (each setting's `with_*(false)` builder), and
+    /// an opt-in of a promoted setting leaves the configuration the default.
+    #[test]
+    fn opting_out_of_the_promoted_settings_draws_the_earlier_default() {
+        use atune::sampler::{Cmaes, GpEi};
+        use atune_core::sampler::{Qmc, Sampler, Tpe};
+        use std::sync::Arc;
+
+        let problem = Problem::shifted_sphere(2);
+        let space = problem.schema().unwrap();
+        let budget = Budget::trials(24);
+        let earlier: [(SamplerKind, Arc<dyn Sampler>); 4] = [
+            (
+                SamplerKind::Tpe,
+                Arc::new(
+                    Tpe::new()
+                        .with_log_scoring(false)
+                        .with_multivariate(false)
+                        .with_discrete_kernels(false)
+                        .with_linear_split(false)
+                        .with_optuna_bandwidth(false)
+                        .with_sharpening(false),
+                ),
+            ),
+            (
+                SamplerKind::Sobol,
+                Arc::new(Qmc::new().with_schema_order(false)),
+            ),
+            (
+                SamplerKind::Gp,
+                Arc::new(GpEi::new().with_optuna_search(false)),
+            ),
+            (
+                SamplerKind::Cmaes,
+                Arc::new(Cmaes::new().with_optuna_init(false)),
+            ),
+        ];
+        for (kind, legacy) in earlier {
+            let promoted: Vec<OptIn> = OptIn::ALL
+                .into_iter()
+                .filter(|opt| opt.is_default() && opt.kind() == kind)
+                .collect();
+            assert!(!promoted.is_empty(), "{kind:?}");
+            let mut opted_in = SamplerConfig::new(kind);
+            let mut opted_out = SamplerConfig::new(kind);
+            for opt in &promoted {
+                assert!(opted_out.has(*opt), "{opt:?} is on by default");
+                opted_in = opted_in.with_opt_in(*opt).unwrap();
+                opted_out = opted_out.with_opt_out(*opt).unwrap();
+                assert!(!opted_out.has(*opt), "{opt:?} opted out");
+            }
+            assert_eq!(opted_in, SamplerConfig::new(kind), "{kind:?}");
+            assert_eq!(opted_out.opt_outs().collect::<Vec<_>>(), promoted);
+            let configured = opted_out
+                .build_for(&space, &budget, SINGLE_OBJECTIVE, 11)
+                .unwrap();
+            let points = suggested_points(&*configured, &problem, 11, 24);
+            assert_eq!(
+                points,
+                suggested_points(&*legacy, &problem, 11, 24),
+                "{kind:?}"
+            );
+            // Sorted names and definition order coincide for `x0`, `x1`, so
+            // the QMC opt-out is observable only on a permuted domain (the
+            // kurobako adapter tests cover it).
+            if kind != SamplerKind::Sobol {
+                let bare = kind.build_for(&space, &budget, SINGLE_OBJECTIVE);
+                assert_ne!(
+                    points,
+                    suggested_points(&*bare, &problem, 11, 24),
+                    "{kind:?}: the opt-outs must leave the default"
+                );
+            }
+        }
+        // Only promoted settings can be opted out, and never both ways.
+        for opt in OptIn::ALL {
+            let config = SamplerConfig::new(opt.kind());
+            if opt.is_default() {
+                let out = config.clone().with_opt_out(opt).unwrap();
+                assert!(out.with_opt_in(opt).unwrap_err().contains("both"));
+                let in_then_out = config.with_opt_in(opt).unwrap().with_opt_out(opt);
+                assert!(
+                    in_then_out.is_ok(),
+                    "{opt:?}: a no-op opt-in records nothing"
+                );
+            } else {
+                let err = config.clone().with_opt_out(opt).unwrap_err();
+                assert!(err.contains("already off by default"), "{opt:?}: {err}");
+                let on = config.with_opt_in(opt).unwrap();
+                assert!(on.has(opt));
+            }
+        }
     }
 
     /// A configuration without opt-ins draws exactly what the bare kind draws,

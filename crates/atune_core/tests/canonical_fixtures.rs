@@ -15,6 +15,9 @@
 //! `Study` seams below.  They are deliberately copied before any writable
 //! consumer opens them; the source bytes are immutable test input.
 
+#[path = "support/journal.rs"]
+mod journal_support;
+
 use atune_core::OperationId;
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -438,7 +441,10 @@ fn generated(name: &str, build: fn(&Path)) -> Vec<u8> {
     let dir = TempDir::new(name);
     let path = dir.join("study.atj");
     build(&path);
-    normalise(&std::fs::read(path).expect("read generated fixture"))
+    // These shared fixtures remain v5 compatibility inputs. V6 physical
+    // framing is pinned separately by journal_goldens; compare its virtual
+    // record stream here to preserve the cross-surface observation contract.
+    normalise(&journal_support::legacy_bytes(&path))
 }
 
 #[derive(Debug, Deserialize)]

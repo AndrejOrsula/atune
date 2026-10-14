@@ -157,7 +157,7 @@ impl SamplerChoice {
                 "CMA-ES samples generations from a multivariate normal distribution whose mean and covariance adapt to the ranked results."
             }
             Self::GpEi => {
-                "GP-EI draws its first 5 trials uniformly, then fits a Gaussian process to the results and proposes the point of highest expected improvement. Here its kernel uses closed-form hyperparameters, so each trial fits in a frame."
+                "GP-EI draws its first 5 trials uniformly, then fits a Gaussian process to the results and proposes the point of highest expected improvement. Here its kernel uses closed-form hyperparameters, so each trial fits in a frame, and it searches a seeded random candidate set (atune's earlier GP-EI search) rather than the default Optuna-style search."
             }
             Self::Nsga2 => {
                 "NSGA-II breeds generations of 16 by tournament selection, simulated binary crossover and polynomial mutation; with one objective it is an elitist genetic algorithm."
@@ -202,7 +202,16 @@ impl SamplerChoice {
                 built.cmaes = Some(Arc::clone(&cmaes));
                 cmaes
             }
-            Self::GpEi => Arc::new(GpEi::new().with_hyperparameter_fit(HyperFit::MedianHeuristic)),
+            // The earlier search, not the default Optuna-style one: its
+            // continuous L-BFGS refinement turns last-bit differences between
+            // the native and wasm builds' `exp`, `ln` and faer kernels into
+            // fourth-decimal differences, so the page would not list the
+            // host's trials to the displayed precision.
+            Self::GpEi => Arc::new(
+                GpEi::new()
+                    .with_optuna_search(false)
+                    .with_hyperparameter_fit(HyperFit::MedianHeuristic),
+            ),
             Self::Nsga2 => Arc::new(Nsga2::with_population_size(NSGA2_POPULATION)?),
             Self::Dehb => {
                 let dehb = Arc::new(Dehb::new(1, STEPS)?);

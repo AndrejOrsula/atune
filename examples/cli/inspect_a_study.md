@@ -7,8 +7,9 @@ running, from another terminal, without slowing it down or risking it; and none 
 it needs a server, a database or a browser.
 
 The directory this page runs in contains one study, `thermostat.atj`. It is
-exactly what the tuning page produced — twelve trials of a simulated thermostat,
-searching two controller gains:
+what the tuning page's command produced under atune's earlier, univariate TPE
+default — twelve trials of a simulated thermostat, searching two controller
+gains:
 
 ```console
 $ atune best --study thermostat.atj

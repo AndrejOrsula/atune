@@ -17,7 +17,12 @@ combinations) in the browser, checks the default CartPole page (its
 landscape computed in the page, the policy panel, the copy) and captures it
 mid-run and done, then types, applies, links and draws custom functions
 and runs the `CONFIGURED_RUNS` with the seed, trial count, speed and
-view set from the query and from the controls. Every browser run must
+view set from the query and from the controls. It also checks the
+portfolio's demo kit v1: its script and tokens, its scheme order (dark by
+default whatever the system prefers, then a choice saved by the header's
+toggle, a `#light`/`#dark` fragment over that, and an embedding page's scheme,
+followed live, over all), the toggle hidden when embedded, the links back to
+the portfolio, and the status wording. Every browser run must
 list the host's trials exactly as the page's table formats them.
 Bit-exactness is per platform for samplers that use transcendental functions
 (`docs/concepts/determinism.md`), so only the unscheduled Random digests
@@ -48,6 +53,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "atune_gui" / "scripts"))
@@ -150,17 +156,26 @@ CONFIGURED_RUNS = (
 # The speed slider's positions, slowest first (`app::Pace::ALL`).
 PACES = ("crawl", "slow", "normal", "quick", "fast", "max")
 EMBED_PAGE = """<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>embed</title></head><body>
+<html data-theme="dark"><head><meta charset="utf-8"><title>embed</title></head><body>
 <script>
   window.__messages = [];
   window.addEventListener("message", (event) => {
     window.__messages.push({origin: event.origin, data: event.data});
   });
+  // The host's scheme must outrank a saved choice and a fragment.
+  localStorage.setItem("theme", "light");
 </script>
 <div style="height: 1400px">The demo is below the fold; loading it must not scroll here.</div>
-<iframe id="demo" src="/0.1.0/demo/" width="1100" height="760"></iframe>
+<iframe id="demo" src="/0.1.0/demo/#light" width="1100" height="760"></iframe>
 </body></html>
 """
+# The demo kit v1's `--demo-bg` in each scheme, as computed styles report it.
+KIT_LIGHT_BACKGROUND = "rgb(255, 255, 255)"
+KIT_DARK_BACKGROUND = "rgb(31, 31, 31)"
+KIT_HOME = {
+    "header": "https://andrejorsula.github.io/",
+    "footer": "https://andrejorsula.github.io/demos/",
+}
 CLAIM_WORDS = ("outperform", "better than", "beats", "superior", "worse than", "wins")
 
 
@@ -1431,6 +1446,39 @@ def gallery_and_embed(browser: Browser, timeout: float) -> dict:
             f"loading the embedded demo scrolled the parent to {scrolled}",
         )
         results["embed"] = message
+        # Demo kit: the frame follows the embedding page's scheme, live, over
+        # its saved choice and fragment, and hides its links back to the
+        # portfolio and its scheme toggle.
+        frame = "document.getElementById('demo').contentWindow"
+        embedded = page.evaluate(
+            f"(() => {{ const w = {frame}; const root = w.document.documentElement; return {{"
+            "theme: root.dataset.theme ?? null, embedded: root.hasAttribute('data-embedded'),"
+            "scheme: w.demoTheme(), background: w.getComputedStyle(root).backgroundColor,"
+            "saved: w.localStorage.getItem('theme'), hash: w.location.hash,"
+            "homes: [...w.document.querySelectorAll('.demo-home')].map(a => a.offsetParent === null),"
+            "toggles: [...w.document.querySelectorAll('[data-demo-theme-toggle]')].map(b => b.offsetParent === null)}; })()"
+        )
+        check(
+            embedded["theme"] == "dark"
+            and embedded["embedded"]
+            and embedded["scheme"] == "dark"
+            and embedded["background"] == KIT_DARK_BACKGROUND
+            and embedded["saved"] == "light"
+            and embedded["hash"] == "#light"
+            and embedded["homes"] == [True, True]
+            and embedded["toggles"] == [True],
+            f"embedded demo kit state {embedded}",
+        )
+        page.evaluate("document.documentElement.dataset.theme = 'light'")
+        followed = wait_for(
+            page,
+            f"{frame}.demoTheme() === 'light' ? {frame}.getComputedStyle("
+            f"{frame}.document.documentElement).backgroundColor : null",
+            timeout,
+            "the frame following the parent's light scheme",
+        )
+        check(followed == KIT_LIGHT_BACKGROUND, f"light frame background {followed}")
+        results["embed_kit"] = {"dark": embedded, "light_background": followed}
     finally:
         page.disconnect()
     return results
@@ -1554,6 +1602,161 @@ def scenario_narrow(browser: Browser, expect: str, out: Path, timeout: float) ->
     return results
 
 
+def kit_scheme(page: DevTools) -> dict[str, object]:
+    """The page's scheme, saved choice, fragment and header toggle."""
+
+    value = page.evaluate(
+        "(() => { const root = document.documentElement;"
+        " const toggle = document.querySelector('header [data-demo-theme-toggle]');"
+        " const box = toggle ? toggle.getBoundingClientRect() : null; return {"
+        "theme: root.dataset.theme ?? null, scheme: window.demoTheme(),"
+        "saved: localStorage.getItem('theme'), hash: location.hash, search: location.search,"
+        "background: getComputedStyle(root).backgroundColor,"
+        "toggle: box && toggle.offsetParent !== null ? {x: box.left + box.width / 2,"
+        " y: box.top + box.height / 2, width: box.width, height: box.height,"
+        " pressed: toggle.getAttribute('aria-pressed')} : null}; })()"
+    )
+    if not isinstance(value, dict):
+        raise Failure(f"unexpected scheme {value!r}")
+    return value
+
+
+def click_kit_toggle(
+    page: DevTools, timeout: float, expected: str
+) -> dict[str, object]:
+    """Clicks the header's scheme toggle as a pointer does."""
+
+    toggle = kit_scheme(page)["toggle"]
+    check(isinstance(toggle, dict), "the header has no visible scheme toggle")
+    for kind in ("mousePressed", "mouseReleased"):
+        mouse(page, kind, toggle["x"], toggle["y"], kind == "mousePressed")
+    wait_for(
+        page,
+        f"window.demoTheme() === {json.dumps(expected)}",
+        timeout,
+        f"the toggle to switch to {expected}",
+    )
+    return kit_scheme(page)
+
+
+def reload_kit(page: DevTools, timeout: float) -> dict[str, object]:
+    page.evaluate("(window.__before_reload = true)")
+    page.call("Page.reload")
+    wait_for(page, "!window.__before_reload", timeout, "the reloaded page")
+    ready(page, timeout)
+    return kit_scheme(page)
+
+
+def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
+    """The portfolio's demo kit v1: its scripts, scheme order, toggle, links and words."""
+    results = {}
+    # Dark by default: the system preference is not consulted.
+    page = browser.page(
+        f"{VERSION_PATH}?sampler=gp",
+        media=[{"name": "prefers-color-scheme", "value": "light"}],
+    )
+    try:
+        ready(page, timeout)
+        kit = page.evaluate(
+            "(() => { const root = document.documentElement; return {"
+            "theme: root.dataset.theme ?? null, scheme: window.demoTheme(),"
+            "embedded: root.hasAttribute('data-embedded'),"
+            "background: getComputedStyle(root).backgroundColor,"
+            "accent: getComputedStyle(root).getPropertyValue('--demo-accent').trim(),"
+            "scripts: [...document.scripts].map(s => s.getAttribute('src')).filter(Boolean),"
+            "sheets: [...document.querySelectorAll('link[rel=stylesheet]')].map(l => l.getAttribute('href')),"
+            "icon: document.querySelector('link[rel=icon]')?.getAttribute('href') ?? null,"
+            "homes: Object.fromEntries([...document.querySelectorAll('.demo-home')].map(a =>"
+            " [a.closest('footer') ? 'footer' : 'header', a.offsetParent !== null ? a.href : null]))}; })()"
+        )
+        check(
+            kit["theme"] == "dark"
+            and kit["scheme"] == "dark"
+            and not kit["embedded"]
+            and kit["background"] == KIT_DARK_BACKGROUND
+            and kit["accent"] == "#7c91d9",
+            f"a light system scheme without a fragment or saved choice did not open dark: {kit}",
+        )
+        check(
+            "./demo-kit/theme.js" in kit["scripts"]
+            and kit["sheets"][:1] == ["./demo-kit/tokens.css"]
+            and kit["icon"] == "https://andrejorsula.github.io/img/favicon.svg",
+            f"kit assets {kit}",
+        )
+        check(kit["homes"] == KIT_HOME, f"links back to the portfolio {kit['homes']}")
+        scheme = kit_scheme(page)
+        toggle = scheme["toggle"]
+        check(
+            isinstance(toggle, dict)
+            and toggle["width"] == toggle["height"] == 28
+            and toggle["pressed"] == "true"
+            and scheme["saved"] is None,
+            f"the header's scheme toggle in the default dark scheme: {scheme}",
+        )
+        results["dark"] = kit
+        results["dark_capture"] = capture(page, out, "desktop-kit-dark-gp", (1280, 800))
+        # The toggle switches the page and the canvas live and saves the choice.
+        light = click_kit_toggle(page, timeout, "light")
+        check(
+            light["theme"] == "light"
+            and light["saved"] == "light"
+            and light["background"] == KIT_LIGHT_BACKGROUND
+            and light["toggle"]["pressed"] == "false",
+            f"the toggle did not switch to a saved light scheme: {light}",
+        )
+        results["light"] = light
+        results["light_capture"] = capture(
+            page, out, "desktop-kit-light-gp", (1280, 800)
+        )
+        # A fragment outranks the saved choice, live and on load.
+        page.evaluate("location.hash = 'dark'")
+        background = wait_for(
+            page,
+            "window.demoTheme() === 'dark' ? getComputedStyle(document.documentElement).backgroundColor : null",
+            timeout,
+            "the #dark fragment",
+        )
+        check(background == KIT_DARK_BACKGROUND, f"#dark background {background}")
+        fragment = reload_kit(page, timeout)
+        check(
+            fragment["theme"] == "dark"
+            and fragment["hash"] == "#dark"
+            and fragment["saved"] == "light",
+            f"the #dark fragment did not win over the saved light scheme: {fragment}",
+        )
+        # The toggle drops the fragment, which would otherwise outrank it.
+        toggled = click_kit_toggle(page, timeout, "light")
+        check(
+            toggled["theme"] == "light"
+            and toggled["hash"] == ""
+            and toggled["search"] == "?sampler=gp"
+            and toggled["saved"] == "light",
+            f"the toggle kept the #dark fragment: {toggled}",
+        )
+        # The saved choice outranks the dark default on the next visit.
+        saved = reload_kit(page, timeout)
+        check(
+            saved["theme"] == "light" and saved["background"] == KIT_LIGHT_BACKGROUND,
+            f"the saved light scheme did not survive a reload: {saved}",
+        )
+        results["fragment"] = fragment
+        results["saved"] = saved
+    finally:
+        page.disconnect()
+    # The wasm replaces the status at once, so read the served page's.
+    with urllib.request.urlopen(
+        f"{browser.origin}{VERSION_PATH}", timeout=timeout
+    ) as response:
+        served = response.read().decode("utf-8")
+    loading = re.search(r'id="atune-status"[^>]*>([^<]*)<', served)
+    check(
+        loading is not None and loading.group(1) == "Loading the atune demo…",
+        f"the served status line reads {loading and loading.group(1)!r}",
+    )
+    results["loading"] = loading.group(1)
+    return results
+
+
 def scenario_dark_reduced_motion(browser: Browser, out: Path, timeout: float) -> dict:
     page = browser.page(
         f"{VERSION_PATH}?sampler=tpe",
@@ -1573,7 +1776,7 @@ def scenario_dark_reduced_motion(browser: Browser, out: Path, timeout: float) ->
             "getComputedStyle(document.documentElement).backgroundColor"
         )
         check(
-            background == "rgb(14, 15, 19)",
+            background == KIT_DARK_BACKGROUND,
             f"dark scheme did not apply: {background}",
         )
         for _ in range(12):
@@ -1672,6 +1875,7 @@ def main() -> int:
             report["dark_reduced_motion"] = scenario_dark_reduced_motion(
                 browser, args.out, args.timeout
             )
+            report["demo_kit"] = scenario_demo_kit(browser, args.out, args.timeout)
             report["custom"] = scenario_custom(browser, args.out, args.timeout)
             report["configured"] = scenario_configured(
                 browser, configured, args.out, args.timeout

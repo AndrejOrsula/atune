@@ -11,6 +11,11 @@ is published in two places on purpose.
   [`atune_derive`](https://docs.rs/atune_derive). It builds every crate feature,
   and each gated item carries a badge saying which feature it needs.
 
+- **This site** carries `cargo doc --workspace --all-features` for the exact
+  version of the documentation you are reading, including the crates that are
+  never published to crates.io and so will never appear on `docs.rs`:
+  {{ api("atune_bench") }}, {{ api("atune_dev") }}, {{ api("atune_gui") }},
+  {{ api("atune_plugin_example") }} and {{ api("atune_showcase") }}.
 
   The four publishable crates are here too, at the version you are reading:
   {{ api("atune", lang="rust") }}, {{ api("atune_core", lang="rust") }},

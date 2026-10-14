@@ -213,6 +213,7 @@ nav:
       - howto/multi-objective-and-constraints.md
       - howto/migrate-from-optuna.md
       - howto/optuna-interop.md
+      - howto/training-callbacks.md
       - howto/inspect-a-study.md
       - howto/read-a-doctor-report.md
   - Concepts:

@@ -44,8 +44,20 @@ The relevant flags are:
   solver. Repeat the study budget here when using `auto`, whose picker depends
   on it; this flag is inert for other samplers.
 - Repeatable `--opt-in <setting>` enables an off-by-default sampler setting
-  per run. Supported settings and incompatible combinations are
-  validated by the adapter; settings are recorded in the solver spec.
+  — `scramble` and `halton` for QMC, `ard` and `mixed-space`
+  for GP, `active`, `separable`, and `margin` for CMA-ES, and `gp-cost-budget`
+  for `auto`. Naming a setting that is already on by default is accepted as a
+  no-op.
+- Repeatable `--opt-out <setting>` disables an on-by-default setting,
+  restoring that part of the sampler's earlier default: TPE's `log-scoring`,
+  `multivariate`, `discrete-kernels`, `linear-split`, `optuna-bandwidth`, and
+  `sharpening`; QMC's `schema-order` (declared-order dimensions; off maps them
+  in sorted name order); GP's `optuna-search` (ten-trial independent startup
+  and 2048-point Sobol/L-BFGS acquisition search; off is the QMC warmup and
+  random-candidate search); and CMA-ES's `optuna-init` (Optuna's startup and
+  initialization). The adapter validates settings, refuses one given to both
+  flags and incompatible combinations, and records opt-ins and opt-outs in the
+  solver spec.
 - `--gp-cost-budget <units>` sets the `auto` sampler's GP cost budget; the
   default binds only after about 256 completed trials.
 
@@ -77,7 +89,10 @@ matrix and documents its artifacts and reproduction.
 
 The `Random` arm measures real `Study` ask/suggest/tell bookkeeping with a
 constant objective across memory, journal, and SQLite storage. Each
-count/backend/repeat uses fresh owned storage. Run the 10³/10⁴/10⁵ scale case
+count/backend/repeat uses fresh owned storage. Journal rows explicitly allow
+512 MiB of logical journal bytes and 8,388,608 operation/snapshot collection
+entries so the 10⁵-trial lifecycle trace and its snapshots fit. Production
+admission defaults and snapshot cadence remain unchanged. Run the 10³/10⁴/10⁵ scale case
 from the workspace root:
 
 ```sh
@@ -91,8 +106,10 @@ include binding/runtime cost, Rust timings do not.
 
 ### TPE per-ask scale arm
 
-`--sampler tpe` uses default TPE and objective `x²`; it measures ask/suggest/
-tell with a growing history. Its protocol is
+`--sampler tpe` uses univariate TPE (the earlier default, every promoted
+setting opted out, which the protocol was recorded with) and objective `x²`; it
+measures ask/suggest/tell with a growing history. The multivariate default's
+per-ask scale is not measured by this arm. Its protocol is
 `tpe-ask-suggest-tell-square-v1`; there is no Python reference. Small memory
 smoke coverage is part of the normal test suite.
 

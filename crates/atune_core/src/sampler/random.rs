@@ -10,6 +10,7 @@ use crate::study::StudyView;
 use crate::trial::TrialMeta;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 /// Samples every parameter independently and uniformly over its support.
@@ -183,6 +184,7 @@ fn cell_centre(index: u64, count: u64) -> f64 {
 ///
 /// See [`Sampler::infer_relative_space`](crate::sampler::Sampler::infer_relative_space)
 /// as implemented for [`Random`] for the semantics.
+#[cfg(test)]
 fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
     let mut visible = study.visible();
     let Some(first) = visible.next() else {
@@ -247,7 +249,7 @@ impl super::Sampler for Random {
     /// produces.
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
         study.space().map_or_else(
-            || intersection_space(study),
+            || study.intersection_space(),
             |declared| Ok(declared.clone()),
         )
     }
@@ -756,6 +758,90 @@ mod tests {
             trial.params.insert(*name, dist.from_unit(0.5).unwrap());
         }
         trial
+    }
+
+    #[test]
+    fn cached_intersection_matches_full_scan_with_out_of_order_visibility() {
+        let mut study = view(None);
+        // Reverse, shuffled, then repeated updates exercise all rotations,
+        // lower-numbered completions, bound drift, missing names and visibility
+        // removal. StudyView's manual upsert also permits replacing terminals.
+        for round in 0..4_u64 {
+            for index in 0..127_u64 {
+                let number = match round {
+                    0 => 126 - index,
+                    _ => (index * 53) % 127,
+                };
+                let state = match (number + round) % 5 {
+                    0 => TrialState::Running,
+                    1 => TrialState::Failed,
+                    2 => TrialState::Paused,
+                    3 => TrialState::Pruned,
+                    _ => TrialState::Complete,
+                };
+                let mut params = vec![("z", Distribution::int(0, 10).unwrap())];
+                if (number + round) % 3 != 0 {
+                    params.push((
+                        "a",
+                        Distribution::float(0.0, f64::from(u32::try_from(number + 1).unwrap()))
+                            .unwrap(),
+                    ));
+                }
+                params.push((
+                    "kind",
+                    if (number + round) % 7 == 0 {
+                        Distribution::boolean()
+                    } else {
+                        Distribution::int(0, 10).unwrap()
+                    },
+                ));
+                study.upsert(trial_with(number, state, &params));
+                assert_eq!(
+                    Random.infer_relative_space(&study).unwrap(),
+                    super::intersection_space(&study).unwrap(),
+                    "round {round}, trial {number}"
+                );
+            }
+        }
+        // The result must use the earliest visible trial's bounds even when
+        // that trial becomes visible last.
+        let mut study = view(None);
+        let later = Distribution::float(0.0, 20.0).unwrap();
+        let earlier = Distribution::float(-5.0, 5.0).unwrap();
+        study.upsert(trial_with(9, TrialState::Complete, &[("x", later)]));
+        study.upsert(trial_with(
+            0,
+            TrialState::Running,
+            &[("x", earlier.clone())],
+        ));
+        study.upsert(trial_with(0, TrialState::Pruned, &[("x", earlier.clone())]));
+        assert_eq!(
+            Random
+                .infer_relative_space(&study)
+                .unwrap()
+                .distribution("x"),
+            Some(&earlier)
+        );
+        assert_eq!(
+            Random.infer_relative_space(&study).unwrap(),
+            super::intersection_space(&study).unwrap()
+        );
+        let mut empty = trial_with(2, TrialState::Complete, &[]);
+        empty
+            .distributions
+            .insert(String::new(), Distribution::boolean());
+        study.upsert(empty);
+        assert!(Random.infer_relative_space(&study).unwrap().is_empty());
+        // Validation is deferred until a name survives, like the full scan.
+        let mut invalid = view(None);
+        let mut record = trial_with(0, TrialState::Complete, &[]);
+        record
+            .distributions
+            .insert(String::new(), Distribution::boolean());
+        invalid.upsert(record);
+        assert!(Random.infer_relative_space(&invalid).is_err());
+        invalid.upsert(trial_with(1, TrialState::Complete, &[]));
+        assert!(Random.infer_relative_space(&invalid).unwrap().is_empty());
     }
 
     #[test]

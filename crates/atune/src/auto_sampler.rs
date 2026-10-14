@@ -1079,9 +1079,11 @@ mod tests {
     ///   `13_754` itself caps at 23: neither binds, so the run is unchanged.
     /// - `13_753` caps at 22: trials `0..=22` stay GP-EI's, trial 23 is TPE's
     ///   (with 23 completed, past TPE's 10-trial startup, so a modelled draw).
-    /// - `gp_ask_cost(8, 3) = 512 + 192 = 704` caps at 8: GP-EI serves its
-    ///   six warmup asks (`max(5, 2·d) = 6`) plus three model-based ones
-    ///   (trials 6..=8), and TPE serves every trial from 9 on.
+    /// - `gp_ask_cost(8, 3) = 512 + 192 = 704` caps at 8: GP-EI serves trials
+    ///   `0..=8`, all inside its default search's ten-trial random startup,
+    ///   and TPE serves every trial from 9 on. Trial 9 is still inside TPE's
+    ///   own ten-trial startup, which draws the same seeded point, so the
+    ///   traces part from trial 10.
     #[cfg(feature = "gp")]
     #[test]
     fn the_cost_budget_reroutes_only_once_it_binds() {
@@ -1145,8 +1147,16 @@ mod tests {
             default[..=cap],
             "GP-EI keeps trials 0..=8"
         );
-        for (routed, plain) in rerouted.iter().zip(&default).skip(cap + 1) {
-            assert_ne!(routed.1, plain.1, "TPE serves trial {}", routed.0);
+        // Below ten completed trials both GP-EI's default (Optuna) search and
+        // TPE draw the same seeded random startup point, so the reroute shows
+        // in the trace only from trial 10 on.
+        let startup = crate::gp::OPTUNA_STARTUP_TRIALS;
+        for (trial, (routed, plain)) in rerouted.iter().zip(&default).enumerate().skip(cap + 1) {
+            if trial < startup {
+                assert_eq!(routed.1, plain.1, "shared random startup at trial {trial}");
+            } else {
+                assert_ne!(routed.1, plain.1, "TPE serves trial {}", routed.0);
+            }
         }
     }
 }

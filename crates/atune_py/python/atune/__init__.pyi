@@ -46,6 +46,18 @@ class FrozenTrial:
     """
 
     @property
+    def categorical_labels(self) -> dict[str, tuple[list[str], str]]:
+        """Stable categorical labels as `{name: (choices, selected_label)}`.
+
+        Unlike `params`, this read keeps storage labels
+        rather than typed scalar payloads. Rust-created histories may use a
+        custom label for a scalar, or several labels for the same scalar. The
+        Optuna reading adapter needs these exact labels to match file exports.
+        Boolean distributions are not categorical label sets and are omitted.
+        Returns a new dict and choice lists; inconsistent records raise.
+        """
+
+    @property
     def constraints(self) -> list[float] | None:
         """The declared constraint values, or `None` when this trial has no
         constraint declaration.

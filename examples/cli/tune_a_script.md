@@ -51,9 +51,9 @@ $ atune run --study thermostat.atj --trials 12 --seed 7 --param 'kp=uniform(0.05
 >   --param 'ki=loguniform(1e-4, 1e-1)' -- ./thermostat.sh --kp={kp} --ki={ki}
 atune run: study `thermostat` (new), 12 trials on 1 worker(s), sampler tpe
 atune run: done — 12 trial(s): 12 complete, 0 pruned, 0 failed
-best trial #11: f = 1.277267
-  ki = 0.006384897690004964
-  kp = 0.17669643604604707
+best trial #7: f = 2.293268
+  ki = 0.004628114171275669
+  kp = 0.27918163068368484
 
 ```
 
@@ -83,17 +83,19 @@ Four parts of that command line carry the interface:
 Twelve trials is small on purpose, and the run says something worth noticing: the
 first ten trials of `tpe` — numbers 0 to 9 — are drawn at random, because a model
 of where the good configurations are needs observations before it can be built.
-Trial 10 is the first one TPE chooses for itself, and trial 11 is the one that
-wins. Run the same command with `--sampler random` and the first ten trials are
-identical, because they were the same draws; the last two are not.
+Trials 10 and 11 are the first two TPE chooses for itself; two model-guided
+trials are too few to beat the best of the random ten here, so the winner is
+trial 7, one of those draws. Run the same command with `--sampler random` and the
+first ten trials are identical, because they were the same draws; the last two
+are not.
 
 The answer outlives the process, because the study is that file:
 
 ```console
 $ atune best --study thermostat.atj
-best trial #11: f = 1.277267
-  ki = 0.006384897690004964
-  kp = 0.17669643604604707
+best trial #7: f = 2.293268
+  ki = 0.004628114171275669
+  kp = 0.27918163068368484
 
 ```
 

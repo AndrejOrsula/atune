@@ -18,8 +18,8 @@
 )]
 
 use super::{
-    Draw, Obs, ParamEstimator, Tpe, decompose, motpe_reference, normalize_loss, recency_weights,
-    split_multi_objective, split_point,
+    Draw, Obs, ParamEstimator, Tpe, decompose, linear_split_point, motpe_reference, normalize_loss,
+    recency_weights, split_multi_objective, split_point,
 };
 use crate::clock::ManualClock;
 use crate::error::Result;
@@ -33,6 +33,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const STUDY: StudyId = StudyId::new(1);
+
+/// The earlier default sampler: [`Tpe::new`] with the six promoted modelling
+/// settings (multivariate, discrete kernels, log scoring, linear split,
+/// Optuna bandwidths, sharpening) turned off, which reproduces its seeded
+/// output bit for bit.
+const fn legacy() -> Tpe {
+    Tpe::new()
+        .with_multivariate(false)
+        .with_discrete_kernels(false)
+        .with_log_scoring(false)
+        .with_linear_split(false)
+        .with_optuna_bandwidth(false)
+        .with_sharpening(false)
+}
 
 // ------------------------------------------------------------- construction
 
@@ -78,6 +92,27 @@ fn split_point_grows_sub_linearly_and_keeps_both_sets_nonempty() {
     for n in 2..500 {
         let g = split_point(n, 0.25);
         assert!(g >= 1 && g < n, "n={n} g={g}");
+    }
+}
+
+/// The linear split, on by default, is Optuna's `default_gamma`,
+/// `min(ceil(0.1·n), 25)`, clamped like the `gamma` rule so both sets stay
+/// non-empty.
+#[test]
+fn linear_split_point_is_optunas_capped_tenth() {
+    assert_eq!(linear_split_point(0), 0);
+    assert_eq!(linear_split_point(1), 1);
+    assert_eq!(linear_split_point(2), 1, "ceil(0.2) = 1");
+    assert_eq!(linear_split_point(10), 1, "ceil(1.0) = 1");
+    assert_eq!(linear_split_point(11), 2, "ceil(1.1) = 2");
+    assert_eq!(linear_split_point(100), 10);
+    assert_eq!(linear_split_point(241), 25, "ceil(24.1) = 25");
+    assert_eq!(linear_split_point(250), 25);
+    assert_eq!(linear_split_point(100_000), 25, "the cap");
+    for n in 2..1000 {
+        let g = linear_split_point(n);
+        assert!(g >= 1 && g < n, "n={n} g={g}");
+        assert_eq!(g, n.div_ceil(10).min(25), "n={n}");
     }
 }
 
@@ -238,6 +273,7 @@ fn model_group_samples_near_the_good_region() {
             violation: 0.0,
             coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
             pending: false,
+            moved: false,
         });
     }
     let tpe = Tpe::new().with_ei_candidates(64);
@@ -845,6 +881,7 @@ fn a_feasibility_first_split_samples_the_feasible_region() {
                     },
                     coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
                     pending: false,
+                    moved: false,
                 }
             })
             .collect::<Vec<_>>()
@@ -1053,9 +1090,9 @@ fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
     hash
 }
 
-/// THE DEFAULT-OUTPUT PIN. The seeded default trace over every parameter kind
-/// is the one the sampler produced before the opt-in kernels existed: the
-/// digest was captured from an earlier source revision, before any of them was written.
+/// THE DEFAULT-OUTPUT PIN. The seeded default trace over every parameter
+/// kind, captured once when the six modelling settings were promoted to
+/// defaults (the 300-trial pin is [`the_sharpened_seeded_trace_is_pinned`]).
 /// A change here changes every default TPE study's seeded output and needs its
 /// own decision; regenerating the digest is not a repair.
 ///
@@ -1065,28 +1102,203 @@ fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
 #[test]
 fn the_default_seeded_trace_is_pinned() {
     let digest = trace_digest(&param_map(&mixed_study(Tpe::new(), 7, 40)));
+    assert_eq!(digest, 0x3371_e22a_81b1_f12a, "got {digest:#018x}");
+}
+
+/// THE EARLIER DEFAULT'S PIN. With the six promoted settings turned off, the
+/// trace is the one the default sampler produced before the opt-in kernels
+/// existed: the digest was captured from an earlier source revision, before any of them
+/// was written, and pinned the default until the promotion. It proves the
+/// earlier default stays reachable bit for bit; regenerating it is not a
+/// repair.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_earlier_default_seeded_trace_is_pinned() {
+    let digest = trace_digest(&param_map(&mixed_study(legacy(), 7, 40)));
     assert_eq!(digest, 0xb17c_b523_674f_127b, "got {digest:#018x}");
 }
 
-/// Building the sampler with every opt-in setting explicitly off is the
-/// default sampler: equal configuration, and the same seeded trace bit for
-/// bit, through both the relative and the define-by-run independent path.
+/// Longer seeded traces, captured from an earlier source revision before the compact
+/// marginal path and the view's scalar blocks existed: 300 trials cross the
+/// view's 128-row block boundary, so these pin that the faster path is the
+/// same sampler for the earlier default (then `Tpe::new()`), every opt-in
+/// then available, and the multivariate model, each spelled from
+/// [`legacy`]. Regenerating a digest is not a repair.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn opt_in_settings_explicitly_off_are_the_default() {
-    let off = Tpe::new()
-        .with_multivariate(false)
-        .with_discrete_kernels(false)
-        .with_log_scoring(false);
-    assert_eq!(off, Tpe::new());
-    assert!(!off.multivariate() && !off.discrete_kernels() && !off.log_scoring());
+fn seeded_traces_past_the_view_block_boundary_are_pinned() {
+    let every_opt_in = legacy()
+        .with_constant_liar(true)
+        .with_constraints(true)
+        .with_discrete_kernels(true)
+        .with_log_scoring(true)
+        .with_hssp(true)
+        .with_linear_split(true)
+        .with_optuna_bandwidth(true);
+    for (sampler, pinned) in [
+        (legacy(), 0xbf06_d310_6936_8505_u64),
+        (every_opt_in, 0x4ab5_f75b_775d_b7c3),
+        (legacy().with_multivariate(true), 0x2479_c23b_e868_8fee),
+    ] {
+        let digest = trace_digest(&param_map(&mixed_study(sampler, 7, 300)));
+        assert_eq!(digest, pinned, "got {digest:#018x}");
+    }
+}
+
+/// The configuration with five Optuna settings plus sharpening,
+/// captured when sharpening was introduced and benchmarked: 300 trials cross
+/// the 30-observation switch and the view's block boundary. It is the default
+/// configuration since the promotion, so this is also the default's 300-trial
+/// pin. Regenerating the digest is not a repair.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_sharpened_seeded_trace_is_pinned() {
+    let sharpened = legacy()
+        .with_multivariate(true)
+        .with_discrete_kernels(true)
+        .with_log_scoring(true)
+        .with_linear_split(true)
+        .with_optuna_bandwidth(true)
+        .with_sharpening(true);
+    assert_eq!(sharpened, Tpe::new());
+    for sampler in [sharpened, Tpe::new()] {
+        let digest = trace_digest(&param_map(&mixed_study(sampler, 7, 300)));
+        assert_eq!(digest, 0x2a0b_585e_5fe9_28c2, "got {digest:#018x}");
+    }
+}
+
+/// Building the sampler with the six promoted settings explicitly on is the
+/// default sampler, and with them explicitly off it is not: equal
+/// configuration, and the same seeded trace bit for bit through both the
+/// relative and the define-by-run independent path, against a different
+/// trace for the earlier default.
+#[test]
+fn promoted_settings_explicitly_on_are_the_default() {
+    let on = legacy()
+        .with_multivariate(true)
+        .with_discrete_kernels(true)
+        .with_log_scoring(true)
+        .with_linear_split(true)
+        .with_optuna_bandwidth(true)
+        .with_sharpening(true);
+    assert_eq!(on, Tpe::new());
+    let default = Tpe::new();
+    assert!(default.multivariate() && default.discrete_kernels() && default.log_scoring());
+    assert!(default.linear_split() && default.optuna_bandwidth() && default.sharpening());
+    assert!(!default.constraints() && !default.hssp());
+    assert_ne!(legacy(), Tpe::new());
+    assert_eq!(Tpe::default(), Tpe::new());
     assert_eq!(
         param_map(&mixed_study(Tpe::new(), 7, 40)),
-        param_map(&mixed_study(off, 7, 40))
+        param_map(&mixed_study(on, 7, 40))
     );
     assert_eq!(
         param_map(&define_by_run_study(Tpe::new(), 3, 30)),
-        param_map(&define_by_run_study(off, 3, 30))
+        param_map(&define_by_run_study(on, 3, 30))
     );
+    assert_ne!(
+        param_map(&mixed_study(Tpe::new(), 7, 40)),
+        param_map(&mixed_study(legacy(), 7, 40))
+    );
+    assert_ne!(
+        param_map(&define_by_run_study(Tpe::new(), 3, 30)),
+        param_map(&define_by_run_study(legacy(), 3, 30))
+    );
+}
+
+/// Sharpening is on by default, does nothing without the multivariate kernel,
+/// and with it changes the trace deterministically while every value stays
+/// in its support.
+#[test]
+fn sharpening_acts_only_with_the_multivariate_kernel() {
+    assert_eq!(legacy().with_sharpening(false), legacy());
+    assert!(Tpe::new().sharpening());
+    assert_eq!(
+        param_map(&mixed_study(legacy().with_sharpening(true), 7, 40)),
+        param_map(&mixed_study(legacy(), 7, 40))
+    );
+    assert_eq!(
+        param_map(&mixed_study(Tpe::new().with_multivariate(false), 7, 40)),
+        param_map(&mixed_study(
+            Tpe::new().with_multivariate(false).with_sharpening(false),
+            7,
+            40
+        ))
+    );
+    let joint = legacy().with_multivariate(true);
+    let sharp = joint.with_sharpening(true);
+    let trace = param_map(&mixed_study(sharp, 7, 60));
+    assert_eq!(trace, param_map(&mixed_study(sharp, 7, 60)));
+    assert_ne!(trace, param_map(&mixed_study(joint, 7, 60)));
+    for (number, assignment) in &trace {
+        for spec in &mixed_space() {
+            let value = assignment.get(spec.name()).unwrap();
+            assert!(
+                spec.distribution().contains(value),
+                "trial {number}: {} = {value:?} outside its support",
+                spec.name()
+            );
+        }
+    }
+}
+
+/// Sharpening stands aside once any observation drew from a different
+/// distribution: one moved observation makes the decision the unsharpened one.
+#[test]
+fn sharpening_stands_aside_once_the_space_moved() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let observations = |moved_at: Option<u64>| -> Vec<Obs> {
+        (0..40_u64)
+            .map(|k| {
+                let x = f64::from(u32::try_from(k).unwrap()) / 40.0;
+                let objective = (x - 0.25).powi(2);
+                Obs {
+                    number: k,
+                    loss: objective,
+                    losses: vec![objective],
+                    violation: 0.0,
+                    coords: [("x".to_owned(), Draw::Unit(x))].into_iter().collect(),
+                    pending: false,
+                    moved: moved_at == Some(k),
+                }
+            })
+            .collect()
+    };
+    let params = [("x", &dist)];
+    let decide = |tpe: Tpe, moved_at: Option<u64>| {
+        tpe.model_group(&params, observations(moved_at), &meta(1000, 7))
+            .unwrap()
+    };
+    let unsharpened = decide(Tpe::new().with_sharpening(false), None);
+    assert_ne!(decide(Tpe::new(), None), unsharpened);
+    assert_eq!(decide(Tpe::new(), Some(3)), unsharpened);
+}
+
+/// The default TPE carries a one-parameter open range to an optimum far
+/// outside its seed, as the `open_range` example promises: sharpening alone
+/// would creep toward it and leave the range stalled at `[0, 80]`.
+#[test]
+fn the_default_grows_an_open_range_to_a_distant_optimum() {
+    for seed in [1, 2, 3, 7] {
+        let study = Study::builder()
+            .sampler(Arc::new(Tpe::new()))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(120))
+            .create(StudyConfig::new("open-range").with_seed(seed))
+            .unwrap();
+        study
+            .optimize(|ctx| {
+                let x = ctx.suggest_open_f64(
+                    "x",
+                    crate::space::Open::linear(0.0..=10.0).up().limit(..=200.0),
+                )?;
+                Ok(Outcome::from((x - 100.0) * (x - 100.0)))
+            })
+            .unwrap();
+        let best = study.best_trial().unwrap().unwrap();
+        let value = best.single_objective_value().unwrap();
+        assert!(value < 1.0, "seed {seed}: best f = {value}");
+    }
 }
 
 /// A define-by-run study (no declared space), so every parameter goes through
@@ -1102,26 +1314,31 @@ fn define_by_run_study(sampler: Tpe, seed: u64, trials: u64) -> Study {
     study
 }
 
-/// Every opt-in setting, alone and together, is deterministic for a seed,
-/// keeps every value in its support on both sampling paths, and — except log
-/// scoring, which changes nothing where nothing underflows — changes the
-/// trace.
+/// Every promoted setting, alone on the earlier default and together, is
+/// deterministic for a seed, keeps every value in its support on both
+/// sampling paths, and — except log scoring, which changes nothing where
+/// nothing underflows — changes the earlier default's trace.
 #[test]
 fn each_opt_in_setting_is_deterministic_and_stays_in_support() {
     let configurations = [
-        ("multivariate", Tpe::new().with_multivariate(true), true),
-        ("discrete", Tpe::new().with_discrete_kernels(true), true),
-        ("log", Tpe::new().with_log_scoring(true), false),
+        ("multivariate", legacy().with_multivariate(true), true),
+        ("discrete", legacy().with_discrete_kernels(true), true),
+        ("log", legacy().with_log_scoring(true), false),
+        ("linear", legacy().with_linear_split(true), true),
+        ("bandwidth", legacy().with_optuna_bandwidth(true), true),
         (
             "all",
-            Tpe::new()
+            legacy()
                 .with_multivariate(true)
                 .with_discrete_kernels(true)
-                .with_log_scoring(true),
+                .with_log_scoring(true)
+                .with_linear_split(true)
+                .with_optuna_bandwidth(true),
             true,
         ),
+        ("default", Tpe::new(), true),
     ];
-    let default = param_map(&mixed_study(Tpe::new(), 7, 40));
+    let default = param_map(&mixed_study(legacy(), 7, 40));
     let space = mixed_space();
     for (label, tpe, moves) in configurations {
         for (first, second) in [
@@ -1335,7 +1552,7 @@ fn log_scoring_moves_the_proposal_where_the_linear_mixture_floors() {
             .unwrap()
     };
 
-    let tiny = Tpe::new().with_prior_weight(1e-30);
+    let tiny = legacy().with_prior_weight(1e-30);
     let linear = x_of(tiny);
     let log = x_of(tiny.with_log_scoring(true));
     assert_ne!(log, linear, "log scoring must change the floored argmax");
@@ -1345,7 +1562,7 @@ fn log_scoring_moves_the_proposal_where_the_linear_mixture_floors() {
          (log = {log}, linear = {linear})"
     );
 
-    let broad = Tpe::new();
+    let broad = legacy();
     assert_eq!(
         x_of(broad.with_log_scoring(true)),
         x_of(broad),
@@ -1384,8 +1601,10 @@ fn discrete_kernels_prefer_the_good_grid_point() {
 /// several trials. Under the default `gamma = 0.25` it holds one or two, a
 /// mixture of one or two product kernels is no better than their marginals,
 /// and the measured win rate at 50 trials is about 40% (25 of 64): the setting
-/// is not a free improvement on the default split, which is one reason it is
-/// opt-in. Measured here: 50 of 64 wins, mean `ln best` −4.16 against −2.94.
+/// is not a free improvement on the sub-linear split alone, which is one
+/// reason it was promoted only with the linear split and the other settings.
+/// Both arms start from the earlier default ([`legacy`]) so only the kernel
+/// differs. Measured here: 50 of 64 wins, mean `ln best` −4.16 against −2.94.
 #[test]
 fn multivariate_follows_a_correlated_valley() {
     let space = SpaceSchema::new([
@@ -1400,7 +1619,7 @@ fn multivariate_follows_a_correlated_valley() {
             .mul_add((x + y - 4.0).powi(2), (x - y).powi(2))
             .into())
     };
-    let base = Tpe::new().with_gamma(1.0);
+    let base = legacy().with_gamma(1.0);
     let mut wins = 0_u32;
     let (mut ln_marginal, mut ln_joint) = (0.0, 0.0);
     for seed in 0..64_u64 {
@@ -1443,6 +1662,7 @@ fn motpe_splits_a_partial_front_with_hssp() {
         violation: 0.0,
         coords: BTreeMap::new(),
         pending,
+        moved: false,
     };
     let observations = vec![
         make(0, vec![1.0, 3.0], false),
@@ -1510,6 +1730,33 @@ fn motpe_samples_from_a_multi_objective_view() {
         .sample_relative(&view, &meta(100, 5), &space)
         .unwrap();
     assert_ne!(sampled, fallback, "HSSP must replace the fallback's draw");
+}
+
+/// The linear split sizes the HSSP good set too, and does not read `gamma`:
+/// over 20 observations it takes `ceil(0.1·20) = 2` where `gamma = 0.5`'s
+/// sub-linear rule takes `ceil(0.5·√20) = 3`.
+#[test]
+fn motpe_takes_its_good_set_size_from_the_linear_split() {
+    let dist = Distribution::float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::new([ParamSpec::new("x", dist.clone()).unwrap()]).unwrap();
+    let view = motpe_view(&dist, &space);
+    let sample = |tpe: Tpe| {
+        tpe.with_hssp(true)
+            .with_startup_trials(0)
+            .with_ei_candidates(32)
+            .sample_relative(&view, &meta(100, 5), &space)
+            .unwrap()
+    };
+    let linear = sample(Tpe::new().with_gamma(0.5));
+    assert_eq!(
+        linear,
+        sample(Tpe::new().with_linear_split(true).with_gamma(0.9)),
+        "the linear split (the default) must not read gamma"
+    );
+    assert_ne!(
+        linear,
+        sample(Tpe::new().with_linear_split(false).with_gamma(0.5))
+    );
 }
 
 /// The opt-in flag's explicit false form preserves default seeded samples in
@@ -1580,6 +1827,7 @@ fn motpe_preserves_feasibility_first_ordering() {
         violation,
         coords: BTreeMap::new(),
         pending: false,
+        moved: false,
     };
     let observations = vec![
         make(0, vec![3.0, 3.0], 0.0),
@@ -1613,6 +1861,7 @@ fn motpe_boundary_selection_supports_more_than_three_objectives() {
         violation: 0.0,
         coords: BTreeMap::new(),
         pending: false,
+        moved: false,
     };
     let observations: Vec<_> = rows
         .iter()

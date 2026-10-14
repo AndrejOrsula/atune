@@ -60,7 +60,8 @@ use crate::storage::{
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 
 /// Everything one study owns.
 #[derive(Debug)]
@@ -75,6 +76,9 @@ struct StudyEntry {
     seq: u64,
     /// The study's trials, in creation (= number) order.
     trials: Vec<TrialId>,
+    /// Derived latest-change positions; rebuilt from trial entries on snapshot
+    /// load and never serialized. The id preserves ties in older snapshots.
+    updates: BTreeSet<(u64, TrialId)>,
     /// The first distribution the study ever saw for each parameter name.
     seen: BTreeMap<String, Distribution>,
     /// Exact constraint vector width, fixed by the first accepted write.
@@ -126,6 +130,14 @@ pub(super) struct JournalState {
     next_study: u64,
     /// The next trial identity to hand out.
     next_trial: u64,
+}
+
+#[cfg(test)]
+std::thread_local! { static SYNC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(super) fn take_sync_visits() -> usize {
+    SYNC_VISITS.replace(0)
 }
 
 fn no_study(study: StudyId) -> Error {
@@ -587,14 +599,19 @@ impl JournalState {
     /// Everything that happened in `study` after `cursor`.
     pub(super) fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         let entry = self.studies.get(&study).ok_or_else(|| no_study(study))?;
-        let mut deltas: Vec<TrialDelta> = entry
-            .trials
-            .iter()
-            .filter_map(|id| self.trials.get(id))
-            .filter(|trial| trial.seq > cursor.get())
-            .map(|trial| TrialDelta::new(trial.seq, trial.trial.clone()))
+        let deltas: Vec<TrialDelta> = entry
+            .updates
+            .range((Excluded((cursor.get(), TrialId::new(u64::MAX))), Unbounded))
+            .inspect(|_| {
+                #[cfg(test)]
+                SYNC_VISITS.set(SYNC_VISITS.get() + 1);
+            })
+            .filter_map(|(seq, id)| {
+                self.trials
+                    .get(id)
+                    .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
+            })
             .collect();
-        deltas.sort_unstable_by_key(|delta| delta.seq);
         Ok((deltas, Cursor::new(entry.seq.max(cursor.get()))))
     }
 
@@ -1989,6 +2006,7 @@ impl JournalState {
                 next_number: 0,
                 seq: 0,
                 trials: Vec::new(),
+                updates: BTreeSet::new(),
                 seen: BTreeMap::new(),
                 constraint_arity: None,
             },
@@ -2819,6 +2837,8 @@ impl JournalState {
             .studies
             .get_mut(&study_id)
             .ok_or_else(|| no_study(study_id))?;
+        study.updates.remove(&(entry.seq, trial));
+        study.updates.insert((seq, trial));
         entry.trial = updated;
         entry.seq = seq;
         study.seq = seq;
@@ -2878,6 +2898,7 @@ impl JournalState {
         entry.next_number = next_number;
         entry.seq = seq;
         entry.trials.push(id);
+        entry.updates.insert((seq, id));
         self.next_trial = next_trial;
         self.trials.insert(id, TrialEntry { study, seq, trial });
         Ok(())
@@ -2913,6 +2934,8 @@ impl JournalState {
                 .or_insert_with(|| param.dist.clone());
         }
 
+        study.updates.remove(&(entry.seq, trial));
+        study.updates.insert((seq, trial));
         study.seq = seq;
         entry.seq = seq;
         Ok(())
@@ -2936,6 +2959,8 @@ impl JournalState {
             .checked_add(1)
             .ok_or_else(|| overflow("sequence"))?;
         edit(&mut entry.trial);
+        study.updates.remove(&(entry.seq, trial));
+        study.updates.insert((seq, trial));
         study.seq = seq;
         entry.seq = seq;
         Ok(())
@@ -3118,7 +3143,7 @@ impl JournalState {
         }
 
         for study in &repr.studies {
-            let mut listed = std::collections::BTreeSet::new();
+            let mut listed = BTreeSet::new();
             for (number, trial_id) in study.trials.iter().enumerate() {
                 if !listed.insert(*trial_id) {
                     return Err(corrupt(&format!(
@@ -3184,7 +3209,7 @@ impl JournalState {
             }
         }
 
-        let mut lifecycle = std::collections::BTreeSet::new();
+        let mut lifecycle = BTreeSet::new();
         for entry in &repr.lifecycle {
             if !entry.managed {
                 return Err(corrupt(&format!(
@@ -3266,7 +3291,7 @@ impl JournalState {
                     )));
                 }
             }
-            let mut ids = std::collections::BTreeSet::new();
+            let mut ids = BTreeSet::new();
             for effect in &record.intent.effects {
                 if !ids.insert(effect.id) {
                     return Err(corrupt(&format!(
@@ -3306,7 +3331,7 @@ impl JournalState {
                     }
                 }
             }
-            let mut completed = std::collections::BTreeSet::new();
+            let mut completed = BTreeSet::new();
             for done in &record.completed_effects {
                 if done.outbox().trial_id() != trial_id
                     || done.outbox().epoch() != record.key.epoch()
@@ -3341,7 +3366,7 @@ impl JournalState {
             }
         }
 
-        let mut replacements = std::collections::BTreeSet::new();
+        let mut replacements = BTreeSet::new();
         for entry in &repr.replacement_effects {
             if !trials.contains_key(&entry.trial) {
                 return Err(corrupt(&format!(
@@ -3462,7 +3487,7 @@ impl JournalState {
                 )
             })
             .collect();
-        Ok(Self {
+        let mut state = Self {
             studies: repr
                 .studies
                 .into_iter()
@@ -3475,6 +3500,7 @@ impl JournalState {
                             next_number: study.next_number,
                             seq: study.seq,
                             trials: study.trials,
+                            updates: BTreeSet::new(),
                             seen: study.seen,
                             constraint_arity: study.constraint_arity,
                         },
@@ -3516,7 +3542,15 @@ impl JournalState {
             replacement_effects,
             next_study: repr.next_study,
             next_trial: repr.next_trial,
-        })
+        };
+        for (id, entry) in &state.trials {
+            let study = state
+                .studies
+                .get_mut(&entry.study)
+                .ok_or_else(|| no_study(entry.study))?;
+            study.updates.insert((entry.seq, *id));
+        }
+        Ok(state)
     }
 }
 

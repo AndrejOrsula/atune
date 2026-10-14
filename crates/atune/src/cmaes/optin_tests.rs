@@ -27,6 +27,13 @@ use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSc
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 
+/// The earlier default sampler: [`Cmaes::new`] without Optuna
+/// initialization, the configuration these white-box tests and their
+/// hand-computed goldens were written for, bit for bit.
+fn legacy() -> Cmaes {
+    Cmaes::new().with_optuna_init(false)
+}
+
 // ---- helpers ------------------------------------------------------------
 
 /// `d` floats `x0 … x{d-1}` on `[-1, 1]`.
@@ -169,7 +176,7 @@ fn ellipsoid(a: &Assignment, d: usize, rotated: bool) -> f64 {
 
 /// A sampler with every setting given, panicking on an incompatible pair.
 fn configured(active: bool, separable: bool, margin: bool) -> Cmaes {
-    Cmaes::new()
+    legacy()
         .with_active(active)
         .with_separable(separable)
         .unwrap()
@@ -204,24 +211,35 @@ fn sources(count: u64, centre: f64) -> Vec<FrozenTrial> {
 
 // ---- defaults are untouched ---------------------------------------------
 
-/// Every setting explicitly **off** is [`Cmaes::new`], bit for bit: the same
-/// assignments on a mixed space, the same state blob, and a blob that carries
-/// no trace of the settings (so pre-existing blobs and goldens are unchanged).
+/// Every setting explicitly **off** is the earlier default ([`legacy`]), bit
+/// for bit: the same assignments on a mixed space, the same state blob, and a
+/// blob that carries no trace of the settings (so pre-existing blobs and
+/// goldens are unchanged).
 #[test]
-fn every_setting_off_is_the_default_bit_for_bit() {
+fn every_setting_off_is_the_earlier_default_bit_for_bit() {
     let space = mixed();
     let objective = |a: &Assignment| {
         let x = f(a, "x0") - 0.2;
         x.mul_add(x, f(a, "lr").ln().abs() * 1e-3)
     };
-    let plain = Cmaes::new();
-    let off = configured(false, false, false);
-    assert!(!off.active() && !off.separable() && !off.margin() && !off.warm_started());
+    let plain = legacy();
+    let off = configured(false, false, false).with_optuna_init(false);
+    assert_eq!(
+        serde_json::to_value(Settings::default()).unwrap(),
+        serde_json::json!({"active": false, "separable": false, "margin": false})
+    );
+    assert!(
+        !off.active()
+            && !off.separable()
+            && !off.margin()
+            && !off.optuna_init()
+            && !off.warm_started()
+    );
     let a = run(&plain, &space, 7, 90, objective);
     let b = run(&off, &space, 7, 90, objective);
     assert_eq!(
         a, b,
-        "settings off must sample exactly what the default does"
+        "settings off must sample exactly what the earlier default does"
     );
     let (blob_a, blob_b) = (
         plain.state().unwrap().unwrap(),
@@ -243,6 +261,299 @@ fn every_setting_off_is_the_default_bit_for_bit() {
     );
 }
 
+/// [`Cmaes::new`] is Optuna initialization with every other setting off, bit
+/// for bit: the same assignments and version-2 state blob as the earlier
+/// default with the setting turned on, a different trace from the earlier
+/// default itself, and a seeded trace pinned once when the setting was
+/// promoted. Regenerating the digest is not a repair.
+#[test]
+fn the_default_is_optuna_initialization_bit_for_bit() {
+    let space = mixed();
+    let objective = |a: &Assignment| {
+        let x = f(a, "x0") - 0.2;
+        x.mul_add(x, f(a, "lr").ln().abs() * 1e-3)
+    };
+    let default = Cmaes::new();
+    let spelled = configured(false, false, false).with_optuna_init(true);
+    assert!(default.optuna_init() && spelled.optuna_init());
+    assert!(!default.active() && !default.separable() && !default.margin());
+    assert!(!default.warm_started());
+    assert!((default.initial_sigma() - 1.0 / 6.0).abs() < 1e-15);
+    let a = run(&default, &space, 7, 90, objective);
+    let b = run(&spelled, &space, 7, 90, objective);
+    assert_eq!(a, b, "the default must be Optuna initialization exactly");
+    assert_ne!(a, run(&legacy(), &space, 7, 90, objective));
+    let blob = default.state().unwrap().unwrap();
+    assert_eq!(blob, spelled.state().unwrap().unwrap());
+    assert_eq!((blob.kind.as_str(), blob.version), ("cmaes", 2));
+    assert_eq!(Cmaes::new().state().unwrap().unwrap().version, 2);
+    assert_eq!(Cmaes::default().optuna_init(), Cmaes::new().optuna_init());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let digest = trace_digest(&a);
+        assert_eq!(digest, 0x8723_dddc_0702_fbd4, "got {digest:#018x}");
+    }
+}
+
+/// An FNV-1a digest of every sampled value's exact bits and objective, in
+/// trial order.
+fn trace_digest(trace: &[(Assignment, f64)]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut eat = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (assignment, value) in trace {
+        for (name, param) in assignment {
+            eat(name.as_bytes());
+            match param {
+                ParamValue::F64(v) => eat(&v.to_bits().to_le_bytes()),
+                ParamValue::I64(v) => eat(&v.to_le_bytes()),
+                ParamValue::Cat(v) => eat(&v.to_le_bytes()),
+                ParamValue::Bool(v) => eat(&[u8::from(*v)]),
+            }
+        }
+        eat(&value.to_bits().to_le_bytes());
+    }
+    hash
+}
+
+/// A version-1 blob — the legacy initialization's — never restores into the
+/// default (Optuna-initialized) sampler: the refusal is a typed
+/// [`Error::Sampler`] naming `with_optuna_init(false)`, which restores it and
+/// continues the search identically. A version-2 blob is refused the other
+/// way round, naming `with_optuna_init(true)`.
+#[test]
+fn a_v1_blob_restores_only_with_optuna_init_off_and_says_so() {
+    let space = floats(2);
+    let mut study = view(&space);
+    let original = legacy();
+    for number in 0..20 {
+        let params = original
+            .sample_relative(&study, &meta(number, 23), &space)
+            .unwrap();
+        let trial = finished(number, params.clone(), sphere(&params, 2));
+        original.after_trial(&study, &trial).unwrap();
+        study.upsert(trial);
+    }
+    assert!(original.generation() > 0);
+    let v1 = original.state().unwrap().unwrap();
+    assert_eq!((v1.kind.as_str(), v1.version), ("cmaes", 1));
+
+    match Cmaes::new().restore_state(&v1) {
+        Err(Error::Sampler(message)) => {
+            assert!(
+                message.contains("with_optuna_init(false)") && message.contains("cmaes/v1"),
+                "the refusal must name the restoring builder: {message}"
+            );
+        }
+        other => panic!("a v1 blob must be a typed sampler error, got {other:?}"),
+    }
+
+    let resumed = legacy();
+    resumed.restore_state(&v1).unwrap();
+    for number in 20..32 {
+        let metadata = meta(number, 23);
+        let left = original.sample_relative(&study, &metadata, &space).unwrap();
+        let right = resumed.sample_relative(&study, &metadata, &space).unwrap();
+        assert_eq!(left, right, "trial {number}");
+        let trial = finished(number, left.clone(), sphere(&left, 2));
+        original.after_trial(&study, &trial).unwrap();
+        resumed.after_trial(&study, &trial).unwrap();
+        study.upsert(trial);
+    }
+    assert_eq!(original.state().unwrap(), resumed.state().unwrap());
+
+    let v2 = Cmaes::new().state().unwrap().unwrap();
+    match legacy().restore_state(&v2) {
+        Err(Error::Sampler(message)) => assert!(
+            message.contains("with_optuna_init(true)"),
+            "the refusal must name the restoring builder: {message}"
+        ),
+        other => panic!("a v2 blob must be a typed sampler error, got {other:?}"),
+    }
+    Cmaes::new().restore_state(&v2).unwrap();
+}
+
+/// Optuna initialization uses one completed-trial startup, then starts CMA-ES
+/// at σ₀ = 1/6. The independent startup draw leaves no pending offspring.
+#[test]
+fn optuna_init_has_one_independent_startup_and_sigma_sixth() {
+    let space = floats(2);
+    let mut study = view(&space);
+    let cmaes = legacy().with_optuna_init(true);
+    assert!(cmaes.optuna_init());
+    let startup_meta = meta(0, 77);
+    let startup = cmaes
+        .sample_relative(&study, &startup_meta, &space)
+        .unwrap();
+    for spec in &space {
+        let expected = super::Random::new()
+            .draw(startup_meta.sampler_seed, spec.name(), spec.distribution())
+            .unwrap();
+        assert_eq!(startup.get(spec.name()), Some(&expected), "{}", spec.name());
+    }
+    assert!(!cmaes.state.lock().unwrap().initialised);
+    let first = finished(0, startup, 1.0);
+    cmaes.after_trial(&study, &first).unwrap();
+    study.upsert(first);
+
+    let _ = cmaes.sample_relative(&study, &meta(1, 77), &space).unwrap();
+    assert_eq!(cmaes.initial_sigma(), 1.0 / 6.0);
+    assert_eq!(cmaes.sigma(), Some(1.0 / 6.0));
+    assert_eq!(cmaes.generation(), 0);
+
+    let explicit = legacy().with_optuna_init(true).with_initial_sigma(0.2);
+    assert_eq!(explicit.initial_sigma(), 0.2);
+    assert_eq!(
+        legacy()
+            .with_initial_sigma(0.3)
+            .with_optuna_init(true)
+            .initial_sigma(),
+        0.3
+    );
+}
+
+/// `SepCMA` asks for one final candidate after all `10*d` rejection attempts.
+/// Advancing an independent RNG by that exact count pins the fallback limit.
+#[test]
+fn optuna_separable_clips_final_draw_after_resampling_limit() {
+    use rand::RngExt;
+
+    let mut config = super::Config::default();
+    config.settings.optuna_init = true;
+    config.settings.separable = true;
+    let mut state = super::CmaesState::default();
+    state.ensure_initialised(&config, &["x".into(), "y".into()]);
+    // A deliberately infeasible mean makes every candidate fail the bounds
+    // test, independently of the seed and normal draw.
+    state.mean = vec![1e100; 2];
+    let mut actual_rng = atune_core::seed::rng_from_seed(77);
+    let mut reference_rng = atune_core::seed::rng_from_seed(77);
+    for _ in 0..21 {
+        let _ = super::standard_normals(&mut reference_rng, 2);
+    }
+    let point = state.draw_offspring(&mut actual_rng);
+    assert_eq!(point.x, [1.0, 1.0]);
+    assert_eq!(actual_rng.random::<u64>(), reference_rng.random::<u64>());
+}
+
+#[test]
+fn optuna_init_resumes_and_rejects_a_different_initialized_setting() {
+    let space = floats(2);
+    let mut study = view(&space);
+    let build = || {
+        legacy()
+            .with_separable(true)
+            .unwrap()
+            .with_optuna_init(true)
+    };
+    let sampler = build();
+    let blank = sampler.state().unwrap().unwrap();
+    assert_eq!(blank.version, 2);
+    build().restore_state(&blank).unwrap();
+    for number in 0..25 {
+        let params = sampler
+            .sample_relative(&study, &meta(number, 19), &space)
+            .unwrap();
+        let trial = finished(number, params.clone(), sphere(&params, 2));
+        sampler.after_trial(&study, &trial).unwrap();
+        study.upsert(trial);
+    }
+    assert!(sampler.generation() > 0);
+    let blob = sampler.state().unwrap().unwrap();
+    assert_eq!(blob.version, 2);
+    assert!(
+        !blob.is("cmaes", 1),
+        "a v1 reader must refuse the opt-in state"
+    );
+    assert_eq!(legacy().state().unwrap().unwrap().version, 1);
+    assert!(
+        legacy()
+            .with_separable(true)
+            .unwrap()
+            .restore_state(&blob)
+            .is_err()
+    );
+    let resumed = build();
+    resumed.restore_state(&blob).unwrap();
+    for number in 25..40 {
+        let metadata = meta(number, 19);
+        let left = sampler.sample_relative(&study, &metadata, &space).unwrap();
+        let right = resumed.sample_relative(&study, &metadata, &space).unwrap();
+        assert_eq!(left, right);
+        let trial = finished(number, left.clone(), sphere(&left, 2));
+        sampler.after_trial(&study, &trial).unwrap();
+        resumed.after_trial(&study, &trial).unwrap();
+        study.upsert(trial);
+    }
+    assert_eq!(sampler.state().unwrap(), resumed.state().unwrap());
+    // A builder applied after initialization must not relabel an Optuna
+    // machine as v1, where an older reader would ignore its persisted flag.
+    let reconfigured = sampler.with_optuna_init(false);
+    assert_eq!(reconfigured.state().unwrap().unwrap().version, 2);
+}
+
+/// The reverse toggle: a default machine relabelled with the opt-in after
+/// initialization keeps its v1 equations, so the configuration it ran under
+/// still restores the snapshot (no snapshot is unrestorable).
+#[test]
+fn optuna_init_applied_after_initialization_keeps_a_restorable_v1_state() {
+    let space = floats(2);
+    let mut study = view(&space);
+    let build = || legacy().with_separable(true).unwrap();
+    let sampler = build();
+    for number in 0..12 {
+        let params = sampler
+            .sample_relative(&study, &meta(number, 19), &space)
+            .unwrap();
+        let trial = finished(number, params.clone(), sphere(&params, 2));
+        sampler.after_trial(&study, &trial).unwrap();
+        study.upsert(trial);
+    }
+    let reconfigured = sampler.with_optuna_init(true);
+    let blob = reconfigured.state().unwrap().unwrap();
+    assert_eq!(blob.version, 1);
+    build().restore_state(&blob).unwrap();
+    assert!(build().with_optuna_init(true).restore_state(&blob).is_err());
+}
+
+/// Optuna's `SepCMA` mode retries a boundary-crossing point before repairing it.
+#[test]
+fn optuna_separable_resamples_before_clipping() {
+    let mut config = super::Config::default();
+    config.settings.optuna_init = true;
+    config.settings.separable = true;
+    let mut resampling = super::CmaesState::default();
+    resampling.ensure_initialised(&config, &["x".into(), "y".into()]);
+    resampling.mean = vec![0.02, 0.8];
+    resampling.sigma = 0.7;
+
+    let mut clipped_config = config.clone();
+    clipped_config.settings.optuna_init = false;
+    let mut clipped = super::CmaesState::default();
+    clipped.ensure_initialised(&clipped_config, &["x".into(), "y".into()]);
+    clipped.mean = resampling.mean.clone();
+    clipped.sigma = resampling.sigma;
+
+    let mut differs_from_first_repaired_candidate = false;
+    for seed in 0..100 {
+        let first_candidate = clipped.draw_offspring(&mut atune_core::seed::rng_from_seed(seed));
+        let retried = resampling.draw_offspring(&mut atune_core::seed::rng_from_seed(seed));
+        assert!(retried.x.iter().all(|x| (0.0..=1.0).contains(x)));
+        if retried.x != first_candidate.x {
+            differs_from_first_repaired_candidate = true;
+            break;
+        }
+    }
+    assert!(
+        differs_from_first_repaired_candidate,
+        "fixture must reject at least one first candidate before clipping"
+    );
+}
+
 // ---- incompatible combinations ------------------------------------------
 
 /// Margin and warm start cannot combine with separable mode, in either builder
@@ -257,22 +568,22 @@ fn optunas_incompatible_combinations_are_typed_errors() {
         other => panic!("{what}: expected a typed refusal, got {other:?}"),
     };
     refused(
-        Cmaes::new().with_margin(true).unwrap().with_separable(true),
+        legacy().with_margin(true).unwrap().with_separable(true),
         "margin, then separable",
     );
     refused(
-        Cmaes::new().with_separable(true).unwrap().with_margin(true),
+        legacy().with_separable(true).unwrap().with_margin(true),
         "separable, then margin",
     );
     refused(
-        Cmaes::new()
+        legacy()
             .with_warm_start(sources(20, 0.0))
             .unwrap()
             .with_separable(true),
         "warm start, then separable",
     );
     refused(
-        Cmaes::new()
+        legacy()
             .with_separable(true)
             .unwrap()
             .with_warm_start(sources(20, 0.0)),
@@ -280,9 +591,9 @@ fn optunas_incompatible_combinations_are_typed_errors() {
     );
 
     // Compatible combinations.
-    let both = Cmaes::new().with_separable(true).unwrap().with_active(true);
+    let both = legacy().with_separable(true).unwrap().with_active(true);
     assert!(both.separable() && both.active());
-    let both = Cmaes::new()
+    let both = legacy()
         .with_margin(true)
         .unwrap()
         .with_warm_start(sources(20, 0.0))
@@ -290,7 +601,7 @@ fn optunas_incompatible_combinations_are_typed_errors() {
         .with_active(true);
     assert!(both.margin() && both.warm_started() && both.active());
     // Switching off is never refused.
-    let switched = Cmaes::new()
+    let switched = legacy()
         .with_margin(true)
         .unwrap()
         .with_margin(false)
@@ -305,7 +616,7 @@ fn optunas_incompatible_combinations_are_typed_errors() {
     failed[1].values = Some(vec![f64::NAN]);
     failed[2].values = Some(vec![1.0, 2.0]);
     assert!(matches!(
-        Cmaes::new().with_warm_start(failed),
+        legacy().with_warm_start(failed),
         Err(Error::Sampler(_))
     ));
 }
@@ -511,7 +822,7 @@ fn separable_rates_are_scaled_by_d_plus_two_over_three() {
 fn separable_mode_keeps_the_covariance_diagonal() {
     let d = 4;
     let space = floats(d);
-    let full = Cmaes::new();
+    let full = legacy();
     let sep = configured(false, true, false);
     run(&full, &space, 3, 240, |a| ellipsoid(a, d, true));
     run(&sep, &space, 3, 240, |a| ellipsoid(a, d, true));
@@ -745,7 +1056,7 @@ fn margin_drives_the_integer_and_stepped_axes() {
     .unwrap();
     let v = view(&ints);
     assert!(matches!(
-        Cmaes::new().sample_relative(&v, &meta(0, 1), &ints),
+        legacy().sample_relative(&v, &meta(0, 1), &ints),
         Err(Error::Sampler(_))
     ));
     let margin = configured(false, false, true);
@@ -790,7 +1101,7 @@ fn plain_cmaes_freezes_an_integer_and_margin_does_not() {
         let n = f(a, "n").round().clamp(0.0, 10.0) as i64;
         n
     };
-    let plain = Cmaes::new();
+    let plain = legacy();
     let plain_trace = run(&plain, &plain_space, SEED, TRIALS, |a| {
         score(f(a, "x"), rounded(a))
     });
@@ -888,7 +1199,7 @@ fn the_warm_start_distribution_is_the_formula() {
     let det = sigma[0][0].mul_add(sigma[1][1], -(sigma[0][1] * sigma[1][0]));
     let sigma0 = det.powf(0.25);
 
-    let cmaes = Cmaes::new().with_warm_start(trials).unwrap();
+    let cmaes = legacy().with_warm_start(trials).unwrap();
     let v = view(&space);
     cmaes.sample_relative(&v, &meta(0, 9), &space).unwrap();
     let mean = cmaes.mean().unwrap();
@@ -927,7 +1238,7 @@ fn the_warm_start_distribution_is_the_formula() {
             .map(|d| tail.iter().map(|(x, _)| x[d]).sum::<f64>() / 3.0)
             .collect()
     };
-    let maximizing = Cmaes::new().with_warm_start(sources(30, 0.25)).unwrap();
+    let maximizing = legacy().with_warm_start(sources(30, 0.25)).unwrap();
     maximizing
         .sample_relative(&view_with(&space, Direction::Maximize), &meta(0, 9), &space)
         .unwrap();
@@ -944,7 +1255,7 @@ fn the_warm_start_distribution_is_the_formula() {
 fn too_few_compatible_sources_is_a_typed_error() {
     let space = floats(2);
     let v = view(&space);
-    let few = Cmaes::new().with_warm_start(sources(9, 0.0)).unwrap();
+    let few = legacy().with_warm_start(sources(9, 0.0)).unwrap();
     assert!(matches!(
         few.sample_relative(&v, &meta(0, 1), &space),
         Err(Error::Sampler(_))
@@ -954,13 +1265,13 @@ fn too_few_compatible_sources_is_a_typed_error() {
     let other =
         SpaceSchema::new([ParamSpec::new("a", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
             .unwrap();
-    let none = Cmaes::new().with_warm_start(sources(40, 0.0)).unwrap();
+    let none = legacy().with_warm_start(sources(40, 0.0)).unwrap();
     assert!(matches!(
         none.sample_relative(&view(&other), &meta(0, 1), &other),
         Err(Error::Sampler(_))
     ));
     // Ten sources select exactly one.
-    let ten = Cmaes::new().with_warm_start(sources(10, 0.0)).unwrap();
+    let ten = legacy().with_warm_start(sources(10, 0.0)).unwrap();
     ten.sample_relative(&v, &meta(0, 1), &space).unwrap();
     assert!(ten.mean().is_some());
 }
@@ -979,7 +1290,7 @@ fn every_mode_is_deterministic_in_bounds_and_restorable() {
             "active" => configured(true, false, false),
             "separable" => configured(false, true, false),
             "margin" => configured(false, false, true),
-            "warm" => Cmaes::new().with_warm_start(mixed_sources()).unwrap(),
+            "warm" => legacy().with_warm_start(mixed_sources()).unwrap(),
             "active+separable" => configured(true, true, false),
             "active+margin" => configured(true, false, true),
             "margin+warm" => configured(false, false, true)
@@ -1078,9 +1389,9 @@ fn a_restore_under_different_settings_is_refused() {
     let space = floats(2);
     let objective = |a: &Assignment| sphere(a, 2);
     for (saved, live) in [
-        (configured(true, false, false), Cmaes::new()),
-        (Cmaes::new(), configured(true, false, false)),
-        (configured(false, true, false), Cmaes::new()),
+        (configured(true, false, false), legacy()),
+        (legacy(), configured(true, false, false)),
+        (configured(false, true, false), legacy()),
         (
             configured(false, false, true),
             configured(true, false, true),
@@ -1095,15 +1406,15 @@ fn a_restore_under_different_settings_is_refused() {
             live.config.settings
         );
     }
-    let plain = Cmaes::new();
+    let plain = legacy();
     run(&plain, &space, 5, 20, objective);
-    Cmaes::new()
+    legacy()
         .restore_state(&plain.state().unwrap().unwrap())
         .unwrap();
     // Warm start only chooses the start: not part of the identity.
-    let warm = Cmaes::new().with_warm_start(sources(20, 0.3)).unwrap();
+    let warm = legacy().with_warm_start(sources(20, 0.3)).unwrap();
     run(&warm, &space, 5, 20, objective);
-    Cmaes::new()
+    legacy()
         .restore_state(&warm.state().unwrap().unwrap())
         .unwrap();
 }
@@ -1170,7 +1481,7 @@ fn assert_changes_trajectory(
     trials: u64,
     objective: impl Fn(&Assignment) -> f64,
 ) -> (Trace, Trace, usize) {
-    let plain = Cmaes::new();
+    let plain = legacy();
     let changed = run(opt_in, space, seed, trials, &objective);
     let default = run(&plain, space, seed, trials, &objective);
     let lambda = opt_in.population_size().unwrap();
@@ -1237,7 +1548,7 @@ fn margin_changes_the_seeded_trajectory_on_a_mixed_space() {
         100.0 * x * x + 1e-3 * (n + 0.1 * k) + 1e-3 * p * p + (f(a, "lr").ln() + 6.0).powi(2) * 1e-4
     };
     let margin = configured(false, false, true);
-    let plain = Cmaes::new();
+    let plain = legacy();
     run(&plain, &space, 11, 1, objective);
     let default_driven = plain.driven();
     let (changed, _, _) = assert_changes_trajectory("margin", &margin, &space, 11, 400, objective);
@@ -1268,7 +1579,7 @@ fn margin_changes_the_seeded_trajectory_on_a_mixed_space() {
 fn warm_start_changes_the_seeded_trajectory() {
     const CENTRE: f64 = 0.8;
     let space = floats(2);
-    let warm = Cmaes::new().with_warm_start(sources(30, CENTRE)).unwrap();
+    let warm = legacy().with_warm_start(sources(30, CENTRE)).unwrap();
     let (changed, default, lambda) =
         assert_changes_trajectory("warm start", &warm, &space, 5, 120, |a| sphere(a, 2));
     assert_eq!(
@@ -1311,7 +1622,7 @@ fn every_mode_converges_within_a_fixed_budget() {
     const D: usize = 4;
     const SEED: u64 = 17;
     let space = floats(D);
-    let warm = || Cmaes::new().with_warm_start(four_d_sources()).unwrap();
+    let warm = || legacy().with_warm_start(four_d_sources()).unwrap();
 
     // (name, sampler, problem, budget, tolerance); problem 0 = sphere,
     // 1 = rotated ellipsoid, 2 = separable ellipsoid.
@@ -1364,7 +1675,7 @@ fn every_mode_converges_within_a_fixed_budget() {
     // Margin on a continuous space is the default search, bit for bit.
     let margin = configured(false, false, true);
     let with_margin = run(&margin, &space, SEED, 1500, |a| ellipsoid(a, D, true));
-    let plain = run(&Cmaes::new(), &space, SEED, 1500, |a| ellipsoid(a, D, true));
+    let plain = run(&legacy(), &space, SEED, 1500, |a| ellipsoid(a, D, true));
     assert_eq!(with_margin, plain, "margin without a discrete axis");
     assert!(best(&with_margin) < 1e-10, "margin / rotated ellipsoid");
 

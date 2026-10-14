@@ -3,8 +3,9 @@
 //! Two arms share one harness. `--sampler random` (the default) is the storage
 //! arm: `Random`, a constant zero objective, protocol
 //! `random-ask-suggest-tell-zero-v1`. `--sampler tpe` is the TPE per-ask scale
-//! arm: atune's default `Tpe` (Optuna-matching defaults), objective `x²`,
-//! protocol `tpe-ask-suggest-tell-square-v1`; the timed window is the last
+//! arm: univariate `Tpe` (the earlier default, every promoted setting off, as
+//! the protocol was recorded), objective `x²`, protocol
+//! `tpe-ask-suggest-tell-square-v1`; the timed window is the last
 //! trials of each count, so a row reads as the per-ask cost of TPE once that
 //! many trials are in the history.
 
@@ -12,7 +13,7 @@ use atune::objective::Outcome;
 use atune::sampler::{Random, Sampler, Tpe};
 use atune::space::{ParamValue, Scale};
 use atune::sqlite::SqliteStorage;
-use atune::storage::{Cursor, JournalStorage, MemStorage, Storage};
+use atune::storage::{Cursor, JournalOptions, JournalStorage, MemStorage, Storage};
 use atune::study::{Budget, Study, StudyConfig};
 use atune::trial::TrialState;
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,9 @@ const HELP: &str = "atune-overhead --trials N[,N...] [--backends mem,journal,sql
 enum Arm {
     /// The storage arm: `Random` and a constant zero objective.
     Random,
-    /// The TPE per-ask scale arm: default `Tpe` and the objective `x²`.
+    /// The TPE per-ask scale arm: univariate `Tpe` (the earlier default, every
+    /// promoted setting off, which protocol v1 was recorded with) and the
+    /// objective `x²`.
     Tpe,
 }
 
@@ -49,7 +52,15 @@ impl Arm {
     fn sampler(self) -> Arc<dyn Sampler> {
         match self {
             Self::Random => Arc::new(Random),
-            Self::Tpe => Arc::new(Tpe::new()),
+            Self::Tpe => Arc::new(
+                Tpe::new()
+                    .with_multivariate(false)
+                    .with_discrete_kernels(false)
+                    .with_log_scoring(false)
+                    .with_linear_split(false)
+                    .with_optuna_bandwidth(false)
+                    .with_sharpening(false),
+            ),
         }
     }
 
@@ -234,7 +245,16 @@ fn run_row(
     let path = root.join(format!("{backend}-{trials}-{repeat}"));
     let storage: Arc<dyn Storage> = match backend {
         "mem" => Arc::new(MemStorage::new()),
-        "journal" => Arc::new(JournalStorage::open(path.with_extension("atj"))?),
+        // The 100,000-trial lifecycle trace exceeds the default 128 MiB
+        // admission cap and the default snapshot collection-entry cap. Opt in
+        // explicitly for this authorized scale workload;
+        // keep production defaults and the timed ask/suggest/tell path intact.
+        "journal" => Arc::new(JournalStorage::with_options(
+            path.with_extension("atj"),
+            JournalOptions::new()
+                .max_journal_bytes(512 * 1024 * 1024)
+                .max_records(8 * 1024 * 1024),
+        )?),
         "sqlite" => Arc::new(SqliteStorage::open(path.with_extension("db"))?),
         _ => return Err(format!("unsupported backend: {backend}").into()),
     };

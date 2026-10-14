@@ -30,6 +30,7 @@ use crate::storage::{
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Everything one study owns.
@@ -44,6 +45,8 @@ struct StudyEntry {
     seq: u64,
     /// The study's trials, in creation (= number) order.
     trials: Vec<TrialId>,
+    /// One entry per trial, keyed by its latest committed sequence.
+    updates: BTreeMap<u64, TrialId>,
     /// The first distribution the study ever saw for each parameter name.
     ///
     /// The compatibility gate compares against this rather than against the
@@ -429,6 +432,8 @@ impl Inner {
 
         edit(&mut entry.trial, study)?;
 
+        study.updates.remove(&entry.seq);
+        study.updates.insert(next_seq, id);
         study.seq = next_seq;
         entry.seq = next_seq;
         Ok(())
@@ -455,6 +460,8 @@ impl Inner {
             .studies
             .get_mut(&study_id)
             .ok_or_else(|| no_study(study_id))?;
+        study.updates.remove(&entry.seq);
+        study.updates.insert(seq, id);
         entry.trial = trial;
         entry.seq = seq;
         study.seq = seq;
@@ -608,6 +615,7 @@ impl Inner {
         study.next_number = next_number;
         study.seq = next_seq;
         study.trials.push(id);
+        study.updates.insert(next_seq, id);
         self.next_trial = next_trial;
         self.trials.insert(
             id,
@@ -658,6 +666,7 @@ fn insert_study(inner: &mut Inner, cfg: StudyConfig) -> Result<StudyId> {
             next_number: 0,
             seq: 0,
             trials: Vec::new(),
+            updates: BTreeMap::new(),
             seen: BTreeMap::new(),
             constraint_arity: None,
         },
@@ -760,6 +769,7 @@ impl Storage for MemStorage {
         entry.next_number = next_number;
         entry.seq = next_seq;
         entry.trials.push(id);
+        entry.updates.insert(next_seq, id);
         inner.next_trial = next_trial;
         inner.trials.insert(
             id,
@@ -817,6 +827,8 @@ impl Storage for MemStorage {
         if to.is_finished() {
             entry.trial.finished_at_millis = Some(now);
         }
+        study.updates.remove(&entry.seq);
+        study.updates.insert(next_seq, trial);
         study.seq = next_seq;
         entry.seq = next_seq;
         Ok(true)
@@ -984,14 +996,16 @@ impl Storage for MemStorage {
             .studies
             .get(&request.study())
             .ok_or_else(|| no_study(request.study()))?;
-        let mut deltas: Vec<TrialDelta> = entry
-            .trials
-            .iter()
-            .filter_map(|id| guard.trials.get(id))
-            .filter(|trial| trial.seq > request.cursor().get())
-            .map(|trial| TrialDelta::new(trial.seq, trial.trial.clone()))
+        let deltas: Vec<TrialDelta> = entry
+            .updates
+            .range((Excluded(request.cursor().get()), Unbounded))
+            .filter_map(|(seq, id)| {
+                guard
+                    .trials
+                    .get(id)
+                    .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
+            })
             .collect();
-        deltas.sort_unstable_by_key(|delta| delta.seq);
         let cursor = Cursor::new(entry.seq.max(request.cursor().get()));
 
         let mut scopes = request.concrete_scopes(&deltas);
@@ -1050,17 +1064,16 @@ impl Storage for MemStorage {
         let guard = self.read()?;
         let entry = guard.studies.get(&study).ok_or_else(|| no_study(study))?;
 
-        let mut deltas: Vec<TrialDelta> = entry
-            .trials
-            .iter()
-            .filter_map(|id| guard.trials.get(id))
-            .filter(|trial| trial.seq > cursor.get())
-            .map(|trial| TrialDelta::new(trial.seq, trial.trial.clone()))
+        let deltas = entry
+            .updates
+            .range((Excluded(cursor.get()), Unbounded))
+            .filter_map(|(seq, id)| {
+                guard
+                    .trials
+                    .get(id)
+                    .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
+            })
             .collect();
-        // A delta is a whole-trial snapshot, so at most one per trial can be
-        // outstanding; ordering them by sequence is enough to make the fold
-        // order-independent.
-        deltas.sort_unstable_by_key(|delta| delta.seq);
 
         // Monotone by contract, and equal to the input exactly when nothing is
         // new — including when the caller hands in a cursor from the future.
@@ -1071,22 +1084,15 @@ impl Storage for MemStorage {
         let guard = self.read()?;
         let entry = guard.studies.get(&study).ok_or_else(|| no_study(study))?;
 
-        // Select on sequence numbers first: whole-trial snapshots are the
-        // expensive part, so only the page's trials are ever cloned.
-        let mut changed: Vec<(u64, TrialId)> = entry
-            .trials
-            .iter()
-            .filter_map(|id| guard.trials.get(id).map(|trial| (trial.seq, *id)))
-            .filter(|(seq, _)| *seq > cursor.get())
-            .collect();
-        changed.sort_unstable();
-
-        let more = max_trials != 0 && changed.len() > max_trials;
-        if more {
-            changed.truncate(max_trials);
-        }
+        let mut changed = entry.updates.range((Excluded(cursor.get()), Unbounded));
+        let limit = if max_trials == 0 {
+            usize::MAX
+        } else {
+            max_trials
+        };
         let deltas: Vec<TrialDelta> = changed
-            .iter()
+            .by_ref()
+            .take(limit)
             .filter_map(|(seq, id)| {
                 guard
                     .trials
@@ -1094,6 +1100,7 @@ impl Storage for MemStorage {
                     .map(|trial| TrialDelta::new(*seq, trial.trial.clone()))
             })
             .collect();
+        let more = changed.next().is_some();
 
         let page = if more {
             deltas.last().map_or(cursor, |delta| Cursor::new(delta.seq))
@@ -2029,6 +2036,76 @@ mod tests {
     use crate::trial::{TrialState, TrialTemplate};
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn indexed_sync_matches_trial_scan_after_every_mutation() {
+        let storage = MemStorage::new();
+        let study = storage
+            .create_study(StudyConfig::new("sequence-index"))
+            .unwrap();
+        let other = storage
+            .create_study(StudyConfig::new("other-index"))
+            .unwrap();
+        storage.create_trial(other, None).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..17 {
+            ids.push(storage.create_trial(study, None).unwrap().id);
+        }
+        for round in 0..3_u64 {
+            for index in 0..17_usize {
+                let id = ids[(index * 7) % 17];
+                storage.heartbeat(id, round).unwrap();
+                storage.report(id, round, &[0.5]).unwrap();
+                if round == 2 {
+                    storage
+                        .try_transition(id, TrialState::Waiting, TrialState::Running)
+                        .unwrap();
+                    storage.set_values(id, &[0.25]).unwrap();
+                    storage
+                        .try_transition(id, TrialState::Running, TrialState::Complete)
+                        .unwrap();
+                }
+                let (expected, head) = {
+                    let guard = storage.read().unwrap();
+                    let entry = &guard.studies[&study];
+                    assert_eq!(entry.updates.len(), entry.trials.len());
+                    let mut scan: Vec<_> = guard
+                        .trials
+                        .values()
+                        .filter(|trial| trial.study == study)
+                        .map(|trial| crate::trial::TrialDelta::new(trial.seq, trial.trial.clone()))
+                        .collect();
+                    scan.sort_unstable_by_key(|delta| delta.seq);
+                    (scan, entry.seq)
+                };
+                for raw_cursor in [0, head / 2, head, u64::MAX] {
+                    let cursor = Cursor::new(raw_cursor);
+                    let scan: Vec<_> = expected
+                        .iter()
+                        .filter(|delta| delta.seq > raw_cursor)
+                        .collect();
+                    let (actual, next) = storage.sync(study, cursor).unwrap();
+                    assert_eq!(next.get(), head.max(raw_cursor));
+                    assert_eq!(actual.len(), scan.len());
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&scan)
+                            .all(|(a, b)| a.seq == b.seq && a.trial == b.trial)
+                    );
+                    let page = storage.sync_limited(study, cursor, 2).unwrap();
+                    assert_eq!(page.more, scan.len() > 2);
+                    assert_eq!(page.deltas.len(), scan.len().min(2));
+                    assert!(
+                        page.deltas
+                            .iter()
+                            .zip(&scan)
+                            .all(|(a, b)| a.seq == b.seq && a.trial == b.trial)
+                    );
+                }
+            }
+        }
+    }
 
     // ---- the shared conformance battery ------------------------------------
     //

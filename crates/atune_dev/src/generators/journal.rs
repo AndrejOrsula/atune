@@ -70,6 +70,7 @@ impl GeneratedDoc for JournalFormat {
 
         let mut out = String::new();
         render_envelope(&mut out, &items, version)?;
+        render_extent_layout(&mut out)?;
         render_operations(&mut out, &operations);
         render_floats(&mut out, &parsed)?;
         render_golden(&mut out, version, &operations)?;
@@ -134,16 +135,22 @@ fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()
     let _ = writeln!(out, "## The file\n");
     let _ = writeln!(
         out,
-        "A journal is [JSON Lines](https://jsonlines.org): one JSON object per line, appended and \
-         never rewritten. The first line is a **header**; every line after it is one **operation**. \
-         Both carry a `record` field naming which they are, so `head -1` identifies a file and \
-         `grep` finds a record kind in it without a parser.\n"
+        "Journal v6 publishes a header and bounded head at the canonical path. Operations retain \
+         [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. \
+         Each writer exclusively creates its own append-only data file. The head names the tip \
+         extent and totals; each extent names its predecessor. Readers walk only published \
+         back-pointers and apply forward. A raw data-file `grep` can include unpublished records.\n"
     );
     let _ = writeln!(
         out,
         "This build writes **format version {version}** (`FORMAT_VERSION` in `{SOURCE}`). A journal \
          whose header names a *higher* version is refused rather than guessed at; a lower one still \
-         opens.\n"
+         opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles \
+         before upgrading writers. Logical offsets remain positions in the virtual header-and-operation \
+         stream. Failed or uncertain appends seal the data file; missing or short committed extents \
+         are corruption. Each append writes one extent plus a bounded head, committed through the \
+         generation-bound ticket rename. New-file data and both directories are synced before the \
+         first referencing head. No compaction or garbage collection is implemented.\n"
     );
 
     let _ = writeln!(out, "### The header line\n");
@@ -153,6 +160,31 @@ fn render_envelope(out: &mut String, items: &[&Item], version: u64) -> Result<()
     let _ = writeln!(out, "### An operation line\n");
     let _ = writeln!(out, "`\"record\": \"op\"`, then:\n");
     render_fields(out, &record.fields)?;
+    Ok(())
+}
+
+/// Document the actual bounded-head and extent field declarations.
+fn render_extent_layout(out: &mut String) -> Result<()> {
+    const EXTENTS: &str = "crates/atune_core/src/storage/journal/extent.rs";
+    let source =
+        std::fs::read_to_string(repo_root().join(EXTENTS)).map_err(|io| Error::io(EXTENTS, io))?;
+    let file = syn::parse_file(&source)
+        .map_err(|error| Error::unclassifiable(GENERATOR, error.to_string()))?;
+    let items = rust_source::items(&file);
+    for (name, title) in [
+        ("Pointer", "An extent pointer"),
+        ("Head", "The bounded head line"),
+        ("Extent", "An immutable extent header"),
+    ] {
+        let _ = writeln!(out, "### {title}\n");
+        render_fields(out, &named_struct(&items, name)?.fields)?;
+    }
+    let _ = writeln!(
+        out,
+        "Head and extent metadata lines are capped at 2,048 bytes including their newline. \
+        Extent payloads retain the configured journal and per-record admission caps. \
+        FNV-1a detects accidental corruption and torn writes; it is not authentication.\n"
+    );
     Ok(())
 }
 
@@ -183,8 +215,8 @@ fn render_operations(out: &mut String, operations: &[Operation]) {
     let _ = writeln!(
         out,
         "There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is \
-         that method's name — so `grep '\"kind\":\"transition\"'` is a complete audit of a study's \
-         state machine. {} of them:\n",
+         that method's name. A state-machine audit must follow the published head; raw data files \
+         can include unpublished operations. {} of them:\n",
         operations.len()
     );
     for operation in operations {
@@ -235,7 +267,14 @@ fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Re
     let path = format!("{GOLDENS}/journal_full_study_v{version}.jsonl");
     let golden =
         std::fs::read_to_string(repo_root().join(&path)).map_err(|io| Error::io(&path, io))?;
+    let data_path = format!("{path}.d/data-0000000000000000-00000000-0000000000000000");
+    let data = std::fs::read_to_string(repo_root().join(&data_path))
+        .map_err(|io| Error::io(&data_path, io))?;
     let lines: Vec<&str> = golden.lines().collect();
+    let operation_lines: Vec<&str> = data
+        .lines()
+        .filter(|line| operation_kind(line).is_some())
+        .collect();
 
     let header = lines.first().ok_or_else(|| {
         Error::unclassifiable(
@@ -259,7 +298,7 @@ fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Re
             ),
         ));
     }
-    for (number, line) in lines.iter().enumerate().skip(1) {
+    for (number, line) in operation_lines.iter().enumerate() {
         let kind = operation_kind(line).ok_or_else(|| {
             Error::unclassifiable(
                 GENERATOR,
@@ -283,15 +322,21 @@ fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Re
         out,
         "`{path}` — the journal of a {}-trial study, committed and compared byte for byte by \
          `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study \
-         that produced it. Regenerate it deliberately with `{BLESS}`; the only field normalised is \
-         the writer's `atune` version, which would otherwise force a regeneration on every release.\n",
-        lines
+         that produced it. Regenerate it deliberately with `{BLESS}`; the only normalised values are \
+         the writer's `atune` version and fixed-width writer filename. Extent bytes, checksums, \
+         offsets, lengths, and back-pointers remain pinned.\n",
+        operation_lines
             .iter()
             .filter(|line| operation_kind(line).as_deref() == Some("create-trial"))
             .count()
     );
     let _ = writeln!(out, "```json title=\"{path}\"");
     for line in &lines {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "```\n");
+    let _ = writeln!(out, "```json title=\"{data_path}\"");
+    for line in data.lines() {
         let _ = writeln!(out, "{line}");
     }
     let _ = writeln!(out, "```\n");

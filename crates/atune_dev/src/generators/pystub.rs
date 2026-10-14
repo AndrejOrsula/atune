@@ -38,8 +38,13 @@
 //! introspection and table coverage pass feeds all four files. Keeping the
 //! files as separate `GeneratedDoc` entries makes every path visible to the
 //! `generate-all` registry and lets drift fail closed per file.
+//!
+//! The pure-Python Optuna adapter ships inline annotations. Its source is
+//! loaded into the embedded interpreter for export/parameter coverage and API
+//! links, without producing a stub or requiring Optuna during generation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::fmt::Write as _;
 
 use pyo3::prelude::*;
@@ -331,7 +336,19 @@ impl TypeTable {
         Self::check_alias_coverage(&live.aliases, &live.types)?;
         self.check_symbol_coverage(&live.required)?;
         self.check_constant_coverage(&live.constants)?;
-        self.check_submodule_coverage(surfaces)
+        self.check_submodule_coverage(surfaces)?;
+        // Inline-typed source has no generated stub, but its parameters must
+        // pass the same missing/stale annotation checks as rendered callables.
+        for surface in surfaces
+            .iter()
+            .filter(|surface| surface.dotted == "atune.optuna")
+        {
+            for member in &surface.members {
+                let dotted = format!("{}.{}", surface.dotted, member.name);
+                callable_block(self, &dotted, member, 0)?;
+            }
+        }
+        Ok(())
     }
 
     /// Collects live names while preserving module and member traversal order.
@@ -622,7 +639,7 @@ pub(super) struct Param {
     keyword_only: bool,
 }
 
-/// Imports the live module and reads the four surfaces out of it.
+/// Reads the four native surfaces and the inline-typed Python adapter.
 ///
 /// # Errors
 ///
@@ -636,6 +653,15 @@ pub(super) fn introspect() -> Result<Vec<ModuleSurface>> {
             .iter()
             .map(|dotted| module_surface(py, dotted))
             .collect::<Result<_>>()?;
+        // Pure Python owns its inline annotations, not a fifth hand-written
+        // stub. Load the shipped source beside the embedded native API so its
+        // exports still get coverage and generated API links without a
+        // wheel or the optional Optuna dependency.
+        let source = CString::new(include_str!("../../../atune_py/python/atune/optuna.py"))
+            .map_err(|error| unclassifiable(format!("adapter source contains NUL: {error}")))?;
+        PyModule::from_code(py, &source, c"atune/optuna.py", c"atune.optuna")
+            .map_err(|error| unclassifiable(format!("cannot load adapter source: {error}")))?;
+        surfaces.push(module_surface(py, "atune.optuna")?);
         canonicalize_aliases(&mut surfaces);
         Ok(surfaces)
     })
@@ -921,7 +947,57 @@ fn is_descriptor(value: &Bound<'_, PyAny>) -> bool {
 
 /// Reads a callable's `__text_signature__`.
 fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
-    let signature: String = value
+    let signature: String = if dotted.starts_with("atune.optuna.") {
+        // inspect.signature reads source functions. Remove annotations before
+        // feeding the existing parameter parser; the type table still checks
+        // every exported name and parameter, fail-closed in both directions.
+        let inspect = value
+            .py()
+            .import("inspect")
+            .map_err(|error| unclassifiable(format!("cannot inspect `{dotted}`: {error}")))?;
+        let function = inspect
+            .call_method1("isfunction", (value,))
+            .and_then(|result| result.extract::<bool>())
+            .map_err(|error| unclassifiable(format!("cannot inspect `{dotted}`: {error}")))?;
+        if !function {
+            return Err(unclassifiable(format!(
+                "`{dotted}` is not a Python function"
+            )));
+        }
+        let signature = inspect
+            .call_method1("signature", (value,))
+            .map_err(|error| {
+                unclassifiable(format!("cannot read `{dotted}` signature: {error}"))
+            })?;
+        let parameters = signature
+            .getattr("parameters")
+            .and_then(|params| params.call_method0("values"))
+            .and_then(|params| params.try_iter())
+            .map_err(|error| {
+                unclassifiable(format!("cannot read `{dotted}` parameters: {error}"))
+            })?;
+        let empty = inspect
+            .getattr("Parameter")
+            .and_then(|kind| kind.getattr("empty"))
+            .map_err(|error| unclassifiable(format!("cannot inspect annotations: {error}")))?;
+        let mut parts = Vec::new();
+        for param in parameters {
+            let param = param.map_err(|error| unclassifiable(error.to_string()))?;
+            let kwargs = pyo3::types::PyDict::new(value.py());
+            kwargs
+                .set_item("annotation", &empty)
+                .map_err(|error| unclassifiable(error.to_string()))?;
+            parts.push(
+                param
+                    .call_method("replace", (), Some(&kwargs))
+                    .and_then(|param| param.str())
+                    .and_then(|param| param.extract::<String>())
+                    .map_err(|error| unclassifiable(error.to_string()))?,
+            );
+        }
+        format!("({})", parts.join(", "))
+    } else {
+        value
         .getattr("__text_signature__")
         .and_then(|signature| signature.extract())
         .map_err(|error| {
@@ -930,7 +1006,8 @@ fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
                  `#[pyo3(signature = …)]` attribute and from the Rust argument names; a callable \
                  without one cannot be described"
             ))
-        })?;
+        })?
+    };
     let (params, is_method) = parse_signature(&signature, dotted)?;
     Ok(MemberKind::Callable { params, is_method })
 }
@@ -1725,6 +1802,20 @@ mod tests {
             format!("{error}").contains("no known generated output"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn inline_adapter_exports_and_parameters_fail_closed() {
+        let surfaces = introspect().unwrap();
+        let mut table = TypeTable::load().unwrap();
+        table.check_coverage(&surfaces).unwrap();
+        let dotted = "atune.optuna.to_optuna_study";
+        table.symbols.get_mut(dotted).unwrap().params.clear();
+        let error = table.check_coverage(&surfaces).unwrap_err();
+        assert!(format!("{error}").contains("takes `study`"), "{error}");
+        table.symbols.remove(dotted);
+        let error = table.check_coverage(&surfaces).unwrap_err();
+        assert!(format!("{error}").contains(dotted), "{error}");
     }
 
     #[test]

@@ -440,10 +440,25 @@ fn tpe_dehb_and_random_each_drive_a_study_through_the_facade() {
     // Each facade sampler is a working `Arc<dyn Sampler>` and drives the same
     // study builder. Tpe concentrates near the bowl peak (500 at lr=1e-3).
     let tpe = run(Arc::new(Tpe::new()), "sampler-tpe");
+    let univariate = Tpe::new()
+        .with_multivariate(false)
+        .with_discrete_kernels(false)
+        .with_log_scoring(false)
+        .with_linear_split(false)
+        .with_optuna_bandwidth(false)
+        .with_sharpening(false);
+    let legacy_tpe = run(Arc::new(univariate), "sampler-tpe-legacy");
     let random = run(Arc::new(Random::new()), "sampler-random");
     let dehb = run(Arc::new(Dehb::new(1, 27).unwrap()), "sampler-dehb");
 
-    assert!(tpe > 499.0, "Tpe should approach the bowl peak, got {tpe}");
+    // The earlier default keeps its pin; the default, with half the 20-trial
+    // budget spent on startup, must still close in on the peak and beat Random.
+    assert!(
+        legacy_tpe > 499.0,
+        "the earlier Tpe default should approach the bowl peak, got {legacy_tpe}"
+    );
+    assert!(tpe > 497.0, "Tpe should approach the bowl peak, got {tpe}");
+    assert!(tpe > random, "Tpe ({tpe}) should beat Random ({random})");
     assert!(
         random > 0.0,
         "Random should still find a decent config, got {random}"
@@ -1164,7 +1179,7 @@ fn the_oniro_facade_v1_items_resolve_and_match_the_checked_in_fixture() {
 }
 
 // ---------------------------------------------------------------------------
-// Oniro facade contract v1 additions: drive the paths oniro_tuning adopted after the first
+// Oniro facade contract v1 additions: drive the paths Oniro's consumer adopted after the first
 // fixture — locator-based create-or-load, growing spaces, constraints, the
 // forwarding sampler shape, failover, and the reevaluation report — through
 // the facade only.

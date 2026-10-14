@@ -9,7 +9,7 @@
 //! [`Qmc`] generates the **Sobol sequence** by default, in-house,
 //! **unscrambled**. The reference clones informed the direction-number
 //! construction; none of their code is used. Two opt-in settings, both off by
-//! default so the default sequence never moves:
+//! default:
 //!
 //! - [`Qmc::halton`] (or [`Qmc::with_sequence`]) selects the **Halton
 //!   sequence** instead: dimension `k` is the radical inverse of the index in
@@ -42,10 +42,17 @@
 //! has. Pass the same seed to every worker of a distributed study — the study
 //! seed is the natural choice — exactly as Optuna asks of its `seed` argument.
 //!
-//! Dimensions are assigned to parameters in **sorted name order**: the
-//! alphabetically-first parameter takes dimension 0, and so on. The joint
-//! low-discrepancy property is a property of that assignment, which is why it is
-//! fixed and independent of declaration order.
+//! By default, dimensions are assigned in the schema's **declaration order**:
+//! the first declared parameter takes dimension 0, and so on, matching the
+//! order-sensitive mapping used by `SciPy` and Optuna; unscrambled Halton on
+//! this path also uses `SciPy`'s floating-point accumulation order. Every
+//! constructor ([`Qmc::new`], [`Qmc::halton`], [`Default`]) starts there.
+//! [`Qmc::with_schema_order(false)`](Qmc::with_schema_order) restores the
+//! earlier default, **sorted name order** (the alphabetically-first parameter
+//! takes dimension 0), which is independent of declaration order and
+//! reproduces that default's points bit for bit. Inferred schemas keep their
+//! sorted-name inference, so on them the two orders agree; declare a schema
+//! when parameter-definition order matters.
 //!
 //! # Scope and the fallbacks
 //!
@@ -247,37 +254,54 @@ pub enum QmcSequence {
 /// assert_eq!(a, b);
 /// assert_ne!(a, first);
 /// ```
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qmc {
     /// Which sequence to draw.
     sequence: QmcSequence,
     /// The scramble seed, or `None` for the unscrambled sequence.
     scramble: Option<u64>,
+    /// Whether dimensions follow the schema's declaration order.
+    schema_order: bool,
+}
+
+impl Default for Qmc {
+    /// [`Qmc::new`].
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Qmc {
-    /// Creates the default sampler: the **unscrambled Sobol** sequence.
+    /// Creates the default sampler: the **unscrambled Sobol** sequence with
+    /// dimensions in schema declaration order.
+    ///
+    /// Add [`with_schema_order(false)`](Qmc::with_schema_order) for the earlier
+    /// default, sorted parameter-name order.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             sequence: QmcSequence::Sobol,
             scramble: None,
+            schema_order: true,
         }
     }
 
-    /// Creates an unscrambled **Halton** sampler.
+    /// Creates an unscrambled **Halton** sampler, dimensions in schema
+    /// declaration order like [`Qmc::new`].
     ///
     /// ```
     /// use atune_core::sampler::{Qmc, QmcSequence};
     ///
     /// assert_eq!(Qmc::halton().sequence(), QmcSequence::Halton);
     /// assert_eq!(Qmc::halton().scramble_seed(), None);
+    /// assert!(Qmc::halton().schema_order());
     /// ```
     #[must_use]
     pub const fn halton() -> Self {
         Self {
             sequence: QmcSequence::Halton,
             scramble: None,
+            schema_order: true,
         }
     }
 
@@ -308,6 +332,27 @@ impl Qmc {
         self
     }
 
+    /// Assigns sequence dimensions in the schema's declaration order (`true`,
+    /// the default) or in sorted parameter-name order (`false`).
+    ///
+    /// Declaration order matches `SciPy` and Optuna, where the first declared
+    /// parameter receives dimension zero; unscrambled Halton then also follows
+    /// `SciPy`'s floating-point accumulation. Sorted name order was the
+    /// default before declaration order was promoted, and `false` reproduces
+    /// its points bit for bit.
+    ///
+    /// ```
+    /// use atune_core::sampler::Qmc;
+    ///
+    /// assert!(Qmc::new().schema_order());
+    /// assert!(!Qmc::new().with_schema_order(false).schema_order());
+    /// ```
+    #[must_use]
+    pub const fn with_schema_order(mut self, enabled: bool) -> Self {
+        self.schema_order = enabled;
+        self
+    }
+
     /// The sequence this sampler draws.
     #[must_use]
     pub const fn sequence(&self) -> QmcSequence {
@@ -320,12 +365,19 @@ impl Qmc {
         self.scramble
     }
 
+    /// Whether sequence dimensions follow the schema's declaration order.
+    #[must_use]
+    pub const fn schema_order(&self) -> bool {
+        self.schema_order
+    }
+
     /// The unit coordinate of point `index` in dimension `dim`, or `None`
     /// beyond the sequence's covered dimensions.
     fn coordinate(&self, index: u64, dim: usize) -> Option<f64> {
         match (self.sequence, self.scramble) {
             (QmcSequence::Sobol, None) => sobol_coordinate(index, dim),
             (QmcSequence::Sobol, Some(seed)) => scrambled_sobol_coordinate(index, dim, seed),
+            (QmcSequence::Halton, None) if self.schema_order => scipy_halton_coordinate(index, dim),
             (QmcSequence::Halton, scramble) => halton_coordinate(index, dim, scramble),
         }
     }
@@ -365,7 +417,7 @@ impl super::Sampler for Qmc {
     }
 
     /// The Sobol (or Halton) point of this trial's number, dimension-assigned
-    /// by sorted name.
+    /// in declaration order, or by sorted name with schema order off.
     ///
     /// # Errors
     ///
@@ -380,12 +432,15 @@ impl super::Sampler for Qmc {
         trial: &TrialMeta,
         space: &SpaceSchema,
     ) -> Result<Assignment> {
-        // Sorted name order fixes the dimension assignment (see the module docs).
+        // Declaration order by default; sorted name order when schema order
+        // is off, the earlier default's trajectory.
         let mut sorted: Vec<(&str, &Distribution)> = space
             .iter()
             .map(|spec| (spec.name(), spec.distribution()))
             .collect();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        if !self.schema_order {
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+        }
 
         let index = trial.number.get();
         if index >= SOBOL_POINTS {
@@ -635,6 +690,27 @@ fn halton_coordinate(index: u64, dim: usize, scramble: Option<u64>) -> Option<f6
         numerator += digit * weight;
     }
     Some(numerator as f64 / denominator as f64)
+}
+
+/// The unscrambled radical inverse using `SciPy`'s low-to-high floating-point
+/// accumulation order. Kept on the explicit schema-order path so its values
+/// match `SciPy`'s `qmc.Halton` reference while the default stays bit-identical.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "bases and digits are below 2^53, so the integer-to-float casts are exact"
+)]
+fn scipy_halton_coordinate(index: u64, dim: usize) -> Option<f64> {
+    let base = *HALTON_BASES.get(dim)?;
+    let base_float = base as f64;
+    let mut rest = index;
+    let mut factor = 1.0 / base_float;
+    let mut coordinate = 0.0;
+    while rest > 0 {
+        coordinate += (rest % base) as f64 * factor;
+        rest /= base;
+        factor /= base_float;
+    }
+    Some(coordinate)
 }
 
 /// One uniform permutation of `0..base` per digit position, for Halton
@@ -1146,6 +1222,276 @@ mod tests {
             let i = number as usize;
             assert_eq!(params.get("x").and_then(ParamValue::as_f64), Some(base2[i]));
             assert_eq!(params.get("y").and_then(ParamValue::as_f64), Some(base3[i]));
+        }
+    }
+
+    /// `SciPy` 1.15.3 `qmc.Halton(d=11, scramble=False).random(16)`. The names
+    /// intentionally expose lexical ordering (`p10` sorts before `p2`); the
+    /// values are hardcoded from `SciPy` to pin declaration-order assignment.
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the complete independent SciPy matrix is the regression fixture"
+    )]
+    fn schema_order_assigns_halton_dimensions_in_declaration_order() {
+        let specs = (0..11).map(|index| {
+            ParamSpec::new(format!("p{index}"), Distribution::float(0.0, 1.0).unwrap()).unwrap()
+        });
+        let space = SpaceSchema::new(specs).unwrap();
+        let study = view(Some(space.clone()));
+        let expected: [[f64; 11]; 16] = [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [
+                0.5,
+                0.333_333_333_333_333_3,
+                0.2,
+                0.142_857_142_857_142_85,
+                0.090_909_090_909_090_91,
+                0.076_923_076_923_076_93,
+                0.058_823_529_411_764_705,
+                0.052_631_578_947_368_42,
+                0.043_478_260_869_565_216,
+                0.034_482_758_620_689_655,
+                0.032_258_064_516_129_03,
+            ],
+            [
+                0.25,
+                0.666_666_666_666_666_6,
+                0.4,
+                0.285_714_285_714_285_7,
+                0.181_818_181_818_181_82,
+                0.153_846_153_846_153_85,
+                0.117_647_058_823_529_41,
+                0.105_263_157_894_736_84,
+                0.086_956_521_739_130_43,
+                0.068_965_517_241_379_31,
+                0.064_516_129_032_258_06,
+            ],
+            [
+                0.75,
+                0.111_111_111_111_111_1,
+                0.600_000_000_000_000_1,
+                0.428_571_428_571_428_55,
+                0.272_727_272_727_272_7,
+                0.230_769_230_769_230_78,
+                0.176_470_588_235_294_1,
+                0.157_894_736_842_105_25,
+                0.130_434_782_608_695_65,
+                0.103_448_275_862_068_96,
+                0.096_774_193_548_387_1,
+            ],
+            [
+                0.125,
+                0.444_444_444_444_444_4,
+                0.8,
+                0.571_428_571_428_571_4,
+                0.363_636_363_636_363_65,
+                0.307_692_307_692_307_7,
+                0.235_294_117_647_058_82,
+                0.210_526_315_789_473_67,
+                0.173_913_043_478_260_86,
+                0.137_931_034_482_758_62,
+                0.129_032_258_064_516_13,
+            ],
+            [
+                0.625,
+                0.777_777_777_777_777_7,
+                0.04,
+                0.714_285_714_285_714_2,
+                0.454_545_454_545_454_6,
+                0.384_615_384_615_384_64,
+                0.294_117_647_058_823_54,
+                0.263_157_894_736_842_1,
+                0.217_391_304_347_826_08,
+                0.172_413_793_103_448_3,
+                0.161_290_322_580_645_16,
+            ],
+            [
+                0.375,
+                0.222_222_222_222_222_2,
+                0.240_000_000_000_000_02,
+                0.857_142_857_142_857_1,
+                0.545_454_545_454_545_4,
+                0.461_538_461_538_461_56,
+                0.352_941_176_470_588_2,
+                0.315_789_473_684_210_5,
+                0.260_869_565_217_391_3,
+                0.206_896_551_724_137_93,
+                0.193_548_387_096_774_2,
+            ],
+            [
+                0.875,
+                0.555_555_555_555_555_6,
+                0.44,
+                0.020_408_163_265_306_12,
+                0.636_363_636_363_636_4,
+                0.538_461_538_461_538_5,
+                0.411_764_705_882_352_9,
+                0.368_421_052_631_578_9,
+                0.304_347_826_086_956_54,
+                0.241_379_310_344_827_57,
+                0.225_806_451_612_903_22,
+            ],
+            [
+                0.0625,
+                0.888_888_888_888_888_8,
+                0.640_000_000_000_000_1,
+                0.163_265_306_122_448_97,
+                0.727_272_727_272_727_3,
+                0.615_384_615_384_615_4,
+                0.470_588_235_294_117_64,
+                0.421_052_631_578_947_35,
+                0.347_826_086_956_521_73,
+                0.275_862_068_965_517_24,
+                0.258_064_516_129_032_25,
+            ],
+            [
+                0.5625,
+                0.037_037_037_037_037_035,
+                0.840_000_000_000_000_1,
+                0.306_122_448_979_591_84,
+                0.818_181_818_181_818_2,
+                0.692_307_692_307_692_3,
+                0.529_411_764_705_882_4,
+                0.473_684_210_526_315_76,
+                0.391_304_347_826_086_9,
+                0.310_344_827_586_206_9,
+                0.290_322_580_645_161_25,
+            ],
+            [
+                0.3125,
+                0.370_370_370_370_370_35,
+                0.08,
+                0.448_979_591_836_734_7,
+                0.909_090_909_090_909_2,
+                0.769_230_769_230_769_3,
+                0.588_235_294_117_647_1,
+                0.526_315_789_473_684_2,
+                0.434_782_608_695_652_16,
+                0.344_827_586_206_896_6,
+                0.322_580_645_161_290_3,
+            ],
+            [
+                0.8125,
+                0.703_703_703_703_703_7,
+                0.28,
+                0.591_836_734_693_877_5,
+                0.008_264_462_809_917_356,
+                0.846_153_846_153_846_3,
+                0.647_058_823_529_411_8,
+                0.578_947_368_421_052_7,
+                0.478_260_869_565_217_4,
+                0.379_310_344_827_586_2,
+                0.354_838_709_677_419_4,
+            ],
+            [
+                0.1875,
+                0.148_148_148_148_148_14,
+                0.480_000_000_000_000_04,
+                0.734_693_877_551_020_3,
+                0.099_173_553_719_008_27,
+                0.923_076_923_076_923_1,
+                0.705_882_352_941_176_4,
+                0.631_578_947_368_421,
+                0.521_739_130_434_782_6,
+                0.413_793_103_448_275_86,
+                0.387_096_774_193_548_4,
+            ],
+            [
+                0.6875,
+                0.481_481_481_481_481_45,
+                0.68,
+                0.877_551_020_408_163_2,
+                0.190_082_644_628_099_18,
+                0.005_917_159_763_313_61,
+                0.764_705_882_352_941_1,
+                0.684_210_526_315_789_4,
+                0.565_217_391_304_347_8,
+                0.448_275_862_068_965_5,
+                0.419_354_838_709_677_4,
+            ],
+            [
+                0.4375,
+                0.814_814_814_814_814_7,
+                0.88,
+                0.040_816_326_530_612_24,
+                0.280_991_735_537_190_03,
+                0.082_840_236_686_390_54,
+                0.823_529_411_764_705_8,
+                0.736_842_105_263_157_9,
+                0.608_695_652_173_913_1,
+                0.482_758_620_689_655_14,
+                0.451_612_903_225_806_44,
+            ],
+            [
+                0.9375,
+                0.259_259_259_259_259_24,
+                0.12,
+                0.183_673_469_387_755_08,
+                0.371_900_826_446_281,
+                0.159_763_313_609_467_47,
+                0.882_352_941_176_470_6,
+                0.789_473_684_210_526_3,
+                0.652_173_913_043_478_3,
+                0.517_241_379_310_344_9,
+                0.483_870_967_741_935_5,
+            ],
+        ];
+        let qmc = Qmc::halton().with_schema_order(true);
+        for (index, expected_point) in expected.iter().enumerate() {
+            let params = qmc
+                .sample_relative(&study, &meta(index as u64), &space)
+                .unwrap();
+            for (dimension, expected_value) in expected_point.iter().enumerate() {
+                let name = format!("p{dimension}");
+                let actual = params.get(&name).and_then(ParamValue::as_f64).unwrap();
+                assert_eq!(actual.to_bits(), expected_value.to_bits(), "{index} {name}");
+            }
+        }
+
+        // Declaration order is the default.
+        assert_eq!(Qmc::halton(), qmc);
+        // Schema order off is the earlier default: sorted-name order and its
+        // historical arithmetic, so that output stays reachable.
+        let legacy = Qmc::halton()
+            .with_schema_order(false)
+            .sample_relative(&study, &meta(1), &space)
+            .unwrap();
+        assert_eq!(legacy.get("p10").and_then(ParamValue::as_f64), Some(0.2));
+        assert_eq!(
+            legacy.get("p2").and_then(ParamValue::as_f64),
+            Some(1.0 / 7.0)
+        );
+    }
+
+    #[test]
+    fn schema_order_assigns_sobol_dimensions_in_declaration_order() {
+        let space = SpaceSchema::new([
+            ParamSpec::new("z", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+            ParamSpec::new("a", Distribution::float(0.0, 1.0).unwrap()).unwrap(),
+        ])
+        .unwrap();
+        let study = view(Some(space.clone()));
+        let schema_order = Qmc::new().with_schema_order(true);
+        assert_eq!(Qmc::new(), schema_order, "declaration order is the default");
+        let sorted = Qmc::new().with_schema_order(false);
+        for index in 0..8 {
+            let in_order = schema_order
+                .sample_relative(&study, &meta(index), &space)
+                .unwrap();
+            let by_name = sorted
+                .sample_relative(&study, &meta(index), &space)
+                .unwrap();
+            assert_eq!(
+                in_order.get("z"),
+                by_name.get("a"),
+                "schema dimension 0 must map to z at trial {index}"
+            );
+            assert_eq!(
+                in_order.get("a"),
+                by_name.get("z"),
+                "schema dimension 1 must map to a at trial {index}"
+            );
         }
     }
 

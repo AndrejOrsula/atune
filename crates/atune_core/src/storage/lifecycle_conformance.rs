@@ -2802,8 +2802,10 @@ mod tests {
             storage.snapshot().expect("write journal snapshot");
             drop(storage);
 
-            let corrupted = corrupt_complete_payload(&std::fs::read(&path).expect("read journal"));
-            std::fs::write(&path, corrupted).expect("write malformed journal payload");
+            let corrupted = corrupt_complete_payload(
+                &crate::storage::journal::test_support::virtual_bytes(&path),
+            );
+            crate::storage::journal::test_support::write_v6(&path, &corrupted);
             let before = directory_snapshot(&root);
             let result = JournalStorage::open(&path);
             match result {
@@ -2840,9 +2842,10 @@ mod tests {
                 .expect("terminal intent");
             drop(storage);
 
-            let forged =
-                forge_terminal_sampler_schema(&std::fs::read(&path).expect("read journal"));
-            std::fs::write(&path, forged).expect("write forged journal record");
+            let forged = forge_terminal_sampler_schema(
+                &crate::storage::journal::test_support::virtual_bytes(&path),
+            );
+            crate::storage::journal::test_support::write_v6(&path, &forged);
             let before = directory_snapshot(&root);
             let result = JournalStorage::open(&path);
             assert!(

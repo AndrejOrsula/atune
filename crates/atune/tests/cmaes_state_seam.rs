@@ -112,10 +112,17 @@ fn build(storage: Arc<dyn Storage>, trials: u64, sampler: Arc<Cmaes>) -> Study {
         .unwrap()
 }
 
-/// The acceptance test, parameterized over the backend.
+/// The acceptance test for the default sampler, parameterized over the
+/// backend.
 fn acceptance(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str) {
+    acceptance_with(fresh_storage, label, Cmaes::new);
+}
+
+/// The acceptance test, parameterized over the backend and the sampler's
+/// configuration.
+fn acceptance_with(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str, make: fn() -> Cmaes) {
     // 1. The never-closed reference.
-    let reference_sampler = Arc::new(Cmaes::new());
+    let reference_sampler = Arc::new(make());
     let reference = {
         let study = build(
             fresh_storage(),
@@ -135,11 +142,11 @@ fn acceptance(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str) {
     // 2. Half a run, then a resume through storage with a FRESH sampler.
     let storage = fresh_storage();
     let id = {
-        let study = build(Arc::clone(&storage), trials(HALF), Arc::new(Cmaes::new()));
+        let study = build(Arc::clone(&storage), trials(HALF), Arc::new(make()));
         study.optimize(objective).unwrap();
         study.id()
     };
-    let resumed_sampler = Arc::new(Cmaes::new());
+    let resumed_sampler = Arc::new(make());
     let resumed_study = Study::builder()
         .storage(Arc::clone(&storage))
         .sampler(Arc::clone(&resumed_sampler) as Arc<dyn Sampler>)
@@ -183,6 +190,59 @@ fn acceptance(fresh_storage: &dyn Fn() -> Arc<dyn Storage>, label: &str) {
 #[test]
 fn a_reopened_cmaes_study_continues_identically_over_memory() {
     acceptance(&|| Arc::new(MemStorage::new()) as Arc<dyn Storage>, "mem");
+}
+
+/// The earlier default (Optuna initialization off), whose state is the
+/// version-1 blob, resumes identically too.
+#[test]
+fn a_reopened_legacy_cmaes_study_continues_identically_over_memory() {
+    acceptance_with(
+        &|| Arc::new(MemStorage::new()) as Arc<dyn Storage>,
+        "mem-legacy",
+        || Cmaes::new().with_optuna_init(false),
+    );
+}
+
+/// A study saved by the earlier default sampler holds a version-1 blob. Its
+/// reopen with the default (Optuna-initialized) sampler is a typed sampler
+/// error naming `with_optuna_init(false)`, never a silent switch of update
+/// equations, and that builder reopens and finishes it.
+#[test]
+fn a_v1_study_reopens_only_with_optuna_init_off() {
+    use atune::error::Error;
+    use atune::storage::Scope;
+
+    let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let id = {
+        let study = build(
+            Arc::clone(&storage),
+            trials(HALF),
+            Arc::new(Cmaes::new().with_optuna_init(false)),
+        );
+        study.optimize(objective).unwrap();
+        study.id()
+    };
+    let saved = storage.get_state(Scope::Sampler(id)).unwrap().unwrap();
+    assert_eq!((saved.kind.as_str(), saved.version), ("cmaes", 1));
+
+    let reopen = |sampler: Cmaes| {
+        Study::builder()
+            .storage(Arc::clone(&storage))
+            .sampler(Arc::new(sampler) as Arc<dyn Sampler>)
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::trials(trials(2 * HALF)))
+            .load(id)
+    };
+    match reopen(Cmaes::new()) {
+        Err(Error::Sampler(message)) => assert!(
+            message.contains("with_optuna_init(false)"),
+            "the refusal must name the restoring builder: {message}"
+        ),
+        other => panic!("a v1 blob under the default must be a typed error, got {other:?}"),
+    }
+    let study = reopen(Cmaes::new().with_optuna_init(false)).unwrap();
+    study.optimize(objective).unwrap();
+    assert_eq!(trace(&study).len(), 2 * HALF);
 }
 
 /// A **hostile** sampler blob is a typed error on the real reopen path, not a
@@ -235,13 +295,15 @@ fn a_hostile_sampler_blob_is_a_typed_error_on_reopen() {
         // case's backend would test rejection of an unowned canonical write,
         // not the hostile blob's restore validation.
         let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
-        let id = build(Arc::clone(&storage), 1, Arc::new(Cmaes::new())).id();
+        // Version-1 blobs belong to the legacy initialization.
+        let legacy = || Cmaes::new().with_optuna_init(false);
+        let id = build(Arc::clone(&storage), 1, Arc::new(legacy())).id();
         storage
             .put_state(Scope::Sampler(id), StateBlob::new("cmaes", 1, data))
             .unwrap();
         Study::builder()
             .storage(Arc::clone(&storage))
-            .sampler(Arc::new(Cmaes::new()) as Arc<dyn Sampler>)
+            .sampler(Arc::new(legacy()) as Arc<dyn Sampler>)
             .clock(Arc::new(ManualClock::new(0)))
             .budget(Budget::trials(1))
             .load(id)

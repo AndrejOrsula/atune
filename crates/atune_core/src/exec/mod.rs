@@ -618,7 +618,7 @@ impl Subprocess {
         reason = "kept by value to match the sibling FidelityObjective::new/SegmentedObjective::new \
                   constructors and every existing caller's `schema.clone()` pattern; only `names` is \
                   retained, but changing the parameter to a reference would ripple the signature \
-                  change into every caller across atune_core, another crate and atune_cli, which is \
+                  change into every caller across atune_core and atune_cli, which is \
                   to avoid changing the constructor API"
     )]
     pub fn new(schema: SpaceSchema, template: CommandTemplate) -> Result<Self> {
@@ -1170,11 +1170,10 @@ fn elapsed_millis(started: Instant) -> u64 {
 /// The captured result of [`run_capped`]: the child exited, or it overran its
 /// deadline and was killed.
 ///
-/// The same shape [`Subprocess`] uses internally, exposed so another crate that
-/// spawns its own child processes — `another crate`, which chains `specialized workloads`
-/// invocations directly rather than through the executor — can reuse the
-/// bounded-wait + process-group-kill machinery instead of reimplementing it and
-/// risking a wedged child hanging the whole study.
+/// The same shape [`Subprocess`] uses internally, exposed so callers that
+/// spawn their own child processes can reuse the bounded-wait + process-group-
+/// kill machinery instead of reimplementing it and risking a wedged child
+/// hanging the whole study.
 #[derive(Debug)]
 pub enum CappedRun {
     /// The child exited on its own; its status and captured output (each the last

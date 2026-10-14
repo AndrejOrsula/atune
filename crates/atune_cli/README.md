@@ -6,9 +6,9 @@ knobs as command-line flags or environment variables and prints a number.
 ## What this crate is
 
 A thin shell over the [`atune`](https://crates.io/crates/atune) library.
-`run`, `ask` and `tell` work on an append-only journal file (the `--study`
-path), so the file *is* the coordination point between however many workers you
-start, with no daemon in the middle. The read commands (`best`, `trials`, `top`,
+`run`, `ask` and `tell` coordinate through a journal head (the `--study`
+path) and immutable records in its `.d` directory. Workers share those paths
+with no daemon in the middle. The read commands (`best`, `trials`, `top`,
 `report`, `importance`, `doctor`, `export`, `recipe`) open that path read-only and also
 accept a SQLite file or an `atune://host:port` server. `import` and `serve` take
 a `--storage` spec instead — `:memory:`, a journal, or a SQLite database.

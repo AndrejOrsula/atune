@@ -486,11 +486,13 @@ fn malformed_session_fails_loudly_before_creation() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("json"));
-    let journal = std::fs::read_to_string(&study).unwrap();
     assert_eq!(
-        journal.lines().count(),
-        1,
-        "only the journal header may precede session validation"
+        JournalStorage::open_read_only(&study)
+            .unwrap()
+            .ops()
+            .unwrap(),
+        0,
+        "no journal operation may precede session validation"
     );
 }
 
@@ -507,8 +509,13 @@ fn bare_trial_environment_is_refused() {
         .code(2)
         .stderr(predicates::str::contains("incomplete scripted handoff"))
         .stderr(predicates::str::contains("ATUNE_STUDY"));
-    let journal = std::fs::read_to_string(&study).unwrap();
-    assert_eq!(journal.lines().count(), 1);
+    assert_eq!(
+        JournalStorage::open_read_only(&study)
+            .unwrap()
+            .ops()
+            .unwrap(),
+        0
+    );
 }
 
 /// A forged owner cannot consume the true operation; restoring the pointer

@@ -13,52 +13,75 @@
 //!
 //! # What this implementation does, and where it matches Optuna
 //!
-//! | Ingredient | Choice here | Optuna |
-//! |---|---|---|
-//! | startup | first `n_startup_trials` (default 10) are uniform random | same default |
-//! | split quantile | `n_good = ceil(gamma·√n)`, `gamma = 0.25` | Optuna's `hyperopt_default_gamma` (sub-linear) |
-//! | numeric density | adaptive truncated-Gaussian mixture + broad prior at 0.5 | same (adaptive Parzen) |
-//! | categorical density | weighted counts + uniform prior mass | same |
-//! | recency weighting | old trials ramped from `1/n` to `1`, newest 25 flat | Optuna `default_weights` |
-//! | candidates | `n_ei_candidates` (default 24) drawn from `l`, argmax of `log l − log g` | same default |
-//! | multivariate | joint split, product of per-parameter marginals, joint candidate score; opt-in [`with_multivariate`](Tpe::with_multivariate): one mixture of product kernels | Optuna `multivariate=True` (the opt-in) |
-//! | integer, stepped and categorical kernels | snapped continuous kernel, weighted counts; opt-in [`with_discrete_kernels`](Tpe::with_discrete_kernels): grid-cell masses and Aitchison–Aitken kernels | Optuna's discrete truncated normal and categorical kernel (the opt-in) |
-//! | scoring arithmetic | linear mixture sum, floored before the logarithm; opt-in [`with_log_scoring`](Tpe::with_log_scoring): `logsumexp`, no floor | Optuna scores in log space (the opt-in) |
-//! | group decomposition | parameters partitioned by which trials recorded them | Optuna `group=True` |
-//! | pending awareness | **constant liar**: running trials imputed with the worst objective | Optuna `constant_liar=True` |
-//! | constraints | opt-in [`with_constraints`](Tpe::with_constraints): feasible trials first by objective, infeasible ones after by total violation | Optuna `constraints_func` |
-//! | MOTPE split | opt-in [`with_hssp`](Tpe::with_hssp): nondomination rank fronts, HSSP at the partial front, uniform good-set component weights | Optuna 5 multi-objective TPE |
+//! Six modelling settings are on by default, promoted together after paired
+//! benchmark-suite runs showed the combination losing no problem to the
+//! earlier default: the multivariate kernel, discrete kernels, log scoring,
+//! the linear split, Optuna bandwidths, and sharpening. Each builder taking `false` restores its earlier behavior,
+//! and all six together reproduce the earlier default's seeded output bit
+//! for bit:
 //!
-//! ## Why the sub-linear split
+//! ```
+//! use atune_core::sampler::Tpe;
 //!
-//! `ceil(gamma·√n)` keeps the "good" set small and sharply focused as the study
-//! grows, so `l(x)` tracks the current best region rather than diluting across
-//! a linearly-growing quantile. Optuna offers both this rule
-//! (`hyperopt_default_gamma`) and a linear-capped one; the sub-linear form is
-//! the one atune uses, and it is what the quality oracle in this module's tests
-//! is tuned against.
+//! let legacy = Tpe::new()
+//!     .with_multivariate(false)
+//!     .with_discrete_kernels(false)
+//!     .with_log_scoring(false)
+//!     .with_linear_split(false)
+//!     .with_optuna_bandwidth(false)
+//!     .with_sharpening(false);
+//! assert!(!legacy.multivariate() && !legacy.sharpening());
+//! ```
+//!
+//! | Ingredient | Default here | With the setting off | Optuna |
+//! |---|---|---|---|
+//! | startup | first `n_startup_trials` (default 10) are uniform random | — | same default |
+//! | split quantile | [`with_linear_split`](Tpe::with_linear_split): `min(ceil(0.1·n), 25)` | `n_good = ceil(gamma·√n)`, `gamma = 0.25` | `TPESampler`'s default is the linear one; `hyperopt_default_gamma` is the sub-linear one |
+//! | numeric density | adaptive truncated-Gaussian mixture + broad prior at 0.5 | — | same (adaptive Parzen) |
+//! | numeric bandwidth | [`with_optuna_bandwidth`](Tpe::with_optuna_bandwidth): gaps among each estimator's observations, floor `width / min(100, n + 2)` per estimator | larger neighbour gap (prior mean included), floor `1/n` shared by `l` and `g` | Optuna's magic clip without endpoints |
+//! | categorical density | weighted counts + uniform prior mass | — | same |
+//! | recency weighting | old trials ramped from `1/n` to `1`, newest 25 flat | — | Optuna `default_weights` |
+//! | candidates | `n_ei_candidates` (default 24) drawn from `l`, argmax of `log l − log g` | — | same default |
+//! | multivariate | [`with_multivariate`](Tpe::with_multivariate): one mixture of product kernels per group | joint split, product of per-parameter marginals, joint candidate score | Optuna `multivariate=True` |
+//! | sharpening | [`with_sharpening`](Tpe::with_sharpening), with the multivariate kernel: twice the candidates, half from a sharpened `l′`, scored by `log l′ − log g′` after 30 observations | none | none (atune's own) |
+//! | integer, stepped and categorical kernels | [`with_discrete_kernels`](Tpe::with_discrete_kernels): grid-cell masses and Aitchison–Aitken kernels | snapped continuous kernel, weighted counts | Optuna's discrete truncated normal and categorical kernel |
+//! | scoring arithmetic | [`with_log_scoring`](Tpe::with_log_scoring): `logsumexp`, no floor | linear mixture sum, floored before the logarithm | Optuna scores in log space |
+//! | group decomposition | parameters partitioned by which trials recorded them | — | Optuna `group=True` |
+//! | pending awareness | **constant liar**: running trials imputed with the worst objective | ignored | Optuna `constant_liar=True` |
+//! | constraints | off; opt-in [`with_constraints`](Tpe::with_constraints): feasible trials first by objective, infeasible ones after by total violation | — | Optuna `constraints_func` |
+//! | MOTPE split | off (multi-objective studies sample uniformly); opt-in [`with_hssp`](Tpe::with_hssp): nondomination rank fronts, HSSP at the partial front, uniform good-set component weights | — | Optuna 5 multi-objective TPE |
+//!
+//! ## The two splits
+//!
+//! The default linear-capped split, `min(ceil(0.1·n), 25)`, is
+//! `TPESampler`'s own default. [`with_linear_split(false)`](Tpe::with_linear_split)
+//! selects the sub-linear `ceil(gamma·√n)` (Optuna's
+//! `hyperopt_default_gamma`), which keeps the "good" set small and sharply
+//! focused as the study grows, so `l(x)` tracks the current best region
+//! rather than diluting across a linearly-growing quantile; it was atune's
+//! earlier default, and [`with_gamma`](Tpe::with_gamma) sets its factor.
 //!
 //! ## Group decomposition, precisely
 //!
 //! Two parameters are placed in the **same group** exactly when the set of
 //! visible (`Complete`/`Pruned`) trials that recorded one is identical to the
 //! set that recorded the other. Each group is modelled jointly (a shared
-//! good/bad split over the trials that carry the whole group, then a Parzen
-//! estimator per parameter); different groups are independent. A parameter that
-//! no visible trial has recorded, or whose group has fewer than
+//! good/bad split over the trials that carry the whole group, then one
+//! mixture of product kernels, or with the multivariate kernel off a Parzen
+//! estimator per parameter); different groups are independent. A parameter
+//! that no visible trial has recorded, or whose group has fewer than
 //! `n_startup_trials` completed observations, falls back to a **uniform draw**,
 //! bit-for-bit the one [`Random`](crate::sampler::Random) would make. For a
 //! study with a declared [`SpaceSchema`](crate::space::SpaceSchema) — where
 //! every trial records every parameter — this is a single group, i.e. ordinary
 //! multivariate TPE.
 //!
-//! # Opt-in Optuna kernels
+//! # Optuna kernels
 //!
-//! Three settings bring the estimators closer to Optuna's
+//! Three of the default settings bring the estimators close to Optuna's
 //! (`optuna/samplers/_tpe/parzen_estimator.py`,
-//! `probability_distributions.py`). Each is **off by default**, so a default
-//! sampler's seeded output is unchanged; making one a default changes seeded
-//! output and needs its own decision.
+//! `probability_distributions.py`). Turning one off changes seeded output to
+//! the earlier default behavior of that ingredient.
 //!
 //! - [`with_multivariate`](Tpe::with_multivariate) models each group with
 //!   **one** mixture whose components are products of per-dimension kernels
@@ -77,7 +100,8 @@
 //!   ordered where the linear sum underflows to the density floor.
 //!
 //! They compose, and they keep the per-trial seeding and the constant liar:
-//! the candidate RNG and the gathered observations are the default path's.
+//! the candidate RNG and the gathered observations are the same in every
+//! combination.
 //!
 //! # Pending awareness (the constant liar), wired through the loop
 //!
@@ -158,8 +182,9 @@ use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
 use joint::{DimSpec, JointParzen};
-use parzen::{CategoricalParzen, NumericParzen};
+use parzen::{Bandwidth, CategoricalParzen, NumericParzen};
 use rand_chacha::ChaCha8Rng;
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 /// Default number of initial uniform-random trials before TPE engages.
@@ -171,12 +196,20 @@ const DEFAULT_EI_CANDIDATES: usize = 24;
 /// Default split quantile: `n_good = ceil(gamma·√n)`.
 const DEFAULT_GAMMA: f64 = 0.25;
 
+/// The good-set cap of the linear split, `min(ceil(0.1·n), 25)`.
+const LINEAR_SPLIT_CAP: usize = 25;
+
 /// Default weight of the prior in every Parzen estimator.
 const DEFAULT_PRIOR_WEIGHT: f64 = 1.0;
 
+/// The observations a group needs before [`Tpe::with_sharpening`] sharpens
+/// its kernels: three default startup phases, so the first model-guided
+/// trials still explore under the configured bandwidth.
+const SHARPEN_AFTER: usize = 30;
+
 /// A Tree-structured Parzen Estimator sampler.
 ///
-/// Construct one with [`Tpe::new`] (Optuna-matching defaults) and hand it to a
+/// Construct one with [`Tpe::new`] (the defaults it documents) and hand it to a
 /// study through [`StudyBuilder::sampler`](crate::study::StudyBuilder::sampler).
 /// The knobs below are the only configuration; everything else is derived from
 /// the study's history on each decision. See the module-level documentation
@@ -215,7 +248,7 @@ const DEFAULT_PRIOR_WEIGHT: f64 = 1.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "each bool is an independent opt-in switch of a published builder, not a state machine"
+    reason = "each bool is an independent switch of a published builder, not a state machine"
 )]
 pub struct Tpe {
     /// Trials sampled uniformly at random before TPE engages.
@@ -238,6 +271,12 @@ pub struct Tpe {
     log_scoring: bool,
     /// Whether multi-objective studies use nondomination ranks and HSSP.
     hssp: bool,
+    /// Whether the split is `min(ceil(0.1·n), 25)` instead of `ceil(gamma·√n)`.
+    linear_split: bool,
+    /// Whether numeric bandwidths follow Optuna's per-estimator rule.
+    optuna_bandwidth: bool,
+    /// Whether the multivariate kernel adds sharpened candidates and scoring.
+    sharpening: bool,
 }
 
 impl Default for Tpe {
@@ -247,13 +286,23 @@ impl Default for Tpe {
 }
 
 impl Tpe {
-    /// A TPE sampler with Optuna-matching defaults.
+    /// A TPE sampler with the default settings.
     ///
-    /// `n_startup_trials = 10`, `n_ei_candidates = 24`, `gamma = 0.25`,
-    /// `prior_weight = 1.0`, constant liar **on**, constraints **off**, and
-    /// the opt-in Optuna kernels (multivariate, discrete kernels, log scoring,
-    /// MOTPE/HSSP)
-    /// **off**.
+    /// `n_startup_trials = 10`, `n_ei_candidates = 24`, `gamma = 0.25` (read
+    /// only by the sub-linear split), `prior_weight = 1.0`, constant liar
+    /// **on**, the multivariate kernel, discrete kernels, log scoring, the
+    /// linear split, Optuna bandwidths and sharpening **on**, and constraints
+    /// and MOTPE/HSSP **off**.
+    ///
+    /// The six modelling settings became defaults together; before that each
+    /// was off. Pass `false` to their builders
+    /// ([`with_multivariate`](Tpe::with_multivariate),
+    /// [`with_discrete_kernels`](Tpe::with_discrete_kernels),
+    /// [`with_log_scoring`](Tpe::with_log_scoring),
+    /// [`with_linear_split`](Tpe::with_linear_split),
+    /// [`with_optuna_bandwidth`](Tpe::with_optuna_bandwidth),
+    /// [`with_sharpening`](Tpe::with_sharpening)) to reproduce the earlier
+    /// default's seeded output bit for bit.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -263,10 +312,13 @@ impl Tpe {
             prior_weight: DEFAULT_PRIOR_WEIGHT,
             constant_liar: true,
             constraints: false,
-            multivariate: false,
-            discrete_kernels: false,
-            log_scoring: false,
+            multivariate: true,
+            discrete_kernels: true,
+            log_scoring: true,
             hssp: false,
+            linear_split: true,
+            optuna_bandwidth: true,
+            sharpening: true,
         }
     }
 
@@ -293,6 +345,8 @@ impl Tpe {
     ///
     /// Larger `gamma` widens the "good" set. The raw value is retained by this
     /// infallible builder; it must be finite and in `(0, 1]` when sampling.
+    /// Read only with [`with_linear_split(false)`](Self::with_linear_split):
+    /// the default linear split ignores it.
     #[must_use]
     pub const fn with_gamma(mut self, gamma: f64) -> Self {
         self.gamma = gamma;
@@ -344,8 +398,9 @@ impl Tpe {
     /// Turns multivariate TPE — one mixture of product kernels per group —
     /// on or off.
     ///
-    /// Off by default, which keeps the joint split with a product of
-    /// per-parameter estimators: `l(x) = Πᵈ lᵈ(xᵈ)`. On, each co-occurrence
+    /// On by default. Off keeps the joint split with a product of
+    /// per-parameter estimators, `l(x) = Πᵈ lᵈ(xᵈ)`, the earlier default.
+    /// On, each co-occurrence
     /// group is modelled by one mixture with a component per weighted trial
     /// (plus the prior), each component a product of per-parameter kernels:
     /// `l(x) = Σₖ wₖ Πᵈ Kₖ,ᵈ(xᵈ)`, and candidates are drawn jointly from it.
@@ -359,9 +414,8 @@ impl Tpe {
     /// ```
     /// use atune_core::sampler::Tpe;
     ///
-    /// let tpe = Tpe::new().with_multivariate(true);
-    /// assert!(tpe.multivariate());
-    /// assert!(!Tpe::new().multivariate());
+    /// assert!(Tpe::new().multivariate());
+    /// assert!(!Tpe::new().with_multivariate(false).multivariate());
     /// ```
     #[must_use]
     pub const fn with_multivariate(mut self, on: bool) -> Self {
@@ -377,10 +431,10 @@ impl Tpe {
 
     /// Turns Optuna's discrete and categorical kernels on or off.
     ///
-    /// Off by default: an integer or stepped parameter is modelled by the
-    /// continuous unit-interval density and snapped to its grid afterwards,
-    /// and a categorical one by recency-weighted counts plus uniform prior
-    /// mass. On:
+    /// On by default. Off (the earlier default), an integer or stepped
+    /// parameter is modelled by the continuous unit-interval density and
+    /// snapped to its grid afterwards, and a categorical one by
+    /// recency-weighted counts plus uniform prior mass. On:
     ///
     /// - an **integer or stepped** parameter's kernel is the Gaussian's mass
     ///   on each grid point's cell, `[v − step/2, v + step/2]` (for a log
@@ -396,7 +450,8 @@ impl Tpe {
     /// ```
     /// use atune_core::sampler::Tpe;
     ///
-    /// assert!(Tpe::new().with_discrete_kernels(true).discrete_kernels());
+    /// assert!(Tpe::new().discrete_kernels());
+    /// assert!(!Tpe::new().with_discrete_kernels(false).discrete_kernels());
     /// ```
     #[must_use]
     pub const fn with_discrete_kernels(mut self, on: bool) -> Self {
@@ -412,8 +467,9 @@ impl Tpe {
 
     /// Turns log-space scoring on or off.
     ///
-    /// Off by default: a mixture's density is the linear sum of its
-    /// components, floored at `1e-12` before the logarithm. On, it is
+    /// On by default. Off (the earlier default), a mixture's density is the
+    /// linear sum of its components, floored at `1e-12` before the
+    /// logarithm. On, it is
     /// `logsumexp` over the components' log terms with no floor, as Optuna
     /// computes it, so `log l(x) − log g(x)` stays finite and keeps its order
     /// where every component underflows — far from all observations, or over
@@ -424,7 +480,8 @@ impl Tpe {
     /// ```
     /// use atune_core::sampler::Tpe;
     ///
-    /// assert!(Tpe::new().with_log_scoring(true).log_scoring());
+    /// assert!(Tpe::new().log_scoring());
+    /// assert!(!Tpe::new().with_log_scoring(false).log_scoring());
     /// ```
     #[must_use]
     pub const fn with_log_scoring(mut self, on: bool) -> Self {
@@ -467,6 +524,102 @@ impl Tpe {
     #[must_use]
     pub const fn hssp(&self) -> bool {
         self.hssp
+    }
+
+    /// Turns Optuna's linear-capped split on or off.
+    ///
+    /// On by default: the good set holds `min(ceil(0.1·n), 25)` of the `n`
+    /// ranked observations, the `default_gamma` that Optuna's `TPESampler`
+    /// uses unless told otherwise, and [`with_gamma`](Tpe::with_gamma) is not
+    /// read (it is still validated). Off (the earlier default), it holds
+    /// `ceil(gamma·√n)` (Optuna's `hyperopt_default_gamma`). Either rule is clamped so both sets stay
+    /// non-empty, and the multi-objective HSSP split takes its size from the
+    /// same rule.
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// assert!(Tpe::new().linear_split());
+    /// assert!(!Tpe::new().with_linear_split(false).linear_split());
+    /// ```
+    #[must_use]
+    pub const fn with_linear_split(mut self, on: bool) -> Self {
+        self.linear_split = on;
+        self
+    }
+
+    /// Whether the split is `min(ceil(0.1·n), 25)` instead of `ceil(gamma·√n)`.
+    #[must_use]
+    pub const fn linear_split(&self) -> bool {
+        self.linear_split
+    }
+
+    /// Turns Optuna's numeric bandwidth rule on or off.
+    ///
+    /// On by default. Off (the earlier default), every numeric kernel's sigma
+    /// is the larger gap to its neighbours, the prior's mean among them,
+    /// clamped below by one floor, `1/n` of the unit width for `n` split
+    /// observations (within `[0.005, 1]`), shared by `l` and `g`. On, each
+    /// estimator follows
+    /// Optuna's `_ParzenEstimator` with its default `consider_endpoints=False`
+    /// and `consider_magic_clip=True`: gaps among its own observations only,
+    /// the outermost taking their inner gap, clamped below by
+    /// `width / min(100, n + 2)` for its own `n` observations, where an integer
+    /// or stepped axis under the discrete kernels has its cells' extended
+    /// width.
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// assert!(Tpe::new().optuna_bandwidth());
+    /// assert!(!Tpe::new().with_optuna_bandwidth(false).optuna_bandwidth());
+    /// ```
+    #[must_use]
+    pub const fn with_optuna_bandwidth(mut self, on: bool) -> Self {
+        self.optuna_bandwidth = on;
+        self
+    }
+
+    /// Whether numeric bandwidths follow Optuna's per-estimator rule.
+    #[must_use]
+    pub const fn optuna_bandwidth(&self) -> bool {
+        self.optuna_bandwidth
+    }
+
+    /// Turns sharpening of the multivariate kernel on or off.
+    ///
+    /// On by default (atune's own; off is the earlier default). On, and with
+    /// [`with_multivariate`](Tpe::with_multivariate), each decision scores
+    /// twice [`n_ei_candidates`](Tpe::with_ei_candidates), drawn alternately
+    /// from `l` and from a sharpened `l′`, and keeps the argmax of
+    /// `log l′ − log g′`. Once a group has 30 observations (three default
+    /// startup phases), `l′` and `g′` are its mixtures rebuilt with Optuna's
+    /// neighbour gaps and a lower floor, the smaller of Optuna's magic clip
+    /// and `0.08 · width · (n + 2)^(−1/d)` for `n` observations over `d`
+    /// parameters; before that they are `l` and `g`. The floor scales as the
+    /// observations' nearest-neighbour spacing, so the kernels sharpen most
+    /// in few dimensions, and the unsharpened proposals keep exploring.
+    /// Without the multivariate kernel the setting has no effect, and it
+    /// stands aside for a group once any observation drew a parameter from a
+    /// different distribution than the one modelled — an open range that
+    /// grew, whose optimum lies outside the region sharpening would refine.
+    ///
+    /// ```
+    /// use atune_core::sampler::Tpe;
+    ///
+    /// assert!(Tpe::new().sharpening());
+    /// assert!(!Tpe::new().with_sharpening(false).sharpening());
+    /// ```
+    #[must_use]
+    pub const fn with_sharpening(mut self, on: bool) -> Self {
+        self.sharpening = on;
+        self
+    }
+
+    /// Whether the multivariate kernel adds sharpened candidates and scoring.
+    #[must_use]
+    pub const fn sharpening(&self) -> bool {
+        self.sharpening
     }
 
     /// Checks the configuration at the fallible sampler boundary.
@@ -515,7 +668,7 @@ impl Tpe {
     /// observation carries its total violation and pending ones the worst
     /// observed; otherwise every violation is zero.
     fn gather(&self, study: &StudyView, direction: Direction, params: &[Param<'_>]) -> Vec<Obs> {
-        let mut observations = Vec::new();
+        let mut observations = Vec::with_capacity(study.len());
         let mut worst_loss = f64::NEG_INFINITY;
         let mut worst_violation = 0.0_f64;
 
@@ -537,10 +690,12 @@ impl Tpe {
             observations.push(Obs {
                 number: trial.number.get(),
                 loss,
-                losses: vec![loss],
+                // The scalar loss is sufficient for a single-objective view.
+                losses: Vec::new(),
                 violation,
                 coords: coords_of(trial, params),
                 pending: false,
+                moved: moved(trial, params),
             });
         }
 
@@ -549,10 +704,11 @@ impl Tpe {
                 observations.push(Obs {
                     number: trial.number.get(),
                     loss: worst_loss,
-                    losses: vec![worst_loss],
+                    losses: Vec::new(),
                     violation: worst_violation,
                     coords: coords_of(trial, params),
                     pending: true,
+                    moved: moved(trial, params),
                 });
             }
         }
@@ -596,6 +752,7 @@ impl Tpe {
                 violation,
                 coords: coords_of(trial, params),
                 pending: false,
+                moved: moved(trial, params),
             });
         }
 
@@ -608,10 +765,130 @@ impl Tpe {
                     violation: worst_violation,
                     coords: coords_of(trial, params),
                     pending: true,
+                    moved: moved(trial, params),
                 });
             }
         }
         observations
+    }
+
+    /// Collects the same scalar observations and liar maxima as gather.
+    fn gather_single(
+        &self,
+        study: &StudyView,
+        direction: Direction,
+        name: &str,
+        dist: &Distribution,
+    ) -> (Vec<ScalarObs>, usize) {
+        let mut observations = Vec::with_capacity(study.len());
+        let mut worst_loss = f64::NEG_INFINITY;
+        let mut worst_violation = 0.0_f64;
+        if matches!(dist, Distribution::Float { .. }) {
+            for (number, state, value, recorded_violation, x) in study.scalar_float_history(name) {
+                if !matches!(
+                    state,
+                    crate::trial::TrialState::Complete | crate::trial::TrialState::Pruned
+                ) {
+                    continue;
+                }
+                let Some(value) = value.filter(|v| v.is_finite()) else {
+                    continue;
+                };
+                let loss = normalize_loss(value, direction);
+                let violation = if self.constraints {
+                    recorded_violation
+                } else {
+                    0.0
+                };
+                worst_loss = worst_loss.max(loss);
+                worst_violation = worst_violation.max(violation);
+                if let Some(draw) = x.and_then(|x| value_to_draw(dist, &ParamValue::F64(x))) {
+                    observations.push((number, violation, loss, draw));
+                }
+            }
+        } else {
+            for trial in study.visible() {
+                let Some(value) = trial.single_objective_value().filter(|v| v.is_finite()) else {
+                    continue;
+                };
+                let loss = normalize_loss(value, direction);
+                let violation = if self.constraints {
+                    total_violation(&trial.constraints)
+                } else {
+                    0.0
+                };
+                // Include trials missing this parameter in the liar's maxima,
+                // exactly as gather does before group membership is filtered.
+                worst_loss = worst_loss.max(loss);
+                worst_violation = worst_violation.max(violation);
+                if let Some(draw) = trial.params.get(name).and_then(|v| value_to_draw(dist, v)) {
+                    observations.push((trial.number.get(), violation, loss, draw));
+                }
+            }
+        }
+        let completed = observations.len();
+        if self.constant_liar && worst_loss.is_finite() {
+            for trial in study.running() {
+                if let Some(draw) = trial.params.get(name).and_then(|v| value_to_draw(dist, v)) {
+                    observations.push((trial.number.get(), worst_violation, worst_loss, draw));
+                }
+            }
+        }
+        (observations, completed)
+    }
+
+    /// Single-parameter marginal path, with coordinates stored inline instead
+    /// of allocating a name map and objective vector for every observation.
+    fn sample_single(
+        &self,
+        study: &StudyView,
+        direction: Direction,
+        meta: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        let (observations, completed) = self.gather_single(study, direction, name, dist);
+        if completed < self.startup_trials {
+            return Self::uniform(meta, name, dist);
+        }
+
+        let n = observations.len();
+        let n_good = if self.linear_split {
+            linear_split_point(n)
+        } else {
+            split_point(n, self.gamma)
+        };
+        let (good, bad) = scalar_draws(observations, n_good);
+        let bandwidth = if self.optuna_bandwidth {
+            Bandwidth::Optuna
+        } else {
+            Bandwidth::Floor(sigma_floor(n))
+        };
+        let estimator = ParamEstimator::build_with(
+            dist,
+            &good,
+            &bad,
+            self.prior_weight,
+            bandwidth,
+            self.discrete_kernels,
+        );
+        let mut rng = candidate_rng(&[(name, dist)], meta);
+        let mut best = None;
+        for _ in 0..self.ei_candidates {
+            let draw = estimator.sample(&mut rng);
+            // Preserve the one-dimension accumulation, including signed zero.
+            let score = 0.0 + estimator.score_with(draw, self.log_scoring);
+            if best
+                .as_ref()
+                .is_none_or(|&(best_score, _)| score > best_score)
+            {
+                best = Some((score, draw));
+            }
+        }
+        match best {
+            Some((_, draw)) => draw_to_value(dist, draw),
+            None => Self::uniform(meta, name, dist),
+        }
     }
 
     /// Models one group of parameters jointly and returns their values.
@@ -619,58 +896,82 @@ impl Tpe {
     /// Assumes every observation in `group_obs` carries all of `params` and
     /// that there are at least [`startup_trials`](Tpe::startup_trials) completed
     /// ones — the caller checks both.
-    fn model_group(
+    fn model_group<T: Borrow<Obs>>(
         &self,
         params: &[Param<'_>],
-        mut group_obs: Vec<Obs>,
+        mut group_obs: Vec<T>,
         meta: &TrialMeta,
     ) -> Result<Vec<(String, ParamValue)>> {
         // Split by violation, then objective: the best `n_good` are "good",
         // the rest "bad". Every violation is zero unless constraints are on,
         // which leaves the plain objective order.
-        let n_ranked = if self.hssp && group_obs.first().is_some_and(|obs| obs.losses.len() > 1) {
-            group_obs.iter().filter(|obs| !obs.pending).count()
+        let n_ranked = if self.hssp
+            && group_obs
+                .first()
+                .is_some_and(|obs| obs.borrow().losses.len() > 1)
+        {
+            group_obs
+                .iter()
+                .filter(|obs| !Borrow::<Obs>::borrow(*obs).pending)
+                .count()
         } else {
             group_obs.len()
         };
-        let n_good = split_point(n_ranked, self.gamma);
-        let (good, bad) = if self.hssp && group_obs.first().is_some_and(|obs| obs.losses.len() > 1)
+        let n_good = if self.linear_split {
+            linear_split_point(n_ranked)
+        } else {
+            split_point(n_ranked, self.gamma)
+        };
+        let (good, bad) = if self.hssp
+            && group_obs
+                .first()
+                .is_some_and(|obs| obs.borrow().losses.len() > 1)
         {
             split_multi_objective(group_obs, n_good)?
         } else {
             group_obs.sort_by(|a, b| {
+                let (a, b) = (a.borrow(), b.borrow());
                 a.violation
                     .total_cmp(&b.violation)
                     .then(a.loss.total_cmp(&b.loss))
             });
-            let (good, bad) = group_obs.split_at(n_good);
-            (good.to_vec(), bad.to_vec())
+            let bad = group_obs.split_off(n_good);
+            (group_obs, bad)
         };
 
-        // The numeric bandwidth floor shrinks as the study accumulates
-        // evidence: broad early estimates, sharp late ones (see the module
-        // docs). Both `l` and `g` share it so the ratio stays well-conditioned.
-        let sigma_min = sigma_floor(good.len() + bad.len());
+        // With Optuna bandwidths off, the numeric bandwidth floor shrinks as
+        // the study accumulates evidence: broad early estimates, sharp late
+        // ones (see the module docs). Both `l` and `g` share it so the ratio
+        // stays well-conditioned.
+        // The default Optuna rule clips each estimator by its own count instead.
+        let bandwidth = if self.optuna_bandwidth {
+            Bandwidth::Optuna
+        } else {
+            Bandwidth::Floor(sigma_floor(good.len() + bad.len()))
+        };
 
         // Recency weights are assigned in chronological (trial-number) order,
         // so the newest trials in each set weigh most.
-        let (good, good_weights) =
-            if self.hssp && good.first().is_some_and(|obs| obs.losses.len() > 1) {
-                let mut ordered = good;
-                ordered.sort_by_key(|obs| obs.number);
-                let weights = vec![1.0; ordered.len()];
-                (ordered, weights)
-            } else {
-                weighted_by_recency(&good)
-            };
-        let (bad, bad_weights) = weighted_by_recency(&bad);
+        let (good, good_weights) = if self.hssp
+            && good
+                .first()
+                .is_some_and(|obs| obs.borrow().losses.len() > 1)
+        {
+            let mut ordered = good;
+            ordered.sort_by_key(|obs| obs.borrow().number);
+            let weights = vec![1.0; ordered.len()];
+            (ordered, weights)
+        } else {
+            weighted_by_recency(good)
+        };
+        let (bad, bad_weights) = weighted_by_recency(bad);
 
         if self.multivariate {
             return self.model_joint(
                 params,
                 (&good, &good_weights),
                 (&bad, &bad_weights),
-                sigma_min,
+                bandwidth,
                 meta,
             );
         }
@@ -686,7 +987,7 @@ impl Tpe {
                 &good_draws,
                 &bad_draws,
                 self.prior_weight,
-                sigma_min,
+                bandwidth,
                 self.discrete_kernels,
             );
             estimators.push((name, dist, estimator));
@@ -728,12 +1029,12 @@ impl Tpe {
     /// Takes the recency-ordered sets and weights the caller already built, and
     /// the same candidate RNG, so the split, the liar and the seeding are the
     /// per-parameter path's.
-    fn model_joint(
+    fn model_joint<T: Borrow<Obs>>(
         &self,
         params: &[Param<'_>],
-        good: (&[Obs], &[f64]),
-        bad: (&[Obs], &[f64]),
-        sigma_min: f64,
+        good: (&[T], &[f64]),
+        bad: (&[T], &[f64]),
+        bandwidth: Bandwidth,
         meta: &TrialMeta,
     ) -> Result<Vec<(String, ParamValue)>> {
         let specs: Vec<DimSpec> = params
@@ -744,26 +1045,69 @@ impl Tpe {
             &specs,
             &joint_rows(params, good.0, good.1),
             self.prior_weight,
-            sigma_min,
+            bandwidth,
         );
         let g = JointParzen::build(
             &specs,
             &joint_rows(params, bad.0, bad.1),
             self.prior_weight,
-            sigma_min,
+            bandwidth,
         );
 
         let mut rng = candidate_rng(params, meta);
         let mut best: Option<(f64, Vec<Draw>)> = None;
-        for _ in 0..self.ei_candidates {
-            let draws = l.sample(&mut rng);
-            let score =
-                l.log_density(&draws, self.log_scoring) - g.log_density(&draws, self.log_scoring);
-            if best
-                .as_ref()
-                .is_none_or(|(best_score, _)| score > *best_score)
-            {
-                best = Some((score, draws));
+        // Sharpening refines around the observed optimum, so it stands aside
+        // once the space has moved: an open range that grew holds its optimum
+        // outside the region observed so far, and narrow kernels would creep
+        // toward it instead of jumping.
+        let moved = good.0.iter().chain(bad.0).any(|obs| obs.borrow().moved);
+        if self.sharpening && !moved {
+            // Sharpened twins once the group has the evidence; before that
+            // the twins are `l` and `g` themselves.
+            let sharpened = (good.0.len() + bad.0.len() >= SHARPEN_AFTER).then(|| {
+                let bandwidth = Bandwidth::Sharpened(specs.len());
+                (
+                    JointParzen::build(
+                        &specs,
+                        &joint_rows(params, good.0, good.1),
+                        self.prior_weight,
+                        bandwidth,
+                    ),
+                    JointParzen::build(
+                        &specs,
+                        &joint_rows(params, bad.0, bad.1),
+                        self.prior_weight,
+                        bandwidth,
+                    ),
+                )
+            });
+            let (sharp_l, sharp_g) = sharpened.as_ref().map_or((&l, &g), |(l, g)| (l, g));
+            for i in 0..self.ei_candidates.saturating_mul(2) {
+                let draws = if i % 2 == 0 {
+                    l.sample(&mut rng)
+                } else {
+                    sharp_l.sample(&mut rng)
+                };
+                let score = sharp_l.log_density(&draws, self.log_scoring)
+                    - sharp_g.log_density(&draws, self.log_scoring);
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    best = Some((score, draws));
+                }
+            }
+        } else {
+            for _ in 0..self.ei_candidates {
+                let draws = l.sample(&mut rng);
+                let score = l.log_density(&draws, self.log_scoring)
+                    - g.log_density(&draws, self.log_scoring);
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    best = Some((score, draws));
+                }
             }
         }
 
@@ -780,6 +1124,59 @@ impl Tpe {
     fn uniform(meta: &TrialMeta, name: &str, dist: &Distribution) -> Result<ParamValue> {
         Random::new().draw(meta.sampler_seed, name, dist)
     }
+}
+
+/// One scalar observation: trial number, violation, loss, and coordinate.
+type ScalarObs = (u64, f64, f64, Draw);
+
+/// Chronologically weighted coordinates of an estimator.
+type WeightedDraws = Vec<(Draw, f64)>;
+
+/// Selects the exact stable-rank good set, then restores chronological order.
+fn scalar_draws(observations: Vec<ScalarObs>, n_good: usize) -> (WeightedDraws, WeightedDraws) {
+    // Select only membership: the original index breaks equal-rank ties
+    // exactly like the stable objective sort. Estimators consume both
+    // sets in trial-number order. Equal-number rows (possible through serde)
+    // retain the preceding stable objective order as well.
+    let n = observations.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    if n_good < n {
+        order.select_nth_unstable_by(n_good, |&a, &b| {
+            observations[a]
+                .1
+                .total_cmp(&observations[b].1)
+                .then(observations[a].2.total_cmp(&observations[b].2))
+                .then(a.cmp(&b))
+        });
+    }
+    let mut selected = vec![false; n];
+    for &index in &order[..n_good] {
+        selected[index] = true;
+    }
+    let mut good = Vec::with_capacity(n_good);
+    let mut bad = Vec::with_capacity(n - n_good);
+    for (index, observation) in observations.into_iter().enumerate() {
+        if selected[index] {
+            good.push(observation);
+        } else {
+            bad.push(observation);
+        }
+    }
+    // Input is visible trials by number, followed by pending trials by
+    // number. Filtering before sorting retains these ordered runs.
+    let chronological = |a: &ScalarObs, b: &ScalarObs| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+    };
+    good.sort_by(chronological);
+    bad.sort_by(chronological);
+    let draws = |set: &[(u64, f64, f64, Draw)]| {
+        set.iter()
+            .zip(recency_weights(set.len()))
+            .map(|(obs, weight)| (obs.3, weight))
+            .collect::<Vec<_>>()
+    };
+    (draws(&good), draws(&bad))
 }
 
 /// A parameter to model: its name and the distribution to model it in.
@@ -803,6 +1200,9 @@ struct Obs {
     coords: BTreeMap<String, Draw>,
     /// Whether this is an imputed running trial rather than a real one.
     pending: bool,
+    /// Whether the trial drew a modelled parameter from a distribution other
+    /// than the one now modelled — a range that grew or moved since.
+    moved: bool,
 }
 
 /// A parameter's coordinate in the representation the estimators consume.
@@ -857,7 +1257,7 @@ impl ParamEstimator {
 
     /// Builds the pair for `dist` from good and bad `(draw, weight)` sets.
     ///
-    /// `sigma_min` is the numeric bandwidth floor (ignored for categoricals).
+    /// `bandwidth` is the numeric bandwidth rule (ignored for categoricals).
     /// With `discrete_kernels` set, an integer, stepped, categorical or
     /// boolean parameter gets Optuna's grid-cell or Aitchison–Aitken kernels;
     /// a continuous float always gets the default estimator.
@@ -866,9 +1266,10 @@ impl ParamEstimator {
         good: &[(Draw, f64)],
         bad: &[(Draw, f64)],
         prior_weight: f64,
-        sigma_min: f64,
+        bandwidth: impl Into<Bandwidth>,
         discrete_kernels: bool,
     ) -> Self {
+        let bandwidth = bandwidth.into();
         if discrete_kernels && (categories(dist).is_some() || is_discrete_numeric(dist)) {
             let spec = [dim_spec(dist, true)];
             let rows = |set: &[(Draw, f64)]| -> Vec<(Vec<Draw>, f64)> {
@@ -877,8 +1278,8 @@ impl ParamEstimator {
                     .collect()
             };
             return Self::Kernel {
-                good: JointParzen::build(&spec, &rows(good), prior_weight, sigma_min),
-                bad: JointParzen::build(&spec, &rows(bad), prior_weight, sigma_min),
+                good: JointParzen::build(&spec, &rows(good), prior_weight, bandwidth),
+                bad: JointParzen::build(&spec, &rows(bad), prior_weight, bandwidth),
             };
         }
         if let Some(k) = categories(dist) {
@@ -904,8 +1305,8 @@ impl ParamEstimator {
                 .filter_map(|&(d, w)| draw_unit(d).map(|u| (u, w)))
                 .collect();
             Self::Numeric {
-                good: NumericParzen::build(&g, prior_weight, sigma_min),
-                bad: NumericParzen::build(&b, prior_weight, sigma_min),
+                good: NumericParzen::build(&g, prior_weight, bandwidth),
+                bad: NumericParzen::build(&b, prior_weight, bandwidth),
             }
         }
     }
@@ -1024,6 +1425,17 @@ impl super::Sampler for Tpe {
             .map(|spec| (spec.name(), spec.distribution()))
             .collect();
 
+        if !self.multivariate
+            && let [(name, dist)] = params.as_slice()
+            && let Some(direction) = Self::single_direction(study)
+        {
+            assignment.insert(
+                *name,
+                self.sample_single(study, direction, trial, name, dist)?,
+            );
+            return Ok(assignment);
+        }
+
         let observations = match Self::single_direction(study) {
             Some(direction) => self.gather(study, direction, &params),
             None if self.hssp && study.directions().len() > 1 => self.gather_multi(study, &params),
@@ -1042,10 +1454,9 @@ impl super::Sampler for Tpe {
                 .filter_map(|name| space.distribution(name).map(|dist| (name.as_str(), dist)))
                 .collect();
 
-            let group_obs: Vec<Obs> = observations
+            let group_obs: Vec<&Obs> = observations
                 .iter()
                 .filter(|obs| group.iter().all(|name| obs.coords.contains_key(name)))
-                .cloned()
                 .collect();
             let completed = group_obs.iter().filter(|obs| !obs.pending).count();
 
@@ -1098,6 +1509,10 @@ impl super::Sampler for Tpe {
                 .pop()
                 .map_or_else(|| Self::uniform(trial, name, dist), |(_, value)| Ok(value));
         };
+
+        if !self.multivariate {
+            return self.sample_single(study, direction, trial, name, dist);
+        }
 
         let params = [(name, dist)];
         let observations = self.gather(study, direction, &params);
@@ -1152,48 +1567,58 @@ fn normalize_loss(value: f64, direction: Direction) -> f64 {
 
 /// Splits a multi-objective observation set by nondomination rank, with HSSP
 /// selecting the required observations from the boundary front.
-fn split_multi_objective(
-    mut observations: Vec<Obs>,
+fn split_multi_objective<T: Borrow<Obs>>(
+    mut observations: Vec<T>,
     n_good: usize,
-) -> Result<(Vec<Obs>, Vec<Obs>)> {
+) -> Result<(Vec<T>, Vec<T>)> {
     let completed_indices: Vec<usize> = observations
         .iter()
         .enumerate()
-        .filter(|(_, obs)| !obs.pending)
+        .filter(|(_, obs)| !Borrow::<Obs>::borrow(*obs).pending)
         .map(|(index, _)| index)
         .collect();
     if n_good == 0 {
         return Ok((Vec::new(), observations));
     }
     if n_good >= completed_indices.len() {
-        let (good, bad): (Vec<_>, Vec<_>) = observations.drain(..).partition(|obs| !obs.pending);
+        let (good, bad): (Vec<_>, Vec<_>) = observations
+            .drain(..)
+            .partition(|obs| !obs.borrow().pending);
         return Ok((good, bad));
     }
 
     let feasible_indices: Vec<usize> = completed_indices
         .iter()
         .copied()
-        .filter(|&index| observations[index].violation == 0.0)
+        .filter(|&index| observations[index].borrow().violation == 0.0)
         .collect();
     let mut infeasible_indices: Vec<usize> = completed_indices
         .iter()
         .copied()
-        .filter(|&index| observations[index].violation > 0.0)
+        .filter(|&index| observations[index].borrow().violation > 0.0)
         .collect();
     infeasible_indices.sort_by(|&a, &b| {
         observations[a]
+            .borrow()
             .violation
-            .total_cmp(&observations[b].violation)
-            .then(observations[a].number.cmp(&observations[b].number))
+            .total_cmp(&observations[b].borrow().violation)
+            .then(
+                observations[a]
+                    .borrow()
+                    .number
+                    .cmp(&observations[b].borrow().number),
+            )
     });
     let n_feasible_good = n_good.min(feasible_indices.len());
 
-    let dims = observations.first().map_or(0, |obs| obs.losses.len());
+    let dims = observations
+        .first()
+        .map_or(0, |obs| obs.borrow().losses.len());
     let directions = vec![Direction::Minimize; dims];
     let points: Vec<Point<'_>> = feasible_indices
         .iter()
         .filter_map(|&index| observations.get(index))
-        .map(|obs| Point::unconstrained(&obs.losses))
+        .map(|obs| Point::unconstrained(&obs.borrow().losses))
         .collect();
     let ranks = non_domination_ranks(&points, &directions);
 
@@ -1204,7 +1629,7 @@ fn split_multi_objective(
         let index = feasible_indices[local_index];
         (
             ranks.get(local_index).copied().unwrap_or(usize::MAX),
-            observations[index].number,
+            observations[index].borrow().number,
         )
     });
     let mut selected = vec![false; observations.len()];
@@ -1224,10 +1649,7 @@ fn split_multi_objective(
             }
             count += take;
         } else {
-            let rows: Vec<Vec<f64>> = front
-                .iter()
-                .map(|&local_index| observations[feasible_indices[local_index]].losses.clone())
-                .collect();
+            let rows = front_losses(&observations, &feasible_indices, front);
             let reference = motpe_reference(&rows, dims);
             for index in hssp(&rows, take, &reference, &directions)? {
                 if let Some(&local_index) = front.get(index) {
@@ -1254,6 +1676,23 @@ fn split_multi_objective(
         }
     }
     Ok((good, bad))
+}
+
+/// Objective rows of a partial front in the same stable selection order.
+fn front_losses<T: Borrow<Obs>>(
+    observations: &[T],
+    feasible_indices: &[usize],
+    front: &[usize],
+) -> Vec<Vec<f64>> {
+    front
+        .iter()
+        .map(|&local_index| {
+            observations[feasible_indices[local_index]]
+                .borrow()
+                .losses
+                .clone()
+        })
+        .collect()
 }
 
 /// Optuna 5's reference point for a loss front: ten percent worse than its
@@ -1288,6 +1727,17 @@ fn coords_of(trial: &FrozenTrial, params: &[Param<'_>]) -> BTreeMap<String, Draw
         }
     }
     coords
+}
+
+/// Whether `trial` recorded any of `params` under a distribution other than
+/// the one modelled now.
+fn moved(trial: &FrozenTrial, params: &[Param<'_>]) -> bool {
+    params.iter().any(|&(name, dist)| {
+        trial
+            .distributions
+            .get(name)
+            .is_some_and(|recorded| recorded != dist)
+    })
 }
 
 /// Encodes a recorded value into the estimator representation, or `None` if it
@@ -1347,13 +1797,17 @@ fn dim_spec(dist: &Distribution, discrete_kernels: bool) -> DimSpec {
 
 /// One `(draws, weight)` row per observation carrying every one of `params`,
 /// draws in `params` order, for a [`JointParzen`].
-fn joint_rows(params: &[Param<'_>], set: &[Obs], weights: &[f64]) -> Vec<(Vec<Draw>, f64)> {
+fn joint_rows<T: Borrow<Obs>>(
+    params: &[Param<'_>],
+    set: &[T],
+    weights: &[f64],
+) -> Vec<(Vec<Draw>, f64)> {
     set.iter()
         .zip(weights)
         .filter_map(|(obs, &weight)| {
             let draws: Option<Vec<Draw>> = params
                 .iter()
-                .map(|&(name, _)| obs.coords.get(name).copied())
+                .map(|&(name, _)| obs.borrow().coords.get(name).copied())
                 .collect();
             draws.map(|draws| (draws, weight))
         })
@@ -1413,6 +1867,21 @@ fn split_point(n: usize, gamma: f64) -> usize {
     clamped as usize
 }
 
+/// Optuna's `default_gamma`, `n_good = min(ceil(0.1·n), 25)`, clamped so both
+/// sets are non-empty for `n ≥ 2`.
+const fn linear_split_point(n: usize) -> usize {
+    if n <= 1 {
+        return n;
+    }
+    let raw = n.div_ceil(10);
+    let capped = if raw < LINEAR_SPLIT_CAP {
+        raw
+    } else {
+        LINEAR_SPLIT_CAP
+    };
+    if capped < n { capped } else { n - 1 }
+}
+
 /// The numeric bandwidth floor for a group of `n` observations.
 ///
 /// Shrinks as `1/n`, clamped into `[0.005, 1]`: with little evidence the
@@ -1433,9 +1902,8 @@ fn sigma_floor(n: usize) -> f64 {
 
 /// Splits observations by trial number (oldest first) and attaches the recency
 /// weight ramp Optuna's `default_weights` produces.
-fn weighted_by_recency(set: &[Obs]) -> (Vec<Obs>, Vec<f64>) {
-    let mut ordered = set.to_vec();
-    ordered.sort_by_key(|obs| obs.number);
+fn weighted_by_recency<T: Borrow<Obs>>(mut ordered: Vec<T>) -> (Vec<T>, Vec<f64>) {
+    ordered.sort_by_key(|obs| obs.borrow().number);
     let weights = recency_weights(ordered.len());
     (ordered, weights)
 }
@@ -1472,10 +1940,10 @@ fn recency_weights(n: usize) -> Vec<f64> {
 }
 
 /// The `(draw, weight)` pairs of `name` across a weighted observation set.
-fn draws_for(name: &str, set: &[Obs], weights: &[f64]) -> Vec<(Draw, f64)> {
+fn draws_for<T: Borrow<Obs>>(name: &str, set: &[T], weights: &[f64]) -> Vec<(Draw, f64)> {
     set.iter()
         .zip(weights)
-        .filter_map(|(obs, &weight)| obs.coords.get(name).map(|&draw| (draw, weight)))
+        .filter_map(|(obs, &weight)| obs.borrow().coords.get(name).map(|&draw| (draw, weight)))
         .collect()
 }
 
@@ -1486,6 +1954,10 @@ fn draws_for(name: &str, set: &[Obs], weights: &[f64]) -> Vec<(Draw, f64)> {
 /// by their (sorted) trial-number signature, parameters within a group keep the
 /// order of `params`.
 fn decompose(params: &[Param<'_>], study: &StudyView) -> Vec<Vec<String>> {
+    // A single parameter forms the only group, whatever its signature.
+    if let [(name, _)] = params {
+        return vec![vec![(*name).to_owned()]];
+    }
     // Signature of each parameter: the visible trial numbers that recorded it.
     let mut groups: BTreeMap<Vec<u64>, Vec<String>> = BTreeMap::new();
     for &(name, _) in params {
@@ -1503,35 +1975,13 @@ fn decompose(params: &[Param<'_>], study: &StudyView) -> Vec<Vec<String>> {
 /// relative space for a define-by-run study, matching
 /// [`Random`](crate::sampler::Random).
 fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
-    let mut visible = study.visible();
-    let Some(first) = visible.next() else {
-        return Ok(SpaceSchema::empty());
-    };
-
-    let mut common: BTreeMap<&str, &Distribution> = first
-        .distributions
-        .iter()
-        .map(|(name, dist)| (name.as_str(), dist))
-        .collect();
-
-    for trial in visible {
-        if common.is_empty() {
-            break;
-        }
-        common.retain(|name, dist| {
-            trial
-                .distributions
-                .get(*name)
-                .is_some_and(|other| dist.is_compatible_with(other))
-        });
-    }
-
-    let mut schema = SpaceSchema::empty();
-    for (name, dist) in common {
-        schema.declare(name, dist.clone())?;
-    }
-    Ok(schema)
+    // The persistent view maintains this same compatible-distribution
+    // intersection in trial-number order, including the earliest bounds.
+    study.intersection_space()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scale_tests;

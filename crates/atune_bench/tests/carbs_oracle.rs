@@ -270,6 +270,7 @@ fn carbs_beats_the_cost_blind_baseline_because_of_cost_awareness() {
     let (gpei_mean, gpei_values) = sweep(&problem, |seed| {
         run_perf_only(
             &GpEi::new()
+                .with_optuna_search(false)
                 .with_candidates(128)
                 .with_hyperparameter_fit(HyperFit::MedianHeuristic),
             &problem,
