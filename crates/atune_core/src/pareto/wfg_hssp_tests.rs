@@ -7,13 +7,12 @@
 //! found by enumerating every combination. Random fronts come from a fixed
 //! `SplitMix64` stream, so every case is reproducible.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "tests may panic, compare exact constants, and convert small counters"
+    reason = "tests convert small counters"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::hssp::{greedy_2d, greedy_lazy};
 use super::wfg::wfg;
@@ -231,11 +230,30 @@ fn wfg_matches_hand_computed_volumes() {
     // The cross plus its centre (1.5, 1.5, 1.5, 1.5), which no arm dominates:
     // the centre's box is 1.5⁴ = 5.0625, and each arm adds its disjoint sliver
     // outside it, (1.5 − 1) × 1 × 1 × 1 = 0.5, for 5.0625 + 4 × 0.5 = 7.0625.
-    let mut with_centre = cross.clone();
+    let mut with_centre = cross;
     with_centre.push(vec![1.5; 4]);
     assert_eq!(
         hypervolume_wfg(&with_centre, &[3.0; 4], &dirs4).unwrap(),
         7.0625
+    );
+}
+
+/// The two 4-D boxes have volumes `4e-92` and `8e-92`; their intersection is
+/// `2e-92`, so inclusion–exclusion gives `1e-91`. This independently derived
+/// result catches both an overflowing `2e308` span and tiny intermediate
+/// products.
+#[test]
+fn wfg_preserves_a_finite_extreme_exponent_union() {
+    let points = vec![
+        vec![1e-200, 2e-200, -1e308, 1.0],
+        vec![2e-200, 1e-200, -1e308, 0.0],
+    ];
+    let reference = [3e-200, 3e-200, 1e308, 2.0];
+    let expected = 1e-91;
+    let actual = hypervolume_wfg(&points, &reference, &[Minimize; 4]).unwrap();
+    assert!(
+        (actual / expected - 1.0).abs() < 1e-12,
+        "inclusion–exclusion gives 4e-92 + 8e-92 − 2e-92 = 1e-91: {actual}"
     );
 }
 
@@ -673,6 +691,56 @@ fn hssp_respects_directions() {
             );
         }
     }
+}
+
+/// Check both orientations for one extreme one-point comparison. Point 0 is
+/// larger but lexicographically later, so a product tie cannot accidentally
+/// pass.
+fn assert_extreme_hssp_winner(points: &[Vec<f64>], context: &str) {
+    let reference = [0.0; 3];
+    let minimize = [Minimize; 3];
+    assert_eq!(
+        hssp(points, 1, &reference, &minimize).unwrap(),
+        vec![0],
+        "the larger one-point box must win with {context}"
+    );
+
+    let maximized: Vec<Vec<f64>> = points
+        .iter()
+        .map(|point| point.iter().map(|value| -*value).collect())
+        .collect();
+    assert_eq!(
+        hssp(&maximized, 1, &[0.0; 3], &[Maximize; 3]).unwrap(),
+        vec![0],
+        "negated maximize form must preserve the winner with {context}"
+    );
+}
+
+/// Both direct `f64` products overflow, though point 0's one-point volume is
+/// five times larger. Its lexicographic position is later, so ties cannot pass.
+#[test]
+fn hssp_orders_one_point_volumes_when_products_overflow() {
+    assert_extreme_hssp_winner(
+        &[
+            vec![-5e199, -1e200, -1e-200], // volume 5e199; direct product = +∞
+            vec![-1e200, -1e199, -1e-200], // volume 1e199; direct product = +∞
+        ],
+        "overflowing products",
+    );
+}
+
+/// Both direct `f64` products underflow to zero, though point 0's one-point
+/// volume is twice as large. Its lexicographic position is later, so ties
+/// cannot pass.
+#[test]
+fn hssp_orders_one_point_volumes_when_products_underflow() {
+    assert_extreme_hssp_winner(
+        &[
+            vec![-2e-200, -5e-200, -1e-100], // volume 1e-499; direct product = 0
+            vec![-5e-200, -1e-200, -1e-100], // volume 5e-500; direct product = 0
+        ],
+        "underflowing products",
+    );
 }
 
 /// Empty input and the documented errors.

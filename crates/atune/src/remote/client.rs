@@ -135,7 +135,8 @@ fn record_page_restart() {
 ///
 /// Open one with [`connect`](RemoteStorage::connect) (or via
 /// [`open_storage`](crate::open_storage) with an `atune://host:port` spec). Every
-/// ordinary [`Storage`] call becomes one request/response round trip. Lifecycle
+/// ordinary [`Storage`] call becomes one request/response round trip, except
+/// `sync` and `read_snapshot`, which page through large studies. Lifecycle
 /// V1 calls carry a private operation id and may reconnect once to replay a
 /// committed mutation whose response was lost; typed errors (`NotFound`,
 /// `Conflict`, `Incompatible { param }`) and non-finite floats are preserved
@@ -146,7 +147,7 @@ fn record_page_restart() {
 /// default. A non-loopback deployment needs a private VPN plus firewall,
 /// cloud/network ACLs, or an mTLS proxy; network reachability is not identity.
 #[derive(Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "the public handle keeps independent negotiated capability bits for compatibility"
 )]
@@ -183,7 +184,7 @@ pub struct RemoteStorage {
 /// One buffered TCP connection. Reads and writes share the underlying stream;
 /// the enclosing [`Mutex`] serializes access.
 #[derive(Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "the connection stores independent optional protocol capabilities"
 )]
@@ -562,7 +563,7 @@ impl RemoteStorage {
     }
 
     /// Completes the handshake on an already-connected stream.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "handshake validation keeps all optional capability checks in one fail-closed path"
     )]
@@ -743,7 +744,7 @@ impl RemoteStorage {
     /// a reconnect. The first call can commit on the server and then lose its
     /// response; retrying the exact envelope lets the server return its replay
     /// entry instead of executing the mutation again.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "the control path keeps dial, incarnation, replay, and telemetry handling together"
     )]
@@ -1159,7 +1160,7 @@ impl RemoteStorage {
         // `head` has no intermediates after `split`; retain the immutable
         // metadata separately so every follow-up chunk is checked against the
         // same server-materialized revision.
-        let expected_head = head.clone();
+        let expected_head = head;
 
         loop {
             let from = intermediates.len() as u64;
@@ -1189,7 +1190,7 @@ impl RemoteStorage {
                     "remote: trial {trial} page chunks belong to different revisions"
                 )));
             }
-            if next.len() == 0 && !next.is_complete() {
+            if next.is_empty() && !next.is_complete() {
                 // Refuse to spin: a server that cannot advance must say so.
                 return Err(Error::Storage(format!(
                     "remote: trial {trial} stalled at intermediate {from} of {}",
@@ -2117,12 +2118,6 @@ impl TrialLifecycleStorage for RemoteStorage {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "the fake peer deliberately uses direct assertions to prove commit ambiguity"
-)]
 mod tests {
     use super::{Connection, RemoteStorage};
     use crate::remote::wire::{

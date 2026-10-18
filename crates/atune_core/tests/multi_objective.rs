@@ -8,7 +8,7 @@
 //! sampler *and* the reported front, and that a study torn down and resumed
 //! with a fresh sampler instance continues bit for bit.
 
-#![allow(clippy::unwrap_used, reason = "tests may panic")]
+#![expect(clippy::unwrap_used, reason = "tests may panic")]
 
 use atune_core::clock::ManualClock;
 use atune_core::pareto::{dominates, is_feasible};
@@ -151,7 +151,7 @@ fn a_multi_objective_study_reports_a_pareto_front() {
 fn nsga2_drives_the_population_onto_the_true_pareto_set() {
     /// ZDT1's `g`: `1` exactly on the true Pareto set, up to `10` away from it.
     fn zdt1_g(x: &[f64]) -> f64 {
-        #[allow(clippy::cast_precision_loss, reason = "a six-parameter space")]
+        #[expect(clippy::cast_precision_loss, reason = "a six-parameter space")]
         let divisor = (ZDT1_DIM - 1) as f64;
         1.0 + 9.0 * x[1..].iter().sum::<f64>() / divisor
     }
@@ -177,7 +177,7 @@ fn nsga2_drives_the_population_onto_the_true_pareto_set() {
             let view = study.view().unwrap();
             let trials: Vec<_> = view.completed().collect();
             let tail = &trials[trials.len() * 3 / 4..];
-            #[allow(clippy::cast_precision_loss, reason = "a small trial count")]
+            #[expect(clippy::cast_precision_loss, reason = "a small trial count")]
             let count = tail.len() as f64;
             tail.iter()
                 .map(|trial| {
@@ -326,9 +326,9 @@ fn a_recorded_constraint_drives_the_feasible_front() {
         .unwrap();
     let ctx = refusing.ask().unwrap();
     let mut ctx = ctx.unwrap();
-    assert!(ctx.record_constraints(&[f64::NAN]).is_err());
-    assert!(ctx.record_constraints(&[f64::INFINITY]).is_err());
-    assert!(ctx.record_constraints(&[-1.0, 0.0]).is_ok());
+    ctx.record_constraints(&[f64::NAN]).unwrap_err();
+    ctx.record_constraints(&[f64::INFINITY]).unwrap_err();
+    ctx.record_constraints(&[-1.0, 0.0]).unwrap();
     refusing.tell(ctx, 1.0.into()).unwrap();
 }
 
@@ -418,7 +418,7 @@ fn a_reopened_study_continues_the_same_population() {
 /// still produces legal values through the loop.
 #[test]
 fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
-    assert!(Nsga2::with_population_size(1).is_err());
+    Nsga2::with_population_size(1).unwrap_err();
 
     let space = SpaceSchema::new([
         ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
@@ -446,7 +446,7 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
             let layers = ctx.suggest_int("layers", 1..=8, Scale::Linear)?;
             let opt = ctx.suggest_cat("opt", &["adam", "sgd"])?;
             let amp = ctx.suggest_bool("amp")?;
-            #[allow(clippy::cast_precision_loss, reason = "a small integer parameter")]
+            #[expect(clippy::cast_precision_loss, reason = "a small integer parameter")]
             let score = lr + layers as f64 + opt as f64 + f64::from(u8::from(amp));
             Ok(vec![score, -score].into())
         })
@@ -537,7 +537,7 @@ fn a_maximized_objective_reaches_the_population() {
         let view = study.view().unwrap();
         let trials: Vec<_> = view.completed().collect();
         let tail = &trials[trials.len() * 3 / 4..];
-        #[allow(clippy::cast_precision_loss, reason = "a small trial count")]
+        #[expect(clippy::cast_precision_loss, reason = "a small trial count")]
         let count = tail.len() as f64;
         tail.iter()
             .map(|trial| {

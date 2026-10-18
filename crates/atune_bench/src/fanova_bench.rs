@@ -110,7 +110,7 @@ fn intersection_names(trials: &[(&FrozenTrial, f64)]) -> Vec<String> {
 
 /// Encodes one parameter value as an `f64` feature: numerics by value, booleans
 /// as `0.0`/`1.0`, categoricals by choice index.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "a hyperparameter integer is tiny, far inside f64's exact range; this is an analysis feature, not a lossless round-trip"
 )]

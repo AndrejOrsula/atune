@@ -38,8 +38,8 @@ mod tests {
 
     #[test]
     fn only_the_interop_namespace_is_reserved() {
-        assert!(validate_user_attr_key("").is_ok());
-        assert!(validate_user_attr_key("dataset.sha").is_ok());
+        validate_user_attr_key("").expect("empty user attribute key is allowed");
+        validate_user_attr_key("dataset.sha").expect("dataset namespace is allowed");
         assert!(matches!(
             validate_user_attr_key("atune:trial_id"),
             Err(Error::Conflict(_))

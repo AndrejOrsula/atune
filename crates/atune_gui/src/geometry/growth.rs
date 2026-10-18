@@ -29,7 +29,7 @@ pub(crate) struct BoundsAt {
 /// to plot — and only trials that recorded a distribution for `param`
 /// contribute, so a define-by-run study that skipped the parameter for a
 /// while shows a gap-free series of what was actually drawn.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "integer bounds shown in a GUI are far within f64's exact-integer range"
 )]
@@ -71,7 +71,7 @@ pub(crate) struct BoundsGeometry {
 /// union of every recorded range, so the seed range and the widest grown
 /// range are both on screen and a flat (never-grown) strip reads as two
 /// horizontal lines.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "trial numbers shown in a GUI are far within f64's exact-integer range"
 )]
@@ -91,9 +91,8 @@ pub(crate) fn bounds_geometry(series: &[BoundsAt]) -> BoundsGeometry {
 
 #[cfg(test)]
 #[allow(
-    clippy::unwrap_used,
     clippy::float_cmp,
-    reason = "tests may panic and compare exact normalized coordinates"
+    reason = "tests compare exact normalized coordinates"
 )]
 mod tests {
     use super::{BoundsAt, bounds_geometry, bounds_series};

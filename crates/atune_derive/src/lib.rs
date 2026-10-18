@@ -165,6 +165,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 clippy::cast_possible_truncation,
                 clippy::unnecessary_wraps,
                 clippy::too_many_lines,
+                reason = "generated for the caller's struct: whether each lint fires depends on \
+                          its fields, so an `expect` would be unfulfilled for some structs"
             )]
             impl #impl_generics __atune::space::Space for #ident #ty_generics #where_clause {
                 fn schema() -> __atune::Result<__atune::space::SpaceSchema> {
@@ -275,7 +277,10 @@ enum IntConv {
 ///
 /// The variants differ in size (an AST `Expr` is large); this type is built
 /// once per field during expansion, so the size difference does not matter.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "built once per field during expansion; boxing the `Expr` variants buys nothing"
+)]
 enum PlanKind {
     /// A `Float` distribution; `is_f32` narrows on decode.
     Float {
@@ -633,6 +638,10 @@ impl FieldPlan {
 }
 
 /// Builds the `decode` block that looks a value up and matches its kind.
+#[allow(
+    clippy::literal_string_with_formatting_args,
+    reason = "the generated `{{:?}}` belongs to a downstream format string"
+)]
 fn decode_match(name: &str, kind: &str, value_arm: &TokenStream2) -> TokenStream2 {
     let expected = format!("expected a {kind} value, got {{:?}}");
     quote! {
@@ -672,11 +681,6 @@ fn cat_encode_index(ident: &syn::Ident, values: &[Expr]) -> TokenStream2 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "tests may panic on an invalid expansion"
-)]
 mod tests {
     use super::{expand, label_of};
     use syn::parse_quote;
@@ -861,6 +865,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duplicate_field_options_are_rejected_instead_of_overwritten() {
+        let cases: [syn::DeriveInput; 11] = [
+            parse_quote! { struct C { #[space(range = 0.0..=1.0, range = 2.0..=3.0)] value: f64, } },
+            parse_quote! { struct C { #[space(choices = [1, 2], choices = [3, 4])] value: i32, } },
+            parse_quote! { struct C { #[space(range = 0..=10, step = 2, step = 3)] value: i32, } },
+            parse_quote! { struct C { #[space(range = 0.0..=1.0, log, log)] value: f64, } },
+            parse_quote! { struct C { #[space(fixed = 1, fixed = 2)] value: i32, } },
+            parse_quote! { struct C { #[space(range = 0.0..=1.0, open = up, open = down)] value: f64, } },
+            parse_quote! { struct C { #[space(range = 0.0..=1.0, open, limit = ..=2.0, limit = ..=3.0)] value: f64, } },
+            parse_quote! { struct C { #[space(around = 1.0, around = 2.0, times = 2.0)] value: f64, } },
+            parse_quote! { struct C { #[space(around = 1.0, times = 2.0, times = 3.0)] value: f64, } },
+            parse_quote! { struct C { #[space(around = 1.0, plus = 2.0, plus = 3.0)] value: f64, } },
+            parse_quote! { struct C { #[space(range = 0.0..=1.0)] #[space(range = 2.0..=3.0)] value: f64, } },
+        ];
+
+        for input in cases {
+            let message = rejection(&input);
+            assert!(
+                message.contains("duplicate") || message.contains("more than once"),
+                "expected a duplicate-option diagnostic, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_options_may_be_split_across_field_attributes() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Config {
+                #[space(range = 0.0..=1.0)]
+                #[space(step = 0.25, open = up)]
+                value: f64,
+            }
+        };
+        expand(&input).expect("distinct field options across attributes remain supported");
+    }
+
     /// The rejected openness combinations, each with a spanned
     /// `compile_error!` — including the ones an implementer would not think
     /// to add, plus the `around` family's own arity rules. The one *legal*
@@ -1011,20 +1052,25 @@ impl RawSpace {
     /// Absorbs one `key` / `key = value` inside `#[space(...)]`.
     fn absorb(&mut self, meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
         if meta.path.is_ident("log") {
+            reject_duplicate(meta, self.log, "log")?;
             self.log = true;
             Ok(())
         } else if meta.path.is_ident("range") {
+            reject_duplicate(meta, self.range.is_some(), "range")?;
             let range: ExprRange = meta.value()?.parse()?;
             self.range = Some(range_bounds(&range)?);
             Ok(())
         } else if meta.path.is_ident("step") {
+            reject_duplicate(meta, self.step.is_some(), "step")?;
             self.step = Some(meta.value()?.parse()?);
             Ok(())
         } else if meta.path.is_ident("choices") {
+            reject_duplicate(meta, self.choices.is_some(), "choices")?;
             let array: ExprArray = meta.value()?.parse()?;
             self.choices = Some(array.elems.into_iter().collect());
             Ok(())
         } else if meta.path.is_ident("fixed") {
+            reject_duplicate(meta, self.fixed.is_some(), "fixed")?;
             self.fixed = Some(if meta.input.peek(syn::Token![=]) {
                 FixedSource::Expr(meta.value()?.parse()?)
             } else {
@@ -1032,6 +1078,7 @@ impl RawSpace {
             });
             Ok(())
         } else if meta.path.is_ident("open") {
+            reject_duplicate(meta, self.open.is_some(), "open")?;
             // Bare `open` means both sides — the same peek `fixed` uses for
             // its own bare-versus-`= value` split.
             self.open = Some(if meta.input.peek(syn::Token![=]) {
@@ -1053,16 +1100,20 @@ impl RawSpace {
             });
             Ok(())
         } else if meta.path.is_ident("limit") {
+            reject_duplicate(meta, self.limit.is_some(), "limit")?;
             let range: ExprRange = meta.value()?.parse()?;
             self.limit = Some(limit_bounds(&range)?);
             Ok(())
         } else if meta.path.is_ident("around") {
+            reject_duplicate(meta, self.around.is_some(), "around")?;
             self.around = Some(meta.value()?.parse()?);
             Ok(())
         } else if meta.path.is_ident("times") {
+            reject_duplicate(meta, self.times.is_some(), "times")?;
             self.times = Some(meta.value()?.parse()?);
             Ok(())
         } else if meta.path.is_ident("plus") {
+            reject_duplicate(meta, self.plus.is_some(), "plus")?;
             self.plus = Some(meta.value()?.parse()?);
             Ok(())
         } else {
@@ -1070,6 +1121,19 @@ impl RawSpace {
                 "unknown `#[space(...)]` key (expected `range`, `log`, `step`, `choices`, `fixed`, `open`, `limit`, `around`, `times`, or `plus`)",
             ))
         }
+    }
+}
+
+/// Refuses repeated keys before their later value can overwrite the first.
+fn reject_duplicate(
+    meta: &syn::meta::ParseNestedMeta<'_>,
+    already_seen: bool,
+    key: &str,
+) -> syn::Result<()> {
+    if already_seen {
+        Err(meta.error(format!("`{key}` specified more than once")))
+    } else {
+        Ok(())
     }
 }
 

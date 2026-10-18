@@ -1,9 +1,9 @@
-#![allow(
+#![expect(
     missing_docs,
     clippy::cast_precision_loss,
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used
+    reason = "an undocumented test crate whose helpers assert directly on small counts"
 )]
 
 use atune_core::error::Error;

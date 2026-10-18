@@ -79,7 +79,7 @@ pub enum ImportOutcome {
 }
 
 /// Outcome for one staged trial in an [`ImportBatchResult`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportTrialOutcome {
     /// The trial was committed in the destination.
     Committed,
@@ -93,7 +93,7 @@ pub enum ImportTrialOutcome {
 }
 
 /// Result of one atomic import publication.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportBatchResult {
     /// Destination study ids, in the same order as [`ImportBatch::studies`].
     pub study_ids: Vec<StudyId>,
@@ -124,10 +124,6 @@ pub trait AtomicImportStorage: Send + Sync {
 /// [`Storage::atomic_import`](Storage::atomic_import), which avoids recursive
 /// capability dispatch for shadow implementations.
 #[doc(hidden)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "the interpreter preserves the existing ordered importer lifecycle"
-)]
 pub fn apply_import_batch(storage: &dyn Storage, batch: &ImportBatch) -> Result<ImportBatchResult> {
     validate_batch(batch)?;
     let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
@@ -413,28 +409,28 @@ impl<'de> Deserialize<'de> for JsonF64 {
                 formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 
-            fn visit_f64<E: de::Error>(self, value: f64) -> core::result::Result<JsonF64, E> {
-                Ok(JsonF64(value))
+            fn visit_f64<E: de::Error>(self, v: f64) -> core::result::Result<JsonF64, E> {
+                Ok(JsonF64(v))
             }
 
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "large JSON integers cannot be represented exactly by f64"
             )]
-            fn visit_i64<E: de::Error>(self, value: i64) -> core::result::Result<JsonF64, E> {
-                Ok(JsonF64(value as f64))
+            fn visit_i64<E: de::Error>(self, v: i64) -> core::result::Result<JsonF64, E> {
+                Ok(JsonF64(v as f64))
             }
 
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "large JSON integers cannot be represented exactly by f64"
             )]
-            fn visit_u64<E: de::Error>(self, value: u64) -> core::result::Result<JsonF64, E> {
-                Ok(JsonF64(value as f64))
+            fn visit_u64<E: de::Error>(self, v: u64) -> core::result::Result<JsonF64, E> {
+                Ok(JsonF64(v as f64))
             }
 
-            fn visit_str<E: de::Error>(self, value: &str) -> core::result::Result<JsonF64, E> {
-                match value {
+            fn visit_str<E: de::Error>(self, v: &str) -> core::result::Result<JsonF64, E> {
+                match v {
                     "NaN" => Ok(JsonF64(f64::NAN)),
                     "Infinity" => Ok(JsonF64(f64::INFINITY)),
                     "-Infinity" => Ok(JsonF64(f64::NEG_INFINITY)),
@@ -477,7 +473,7 @@ mod json_optional_f64_vec {
     use super::JsonF64;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    #[allow(
+    #[expect(
         clippy::ref_option,
         reason = "serde::with requires the exact field reference type"
     )]
@@ -530,11 +526,6 @@ mod json_steps {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    clippy::unwrap_used,
-    reason = "import DTO tests use exact fixtures"
-)]
 mod tests {
     use super::*;
     use crate::id::TrialId;
@@ -649,7 +640,9 @@ mod tests {
             storage.study_user_attrs(StudyId::new(0)).unwrap(),
             before_attrs
         );
-        assert!(storage.study_config(StudyId::new(1)).is_err());
+        storage
+            .study_config(StudyId::new(1))
+            .expect_err("failed import leaves no destination study");
 
         // Failed shadow work must not consume destination ids or numbering.
         let result = storage.import_batch(&batch()).unwrap();

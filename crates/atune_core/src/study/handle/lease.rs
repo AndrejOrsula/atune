@@ -205,7 +205,7 @@ impl Study {
     /// Split out so that [`ask`](Study::ask) can hold the queued template
     /// across *every* failure path in one place rather than remembering to
     /// restore it at seven separate `return`s.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "the ask sequence is one contract; splitting it further would hide the order"
     )]

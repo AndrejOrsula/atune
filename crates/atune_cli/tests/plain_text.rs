@@ -1,9 +1,4 @@
-#![allow(
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "integration assertions"
-)]
+#![expect(clippy::expect_used, reason = "integration assertions")]
 //! Byte-level proof that plain CLI fields cannot inject terminal controls.
 //!
 //! The commands below deliberately use a parameter name containing an ANSI

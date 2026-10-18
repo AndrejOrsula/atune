@@ -469,11 +469,6 @@ fn decode_fan(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "snapshot tests use exact assertions"
-)]
 mod tests {
     use super::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, StudySnapshot, scalar_pareto_front};
     use crate::id::{StudyId, TrialId, TrialNumber};

@@ -702,7 +702,7 @@ fn sort_descending(importances: BTreeMap<String, f64>) -> Vec<(String, f64)> {
     ranked
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "small count to f64; values are far below 2^53"
 )]
@@ -710,7 +710,7 @@ fn usize_to_f64(value: usize) -> f64 {
     value as f64
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "ceil of a small non-negative product; `as` saturates and maps NaN to 0"

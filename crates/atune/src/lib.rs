@@ -68,7 +68,7 @@
 //! |---|---|
 //! | [`prelude`] | what writing an *objective* needs, and nothing else |
 //! | crate root | the same handful of names, for callers who dislike glob imports |
-//! | [`clock`], [`error`], [`id`], [`objective`], [`online`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`space`], [`storage`], [`study`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
+//! | [`attrs`], [`checkpoint`], [`clock`], [`error`], [`exec`], [`id`], [`objective`], [`online`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`seed_protocol`], [`space`], [`storage`], [`study`], [`telemetry`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
 //! | [`atune_core`] | the escape hatch — everything, uncurated |
 //!
 //! A few `atune_core` items are deliberately **not** re-exported, because they
@@ -170,9 +170,13 @@
 
 pub use atune_core;
 
-// The crate root carries exactly the prelude's own names (minus `Arc`), for
-// callers who prefer `atune::Study` to a glob import. Anything larger belongs
-// in a module below.
+// The crate root carries the prelude's own names (minus `Arc`), for callers
+// who prefer `atune::Study` to a glob import, plus a few extras: `atune_core`,
+// the user-attribute names, `open_storage`/`open_storage_read_only`, and
+// `auto_sampler`.
+// Every root sampler, scheduler, and storage name is also in the prelude (the
+// catalog generator checks both directions). Anything larger belongs in a
+// module below.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
@@ -242,6 +246,12 @@ pub use atune_derive::Space;
 // through it, so it is a facade helper.
 mod open_storage;
 
+/// The self-cleaning temporary directory the integration tests share,
+/// compiled into the unit tests too so the crate keeps one copy.
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 /// Open a storage backend named by a spec string.
 ///
 /// The one-call front door every tool and binding shares: `":memory:"` for the
@@ -264,6 +274,11 @@ mod open_storage;
 /// # Ok::<(), atune::Error>(())
 /// ```
 pub use open_storage::{open_storage, open_storage_read_only};
+
+// Named-constraint key order shared by the Optuna importer and the Python
+// binding; workspace plumbing, not user API.
+#[doc(hidden)]
+pub mod constraint_order;
 
 // File exporters use OS-only identity and staged-publication facilities. Keep
 // this module out of browser-clean/no-default builds with the facade's system
@@ -306,7 +321,7 @@ pub mod prelude {
     pub use crate::{Error, Result};
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
     pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
-    pub use atune_core::sampler::{Dehb, Grid, Nsga2, Qmc, Random, Sampler, Tpe};
+    pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
     pub use atune_core::scheduler::{
         AshaPruner, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
         NopScheduler, Patient, Pbt, Scheduler, WilcoxonPruner,
@@ -441,6 +456,7 @@ pub mod seed {
 /// The RL multi-seed protocol: trial fans, paired common-random-numbers seeds
 /// and the interquartile-mean family of aggregates ([use a multi-seed
 /// evaluation protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
+///
 /// Attach a [`SeedProtocol`] with
 /// [`StudyBuilder::seed_protocol`](study::StudyBuilder::seed_protocol) and drive
 /// the final held-out-seed stage with
@@ -525,7 +541,7 @@ pub mod storage {
         ReserveAndCreateRequest, ReserveOutcome, Scope, SnapshotConsistency, SnapshotRequest,
         StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome,
         StudySummary, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
-        TrialReservation, apply_import_batch, fail_over_stale,
+        TrialReservation, append_terminal_trial, apply_import_batch, fail_over_stale,
     };
     /// The flagship single-file, resume-by-replay backend (needs `system`).
     #[cfg(feature = "system")]
@@ -620,6 +636,12 @@ pub mod pb2;
 // this scope.
 #[cfg(feature = "carbs")]
 pub mod carbs;
+
+// The seeded Box–Muller standard-normal draws CMA-ES and CARBS share (each
+// consumes the same uniforms in the same order). Private: `cmaes::box_muller`
+// stays the public spelling.
+#[cfg(any(feature = "cmaes", feature = "carbs"))]
+mod normal;
 
 // The `SQLite` storage backend (the `sqlite` feature). Same reason as `cmaes`
 // above for the missing outer doc comment: the module documents itself.

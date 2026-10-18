@@ -36,7 +36,9 @@ wire the multi-seed protocol. A `--param` range may end in the growth grammar â€
 `uniform(0, 10, open=up, limit=..=200)` â€” declaring a bound that grows while
 the run goes, one printed line per decision. On Unix, `--timeout` kills the
 child's whole process group, so a wrapper script's grandchildren die with it.
-On other platforms, timeout cleanup kills only the direct child.
+On other platforms, timeout cleanup kills only the direct child. If a surviving
+descendant inherited stdout or stderr, joining its pipe reader can keep the run
+waiting indefinitely after the timeout.
 
 ## Subcommands
 

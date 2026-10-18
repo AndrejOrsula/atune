@@ -2,3 +2,6 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+# `syn`'s visitor traits name every parameter `i`; implementations keep the
+# descriptive name (`node`, `call`, `mac`). `..` keeps Clippy's defaults.
+allow-renamed-params-for = ["..", "syn::visit::Visit"]

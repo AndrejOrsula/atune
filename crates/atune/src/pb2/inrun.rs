@@ -1,6 +1,8 @@
-//! A **storage-free, in-run population controller**: PBT/PB2 exploit and
-//! explore for N members that live inside *one* training process and share its
-//! expensive substrate (a replay buffer, a world model, an environment pool).
+//! A **storage-free, in-run population controller**.
+//!
+//! PBT/PB2 exploit and explore for N members that live inside *one* training
+//! process and share its expensive substrate (a replay buffer, a world model,
+//! an environment pool).
 //!
 //! The [`Pb2`](super::Pb2) scheduler tunes a population of *trials*: every
 //! exploit is a checkpoint fork through storage, and every member pays for its
@@ -488,15 +490,15 @@ impl InRunPopulation {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the blob has the wrong kind or version, cannot be
-    /// decoded, or does not match this controller.
+    /// [`Error::Incompatible`] if the blob has the wrong kind or version.
+    /// [`Error::Storage`] if it cannot be decoded or does not match this
+    /// controller.
     pub fn restore(&mut self, blob: &StateBlob) -> Result<()> {
-        if !blob.is(INRUN_BLOB_KIND, INRUN_BLOB_VERSION) {
-            return Err(Error::Storage(format!(
-                "in-run population snapshot: expected {INRUN_BLOB_KIND} v{INRUN_BLOB_VERSION}, got {} v{}",
-                blob.kind, blob.version
-            )));
-        }
+        blob.ensure_schema(
+            INRUN_BLOB_KIND,
+            INRUN_BLOB_VERSION,
+            "in-run population snapshot",
+        )?;
         let state: Snapshot = blob.decode()?;
         self.validate_snapshot(&state)
             .map_err(|detail| Error::Storage(format!("in-run population snapshot: {detail}")))?;
@@ -1052,7 +1054,7 @@ impl InRunPopulationBuilder {
     /// Confines [`Explore::Pb2`] proposals, its perturbation fallback
     /// included, to the box of half-width `radius` (unit coordinates, in
     /// `(0, 1]`) around the donor, or lifts the limit with `None` (default
-    /// `Some(`[`DEFAULT_TRUST_REGION`]`)`). GP-UCB over the whole space favours
+    /// <code>Some([DEFAULT_TRUST_REGION])</code>). GP-UCB over the whole space favours
     /// its corners, where few observations leave the most variance; a trust
     /// region keeps PBT's locality while the model chooses the step.
     /// [`Explore::Perturb`] ignores it.
@@ -1219,12 +1221,13 @@ impl InRunPopulationBuilder {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
+#[expect(
     clippy::cast_possible_truncation,
-    reason = "unit tests may panic and compare exact reproduced values"
+    reason = "a unit test buckets small finite values into `i32` cells"
+)]
+#[allow(
+    clippy::float_cmp,
+    reason = "unit tests compare exact reproduced values"
 )]
 mod tests {
     use super::{Explore, InRunPopulation};
@@ -1310,36 +1313,33 @@ mod tests {
         assert!((lr(&p, 1) - 3e-4).abs() < 1e-12);
         let mut missing = Assignment::new();
         missing.insert("lr", ParamValue::F64(3e-4));
-        assert!(
-            InRunPopulation::builder(space(), 2)
-                .initial(0, missing)
-                .build()
-                .is_err()
-        );
-        assert!(
-            InRunPopulation::builder(space(), 2)
-                .initial(2, params)
-                .build()
-                .is_err()
-        );
-        assert!(InRunPopulation::builder(space(), 1).build().is_err());
-        assert!(
-            InRunPopulation::builder(space(), 4)
-                .quantile(0.6)
-                .build()
-                .is_err()
-        );
+
+        InRunPopulation::builder(space(), 2)
+            .initial(0, missing)
+            .build()
+            .unwrap_err();
+
+        InRunPopulation::builder(space(), 2)
+            .initial(2, params)
+            .build()
+            .unwrap_err();
+        InRunPopulation::builder(space(), 1).build().unwrap_err();
+
+        InRunPopulation::builder(space(), 4)
+            .quantile(0.6)
+            .build()
+            .unwrap_err();
         let cat = SpaceSchema::new([ParamSpec::new("a", Distribution::Bool).unwrap()]).unwrap();
-        assert!(InRunPopulation::builder(cat, 2).build().is_err());
+        InRunPopulation::builder(cat, 2).build().unwrap_err();
     }
 
     #[test]
     fn report_rejects_unknown_members_and_decreasing_progress() {
         let mut p = InRunPopulation::builder(space(), 2).build().unwrap();
-        assert!(p.report(2, 1.0, 0.0, true).is_err());
+        p.report(2, 1.0, 0.0, true).unwrap_err();
         p.report(0, 2.0, 0.0, true).unwrap();
-        assert!(p.report(0, 1.0, 0.0, true).is_err());
-        assert!(p.report(0, f64::NAN, 0.0, true).is_err());
+        p.report(0, 1.0, 0.0, true).unwrap_err();
+        p.report(0, f64::NAN, 0.0, true).unwrap_err();
     }
 
     #[test]
@@ -1552,7 +1552,19 @@ mod tests {
             .seed(9)
             .build()
             .unwrap();
-        assert!(other.restore(&blob).is_err());
+        other.restore(&blob).unwrap_err();
+
+        for (kind, version) in [
+            ("atune.ipbt", super::INRUN_BLOB_VERSION),
+            (super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION + 1),
+        ] {
+            let wrong = atune_core::storage::StateBlob::new(kind, version, blob.data.clone());
+            assert!(matches!(
+                p.restore(&wrong),
+                Err(atune_core::error::Error::Incompatible { ref param, .. })
+                    if param == "in-run population snapshot"
+            ));
+        }
 
         let mut state: super::Snapshot = blob.decode().unwrap();
         state.members[1].theta[0] = (state.members[1].theta[0] + 0.25) % 1.0;
@@ -1566,7 +1578,7 @@ mod tests {
             .seed(9)
             .build()
             .unwrap();
-        assert!(q.restore(&corrupt).is_err());
+        q.restore(&corrupt).unwrap_err();
 
         let mut state: super::Snapshot = blob.decode().unwrap();
         state.observations[0].round = u64::MAX;
@@ -1576,21 +1588,21 @@ mod tests {
             &state,
         )
         .unwrap();
-        assert!(q.restore(&future).is_err());
+        q.restore(&future).unwrap_err();
 
         let mut minimize = InRunPopulation::builder(space(), 4)
             .seed(9)
             .direction(Direction::Minimize)
             .build()
             .unwrap();
-        assert!(minimize.restore(&blob).is_err());
+        minimize.restore(&blob).unwrap_err();
         let mut perturb = InRunPopulation::builder(space(), 4)
             .seed(9)
             .explore(Explore::Perturb)
             .build()
             .unwrap();
-        assert!(perturb.restore(&blob).is_err());
-        assert!(q.restore(&blob).is_ok());
+        perturb.restore(&blob).unwrap_err();
+        q.restore(&blob).unwrap();
     }
 
     /// Every PB2 proposal stays inside the trust region around its donor,
@@ -1598,12 +1610,10 @@ mod tests {
     #[test]
     fn trust_region_bounds_pb2_proposals() {
         for bad in [0.0, -0.1, 1.5, f64::NAN] {
-            assert!(
-                InRunPopulation::builder(space(), 4)
-                    .trust_region(Some(bad))
-                    .build()
-                    .is_err()
-            );
+            InRunPopulation::builder(space(), 4)
+                .trust_region(Some(bad))
+                .build()
+                .unwrap_err();
         }
         let radius = 0.1;
         let mut p = InRunPopulation::builder(space(), 8)
@@ -1787,6 +1797,6 @@ mod tests {
             .seed(9)
             .build()
             .unwrap();
-        assert!(wrong.restore(&blob).is_err());
+        wrong.restore(&blob).unwrap_err();
     }
 }

@@ -19,10 +19,17 @@ static NEXT_DATA: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 std::thread_local! { static FAIL_AFTER_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+std::thread_local! { static FAIL_DATA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 #[cfg(test)]
 pub(super) fn fail_next_payload_write() {
     FAIL_AFTER_HEADER.set(true);
+}
+
+#[cfg(test)]
+pub(super) fn fail_next_data_sync() {
+    FAIL_DATA_SYNC.set(true);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +233,10 @@ impl DataWriter {
             return Err(corrupt("injected failure after extent header write"));
         }
         self.file.write_all(payload).map_err(corrupt)?;
+        #[cfg(test)]
+        if FAIL_DATA_SYNC.replace(false) {
+            return Err(corrupt("injected failure syncing complete extent"));
+        }
         self.file.sync_all().map_err(corrupt)?;
         if !self.introduced {
             durable_dir::sync_containing_dir(&sibling(path, ".d").join(&self.name))

@@ -1,8 +1,7 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    reason = "an integration test may panic and compare exact values"
+    reason = "integration test helpers may unwrap"
 )]
 //! End-to-end tests for `atune doctor` — its two CLI-level requirements
 //! made executable:

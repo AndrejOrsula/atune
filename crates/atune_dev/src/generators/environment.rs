@@ -671,12 +671,6 @@ fn as_string(value: &Value, table: &str, field: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{AllowList, Environment, Scan, Surface, is_env_name};
     use crate::generated_doc::GeneratedDoc;
@@ -757,14 +751,14 @@ mod tests {
     #[test]
     fn the_scan_finds_both_directions_of_the_handshake() {
         let surface = Surface::collect().unwrap();
-        let study = surface.variables.get("ATUNE_STUDY").unwrap();
+        let study = &surface.variables["ATUNE_STUDY"];
         assert!(!study.declared.is_empty(), "declared as a `pub const`");
         assert!(
             study.written.contains("crates/atune_core/src/exec/mod.rs"),
             "set on the child: {:?}",
             study.written
         );
-        let journal = surface.variables.get("ATUNE_JOURNAL").unwrap();
+        let journal = &surface.variables["ATUNE_JOURNAL"];
         assert!(
             journal.read.contains("crates/atune_cli/src/common.rs"),
             "read by the CLI: {:?}",

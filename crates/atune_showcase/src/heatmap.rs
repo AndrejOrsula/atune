@@ -1,7 +1,8 @@
 //! Pure geometry for the demo's maps: sampled value grids, their color ramps
 //! and contour lines, and the mapping from parameter space to the unit
-//! square. No window or GPU is involved, so every function is unit tested on
-//! the host.
+//! square.
+//!
+//! No window or GPU is involved, so every function is unit tested on the host.
 
 use crate::problem::{Bound, Problem};
 
@@ -49,7 +50,7 @@ impl Field {
 
     /// One row of [`Self::sample`]: row 0 is the top of the image (`v` near
     /// 1).
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "grid indices are at most a few hundred"
     )]
@@ -87,7 +88,7 @@ impl Field {
         self.extreme(|a, b| a > b)
     }
 
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "grid indices are at most a few hundred"
     )]
@@ -171,7 +172,7 @@ impl Field {
     /// marching squares between pixel centres. A saddle cell is resolved by
     /// its centre value.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "grid indices are at most a few hundred"
     )]
@@ -249,7 +250,7 @@ impl Field {
 
 /// [`CONTOURS`] levels evenly spaced strictly between `low` and `high`.
 #[must_use]
-#[allow(clippy::cast_precision_loss, reason = "a handful of levels")]
+#[expect(clippy::cast_precision_loss, reason = "a handful of levels")]
 pub fn contour_levels(low: f64, high: f64) -> Vec<f64> {
     (1..=CONTOURS)
         .map(|k| low + (high - low) * k as f64 / (CONTOURS + 1) as f64)
@@ -287,9 +288,10 @@ pub fn shaded(problem: &Problem, size: usize) -> Option<Shaded> {
 }
 
 /// A [`shaded`] heatmap sampled one cell at a time, row by row from the top,
-/// for a problem whose every evaluation is expensive: the caller spreads the
-/// cells over frames and shows [`Self::partial`] meanwhile. The finished
-/// result is the one [`shaded`] returns, bit for bit.
+/// for a problem whose every evaluation is expensive.
+///
+/// The caller spreads the cells over frames and shows [`Self::partial`]
+/// meanwhile. The finished result is the one [`shaded`] returns, bit for bit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sampling {
     problem: Problem,
@@ -338,7 +340,7 @@ impl Sampling {
     }
 
     /// Samples the next cell. Returns whether one was left to sample.
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "grid indices are at most a few hundred"
     )]
@@ -464,7 +466,7 @@ pub fn color(t: f64) -> [u8; 3] {
 
 /// Linear interpolation between five evenly spaced color stops, `t` clamped
 /// into `[0, 1]` (a non-finite `t` is 0).
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
@@ -628,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::cast_sign_loss,

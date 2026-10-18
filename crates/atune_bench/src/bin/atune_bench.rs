@@ -63,7 +63,7 @@ fn mean_curve(
             *a += *v;
         }
     }
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "the seed count is a handful; no precision is lost"
     )]
@@ -252,7 +252,7 @@ fn multi_fidelity(seeds: u64) -> Result<Vec<serde_json::Value>, String> {
                 );
             }
         }
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "the seed count is a handful; no precision is lost"
         )]
@@ -283,7 +283,7 @@ fn multi_fidelity(seeds: u64) -> Result<Vec<serde_json::Value>, String> {
 }
 
 /// Folds one run into the per-searcher accumulator, preserving insertion order.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "an evaluation count is far below 2^53"
 )]
@@ -307,7 +307,6 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
 mod tests {
     use super::{DEFAULT_BUDGET, DEFAULT_SEEDS, positional};
 

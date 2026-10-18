@@ -1,7 +1,7 @@
 //! Python callback bridging for core objective and scheduler seams.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use atune_facade::clock::{Clock, SystemClock};
 use atune_facade::objective::{Objective, Outcome, TrialCtx};
@@ -59,7 +59,7 @@ pub(crate) fn deadline_millis(timeout: Option<f64>) -> PyResult<u64> {
     let millis = if millis >= 9_007_199_254_740_992.0 {
         u64::MAX
     } else {
-        #[allow(
+        #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "the value is checked finite and positive"
@@ -142,10 +142,7 @@ pub(crate) struct ErrSlot {
 
 impl ErrSlot {
     pub(crate) fn record(&self, error: PyErr) {
-        let mut guard = self
-            .err
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.err.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(error);
         }
@@ -154,7 +151,7 @@ impl ErrSlot {
     pub(crate) fn take(&self) -> Option<PyErr> {
         self.err
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 }
@@ -168,9 +165,8 @@ pub(crate) struct CallbackScheduler {
 }
 
 impl std::fmt::Debug for CallbackScheduler {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CallbackScheduler")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackScheduler")
             .field("callbacks", &self.callbacks.len())
             .finish_non_exhaustive()
     }

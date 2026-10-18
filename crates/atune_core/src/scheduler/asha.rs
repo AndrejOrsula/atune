@@ -218,12 +218,6 @@ impl Scheduler for AshaPruner {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{AshaPruner, Decision, Scheduler};
     use crate::id::{StudyId, TrialId, TrialNumber};

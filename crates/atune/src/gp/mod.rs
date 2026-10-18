@@ -72,7 +72,7 @@
 //! entropy) draws a candidate set, the incumbent best point is
 //! added, logEI is evaluated at each, and the winner is polished with a few
 //! rounds of deterministic coordinate refinement. Below the GP's **warmup floor**
-//! (too few trials to fit — `max(`[`MIN_WARMUP`]`, 2·d)` by default), the sampler
+//! (too few trials to fit — <code>max([MIN_WARMUP], 2·d)</code> by default), the sampler
 //! falls back to the space-filling quasi-random [`Qmc`] draw, exactly as
 //! [`Tpe`](crate::Tpe) starts on random draws before its density model has data.
 //!
@@ -174,7 +174,7 @@ use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::study::{Direction, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta};
 use kernel::Matern52 as Kernel;
-use linalg::Cholesky;
+use linalg::{Cholesky, count_as_f64, dot};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
@@ -251,20 +251,9 @@ const INITIAL_REFINE_STEP: f64 = 0.2;
 /// objective or any other consumer).
 const ACQ_STREAM: &str = "gp-ei-acquisition";
 
-/// The default warmup floor for a `d`-dimensional space: `max(`[`MIN_WARMUP`]`, 2·d)`.
+/// The default warmup floor for a `d`-dimensional space: <code>max([MIN_WARMUP], 2·d)</code>.
 fn default_warmup(dim: usize) -> usize {
     dim.saturating_mul(2).max(MIN_WARMUP)
-}
-
-/// `n` as an `f64`, without a lossy `as` cast (`n` is capped at [`MAX_TRAIN`]).
-fn count_as_f64(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
-}
-
-/// The dot product of two equal-length vectors (the shorter length if they
-/// differ, which the callers never let happen).
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
 /// The median of the pairwise Euclidean distances of the training inputs — the
@@ -299,12 +288,20 @@ fn median_pairwise_distance(inputs: &[Vec<f64>]) -> Option<f64> {
 /// Standardizes `targets` to zero mean and unit variance, returning
 /// `(mean, std, standardized)`.
 ///
+/// This is the exact transform [`Gp::fit`] and [`Gp::fit_mle`] share; see
+/// [`standardize_labeled`].
+fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
+    standardize_labeled(targets, "gp")
+}
+
+/// Standardizes `targets` to zero mean and unit variance, returning
+/// `(mean, std, standardized)`, and names the caller as `label` in every error.
+///
 /// A degenerate flat spread falls back to a `std` of `1.0` so a flat surface
 /// standardizes to zeros rather than dividing by zero. Overflowing finite inputs
-/// use a scaled frame when representable, or fail at the fit boundary. This is
-/// the exact transform [`Gp::fit`] and [`Gp::fit_mle`] share, extracted so the two
-/// cannot drift apart.
-fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
+/// use a scaled frame when representable, or fail at the fit boundary. The one
+/// transform [`Gp`] and PB2's time-varying GP share, so they cannot drift apart.
+pub(crate) fn standardize_labeled(targets: &[f64], label: &str) -> Result<(f64, f64, Vec<f64>)> {
     let n = targets.len();
     let mean = targets.iter().sum::<f64>() / count_as_f64(n);
     let variance = targets
@@ -334,9 +331,9 @@ fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
     }
 
     if targets.iter().any(|target| !target.is_finite()) {
-        return Err(Error::Sampler(
-            "gp targets must be finite to standardize".into(),
-        ));
+        return Err(Error::Sampler(format!(
+            "{label} targets must be finite to standardize"
+        )));
     }
     let scale = targets
         .iter()
@@ -358,33 +355,33 @@ fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
     let scaled_std = scaled_variance.sqrt();
     let mean = scaled_mean * scale;
     if !mean.is_finite() || !scaled_std.is_finite() {
-        return Err(Error::Sampler(
-            "gp target mean or spread cannot be represented".into(),
-        ));
+        return Err(Error::Sampler(format!(
+            "{label} target mean or spread cannot be represented"
+        )));
     }
     if scaled_std == 0.0 || scaled_std * scale <= STD_FLOOR {
         let standardized: Vec<f64> = targets.iter().map(|target| target - mean).collect();
         if standardized.iter().all(|value| value.is_finite()) {
             return Ok((mean, 1.0, standardized));
         }
-        return Err(Error::Sampler(
-            "gp standardized targets cannot be represented".into(),
-        ));
+        return Err(Error::Sampler(format!(
+            "{label} standardized targets cannot be represented"
+        )));
     }
     let std = scaled_std * scale;
     if !std.is_finite() || !(std * std).is_finite() {
-        return Err(Error::Sampler(
-            "gp target variance cannot be represented".into(),
-        ));
+        return Err(Error::Sampler(format!(
+            "{label} target variance cannot be represented"
+        )));
     }
     let standardized: Vec<f64> = targets
         .iter()
         .map(|target| (target / scale - scaled_mean) / scaled_std)
         .collect();
     if standardized.iter().any(|value| !value.is_finite()) {
-        return Err(Error::Sampler(
-            "gp standardized targets cannot be represented".into(),
-        ));
+        return Err(Error::Sampler(format!(
+            "{label} standardized targets cannot be represented"
+        )));
     }
     Ok((mean, std, standardized))
 }
@@ -397,6 +394,18 @@ fn heuristic_lengthscale(inputs: &[Vec<f64>]) -> f64 {
     median_pairwise_distance(inputs)
         .filter(|l| l.is_finite() && *l > LENGTHSCALE_FLOOR)
         .unwrap_or(DEFAULT_LENGTHSCALE)
+}
+
+/// Reject ragged training data before distance or kernel calculations can
+/// silently compare only the shared prefix of each pair of rows.
+fn validate_input_dimensions(inputs: &[Vec<f64>]) -> Result<usize> {
+    let dim = inputs.first().map_or(0, Vec::len);
+    if inputs.iter().any(|input| input.len() != dim) {
+        return Err(Error::Sampler(
+            "gp training inputs have rows of different dimensions".into(),
+        ));
+    }
+    Ok(dim)
 }
 
 /// The covariance a [`Gp`] uses: the default isotropic Matérn-5/2, or the opt-in
@@ -480,9 +489,10 @@ impl Gp {
     /// # Errors
     ///
     /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
-    /// length, the targets or their normalization and inverse scaling cannot be
-    /// represented finitely, or its covariance cannot be made positive definite
-    /// even after jitter escalation. Nonfinite posterior weights are refused.
+    /// length, has rows of different dimensions, the targets or their
+    /// normalization and inverse scaling cannot be represented finitely, or its
+    /// covariance cannot be made positive definite even after jitter escalation.
+    /// Nonfinite posterior weights are refused.
     pub fn fit(inputs: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
         let n = targets.len();
         if n == 0 {
@@ -490,6 +500,7 @@ impl Gp {
                 "gp fit needs at least one observation".into(),
             ));
         }
+        validate_input_dimensions(inputs)?;
         let (mean, std, standardized) = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(inputs);
         Self::build(
@@ -519,7 +530,8 @@ impl Gp {
     /// Never fails where [`Gp::fit`] would succeed: if the selected model cannot
     /// be represented finitely or its covariance is degenerate, it falls back
     /// to the heuristic [`Gp::fit`]. It propagates [`Error::Sampler`] only when
-    /// normalization or that fallback also fails; see [`Gp::fit`].
+    /// normalization or that fallback also fails; see [`Gp::fit`], including its
+    /// error for input rows with different dimensions.
     pub fn fit_mle(inputs: &[Vec<f64>], targets: &[f64], seed: u64) -> Result<Self> {
         let n = targets.len();
         if n == 0 {
@@ -527,6 +539,7 @@ impl Gp {
                 "gp fit needs at least one observation".into(),
             ));
         }
+        validate_input_dimensions(inputs)?;
         let (mean, std, standardized) = standardize(targets)?;
         let median = heuristic_lengthscale(inputs);
         let hyper = mle::fit_hyperparameters(inputs, &standardized, median, seed);
@@ -553,9 +566,9 @@ impl Gp {
     /// # Errors
     ///
     /// [`Error::Sampler`] when `inputs` is empty, disagrees with `targets` in
-    /// length, the targets or posterior weights are nonfinite, the prior
-    /// variance is not representable, or its covariance cannot be made positive
-    /// definite even after jitter escalation.
+    /// length, has rows of different dimensions, the targets or posterior
+    /// weights are nonfinite, the prior variance is not representable, or its
+    /// covariance cannot be made positive definite even after jitter escalation.
     pub fn with_hyperparameters(
         inputs: &[Vec<f64>],
         targets: &[f64],
@@ -563,6 +576,7 @@ impl Gp {
         signal_variance: f64,
         noise_variance: f64,
     ) -> Result<Self> {
+        validate_input_dimensions(inputs)?;
         Self::build(
             inputs.to_vec(),
             targets.to_vec(),
@@ -617,10 +631,8 @@ impl Gp {
                 "gp fit needs one input per observation, and at least one".into(),
             ));
         }
-        let dim = inputs.first().map_or(0, Vec::len);
-        if inputs.iter().any(|x| x.len() != dim)
-            || (!categorical.is_empty() && categorical.len() != dim)
-        {
+        let dim = validate_input_dimensions(inputs)?;
+        if !categorical.is_empty() && categorical.len() != dim {
             return Err(Error::Sampler(
                 "gp inputs and categorical mask disagree in dimension".into(),
             ));
@@ -739,10 +751,6 @@ impl Gp {
     }
 
     /// The shared construction: build `K`, factor it, solve for `α`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the model's full state; a private constructor"
-    )]
     fn build_general(
         inputs: Vec<Vec<f64>>,
         targets: Vec<f64>,
@@ -869,16 +877,16 @@ impl Gp {
     fn best_input(&self, direction: Direction) -> Option<Vec<f64>> {
         let mut best: Option<(usize, f64)> = None;
         for (index, &target) in self.targets.iter().take(self.observed).enumerate() {
-            let better = match (best, direction) {
-                (None, _) => true,
-                (Some((_, incumbent)), Direction::Minimize) => target < incumbent,
-                (Some((_, incumbent)), Direction::Maximize) => target > incumbent,
-            };
+            let better = best.is_none_or(|(_, incumbent)| match direction {
+                Direction::Minimize => target < incumbent,
+                Direction::Maximize => target > incumbent,
+            });
             if better {
                 best = Some((index, target));
             }
         }
-        best.and_then(|(index, _)| self.inputs.get(index).cloned())
+        let (index, _) = best?;
+        self.inputs.get(index).cloned()
     }
 
     /// The number of training points, including kriging-believer fantasies.
@@ -1021,7 +1029,7 @@ impl GpEi {
     /// and acquisition search ([`with_optuna_search`](Self::with_optuna_search))
     /// **on**, every model-depth setting off, and, for the search used with
     /// it off, [`DEFAULT_CANDIDATES`], [`DEFAULT_REFINEMENT_ROUNDS`] and the
-    /// `max(`[`MIN_WARMUP`]`, 2·d)` warmup floor.
+    /// <code>max([MIN_WARMUP], 2·d)</code> warmup floor.
     ///
     /// The Optuna-style search became the default after the others; add
     /// `.with_optuna_search(false)` for the earlier default's seeded output.
@@ -1046,7 +1054,7 @@ impl GpEi {
     }
 
     /// Sets the number of random acquisition candidates, clamped to
-    /// `1..=`[`MAX_CANDIDATES`].
+    /// <code>1..=[MAX_CANDIDATES]</code>.
     ///
     /// Read only with [`with_optuna_search(false)`](Self::with_optuna_search);
     /// the default Optuna-style search uses [`OPTUNA_CANDIDATES`].
@@ -1063,7 +1071,7 @@ impl GpEi {
     }
 
     /// Sets the number of deterministic refinement rounds, clamped to
-    /// `0..=`[`MAX_REFINEMENT_ROUNDS`].
+    /// <code>0..=[MAX_REFINEMENT_ROUNDS]</code>.
     ///
     /// Read only with [`with_optuna_search(false)`](Self::with_optuna_search),
     /// whose search these rounds polish.
@@ -1273,7 +1281,7 @@ impl GpEi {
     }
 
     /// The warmup floor for a `d`-dimensional space (the explicit override, or
-    /// `max(`[`MIN_WARMUP`]`, 2·d)`).
+    /// <code>max([MIN_WARMUP], 2·d)</code>).
     #[must_use]
     pub fn warmup(&self, dim: usize) -> usize {
         self.config.warmup.unwrap_or_else(|| default_warmup(dim))

@@ -14,12 +14,15 @@
 //! server and shuts it down on drop — the suite file stays untouched.
 
 #![cfg(feature = "remote")]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    reason = "integration test helpers may unwrap and panic"
+)]
+#![allow(
     clippy::float_cmp,
-    reason = "an integration test may panic and compare exact values"
+    reason = "an integration test compares exact values"
 )]
 
 use atune::storage::RemoteStorage;
@@ -34,8 +37,6 @@ mod conformance {
     //! The storage conformance suite, unchanged, against a fresh embedded
     //! server per check — each wrapping its own `MemStorage`, reached over a
     //! loopback socket, so the wire path is exercised end to end.
-
-    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
 
     use super::{Arc, MemStorage, RemoteStorage};
     use atune_core::storage::Storage;
@@ -53,8 +54,6 @@ mod conformance {
 mod lifecycle_conformance {
     //! The ownership capability suite over the same fresh remote/Mem pair.
 
-    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
-
     use super::{Arc, MemStorage, RemoteStorage};
     use atune_core::storage::Storage;
 
@@ -71,8 +70,6 @@ mod lifecycle_conformance {
 
 mod outbox_conformance {
     //! The terminal-finalization and finalized-state suite over the wire.
-
-    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
 
     use super::{Arc, MemStorage, RemoteStorage};
     use atune_core::storage::Storage;
@@ -219,7 +216,7 @@ fn canonical_snapshot_observer_preserves_explicit_foreign_scopes_verbatim() {
     let expected = backend.read_snapshot(&request).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server_backend = backend.clone();
+    let server_backend = backend;
     thread::spawn(move || atune::remote::serve(server_backend, listener));
     let observer = RemoteStorage::connect_observer(addr).unwrap();
     let actual = observer.read_snapshot(&request).unwrap();
@@ -235,7 +232,7 @@ fn canonical_snapshot_observer_preserves_explicit_foreign_scopes_verbatim() {
 /// work, while both raw CRUD and the lifecycle mutation envelope are rejected
 /// by the server even when the caller reaches the trait objects directly.
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one observer scenario covers every raw and lifecycle mutation family"
 )]
@@ -550,7 +547,7 @@ fn lifecycle_constraints_preserve_atomic_scope_and_arity_rules() {
         )),
         Err(atune_core::Error::Conflict(_))
     ));
-    assert_eq!(storage.get_state(canonical.clone()).unwrap(), Some(blob));
+    assert_eq!(storage.get_state(canonical).unwrap(), Some(blob));
 
     assert!(matches!(
         lifecycle.fenced_mutate(FencedMutationRequest::new(
@@ -662,7 +659,7 @@ fn pause_with_state_is_atomic_and_stale_tokens_write_nothing() {
 /// record with the exact observed trial/epoch key; a losing observation cannot
 /// create a second record or replace the winner's intent.
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one deterministic race scenario pins the complete stale-failure transaction"
 )]
@@ -676,7 +673,7 @@ fn stale_failure_intent_is_atomic_and_race_loss_is_empty() {
     use atune_core::trial::TrialState;
 
     let backend = Arc::new(MemStorage::new());
-    let winner = RemoteStorage::serve_embedded(backend.clone()).unwrap();
+    let winner = RemoteStorage::serve_embedded(Arc::<MemStorage>::clone(&backend)).unwrap();
     let loser = RemoteStorage::serve_embedded(backend).unwrap();
     let study = winner
         .create_study(StudyConfig::new("stale-intent"))
@@ -1029,7 +1026,7 @@ fn response_drop_fixture(target: DropTarget) -> (Arc<MemStorage>, DropProxy) {
     let backend = Arc::new(MemStorage::new());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let backend_addr = listener.local_addr().unwrap();
-    let server_backend: Arc<dyn Storage> = backend.clone();
+    let server_backend: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
     thread::spawn(move || atune::remote::serve(server_backend, listener));
     (backend, DropProxy::spawn(backend_addr, target))
 }
@@ -1077,7 +1074,7 @@ fn terminal_source(
 /// ledger returns the first committed answer, so the wrapped backend sees no
 /// duplicate mutation.
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one deterministic response-loss scenario covers all four outbox paths"
 )]
@@ -1745,10 +1742,9 @@ fn a_framing_error_poisons_the_connection_and_never_returns_misaligned_data() {
 
     // The first call meets the torn frame: a clean error, not a hang or panic.
     let first = client.study_config(StudyId::new(1));
-    assert!(
-        first.is_err(),
-        "a torn response must be a clean error: {first:?}"
-    );
+    first
+        .as_ref()
+        .expect_err("a torn response must be a clean error");
 
     // The second call must fail fast as broken — never a misaligned read.
     let err = client

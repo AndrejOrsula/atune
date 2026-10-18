@@ -17,14 +17,14 @@
 //!   generate a journal with `optuna.optimize`, import and spot-check its trials.
 //!   Missing/wrong Optuna fails when invoked through `ATUNE_OPTUNA_PYTHON`.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::float_cmp,
     clippy::panic,
-    // Fixture objective values are copied verbatim from Optuna's own output; the
-    // exact digits are the point, so they read better without artificial groups.
-    clippy::unreadable_literal
+    clippy::unreadable_literal,
+    reason = "shared interop helpers assert directly against fixture values copied verbatim \
+              from Optuna's own output, whose exact digits are the point"
 )]
 
 mod interop_support;

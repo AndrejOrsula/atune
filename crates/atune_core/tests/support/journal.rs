@@ -88,8 +88,7 @@ pub fn write_v6(path: &Path, stream: &[u8]) {
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .count();
-    let mut tip = Value::Null;
-    if ops > 0 {
+    let tip = if ops > 0 {
         let metadata = json!({"magic":"atune.extent/6", "previous":null, "first":1, "last":ops,
             "start":header_end, "payload_len":payload.len(), "checksum":checksum(payload)});
         let mut data = serde_json::to_vec(&metadata).unwrap();
@@ -97,8 +96,10 @@ pub fn write_v6(path: &Path, stream: &[u8]) {
         data.extend(payload);
         std::fs::create_dir_all(data_dir(path)).unwrap();
         std::fs::write(data_dir(path).join("data-fixture"), &data).unwrap();
-        tip = json!({"file":"data-fixture", "offset":0, "len":data.len()});
-    }
+        json!({"file":"data-fixture", "offset":0, "len":data.len()})
+    } else {
+        Value::Null
+    };
     let head = json!({"tip":tip, "ops":ops, "bytes":stream.len()});
     let mut canonical = header.to_vec();
     canonical.extend(serde_json::to_vec(&head).unwrap());

@@ -87,3 +87,37 @@ panic = "warn"
 todo = "warn"
 unimplemented = "warn"
 unreachable = "warn"
+# Nursery and restriction lints the workspace is clean of, enforced so it stays
+# that way. Each is an idiom rather than a judgement call: no needless clones
+# or collects, `Self` inside impls, `Arc::clone(&x)` for reference-count bumps,
+# trait-matching parameter names, short first doc paragraphs, and no
+# format-looking literals outside format macros, and assertions that show the
+# error they reject. A site that needs the other spelling says why in an
+# `#[expect]`.
+assertions_on_result_states = "warn"
+branches_sharing_code = "warn"
+clone_on_ref_ptr = "warn"
+deref_by_slicing = "warn"
+derive_partial_eq_without_eq = "warn"
+doc_link_code = "warn"
+equatable_if_let = "warn"
+get_unwrap = "warn"
+infinite_loop = "warn"
+iter_on_single_items = "warn"
+iter_with_drain = "warn"
+literal_string_with_formatting_args = "warn"
+needless_collect = "warn"
+needless_raw_strings = "warn"
+or_fun_call = "warn"
+pathbuf_init_then_push = "warn"
+redundant_clone = "warn"
+redundant_test_prefix = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+same_name_method = "warn"
+significant_drop_in_scrutinee = "warn"
+single_option_map = "warn"
+str_to_string = "warn"
+use_self = "warn"
+useless_let_if_seq = "warn"
+allow_attributes_without_reason = "warn"

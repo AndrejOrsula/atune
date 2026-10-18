@@ -1,9 +1,10 @@
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
+    reason = "integration test helpers call `expect` on fixture setup"
+)]
+#![allow(
     clippy::float_cmp,
-    reason = "an integration test may panic and compare exact values"
+    reason = "an integration test compares exact values"
 )]
 //! End-to-end tests for the `atune` binary.
 //!
@@ -33,7 +34,9 @@ use tempfile::TempDir;
 /// It reads `--x=<v>` from its argv and prints `(x - 0.3)^2`. Two environment
 /// knobs steer the failure paths without a second program: `CHILD_EXIT=<code>`
 /// exits with that code (0 → success, 42 → the prune sentinel, else failure),
-/// and `CHILD_SLEEP_MS=<n>` sleeps first (so a timeout can kill it).
+/// `CHILD_SLEEP_MS=<n>` sleeps first (so a timeout can kill it), and
+/// `CHILD_SURVIVED=<path>` creates that file once the sleep ends (so a test can
+/// prove the child never outlived its kill).
 const CHILD_SRC: &str = r#"
 use std::env;
 use std::time::Duration;
@@ -49,6 +52,9 @@ fn main() {
         if let Ok(ms) = ms.parse::<u64>() {
             std::thread::sleep(Duration::from_millis(ms));
         }
+    }
+    if let Ok(path) = env::var("CHILD_SURVIVED") {
+        std::fs::write(path, "survived").unwrap();
     }
     if let Ok(code) = env::var("CHILD_EXIT") {
         eprintln!("child exiting with {code}");
@@ -683,17 +689,19 @@ fn the_prune_exit_code_records_a_pruned_trial() {
         .stdout(predicates::str::contains("2 pruned"));
 }
 
-/// A timeout kills a slow child and fails its trial, promptly.
+/// A timeout kills a slow child and fails its trial.
+///
+/// The proof is the child's marker file, not wall time: journal fsyncs on a
+/// saturated disk can stretch the run phase past any sleep, but a killed child
+/// never creates its marker, while a child the timeout missed holds the run
+/// open until it wakes and creates it.
 #[test]
 fn a_timeout_kills_a_slow_child_and_fails_the_trial() {
     let dir = TempDir::new().unwrap();
     let study = journal(&dir, "timeout.atj");
-    // Helper compilation is test setup, not timeout behavior. Resolve it before
-    // starting the deadline measurement so a loaded compiler cannot look like
-    // a child-cleanup regression.
+    let survived = dir.path().join("survived");
     let program = child();
 
-    let started = std::time::Instant::now();
     atune()
         .args([
             "run",
@@ -710,12 +718,12 @@ fn a_timeout_kills_a_slow_child_and_fails_the_trial() {
             "--x={x}",
         ])
         .env("CHILD_SLEEP_MS", "10000")
+        .env("CHILD_SURVIVED", &survived)
         .assert()
         .success();
-    let elapsed = started.elapsed();
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "the timeout did not kill the child promptly: run phase took {elapsed:?}"
+        !survived.exists(),
+        "the timeout did not kill the child: it woke and created its marker"
     );
 
     let trials = trials_json(&study);

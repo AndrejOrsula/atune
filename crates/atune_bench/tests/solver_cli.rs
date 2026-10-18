@@ -8,10 +8,8 @@
 //! unevaluable `tell`); `kurobako_wire.rs` is the complement, replaying the
 //! exact bytes kurobako 0.2.10 really sent.
 
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
     clippy::float_cmp,
     reason = "an integration test may panic and check exact encoded values"
 )]

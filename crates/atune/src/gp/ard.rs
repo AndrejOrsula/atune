@@ -42,7 +42,7 @@
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`.
 
 use super::kernel::{axis_squared_difference, matern52_squared, matern52_squared_derivative};
-use super::linalg::Cholesky;
+use super::linalg::{Cholesky, dot};
 
 /// The noise-variance floor, Optuna's `prior.DEFAULT_MINIMUM_NOISE_VAR`.
 pub(crate) const MINIMUM_NOISE: f64 = 1e-6;
@@ -312,11 +312,6 @@ fn projected_gradient_norm(x: &[f64], g: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// The dot product over the shared prefix.
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
 /// The L-BFGS two-loop recursion: `−H·g` from the stored curvature pairs.
 fn lbfgs_direction(g: &[f64], history: &[(Vec<f64>, Vec<f64>)]) -> Vec<f64> {
     let mut q = g.to_vec();
@@ -346,7 +341,7 @@ fn lbfgs_direction(g: &[f64], history: &[(Vec<f64>, Vec<f64>)]) -> Vec<f64> {
 
 /// Minimizes the loss from `x0` with projected L-BFGS; `None` when the start
 /// itself cannot be evaluated.
-#[allow(
+#[expect(
     clippy::many_single_char_names,
     reason = "x, f, g, s, y are the standard L-BFGS iterate names"
 )]
@@ -498,11 +493,6 @@ pub(crate) fn loss_at(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
-)]
 mod tests {
     use super::{MapFit, fit_map, loss_and_gradient_at, loss_at};
 

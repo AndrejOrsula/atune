@@ -46,7 +46,7 @@
 //! either); use `optimize` for the fan.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 
 use atune_facade::scheduler::Scheduler;
@@ -161,9 +161,8 @@ impl HandleSettings {
 }
 
 impl std::fmt::Debug for Study {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Study")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Study")
             .field("owner_thread", &self.owner_thread)
             .field("parked", &self.parked)
             .field("inner", &self.inner)
@@ -373,10 +372,7 @@ impl Study {
     /// Refuses a new optimize/re-evaluation run while manual ask/tell owns a
     /// live trial on this wrapper.
     fn ensure_no_parked_trial(&self) -> PyResult<()> {
-        let parked = self
-            .parked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
         if parked.as_ref().is_some_and(|owner| owner.is_active()) {
             Err(AtuneError::new_err(
                 "a previous trial is still outstanding: call tell() before starting another Study mutation",
@@ -396,7 +392,7 @@ impl Drop for Study {
         if let Some(owner) = self
             .parked
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
             owner.close();
@@ -560,7 +556,7 @@ impl Study {
     /// study it runs, and a library that writes to your terminal by default is a
     /// side effect a callback can implement in three lines if you want it.
     #[pyo3(signature = (objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None, *, max_resource=None))]
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "Optuna's positional run knobs plus atune's keyword-only resource budget"
     )]
@@ -719,10 +715,7 @@ impl Study {
         self.ensure_owner()?;
         self.active_run.ensure_idle()?;
         {
-            let mut parked = self
-                .parked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
             if parked.as_ref().is_some_and(|owner| owner.is_active()) {
                 return Err(AtuneError::new_err(
                     "a previous trial is still outstanding: call tell() before ask() again",
@@ -741,10 +734,7 @@ impl Study {
         };
         let owner = ParkedTrial::new(ctx, Arc::clone(&self.inner)).map_err(err_to_py)?;
         let handle = Trial::from_parked(Arc::clone(&owner), Arc::clone(&self.inner));
-        *self
-            .parked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
+        *self.parked.lock().unwrap_or_else(PoisonError::into_inner) = Some(owner);
         Ok(Bound::new(py, handle)?.unbind())
     }
 
@@ -785,7 +775,7 @@ impl Study {
         let owner = self
             .parked
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .cloned()
             .ok_or_else(|| {
@@ -827,10 +817,7 @@ impl Study {
             });
         if committed {
             owner.retire();
-            let mut parked = self
-                .parked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
             if parked
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &owner))
@@ -945,10 +932,7 @@ impl Study {
     /// `Model(**study.best_params)` is safe.
     #[getter]
     fn best_params<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        match self.best_trial()? {
-            Some(best) => Ok(Some(best.params(py)?)),
-            None => Ok(None),
-        }
+        self.best_trial()?.map(|best| best.params(py)).transpose()
     }
 
     /// The best trial's single objective value, or `None` if the study has no

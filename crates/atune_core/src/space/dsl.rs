@@ -109,14 +109,18 @@
 //!
 //! # Round trip
 //!
-//! [`Distribution`] implements [`Display`](core::fmt::Display), and
-//! `parse(&d.to_string())` reconstructs an **equal** distribution for every
-//! distribution `parse` can produce (a property test in this module asserts it
-//! across every kind). The canonical text a valid distribution renders to is
+//! [`Distribution`] implements [`Display`](core::fmt::Display) as a
+//! human-readable DSL representation. `parse(&d.to_string())` reconstructs an
+//! **equal** distribution for every distribution `parse` can produce (a
+//! property test in this module asserts it across every kind). Such output is
 //! one of the grammar forms above; floats are rendered in the shortest form
 //! that round-trips and always carry float syntax where a bare integer would
-//! otherwise be re-read as an `int`. Display of a *hand-built invalid*
-//! distribution is best-effort and is not promised to re-parse.
+//! otherwise be re-read as an `int`. Display is not lossless serialization for
+//! arbitrary hand-built distributions: choice syntax has no escaping, so empty
+//! labels, commas, and leading or trailing whitespace cannot round-trip, and
+//! typed choice payloads are omitted. Quotes and backslashes are ordinary
+//! label characters, not escape syntax. Use serialization that preserves
+//! payloads when those must be retained.
 //!
 //! [`render_growing`] extends the same guarantee to a growth policy:
 //! `parse_growing(&render_growing(&d, open.as_ref()))` reconstructs an equal
@@ -140,8 +144,13 @@
 //! open.
 
 use crate::error::{Error, Result};
-use crate::space::{Distribution, Open, Sides, SpacePolicy, SpaceSchema, Spread};
-use core::fmt::{self, Write as _};
+#[cfg(doc)]
+use crate::space::Sides;
+use crate::space::{Distribution, Open, SpacePolicy, SpaceSchema, Spread};
+
+mod render;
+
+pub use render::render_growing;
 
 /// Parses a DSL spec into a [`Distribution`].
 ///
@@ -159,7 +168,7 @@ use core::fmt::{self, Write as _};
 /// assert_eq!(dsl::parse("bool")?, Distribution::boolean());
 /// assert_eq!(dsl::parse("42")?, Distribution::int(42, 42)?);            // fixed int
 /// assert_eq!(dsl::parse("0.001")?, Distribution::float(0.001, 0.001)?); // fixed float
-/// assert!(dsl::parse("loguniform(-1, 1)").is_err());
+/// dsl::parse("loguniform(-1, 1)").unwrap_err();
 /// # Ok::<(), atune_core::Error>(())
 /// ```
 ///
@@ -309,11 +318,13 @@ where
 // ------------------------------------------------------------------- growing
 
 /// Parses a growing DSL spec into a distribution and its optional growth
-/// policy -- the **parallel** entry point that adds `open`, `open=up`,
-/// `open=down`, `limit=<range>` and `around(...)` on top of everything
-/// [`parse`] already accepts -- see the [module documentation](self) for the
-/// full grammar. [`parse`] itself is untouched: a spec with no growth keyword
-/// parses to the identical [`Distribution`], with `None` in the second slot.
+/// policy.
+///
+/// The **parallel** entry point that adds `open`, `open=up`, `open=down`,
+/// `limit=<range>` and `around(...)` on top of everything [`parse`] already
+/// accepts -- see the [module documentation](self) for the full grammar.
+/// [`parse`] itself is untouched: a spec with no growth keyword parses to the
+/// identical [`Distribution`], with `None` in the second slot.
 ///
 /// ```
 /// use atune_core::space::{dsl, Distribution};
@@ -349,9 +360,10 @@ pub fn parse_growing(spec: &str) -> Result<(Distribution, Option<Open>)> {
 }
 
 /// Parses an ordered sequence of `(name, spec)` pairs into a [`SpaceSchema`]
-/// and the [`SpacePolicy`] its growth keywords declare -- the growing
-/// counterpart of [`parse_schema`]. A parameter whose spec carries no growth
-/// keyword contributes nothing to the returned policy.
+/// and the [`SpacePolicy`] its growth keywords declare.
+///
+/// The growing counterpart of [`parse_schema`]. A parameter whose spec carries
+/// no growth keyword contributes nothing to the returned policy.
 ///
 /// ```
 /// use atune_core::space::dsl;
@@ -390,9 +402,10 @@ where
 }
 
 /// Parses a block of `name = spec` lines into a [`SpaceSchema`] and the
-/// [`SpacePolicy`] its growth keywords declare -- the growing counterpart of
-/// [`parse_schema_lines`]. Blank lines and `#`-comments are skipped, exactly
-/// as [`parse_schema_lines`] skips them.
+/// [`SpacePolicy`] its growth keywords declare.
+///
+/// The growing counterpart of [`parse_schema_lines`]. Blank lines and
+/// `#`-comments are skipped, exactly as [`parse_schema_lines`] skips them.
 ///
 /// ```
 /// use atune_core::space::dsl;
@@ -634,21 +647,13 @@ fn parse_choice(args: &[&str]) -> Result<Distribution> {
 
 /// Reads a `uniform` step argument: a bare number or the explicit `step=<v>`.
 fn step_value(arg: &str) -> Result<Num> {
-    if let Some(value) = strip_step_keyword(arg) {
-        number(value, "`uniform` step")
-    } else {
-        number(arg, "`uniform` step")
-    }
+    number(strip_step_keyword(arg).unwrap_or(arg), "`uniform` step")
 }
 
 /// If `arg` is `step = <value>` (spaces optional), returns the trimmed value.
 fn strip_step_keyword(arg: &str) -> Option<&str> {
     let (key, value) = arg.split_once('=')?;
-    if key.trim() == "step" {
-        Some(value.trim())
-    } else {
-        None
-    }
+    (key.trim() == "step").then(|| value.trim())
 }
 
 /// Parses one numeric literal, tagging it integer or float by its syntax.
@@ -709,7 +714,7 @@ fn with_param(name: &str, err: &Error) -> Error {
 }
 
 /// Widens an integer literal to `f64` for a float-typed slot.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "a DSL integer literal used where a float is wanted mirrors the transform layer; \
               magnitudes beyond 2^53 lose resolution by design"
@@ -825,11 +830,7 @@ fn apply_limit(open: Open, range: &str) -> Result<Open> {
 /// caller can accidentally change the other keyword's behavior.
 fn strip_keyword<'a>(arg: &'a str, key: &str) -> Option<&'a str> {
     let (found, value) = arg.split_once('=')?;
-    if found.trim() == key {
-        Some(value.trim())
-    } else {
-        None
-    }
+    (found.trim() == key).then(|| value.trim())
 }
 
 /// `around`'s second argument: `times=<n>` (multiplicative) or `plus=<n>`
@@ -922,221 +923,19 @@ fn parse_named_growing(entry: &str) -> Result<(String, Distribution, Option<Open
     Ok((name.to_owned(), dist, open))
 }
 
-// ------------------------------------------------------------------- display
-
-/// Renders a distribution and its optional growth policy in the string DSL --
-/// the counterpart of [`parse_growing`], and what makes its round trip
-/// expressible at all: `Open` is deliberately not part of [`Distribution`],
-/// so [`Display`](core::fmt::Display) alone cannot carry a policy.
-///
-/// `render_growing(d, None)` renders identically to `d.to_string()`. With
-/// `Some(open)`, the base form renders exactly as [`Display`](core::fmt::Display)
-/// would, followed by `open`/`open=up`/`open=down` (from [`Open::sides`]) and
-/// then `limit=<n>..`/`limit=..=<n>` for whichever side of [`Open::limit_low`]/
-/// [`Open::limit_high`] is set -- the same order [`parse_growing`] accepts and
-/// the module documentation's grammar table shows. `factor` and
-/// `max_expansions` never reach text (see the module documentation): they keep
-/// their defaults, reachable only from the [`Open`] builder in Rust.
-///
-/// ```
-/// use atune_core::space::{dsl, Distribution, Open};
-///
-/// let dist = Distribution::float_log(1e-5, 1e-2)?;
-/// let open = Open::new(dist.clone()).up().limit(..=1.0);
-/// assert_eq!(
-///     dsl::render_growing(&dist, Some(&open)),
-///     "loguniform(0.00001, 0.01, open=up, limit=..=1)"
-/// );
-/// assert_eq!(dsl::render_growing(&dist, None), dist.to_string());
-/// # Ok::<(), atune_core::Error>(())
-/// ```
-#[must_use]
-pub fn render_growing(dist: &Distribution, open: Option<&Open>) -> String {
-    let base = dist.to_string();
-    let Some(open) = open else {
-        return base;
-    };
-    let mut suffix = String::new();
-    suffix.push_str(match open.sides() {
-        Sides::Both => ", open",
-        Sides::Up => ", open=up",
-        Sides::Down => ", open=down",
-    });
-    if let Some(low) = open.limit_low() {
-        suffix.push_str(", limit=");
-        let _ = write_arg_float(&mut suffix, low);
-        suffix.push_str("..");
-    }
-    if let Some(high) = open.limit_high() {
-        suffix.push_str(", limit=..=");
-        let _ = write_arg_float(&mut suffix, high);
-    }
-    match base.strip_suffix(')') {
-        Some(prefix) => format!("{prefix}{suffix})"),
-        None => format!("{base}{suffix}"),
-    }
-}
-
-impl fmt::Display for Distribution {
-    /// Renders the distribution in the string DSL.
-    ///
-    /// The output re-parses to an equal distribution for every valid
-    /// distribution (see the [module documentation](self)). A hand-built
-    /// invalid distribution renders best-effort and is not promised to
-    /// re-parse.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            // A degenerate continuous float is a fixed value: render the bare
-            // number, forced to float syntax so it does not re-read as an int.
-            Self::Float {
-                low,
-                high,
-                log: false,
-                step: None,
-            } if is_fixed_point(*low, *high) => write_fixed_float(f, *low),
-            Self::Float {
-                low,
-                high,
-                log: false,
-                step: None,
-            } => {
-                f.write_str("uniform(")?;
-                write_arg_float(f, *low)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *high)?;
-                f.write_char(')')
-            }
-            Self::Float {
-                low,
-                high,
-                log: true,
-                ..
-            } => {
-                // A stepped log float is invalid (a valid one never has a step);
-                // the step is dropped in the best-effort rendering.
-                f.write_str("loguniform(")?;
-                write_arg_float(f, *low)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *high)?;
-                f.write_char(')')
-            }
-            Self::Float {
-                low,
-                high,
-                log: false,
-                step: Some(step),
-            } => {
-                f.write_str("uniform(")?;
-                write_arg_float(f, *low)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *high)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *step)?;
-                f.write_char(')')
-            }
-            // A fixed integer renders as the bare integer.
-            Self::Int {
-                low,
-                high,
-                log: false,
-                step: 1,
-            } if low == high => write!(f, "{low}"),
-            Self::Int {
-                low,
-                high,
-                log: false,
-                step: 1,
-            } => write!(f, "int({low}, {high})"),
-            Self::Int {
-                low,
-                high,
-                log: true,
-                ..
-            } => write!(f, "int({low}, {high}, log)"),
-            Self::Int {
-                low, high, step, ..
-            } => write!(f, "int({low}, {high}, step={step})"),
-            Self::Cat { choices } => {
-                f.write_str("choice(")?;
-                for (i, label) in choices.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    f.write_str(label)?;
-                }
-                f.write_char(')')
-            }
-            Self::Bool => f.write_str("bool"),
-        }
-    }
-}
-
-/// `true` if a numeric range has collapsed to a single point (a fixed value).
-///
-/// Exact bound equality is the intended test: a range is fixed only when its
-/// bounds are the very same value. A tolerance would misclassify a genuine
-/// narrow range as fixed and silently drop its width.
-#[allow(
-    clippy::float_cmp,
-    reason = "a degenerate range is identified by exact bound equality, not by a tolerance"
-)]
-fn is_fixed_point(low: f64, high: f64) -> bool {
-    low == high
-}
-
-/// `true` if the shortest-form string of a float has no float syntax — i.e. it
-/// would be re-read as an integer literal (`"5"`, `"1000…0"`), not a float.
-fn looks_like_integer(shortest: &str) -> bool {
-    !shortest
-        .bytes()
-        .any(|b| matches!(b, b'.' | b'e' | b'E' | b'n' | b'N' | b'i'))
-}
-
-/// Writes a fixed float, always in float syntax so it re-parses as a float.
-fn write_fixed_float(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
-    let shortest = format!("{v}");
-    if looks_like_integer(&shortest) {
-        write!(f, "{shortest}.0")
-    } else {
-        f.write_str(&shortest)
-    }
-}
-
-/// Writes a float bound or step.
-///
-/// A small integer-valued float is left bare (`uniform(0, 1)` reads better than
-/// `uniform(0.0, 1.0)`, and an integer literal is widened on re-parse). Only a
-/// magnitude too large for `i64` — which would otherwise re-read as an
-/// overflowing integer literal — is forced to float syntax.
-///
-/// Generic over `impl fmt::Write` (not just `fmt::Formatter`) so
-/// [`render_growing`] can share it when building a keyword suffix in a
-/// plain `String`.
-fn write_arg_float(f: &mut impl fmt::Write, v: f64) -> fmt::Result {
-    let shortest = format!("{v}");
-    if looks_like_integer(&shortest) && shortest.parse::<i64>().is_err() {
-        write!(f, "{shortest}.0")
-    } else {
-        f.write_str(&shortest)
-    }
-}
-
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
+#[expect(
     clippy::float_cmp,
-    reason = "tests may panic, and DSL round trips are exact by construction"
+    reason = "DSL round trips are exact by construction"
 )]
 mod tests {
     use super::{
-        Open, Sides, int_literal_to_f64, parse, parse_growing, parse_named, parse_schema,
+        Open, int_literal_to_f64, parse, parse_growing, parse_named, parse_schema,
         parse_schema_growing, parse_schema_lines, parse_schema_lines_growing, render_growing,
     };
     use crate::error::Error;
     use crate::seed::rng_from_seed;
-    use crate::space::{Distribution, ParamValue};
+    use crate::space::{Distribution, ParamValue, Sides};
     use rand::RngExt;
     use rand_chacha::ChaCha8Rng;
 
@@ -1221,7 +1020,7 @@ mod tests {
             crate::space::ValueKind::F64
         );
         // int bound rejects a float literal, uniform accepts an int literal.
-        assert!(parse("int(2.5, 3)").is_err());
+        parse("int(2.5, 3)").unwrap_err();
         assert_eq!(
             parse("uniform(0, 100)").unwrap(),
             Distribution::float(0.0, 100.0).unwrap()
@@ -1267,7 +1066,7 @@ mod tests {
         // `int(5, 4)` — the constructor's own "low must not exceed high".
         assert!(parse("int(5, 4)").unwrap_err().to_string().contains("high"));
         // log + step is impossible to even express (int uses `log` XOR `step=`).
-        assert!(parse("loguniform(0, 1)").is_err(), "log needs low > 0");
+        parse("loguniform(0, 1)").expect_err("log needs low > 0");
     }
 
     // ------------------------------------------------------------- round trip
@@ -1335,8 +1134,8 @@ mod tests {
         let (name, dist) = parse_named("batch = int(16, 512, step=16)").unwrap();
         assert_eq!(name, "batch");
         assert_eq!(dist, Distribution::int_step(16, 512, 16).unwrap());
-        assert!(parse_named("no separator").is_err());
-        assert!(parse_named("= bool").is_err());
+        parse_named("no separator").unwrap_err();
+        parse_named("= bool").unwrap_err();
     }
 
     #[test]
@@ -1518,8 +1317,8 @@ mod tests {
 
     #[test]
     fn growing_limit_rejects_a_shapeless_value() {
-        assert!(parse_growing("uniform(0, 1, open, limit=5)").is_err());
-        assert!(parse_growing("uniform(0, 1, open, limit=)").is_err());
+        parse_growing("uniform(0, 1, open, limit=5)").unwrap_err();
+        parse_growing("uniform(0, 1, open, limit=)").unwrap_err();
     }
 
     #[test]
@@ -1545,7 +1344,7 @@ mod tests {
             .to_string();
         assert!(err.contains("step=0.01"), "{err}");
         // `around` has no step concept on either scale.
-        assert!(parse_growing("around(0.99, plus=0.009, step=0.01)").is_err());
+        parse_growing("around(0.99, plus=0.009, step=0.01)").unwrap_err();
     }
 
     #[test]
@@ -1893,7 +1692,7 @@ mod tests {
     /// never needs to round-trip them). Any limit drawn sits strictly outside
     /// `seed`'s own bounds, so `Open::validate`'s "limit excludes the seed"
     /// rule never fires here.
-    #[allow(
+    #[expect(
         clippy::unreachable,
         reason = "seed always comes from `random_growable_distribution`, which never returns \
                   Cat/Bool -- a hard failure here is more informative than a silent fallback \

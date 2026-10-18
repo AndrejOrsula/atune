@@ -9,13 +9,7 @@
 // Design provenance:
 // the storage seam — `docs/concepts/storage.md`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::lock::FileLock;
 use super::log::Log;
@@ -23,7 +17,7 @@ use super::record::{Op, OpRecord};
 use super::{Durability, FailedOver, JournalOptions, JournalStorage};
 use crate::attrs::UserAttrs;
 use crate::clock::{Clock, ManualClock};
-use crate::id::{TrialId, TrialNumber, WorkerId};
+use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::space::{Assignment, Distribution, ParamValue};
 use crate::storage::lifecycle::{
     ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest, RenewRequest,
@@ -43,6 +37,7 @@ use crate::trial::{TrialState, TrialTemplate};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Default)]
 struct CapturedMetric {
@@ -159,54 +154,21 @@ fn open_global_metrics_gate() {
 // a self-cleaning temp directory
 // =========================================================================
 
-/// A unique temporary directory that removes itself on drop.
-///
-/// The crate is not allowed a `tempfile` dependency (the core floor is
-/// deliberately tiny), and it does not need one: a directory named after the
-/// process id and an atomic counter is unique enough for a test binary, and
-/// `Drop` cleans it up.
-#[derive(Debug)]
-pub(super) struct TempDir {
-    /// The directory itself.
-    path: PathBuf,
-}
+pub(super) use crate::test_support::TempDir;
 
-impl TempDir {
-    /// The directory's path.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// A path inside the directory.
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Creates a fresh temp directory whose name starts with `tag`.
+/// Creates a fresh temp directory whose name carries `journal-<tag>`.
 pub(super) fn temp_dir(tag: &str) -> TempDir {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("atune-journal-{tag}-{pid}-{unique}"));
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    TempDir { path }
+    TempDir::new(&format!("journal-{tag}"))
 }
 
 /// The prefix every directory the conformance factories build carries.
 ///
-/// Narrower than `atune-journal-`, deliberately: the sweep below must never be
-/// able to reach a directory belonging to `journal_concurrency`,
-/// `journal_recovery`, `journal_nfs` or `journal_goldens`, which run as separate
-/// binaries *at the same time* under `cargo test --workspace` and clean up after
-/// themselves properly.
+/// Disjoint from every [`TempDir`] name (`atune-<test target>-…`), deliberately:
+/// the sweep below must never be able to reach a directory belonging to this
+/// binary's other tests or to `journal_concurrency`, `journal_recovery`,
+/// `journal_nfs` or `journal_goldens`, which run as separate binaries *at the
+/// same time* under `cargo test --workspace` and clean up after themselves
+/// properly.
 const CONFORMANCE_PREFIX: &str = "atune-journal-conformance";
 
 /// The **one** directory a whole run of this binary builds conformance journals
@@ -314,8 +276,6 @@ mod conformance {
     //! journal is a [`Storage`], so it must pass every check
     //! [`MemStorage`](crate::storage::MemStorage) passes.
 
-    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
-
     use crate::storage::{JournalStorage, Storage};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -395,7 +355,7 @@ fn study_catalog_is_opted_in_and_replays_identity_queries() {
         catalog
             .create_if_empty(StudyConfig::new("catalog").with_seed(7))
             .unwrap(),
-        StudyCreateOutcome::Created(crate::id::StudyId::new(0))
+        StudyCreateOutcome::Created(StudyId::new(0))
     );
     storage.create_study(StudyConfig::new("duplicate")).unwrap();
     storage.create_study(StudyConfig::new("duplicate")).unwrap();
@@ -403,9 +363,9 @@ fn study_catalog_is_opted_in_and_replays_identity_queries() {
     assert_eq!(
         catalog.list_studies().unwrap(),
         vec![
-            StudySummary::new(crate::id::StudyId::new(0), "catalog"),
-            StudySummary::new(crate::id::StudyId::new(1), "duplicate"),
-            StudySummary::new(crate::id::StudyId::new(2), "duplicate"),
+            StudySummary::new(StudyId::new(0), "catalog"),
+            StudySummary::new(StudyId::new(1), "duplicate"),
+            StudySummary::new(StudyId::new(2), "duplicate"),
         ]
     );
     assert_eq!(
@@ -418,9 +378,9 @@ fn study_catalog_is_opted_in_and_replays_identity_queries() {
     assert_eq!(
         resumed.study_catalog().unwrap().list_studies().unwrap(),
         vec![
-            StudySummary::new(crate::id::StudyId::new(0), "catalog"),
-            StudySummary::new(crate::id::StudyId::new(1), "duplicate"),
-            StudySummary::new(crate::id::StudyId::new(2), "duplicate"),
+            StudySummary::new(StudyId::new(0), "catalog"),
+            StudySummary::new(StudyId::new(1), "duplicate"),
+            StudySummary::new(StudyId::new(2), "duplicate"),
         ]
     );
 }
@@ -476,7 +436,7 @@ fn a_dropped_journal_reopens_to_the_same_state() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one recovery test covers replay, snapshots, arity fencing, and stale tokens"
 )]
@@ -517,7 +477,7 @@ fn lifecycle_metadata_replays_through_snapshot_and_stale_tokens_are_fenced() {
                     101,
                 )
                 .with_state(
-                    scope.clone(),
+                    scope,
                     StateBlob::new("claim", 1, serde_json::json!({"step": 1})),
                 ),
             )
@@ -752,7 +712,7 @@ fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
         .unwrap()
         .import_batch(&batch)
         .unwrap();
-    assert_eq!(result.study_ids, vec![crate::id::StudyId::new(1)]);
+    assert_eq!(result.study_ids, vec![StudyId::new(1)]);
     assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed]);
     assert_eq!(
         storage.get_trial(existing_trial.id).unwrap().study,
@@ -771,9 +731,7 @@ fn atomic_import_publishes_once_and_rolls_back_shadow_failures() {
         Some(vec![1.0])
     );
     assert_eq!(
-        reopened
-            .study_user_attrs(crate::id::StudyId::new(1))
-            .unwrap()["source"],
+        reopened.study_user_attrs(StudyId::new(1)).unwrap()["source"],
         true
     );
 }
@@ -820,7 +778,7 @@ fn import_shadow_is_private_before_journal_copy() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one end-to-end finalization scenario pins replay and fencing"
 )]
@@ -851,8 +809,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
         .acquire_finalization(crate::storage::FinalizationAcquireRequest::new(study))
         .unwrap();
     assert!(lifecycle.observe_finalization(study).unwrap().held());
-    let reopened_held =
-        JournalStorage::with_options(dir.join("study.jsonl"), options.clone()).unwrap();
+    let reopened_held = JournalStorage::with_options(dir.join("study.jsonl"), options).unwrap();
     assert!(
         reopened_held
             .trial_lifecycle()
@@ -944,7 +901,7 @@ fn finalization_claim_replays_and_fences_canonical_writes() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one end-to-end replay scenario pins every ordered outbox phase"
 )]
@@ -1076,7 +1033,7 @@ fn outbox_replay_preserves_phases_effects_and_finalized_state() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one end-to-end paging scenario pins horizon and reopen behavior"
 )]
@@ -1691,10 +1648,9 @@ fn a_snapshot_from_a_different_journal_is_ignored() {
 
     let storage = JournalStorage::open(&path).unwrap();
     // The alien snapshot's study must not leak in.
-    assert!(
-        storage.study_config(crate::id::StudyId::new(0)).is_err(),
-        "the alien snapshot's study must not appear"
-    );
+    storage
+        .study_config(StudyId::new(0))
+        .expect_err("the alien snapshot's study must not appear");
 }
 
 // =========================================================================
@@ -1779,7 +1735,7 @@ fn the_worker_id_is_stamped_onto_created_trials() {
 fn a_stale_trial_is_failed_over() {
     let clock = Arc::new(ManualClock::new(1_000));
     let (storage, _dir) = journal_with("failover", |o| {
-        o.clock(clock.clone() as Arc<dyn Clock>)
+        o.clock(Arc::clone(&clock) as Arc<dyn Clock>)
             .heartbeat_interval_millis(1_000)
     });
     let study = storage.create_study(StudyConfig::new("f")).unwrap();
@@ -1870,7 +1826,7 @@ fn fail_over_can_re_enqueue_the_configuration() {
 fn an_unchanged_claimed_lease_is_failed_after_the_local_grace() {
     let clock = Arc::new(ManualClock::new(0));
     let (storage, _dir) = journal_with("failover-nobeat", |o| {
-        o.clock(clock.clone() as Arc<dyn Clock>)
+        o.clock(Arc::clone(&clock) as Arc<dyn Clock>)
             .heartbeat_interval_millis(1_000)
     });
     let study = storage.create_study(StudyConfig::new("f")).unwrap();
@@ -2016,7 +1972,7 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
     let dir = temp_dir("fenced-append");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let old_clock: Arc<dyn Clock> = clock.clone();
+    let old_clock: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
 
     let study = {
         let storage = JournalStorage::with_options(
@@ -2067,7 +2023,9 @@ fn deterministic_ab_takeover_fences_a_staged_append() {
     // local grace. The successor removes A's nonce-specific ticket.
     old.stop_renewer_for_test();
     clock.set(61_001);
-    let successor = FileLock::acquire(&lock_path, WorkerId::new(2), &old_clock, 10, 50).unwrap();
+    // A generous deadline: the takeover returns once the grace is proven.
+    let successor =
+        FileLock::acquire(&lock_path, WorkerId::new(2), &old_clock, 10, 30_000).unwrap();
     let successor_record = OpRecord {
         worker: WorkerId::new(2),
         at_millis: clock.now_millis(),
@@ -2310,7 +2268,7 @@ fn canonical_size_failure_after_publish_is_a_failed_metric() {
     let dir = temp_dir("canonical-size-failure");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(4_000));
-    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
     let storage = JournalStorage::with_options(
         &path,
         JournalOptions::new()
@@ -2355,10 +2313,7 @@ fn canonical_size_failure_after_publish_is_a_failed_metric() {
                 "injected canonical-size lookup failure".into(),
             ))
         });
-        assert!(
-            error.is_ok(),
-            "a post-publish observer failure is not a write failure"
-        );
+        error.expect("a post-publish observer failure is not a write failure");
     });
 
     let after = std::fs::read(&path).unwrap();
@@ -2378,7 +2333,7 @@ fn fresh_log_header_honors_the_selected_durability() {
         let dir = temp_dir(suffix);
         let path = dir.join("study.jsonl");
         let clock = Arc::new(ManualClock::new(4_250));
-        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
         let lock = FileLock::acquire(
             &dir.join("study.jsonl.lock"),
             WorkerId::new(1),
@@ -2412,7 +2367,7 @@ fn fresh_log_header_honors_the_selected_durability() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "the refresh contract test covers both recoverable and committed-unknown paths"
 )]
@@ -2420,7 +2375,7 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
     let dir = temp_dir("refresh-after-publish");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(4_500));
-    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
     let storage = JournalStorage::with_options(
         &path,
         JournalOptions::new()
@@ -2471,10 +2426,7 @@ fn refresh_failure_reconciles_or_reports_a_committed_unknown_publication() {
             Log::reconcile,
             |_| Ok(std::fs::metadata(&path).unwrap().len()),
         );
-        assert!(
-            result.is_ok(),
-            "a successful reconciliation keeps a committed publication successful"
-        );
+        result.expect("a successful reconciliation keeps a committed publication successful");
     });
     assert_ne!(std::fs::read(&path).unwrap(), before);
     let canonical: Vec<&CapturedMetric> = events
@@ -2569,7 +2521,7 @@ fn journal_lease_guard_renews_with_the_real_worker() {
     let dir = temp_dir("journal-lease-worker");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(5_000));
-    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
     let storage = Arc::new(
         JournalStorage::with_options(
             &path,
@@ -2606,13 +2558,13 @@ fn journal_lease_guard_renews_with_the_real_worker() {
         .unwrap()
         .observe(token.trial_id())
         .unwrap();
-    let storage_dyn: Arc<dyn Storage> = storage.clone();
+    let storage_dyn: Arc<dyn Storage> = Arc::<JournalStorage>::clone(&storage);
     let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
     let mut guard =
         LeaseGuard::start_with_gauge(&storage_dyn, clock_dyn, token, OperationId::NONE, gauge)
             .unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
     while storage
         .trial_lifecycle()
         .unwrap()
@@ -2622,7 +2574,7 @@ fn journal_lease_guard_renews_with_the_real_worker() {
         <= before.heartbeat_seq()
     {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "diagnostic timeout: Journal lease worker did not renew"
         );
         std::thread::yield_now();
@@ -2672,7 +2624,9 @@ fn lock_wait_metric_records_success_and_timeout() {
     let lock_path = dir.join("study.jsonl.lock");
     plant_lock(&lock_path, 999, u64::MAX / 2);
     let failure = capture_metrics(|| {
-        assert!(storage.create_trial(study, None).is_err());
+        storage
+            .create_trial(study, None)
+            .expect_err("contended storage cannot create a trial");
     });
     let failure: Vec<&CapturedMetric> = failure
         .iter()
@@ -2719,12 +2673,12 @@ fn journal_metric_child() {
                     .lock_grace_millis(60_000)
                     .lock_timeout_millis(0),
             );
-            assert!(contended.is_err(), "parent must hold the append lease");
+            contended.expect_err("parent must hold the append lease");
             std::fs::write(&attempted, b"attempted").unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
             while !Path::new(&release).exists() {
                 assert!(
-                    std::time::Instant::now() < deadline,
+                    Instant::now() < deadline,
                     "diagnostic timeout: parent did not release the Journal lease"
                 );
                 std::thread::yield_now();
@@ -2738,9 +2692,7 @@ fn journal_metric_child() {
                     .lock_timeout_millis(60_000),
             )
             .unwrap();
-            storage
-                .create_trial(crate::id::StudyId::new(0), None)
-                .unwrap();
+            storage.create_trial(StudyId::new(0), None).unwrap();
         },
     );
 
@@ -2764,7 +2716,7 @@ fn journal_metric_child() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "the spawned-process proof records contention, publication, and exact event counts"
 )]
@@ -2781,7 +2733,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
     let study = storage
         .create_study(StudyConfig::new("spawned-metric-contention"))
         .unwrap();
-    assert_eq!(study, crate::id::StudyId::new(0));
+    assert_eq!(study, StudyId::new(0));
     let before = std::fs::metadata(&path).unwrap().len();
 
     let attempted = dir.join("child-attempted");
@@ -2792,7 +2744,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
     // that result, so releasing after the marker cannot race the contention
     // attempt. No wall-clock threshold is used.
     let clock = Arc::new(ManualClock::new(0));
-    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let clock_dyn: Arc<dyn Clock> = clock;
     let held = FileLock::acquire(
         storage.lock_path(),
         WorkerId::new(99),
@@ -2812,7 +2764,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
         .spawn()
         .unwrap();
 
-    let attempted_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let attempted_deadline = Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if attempted.exists() {
             break;
@@ -2821,7 +2773,7 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
             panic!("metric child exited before contention completion: {status}");
         }
         assert!(
-            std::time::Instant::now() < attempted_deadline,
+            Instant::now() < attempted_deadline,
             "diagnostic timeout: Journal metric child did not report contention"
         );
         std::thread::yield_now();
@@ -2829,13 +2781,13 @@ fn spawned_journal_worker_emits_contention_and_publish_metrics() {
     drop(held);
     std::fs::write(&release, b"release").unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "diagnostic timeout: Journal metric child did not exit"
         );
         std::thread::yield_now();
@@ -2992,7 +2944,9 @@ fn v6_failed_partial_extent_rotates_without_rewriting_any_byte() {
     let before = std::fs::read(&data_path).unwrap();
     let head = std::fs::read(&path).unwrap();
     super::extent::fail_next_payload_write();
-    assert!(storage.create_trial(study, None).is_err());
+    storage
+        .create_trial(study, None)
+        .expect_err("failed append does not create a trial");
     let sealed = std::fs::read(&data_path).unwrap();
     assert!(sealed.len() > before.len(), "failure leaves a torn extent");
     assert_eq!(&sealed[..before.len()], before);
@@ -3011,6 +2965,55 @@ fn v6_failed_partial_extent_rotates_without_rewriting_any_byte() {
         "sealed file is never repaired"
     );
     assert_eq!(reader.get_trial(trial.id).unwrap().number.get(), 0);
+}
+
+#[test]
+fn v6_failed_extent_sync_keeps_head_and_rotates_without_replay() {
+    let dir = temp_dir("v6-sync-failure-rotate");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("sync-failure"))
+        .unwrap();
+    let data_path = super::test_support::tip_path(&path);
+    let before = std::fs::read(&data_path).unwrap();
+    let head = std::fs::read(&path).unwrap();
+
+    super::extent::fail_next_data_sync();
+    storage
+        .create_trial(study, None)
+        .expect_err("failed sync does not create a trial");
+
+    let dangling = std::fs::read(&data_path).unwrap();
+    assert!(
+        dangling.len() > before.len(),
+        "complete extent remains dangling"
+    );
+    assert_eq!(&dangling[..before.len()], before);
+    assert_eq!(std::fs::read(&path).unwrap(), head);
+    let reader = JournalStorage::open_read_only(&path).unwrap();
+    assert_eq!(reader.ops().unwrap(), 1, "failed append stays unpublished");
+    assert_eq!(reader.list_studies().unwrap().len(), 1);
+
+    let trial = storage.create_trial(study, None).unwrap();
+    let retry_path = super::test_support::tip_path(&path);
+    assert_ne!(
+        retry_path, data_path,
+        "retry rotates away from dangling extent"
+    );
+    assert_eq!(
+        std::fs::read(&data_path).unwrap(),
+        dangling,
+        "dangling file survives"
+    );
+    assert_eq!(storage.ops().unwrap(), 2, "retry publishes one operation");
+    assert_eq!(reader.get_trial(trial.id).unwrap().number.get(), 0);
+    assert_eq!(
+        reader.ops().unwrap(),
+        2,
+        "reader observes only the successful retry"
+    );
 }
 
 #[test]
@@ -3115,11 +3118,15 @@ fn v6_reader_revalidates_newer_header_on_every_refresh() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one interleaving test stages, takes over, publishes, and checks the tip"
+)]
 fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
     let dir = temp_dir("v6-post-rename-takeover");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000));
-    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let clock_dyn: Arc<dyn Clock> = Arc::<ManualClock>::clone(&clock);
     drop(
         JournalStorage::with_options(
             &path,
@@ -3144,7 +3151,7 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
         worker: WorkerId::new(1),
         at_millis: 1_000,
         op: Op::CreateStudy {
-            study: crate::id::StudyId::new(0),
+            study: StudyId::new(0),
             config: StudyConfig::new("post-rename"),
         },
     };
@@ -3159,7 +3166,8 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
         &old,
         |log| {
             clock.set(61_001);
-            let successor = FileLock::acquire(&lock_path, WorkerId::new(2), &clock_dyn, 10, 50)?;
+            let successor =
+                FileLock::acquire(&lock_path, WorkerId::new(2), &clock_dyn, 10, 30_000)?;
             let mut newer = Log::open(
                 &path,
                 WorkerId::new(2),
@@ -3173,7 +3181,7 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
                 worker: WorkerId::new(2),
                 at_millis: 61_001,
                 op: Op::CreateTrial {
-                    study: crate::id::StudyId::new(0),
+                    study: StudyId::new(0),
                     trial: TrialId::new(0),
                     number: TrialNumber::new(0),
                     template: None,
@@ -3205,7 +3213,7 @@ fn v6_takeover_after_rename_before_refresh_keeps_the_applied_tip_exact() {
         worker: WorkerId::new(1),
         at_millis: 61_001,
         op: Op::CreateTrial {
-            study: crate::id::StudyId::new(0),
+            study: StudyId::new(0),
             trial: TrialId::new(1),
             number: TrialNumber::new(1),
             template: None,
@@ -3420,7 +3428,7 @@ fn v6_symlink_source_uses_the_resolved_head_data_and_lease() {
 #[test]
 fn journal_sync_visits_only_changed_trials() {
     let mut state = super::state::JournalState::default();
-    let study = crate::id::StudyId::new(0);
+    let study = StudyId::new(0);
     state
         .apply(
             &Op::CreateStudy {

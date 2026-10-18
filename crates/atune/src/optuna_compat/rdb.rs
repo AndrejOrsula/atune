@@ -105,151 +105,29 @@ use std::path::Path;
 
 use atune_core::UserAttrs;
 use atune_core::error::{Error, Result};
-use atune_core::seed_protocol::ReplicateFan;
-use atune_core::study::{Direction, Study, StudyConfig, StudyReader};
-use atune_core::trial::{FrozenTrial, TrialState};
+use atune_core::study::{Study, StudyConfig, StudyReader};
+use atune_core::trial::FrozenTrial;
 use rusqlite::{Connection, params};
 
 use crate::output::OutputPlan;
 
-use super::datetime::millis_to_iso8601;
 use super::json::Json;
-use super::mapping::{direction_code, distribution_json, internal_repr, state_code};
+use super::mapping::{distribution_json, internal_repr};
 use super::{
     ExportTrial, study_user_attrs, trial_system_attrs, trial_user_attrs, validate_export_attrs,
 };
 
+mod encoding;
+mod schema;
+
+use encoding::{
+    complete_datetime, direction_name, index_to_i64, intermediate_step_to_i64,
+    intermediate_value_and_type, nan_objective_degrade, rdb_datetime, state_name,
+    trial_number_to_i64, value_and_type,
+};
+
 /// The single study's id in the RDB (Optuna ids are 1-based).
 const STUDY_ID: i64 = 1;
-/// Optuna 5.0.0's `version_info.schema_version` (read off its own output).
-const OPTUNA_SCHEMA_VERSION: i64 = 12;
-/// Optuna 5.0.0's `version_info.library_version`.
-const OPTUNA_LIBRARY_VERSION: &str = "5.0.0";
-/// Optuna 5.0.0's `alembic_version.version_num` (its Alembic migration head).
-const OPTUNA_ALEMBIC_VERSION: &str = "v3.2.0.a";
-
-/// The exact Optuna 5.0.0 RDB schema, transcribed from a dumped real study.
-///
-/// Tables are created referenced-first (so the foreign keys name existing tables)
-/// and the two indexes last; the column types, `UNIQUE`/`CHECK` constraints and
-/// the quoted reserved word `"key"` are reproduced verbatim from the dump so a
-/// `sqlite_master`/`PRAGMA table_info` comparison against Optuna's own file
-/// matches. Optuna does **not** enable foreign-key enforcement, and neither does
-/// this writer; the `FOREIGN KEY` clauses are schema fidelity, and the data this
-/// writer emits is referentially consistent regardless.
-const SCHEMA: &str = r#"
-CREATE TABLE alembic_version (
-	version_num VARCHAR(32) NOT NULL,
-	CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num)
-);
-CREATE TABLE version_info (
-	version_info_id INTEGER NOT NULL,
-	schema_version INTEGER,
-	library_version VARCHAR(256),
-	PRIMARY KEY (version_info_id),
-	CHECK (version_info_id=1)
-);
-CREATE TABLE studies (
-	study_id INTEGER NOT NULL,
-	study_name VARCHAR(512) NOT NULL,
-	PRIMARY KEY (study_id)
-);
-CREATE TABLE study_directions (
-	study_direction_id INTEGER NOT NULL,
-	direction VARCHAR(8) NOT NULL,
-	study_id INTEGER NOT NULL,
-	objective INTEGER NOT NULL,
-	PRIMARY KEY (study_direction_id),
-	UNIQUE (study_id, objective),
-	FOREIGN KEY(study_id) REFERENCES studies (study_id)
-);
-CREATE TABLE study_system_attributes (
-	study_system_attribute_id INTEGER NOT NULL,
-	study_id INTEGER,
-	"key" VARCHAR(512),
-	value_json TEXT,
-	PRIMARY KEY (study_system_attribute_id),
-	UNIQUE (study_id, "key"),
-	FOREIGN KEY(study_id) REFERENCES studies (study_id)
-);
-CREATE TABLE study_user_attributes (
-	study_user_attribute_id INTEGER NOT NULL,
-	study_id INTEGER,
-	"key" VARCHAR(512),
-	value_json TEXT,
-	PRIMARY KEY (study_user_attribute_id),
-	UNIQUE (study_id, "key"),
-	FOREIGN KEY(study_id) REFERENCES studies (study_id)
-);
-CREATE TABLE trials (
-	trial_id INTEGER NOT NULL,
-	number INTEGER,
-	study_id INTEGER,
-	state VARCHAR(8) NOT NULL,
-	datetime_start DATETIME,
-	datetime_complete DATETIME,
-	PRIMARY KEY (trial_id),
-	FOREIGN KEY(study_id) REFERENCES studies (study_id)
-);
-CREATE TABLE trial_params (
-	param_id INTEGER NOT NULL,
-	trial_id INTEGER,
-	param_name VARCHAR(512),
-	param_value FLOAT,
-	distribution_json TEXT,
-	PRIMARY KEY (param_id),
-	UNIQUE (trial_id, param_name),
-	FOREIGN KEY(trial_id) REFERENCES trials (trial_id)
-);
-CREATE TABLE trial_values (
-	trial_value_id INTEGER NOT NULL,
-	trial_id INTEGER NOT NULL,
-	objective INTEGER NOT NULL,
-	value FLOAT,
-	value_type VARCHAR(7) NOT NULL,
-	PRIMARY KEY (trial_value_id),
-	UNIQUE (trial_id, objective),
-	FOREIGN KEY(trial_id) REFERENCES trials (trial_id)
-);
-CREATE TABLE trial_intermediate_values (
-	trial_intermediate_value_id INTEGER NOT NULL,
-	trial_id INTEGER NOT NULL,
-	step INTEGER NOT NULL,
-	intermediate_value FLOAT,
-	intermediate_value_type VARCHAR(7) NOT NULL,
-	PRIMARY KEY (trial_intermediate_value_id),
-	UNIQUE (trial_id, step),
-	FOREIGN KEY(trial_id) REFERENCES trials (trial_id)
-);
-CREATE TABLE trial_user_attributes (
-	trial_user_attribute_id INTEGER NOT NULL,
-	trial_id INTEGER,
-	"key" VARCHAR(512),
-	value_json TEXT,
-	PRIMARY KEY (trial_user_attribute_id),
-	UNIQUE (trial_id, "key"),
-	FOREIGN KEY(trial_id) REFERENCES trials (trial_id)
-);
-CREATE TABLE trial_system_attributes (
-	trial_system_attribute_id INTEGER NOT NULL,
-	trial_id INTEGER,
-	"key" VARCHAR(512),
-	value_json TEXT,
-	PRIMARY KEY (trial_system_attribute_id),
-	UNIQUE (trial_id, "key"),
-	FOREIGN KEY(trial_id) REFERENCES trials (trial_id)
-);
-CREATE TABLE trial_heartbeats (
-	trial_heartbeat_id INTEGER NOT NULL,
-	trial_id INTEGER NOT NULL,
-	heartbeat DATETIME NOT NULL,
-	PRIMARY KEY (trial_heartbeat_id),
-	UNIQUE (trial_id),
-	FOREIGN KEY(trial_id) REFERENCES trials (trial_id)
-);
-CREATE UNIQUE INDEX ix_studies_study_name ON studies (study_name);
-CREATE INDEX ix_trials_study_id ON trials (study_id);
-"#;
 
 /// Reads a study through its handle and writes it as an Optuna RDB-sqlite file.
 ///
@@ -265,26 +143,26 @@ CREATE INDEX ix_trials_study_id ON trials (study_id);
 /// [`Error::Storage`] on a backend read fault, on any sqlite error while creating
 /// the schema or inserting a row, or if an existing file at `path` cannot be
 /// replaced; [`Error::NotFound`] if the study or a trial vanished mid-export.
-pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
+pub fn export_study_rdb(study: &Study, path: impl AsRef<Path>) -> Result<()> {
     let config = study.config();
     let user_attrs = study.user_attrs()?;
     let snapshot = study.snapshot()?;
     let view = snapshot.view();
 
-    // `all()` is already ordered by trial number; collect owned snapshots so the
-    // fans can be fetched and then borrowed by the writer (mirrors `export_study`).
-    let trials: Vec<FrozenTrial> = view.all().cloned().collect();
-    let fans: Vec<Option<ReplicateFan>> = trials
-        .iter()
-        .map(|trial| snapshot.trial_fan(trial.id).cloned())
-        .collect();
-    let exports: Vec<ExportTrial<'_>> = trials
-        .iter()
-        .zip(fans.iter())
-        .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
+    // `all()` is already ordered by trial number; the writer borrows each trial
+    // and its fan straight from the snapshot (mirrors `export_study`).
+    let exports: Vec<ExportTrial<'_>> = view
+        .all()
+        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
         .collect();
 
-    write_rdb_with_provenance(path, study.backing_paths(), config, &user_attrs, &exports)
+    write_rdb_with_provenance(
+        path.as_ref(),
+        study.backing_paths(),
+        config,
+        &user_attrs,
+        &exports,
+    )
 }
 
 /// Reads a non-recovering [`StudyReader`] and writes the observer snapshot to
@@ -295,22 +173,23 @@ pub fn export_study_rdb(study: &Study, path: &Path) -> Result<()> {
 ///
 /// [`Error::Storage`] on a source read fault, or while replacing/writing the
 /// destination database.
-pub fn export_reader_rdb(reader: &StudyReader, path: &Path) -> Result<()> {
+pub fn export_reader_rdb(reader: &StudyReader, path: impl AsRef<Path>) -> Result<()> {
     let config = reader.config();
     let user_attrs = reader.user_attrs()?;
     let snapshot = reader.snapshot();
-    let trials: Vec<FrozenTrial> = snapshot.view().all().cloned().collect();
-    let fans: Vec<Option<ReplicateFan>> = trials
-        .iter()
-        .map(|trial| snapshot.trial_fan(trial.id).cloned())
-        .collect();
-    let exports: Vec<ExportTrial<'_>> = trials
-        .iter()
-        .zip(fans.iter())
-        .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
+    let view = snapshot.view();
+    let exports: Vec<ExportTrial<'_>> = view
+        .all()
+        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
         .collect();
 
-    write_rdb_with_provenance(path, reader.backing_paths(), config, &user_attrs, &exports)
+    write_rdb_with_provenance(
+        path.as_ref(),
+        reader.backing_paths(),
+        config,
+        &user_attrs,
+        &exports,
+    )
 }
 
 /// Writes the whole database for a study's `config` and prepared `trials`.
@@ -349,21 +228,7 @@ fn write_rdb_with_provenance(
         .transaction()
         .map_err(|err| sql("beginning the transaction", &err))?;
 
-    tx.execute_batch(SCHEMA)
-        .map_err(|err| sql("creating the schema", &err))?;
-
-    // The version stamps Optuna's loader checks before deciding not to migrate.
-    tx.execute(
-        "INSERT INTO version_info (version_info_id, schema_version, library_version) \
-         VALUES (1, ?1, ?2)",
-        params![OPTUNA_SCHEMA_VERSION, OPTUNA_LIBRARY_VERSION],
-    )
-    .map_err(|err| sql("stamping version_info", &err))?;
-    tx.execute(
-        "INSERT INTO alembic_version (version_num) VALUES (?1)",
-        params![OPTUNA_ALEMBIC_VERSION],
-    )
-    .map_err(|err| sql("stamping alembic_version", &err))?;
+    schema::create(&tx)?;
 
     // The single study.
     tx.execute(
@@ -668,184 +533,20 @@ fn write_degradation_attrs(
     Ok(())
 }
 
-/// Optuna's `StudyDirection` **name** (the RDB stores the name, not the int).
-///
-/// Derived from [`direction_code`] so the RDB name and the journal integer share
-/// one source of truth and cannot drift (`MINIMIZE = 1`, `MAXIMIZE = 2`).
-fn direction_name(direction: Direction) -> &'static str {
-    match direction_code(direction) {
-        1 => "MINIMIZE",
-        _ => "MAXIMIZE",
-    }
-}
-
-/// Optuna's `TrialState` **name** for the RDB `state` column.
-///
-/// Derived from [`state_code`] so the integer identity — including the
-/// `Paused → RUNNING` decision atune makes there — is the single source of truth.
-fn state_name(state: TrialState) -> &'static str {
-    match state_code(state) {
-        1 => "COMPLETE",
-        2 => "PRUNED",
-        3 => "FAIL",
-        4 => "WAITING",
-        _ => "RUNNING",
-    }
-}
-
-/// Splits one **objective** value into Optuna's `(value, value_type)` RDB pair.
-///
-/// Optuna cannot store `±inf` in the float column, so it moves the sign into a
-/// `value_type` string and writes `NULL`:
-///
-/// | value | `value` | `value_type` |
-/// |---|---|---|
-/// | `+inf` | `NULL` | `INF_POS` |
-/// | `-inf` | `NULL` | `INF_NEG` |
-/// | anything finite | the number | `FINITE` |
-///
-/// **There is no `NaN` arm, and none is needed.** Optuna's `trial_values` table
-/// has no `NaN` variant, and its loader asserts a `FINITE` value is non-`NULL`
-/// (`TrialValueModel.stored_repr_to_value`) — a `(NULL, 'FINITE')` row makes the
-/// *whole* study unloadable. A `NaN` objective (a diverged atune fan) is
-/// therefore never written by this encoder: [`write_trials`] detects it via
-/// [`nan_objective_degrade`] and exports the trial as `FAIL` with **no**
-/// `trial_values` row, exactly as Optuna's own `tell` does with a `NaN`
-/// objective. This encoder only ever sees finite or `±inf` values.
-fn value_and_type(value: f64) -> (Option<f64>, &'static str) {
-    if value.is_infinite() {
-        if value.is_sign_positive() {
-            (None, "INF_POS")
-        } else {
-            (None, "INF_NEG")
-        }
-    } else {
-        (Some(value), "FINITE")
-    }
-}
-
-/// Splits one **intermediate** value into Optuna's
-/// `(value, intermediate_value_type)` RDB pair.
-///
-/// The intermediate table is richer than the objective table: it has a native
-/// `NAN` variant, so a `NaN` intermediate is stored **losslessly** (unlike a
-/// `NaN` objective, which has no representation — see [`value_and_type`]):
-///
-/// | value | `value` | `intermediate_value_type` |
-/// |---|---|---|
-/// | `NaN` | `NULL` | `NAN` |
-/// | `+inf` | `NULL` | `INF_POS` |
-/// | `-inf` | `NULL` | `INF_NEG` |
-/// | anything finite | the number | `FINITE` |
-///
-/// Mirrors Optuna 5.0.0's
-/// `TrialIntermediateValueModel.intermediate_value_to_stored_repr` (its `NAN`
-/// variant is `4`), which maps `math.isnan(v)` → `(None, NAN)` and reads it back
-/// as `float('nan')`.
-fn intermediate_value_and_type(value: f64) -> (Option<f64>, &'static str) {
-    if value.is_nan() {
-        (None, "NAN")
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            (None, "INF_POS")
-        } else {
-            (None, "INF_NEG")
-        }
-    } else {
-        (Some(value), "FINITE")
-    }
-}
-
-/// The real state label of a trial whose objective vector contains a `NaN`, or
-/// `None` when the trial exports normally.
-///
-/// A `NaN` objective cannot be represented in Optuna's `trial_values` table (see
-/// [`value_and_type`]); Optuna's own `tell` marks such a trial `FAIL` rather than
-/// writing a value. This writer does the same — [`write_trials`] exports the
-/// trial as `FAIL` with no value row and records the degradation in
-/// `atune:original_state` / `atune:objective_not_finite`. Only `Complete` and
-/// `Pruned` trials have an objective vector, so the label is `"complete"` or
-/// `"pruned"`.
-fn nan_objective_degrade(trial: &FrozenTrial) -> Option<&'static str> {
-    let values = trial.objective_value()?;
-    if values.iter().any(|value| value.is_nan()) {
-        Some(match trial.state {
-            TrialState::Pruned => "pruned",
-            _ => "complete",
-        })
-    } else {
-        None
-    }
-}
-
-/// Formats epoch millis as Optuna's RDB datetime, or `NULL` for `0`/absent.
-///
-/// Optuna's RDB uses a **space** separator (`YYYY-MM-DD HH:MM:SS.ffffff`) where
-/// the journal uses `T`; the calendar math is reused from
-/// [`millis_to_iso8601`](super::datetime::millis_to_iso8601) with the separator
-/// swapped, so there is one datetime implementation. A `0` millis (absent under a
-/// frozen test clock) becomes `NULL`, matching an unset Optuna datetime.
-fn rdb_datetime(millis: u64) -> Option<String> {
-    if millis == 0 {
-        None
-    } else {
-        Some(millis_to_iso8601(millis).replacen('T', " ", 1))
-    }
-}
-
-/// A finished trial's `datetime_complete`, else `NULL`.
-fn complete_datetime(trial: &FrozenTrial) -> Option<String> {
-    if trial.state.is_finished() {
-        rdb_datetime(trial.finished_at_millis.unwrap_or(0))
-    } else {
-        None
-    }
-}
-
-/// A `usize` position as the `i64` a 1-based RDB id column takes.
-///
-/// Positions (objective/direction/trial ordinals) are far below `i64::MAX`;
-/// saturating rather than panicking keeps a pathologically large study from
-/// aborting the export.
-fn index_to_i64(index: usize) -> i64 {
-    i64::try_from(index).unwrap_or(i64::MAX)
-}
-
-/// A trial number as the `i64` sqlite stores. Trial numbering is bounded by
-/// the number of trials in a realizable study.
-fn trial_number_to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// An intermediate step as the `i64` `SQLite` and Optuna store, refusing values
-/// that cannot be represented exactly.
-fn intermediate_step_to_i64(step: u64) -> Result<i64> {
-    i64::try_from(step).map_err(|_| {
-        Error::Storage(format!(
-            "optuna rdb export: intermediate step {step} exceeds SQLite INTEGER range"
-        ))
-    })
-}
-
 /// Wraps a `rusqlite` failure as the crate's storage error.
 fn sql(what: &str, err: &rusqlite::Error) -> Error {
     Error::Storage(format!("optuna rdb export: {what}: {err}"))
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    clippy::panic,
-    clippy::too_many_lines,
-    reason = "tests may panic, compare exact constants, and read back many columns"
-)]
+#[expect(clippy::too_many_lines, reason = "a test reads back many columns")]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::test_support::TempDir;
 
     use atune_core::UserAttrs;
     use atune_core::clock::ManualClock;
@@ -862,11 +563,12 @@ mod tests {
     /// deterministic and never `NULL`.
     const FIXED_MILLIS: u64 = 1_609_459_200_000;
 
-    /// A unique temp path per call (no `tempfile` dev-dependency needed here).
-    fn temp_db(tag: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("atune_rdb_{tag}_{}_{n}.db", std::process::id()))
+    /// A fresh directory, removed with the database's sidecar files when the
+    /// returned guard drops, and the database path inside it.
+    fn temp_db(tag: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new(&format!("rdb-{tag}"));
+        let path = dir.join("study.db");
+        (dir, path)
     }
 
     /// A study on a `MemStorage` with a fixed clock (real, nonzero timestamps).
@@ -994,7 +696,7 @@ mod tests {
 
     #[test]
     fn rdb_intermediate_step_i64_max_is_preserved() {
-        let path = temp_db("step_i64_max");
+        let (_dir, path) = temp_db("step_i64_max");
         let study = study_with_intermediate_steps("step-i64-max", &[i64::MAX as u64]);
 
         export_study_rdb(&study, &path).unwrap();
@@ -1007,7 +709,6 @@ mod tests {
         assert_eq!(step, i64::MAX);
 
         drop(conn);
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1018,7 +719,7 @@ mod tests {
         ] {
             let study = study_with_intermediate_steps(tag, &[step]);
 
-            let new_path = temp_db(&format!("{tag}_new"));
+            let (_new_dir, new_path) = temp_db(&format!("{tag}_new"));
             let error = export_study_rdb(&study, &new_path).unwrap_err();
             assert!(
                 matches!(&error, atune_core::Error::Storage(reason)
@@ -1031,7 +732,7 @@ mod tests {
                 "step {step} must be refused without creating an output: {error}"
             );
 
-            let existing_path = temp_db(&format!("{tag}_existing"));
+            let (_existing_dir, existing_path) = temp_db(&format!("{tag}_existing"));
             let original = b"preserve existing RDB output";
             std::fs::write(&existing_path, original).unwrap();
             let error = export_study_rdb(&study, &existing_path).unwrap_err();
@@ -1040,15 +741,12 @@ mod tests {
                 original,
                 "step {step} refusal must preserve the existing output: {error}"
             );
-
-            let _ = std::fs::remove_file(new_path);
-            let _ = std::fs::remove_file(existing_path);
         }
     }
 
     #[test]
     fn rdb_intermediate_step_clamp_collision_refuses_and_preserves_output() {
-        let path = temp_db("step_clamp_collision");
+        let (_dir, path) = temp_db("step_clamp_collision");
         let original = b"preserve existing RDB output";
         std::fs::write(&path, original).unwrap();
         let study = study_with_intermediate_steps(
@@ -1064,13 +762,11 @@ mod tests {
             "collision must be refused as an invalid intermediate step: {error}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), original);
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn schema_and_version_stamps_match_optuna() {
-        let path = temp_db("schema");
+        let (_dir, path) = temp_db("schema");
         export_study_rdb(&single_objective(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
@@ -1201,8 +897,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(error, "\"diverged: nan loss\"");
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -1218,7 +912,7 @@ mod tests {
             .unwrap();
         s.tell(ctx, 1.0.into()).unwrap();
 
-        let path = temp_db("attrs");
+        let (_dir, path) = temp_db("attrs");
         export_study_rdb(&s, &path).unwrap();
         let conn = Connection::open(&path).unwrap();
         let study_json: String = conn
@@ -1244,7 +938,6 @@ mod tests {
             serde_json::json!([true, null, 3])
         );
         drop(conn);
-        let _ = std::fs::remove_file(path);
 
         let mut forged = FrozenTrial::new(
             atune_core::id::TrialId::new(1),
@@ -1255,7 +948,7 @@ mod tests {
         forged
             .user_attrs
             .insert("atune:error".into(), serde_json::json!("spoofed"));
-        let path = temp_db("attrs-collision");
+        let (_dir, path) = temp_db("attrs-collision");
         let config = StudyConfig::new("collision");
         let error = write_rdb(
             &path,
@@ -1273,7 +966,7 @@ mod tests {
 
     #[test]
     fn invalid_attrs_leave_existing_rdb_output_intact() {
-        let path = temp_db("attrs-existing");
+        let (_dir, path) = temp_db("attrs-existing");
         let original = b"keep this database";
         std::fs::write(&path, original).unwrap();
 
@@ -1296,12 +989,11 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, atune_core::Error::Conflict(_)));
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn value_and_enum_encoding() {
-        let path = temp_db("encoding");
+        let (_dir, path) = temp_db("encoding");
         export_study_rdb(&multi_objective(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
@@ -1376,8 +1068,6 @@ mod tests {
                 (1, None, "INF_NEG".to_owned())
             ]
         );
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -1386,7 +1076,7 @@ mod tests {
         let mut ctx = study.ask().unwrap().unwrap();
         ctx.record_constraints(&[-1.5, 0.25]).unwrap();
         study.tell(ctx, 0.1.into()).unwrap();
-        let path = temp_db("constraints");
+        let (_dir, path) = temp_db("constraints");
         export_study_rdb(&study, &path).unwrap();
         let conn = Connection::open(&path).unwrap();
         let rows: Vec<(String, String)> = conn
@@ -1410,7 +1100,6 @@ mod tests {
             Some("2021-01-01 00:00:00.000000".into())
         );
         drop(conn);
-        std::fs::remove_file(&path).unwrap();
     }
 
     /// Requires the same pinned interpreter as the CLI round-trip gate.
@@ -1431,7 +1120,7 @@ mod tests {
     #[test]
     #[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_export() {
-        let path = temp_db("optuna");
+        let (_dir, path) = temp_db("optuna");
         let study = single_objective();
         export_study_rdb(&study, &path).unwrap();
 
@@ -1487,14 +1176,12 @@ print(json.dumps({
         // Every param round-trips through the RDB by external repr (categorical by
         // label, bool as a Python bool, numerics as numbers).
         assert_eq!(dump["spot_params"], expected_params);
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn nan_objective_degrades_to_fail_and_nan_intermediate_uses_native_variant() {
         // FIX A + FIX B regression guard, read off the emitted rows.
-        let path = temp_db("nan");
+        let (_dir, path) = temp_db("nan");
         export_study_rdb(&nan_study(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
@@ -1558,8 +1245,6 @@ print(json.dumps({
             })
             .unwrap();
         assert_eq!(state1, "COMPLETE");
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -1568,7 +1253,7 @@ print(json.dumps({
         // The true oracle for FIX A + FIX B: before the fix, `get_trials()` on
         // either NaN export raised `AssertionError` and the whole study was
         // unloadable. Now it must succeed, reading the NaN intermediate as `nan`.
-        let path = temp_db("optuna_nan");
+        let (_dir, path) = temp_db("optuna_nan");
         export_study_rdb(&nan_study(), &path).unwrap();
 
         let script = r#"
@@ -1611,8 +1296,6 @@ print(json.dumps({
             dump["t1_inter_10_is_nan"], true,
             "the NaN intermediate must read back as nan"
         );
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -1620,7 +1303,7 @@ print(json.dumps({
         // Exercises the `path.exists()` → `remove_file` truncate branch: a second
         // export to the same path must fully replace the first study, not merge
         // with or fail against it.
-        let path = temp_db("reexport");
+        let (_dir, path) = temp_db("reexport");
         export_study_rdb(&single_objective(), &path).unwrap(); // "rdb-single", 3 trials
         assert!(path.exists());
         export_study_rdb(&multi_objective(), &path).unwrap(); // "rdb-multi", 2 trials
@@ -1648,7 +1331,5 @@ print(json.dumps({
             n_trials, 2,
             "the re-export replaced the 3-trial study with the 2-trial one"
         );
-
-        std::fs::remove_file(&path).ok();
     }
 }

@@ -1,12 +1,5 @@
 //! Compile coverage for a lifecycle adapter implemented outside `atune_core`.
 
-#![allow(
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "this test asserts an external adapter can compile against the public seam"
-)]
-
 use atune_core::error::Result;
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{

@@ -46,7 +46,7 @@ create_exception!(
 /// becomes an [`AtuneError`] carrying the core message verbatim, so no failure
 /// mode is silently flattened (the "subtly lossy translation" failure
 /// mode).
-#[allow(
+#[expect(
     clippy::needless_pass_by_value,
     reason = "used as a `map_err` fn, which passes the error by value"
 )]

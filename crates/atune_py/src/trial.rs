@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use atune_facade::objective::TrialCtx;
 use atune_facade::scheduler::RestartMode;
@@ -95,7 +95,7 @@ impl Trial {
             let values = self
                 .constraints
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
             let (keys, values) = crate::constraints::ordered(&values);
             crate::constraints::validate_keys(&self.study, &keys)?;
             if !keys.is_empty()
@@ -203,7 +203,7 @@ impl Trial {
             let mut values = self
                 .constraints
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
             if values.contains_key(key) {
                 return Ok(true);
             }
@@ -229,7 +229,7 @@ impl Trial {
             Ok(self
                 .constraints
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone())
         })
     }
@@ -289,7 +289,7 @@ impl Trial {
     /// returned unchanged. The value is drawn from the live range: the seed
     /// on first use, then the widened range once growth has moved it.
     #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "one keyword-argument union mirroring the Python signature"
     )]
@@ -323,14 +323,14 @@ impl Trial {
             _ => return Err(seed_union_error(name)),
         };
         let open = shape_open(name, open, sides, limit)?;
-        self.with_ctx(|ctx| ctx.suggest_open_f64(name, open.clone()).map_err(err_to_py))
+        self.with_ctx(|ctx| ctx.suggest_open_f64(name, open).map_err(err_to_py))
     }
 
     /// Suggests an integer whose range **may exceed the seed you pass** —
     /// [`suggest_open_float`](Trial::suggest_open_float)'s integer twin,
     /// with the same seed union, write-once registration and replay rules.
     #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "one keyword-argument union mirroring the Python signature"
     )]
@@ -364,7 +364,7 @@ impl Trial {
             _ => return Err(seed_union_error(name)),
         };
         let open = shape_open(name, open, sides, limit)?;
-        self.with_ctx(|ctx| ctx.suggest_open_int(name, open.clone()).map_err(err_to_py))
+        self.with_ctx(|ctx| ctx.suggest_open_int(name, open).map_err(err_to_py))
     }
 
     /// Suggests one of `choices`, returning the **original** chosen object.
@@ -373,7 +373,7 @@ impl Trial {
     /// string payload; the returned value remains `choices[index]`, so a caller
     /// gets back exactly the Python object it passed in. Empty, unsupported,
     /// non-finite, and duplicate-label choice lists are rejected before write.
-    #[allow(
+    #[expect(
         clippy::needless_pass_by_value,
         reason = "pyo3 extracts the choice list into an owned Vec"
     )]

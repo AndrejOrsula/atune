@@ -97,10 +97,10 @@ fn is_continuous(dist: &Distribution) -> bool {
 
 /// A dimension or population count as an exact `f64`.
 ///
-/// Both are bounded by the caps the real sampler documents, so the `u16` hop is
-/// lossless and no `as` cast is needed.
+/// The `u32` hop is lossless for any count whose vectors fit in memory, and
+/// needs no `as` cast.
 fn exact(n: usize) -> f64 {
-    f64::from(u16::try_from(n.max(1)).unwrap_or(u16::MAX))
+    f64::from(u32::try_from(n.max(1)).unwrap_or(u32::MAX))
 }
 
 /// The Euclidean length of a vector.
@@ -484,11 +484,6 @@ impl EsState {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::IsotropicEs;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -553,10 +548,8 @@ mod tests {
             Some(schema.clone()),
         );
         let meta = TrialMeta::derive(TrialId::new(1), TrialNumber::new(0), 3);
-        assert!(
-            IsotropicEs::new()
-                .sample_relative(&view, &meta, &schema)
-                .is_err()
-        );
+        IsotropicEs::new()
+            .sample_relative(&view, &meta, &schema)
+            .expect_err("relative sampling rejects this space");
     }
 }

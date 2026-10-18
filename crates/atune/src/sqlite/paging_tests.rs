@@ -1,10 +1,7 @@
 //! Focused regressions for bounded `SQLite` outbox history reads.
 
-#![allow(
-    clippy::expect_used,
-    clippy::panic,
+#![expect(
     clippy::cast_precision_loss,
-    clippy::unwrap_used,
     reason = "paging regressions use small deterministic fixtures"
 )]
 
@@ -20,7 +17,6 @@ use atune_core::storage::{
 };
 use atune_core::study::StudyConfig;
 use atune_core::trial::TrialTemplate;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn study(storage: &SqliteStorage, name: &str) -> StudyId {
     storage
@@ -395,13 +391,7 @@ fn page_does_not_decode_rows_after_a_bounded_selection() {
 
 #[test]
 fn pages_reopen_with_the_same_horizon_and_payload() {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "atune-sqlite-outbox-page-reopen-{}-{n}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let dir = crate::test_support::TempDir::new("sqlite-outbox-page-reopen");
     let path = dir.join("study.db");
     let (study_id, first_key, second_key, horizon, cursor) = {
         let storage = SqliteStorage::open(&path).expect("open writer");
@@ -443,5 +433,4 @@ fn pages_reopen_with_the_same_horizon_and_payload() {
     assert!(!result.more);
     assert_eq!(cursor.key(), first_key);
     drop(reopened);
-    std::fs::remove_dir_all(dir).expect("temporary directory cleanup");
 }

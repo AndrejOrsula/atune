@@ -107,7 +107,6 @@ pub(super) fn sync_containing_dir(_path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
 mod tests {
     use super::sync_containing_dir;
 
@@ -129,15 +128,15 @@ mod tests {
         sync_containing_dir(std::path::Path::new("bare-name")).expect("`.` syncs");
     }
 
+    // `sync_containing_dir` is a documented no-op on non-Unix platforms.
+    #[cfg(unix)]
     #[test]
     fn syncing_a_directory_that_does_not_exist_reports_it() {
         let dir = super::super::tests::temp_dir("durable-dir-absent");
         let absent = dir.path().join("absent").join("file");
         // Fail-closed: a caller that propagates this learns its publication is
         // not durable, rather than being told it is.
-        assert!(
-            sync_containing_dir(&absent).is_err(),
-            "a missing directory cannot be synced, and says so"
-        );
+        sync_containing_dir(&absent)
+            .expect_err("a missing directory cannot be synced, and says so");
     }
 }

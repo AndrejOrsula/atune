@@ -72,22 +72,34 @@ static TRIAL_STATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 /// The `atune.StudyDirection` class, built once per process.
 static STUDY_DIRECTION: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-/// `TrialState`'s members: the Rust variant, its Optuna-spelled name and the
-/// lowercase label the binding has always returned, in life-cycle order.
+/// `TrialState`'s members, in life-cycle order. Each member is named by
+/// [`trial_state_name`] and valued by the lowercase label the binding has
+/// always returned, [`TrialState::as_str`].
 ///
-/// Kept beside [`crate::convert::state_label`]'s exhaustive `match` — that one
-/// is what makes a state added to the core enum a compile error, and this table
-/// is the second place the same addition must be made. The two are checked
-/// against each other by the test that asserts every label round-trips through
-/// a member.
-const TRIAL_STATES: [(TrialState, &str, &str); 6] = [
-    (TrialState::Waiting, "WAITING", "waiting"),
-    (TrialState::Running, "RUNNING", "running"),
-    (TrialState::Paused, "PAUSED", "paused"),
-    (TrialState::Complete, "COMPLETE", "complete"),
-    (TrialState::Pruned, "PRUNED", "pruned"),
-    (TrialState::Failed, "FAIL", "failed"),
+/// [`trial_state_name`]'s exhaustive `match` is what makes a state added to the
+/// core enum a compile error; this table is the second place the same addition
+/// must be made. The two are checked against each other by the test that
+/// asserts every label round-trips through a member.
+const TRIAL_STATES: [TrialState; 6] = [
+    TrialState::Waiting,
+    TrialState::Running,
+    TrialState::Paused,
+    TrialState::Complete,
+    TrialState::Pruned,
+    TrialState::Failed,
 ];
+
+/// The Optuna-spelled `atune.TrialState` member name for a core state.
+const fn trial_state_name(state: TrialState) -> &'static str {
+    match state {
+        TrialState::Waiting => "WAITING",
+        TrialState::Running => "RUNNING",
+        TrialState::Paused => "PAUSED",
+        TrialState::Complete => "COMPLETE",
+        TrialState::Pruned => "PRUNED",
+        TrialState::Failed => "FAIL",
+    }
+}
 
 /// `StudyDirection`'s members, in the order `create_study(direction=…)` lists
 /// them.
@@ -128,7 +140,7 @@ one direction, so there is nothing for that member to mean here.";
 pub(crate) fn trial_state_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     let members: Vec<(&str, &str)> = TRIAL_STATES
         .iter()
-        .map(|(_, name, label)| (*name, *label))
+        .map(|&state| (trial_state_name(state), state.as_str()))
         .collect();
     Ok(TRIAL_STATE
         .get_or_try_init(py, || {
@@ -163,15 +175,7 @@ pub(crate) fn study_direction_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>
 ///
 /// Propagates any failure to build or read the class.
 pub(crate) fn state_member(py: Python<'_>, state: TrialState) -> PyResult<Bound<'_, PyAny>> {
-    let name = TRIAL_STATES
-        .iter()
-        .find_map(|(variant, name, _)| (*variant == state).then_some(*name))
-        // Unreachable while `TRIAL_STATES` covers the core enum, which the
-        // exhaustive `match` in `convert::state_label` keeps it doing; written as
-        // a fallback rather than an `unwrap` so a future variant degrades to a
-        // lookup error instead of a panic.
-        .unwrap_or("FAIL");
-    trial_state_type(py)?.getattr(name)
+    trial_state_type(py)?.getattr(trial_state_name(state))
 }
 
 /// The `atune.StudyDirection` member for a core direction.

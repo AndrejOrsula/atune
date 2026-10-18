@@ -863,6 +863,38 @@ def scenario_custom(browser: Browser, out: Path, timeout: float) -> dict:
         )
         check("not known" in str(shown["note"]), f"custom note: {shown['note']}")
 
+        # The canvas description follows the drawing control without changing
+        # the run or formula.
+        def canvas_label() -> object:
+            return page.evaluate(
+                "document.getElementById('atune_canvas').getAttribute('aria-label')"
+            )
+
+        before_brush_state = state(page)
+        before_brush_formula = formula(page)["value"]
+        drawing_off = str(canvas_label())
+        check(
+            "With drawing on" not in drawing_off,
+            f"drawing-off canvas description: {drawing_off}",
+        )
+        choose(page, "atune-brush", "valley")
+        frames(page)
+        drawing_on = str(canvas_label())
+        check(
+            "With drawing on" in drawing_on
+            and state(page) == before_brush_state
+            and formula(page)["value"] == before_brush_formula,
+            f"drawing-on description or unchanged state: {drawing_on} {state(page)}",
+        )
+        choose(page, "atune-brush", "off")
+        frames(page)
+        drawing_off_again = str(canvas_label())
+        check(
+            drawing_off_again == drawing_off
+            and state(page) == before_brush_state
+            and formula(page)["value"] == before_brush_formula,
+            f"drawing-off description or unchanged state: {drawing_off_again} {state(page)}",
+        )
         # A formula that does not compile leaves the run and the field alone.
         generation = chosen["generation"]
         set_formula(page, "x + * y")

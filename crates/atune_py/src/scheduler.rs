@@ -42,7 +42,7 @@ impl Scheduler {
 #[pymethods]
 impl Scheduler {
     /// A short, stable repr naming the handle.
-    #[allow(clippy::unused_self, reason = "pyo3 requires `&self` on a `__repr__`")]
+    #[expect(clippy::unused_self, reason = "pyo3 requires `&self` on a `__repr__`")]
     fn __repr__(&self) -> &'static str {
         "<atune.schedulers.Scheduler>"
     }
@@ -291,11 +291,7 @@ pub(crate) fn wilcoxon(
         noise=None,
     )
 )]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "pyo3 extracts the frozen names into an owned Vec"
-)]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "each argument is one keyword of the Python factory"
 )]
@@ -386,11 +382,7 @@ pub(crate) fn pbt(
         trust_region=None,
     )
 )]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "pyo3 extracts the frozen names into an owned Vec"
-)]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
     reason = "each argument is one keyword of the Python factory"

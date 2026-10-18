@@ -144,11 +144,6 @@ pub fn optimize(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::optimize;
     use crate::problem::Problem;

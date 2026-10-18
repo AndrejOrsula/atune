@@ -10,13 +10,7 @@
 //! its reference problem within a fixed budget — including the case margin
 //! exists for, an integer that plain CMA-ES freezes at the wrong value.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact values"
-)]
+#![expect(clippy::float_cmp, reason = "tests compare exact values")]
 
 use super::margin::{self, cell_limits, norm_cdf, norm_upper_quantile};
 use super::{Cmaes, Constants, Settings, WARM_START_ALPHA, linalg};
@@ -297,6 +291,7 @@ fn the_default_is_optuna_initialization_bit_for_bit() {
 
 /// An FNV-1a digest of every sampled value's exact bits and objective, in
 /// trial order.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn trace_digest(trace: &[(Assignment, f64)]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut eat = |bytes: &[u8]| {
@@ -350,6 +345,17 @@ fn a_v1_blob_restores_only_with_optuna_init_off_and_says_so() {
             );
         }
         other => panic!("a v1 blob must be a typed sampler error, got {other:?}"),
+    }
+    // Foreign or unknown-version data is incompatible state, not a
+    // configuration mismatch.
+    for (kind, version) in [("dehb", 1), ("cmaes", 3)] {
+        let wrong = atune_core::storage::StateBlob::new(kind, version, v1.data.clone());
+        for sampler in [Cmaes::new(), legacy()] {
+            assert!(matches!(
+                sampler.restore_state(&wrong),
+                Err(Error::Incompatible { ref param, .. }) if param == "sampler state"
+            ));
+        }
     }
 
     let resumed = legacy();
@@ -470,13 +476,12 @@ fn optuna_init_resumes_and_rejects_a_different_initialized_setting() {
         "a v1 reader must refuse the opt-in state"
     );
     assert_eq!(legacy().state().unwrap().unwrap().version, 1);
-    assert!(
-        legacy()
-            .with_separable(true)
-            .unwrap()
-            .restore_state(&blob)
-            .is_err()
-    );
+
+    legacy()
+        .with_separable(true)
+        .unwrap()
+        .restore_state(&blob)
+        .unwrap_err();
     let resumed = build();
     resumed.restore_state(&blob).unwrap();
     for number in 25..40 {
@@ -517,7 +522,10 @@ fn optuna_init_applied_after_initialization_keeps_a_restorable_v1_state() {
     let blob = reconfigured.state().unwrap().unwrap();
     assert_eq!(blob.version, 1);
     build().restore_state(&blob).unwrap();
-    assert!(build().with_optuna_init(true).restore_state(&blob).is_err());
+    build()
+        .with_optuna_init(true)
+        .restore_state(&blob)
+        .unwrap_err();
 }
 
 /// Optuna's `SepCMA` mode retries a boundary-crossing point before repairing it.
@@ -1097,7 +1105,7 @@ fn plain_cmaes_freezes_an_integer_and_margin_does_not() {
     ])
     .unwrap();
     let rounded = |a: &Assignment| {
-        #[allow(clippy::cast_possible_truncation, reason = "a small rounded float")]
+        #[expect(clippy::cast_possible_truncation, reason = "a small rounded float")]
         let n = f(a, "n").round().clamp(0.0, 10.0) as i64;
         n
     };
@@ -1435,7 +1443,9 @@ fn a_corrupt_opt_in_blob_is_refused() {
     ));
     state.margin_scale = vec![1.0, -2.0];
     let blob = atune_core::storage::StateBlob::encode("cmaes", 1, &state).unwrap();
-    assert!(configured(false, false, true).restore_state(&blob).is_err());
+    configured(false, false, true)
+        .restore_state(&blob)
+        .unwrap_err();
 
     let sep = configured(false, true, false);
     run(&sep, &space, 5, 20, |a| sphere(a, 2));

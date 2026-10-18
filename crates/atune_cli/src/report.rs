@@ -228,7 +228,7 @@ fn trials_table(trials: &[&FrozenTrial], multi_objective: bool, front_numbers: &
                 out,
                 "{:>5}  {:<9}  {:<14}  {:<6}  {}",
                 trial.number.get(),
-                state_label(trial.state),
+                trial.state.as_str(),
                 objective_cell(trial),
                 marker,
                 format_params(trial),
@@ -238,7 +238,7 @@ fn trials_table(trials: &[&FrozenTrial], multi_objective: bool, front_numbers: &
                 out,
                 "{:>5}  {:<9}  {:<14}  {}",
                 trial.number.get(),
-                state_label(trial.state),
+                trial.state.as_str(),
                 objective_cell(trial),
                 format_params(trial),
             );
@@ -309,18 +309,6 @@ fn human_output(
     output
 }
 
-/// A short lower-case state label for the table.
-fn state_label(state: TrialState) -> &'static str {
-    match state {
-        TrialState::Waiting => "waiting",
-        TrialState::Running => "running",
-        TrialState::Paused => "paused",
-        TrialState::Complete => "complete",
-        TrialState::Pruned => "pruned",
-        TrialState::Failed => "failed",
-    }
-}
-
 /// A trial as a JSON object.
 fn trial_json(trial: &FrozenTrial) -> Value {
     let mut params = Map::new();
@@ -341,7 +329,7 @@ fn trial_json(trial: &FrozenTrial) -> Value {
     json!({
         "number": trial.number.get(),
         "id": trial.id.get(),
-        "state": state_label(trial.state),
+        "state": trial.state.as_str(),
         "value": value,
         "values": values,
         "params": Value::Object(params),
@@ -365,7 +353,6 @@ fn f64_json(v: f64) -> Value {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use std::sync::{
         Arc,
@@ -418,7 +405,7 @@ mod tests {
     fn run_summary_uses_one_canonical_snapshot() {
         let storage = Arc::new(RunSummaryStorageSpy::new());
         let study = Study::builder()
-            .storage(storage.clone())
+            .storage(Arc::<RunSummaryStorageSpy>::clone(&storage))
             .create(
                 StudyConfig::new("run-summary-snapshot")
                     .with_directions([Direction::Minimize, Direction::Minimize])

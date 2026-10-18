@@ -97,13 +97,14 @@
 //! worst-prefix statistic is `min over n ≥ 32 of rate(0..n)`, which is what
 //! "widening [`SEEDS`] cannot flip this gate" has to mean.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants and cast tiny counts"
+    reason = "an integration test may unwrap and casts tiny counts"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "an integration test compares exact constants"
 )]
 
 use atune_bench::cmaes_bench::{

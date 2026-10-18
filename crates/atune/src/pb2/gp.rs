@@ -35,8 +35,8 @@
 // the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 use super::kernel::{MAX_EPSILON, TvKernel};
-use crate::gp::linalg::Cholesky;
-use crate::gp::{HALF_LN_2PI, euclidean_distance};
+use crate::gp::linalg::{Cholesky, count_as_f64, dot};
+use crate::gp::{HALF_LN_2PI, euclidean_distance, standardize_labeled};
 use atune_core::error::{Error, Result};
 
 /// The signal variance `σ_f²` after standardization (unit-variance targets).
@@ -54,12 +54,9 @@ const DEFAULT_LENGTHSCALE: f64 = 1.0;
 /// to [`DEFAULT_LENGTHSCALE`].
 const LENGTHSCALE_FLOOR: f64 = 1e-6;
 
-/// The smallest target standard deviation treated as non-degenerate.
-const STD_FLOOR: f64 = 1e-12;
-
 /// The `ε` grid the heuristic fit maximizes the log marginal likelihood over.
 ///
-/// Six equally-spaced points spanning `[0, `[`MAX_EPSILON`]`]` (PB2 caps `ε` at
+/// Six equally-spaced points spanning <code>[0, [MAX_EPSILON]]</code> (PB2 caps `ε` at
 /// `0.5`). A grid keeps the fit closed-form and deterministic — no optimizer, no
 /// seed — which is the property the whole determinism story rests on.
 const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
@@ -69,107 +66,13 @@ const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
 /// a signal-to-noise ratio of one.
 const NOISE_GRID: [f64; 6] = [NOISE_VARIANCE, 1e-3, 1e-2, 0.1, 0.3, 1.0];
 
-/// `n` as an `f64`, without a lossy `as` cast (`n` is bounded by the population).
-fn count_as_f64(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
-}
-
-/// The dot product of two equal-length vectors (walks the shorter one — the
-/// callers never pass a mismatch).
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
 /// Standardizes `targets` to zero mean and unit variance, returning
 /// `(mean, std, standardized)`; a flat spread falls back to `std = 1`, while
 /// overflowing finite inputs use a scaled frame or fail if the result is not
-/// representable.
-/// The same transform [`Gp`](crate::gp::Gp) uses, re-implemented so PB2 does not
-/// have to widen a private helper.
+/// representable. The same transform [`Gp`](crate::gp::Gp) uses, with
+/// `pb2 tv-gp` naming this caller in its errors.
 fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
-    let n = targets.len();
-    let mean = targets.iter().sum::<f64>() / count_as_f64(n);
-    let variance = targets
-        .iter()
-        .map(|t| {
-            let c = t - mean;
-            c * c
-        })
-        .sum::<f64>()
-        / count_as_f64(n);
-    let raw_std = variance.sqrt();
-    let std = if raw_std.is_finite() && raw_std > STD_FLOOR {
-        raw_std
-    } else {
-        1.0
-    };
-    let standardized: Vec<f64> = targets.iter().map(|t| (t - mean) / std).collect();
-    // Retain the original operations and rounding for ordinary target ranges.
-    // Switch to a max-absolute-value frame only when they overflow or poison data.
-    let standardized_finite = standardized.iter().all(|value| value.is_finite());
-    if mean.is_finite()
-        && variance.is_finite()
-        && std.is_finite()
-        && (std * std).is_finite()
-        && standardized_finite
-    {
-        return Ok((mean, std, standardized));
-    }
-
-    if targets.iter().any(|target| !target.is_finite()) {
-        return Err(Error::Sampler(
-            "pb2 tv-gp targets must be finite to standardize".into(),
-        ));
-    }
-    let scale = targets
-        .iter()
-        .map(|target| target.abs())
-        .fold(0.0_f64, f64::max);
-    if scale == 0.0 {
-        return Ok((0.0, 1.0, vec![0.0; n]));
-    }
-
-    let scaled_mean = targets.iter().map(|target| target / scale).sum::<f64>() / count_as_f64(n);
-    let scaled_variance = targets
-        .iter()
-        .map(|target| {
-            let centered = target / scale - scaled_mean;
-            centered * centered
-        })
-        .sum::<f64>()
-        / count_as_f64(n);
-    let scaled_std = scaled_variance.sqrt();
-    let mean = scaled_mean * scale;
-    if !mean.is_finite() || !scaled_std.is_finite() {
-        return Err(Error::Sampler(
-            "pb2 tv-gp target mean or spread cannot be represented".into(),
-        ));
-    }
-    if scaled_std == 0.0 || scaled_std * scale <= STD_FLOOR {
-        let standardized: Vec<f64> = targets.iter().map(|target| target - mean).collect();
-        if standardized.iter().all(|value| value.is_finite()) {
-            return Ok((mean, 1.0, standardized));
-        }
-        return Err(Error::Sampler(
-            "pb2 tv-gp standardized targets cannot be represented".into(),
-        ));
-    }
-    let std = scaled_std * scale;
-    if !std.is_finite() || !(std * std).is_finite() {
-        return Err(Error::Sampler(
-            "pb2 tv-gp target variance cannot be represented".into(),
-        ));
-    }
-    let standardized: Vec<f64> = targets
-        .iter()
-        .map(|target| (target / scale - scaled_mean) / scaled_std)
-        .collect();
-    if standardized.iter().any(|value| !value.is_finite()) {
-        return Err(Error::Sampler(
-            "pb2 tv-gp standardized targets cannot be represented".into(),
-        ));
-    }
-    Ok((mean, std, standardized))
+    standardize_labeled(targets, "pb2 tv-gp")
 }
 
 /// The median-heuristic lengthscale over the `θ` (spatial) inputs, with the
@@ -569,12 +472,11 @@ fn log_marginal_likelihood(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
+#[expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
+    reason = "tests pin full-precision reference constants"
 )]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::TvGp;
 
@@ -869,11 +771,26 @@ mod tests {
     /// Degenerate inputs are refused cleanly, never a panic.
     #[test]
     fn degenerate_inputs_are_refused() {
-        assert!(TvGp::fit(&[], &[], &[]).is_err());
-        assert!(
-            TvGp::with_hyperparameters(&[0.0], &[vec![0.5]], &[1.0, 2.0], 0.1, 0.4, 1.0, 1e-6)
-                .is_err(),
-            "length mismatch is refused"
+        TvGp::fit(&[], &[], &[]).unwrap_err();
+
+        TvGp::with_hyperparameters(&[0.0], &[vec![0.5]], &[1.0, 2.0], 0.1, 0.4, 1.0, 1e-6)
+            .expect_err("length mismatch is refused");
+    }
+
+    /// PB2 shares `Gp`'s standardization but keeps its own error prefix, and the
+    /// shared helper returns the same frame for either label.
+    #[test]
+    fn standardize_keeps_the_pb2_error_prefix() {
+        let error = super::standardize(&[1e308, -1e308, f64::NAN]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            atune_core::Error::Sampler("pb2 tv-gp targets must be finite to standardize".into())
+                .to_string()
+        );
+        let targets = [1.0, 2.0, 4.0];
+        assert_eq!(
+            super::standardize(&targets).unwrap(),
+            crate::gp::standardize_labeled(&targets, "gp").unwrap()
         );
     }
 }

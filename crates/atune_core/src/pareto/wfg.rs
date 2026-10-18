@@ -6,7 +6,9 @@
 //! `optuna/_hypervolume/wfg.py`.
 
 use core::cmp::Ordering;
+use std::collections::VecDeque;
 
+use super::arithmetic::Volume;
 use super::hypervolume::{MAX_EXACT_HYPERVOLUME_DIM, hv_1d, hv_2d, hv_3d, hypervolume, minimise};
 use crate::error::{Error, Result};
 use crate::study::Direction;
@@ -38,7 +40,9 @@ use crate::study::Direction;
 /// not a tool for scoring ten thousand points in ten objectives. That is why
 /// this is a separate entry point rather than a change to [`hypervolume`].
 ///
-/// A result that overflows `f64` is reported as `+∞`, as Optuna does.
+/// Near the exponent limits, volume arithmetic uses scaled exponents with
+/// `f64` precision. A final result that overflows `f64` is reported as `+∞`;
+/// intermediate overflow alone does not force an infinite result.
 ///
 /// # Errors
 ///
@@ -84,7 +88,12 @@ pub fn hypervolume_wfg(
         ));
     }
     let (reference, minimised) = minimise(points, reference, directions);
-    Ok(wfg(minimised, &reference))
+    let rows = minimised.iter().map(Vec::as_slice);
+    if super::arithmetic::needs_scaling(&rows, &reference) {
+        Ok(wfg_scaled(minimised, &reference).to_f64())
+    } else {
+        Ok(wfg(minimised, &reference))
+    }
 }
 
 /// The hypervolume of minimised `rows` that all strictly beat `reference`,
@@ -93,16 +102,23 @@ pub fn hypervolume_wfg(
 ///
 /// The shared kernel of [`hypervolume_wfg`] and the subset selection, which
 /// both work on rows already in minimisation form.
-pub(super) fn hv_minimised(rows: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_minimised<V: Volume>(rows: &[Vec<f64>], reference: &[f64]) -> V {
     if rows.is_empty() {
-        return 0.0;
+        return V::zero();
     }
     match reference.len() {
-        0 => 0.0,
-        1 => hv_1d(rows, reference),
-        2 => hv_2d(rows, reference),
-        3 => hv_3d(rows, reference),
-        _ => wfg(rows.to_vec(), reference),
+        0 => V::zero(),
+        1 => hv_1d::<V>(rows, reference),
+        2 => hv_2d::<V>(rows, reference),
+        3 => hv_3d::<V>(rows, reference),
+        _ => {
+            let volume = wfg_with::<V>(rows.to_vec(), reference);
+            if volume.is_finite() {
+                volume
+            } else {
+                V::infinity()
+            }
+        }
     }
 }
 
@@ -111,17 +127,25 @@ pub(super) fn hv_minimised(rows: &[Vec<f64>], reference: &[f64]) -> f64 {
 /// Mirrors Optuna's `compute_hypervolume(..., assume_pareto=False)`: unique,
 /// lexicographically sorted rows, reduced to their Pareto front, then the
 /// exclusive-contribution recursion.
-pub(super) fn wfg(mut rows: Vec<Vec<f64>>, reference: &[f64]) -> f64 {
+pub(super) fn wfg(rows: Vec<Vec<f64>>, reference: &[f64]) -> f64 {
+    let hv = wfg_with::<f64>(rows, reference);
+    if hv.is_finite() { hv } else { f64::INFINITY }
+}
+
+pub(super) fn wfg_scaled(rows: Vec<Vec<f64>>, reference: &[f64]) -> super::arithmetic::Scaled {
+    wfg_with::<super::arithmetic::Scaled>(rows, reference)
+}
+
+fn wfg_with<V: Volume>(mut rows: Vec<Vec<f64>>, reference: &[f64]) -> V {
     if rows.is_empty() {
-        return 0.0;
+        return V::zero();
     }
     rows.sort_by(|a, b| lex_cmp(a, b));
     // Finite rows, so `==` is exact equality (and `-0.0 == 0.0`, as in NumPy's
     // `unique`).
     rows.dedup();
     let front = quasi_lexsorted_front(rows);
-    let hv = compute_hv(&front, reference);
-    if hv.is_finite() { hv } else { f64::INFINITY }
+    compute_hv::<V>(&front, reference)
 }
 
 /// Lexicographic order on finite rows; `-0.0` and `0.0` compare equal.
@@ -136,10 +160,12 @@ pub(super) fn lex_cmp(a: &[f64], b: &[f64]) -> Ordering {
 }
 
 /// The box a single row dominates: `∏ (reference − row)`.
-pub(super) fn inclusive_hv(row: &[f64], reference: &[f64]) -> f64 {
+pub(super) fn inclusive_hv<V: Volume>(row: &[f64], reference: &[f64]) -> V {
     row.iter()
         .zip(reference)
-        .fold(1.0, |volume, (value, bound)| volume * (bound - value))
+        .fold(V::one(), |volume, (value, bound)| {
+            volume * V::span(*bound, *value)
+        })
 }
 
 /// Componentwise `max` of two rows: the corner of their boxes' intersection.
@@ -158,10 +184,9 @@ pub(super) fn limit(row: &[f64], by: &[f64]) -> Vec<f64> {
 /// dominated row may survive — which costs time, never correctness, since a
 /// dominated row adds no volume. Duplicates keep only their first occurrence.
 fn quasi_lexsorted_front(rows: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
-    let mut remaining = rows;
+    let mut remaining = VecDeque::from(rows);
     let mut front = Vec::new();
-    while !remaining.is_empty() {
-        let head = remaining.remove(0);
+    while let Some(head) = remaining.pop_front() {
         remaining.retain(|row| {
             row.iter()
                 .zip(&head)
@@ -175,30 +200,29 @@ fn quasi_lexsorted_front(rows: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
 
 /// The WFG recursion on rows sorted by the first objective (Optuna's
 /// `_compute_hv`; Eqs. 6–7 of While, Bradstreet, Barone 2012).
-fn compute_hv(sorted: &[Vec<f64>], reference: &[f64]) -> f64 {
+fn compute_hv<V: Volume>(sorted: &[Vec<f64>], reference: &[f64]) -> V {
     match sorted {
-        [] => 0.0,
-        [only] => inclusive_hv(only, reference),
+        [] => V::zero(),
+        [only] => inclusive_hv::<V>(only, reference),
         [first, second] => {
             // S(A ∪ B) = S(A) + S(B) − S(A ∩ B).
-            inclusive_hv(first, reference) + inclusive_hv(second, reference)
-                - inclusive_hv(&limit(first, second), reference)
+            inclusive_hv::<V>(first, reference) + inclusive_hv::<V>(second, reference)
+                - inclusive_hv::<V>(&limit(first, second), reference)
         }
         [earlier @ .., last] => {
-            let exclusive: f64 = earlier
+            let exclusive = earlier
                 .iter()
                 .enumerate()
-                .map(|(index, row)| {
+                .fold(V::zero(), |sum, (index, row)| {
                     let limited: Vec<Vec<f64>> = sorted
                         .get(index + 1..)
                         .unwrap_or_default()
                         .iter()
                         .map(|later| limit(later, row))
                         .collect();
-                    exclusive_hv(limited, inclusive_hv(row, reference), reference)
-                })
-                .sum();
-            inclusive_hv(last, reference) + exclusive
+                    sum + exclusive_hv::<V>(limited, inclusive_hv::<V>(row, reference), reference)
+                });
+            inclusive_hv::<V>(last, reference) + exclusive
         }
     }
 }
@@ -209,10 +233,10 @@ fn compute_hv(sorted: &[Vec<f64>], reference: &[f64]) -> f64 {
 /// Limiting preserves the order by objective 0, so the limited rows are
 /// quasi-lexsorted and [`quasi_lexsorted_front`] may prune them; for three or
 /// fewer rows the pruning costs more than it saves and is skipped.
-fn exclusive_hv(limited: Vec<Vec<f64>>, inclusive: f64, reference: &[f64]) -> f64 {
+fn exclusive_hv<V: Volume>(limited: Vec<Vec<f64>>, inclusive: V, reference: &[f64]) -> V {
     if limited.len() <= 3 {
-        return inclusive - compute_hv(&limited, reference);
+        return inclusive - compute_hv::<V>(&limited, reference);
     }
     let front = quasi_lexsorted_front(limited);
-    inclusive - compute_hv(&front, reference)
+    inclusive - compute_hv::<V>(&front, reference)
 }

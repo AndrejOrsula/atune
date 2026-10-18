@@ -75,7 +75,7 @@ pub(crate) fn norm_cdf(x: f64) -> f64 {
 /// `±∞` or NaN. Relative error is about `1.1e-9` across the open interval,
 /// which is more than enough to draw truncated-normal samples by inversion.
 #[must_use]
-#[allow(
+#[expect(
     clippy::unreadable_literal,
     clippy::excessive_precision,
     reason = "these are the published Acklam coefficients, verbatim; regrouping or truncating their digits would obscure that"
@@ -147,7 +147,7 @@ pub(crate) fn ln_norm_pdf(x: f64) -> f64 {
 /// relative accuracy is what A&S 7.1.26's absolute bound cannot give deep in a
 /// tail, and taking the logarithm of the product term by term never forms the
 /// underflowing `exp(−x²)`. Returns `−∞` at `x = +∞`.
-#[allow(
+#[expect(
     clippy::unreadable_literal,
     reason = "these are the published Numerical Recipes coefficients, verbatim"
 )]
@@ -255,11 +255,8 @@ pub(crate) fn log_sum_exp(terms: impl Iterator<Item = f64> + Clone) -> f64 {
 
 #[cfg(test)]
 #[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
     clippy::float_cmp,
-    reason = "tests may panic and compare exact limits such as 0 and -inf"
+    reason = "tests compare exact limits such as 0 and -inf"
 )]
 mod tests {
     use super::{erf, ln_norm_cdf, ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf, norm_ppf};

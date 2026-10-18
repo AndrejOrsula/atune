@@ -1,16 +1,16 @@
 use super::{
-    Error, PendingReplacement, Queued, REPLACEMENT_STATE, RETRY_STATE, ReplacementRecord,
-    ReplacementSpec, Result, RetryRecord, StartTrial, Study, TerminalOutcome, TrialCtx, TrialId,
-    TrialReservation, TrialState, TrialTemplate, is_scalar_mutation,
+    PendingReplacement, Queued, REPLACEMENT_STATE, RETRY_STATE, ReplacementRecord, ReplacementSpec,
+    Result, RetryRecord, StartTrial, Study, TerminalOutcome, TrialCtx, TrialId, TrialReservation,
+    TrialState, TrialTemplate,
 };
-use crate::study::runtime::ForkRequest;
 
 impl Study {
     /// What a trial records about being a retry, if it is one.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the blob cannot be decoded or the backend faults.
+    /// [`Error::Storage`](crate::error::Error::Storage) if the blob cannot be
+    /// decoded or the backend faults.
     pub fn retry_record(&self, trial: TrialId) -> Result<Option<RetryRecord>> {
         if let Some(record) =
             REPLACEMENT_STATE.read::<ReplacementRecord>(self.storage.as_ref(), self.id, trial)?
@@ -49,7 +49,8 @@ impl Study {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the internal queue lock is poisoned.
+    /// [`Error::Storage`](crate::error::Error::Storage) if the internal queue
+    /// lock is poisoned.
     pub fn enqueue(&self, template: TrialTemplate) -> Result<()> {
         self.lock_queue()?.push_back((template, 0, None));
         Ok(())
@@ -92,68 +93,6 @@ impl Study {
             queue.push_back(pending);
         }
         Ok(())
-    }
-
-    /// Builds a fork or restart child's replacement: the parent's parameters
-    /// with the mutation applied, and the parent recorded as lineage.
-    ///
-    /// The child's `fixed` parameters are the parent's params overridden by the
-    /// mutation, so the child reproduces the parent's configuration and only the
-    /// perturbed dimensions differ (PBT exploit-and-explore). For a fork or a
-    /// shrink-and-perturb restart the parent reference rides
-    /// [`TrialTemplate::parent`] into
-    /// [`FrozenTrial::parent`](crate::trial::FrozenTrial::parent) and the child
-    /// starts from the parent's checkpoint. A fresh restart inherits no
-    /// checkpoint, so its template has no parent; the donor rides
-    /// [`ReplacementSpec::restart`] into the child's `atune.lineage` record.
-    ///
-    /// # Scalar mutations only, unless the child starts fresh
-    ///
-    /// A child that resumes from the parent's checkpoint may only perturb
-    /// **scalar** (numeric) hyperparameters — a learning rate, a clip range. A
-    /// categorical or boolean mutation changes the *shape* of the model (its
-    /// architecture, which components exist), and the parent checkpoint would
-    /// not load into it; such a mutation is refused with
-    /// [`Error::InvalidSpace`] rather than producing a child that cannot start.
-    /// A fresh restart loads nothing, so any mutation is allowed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidSpace`] for a non-scalar mutation of a checkpointed
-    /// child; [`Error::Scheduler`] for an invalid restart mode; a storage error
-    /// reading the parent.
-    pub(super) fn build_fork_replacement(&self, fork: &ForkRequest) -> Result<ReplacementSpec> {
-        if let Some(mode) = fork.restart {
-            mode.validate()?;
-        }
-        let inherits_checkpoint = fork.restart.is_none_or(|mode| mode.inherits_checkpoint());
-        if inherits_checkpoint {
-            for (name, value) in &fork.mutation {
-                if !is_scalar_mutation(value) {
-                    return Err(Error::InvalidSpace(format!(
-                        "fork mutation for `{name}` is {value:?}, which is not a scalar: a fork may \
-                         only perturb continuous hyperparameters — a shape (categorical/boolean) \
-                         parameter is resume-blocked because the parent checkpoint would not load \
-                         (https://andrejorsula.github.io/atune/latest/howto/population-based-training/)"
-                    )));
-                }
-            }
-        }
-        let mut params = self.storage.get_trial(fork.parent)?.params;
-        for (name, value) in &fork.mutation {
-            params.insert(name.clone(), *value);
-        }
-        let template = if inherits_checkpoint {
-            TrialTemplate::fork(fork.parent, params)
-        } else {
-            TrialTemplate::fixed(params)
-        };
-        let replacement =
-            ReplacementSpec::new(template, 0, None).with_max_trials(self.budget.max_trials);
-        Ok(match fork.restart {
-            Some(mode) => replacement.with_restart(fork.parent, mode),
-            None => replacement,
-        })
     }
 
     /// Claims the next durable retry/fork reservation reconstructed from an

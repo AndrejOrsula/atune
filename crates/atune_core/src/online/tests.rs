@@ -5,11 +5,9 @@
 // the golden discipline — `docs/project/contributing.md#numerical-validation`;
 // the determinism contract — `docs/concepts/determinism.md`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
     clippy::float_cmp,
-    reason = "unit tests may panic and compare exact reproduced constants"
+    reason = "unit tests compare exact reproduced constants"
 )]
 
 use super::{Mabc, OnlineTuner, PbtLite};
@@ -387,7 +385,7 @@ fn restore_refuses_a_mismatched_shape() {
         .policy(Mabc::ucb(8))
         .build()
         .unwrap();
-    assert!(other.restore(&blob).is_err(), "name mismatch is refused");
+    other.restore(&blob).expect_err("name mismatch is refused");
 
     // Different policy.
     let mut pbt = OnlineTuner::builder()
@@ -395,10 +393,24 @@ fn restore_refuses_a_mismatched_shape() {
         .policy(PbtLite::new(4))
         .build()
         .unwrap();
-    assert!(pbt.restore(&blob).is_err(), "policy mismatch is refused");
+    pbt.restore(&blob).expect_err("policy mismatch is refused");
+
+    // Another producer or schema version is incompatible persisted state.
+    let foreign = crate::storage::StateBlob::new("tpe", blob.version, blob.data.clone());
+    let future =
+        crate::storage::StateBlob::new(blob.kind.clone(), blob.version + 1, blob.data.clone());
+    for wrong in [&foreign, &future] {
+        assert!(
+            matches!(
+                tuner.restore(wrong),
+                Err(crate::error::Error::Incompatible { ref param, .. }) if param == "online snapshot"
+            ),
+            "wrong kind or version is incompatible"
+        );
+    }
 
     // Same shape restores fine (idempotent), leaving the tuner usable.
-    assert!(tuner.restore(&blob).is_ok());
+    tuner.restore(&blob).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -407,45 +419,33 @@ fn restore_refuses_a_mismatched_shape() {
 
 #[test]
 fn builder_rejects_malformed_configurations() {
-    assert!(
-        OnlineTuner::builder().policy(Mabc::ucb(8)).build().is_err(),
-        "no clusters"
-    );
-    assert!(
-        OnlineTuner::builder().cluster("x", &[]).build().is_err(),
-        "empty value set"
-    );
-    assert!(
-        OnlineTuner::builder()
-            .cluster("x", &[1.0])
-            .cluster("x", &[2.0])
-            .build()
-            .is_err(),
-        "duplicate cluster name"
-    );
-    assert!(
-        OnlineTuner::builder()
-            .cluster("x", &[1.0, f64::NAN])
-            .build()
-            .is_err(),
-        "non-finite value"
-    );
-    assert!(
-        OnlineTuner::builder()
-            .cluster("x", &[1.0])
-            .policy(Mabc::ucb(0))
-            .build()
-            .is_err(),
-        "zero window"
-    );
-    assert!(
-        OnlineTuner::builder()
-            .cluster("x", &[1.0])
-            .policy(PbtLite::new(0))
-            .build()
-            .is_err(),
-        "zero period"
-    );
+    OnlineTuner::builder()
+        .policy(Mabc::ucb(8))
+        .build()
+        .expect_err("no clusters");
+    OnlineTuner::builder()
+        .cluster("x", &[])
+        .build()
+        .expect_err("empty value set");
+    OnlineTuner::builder()
+        .cluster("x", &[1.0])
+        .cluster("x", &[2.0])
+        .build()
+        .expect_err("duplicate cluster name");
+    OnlineTuner::builder()
+        .cluster("x", &[1.0, f64::NAN])
+        .build()
+        .expect_err("non-finite value");
+    OnlineTuner::builder()
+        .cluster("x", &[1.0])
+        .policy(Mabc::ucb(0))
+        .build()
+        .expect_err("zero window");
+    OnlineTuner::builder()
+        .cluster("x", &[1.0])
+        .policy(PbtLite::new(0))
+        .build()
+        .expect_err("zero period");
     // A valid minimal build works, and an unset policy defaults to Mabc.
     let tuner = OnlineTuner::builder()
         .cluster("x", &[1.0, 2.0])
@@ -644,20 +644,15 @@ fn pbt_lite_rejects_a_zero_start() {
         .cluster("ent", &[0.0, 0.01, 0.02])
         .policy(PbtLite::new(4))
         .build();
-    assert!(
-        frozen.is_err(),
-        "a PbtLite knob starting at 0.0 must be refused, not silently frozen"
-    );
+    frozen.expect_err("a PbtLite knob starting at 0.0 must be refused, not silently frozen");
 
     // A NON-zero start on a range that includes 0 is fine (it drifts within one
     // sign) — this is exactly what the ablation bench uses.
-    assert!(
-        OnlineTuner::builder()
-            .cluster("x", &[0.5, 0.0, 1.0])
-            .policy(PbtLite::new(4))
-            .build()
-            .is_ok()
-    );
+    OnlineTuner::builder()
+        .cluster("x", &[0.5, 0.0, 1.0])
+        .policy(PbtLite::new(4))
+        .build()
+        .unwrap();
 
     // A strictly-positive range builds and the knob actually explores.
     let mut ok = OnlineTuner::builder()

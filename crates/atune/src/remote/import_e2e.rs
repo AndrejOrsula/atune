@@ -1,10 +1,3 @@
-#![allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "loopback protocol tests assert their exact server and backend outcomes"
-)]
-
 use super::client::RemoteStorage;
 use super::server::{EmbeddedServer, ServeConfig};
 use super::wire::{
@@ -95,6 +88,11 @@ impl FrameProxy {
                     Err(error) => panic!("proxy accepts client before deadline: {error}"),
                 }
             };
+            // Windows and the BSDs (macOS) hand the accepted socket the listener's
+            // nonblocking mode; Linux does not (accept(2)).
+            client
+                .set_nonblocking(false)
+                .expect("accepted client socket uses blocking mode");
             let server = TcpStream::connect_timeout(&upstream, PROXY_IO_TIMEOUT)
                 .expect("proxy connects to real server before deadline");
             client
@@ -206,7 +204,8 @@ fn imported_trials(storage: &MemStorage, id: StudyId) -> Vec<FrozenTrial> {
 #[test]
 fn remote_batch_publishes_multiple_wire_chunks_once_in_source_order() {
     let backend = Arc::new(MemStorage::new());
-    let server = EmbeddedServer::spawn(backend.clone()).expect("loopback server starts");
+    let server =
+        EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
     let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
     let batch = multi_chunk_batch();
@@ -261,7 +260,8 @@ fn remote_late_backend_conflict_rolls_back_every_imported_study() {
     backend
         .set_study_user_attr(existing, "source", serde_json::json!("unchanged"))
         .expect("pre-existing metadata is set");
-    let server = EmbeddedServer::spawn(backend.clone()).expect("loopback server starts");
+    let server =
+        EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
     let batch = ImportBatch {
         studies: vec![study("must-roll-back")],
@@ -301,7 +301,8 @@ fn remote_late_backend_conflict_rolls_back_every_imported_study() {
 #[test]
 fn remote_batch_preflight_rejects_reserved_attrs_without_publication() {
     let backend = Arc::new(MemStorage::new());
-    let server = EmbeddedServer::spawn(backend.clone()).expect("loopback server starts");
+    let server =
+        EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
     let mut invalid = study("preflight-rejected");
     invalid
@@ -330,7 +331,7 @@ fn remote_batch_preflight_rejects_reserved_attrs_without_publication() {
 fn disconnect_after_staging_releases_session_without_backend_writes() {
     let backend = Arc::new(MemStorage::new());
     let config = ServeConfig::new().with_max_import_staging_entries(1);
-    let server = EmbeddedServer::spawn_with(backend.clone(), config)
+    let server = EmbeddedServer::spawn_with(Arc::<MemStorage>::clone(&backend), config)
         .expect("loopback server starts with one staging slot");
     let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
     let AtomicImportV1Response::Session(session) = remote
@@ -390,7 +391,7 @@ fn expired_remote_session_fails_at_dispatch_before_any_write() {
     let config = ServeConfig::new()
         .with_page_session_ttl(Duration::ZERO)
         .with_max_import_staging_entries(1);
-    let server = EmbeddedServer::spawn_with(backend.clone(), config)
+    let server = EmbeddedServer::spawn_with(Arc::<MemStorage>::clone(&backend), config)
         .expect("loopback server starts with immediate expiry");
     let remote = RemoteStorage::connect(server.addr()).expect("remote connects");
     let AtomicImportV1Response::Session(session) = remote
@@ -439,7 +440,8 @@ fn expired_remote_session_fails_at_dispatch_before_any_write() {
 #[test]
 fn wrong_connection_cannot_add_to_another_owners_import_session() {
     let backend = Arc::new(MemStorage::new());
-    let server = EmbeddedServer::spawn(backend.clone()).expect("loopback server starts");
+    let server =
+        EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let owner = RemoteStorage::connect(server.addr()).expect("owner connects");
     let other = RemoteStorage::connect(server.addr()).expect("other connection opens");
     let AtomicImportV1Response::Session(session) = owner
@@ -493,7 +495,8 @@ fn wrong_connection_cannot_add_to_another_owners_import_session() {
 #[test]
 fn dropped_commit_ack_is_ambiguous_and_client_does_not_resubmit() {
     let backend = Arc::new(MemStorage::new());
-    let server = EmbeddedServer::spawn(backend.clone()).expect("loopback server starts");
+    let server =
+        EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), true).expect("commit-ack proxy starts");
     let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
     let batch = multi_chunk_batch();

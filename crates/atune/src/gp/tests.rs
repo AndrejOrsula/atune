@@ -10,14 +10,11 @@
 //! `contains` for every kind).
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    clippy::cast_precision_loss,
-    reason = "tests may panic, compare exact constants, and cast small counts"
+    reason = "tests pin full-precision reference constants"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::acquisition::{Axes, optuna_candidates};
 use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS};
@@ -197,6 +194,21 @@ fn large_constant_targets_remain_finite_in_both_fit_paths() {
         );
         assert_eq!(mean, 1e308, "constant objective scale is preserved");
     }
+}
+
+/// Every public GP training constructor rejects rows with inconsistent
+/// dimensions instead of letting the kernel compare only their shared prefix.
+#[test]
+fn public_constructors_reject_ragged_training_inputs() {
+    let inputs = [vec![0.0], vec![0.5, 0.75]];
+    let targets = [0.0, 1.0];
+
+    Gp::fit(&inputs, &targets).expect_err("fit");
+    Gp::fit_mle(&inputs, &targets, 17).expect_err("fit_mle");
+
+    Gp::with_hyperparameters(&inputs, &targets, 0.5, 1.0, 1e-6).expect_err("with_hyperparameters");
+
+    Gp::fit_map(&inputs, &targets, &[], false).expect_err("fit_map control");
 }
 
 /// The internal model boundary must account for signal amplitude when it checks
@@ -792,8 +804,8 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
         fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             Ok(0)
         }
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-            dest.fill(0);
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            dst.fill(0);
             Ok(())
         }
     }

@@ -192,6 +192,8 @@ pub mod sampler;
 pub mod scheduler_bench;
 pub mod synthetic;
 
+mod kernel;
+
 pub use cmaes_bench::{
     CONDITION, Landscape, RunReport, Searcher, rayleigh, run as run_landscape, run_cmaes,
 };

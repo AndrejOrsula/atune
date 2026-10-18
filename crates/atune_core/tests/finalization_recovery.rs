@@ -1,11 +1,5 @@
 //! Process-level recovery checks for abandoned Journal finalization owners.
 #![cfg(feature = "system")]
-#![allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "the process-level recovery fixture uses assertions to expose protocol failures"
-)]
 
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, WorkerId};
@@ -14,17 +8,18 @@ use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::{JournalOptions, JournalStorage, OutboxPhase, Scope, StateBlob, Storage};
 use atune_core::study::{Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
-use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+mod support;
 
 const CALLBACK_MARKER: &str = "ATUNE_FINALIZATION_CALLBACK:";
 
-#[allow(
+#[expect(
     clippy::needless_pass_by_value,
     reason = "direct use as `map_err` callback keeps process errors concise"
 )]
@@ -32,44 +27,15 @@ fn io_error(error: std::io::Error) -> Error {
     Error::Storage(error.to_string())
 }
 
-struct JournalDir(std::path::PathBuf);
-
-impl JournalDir {
-    fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is after UNIX_EPOCH")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "atune-finalization-recovery-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).expect("create isolated journal directory");
-        Self(path)
-    }
-
-    fn journal(&self) -> String {
-        self.0.join("study.atj").to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for JournalDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct ChildGuard(Child);
 
 impl ChildGuard {
     fn stop(&mut self) -> Result<()> {
-        if self.0.try_wait().map_err(io_error)?.is_some() {
-            Ok(())
-        } else {
+        if self.0.try_wait().map_err(io_error)?.is_none() {
             self.0.kill().map_err(io_error)?;
             self.0.wait().map_err(io_error)?;
-            Ok(())
         }
+        Ok(())
     }
 }
 
@@ -266,8 +232,8 @@ fn require_backpressure(result: &Result<()>, context: &str) {
 }
 
 fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
-    let directory = JournalDir::new();
-    let path = directory.journal();
+    let directory = support::TempDir::new("finalization-recovery");
+    let path = directory.join("study.atj").to_string_lossy().into_owned();
     let storage = Arc::new(open_journal(&path, 0)?);
     let study = Study::builder()
         .storage(Arc::clone(&storage) as Arc<dyn Storage>)

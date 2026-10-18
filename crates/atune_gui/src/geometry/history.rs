@@ -130,8 +130,7 @@ pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
 #[cfg(test)]
 #[allow(
     clippy::float_cmp,
-    clippy::expect_used,
-    reason = "geometry maps exact hand-computed constants, and a test may panic"
+    reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
     use super::{history, history_geometry};

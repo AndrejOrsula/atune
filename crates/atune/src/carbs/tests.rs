@@ -3,14 +3,11 @@
 //! and a compact set of exact goldens (the full oracle lives in
 //! `atune_bench/tests/carbs_oracle.rs`).
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
+#![expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "a unit test may panic, unwrap and compare exact constants"
+    reason = "tests pin full-precision reference constants"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{Carbs, expected_improvement, log_cost};
 use crate::gp::{Gp, log_ei};
@@ -186,10 +183,10 @@ fn the_cost_convention_is_validated() {
 
     // A single-objective study is refused.
     let single = StudyView::new(STUDY, vec![Direction::Minimize], Some(space.clone()));
-    assert!(
-        carbs.infer_relative_space(&single).is_err(),
-        "a 1-objective study must be refused"
-    );
+
+    carbs
+        .infer_relative_space(&single)
+        .expect_err("a 1-objective study must be refused");
 
     // Three objectives are refused.
     let triple = StudyView::new(
@@ -201,10 +198,10 @@ fn the_cost_convention_is_validated() {
         ],
         Some(space.clone()),
     );
-    assert!(
-        carbs.infer_relative_space(&triple).is_err(),
-        "3 objectives refused"
-    );
+
+    carbs
+        .infer_relative_space(&triple)
+        .expect_err("3 objectives refused");
 
     // A cost objective declared Maximize is refused (cost is spent, not maximized).
     let cost_max = StudyView::new(
@@ -212,10 +209,10 @@ fn the_cost_convention_is_validated() {
         vec![Direction::Minimize, Direction::Maximize],
         Some(space.clone()),
     );
-    assert!(
-        carbs.infer_relative_space(&cost_max).is_err(),
-        "a Maximize cost objective must be refused"
-    );
+
+    carbs
+        .infer_relative_space(&cost_max)
+        .expect_err("a Maximize cost objective must be refused");
 
     // The canonical [Minimize perf, Minimize cost] is accepted, and returns the
     // declared space verbatim.
@@ -234,12 +231,12 @@ fn the_cost_convention_is_validated() {
     let perf_max = StudyView::new(
         STUDY,
         vec![Direction::Maximize, Direction::Minimize],
-        Some(space.clone()),
+        Some(space),
     );
-    assert!(
-        carbs.infer_relative_space(&perf_max).is_ok(),
-        "Maximize perf is fine"
-    );
+
+    carbs
+        .infer_relative_space(&perf_max)
+        .expect("Maximize perf is fine");
 }
 
 /// `with_cost_objective(0)` swaps the convention: cost is index 0, performance
@@ -256,7 +253,7 @@ fn the_cost_index_is_configurable() {
         vec![Direction::Minimize, Direction::Maximize],
         Some(space.clone()),
     );
-    assert!(carbs.infer_relative_space(&ok).is_ok());
+    carbs.infer_relative_space(&ok).unwrap();
 
     // If index 0 (the cost) is Maximize, it is refused.
     let bad = StudyView::new(
@@ -264,7 +261,7 @@ fn the_cost_index_is_configurable() {
         vec![Direction::Maximize, Direction::Minimize],
         Some(space),
     );
-    assert!(carbs.infer_relative_space(&bad).is_err());
+    carbs.infer_relative_space(&bad).unwrap_err();
 }
 
 // ============================================================ behaviour
@@ -479,12 +476,10 @@ fn a_purely_categorical_space_is_refused() {
         .unwrap();
     let directions = vec![Direction::Minimize, Direction::Minimize];
     let view = StudyView::new(STUDY, directions, Some(space.clone()));
-    assert!(
-        Carbs::new()
-            .sample_relative(&view, &meta(0), &space)
-            .is_err(),
-        "a categorical-only space must be refused"
-    );
+
+    Carbs::new()
+        .sample_relative(&view, &meta(0), &space)
+        .expect_err("a categorical-only space must be refused");
 }
 
 /// A define-by-run study (no declared space) yields an empty relative space and an

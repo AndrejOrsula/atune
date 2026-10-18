@@ -1,11 +1,12 @@
-// Without the `system` feature the journal backend does not exist and this
-// whole file compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
-#![cfg(feature = "system")]
 #![allow(
+    missing_docs,
+    reason = "without the `system` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
+#![cfg(feature = "system")]
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
     reason = "a failing assertion is the point of a test"
 )]
 //! The journal as a **byte format read back from disk**.
@@ -59,6 +60,7 @@
 
 #[path = "support/journal.rs"]
 mod journal_support;
+mod support;
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
@@ -80,8 +82,9 @@ use atune_core::trial::{TrialState, TrialTemplate};
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
+use support::TempDir;
 
 // =========================================================================
 // case counts
@@ -111,38 +114,6 @@ const FAULT_CASES: u32 = 32;
 
 /// Sampled faults per generated journal — see [`FAULT_CASES`].
 const FAULTS_PER_CASE: usize = 5;
-
-// =========================================================================
-// a self-cleaning temp directory
-// =========================================================================
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-property-journal-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 fn options(clock: &Arc<ManualClock>) -> JournalOptions {
     JournalOptions::new()
@@ -419,7 +390,7 @@ fn seed_with(storage: &dyn Storage, ctx: &mut Ctx, mut after_each: impl FnMut(&d
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one arm per generated operation; splitting the dispatch would hide \
               the language it implements"
@@ -1526,7 +1497,7 @@ fn life_blob(tag: &str, version: u8) -> StateBlob {
     StateBlob::new(tag, u32::from(version), serde_json::json!({ "v": version }))
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one arm per generated operation; splitting the dispatch would hide \
               the language it implements"

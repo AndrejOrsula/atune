@@ -173,12 +173,6 @@ fn render_source(out: &mut String, source: &Source) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::SpaceDsl;
     use crate::generated_doc::GeneratedDoc;

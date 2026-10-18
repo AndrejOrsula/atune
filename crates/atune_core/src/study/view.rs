@@ -182,19 +182,18 @@ impl StudyView {
         let mut best: Option<(&FrozenTrial, Point<'_>)> = None;
         for (trial, values, constraints) in self.comparable() {
             let candidate = Point::new(values, constraints);
-            let better = match best {
-                None => true,
-                // Strict: a tie answers `false`, so the incumbent (the lower
-                // trial number, since iteration is by number) keeps the slot.
-                Some((incumbent_trial, incumbent)) => quality_cmp(
+            // Strict: a tie answers `false`, so the incumbent (the lower trial
+            // number, since iteration is by number) keeps the slot.
+            let better = best.is_none_or(|(incumbent_trial, incumbent)| {
+                quality_cmp(
                     candidate,
                     trial.number.get(),
                     incumbent,
                     incumbent_trial.number.get(),
                     &self.directions,
                 )
-                .is_lt(),
-            };
+                .is_lt()
+            });
             if better {
                 best = Some((trial, candidate));
             }
@@ -362,7 +361,6 @@ impl StudyView {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::StudyView;
     use crate::error::Error;
@@ -694,7 +692,8 @@ mod tests {
         );
 
         let wide = empty_view(vec![Direction::Minimize; 4]);
-        assert!(wide.hypervolume(&[1.0; 4]).is_err());
+        wide.hypervolume(&[1.0; 4])
+            .expect_err("four-objective hypervolume is unsupported");
         assert_eq!(empty_view(vec![Direction::Minimize]).nadir_point(), None);
     }
 

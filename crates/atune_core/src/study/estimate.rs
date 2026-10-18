@@ -143,7 +143,6 @@ impl TrialEstimates {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{ESTIMATE_STATE, EstimateRecord, EstimateSource, Evaluation, TrialEstimates};
     use crate::seed_protocol::ReplicateResult;

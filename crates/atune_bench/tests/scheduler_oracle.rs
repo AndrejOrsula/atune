@@ -15,13 +15,9 @@
 //! below is `Maximize` unless noted; the Wilcoxon case minimizes, to exercise the
 //! opposite direction.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants, and count a handful of trials"
+    reason = "an integration test counts a handful of trials in `f64`"
 )]
 
 use atune_bench::scheduler_bench::run;
@@ -466,13 +462,8 @@ fn hyperband_prunes_deterministically_and_saves_budget() {
 /// direction.
 #[test]
 fn wilcoxon_prunes_a_consistently_worse_trial_but_not_an_equal_one() {
-    let per_step = |values: [f64; 8]| {
-        LearningCurve::table(
-            (0..8usize)
-                .map(|s| (s as u64, values[s]))
-                .collect::<Vec<_>>(),
-        )
-    };
+    let per_step =
+        |values: [f64; 8]| LearningCurve::table((0..8usize).map(|s| (s as u64, values[s])));
     let scenario = vec![
         // The incumbent: eight sub-evaluations at 0.0 (a perfect minimizer).
         LabeledCurve::new("incumbent", per_step([0.0; 8])),

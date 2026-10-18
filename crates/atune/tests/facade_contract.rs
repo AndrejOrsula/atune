@@ -13,19 +13,16 @@
 //! for byte. Regenerate the fixture after a deliberate, additive change with
 //! `ATUNE_BLESS_FACADE_CONTRACT=1 cargo test -p atune --test facade_contract`.
 
-#![allow(missing_docs)]
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "a contract test may unwrap, panic, and compare exact values"
+#![expect(clippy::unwrap_used, reason = "contract test helpers may unwrap")]
+#![cfg_attr(
+    feature = "system",
+    expect(
+        clippy::expect_used,
+        reason = "the `system`-only storage helpers call `expect` on fixture setup"
+    )
 )]
-#![allow(
-    clippy::doc_markdown,
-    reason = "test-only prose names facade types plainly"
-)]
-#![allow(
+#![allow(clippy::float_cmp, reason = "a contract test compares exact values")]
+#![expect(
     clippy::cast_precision_loss,
     reason = "the mock objective casts tiny counters (seed % 11, a step budget) to f64; the values are far below f64's 2^52 exact-integer range, so no precision is lost"
 )]
@@ -41,6 +38,8 @@ use atune::trial::TrialState;
 use atune::{Random, Sampler, Scheduler};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod support;
 
 // ---------------------------------------------------------------------------
 // Deterministic in-memory objective used by the facade contract cases.
@@ -238,7 +237,6 @@ fn the_multi_seed_protocol_fans_the_objective_and_reevaluates_on_test_seeds() {
     let calls = Arc::new(AtomicUsize::new(0));
     let objective = {
         let calls = Arc::clone(&calls);
-        let dist = dist.clone();
         move |ctx: &mut TrialCtx<'_>| -> atune::Result<Outcome> {
             calls.fetch_add(1, Ordering::SeqCst);
             let lr = ctx
@@ -476,33 +474,8 @@ fn tpe_dehb_and_random_each_drive_a_study_through_the_facade() {
 // process, and a fresh handle opened by spec string resumes it.
 // ---------------------------------------------------------------------------
 
-/// A self-cleaning temporary directory (the facade takes no `tempfile`
-/// dev-dependency).
 #[cfg(feature = "system")]
-struct TempDir {
-    path: std::path::PathBuf,
-}
-
-#[cfg(feature = "system")]
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-facade-contract-{tag}-{}-{serial}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path).expect("create a facade contract temp dir");
-        Self { path }
-    }
-}
-
-#[cfg(feature = "system")]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use support::TempDir;
 
 /// Runs four trials of a rung-reporting, checkpoint-recording objective on the
 /// backend `open` creates at `file`, drops every handle, reopens the same file
@@ -515,7 +488,7 @@ fn a_durable_study_resumes_from_a_reopened_backend(
     const RUNGS: [u64; 3] = [4, 8, 12];
     let spec = "loguniform(3e-4, 3e-3)";
     let temp = TempDir::new(file);
-    let path = temp.path.join(file);
+    let path = temp.path().join(file);
 
     let objective = {
         let dist = lr_dist(spec);
@@ -633,7 +606,7 @@ fn a_subprocess_objective_runs_through_the_facade() {
     assert_eq!(PRUNE_EXIT_CODE, 42);
 
     let temp = TempDir::new("subprocess");
-    let script = temp.path.join("trial.sh");
+    let script = temp.path().join("trial.sh");
     std::fs::write(
         &script,
         r#"[ "$ATUNE_PARAM_x" = "$1" ] || exit 3
@@ -646,16 +619,20 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
     .unwrap();
     let schema = dsl::parse_schema([("x", "uniform(0, 1)")]).unwrap();
 
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "`{x}` is a command-template placeholder, not a format argument"
+    )]
     let template = CommandTemplate::new("/bin/sh", [script.to_str().unwrap(), "{x}"]).unwrap();
     let executor = Subprocess::new(schema.clone(), template)
         .unwrap()
         .export_params(DEFAULT_PARAM_PREFIX)
         .env("CHILD_RUN_ROOT", "runs")
         .deadline_env("CHILD_DEADLINE_MS")
-        .working_dir(&temp.path)
+        .working_dir(temp.path())
         .timeout(Duration::from_secs(60));
 
-    let storage = JournalStorage::open(temp.path.join("subprocess.atj")).unwrap();
+    let storage = JournalStorage::open(temp.path().join("subprocess.atj")).unwrap();
     let study = Study::builder()
         .parallelism(1)
         .budget(Budget::trials(3))
@@ -686,7 +663,7 @@ printf '{"value": %s, "checkpoint": "%s/t%s-s%s", "step": 3}\n' \
             .unwrap();
         assert_eq!(trial.single_objective_value(), Some(x));
         let number = trial.number.get();
-        assert!(temp.path.join(format!("marker-{number}")).exists());
+        assert!(temp.path().join(format!("marker-{number}")).exists());
         let reference = study.latest_checkpoint(trial.id).unwrap().unwrap();
         let seed = reference
             .strip_prefix(&format!("runs/t{number}-s"))
@@ -1238,7 +1215,7 @@ impl Sampler for Forward {
 type GrowingSchema = atune::Result<(SpaceSchema, atune::space::SpacePolicy)>;
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one end-to-end walk through every v1 addition reads best in order"
 )]

@@ -247,7 +247,7 @@ pub const DEFAULT_BUDGET_TRIALS: u64 = 100;
 
 /// The `atune-solver` usage line, also printed for `--help`.
 ///
-/// Lists every label [`SamplerKind::parse`] accepts, `qmc` included: a flag the
+/// Lists every label [`SamplerKind`]'s `FromStr` accepts, `qmc` included: a flag the
 /// parser takes but the help hides is a flag nobody can discover.
 pub const USAGE: &str = "usage: atune-solver \
     [--sampler random|sobol|qmc|tpe|gp|cmaes|auto] [--budget <trials>] \
@@ -299,7 +299,7 @@ impl SolverArgs {
                     let value = args
                         .next()
                         .ok_or_else(|| "--sampler needs a value".to_owned())?;
-                    kind = SamplerKind::parse(&value).map_err(|bad| {
+                    kind = value.parse::<SamplerKind>().map_err(|bad| {
                         format!("unknown sampler `{bad}` (want random|sobol|qmc|tpe|gp|cmaes|auto)")
                     })?;
                 }
@@ -322,14 +322,16 @@ impl SolverArgs {
                     let value = args
                         .next()
                         .ok_or_else(|| "--opt-in needs a value".to_owned())?;
-                    opt_ins.push(OptIn::parse(&value)?);
+                    opt_ins.push(value.parse::<OptIn>()?);
                 }
                 "--opt-out" => {
                     let value = args
                         .next()
                         .ok_or_else(|| "--opt-out needs a value".to_owned())?;
                     opt_outs.push(
-                        OptIn::parse(&value).map_err(|e| e.replacen("opt-in", "opt-out", 1))?,
+                        value
+                            .parse::<OptIn>()
+                            .map_err(|e| e.replacen("opt-in", "opt-out", 1))?,
                     );
                 }
                 "--gp-cost-budget" => {
@@ -377,9 +379,9 @@ impl SolverArgs {
 /// internally tagged on `"type"` in `SCREAMING_SNAKE_CASE`, every message on one
 /// JSON line. The variants a solver *sends* and the ones it *receives* share one
 /// enum because that is how the wire format is defined.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
-#[allow(
+#[expect(
     missing_docs,
     reason = "a faithful mirror of an external wire format; the protocol is the specification"
 )]
@@ -417,8 +419,8 @@ pub enum SolverMessage {
 }
 
 /// The solver's specification (mirror of `kurobako_core::solver::SolverSpec`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub struct SolverSpec {
     pub name: String,
     #[serde(default)]
@@ -430,7 +432,7 @@ pub struct SolverSpec {
 /// A solver capability (mirror of `kurobako_core::solver::Capability`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub enum Capability {
     UniformContinuous,
     UniformDiscrete,
@@ -445,7 +447,7 @@ pub enum Capability {
 /// A kurobako error kind (mirror of `kurobako_core::ErrorKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub enum ErrorKind {
     InvalidInput,
     IoError,
@@ -460,8 +462,8 @@ pub enum ErrorKind {
 ///
 /// serde ignores the rest (`name`, `values_domain`, `attrs`, `reference_point`)
 /// by default, so this stays minimal without rejecting a full `ProblemSpec`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub struct ProblemSpec {
     pub params_domain: Domain,
     #[serde(default)]
@@ -470,13 +472,12 @@ pub struct ProblemSpec {
 
 /// A parameter domain: an ordered list of variables (mirror of
 /// `kurobako_core::domain::Domain`, a newtype over the vector).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Domain(pub Vec<Variable>);
 
 /// One domain variable (mirror of `kurobako_core::domain::Variable`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub struct Variable {
     pub name: String,
     pub range: Range,
@@ -490,7 +491,7 @@ pub struct Variable {
 /// `kurobako_core::domain::Distribution`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub enum KurobakoDistribution {
     Uniform,
     LogUniform,
@@ -505,9 +506,9 @@ fn uniform_distribution() -> KurobakoDistribution {
 ///
 /// Numeric ranges are half-open `[low, high)`. Continuous bounds are omitted
 /// from the JSON when non-finite, so they default to `±∞` here.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub enum Range {
     Continuous {
         #[serde(default = "neg_infinity", skip_serializing_if = "not_finite")]
@@ -535,7 +536,7 @@ fn infinity() -> f64 {
 }
 
 /// Whether a bound is non-finite (skipped on serialize, mirroring kurobako).
-#[allow(
+#[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if requires a &f64 predicate"
 )]
@@ -548,9 +549,9 @@ fn not_finite(x: &f64) -> bool {
 ///
 /// Either a bare maximum (`[1..=n]` collapses to the number `n`) or an explicit
 /// ascending list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub enum Steps {
     Max(u64),
     List(Vec<u64>),
@@ -574,8 +575,8 @@ impl Steps {
 }
 
 /// A trial to evaluate (mirror of `kurobako_core::trial::NextTrial`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub struct NextTrial {
     pub id: u64,
     pub params: NullableF64Vec,
@@ -584,8 +585,8 @@ pub struct NextTrial {
 }
 
 /// An evaluated trial (mirror of `kurobako_core::trial::EvaluatedTrial`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(missing_docs, reason = "wire mirror; see SolverMessage")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(missing_docs, reason = "wire mirror; see SolverMessage")]
 pub struct EvaluatedTrial {
     pub id: u64,
     #[serde(default)]
@@ -616,11 +617,8 @@ pub struct NullableF64Vec(pub Vec<f64>);
 
 impl Serialize for NullableF64Vec {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let nullable: Vec<Option<f64>> = self
-            .0
-            .iter()
-            .map(|v| if v.is_finite() { Some(*v) } else { None })
-            .collect();
+        let nullable: Vec<Option<f64>> =
+            self.0.iter().map(|v| v.is_finite().then_some(*v)).collect();
         nullable.serialize(serializer)
     }
 }
@@ -774,11 +772,18 @@ impl Adapter {
                 format!("no solver with id {solver_id}"),
             );
         };
+        // Exactly one id is consumed per ask; refuse before the session records
+        // a trial whose successor id cannot be represented.
+        let Some(following) = next_trial_id.checked_add(1) else {
+            return error(
+                ErrorKind::InvalidInput,
+                format!("trial id {next_trial_id} has no successor"),
+            );
+        };
         match session.ask(next_trial_id) {
             Ok(trial) => SolverMessage::AskReply {
                 trial,
-                // Exactly one id consumed per ask.
-                next_trial_id: next_trial_id + 1,
+                next_trial_id: following,
             },
             Err(err) => error(ErrorKind::Other, err),
         }
@@ -1009,7 +1014,7 @@ impl Session {
     }
 
     /// Encodes an assignment into a kurobako parameter vector, in domain order.
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "integer/categorical parameters are far below 2^53; kurobako's own domain uses the same f64 encoding"
     )]
@@ -1091,13 +1096,7 @@ fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), S
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{
         Adapter, Capability, DEFAULT_BUDGET_TRIALS, Domain, EvaluatedTrial, KurobakoDistribution,
@@ -1211,7 +1210,7 @@ mod tests {
     fn an_unbounded_continuous_range_is_rejected() {
         let json = r#"[{"name":"x","range":{"type":"CONTINUOUS"},"distribution":"UNIFORM"}]"#;
         let domain: Domain = serde_json::from_str(json).unwrap();
-        assert!(translate(&domain).is_err(), "±∞ bounds cannot be sampled");
+        translate(&domain).expect_err("±∞ bounds cannot be sampled");
     }
 
     // ----------------------------------------------------- domain translation
@@ -1415,6 +1414,35 @@ mod tests {
         assert!(matches!(reply, SolverMessage::ErrorReply { .. }));
     }
 
+    /// The last representable trial id has no successor, so its `ask` is a
+    /// clean `ErrorReply` instead of an overflow.
+    #[test]
+    fn the_last_trial_id_is_an_error_reply() {
+        let mut adapter = Adapter::new(SamplerKind::Random);
+        adapter.handle(SolverMessage::CreateSolverCast {
+            solver_id: 0,
+            random_seed: 0,
+            problem: ProblemSpec {
+                params_domain: Domain(vec![var(
+                    "x",
+                    continuous(0.0, 1.0),
+                    KurobakoDistribution::Uniform,
+                )]),
+                steps: Steps::Max(1),
+            },
+        });
+        let reply = adapter
+            .handle(SolverMessage::AskCall {
+                solver_id: 0,
+                next_trial_id: u64::MAX,
+            })
+            .unwrap();
+        assert!(
+            matches!(reply, SolverMessage::ErrorReply { .. }),
+            "expected ERROR_REPLY, got {reply:?}"
+        );
+    }
+
     /// `next_step` follows the problem's last step.
     #[test]
     fn next_step_is_the_last_evaluable_step() {
@@ -1483,7 +1511,7 @@ mod tests {
     #[test]
     fn each_opt_in_is_accepted_only_by_its_own_sampler() {
         for opt_in in OptIn::ALL {
-            assert_eq!(OptIn::parse(opt_in.label()).unwrap(), opt_in);
+            assert_eq!(opt_in.label().parse::<OptIn>().unwrap(), opt_in);
             for kind in SamplerKind::ALL_KINDS {
                 let before = args(&["--sampler", kind.label(), "--opt-in", opt_in.label()]);
                 let after = args(&["--opt-in", opt_in.label(), "--sampler", kind.label()]);
@@ -1640,7 +1668,7 @@ mod tests {
     /// Each parsed opt-in reaches the configuration of the sampler the session
     /// builds, and nothing else does.
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one end-to-end configuration test covers every CLI opt-in mapping"
     )]
@@ -1883,12 +1911,7 @@ mod tests {
                 &continuous3[..],
                 30,
             ),
-            (
-                "tpe",
-                &["--opt-out", "discrete-kernels"][..],
-                &mixed[..],
-                30,
-            ),
+            ("tpe", &["--opt-out", "discrete-kernels"][..], &*mixed, 30),
             (
                 "tpe",
                 &["--opt-out", "linear-split"][..],
@@ -1920,7 +1943,7 @@ mod tests {
                 4,
             ),
             ("gp", &["--opt-in", "ard"][..], &continuous3[..], 12),
-            ("gp", &["--opt-out", "optuna-search"][..], &mixed[..], 12),
+            ("gp", &["--opt-out", "optuna-search"][..], &*mixed, 12),
             ("cmaes", &["--opt-in", "active"][..], &continuous3[..], 40),
             (
                 "cmaes",
@@ -1928,7 +1951,7 @@ mod tests {
                 &continuous3[..],
                 40,
             ),
-            ("cmaes", &["--opt-in", "margin"][..], &mixed[..], 40),
+            ("cmaes", &["--opt-in", "margin"][..], &*mixed, 40),
         ] {
             let default = run(&["--sampler", kind], domain, trials);
             assert_eq!(

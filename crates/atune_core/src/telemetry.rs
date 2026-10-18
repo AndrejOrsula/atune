@@ -447,11 +447,6 @@ pub fn record(metric: Metric, outcome: Outcome, value: u64, operation: Operation
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "tests may panic and unwrap to assert an exact field set"
-)]
 mod tests {
     //! The metric contract is a *string* contract: names and the field set are
     //! what an exporter binds to, so they are pinned here and a change to one

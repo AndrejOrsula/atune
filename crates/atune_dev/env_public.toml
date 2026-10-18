@@ -88,6 +88,7 @@ internal = [
     "CHILD_SLEEP_MS",
     "CHILD_STDERR",
     "CHILD_STDOUT",
+    "CHILD_SURVIVED",
     "KEEP_ME",
     "PYTHON",
     "RUSTC",

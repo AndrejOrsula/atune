@@ -12,7 +12,7 @@
 // Design provenance:
 // the scheduler and execution models — `docs/extending/scheduler.md`, `docs/extending/objective-and-executor.md`.
 
-use super::rung::value_at_step;
+use super::rung::{occupies_population, value_at_step};
 use super::{
     Decision, PopulationDecision, PopulationReport, PopulationReportMode, RestartMode, Scheduler,
     SchedulerState, population_view,
@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::seed::{Stream, rng_from_seed, seed_for};
 use crate::space::{Assignment, Distribution, ParamValue};
 use crate::study::StudyView;
-use crate::trial::{FrozenTrial, TrialMeta, TrialState};
+use crate::trial::{FrozenTrial, TrialMeta};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeSet;
@@ -188,6 +188,11 @@ impl Perturb {
     }
 }
 
+/// `i64::MIN` as f64: exactly -2^63.
+const I64_MIN_F64: f64 = -9.223_372_036_854_776e18;
+/// The exclusive f64 upper bound of `i64`: exactly 2^63.
+const I64_MAX_EXCLUSIVE_F64: f64 = 9.223_372_036_854_776e18;
+
 /// Scales an integer hyperparameter by `factor`, rounding to the nearest integer.
 ///
 /// The conversion is checked before narrowing, so a runaway factor cannot be
@@ -199,8 +204,6 @@ impl Perturb {
     reason = "the hyperparameter integer is converted through f64 for factor arithmetic; range checks run before the final narrowing cast"
 )]
 fn scale_int(value: i64, factor: f64) -> Result<i64> {
-    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
     let scaled = value as f64 * factor;
     if !scaled.is_finite() {
         return Err(Error::InvalidSpace(format!(
@@ -839,21 +842,6 @@ impl Scheduler for Pbt {
     }
 }
 
-/// Whether a trial's life-cycle state lets it occupy the population at an
-/// interval.
-///
-/// Mirrors the rung-occupant rule
-/// ([`competitors_at_rung`](super::rung)): a `Failed` trial crashed (invisible to
-/// ranking) and a `Waiting` one has no reports; everything else that reported at
-/// the interval is a legitimate population member — including a still-running
-/// trial that has passed it (the asynchronous part) and a paused one.
-const fn occupies_population(state: TrialState) -> bool {
-    matches!(
-        state,
-        TrialState::Complete | TrialState::Pruned | TrialState::Running | TrialState::Paused
-    )
-}
-
 /// `floor(fraction · n)` for a quantile over a population of `n`.
 ///
 /// `fraction` is clamped to `[0, 1]`, so the product lies in `[0, n]`: it is
@@ -869,16 +857,16 @@ fn quantile_count(fraction: f64, n: usize) -> usize {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
+#[expect(
     clippy::float_cmp,
     clippy::cast_precision_loss,
-    reason = "tests may panic, compare exact constants, and cast small counts"
+    reason = "tests compare exact constants and cast small counts"
 )]
 mod tests {
-    use super::{DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, Pbt, Perturb, TieBreak};
+    use super::{
+        DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, I64_MAX_EXCLUSIVE_F64, I64_MIN_F64, Pbt, Perturb,
+        TieBreak,
+    };
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{
@@ -892,6 +880,16 @@ mod tests {
     use std::collections::BTreeSet;
 
     const STUDY: StudyId = StudyId::new(1);
+
+    /// The shortened `scale_int` bounds keep the exact bits of the former
+    /// literals `-9_223_372_036_854_775_808.0` and `9_223_372_036_854_775_808.0`.
+    #[test]
+    fn scale_int_bounds_keep_their_exact_bits() {
+        assert_eq!(I64_MIN_F64.to_bits(), 0xc3e0_0000_0000_0000);
+        assert_eq!(I64_MAX_EXCLUSIVE_F64.to_bits(), 0x43e0_0000_0000_0000);
+        assert_eq!(I64_MAX_EXCLUSIVE_F64, 2_f64.powi(63));
+        assert_eq!(I64_MIN_F64, i64::MIN as f64);
+    }
 
     /// A completed population member: `value` at the interval `step`, carrying a
     /// scalar `lr` (and its recorded distribution, so a perturbation can clamp).
@@ -1236,22 +1234,16 @@ mod tests {
             .expect("a seed with an upward first draw");
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
         let result = Perturb::factors(0.8, 2.0).mutate(&parent, &BTreeSet::new(), &mut rng);
-        assert!(
-            result.is_err(),
-            "overflow must not silently omit the scalar"
-        );
+        result.expect_err("overflow must not silently omit the scalar");
 
         let mut integer_parent = FrozenTrial::new(TrialId::new(2), TrialNumber::new(1), STUDY, 0);
         integer_parent
             .params
             .insert("steps", ParamValue::I64(i64::MAX));
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-        assert!(
-            Perturb::factors(0.8, 2.0)
-                .mutate(&integer_parent, &BTreeSet::new(), &mut rng)
-                .is_err(),
-            "integer overflow must not silently saturate the scalar"
-        );
+        Perturb::factors(0.8, 2.0)
+            .mutate(&integer_parent, &BTreeSet::new(), &mut rng)
+            .expect_err("integer overflow must not silently saturate the scalar");
     }
 
     /// A **scalar** shape parameter — the case the `Cat`/`Bool` skip rule cannot
@@ -1288,7 +1280,7 @@ mod tests {
 
         // Frozen: absent from the mutation entirely, so the fork child inherits
         // the parent's width verbatim and the checkpoint still loads.
-        let frozen: BTreeSet<String> = ["sac.hidden".to_owned()].into_iter().collect();
+        let frozen = BTreeSet::from(["sac.hidden".to_owned()]);
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
         let mutated = Perturb::default()
             .mutate(&parent, &frozen, &mut rng)
@@ -1344,7 +1336,7 @@ mod tests {
         };
         let expected = 0.5 * z_factor;
 
-        let frozen: BTreeSet<String> = ["a_lr".to_owned()].into_iter().collect();
+        let frozen = BTreeSet::from(["a_lr".to_owned()]);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mutation = Perturb::default()
             .mutate(&parent, &frozen, &mut rng)
@@ -1492,11 +1484,8 @@ mod tests {
 
     #[test]
     fn a_zero_interval_is_rejected() {
-        assert!(
-            Pbt::new(0).is_err(),
-            "an interval of 0 gates before any run"
-        );
-        assert!(Pbt::new(1).is_ok());
+        Pbt::new(0).expect_err("an interval of 0 gates before any run");
+        Pbt::new(1).expect("an interval of 1 is valid");
     }
 
     #[test]
@@ -1530,7 +1519,8 @@ mod tests {
                 .with_perturb(Perturb::factors(0.8, f64::NAN)),
             Pbt::new(5).unwrap().with_objective(1),
         ] {
-            assert!(pbt.on_report(&view, &reporter(0), 5, &[0.5]).is_err());
+            pbt.on_report(&view, &reporter(0), 5, &[0.5])
+                .expect_err("invalid report must be rejected");
         }
 
         // Finite out-of-range fractions retain the documented clamping behavior.
@@ -1694,7 +1684,7 @@ mod tests {
         let mut renumbered = reports.clone();
         renumbered[4].trial.number = TrialNumber::new(7);
         assert!(matches!(refuse(&renumbered, &study), Error::Conflict(_)));
-        let mut finished = study.clone();
+        let mut finished = study;
         let mut done = finished.all().next().unwrap().clone();
         done.state = TrialState::Complete;
         finished.upsert(done);

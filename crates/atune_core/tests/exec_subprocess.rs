@@ -1,13 +1,14 @@
-// Without the `system` feature the subprocess executor does not exist and this
-// whole file compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
-#![cfg(feature = "system")]
 #![allow(
+    missing_docs,
+    reason = "without the `system` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
+#![cfg(feature = "system")]
+#![expect(
     clippy::expect_used,
     clippy::unwrap_used,
     clippy::panic,
-    clippy::float_cmp,
-    reason = "an integration test may panic and compare exact values"
+    reason = "integration test helpers may unwrap and panic"
 )]
 //! End-to-end tests for the subprocess executor.
 //!
@@ -1612,11 +1613,12 @@ fn every_way_a_child_can_end_is_one_honest_subprocess_measurement() {
         );
         // The measurement is a duration and nothing else: no argument, no
         // environment value and no path may reach the metric stream.
-        assert!(
-            events[0].value.parse::<u64>().is_ok(),
-            "{label}: the value is a millisecond count, got {:?}",
-            events[0].value
-        );
+        events[0].value.parse::<u64>().unwrap_or_else(|err| {
+            panic!(
+                "{label}: the value is a millisecond count, got {:?}: {err}",
+                events[0].value
+            )
+        });
     }
 
     assert_eq!(clean[0].outcome, "ok");

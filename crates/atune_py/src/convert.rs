@@ -31,15 +31,6 @@ pub(crate) fn assignment_dict<'py>(
     Ok(dict)
 }
 
-/// The lowercase label of a study direction, as `create_study` and the reports
-/// spell it.
-pub(crate) const fn direction_label(direction: Direction) -> &'static str {
-    match direction {
-        Direction::Minimize => "minimize",
-        Direction::Maximize => "maximize",
-    }
-}
-
 /// Parses a single `"minimize"`/`"maximize"` string into a [`Direction`].
 ///
 /// # Errors
@@ -100,29 +91,17 @@ pub(crate) fn outcome_from_py(value: &Bound<'_, PyAny>) -> Result<Outcome, Strin
     ))
 }
 
-/// The lowercase label of a trial state, as `FrozenTrial.state` exposes it.
-pub(crate) const fn state_label(state: TrialState) -> &'static str {
-    match state {
-        TrialState::Waiting => "waiting",
-        TrialState::Running => "running",
-        TrialState::Paused => "paused",
-        TrialState::Complete => "complete",
-        TrialState::Pruned => "pruned",
-        TrialState::Failed => "failed",
-    }
-}
-
-/// Every state label [`state_label`] can produce, in life-cycle order.
+/// Every state label [`TrialState::as_str`] can produce, in life-cycle order.
 ///
-/// Kept beside it so that a state added to the core enum forces both the `match`
-/// above and the message [`state_from_str`] prints to be revisited together.
+/// Kept beside [`state_from_str`] so that a state added to the core enum forces
+/// its `match` and the message it prints to be revisited together.
 pub(crate) const STATE_LABELS: [&str; 6] = [
     "waiting", "running", "paused", "complete", "pruned", "failed",
 ];
 
 /// Parses one of [`STATE_LABELS`] back into a [`TrialState`].
 ///
-/// The inverse of [`state_label`], for `Study.get_trials(states=…)`. An unknown
+/// The inverse of [`TrialState::as_str`], for `Study.get_trials(states=…)`. An unknown
 /// label is an error naming every valid one rather than a filter that matches
 /// nothing: a silently empty result from a typo is the kind of quiet
 /// wrong-meaning forbids.

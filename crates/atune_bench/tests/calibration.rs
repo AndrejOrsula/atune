@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "an integration test may panic and compare exact values"
-)]
+#![expect(clippy::unwrap_used, reason = "integration test helpers may unwrap")]
 //! The calibration sweep that follows the open-range benchmark: now that
 //! automated growth exists, measure the **detection** constants against real
 //! trajectories — the pressure threshold's margins, not the growth mechanics
@@ -165,12 +160,12 @@ fn the_pressure_threshold_has_measured_margins() {
                 .iter()
                 .map(|&seed| run_trace(problem, kind, seed, *pressed))
                 .collect();
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "trial numbers are far within f64's exact-integer range"
             )]
             let full_budget = BUDGET as f64;
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "trial numbers are far within f64's exact-integer range"
             )]

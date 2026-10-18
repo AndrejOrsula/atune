@@ -519,7 +519,7 @@ impl Splitmix {
     }
 
     /// The next draw in `[0, 1)`.
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "the top 53 bits form an exact f64 mantissa"
     )]
@@ -529,7 +529,7 @@ impl Splitmix {
 }
 
 /// A bounded deterministic wobble in `[-1, 1)`, keyed by `(seed, segment)`.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
@@ -565,11 +565,6 @@ pub fn tuned_pbt() -> Result<Pbt> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "unit tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{ScheduleProblem, random_search_best, run_pbt, tuned_pbt};
 

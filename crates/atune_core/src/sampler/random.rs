@@ -172,7 +172,7 @@ fn unit_coordinate(dist: &Distribution, rng: &mut ChaCha8Rng) -> f64 {
 ///
 /// Mirrors the private helper of the transform layer, which is what
 /// [`Distribution::to_unit`] maps a categorical to.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "counts beyond 2^53 lose resolution by design; the result is still a valid coordinate"
 )]
@@ -320,12 +320,6 @@ impl super::Sampler for Random {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::Random;
     use crate::id::{StudyId, TrialId, TrialNumber};
@@ -704,6 +698,10 @@ mod tests {
         let sampler = Random::new();
         let view = view(Some(space.clone()));
         let collected: BTreeMap<u64, Assignment> = std::thread::scope(|scope| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "the collect starts every worker thread before the first join; iterating lazily would run them one at a time"
+            )]
             let handles: Vec<_> = (0..8_u64)
                 .map(|worker| {
                     let space = &space;
@@ -839,7 +837,7 @@ mod tests {
             .distributions
             .insert(String::new(), Distribution::boolean());
         invalid.upsert(record);
-        assert!(Random.infer_relative_space(&invalid).is_err());
+        Random.infer_relative_space(&invalid).unwrap_err();
         invalid.upsert(trial_with(1, TrialState::Complete, &[]));
         assert!(Random.infer_relative_space(&invalid).unwrap().is_empty());
     }
@@ -870,7 +868,7 @@ mod tests {
         study.upsert(trial_with(
             1,
             TrialState::Pruned,
-            &[("a", float.clone()), ("b", ints.clone())],
+            &[("a", float.clone()), ("b", ints)],
         ));
 
         let inferred = Random::new().infer_relative_space(&study).unwrap();

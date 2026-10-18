@@ -1,16 +1,14 @@
 //! Finite Journal input and publication admission regressions.
 
-#![allow(missing_docs)]
 #![cfg(feature = "system")]
-#![allow(
+#![expect(
     clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
     reason = "these tests use disposable files and assert exact error paths"
 )]
 
 #[path = "support/journal.rs"]
 mod journal_support;
+mod support;
 
 use atune_core::error::Error;
 use atune_core::storage::{JournalOptions, JournalStorage, Storage};
@@ -18,40 +16,8 @@ use atune_core::study::StudyConfig;
 use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "atune-journal-admission-{tag}-{}-{n}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self { path },
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("create temporary directory: {error}"),
-            }
-        }
-    }
-
-    fn journal(&self) -> PathBuf {
-        self.path.join("study.jsonl")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use std::path::Path;
+use support::TempDir;
 
 fn options() -> JournalOptions {
     JournalOptions::new()
@@ -73,19 +39,19 @@ fn file_len(path: &Path) -> u64 {
 #[test]
 fn exact_record_limit_reopens_and_one_byte_over_is_typed() {
     let dir = TempDir::new("record-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let storage = JournalStorage::with_options(&path, options()).expect("open journal");
     storage
         .create_study(StudyConfig::new("record-boundary"))
         .expect("create study");
     drop(storage);
 
-    let lines = String::from_utf8(journal_support::virtual_bytes(&path))
+    let max_line = String::from_utf8(journal_support::virtual_bytes(&path))
         .unwrap()
         .lines()
         .map(str::len)
-        .collect::<Vec<_>>();
-    let max_line = lines.into_iter().max().expect("header and record");
+        .max()
+        .expect("header and record");
     let exact = options().max_record_bytes(max_line + 1);
     JournalStorage::open_read_only_with(&path, exact).expect("exact line limit reopens");
 
@@ -97,7 +63,7 @@ fn exact_record_limit_reopens_and_one_byte_over_is_typed() {
 #[test]
 fn projected_record_and_image_limits_reject_before_publication() {
     let dir = TempDir::new("writer-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let small = options().max_record_bytes(512);
     let storage = JournalStorage::with_options(&path, small.clone()).expect("open journal");
     let study = storage
@@ -138,7 +104,7 @@ fn projected_record_and_image_limits_reject_before_publication() {
 #[test]
 fn many_small_records_hit_the_count_cap_without_torn_state() {
     let dir = TempDir::new("count-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let limited = options().max_records(2);
     let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
     let study = storage
@@ -158,7 +124,7 @@ fn many_small_records_hit_the_count_cap_without_torn_state() {
 #[test]
 fn snapshot_rejection_preserves_cache_and_same_options_reopen() {
     let dir = TempDir::new("snapshot-count-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let limited = options().snapshot_every(None).max_records(2);
     let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
     let study = storage
@@ -193,7 +159,7 @@ fn snapshot_rejection_preserves_cache_and_same_options_reopen() {
 #[test]
 fn nested_json_attribute_is_bounded_before_publication() {
     let dir = TempDir::new("nested-collection-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let limited = options().max_record_entries(64);
     let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
     let study = storage
@@ -224,7 +190,7 @@ fn nested_json_attribute_is_bounded_before_publication() {
 #[test]
 fn forged_nested_json_record_is_rejected_before_typed_decode() {
     let dir = TempDir::new("nested-read-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let larger = options().max_record_entries(256);
     let storage = JournalStorage::with_options(&path, larger).expect("open journal");
     let study = storage
@@ -250,7 +216,7 @@ fn forged_nested_json_record_is_rejected_before_typed_decode() {
 #[test]
 fn malformed_record_keeps_byte_offset_error_under_entry_cap() {
     let dir = TempDir::new("nested-malformed-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let limited = options().max_record_entries(64);
     let storage = JournalStorage::with_options(&path, limited.clone()).expect("open journal");
     storage
@@ -277,7 +243,7 @@ fn malformed_record_keeps_byte_offset_error_under_entry_cap() {
 #[test]
 fn hostile_length_prefix_is_bounded_before_json_decode() {
     let dir = TempDir::new("hostile-prefix");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let base = options().max_record_bytes(128);
     let storage = JournalStorage::with_options(&path, base.clone()).expect("open journal");
     drop(storage);
@@ -299,7 +265,7 @@ fn hostile_length_prefix_is_bounded_before_json_decode() {
 #[test]
 fn oversized_snapshot_is_typed_instead_of_cache_fallback() {
     let dir = TempDir::new("snapshot-boundary");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let storage = JournalStorage::with_options(&path, options()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("snapshot-boundary"))
@@ -326,7 +292,7 @@ fn oversized_snapshot_is_typed_instead_of_cache_fallback() {
 #[test]
 fn forged_snapshot_operation_count_is_typed() {
     let dir = TempDir::new("forged-count");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let storage = JournalStorage::with_options(&path, options()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("forged-count"))
@@ -351,7 +317,7 @@ fn forged_snapshot_operation_count_is_typed() {
 #[test]
 fn explicit_larger_finite_option_round_trips_valid_input() {
     let dir = TempDir::new("large-opt-in");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let small = options().max_record_bytes(512);
     let storage = JournalStorage::with_options(&path, small.clone()).expect("open journal");
     let study = storage
@@ -379,7 +345,7 @@ fn explicit_larger_finite_option_round_trips_valid_input() {
 #[test]
 fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
     let dir = TempDir::new("torn-prefix");
-    let path = dir.journal();
+    let path = dir.join("study.jsonl");
     let storage = JournalStorage::with_options(&path, options()).expect("open journal");
     let study = storage
         .create_study(StudyConfig::new("torn-prefix"))
@@ -393,5 +359,5 @@ fn truncated_record_below_cap_keeps_committed_prefix_recovery() {
         .expect("write torn suffix");
     drop(file);
     let reopened = JournalStorage::open_read_only_with(&path, options()).expect("replay prefix");
-    assert!(reopened.study_config(study).is_ok());
+    reopened.study_config(study).unwrap();
 }

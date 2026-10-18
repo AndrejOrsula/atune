@@ -54,7 +54,7 @@ pub(super) struct Decomposition {
     /// The axis scales `D` — the square roots of the eigenvalues, ascending.
     ///
     /// Every entry is strictly positive: the spectrum is floored at
-    /// `λ_max / `[`MAX_CONDITION`] before the square root is taken.
+    /// <code>λ_max / [MAX_CONDITION]</code> before the square root is taken.
     pub scales: Vec<f64>,
     /// The covariance rebuilt as `B D² Bᵀ`, present **only** when flooring
     /// actually changed the spectrum.
@@ -174,7 +174,7 @@ pub(super) fn all_finite(values: &[f64]) -> bool {
 ///   direction to sample along, and no flooring can invent one).
 ///
 /// Everything short of that is *repaired* rather than refused: eigenvalues
-/// below `λ_max / `[`MAX_CONDITION`] are raised to that floor and the caller is
+/// below <code>λ_max / [MAX_CONDITION]</code> are raised to that floor and the caller is
 /// handed a rebuilt `C` in [`Decomposition::repaired`]. `None` is the caller's
 /// cue to reset the covariance to the identity — never to panic and never to
 /// keep a `NaN`.

@@ -265,5 +265,5 @@ fn crowded_better(a: usize, b: usize, rank: &[usize], crowding: &[f64]) -> bool 
 /// generator, drawing exactly one `f64` per dimension.
 #[must_use]
 pub fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
-    (0..dim).map(|_| rng.random::<f64>()).collect()
+    crate::sampler::genetic::random_unit_vector(rng, dim)
 }

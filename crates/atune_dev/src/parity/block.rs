@@ -35,12 +35,7 @@ use crate::error::{Error, Result};
 /// The header every block opens with, version included.
 pub const HEADER: &str = "atune-parity/1";
 
-/// The header without its version.
-///
-/// The parser looks for *this*, so a block from an arm that has moved to
-/// `atune-parity/2` is found and reported as a **header mismatch** rather than as
-/// a missing block. A format change is then a visible version bump, which is the
-/// whole reason the version is in the text.
+/// The header family, used to find unsupported versions and report them clearly.
 const HEADER_PREFIX: &str = "atune-parity/";
 
 /// The prefix of the parameter lines, which are sorted and come last.
@@ -105,10 +100,10 @@ impl Block {
     ///
     /// [`Error::Arm`] naming `origin` when there is no block, when a line is not
     /// `key: value` with exactly one space after the colon, when a key repeats,
-    /// when a required key is absent, or when the `best.param.*` lines are not
-    /// last and ascending. Every one of those is a printer that does not meet the
-    /// format, and a lenient parser here would turn a broken printer into a green
-    /// gate.
+    /// when its header uses an unsupported version, when a required key is absent,
+    /// or when the `best.param.*` lines are not last and ascending. Every one of
+    /// those is a printer that does not meet the format, and a lenient parser here
+    /// would turn a broken printer into a green gate.
     pub fn parse(source: &str, origin: &str) -> Result<Self> {
         let lines: Vec<&str> = source.lines().collect();
         let start = lines
@@ -125,6 +120,16 @@ impl Block {
                     ),
                 )
             })?;
+
+        if lines[start] != HEADER {
+            return Err(Error::arm(
+                origin,
+                format!(
+                    "unsupported parity block header `{}`; expected `{HEADER}`",
+                    lines[start]
+                ),
+            ));
+        }
 
         let mut fields: Vec<(String, String)> = Vec::new();
         for (offset, line) in lines[start + 1..].iter().enumerate() {
@@ -465,12 +470,6 @@ fn tail(source: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{Block, Compare, Side, compare};
     use crate::error::Error;
@@ -634,17 +633,17 @@ mod tests {
     }
 
     #[test]
-    fn a_header_mismatch_is_reported_as_one() {
-        let left = side("the Rust arm", &printed("", "1.5", "0.25"));
-        let right = side(
-            "the Python arm",
-            &printed("", "1.5", "0.25").replace("atune-parity/1", "atune-parity/2"),
-        );
-        let error = compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
-        let Error::Parity(mismatch) = &error else {
-            panic!("expected a parity error, got {error:?}");
+    fn an_unsupported_header_is_rejected_before_comparison() {
+        let source = printed("", "1.5", "0.25").replace("atune-parity/1", "atune-parity/2");
+        let error = Block::parse(&source, "the Python arm").unwrap_err();
+        let Error::Arm { detail, .. } = &error else {
+            panic!("expected an arm error, got {error:?}");
         };
-        assert_eq!(mismatch.key, "header");
+        assert!(
+            detail.contains("unsupported parity block header"),
+            "{detail}"
+        );
+        assert!(detail.contains("atune-parity/2"), "{detail}");
     }
 
     #[test]

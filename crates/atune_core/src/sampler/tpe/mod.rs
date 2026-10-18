@@ -171,17 +171,18 @@
 
 mod joint;
 mod math;
+mod motpe;
+mod observe;
 mod parzen;
 
 use crate::error::{Error, Result};
-use crate::pareto::total_violation;
-use crate::pareto::{Point, hssp, non_domination_ranks};
 use crate::sampler::Random;
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
 use joint::{DimSpec, JointParzen};
+use motpe::split_multi_objective;
 use parzen::{Bandwidth, CategoricalParzen, NumericParzen};
 use rand_chacha::ChaCha8Rng;
 use std::borrow::Borrow;
@@ -659,238 +660,6 @@ impl Tpe {
         }
     }
 
-    /// Gathers modelling observations for `params` from the view.
-    ///
-    /// Completed and pruned trials contribute their objective; running and
-    /// paused trials contribute the **worst observed objective** (the constant
-    /// liar) when it is enabled. A trial that recorded none of `params`, or
-    /// whose objective is not finite, is skipped. With constraints on, each
-    /// observation carries its total violation and pending ones the worst
-    /// observed; otherwise every violation is zero.
-    fn gather(&self, study: &StudyView, direction: Direction, params: &[Param<'_>]) -> Vec<Obs> {
-        let mut observations = Vec::with_capacity(study.len());
-        let mut worst_loss = f64::NEG_INFINITY;
-        let mut worst_violation = 0.0_f64;
-
-        for trial in study.visible() {
-            let Some(value) = trial.single_objective_value() else {
-                continue;
-            };
-            if !value.is_finite() {
-                continue;
-            }
-            let loss = normalize_loss(value, direction);
-            worst_loss = worst_loss.max(loss);
-            let violation = if self.constraints {
-                total_violation(&trial.constraints)
-            } else {
-                0.0
-            };
-            worst_violation = worst_violation.max(violation);
-            observations.push(Obs {
-                number: trial.number.get(),
-                loss,
-                // The scalar loss is sufficient for a single-objective view.
-                losses: Vec::new(),
-                violation,
-                coords: coords_of(trial, params),
-                pending: false,
-                moved: moved(trial, params),
-            });
-        }
-
-        if self.constant_liar && worst_loss.is_finite() {
-            for trial in study.running() {
-                observations.push(Obs {
-                    number: trial.number.get(),
-                    loss: worst_loss,
-                    losses: Vec::new(),
-                    violation: worst_violation,
-                    coords: coords_of(trial, params),
-                    pending: true,
-                    moved: moved(trial, params),
-                });
-            }
-        }
-
-        observations
-    }
-
-    /// Gathers full objective vectors for opt-in MOTPE. Directions are
-    /// normalized here so Pareto ranking can use an all-minimize relation.
-    fn gather_multi(&self, study: &StudyView, params: &[Param<'_>]) -> Vec<Obs> {
-        let directions = study.directions();
-        let mut observations = Vec::new();
-        let mut worst_losses = vec![f64::NEG_INFINITY; directions.len()];
-        let mut worst_violation = 0.0_f64;
-
-        for trial in study.visible() {
-            let Some(values) = trial.values.as_deref() else {
-                continue;
-            };
-            if values.len() != directions.len() || values.iter().any(|value| !value.is_finite()) {
-                continue;
-            }
-            let losses: Vec<f64> = values
-                .iter()
-                .zip(directions)
-                .map(|(&value, &direction)| normalize_loss(value, direction))
-                .collect();
-            for (worst, &loss) in worst_losses.iter_mut().zip(&losses) {
-                *worst = worst.max(loss);
-            }
-            let violation = if self.constraints {
-                total_violation(&trial.constraints)
-            } else {
-                0.0
-            };
-            worst_violation = worst_violation.max(violation);
-            observations.push(Obs {
-                number: trial.number.get(),
-                loss: losses.first().copied().unwrap_or(0.0),
-                losses,
-                violation,
-                coords: coords_of(trial, params),
-                pending: false,
-                moved: moved(trial, params),
-            });
-        }
-
-        if self.constant_liar && worst_losses.iter().all(|loss| loss.is_finite()) {
-            for trial in study.running() {
-                observations.push(Obs {
-                    number: trial.number.get(),
-                    loss: worst_losses.first().copied().unwrap_or(0.0),
-                    losses: worst_losses.clone(),
-                    violation: worst_violation,
-                    coords: coords_of(trial, params),
-                    pending: true,
-                    moved: moved(trial, params),
-                });
-            }
-        }
-        observations
-    }
-
-    /// Collects the same scalar observations and liar maxima as gather.
-    fn gather_single(
-        &self,
-        study: &StudyView,
-        direction: Direction,
-        name: &str,
-        dist: &Distribution,
-    ) -> (Vec<ScalarObs>, usize) {
-        let mut observations = Vec::with_capacity(study.len());
-        let mut worst_loss = f64::NEG_INFINITY;
-        let mut worst_violation = 0.0_f64;
-        if matches!(dist, Distribution::Float { .. }) {
-            for (number, state, value, recorded_violation, x) in study.scalar_float_history(name) {
-                if !matches!(
-                    state,
-                    crate::trial::TrialState::Complete | crate::trial::TrialState::Pruned
-                ) {
-                    continue;
-                }
-                let Some(value) = value.filter(|v| v.is_finite()) else {
-                    continue;
-                };
-                let loss = normalize_loss(value, direction);
-                let violation = if self.constraints {
-                    recorded_violation
-                } else {
-                    0.0
-                };
-                worst_loss = worst_loss.max(loss);
-                worst_violation = worst_violation.max(violation);
-                if let Some(draw) = x.and_then(|x| value_to_draw(dist, &ParamValue::F64(x))) {
-                    observations.push((number, violation, loss, draw));
-                }
-            }
-        } else {
-            for trial in study.visible() {
-                let Some(value) = trial.single_objective_value().filter(|v| v.is_finite()) else {
-                    continue;
-                };
-                let loss = normalize_loss(value, direction);
-                let violation = if self.constraints {
-                    total_violation(&trial.constraints)
-                } else {
-                    0.0
-                };
-                // Include trials missing this parameter in the liar's maxima,
-                // exactly as gather does before group membership is filtered.
-                worst_loss = worst_loss.max(loss);
-                worst_violation = worst_violation.max(violation);
-                if let Some(draw) = trial.params.get(name).and_then(|v| value_to_draw(dist, v)) {
-                    observations.push((trial.number.get(), violation, loss, draw));
-                }
-            }
-        }
-        let completed = observations.len();
-        if self.constant_liar && worst_loss.is_finite() {
-            for trial in study.running() {
-                if let Some(draw) = trial.params.get(name).and_then(|v| value_to_draw(dist, v)) {
-                    observations.push((trial.number.get(), worst_violation, worst_loss, draw));
-                }
-            }
-        }
-        (observations, completed)
-    }
-
-    /// Single-parameter marginal path, with coordinates stored inline instead
-    /// of allocating a name map and objective vector for every observation.
-    fn sample_single(
-        &self,
-        study: &StudyView,
-        direction: Direction,
-        meta: &TrialMeta,
-        name: &str,
-        dist: &Distribution,
-    ) -> Result<ParamValue> {
-        let (observations, completed) = self.gather_single(study, direction, name, dist);
-        if completed < self.startup_trials {
-            return Self::uniform(meta, name, dist);
-        }
-
-        let n = observations.len();
-        let n_good = if self.linear_split {
-            linear_split_point(n)
-        } else {
-            split_point(n, self.gamma)
-        };
-        let (good, bad) = scalar_draws(observations, n_good);
-        let bandwidth = if self.optuna_bandwidth {
-            Bandwidth::Optuna
-        } else {
-            Bandwidth::Floor(sigma_floor(n))
-        };
-        let estimator = ParamEstimator::build_with(
-            dist,
-            &good,
-            &bad,
-            self.prior_weight,
-            bandwidth,
-            self.discrete_kernels,
-        );
-        let mut rng = candidate_rng(&[(name, dist)], meta);
-        let mut best = None;
-        for _ in 0..self.ei_candidates {
-            let draw = estimator.sample(&mut rng);
-            // Preserve the one-dimension accumulation, including signed zero.
-            let score = 0.0 + estimator.score_with(draw, self.log_scoring);
-            if best
-                .as_ref()
-                .is_none_or(|&(best_score, _)| score > best_score)
-            {
-                best = Some((score, draw));
-            }
-        }
-        match best {
-            Some((_, draw)) => draw_to_value(dist, draw),
-            None => Self::uniform(meta, name, dist),
-        }
-    }
-
     /// Models one group of parameters jointly and returns their values.
     ///
     /// Assumes every observation in `group_obs` carries all of `params` and
@@ -1124,59 +893,6 @@ impl Tpe {
     fn uniform(meta: &TrialMeta, name: &str, dist: &Distribution) -> Result<ParamValue> {
         Random::new().draw(meta.sampler_seed, name, dist)
     }
-}
-
-/// One scalar observation: trial number, violation, loss, and coordinate.
-type ScalarObs = (u64, f64, f64, Draw);
-
-/// Chronologically weighted coordinates of an estimator.
-type WeightedDraws = Vec<(Draw, f64)>;
-
-/// Selects the exact stable-rank good set, then restores chronological order.
-fn scalar_draws(observations: Vec<ScalarObs>, n_good: usize) -> (WeightedDraws, WeightedDraws) {
-    // Select only membership: the original index breaks equal-rank ties
-    // exactly like the stable objective sort. Estimators consume both
-    // sets in trial-number order. Equal-number rows (possible through serde)
-    // retain the preceding stable objective order as well.
-    let n = observations.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    if n_good < n {
-        order.select_nth_unstable_by(n_good, |&a, &b| {
-            observations[a]
-                .1
-                .total_cmp(&observations[b].1)
-                .then(observations[a].2.total_cmp(&observations[b].2))
-                .then(a.cmp(&b))
-        });
-    }
-    let mut selected = vec![false; n];
-    for &index in &order[..n_good] {
-        selected[index] = true;
-    }
-    let mut good = Vec::with_capacity(n_good);
-    let mut bad = Vec::with_capacity(n - n_good);
-    for (index, observation) in observations.into_iter().enumerate() {
-        if selected[index] {
-            good.push(observation);
-        } else {
-            bad.push(observation);
-        }
-    }
-    // Input is visible trials by number, followed by pending trials by
-    // number. Filtering before sorting retains these ordered runs.
-    let chronological = |a: &ScalarObs, b: &ScalarObs| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
-    };
-    good.sort_by(chronological);
-    bad.sort_by(chronological);
-    let draws = |set: &[(u64, f64, f64, Draw)]| {
-        set.iter()
-            .zip(recency_weights(set.len()))
-            .map(|(obs, weight)| (obs.3, weight))
-            .collect::<Vec<_>>()
-    };
-    (draws(&good), draws(&bad))
 }
 
 /// A parameter to model: its name and the distribution to model it in.
@@ -1565,157 +1281,6 @@ fn normalize_loss(value: f64, direction: Direction) -> f64 {
     }
 }
 
-/// Splits a multi-objective observation set by nondomination rank, with HSSP
-/// selecting the required observations from the boundary front.
-fn split_multi_objective<T: Borrow<Obs>>(
-    mut observations: Vec<T>,
-    n_good: usize,
-) -> Result<(Vec<T>, Vec<T>)> {
-    let completed_indices: Vec<usize> = observations
-        .iter()
-        .enumerate()
-        .filter(|(_, obs)| !Borrow::<Obs>::borrow(*obs).pending)
-        .map(|(index, _)| index)
-        .collect();
-    if n_good == 0 {
-        return Ok((Vec::new(), observations));
-    }
-    if n_good >= completed_indices.len() {
-        let (good, bad): (Vec<_>, Vec<_>) = observations
-            .drain(..)
-            .partition(|obs| !obs.borrow().pending);
-        return Ok((good, bad));
-    }
-
-    let feasible_indices: Vec<usize> = completed_indices
-        .iter()
-        .copied()
-        .filter(|&index| observations[index].borrow().violation == 0.0)
-        .collect();
-    let mut infeasible_indices: Vec<usize> = completed_indices
-        .iter()
-        .copied()
-        .filter(|&index| observations[index].borrow().violation > 0.0)
-        .collect();
-    infeasible_indices.sort_by(|&a, &b| {
-        observations[a]
-            .borrow()
-            .violation
-            .total_cmp(&observations[b].borrow().violation)
-            .then(
-                observations[a]
-                    .borrow()
-                    .number
-                    .cmp(&observations[b].borrow().number),
-            )
-    });
-    let n_feasible_good = n_good.min(feasible_indices.len());
-
-    let dims = observations
-        .first()
-        .map_or(0, |obs| obs.borrow().losses.len());
-    let directions = vec![Direction::Minimize; dims];
-    let points: Vec<Point<'_>> = feasible_indices
-        .iter()
-        .filter_map(|&index| observations.get(index))
-        .map(|obs| Point::unconstrained(&obs.borrow().losses))
-        .collect();
-    let ranks = non_domination_ranks(&points, &directions);
-
-    // Stable index order makes equal rank/front choices independent of how
-    // the backing storage delivered completion updates.
-    let mut indices: Vec<usize> = (0..feasible_indices.len()).collect();
-    indices.sort_by_key(|&local_index| {
-        let index = feasible_indices[local_index];
-        (
-            ranks.get(local_index).copied().unwrap_or(usize::MAX),
-            observations[index].borrow().number,
-        )
-    });
-    let mut selected = vec![false; observations.len()];
-    let mut count = 0;
-    let mut cursor = 0;
-    while cursor < indices.len() && count < n_feasible_good {
-        let rank = ranks[indices[cursor]];
-        let end = indices[cursor..]
-            .iter()
-            .position(|&index| ranks[index] != rank)
-            .map_or(indices.len(), |offset| cursor + offset);
-        let front = &indices[cursor..end];
-        let take = (n_feasible_good - count).min(front.len());
-        if take == front.len() {
-            for &local_index in front {
-                selected[feasible_indices[local_index]] = true;
-            }
-            count += take;
-        } else {
-            let rows = front_losses(&observations, &feasible_indices, front);
-            let reference = motpe_reference(&rows, dims);
-            for index in hssp(&rows, take, &reference, &directions)? {
-                if let Some(&local_index) = front.get(index) {
-                    selected[feasible_indices[local_index]] = true;
-                }
-            }
-            count = n_feasible_good;
-        }
-        cursor = end;
-    }
-
-    let infeasible_to_take = n_good.saturating_sub(n_feasible_good);
-    for index in infeasible_indices.into_iter().take(infeasible_to_take) {
-        selected[index] = true;
-    }
-
-    let mut good = Vec::with_capacity(n_good);
-    let mut bad = Vec::with_capacity(observations.len().saturating_sub(n_good));
-    for (index, observation) in observations.drain(..).enumerate() {
-        if selected.get(index).copied().unwrap_or(false) {
-            good.push(observation);
-        } else {
-            bad.push(observation);
-        }
-    }
-    Ok((good, bad))
-}
-
-/// Objective rows of a partial front in the same stable selection order.
-fn front_losses<T: Borrow<Obs>>(
-    observations: &[T],
-    feasible_indices: &[usize],
-    front: &[usize],
-) -> Vec<Vec<f64>> {
-    front
-        .iter()
-        .map(|&local_index| {
-            observations[feasible_indices[local_index]]
-                .borrow()
-                .losses
-                .clone()
-        })
-        .collect()
-}
-
-/// Optuna 5's reference point for a loss front: ten percent worse than its
-/// componentwise worst value, with the original `EPS` handling at zero.
-fn motpe_reference(rows: &[Vec<f64>], dims: usize) -> Vec<f64> {
-    let mut worst = vec![f64::NEG_INFINITY; dims];
-    for row in rows {
-        for (value, maximum) in row.iter().zip(&mut worst) {
-            *maximum = maximum.max(*value);
-        }
-    }
-    worst
-        .into_iter()
-        .map(|value| {
-            if value == 0.0 {
-                1e-12
-            } else {
-                (1.1 * value).max(0.9 * value)
-            }
-        })
-        .collect()
-}
-
 /// This trial's coordinate for each of `params` it recorded.
 fn coords_of(trial: &FrozenTrial, params: &[Param<'_>]) -> BTreeMap<String, Draw> {
     let mut coords = BTreeMap::new();
@@ -1850,7 +1415,7 @@ const fn draw_cat(draw: Draw) -> Option<u32> {
 /// failure [`ParamEstimator::score_with`] warns about, reached through a knob whose
 /// own documentation promises the value is "clamped into `(0, 1]`" — so make
 /// that promise true here, where the clamp actually happens.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -1889,7 +1454,7 @@ const fn linear_split_point(n: usize) -> usize {
 /// they are allowed to sharpen onto a converging cluster. This is an in-house
 /// choice — Optuna derives its base bandwidth differently — validated by the
 /// quality oracle rather than by matching a formula.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "trial counts are far below 2^53"
 )]
@@ -1910,7 +1475,7 @@ fn weighted_by_recency<T: Borrow<Obs>>(mut ordered: Vec<T>) -> (Vec<T>, Vec<f64>
 
 /// The recency weight ramp: the oldest trials rise linearly from `1/n` to `1`,
 /// the newest 25 stay at `1`. Matches Optuna's `default_weights`.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "trial counts are far below 2^53"
 )]

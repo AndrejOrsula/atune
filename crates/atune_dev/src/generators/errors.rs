@@ -291,12 +291,6 @@ fn documentation(attrs: &[Attribute]) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{ErrorCatalog, documentation};
     use crate::generated_doc::GeneratedDoc;

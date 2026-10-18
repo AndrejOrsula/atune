@@ -24,12 +24,14 @@
 //! chosen from a measured grid; the numbers quoted in the asserts are what that
 //! grid reported, and the thresholds sit well below them.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
+#![expect(
     clippy::print_stdout,
     clippy::cast_precision_loss,
-    reason = "an integration oracle may panic, compare exact reproduced values, cast tiny counts and print margins"
+    reason = "an integration oracle casts tiny counts and prints margins"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "an integration oracle compares exact reproduced values"
 )]
 
 use atune_bench::online_bench::{

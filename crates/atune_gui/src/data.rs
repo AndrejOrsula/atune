@@ -57,6 +57,15 @@ impl StudyData {
         names.into_iter().collect()
     }
 
+    /// The numbers of the trials that carry a replicate fan, in view order.
+    pub(crate) fn fanned_trials(&self) -> Vec<u64> {
+        self.view
+            .all()
+            .filter(|trial| !trial.replicates.is_empty())
+            .map(|trial| trial.number.get())
+            .collect()
+    }
+
     /// Loads a study from a storage spec through the facade's
     /// `open_storage_read_only` (journal, `SQLite`, or remote observer backend as
     /// supported by this build), attaching each trial's replicate fan and
@@ -139,12 +148,59 @@ impl StudyData {
 /// immutable bytes. Tests copy one journal into an owned temporary directory
 /// before opening it; the checked-in source is never a writable target.
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
-#[allow(
+#[expect(
     clippy::expect_used,
     reason = "canonical fixture helper failures should identify the missing test input"
 )]
 pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A directory for one test's files, removed on drop.
+    ///
+    /// The crate takes no `tempfile` dev-dependency, so its tests share this one
+    /// helper instead of each carrying a private copy.
+    #[derive(Debug)]
+    pub(crate) struct TempDir {
+        /// The directory.
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        /// Creates a fresh directory named `atune-gui-<tag>-<process id>-<serial>`
+        /// under the system temp directory, removed on drop.
+        ///
+        /// The directory is created exclusively: a path that already exists (a
+        /// leftover from an earlier run, say) is skipped rather than adopted.
+        #[allow(
+            clippy::panic,
+            reason = "test support fails loudly on an unusable temp dir"
+        )]
+        pub(crate) fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("atune-gui-{tag}-{}-{serial}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("create temporary directory {}: {error}", path.display()),
+                }
+            }
+        }
+
+        /// `name` inside the directory.
+        pub(crate) fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     const FIXTURE_DIR: &str = "../atune_core/tests/fixtures/canonical";
     const MANIFEST_BYTES: &[u8] = include_bytes!(concat!(
@@ -179,7 +235,8 @@ pub(crate) mod test_support {
     pub(crate) struct FixtureCopy {
         source: PathBuf,
         copied: PathBuf,
-        root: PathBuf,
+        /// Owns the copy's directory; dropping it removes the copy.
+        _dir: TempDir,
     }
 
     impl FixtureCopy {
@@ -201,12 +258,6 @@ pub(crate) mod test_support {
         }
     }
 
-    impl Drop for FixtureCopy {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
     /// Copies one exact embedded canonical journal to an owned temporary
     /// directory, after verifying the checked-in source bytes.
     pub(crate) fn copy_fixture(name: &str) -> FixtureCopy {
@@ -219,13 +270,8 @@ pub(crate) mod test_support {
             "checked-in canonical fixture differs from embedded bytes"
         );
 
-        let root = std::env::temp_dir().join(format!(
-            "atune-gui-canonical-{}-{}-{name}",
-            std::process::id(),
-            next_serial()
-        ));
-        std::fs::create_dir(&root).expect("create GUI canonical fixture directory");
-        let copied = root.join(name);
+        let dir = TempDir::new("canonical");
+        let copied = dir.join(name);
         let embedded = fixture_bytes(name).expect("fixture is embedded in the canonical manifest");
         std::fs::write(&copied, embedded).expect("copy embedded GUI fixture");
         assert_eq!(
@@ -236,7 +282,7 @@ pub(crate) mod test_support {
         FixtureCopy {
             source,
             copied,
-            root,
+            _dir: dir,
         }
     }
 
@@ -248,11 +294,6 @@ pub(crate) mod test_support {
             source, MANIFEST_BYTES,
             "checked-in canonical manifest differs from embedded bytes"
         );
-    }
-    fn next_serial() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        SERIAL.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -279,41 +320,20 @@ fn display_source(spec: &str) -> String {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "the fixture is a deterministic native integration probe"
-)]
 mod tests {
     use super::{StudyData, display_source};
     use atune::space::{Open, Scale, SpacePolicy};
     use atune::storage::JournalStorage;
     use atune::study::{Direction, Study, StudyConfig};
-    use std::path::PathBuf;
     use std::sync::Arc;
-
-    struct Cleanup(PathBuf);
-
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
 
     #[test]
     fn native_loader_keeps_constraints_on_the_canonical_view() {
-        let path = std::env::temp_dir().join(format!(
-            "atune-gui-constrained-{}-{}.atj",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        ));
-        let cleanup = Cleanup(path.clone());
+        let dir = super::test_support::TempDir::new("constrained");
+        let path = dir.join("study.atj");
         let storage = Arc::new(JournalStorage::open(&path).unwrap());
         let study = Study::builder()
-            .storage(storage.clone())
+            .storage(Arc::<JournalStorage>::clone(&storage))
             .create(
                 StudyConfig::new("gui-constrained")
                     .with_directions([Direction::Minimize])
@@ -363,7 +383,6 @@ mod tests {
                 .is_empty(),
             "the undeclared trial remains distinguishable"
         );
-        drop(cleanup);
     }
 
     #[test]
@@ -380,21 +399,14 @@ mod tests {
 
     #[test]
     fn native_loader_retains_policy_only_parameter_names() {
-        let path = std::env::temp_dir().join(format!(
-            "atune-gui-policy-only-{}-{}.atj",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        ));
-        let cleanup = Cleanup(path.clone());
+        let dir = super::test_support::TempDir::new("policy-only");
+        let path = dir.join("study.atj");
         let storage = Arc::new(JournalStorage::open(&path).unwrap());
         let policy = SpacePolicy::new()
             .insert("policy_only", Open::linear(0.0..=1.0))
             .unwrap();
         let study = Study::builder()
-            .storage(storage.clone())
+            .storage(Arc::<JournalStorage>::clone(&storage))
             .policy(policy)
             .create(StudyConfig::new("gui-policy-only"))
             .unwrap();
@@ -410,7 +422,6 @@ mod tests {
         );
         assert!(data.view.space().is_none(), "raw view schema is unchanged");
         assert!(data.policies.get("policy_only").is_some());
-        drop(cleanup);
     }
 
     #[test]
@@ -419,10 +430,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the canonical fixture assertion keeps one complete observer contract together"
-    )]
     fn native_loader_reads_the_canonical_single_snapshot_without_mutation() {
         use super::test_support::copy_fixture;
         use atune::diagnose::Diagnosis;

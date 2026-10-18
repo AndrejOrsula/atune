@@ -79,7 +79,7 @@ pub(crate) fn numeric_column<'py>(
     name: &str,
     kind: Option<ValueKind>,
 ) -> Bound<'py, PyAny> {
-    let column: Vec<f64> = if let Some(ValueKind::Bool) = kind {
+    let column: Vec<f64> = if kind == Some(ValueKind::Bool) {
         trials
             .iter()
             .map(|trial| match trial.params.get(name) {
@@ -153,25 +153,19 @@ fn json_from_py_at(value: &Bound<'_, PyAny>, path: &str, depth: usize) -> PyResu
         return Ok(Value::String(string.extract()?));
     }
     if let Ok(list) = value.cast::<PyList>() {
-        let mut values = Vec::with_capacity(list.len());
-        for (index, item) in list.iter().enumerate() {
-            values.push(json_from_py_at(
-                &item,
-                &format!("{path}[{index}]"),
-                depth + 1,
-            )?);
-        }
+        let values = list
+            .iter()
+            .enumerate()
+            .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
+            .collect::<PyResult<Vec<_>>>()?;
         return Ok(Value::Array(values));
     }
     if let Ok(tuple) = value.cast::<PyTuple>() {
-        let mut values = Vec::with_capacity(tuple.len());
-        for (index, item) in tuple.iter().enumerate() {
-            values.push(json_from_py_at(
-                &item,
-                &format!("{path}[{index}]"),
-                depth + 1,
-            )?);
-        }
+        let values = tuple
+            .iter()
+            .enumerate()
+            .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
+            .collect::<PyResult<Vec<_>>>()?;
         return Ok(Value::Array(values));
     }
     if let Ok(dict) = value.cast::<PyDict>() {

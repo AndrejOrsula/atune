@@ -113,7 +113,7 @@ fn unit_points(
 }
 
 /// `⌊len·γ⌋`, computed without a lossy integer cast reaching the result.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,

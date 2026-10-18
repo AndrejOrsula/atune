@@ -9,24 +9,20 @@
 // Design provenance:
 // the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::variation::{
     GeneKind, binary_tournament, crossover, mutate, polynomial_delta, random_unit_vector, sbx_child,
 };
 use super::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, Individual,
-    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2, Nsga2State, evaluated_the_bred_config,
-    gene_kinds,
+    MAX_POPULATION_SIZE, MIN_POPULATION_SIZE, Nsga2, Nsga2State,
 };
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::pareto::crowding_distance;
 use crate::sampler::Sampler;
+use crate::sampler::genetic::{evaluated_the_bred_config, gene_kinds};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::study::Direction::{Maximize, Minimize};
@@ -998,8 +994,8 @@ fn construction_validates_the_population_size() {
     assert_eq!(Nsga2::new().generation(), 0);
     assert_eq!(Nsga2::new().elite_values(), [] as [Vec<f64>; 0]);
 
-    assert!(Nsga2::with_population_size(MIN_POPULATION_SIZE).is_ok());
-    assert!(Nsga2::with_population_size(MAX_POPULATION_SIZE).is_ok());
+    Nsga2::with_population_size(MIN_POPULATION_SIZE).unwrap();
+    Nsga2::with_population_size(MAX_POPULATION_SIZE).unwrap();
     for bad in [0, 1, MAX_POPULATION_SIZE + 1] {
         assert!(
             matches!(
@@ -1077,7 +1073,7 @@ fn every_sampled_value_is_in_its_support() {
                 spec.distribution()
             );
         }
-        #[allow(clippy::cast_precision_loss, reason = "a small test trial number")]
+        #[expect(clippy::cast_precision_loss, reason = "a small test trial number")]
         let objectives = vec![number as f64, -(number as f64)];
         sampler
             .after_trial(&view, &completed(number, &assignment, objectives))
@@ -1391,7 +1387,14 @@ fn restore_validates_the_blob_shape() {
         Nsga2::with_population_size(4)
             .unwrap()
             .restore_state(&foreign),
-        Err(Error::Sampler(_))
+        Err(Error::Incompatible { ref param, .. }) if param == "sampler state"
+    ));
+    let future = StateBlob::new(good.kind.clone(), good.version + 1, good.data.clone());
+    assert!(matches!(
+        Nsga2::with_population_size(4)
+            .unwrap()
+            .restore_state(&future),
+        Err(Error::Incompatible { .. })
     ));
 
     // A different population size is a different search.

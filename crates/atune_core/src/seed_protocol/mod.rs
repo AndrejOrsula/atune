@@ -52,7 +52,7 @@
 //!
 //! | Pairing | Tune seed of replicate *j* | Test seed of replicate *j* |
 //! |---|---|---|
-//! | [`Paired`](Pairing::Paired) | `seed_for(study_seed, `[`PAIRED_TRIAL_SLOT`]`, Replicate(j))` | `seed_for(study_seed, PAIRED_TRIAL_SLOT, Replicate(`[`TEST_REPLICATE_OFFSET`]` + j))` |
+//! | [`Paired`](Pairing::Paired) | <code>seed_for(study_seed, [PAIRED_TRIAL_SLOT], Replicate(j))</code> | <code>seed_for(study_seed, PAIRED_TRIAL_SLOT, Replicate([TEST_REPLICATE_OFFSET] + j))</code> |
 //! | [`Independent`](Pairing::Independent) | `seed_for(study_seed, trial_number, Replicate(j))` | `seed_for(study_seed, trial_number, Replicate(TEST_REPLICATE_OFFSET + j))` |
 //!
 //! The paired row does **not** contain the trial number — that is the whole
@@ -80,7 +80,7 @@ pub const PAIRED_TRIAL_SLOT: u64 = 0;
 /// The offset added to a test replicate's index so the test seed stream is
 /// disjoint from the tune stream.
 ///
-/// Tune replicate *j* uses [`Stream::Replicate`]`(j)`; test replicate *j* uses
+/// Tune replicate *j* uses <code>[Stream::Replicate]\(j)</code>; test replicate *j* uses
 /// `Stream::Replicate(TEST_REPLICATE_OFFSET + j)`. As long as the tune fan
 /// width stays below `2^31` (it always does — it is a handful of seeds) the two
 /// streams can never overlap, so a configuration is never tested on a seed it
@@ -678,7 +678,7 @@ impl SeedProtocol {
 
     /// The **test** seed of replicate `replicate` in trial `trial_number`.
     ///
-    /// Uses the shifted replicate index [`TEST_REPLICATE_OFFSET`]` + replicate`,
+    /// Uses the shifted replicate index <code>[TEST_REPLICATE_OFFSET] + replicate</code>,
     /// so the test stream is disjoint from the tune stream (see the [module
     /// documentation](self)).
     #[must_use]
@@ -981,12 +981,7 @@ pub fn overfit_gap(direction: Direction, tune_value: f64, test_value: f64) -> f6
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{
         Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol, TEST_REPLICATE_OFFSET,
@@ -1204,7 +1199,7 @@ mod tests {
             Aggregate::Iqm,
             Aggregate::MeanMinusStd(1.0),
         ] {
-            assert!(aggregate.apply(&[]).is_err(), "{aggregate:?}");
+            aggregate.apply(&[]).expect_err(&format!("{aggregate:?}"));
         }
     }
 
@@ -1267,7 +1262,7 @@ mod tests {
     /// The test seeds are disjoint from the tune seeds (they use the shifted
     /// replicate stream), and paired test seeds are common across trials too.
     #[test]
-    fn test_seeds_are_disjoint_from_tune_seeds() {
+    fn seeds_are_disjoint_from_tune_seeds() {
         let study_seed = 7;
         let protocol = SeedProtocol::new()
             .with_tune_seeds(3)
@@ -1327,8 +1322,9 @@ mod tests {
             vec![2.0, 20.0]
         );
         // Ragged rows are a clean error.
-        assert!(aggregate_columns(&[vec![1.0], vec![1.0, 2.0]], Aggregate::Mean).is_err());
-        assert!(aggregate_columns(&[], Aggregate::Mean).is_err());
+        aggregate_columns(&[vec![1.0], vec![1.0, 2.0]], Aggregate::Mean)
+            .expect_err("ragged rows must be rejected");
+        aggregate_columns(&[], Aggregate::Mean).expect_err("empty columns must be rejected");
     }
 
     #[test]
@@ -1374,6 +1370,7 @@ mod tests {
             ReplicateResult::new(1, 2, vec![4.0]),
         ]);
         assert_eq!(fan.tune_aggregate(Aggregate::Mean).unwrap(), 3.0);
-        assert!(fan.test_aggregate(Aggregate::Mean).is_err(), "no test yet");
+        fan.test_aggregate(Aggregate::Mean)
+            .expect_err("no test yet");
     }
 }

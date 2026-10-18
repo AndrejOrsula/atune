@@ -1,13 +1,12 @@
 //! Hand-worked goldens and behaviour tests for the NSGA-III sampler.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "tests may panic, compare exact constants, count in f64 and round lattice coordinates"
+    reason = "tests count in `f64` and round lattice coordinates"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::niching::{
     associate, das_dennis, das_dennis_count, default_reference_points, niche_select, normalize,
@@ -353,7 +352,9 @@ fn construction_validates_its_settings() {
             Err(Error::InvalidSpace(_))
         ));
     }
-    assert!(Nsga3::new().with_dividing_parameter(0).is_err());
+    Nsga3::new()
+        .with_dividing_parameter(0)
+        .expect_err("zero divisions refused");
     assert_eq!(
         Nsga3::new()
             .with_dividing_parameter(12)
@@ -370,7 +371,9 @@ fn construction_validates_its_settings() {
         vec![vec![0.0, 0.0]],
         vec![vec![1.0]; MAX_REFERENCE_POINTS + 1],
     ] {
-        assert!(Nsga3::new().with_reference_points(bad).is_err());
+        Nsga3::new()
+            .with_reference_points(bad)
+            .expect_err("invalid reference points refused");
     }
     let tuned = Nsga3::new()
         .with_crossover_eta(-1.0)
@@ -629,7 +632,7 @@ fn restore_validates_the_blob() {
     let wrong_kind = StateBlob::new("nsga2", 1, serde_json::json!({}));
     assert!(matches!(
         sampler.restore_state(&wrong_kind),
-        Err(Error::Sampler(_))
+        Err(Error::Incompatible { ref param, .. }) if param == "sampler state"
     ));
 
     let other = Nsga3::with_population_size(6).unwrap();

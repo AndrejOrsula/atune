@@ -45,13 +45,11 @@ pub fn one_line(text: &str) -> String {
 #[must_use]
 pub fn sections(lines: &[String]) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
-    let mut fenced = false;
+    let mut fences = Fences::default();
     for line in lines {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        }
+        let in_fence = fences.line(line);
         match line.strip_prefix("# ") {
-            Some(title) if !fenced => sections.push((title.trim().to_owned(), String::new())),
+            Some(title) if !in_fence => sections.push((title.trim().to_owned(), String::new())),
             _ => {
                 if let Some((_, body)) = sections.last_mut() {
                     body.push_str(line);
@@ -63,19 +61,16 @@ pub fn sections(lines: &[String]) -> Vec<(String, String)> {
     sections
 }
 
-/// Adds one `#` to every heading in a section's body.
+/// Demotes every `##`-or-deeper heading in a section's body by two levels.
 ///
 /// A section published as `###` carries its own `##` subsections, which have to
 /// move down with it or the page's outline inverts. Fenced blocks are left alone.
 #[must_use]
 pub fn demote_headings(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
-    let mut fenced = false;
+    let mut fences = Fences::default();
     for line in body.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        }
-        if !fenced && line.starts_with("##") {
+        if !fences.line(line) && line.starts_with("##") {
             out.push_str("##");
         }
         out.push_str(line);
@@ -121,31 +116,129 @@ pub fn code_span(text: &str) -> String {
 /// path is dropped, leaving the shortcut for
 /// [`strip_intra_doc_links`] to turn into a code span.
 ///
-/// Lines inside a fenced code block are left alone: a fence can legitimately
-/// contain something shaped like a definition.
+/// Lines inside a fenced code block are left alone, both ways: a fence can
+/// legitimately contain something shaped like a definition, and a shortcut
+/// spelled inside one is code, not a link, so a definition outside the fence
+/// does not rewrite it.
 #[must_use]
 pub fn resolve_reference_links(text: &str) -> String {
     let mut definitions: Vec<(String, String)> = Vec::new();
-    let mut kept: Vec<&str> = Vec::new();
-    let mut fenced = false;
+    let mut kept: Vec<(bool, &str)> = Vec::new();
+    let mut fences = Fences::default();
 
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        }
+        let inside = fences.line(line);
         match definition(line) {
-            Some((label, target)) if !fenced => definitions.push((label, target)),
-            _ => kept.push(line),
+            Some((label, target)) if !inside => definitions.push((label, target)),
+            _ => kept.push((inside, line)),
         }
     }
 
-    let mut out = kept.join("\n");
-    for (label, target) in definitions {
-        if target.starts_with("http://") || target.starts_with("https://") {
-            out = out.replace(&format!("[{label}]"), &format!("[{label}]({target})"));
+    let urls: Vec<(String, String)> = definitions
+        .into_iter()
+        .filter(|(_, target)| target.starts_with("http://") || target.starts_with("https://"))
+        .map(|(label, target)| (format!("[{label}]"), format!("[{label}]({target})")))
+        .collect();
+    // Line by line is the same rewrite as over the joined text: a label comes
+    // from a single definition line, so no `[label]` spans a line break.
+    let lines: Vec<String> = kept
+        .into_iter()
+        .map(|(inside, line)| {
+            let mut line = line.to_owned();
+            if !inside {
+                for (shortcut, link) in &urls {
+                    line = line.replace(shortcut, link);
+                }
+            }
+            line
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// Tracks fenced code blocks line by line, so every rewrite in this module
+/// agrees on where a fence is.
+///
+/// A fence follows `CommonMark`: at most three spaces of indentation, then a run
+/// of at least three backticks or tildes (a backtick fence's info string has no
+/// backtick). It closes on a run of the same character at least as long, with
+/// nothing after it. A line indented four spaces is indented code, never a
+/// fence.
+#[derive(Default)]
+struct Fences {
+    /// The open fence's character and run length.
+    open: Option<(char, usize)>,
+}
+
+impl Fences {
+    /// Feeds the next line and reports whether it is fenced; the fence lines
+    /// themselves count as fenced.
+    fn line(&mut self, line: &str) -> bool {
+        let unindented = line.trim_start_matches(' ');
+        let marker = if line.len() - unindented.len() <= 3 {
+            fence_marker(unindented)
+        } else {
+            None
+        };
+        match (self.open, marker) {
+            (None, Some((character, run, _))) => {
+                self.open = Some((character, run));
+                true
+            }
+            (Some((open, length)), Some((character, run, true)))
+                if character == open && run >= length =>
+            {
+                self.open = None;
+                true
+            }
+            (Some(_), _) => true,
+            (None, None) => false,
         }
     }
-    out
+}
+
+/// The fence character, run length, and whether nothing follows the run, if
+/// `text` starts with a fence marker.
+fn fence_marker(text: &str) -> Option<(char, usize, bool)> {
+    let character = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = text.chars().take_while(|&c| c == character).count();
+    if run < 3 {
+        return None;
+    }
+    // Both fence characters are one byte, so `run` is also a byte offset.
+    let rest = &text[run..];
+    if character == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((character, run, rest.trim().is_empty()))
+}
+
+/// Splits `text` into its runs outside and inside fenced code blocks.
+///
+/// Each run is `(fenced, text)`, the fence lines themselves belong to the fenced
+/// run they delimit, and the runs concatenate back to `text` byte for byte. An
+/// unclosed fence runs to the end of the text.
+fn fence_runs(text: &str) -> Vec<(bool, &str)> {
+    let mut runs = Vec::new();
+    let mut fences = Fences::default();
+    let mut start = 0_usize;
+    let mut offset = 0_usize;
+    let mut current = false;
+    for line in text.split_inclusive('\n') {
+        let in_fence = fences.line(line);
+        if in_fence != current {
+            if start < offset {
+                runs.push((current, &text[start..offset]));
+            }
+            start = offset;
+            current = in_fence;
+        }
+        offset += line.len();
+    }
+    if start < text.len() {
+        runs.push((current, &text[start..]));
+    }
+    runs
 }
 
 /// Splits a `[label]: target` line into its two halves.
@@ -174,7 +267,8 @@ fn definition(line: &str) -> Option<(String, String)> {
 /// prose-labelled `[what it is](path)`, which the generators met in
 /// `atune_core::space::dsl`'s grammar documentation. An *ordinary* Markdown link,
 /// whose target is a page or an anchor rather than a Rust path, is left exactly
-/// as written.
+/// as written. A fenced code block is left byte for byte as written: what looks
+/// like a link inside one is code.
 ///
 /// # Errors
 ///
@@ -183,6 +277,23 @@ fn definition(line: &str) -> Option<(String, String)> {
 /// path-shaped target that survives the rewrite. Fail-closed: a link is either
 /// understood or the run stops.
 pub fn strip_intra_doc_links(generator: &'static str, text: &str) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    for (fenced, run) in fence_runs(text) {
+        if fenced {
+            out.push_str(run);
+        } else {
+            out.push_str(&strip_run(generator, run)?);
+        }
+    }
+    Ok(out)
+}
+
+/// [`strip_intra_doc_links`] over one run of prose outside any fence.
+///
+/// A fenced code block is code: a `[x](a::b)` inside one is Rust or TOML that
+/// happens to look like a link, and the surviving-link guard below would
+/// otherwise refuse a page for quoting it.
+fn strip_run(generator: &'static str, text: &str) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
 
@@ -517,12 +628,6 @@ fn is_item_path(target: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{
         SITE_PAGE_PREFIX, code_span, demote_headings, one_line, paragraphs,
@@ -677,6 +782,82 @@ mod tests {
     fn a_definition_shaped_line_inside_a_fence_is_left_alone() {
         let text = "```toml\n[deps]: not-a-definition\n```";
         assert_eq!(resolve_reference_links(text), text);
+    }
+
+    #[test]
+    fn a_fenced_shortcut_is_not_rewritten_by_a_definition_outside_the_fence() {
+        // Once, the definition line was read only outside the fence but the
+        // shortcut was replaced everywhere, so code quoting `[`Space`]` was
+        // published with a URL spliced into it.
+        let text = "see [`Space`]\n\n```rust\nlet x = [`Space`];\n```\n\n[`Space`]: \
+                    https://docs.rs/atune";
+        assert_eq!(
+            resolve_reference_links(text),
+            "see [`Space`](https://docs.rs/atune)\n\n```rust\nlet x = [`Space`];\n```\n"
+        );
+    }
+
+    #[test]
+    fn a_fenced_intra_doc_link_is_left_as_written() {
+        // Code inside a fence that is shaped like an intra-doc link is code: it is
+        // neither rewritten nor refused by the surviving-link guard.
+        let text = "see [`Space`](crate::Space)\n```text\n[`Space`](crate::Space) and [x](a::b)\n```\n\
+                    then [`Study`](crate::Study)";
+        assert_eq!(
+            strip_intra_doc_links("test", text).unwrap(),
+            "see `Space`\n```text\n[`Space`](crate::Space) and [x](a::b)\n```\nthen `Study`"
+        );
+    }
+
+    #[test]
+    fn fence_runs_concatenate_back_to_the_text() {
+        for text in [
+            "",
+            "plain",
+            "a\n```\ncode\n```\nb",
+            "```\nunclosed\n",
+            "  ```toml\nx\n  ```\n```\n```\n",
+        ] {
+            let runs = super::fence_runs(text);
+            assert_eq!(runs.iter().map(|(_, run)| *run).collect::<String>(), text);
+        }
+        assert_eq!(
+            super::fence_runs("a\n```\ncode\n```\nb"),
+            vec![(false, "a\n"), (true, "```\ncode\n```\n"), (false, "b")]
+        );
+    }
+
+    #[test]
+    fn fences_follow_commonmark_markers_and_indentation() {
+        // Indented four spaces: indented code, so the prose after it is still
+        // prose and its heading is still demoted.
+        assert_eq!(
+            super::fence_runs("    ```\nprose\n"),
+            vec![(false, "    ```\nprose\n")]
+        );
+        assert_eq!(
+            demote_headings("    ```\n## Heading"),
+            "    ```\n#### Heading"
+        );
+        // Tilde fences, and a longer fence that a shorter run does not close.
+        assert_eq!(
+            super::fence_runs("~~~\n## code\n~~~\nafter\n"),
+            vec![(true, "~~~\n## code\n~~~\n"), (false, "after\n")]
+        );
+        assert_eq!(
+            super::fence_runs("````md\n```\ninner\n```\n````\nafter"),
+            vec![(true, "````md\n```\ninner\n```\n````\n"), (false, "after")]
+        );
+        // A closing fence carries no info string, and backticks cannot close a
+        // tilde fence; an inline triple-backtick span opens nothing.
+        assert_eq!(
+            super::fence_runs("```\n```rust\n~~~\n```\nafter"),
+            vec![(true, "```\n```rust\n~~~\n```\n"), (false, "after")]
+        );
+        assert_eq!(
+            super::fence_runs("```a``` b\n"),
+            vec![(false, "```a``` b\n")]
+        );
     }
 
     #[test]

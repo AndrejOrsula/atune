@@ -135,7 +135,7 @@ impl LearningCurve {
     /// `seed` is consulted only by the noisy family; a smooth curve or a table
     /// ignores it, so its value depends on the step alone.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "benchmark steps are tiny, far inside f64's exact-integer range"
     )]
@@ -225,7 +225,7 @@ pub fn noise_seed(seed: u64, number: u64) -> u64 {
 }
 
 /// A bounded deterministic wobble in `[-1, 1)`, keyed by `(seed, step)`.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
@@ -249,11 +249,7 @@ const fn splitmix64(x: u64) -> u64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "unit tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 mod tests {
     use super::{LabeledCurve, LearningCurve, noise_seed, splitmix64, unit_noise};
 

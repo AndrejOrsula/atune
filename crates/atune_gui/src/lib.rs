@@ -257,7 +257,8 @@ mod tests {
 
     #[test]
     fn explicit_storage_failure_is_not_replaced_with_demo_data() {
-        assert!(studies_for_spec(Some("unsupported.storage-kind")).is_err());
+        studies_for_spec(Some("unsupported.storage-kind"))
+            .expect_err("unsupported storage spec must fail");
     }
 
     #[test]
@@ -271,7 +272,7 @@ mod tests {
                 .as_nanos()
         ));
         let spec = path.to_str().expect("utf-8 temp path");
-        assert!(studies_for_spec(Some(spec)).is_err());
+        studies_for_spec(Some(spec)).expect_err("missing journal must fail");
         assert!(
             !path.exists(),
             "GUI observer opening never creates a journal"
@@ -296,7 +297,7 @@ mod tests {
 /// When the page has no `#egui_canvas` canvas or the renderer cannot start;
 /// both are unrecoverable bring-up failures reported in the browser console.
 #[cfg(target_arch = "wasm32")]
-#[allow(
+#[expect(
     clippy::expect_used,
     reason = "browser bring-up: a missing canvas or a failed GL start is unrecoverable and must surface loudly in the console"
 )]

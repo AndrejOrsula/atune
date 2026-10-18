@@ -11,10 +11,11 @@ use atune::atune_core::scheduler::ScriptedSchedulerCapability;
 use atune::exec::{CommandTemplate, DEFAULT_PARAM_PREFIX, Subprocess};
 use atune::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune::space::{SpacePolicy, SpaceSchema};
-use atune::storage::Storage;
+use atune::storage::{JournalStorage, Storage};
 use atune::study::{
     Budget, FinalReport, RetryPolicy, Study, StudyConfig, StudyCreateOutcome, StudyLocator,
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{AggregateKind, PairingKind, RunArgs};
@@ -75,10 +76,9 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
                 "the stored study has no declared search space; it cannot be resumed with `atune run`",
             )
         })?;
-        if let Some((declared, policy)) = &supplied
+        if let Some((declared, _)) = &supplied
             && *declared != space
         {
-            let _ = policy;
             return Err(CliError::usage(format!(
                 "the supplied --param declarations conflict with the study's stored search space. \
                  Resume without --param to reuse the stored space; supplied {declared:?}, stored {space:?}"
@@ -108,7 +108,7 @@ pub(crate) fn run(args: &RunArgs) -> CliResult<()> {
     // No `.seed_protocol(..)` on the builder: the protocol now rides inside the
     // config on `create`, and on `load` comes from the stored config.
     let mut builder = Study::builder()
-        .storage(storage.clone())
+        .storage(Arc::<JournalStorage>::clone(&storage))
         .observer(growth_printer(
             &exec_schema,
             supplied.as_ref().map(|(_, policy)| policy),
@@ -478,7 +478,7 @@ fn validate_prune_code(code: Option<i32>) -> CliResult<Option<i32>> {
 fn growth_printer(
     exec_schema: &SpaceSchema,
     policy: Option<&SpacePolicy>,
-) -> std::sync::Arc<dyn atune::study::StudyObserver> {
+) -> Arc<dyn atune::study::StudyObserver> {
     let mut names: Vec<String> = exec_schema.names().map(str::to_owned).collect();
     if let Some(policy) = policy {
         for (name, _) in policy.iter() {
@@ -488,7 +488,7 @@ fn growth_printer(
         }
     }
     names.sort_unstable();
-    std::sync::Arc::new(move |event: &atune::study::StudyEvent| {
+    Arc::new(move |event: &atune::study::StudyEvent| {
         if let atune::study::StudyEvent::SpaceGrowthDecided {
             param,
             side,
@@ -537,7 +537,7 @@ fn reconcile_policy(
         (false, policy) => {
             let policy = policy.unwrap_or_default();
             study.register_policy(&policy)?;
-            let open_count = policy.iter().count();
+            let open_count = policy.len();
             if open_count > 0 {
                 println!(
                     "atune run: {open_count} open parameter(s) recorded — bounds may grow \

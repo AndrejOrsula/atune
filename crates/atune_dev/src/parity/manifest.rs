@@ -128,11 +128,10 @@ impl Manifest {
         let name = required_string(entry, "name", "a pair")?;
         let rust = required_string(entry, "rust", &name)?;
         let python = required_string(entry, "python", &name)?;
-        let mode = entry
-            .get("compare")
-            .map_or(Ok("parity-block".to_owned()), |item| {
-                string_value(item, "compare", &name)
-            })?;
+        let mode = entry.get("compare").map_or_else(
+            || Ok("parity-block".to_owned()),
+            |item| string_value(item, "compare", &name),
+        )?;
 
         let compare = match mode.as_str() {
             "parity-block" => Compare::ParityBlock,
@@ -152,6 +151,14 @@ impl Manifest {
                             ),
                         )
                     })?;
+                if !tolerance.is_finite() || tolerance < 0.0 {
+                    return Err(Error::manifest(
+                        MANIFEST,
+                        format!(
+                            "pair `{name}` has an invalid `params-only` tolerance; it must be finite and nonnegative"
+                        ),
+                    ));
+                }
                 if entry.get("reason").is_none() {
                     return Err(Error::manifest(
                         MANIFEST,
@@ -422,16 +429,45 @@ fn unclaimed(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{Manifest, PYTHON_DIR, RUST_DIR, rust_sources, sources, unclaimed};
     use crate::generated_doc::repo_root;
+    use crate::parity::block::Compare;
     use std::collections::BTreeSet;
+
+    fn pair_with_tolerance(tolerance: &str) -> crate::error::Result<super::Pair> {
+        let source = format!(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\
+             \ncompare = \"params-only\"\ntolerance = {tolerance}\nreason = \"test\"\n"
+        );
+        let document: toml_edit::DocumentMut = source.parse().unwrap();
+        let entry = document["pair"]
+            .as_array_of_tables()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        Manifest::pair(entry)
+    }
+
+    #[test]
+    fn params_only_accepts_finite_nonnegative_tolerances() {
+        for (source, expected) in [("0.0", 0.0), ("0.25", 0.25)] {
+            let pair = pair_with_tolerance(source).unwrap();
+            assert_eq!(
+                pair.compare,
+                Compare::ParamsOnly {
+                    tolerance: expected
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn params_only_refuses_negative_or_nonfinite_tolerances() {
+        for tolerance in ["-0.25", "inf", "-inf", "nan"] {
+            pair_with_tolerance(tolerance).expect_err(&format!("accepted tolerance {tolerance}"));
+        }
+    }
 
     #[test]
     fn the_listing_descends_and_claims_a_subdirectory_by_its_path() {
@@ -439,8 +475,8 @@ mod tests {
         // directory down was in no `pair`, in no `unpaired`, and invisible to the
         // rule that exists to make silent exclusion impossible — the one way to add
         // an unexamined example was to put it in a folder.
-        let root = std::env::temp_dir().join(format!("atune-parity-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = crate::test_support::TempDir::new("parity");
+        let root = dir.path();
         let examples = root.join(RUST_DIR);
         std::fs::create_dir_all(examples.join("nested")).unwrap();
         std::fs::create_dir_all(examples.join("__pycache__")).unwrap();
@@ -457,11 +493,9 @@ mod tests {
         );
 
         // Claimed by path, so a nested file that no entry names is still reported.
-        let claimed: BTreeSet<String> = ["top.rs".to_owned()].into_iter().collect();
-        let error = unclaimed(&root, RUST_DIR, "rs", &claimed, &[]).unwrap_err();
+        let claimed = BTreeSet::from(["top.rs".to_owned()]);
+        let error = unclaimed(root, RUST_DIR, "rs", &claimed, &[]).unwrap_err();
         assert!(error.to_string().contains("nested/deep.rs"), "{error}");
-
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

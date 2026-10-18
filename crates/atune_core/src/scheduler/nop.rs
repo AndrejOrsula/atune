@@ -75,7 +75,6 @@ impl Scheduler for NopScheduler {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::NopScheduler;
     use crate::id::{StudyId, TrialId, TrialNumber};

@@ -254,7 +254,7 @@ fn fan(loss: f64) -> Vec<ReplicateResult> {
 
 /// The remaining fraction of the learning gap at `step` of five (`1.0` at step
 /// one, `0.0` at step five).
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "steps 1..=5 are exactly representable in f64"
 )]
@@ -380,8 +380,9 @@ mod tests {
 
     #[test]
     fn the_demo_is_deterministic() {
-        assert!(
-            demo_studies() == demo_studies(),
+        assert_eq!(
+            demo_studies(),
+            demo_studies(),
             "constants only — byte-identical"
         );
     }

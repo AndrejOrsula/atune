@@ -27,7 +27,7 @@ pub(crate) fn max_trials_callback(
         .map(|states| {
             states
                 .iter()
-                .map(|state| state_from_str(state).map(crate::convert::state_label))
+                .map(|state| state_from_str(state).map(TrialState::as_str))
                 .collect::<PyResult<Vec<_>>>()
         })
         .transpose()?;

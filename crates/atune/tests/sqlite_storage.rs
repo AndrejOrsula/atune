@@ -14,14 +14,12 @@
 //! bit-exactness of the float column.
 
 #![cfg(feature = "sqlite")]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "tests may panic, compare exact constants, and index with small literals"
+    reason = "test helpers may unwrap and cast small counts"
 )]
 
 use atune::id::StudyId;
@@ -38,42 +36,17 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod support;
+use support::TempDir;
+
 // =========================================================================
-// a self-cleaning temp directory (the crate takes no `tempfile` dependency)
+// temporary directories
 // =========================================================================
 
-/// A unique temporary directory that removes itself on drop.
-#[derive(Debug)]
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-/// The prefix every directory this suite creates carries, and the only one the
-/// sweep below is allowed to touch.
+/// The prefix the conformance root below carries, and the only one the sweep
+/// is allowed to touch. Per-test directories come from [`TempDir`], whose
+/// `atune-sqlite_storage-` names it never matches.
 const TEMP_PREFIX: &str = "atune-sqlite-";
-
-fn temp_dir(tag: &str) -> TempDir {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "{TEMP_PREFIX}{tag}-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    TempDir { path }
-}
 
 /// The **one** directory a whole run of this binary builds conformance
 /// databases in.
@@ -142,8 +115,6 @@ mod conformance {
     //! the `SQLite` locking that makes contiguous numbering and the lost-race
     //! boolean true across processes. An in-memory database would quietly test
     //! a mutex instead.
-
-    #![allow(clippy::unwrap_used, reason = "the factory may panic in a test")]
 
     use super::conformance_root;
     use atune::storage::SqliteStorage;
@@ -328,7 +299,7 @@ fn sqlite_catalog_worker_child() {
 
 #[test]
 fn independent_processes_create_exactly_one_catalog_study() {
-    let dir = temp_dir("process-catalog");
+    let dir = TempDir::new("process-catalog");
     let path = dir.join("study.db");
     let start = dir.join("start");
     let executable = std::env::current_exe().unwrap();
@@ -452,7 +423,7 @@ fn sqlite_budget_worker_child() {
 
 #[test]
 fn independent_processes_cannot_overshoot_the_sqlite_trial_budget() {
-    let dir = temp_dir("process-budget");
+    let dir = TempDir::new("process-budget");
     let path = dir.join("study.db");
     let storage = SqliteStorage::open(&path).unwrap();
     let study = storage
@@ -503,7 +474,7 @@ fn separate_handles_on_one_file_number_trials_contiguously() {
     const HANDLES: usize = 6;
     const PER_HANDLE: u64 = 12;
 
-    let dir = temp_dir("contention");
+    let dir = TempDir::new("contention");
     let path = dir.join("study.db");
     let study = {
         let creator = SqliteStorage::open(&path).unwrap();
@@ -602,7 +573,7 @@ fn many_handles_may_open_one_fresh_file_at_once() {
     const HANDLES: usize = 8;
     const ROUNDS: usize = 25;
 
-    let dir = temp_dir("first-open");
+    let dir = TempDir::new("first-open");
     let mut failures: Vec<String> = Vec::new();
     let mut opens = 0_usize;
 
@@ -651,7 +622,7 @@ fn exactly_one_handle_wins_a_transition() {
     const HANDLES: usize = 6;
     const ROUNDS: usize = 8;
 
-    let dir = temp_dir("one-winner");
+    let dir = TempDir::new("one-winner");
     let path = dir.join("study.db");
     let owner = SqliteStorage::open(&path).unwrap();
     let study = owner.create_study(StudyConfig::new("racy")).unwrap();
@@ -696,7 +667,7 @@ fn exactly_one_handle_wins_a_transition() {
 
 #[test]
 fn a_dropped_database_reopens_to_the_same_state() {
-    let dir = temp_dir("reopen");
+    let dir = TempDir::new("reopen");
     let path = dir.join("study.db");
 
     let (study, trial) = {
@@ -837,7 +808,7 @@ fn a_lost_race_does_not_move_the_cursor() {
 /// as its owner.
 #[test]
 fn failing_a_trial_over_does_not_steal_its_ownership() {
-    let dir = temp_dir("ownership");
+    let dir = TempDir::new("ownership");
     let path = dir.join("study.db");
 
     let owner = SqliteStorage::with_options(
@@ -887,7 +858,7 @@ fn failing_a_trial_over_does_not_steal_its_ownership() {
 /// exactly here, found only by a second handle reading the file back.
 #[test]
 fn floats_round_trip_bit_for_bit_through_the_file() {
-    let dir = temp_dir("floats");
+    let dir = TempDir::new("floats");
     let path = dir.join("study.db");
 
     // Awkward on purpose: NaN and -0.0 are the two a REAL column cannot hold,
@@ -975,7 +946,7 @@ fn floats_round_trip_bit_for_bit_through_the_file() {
 
 #[test]
 fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
-    let dir = temp_dir("version");
+    let dir = TempDir::new("version");
     let path = dir.join("study.db");
     assert_eq!(SqliteStorage::schema_version(&path).unwrap(), None);
 
@@ -1010,7 +981,7 @@ fn a_newer_schema_version_is_a_clean_error_not_a_misparse() {
 
 #[test]
 fn a_v3_database_migrates_to_the_outbox_schema_without_losing_records() {
-    let dir = temp_dir("v3-migration");
+    let dir = TempDir::new("v3-migration");
     let path = dir.join("study.db");
     let (study, trial) = {
         let storage = SqliteStorage::open(&path).unwrap();
@@ -1071,7 +1042,7 @@ fn bump_user_version(path: &Path, version: u32) {
 /// quietly drifting back to it.
 #[test]
 fn a_study_is_queryable_as_ordinary_sql() {
-    let dir = temp_dir("queries");
+    let dir = TempDir::new("queries");
     let path = dir.join("study.db");
     let storage = SqliteStorage::open(&path).unwrap();
     let study = storage
@@ -1246,7 +1217,7 @@ fn build_documented_study(path: &Path) -> Vec<i64> {
 
 #[test]
 fn every_documented_example_query_is_correct() {
-    let dir = temp_dir("doc-queries");
+    let dir = TempDir::new("doc-queries");
     let path = dir.join("study.db");
     let ids = build_documented_study(&path);
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -1362,7 +1333,7 @@ fn set_mode(path: &Path, mode: u32) -> u32 {
 #[cfg(unix)]
 #[test]
 fn a_read_only_study_file_can_still_be_read() {
-    let dir = temp_dir("readonly");
+    let dir = TempDir::new("readonly");
     let path = dir.join("study.db");
 
     let (study, trial) = {
@@ -1431,7 +1402,7 @@ fn a_read_only_study_file_can_still_be_read() {
 #[cfg(unix)]
 #[test]
 fn an_unwritable_directory_is_a_named_limit_not_a_mystery() {
-    let dir = temp_dir("readonly-dir");
+    let dir = TempDir::new("readonly-dir");
     let path = dir.join("study.db");
     {
         let storage = SqliteStorage::open(&path).unwrap();
@@ -1439,12 +1410,12 @@ fn an_unwritable_directory_is_a_named_limit_not_a_mystery() {
             .create_study(StudyConfig::new("locked-away"))
             .unwrap();
     }
-    let previous = set_mode(&dir.path, 0o555);
+    let previous = set_mode(dir.path(), 0o555);
 
     let outcome = SqliteStorage::open_read_only(&path);
     // Restore before asserting, so a failed assertion still leaves a removable
     // temp directory behind.
-    set_mode(&dir.path, previous);
+    set_mode(dir.path(), previous);
 
     let err = outcome.expect_err("SQLite cannot build the -shm file here");
     assert!(
@@ -1462,7 +1433,7 @@ fn an_unwritable_directory_is_a_named_limit_not_a_mystery() {
 /// query, and never a silent misread.
 #[test]
 fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
-    let dir = temp_dir("readonly-old");
+    let dir = TempDir::new("readonly-old");
 
     // An empty file is "version 0": the ladder's own name for "nothing built".
     let older = dir.join("older.db");
@@ -1491,7 +1462,7 @@ fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
 
     // A path that is not there is reported, never created.
     let missing = dir.join("nope.db");
-    assert!(SqliteStorage::open_read_only(&missing).is_err());
+    SqliteStorage::open_read_only(&missing).expect_err("read-only open must reject a missing file");
     assert!(
         !missing.exists(),
         "a read-only open must not create the file"
@@ -1508,7 +1479,7 @@ fn a_read_only_handle_refuses_a_file_it_would_have_to_migrate() {
 #[cfg(unix)]
 #[test]
 fn an_unconvertible_read_only_file_fails_at_once_and_says_why() {
-    let dir = temp_dir("readonly-rollback");
+    let dir = TempDir::new("readonly-rollback");
     let path = dir.join("foreign.db");
     {
         // A plain rollback-journal database, the shape a non-atune tool leaves.

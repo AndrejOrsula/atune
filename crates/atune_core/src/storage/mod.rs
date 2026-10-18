@@ -29,6 +29,7 @@
 pub mod conformance;
 pub mod failover;
 pub mod finalization;
+mod history;
 mod import_batch;
 #[cfg(feature = "system")]
 mod journal;
@@ -42,6 +43,7 @@ pub(crate) mod trial_state;
 
 pub use failover::{FailedOver, FailoverPolicy, fail_over_stale};
 pub use finalization::{FinalizationAcquireRequest, FinalizationObservation, FinalizationToken};
+pub use history::append_terminal_trial;
 pub use import_batch::{
     AtomicImportStorage, ImportBatch, ImportBatchResult, ImportOutcome, ImportStudy, ImportTrial,
     ImportTrialOutcome, apply_import_batch,
@@ -68,7 +70,7 @@ pub use outbox_page::{
 };
 
 use crate::attrs::UserAttrs;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
 use crate::space::{Distribution, ParamValue};
 use crate::study::StudyConfig;
@@ -174,7 +176,7 @@ pub enum Scope {
 /// assert!(blob.is("asha", 1));
 /// assert_eq!(blob.decode::<RungTable>().unwrap().rungs, vec![1, 3, 9]);
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateBlob {
     /// What produced the blob (`"tpe"`, `"asha"`, …). Namespaces the payload
     /// inside a [`Scope`].
@@ -200,14 +202,14 @@ impl StateBlob {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`](crate::error::Error::Storage) if the value cannot be
+    /// [`Error::Storage`] if the value cannot be
     /// serialized.
     pub fn encode<T>(kind: impl Into<String>, version: u32, value: &T) -> Result<Self>
     where
         T: Serialize + ?Sized,
     {
         let data = serde_json::to_value(value)
-            .map_err(|err| crate::error::Error::Storage(format!("state serialization: {err}")))?;
+            .map_err(|err| Error::Storage(format!("state serialization: {err}")))?;
         Ok(Self::new(kind, version, data))
     }
 
@@ -219,14 +221,14 @@ impl StateBlob {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`](crate::error::Error::Storage) if the payload does
+    /// [`Error::Storage`] if the payload does
     /// not match `T`.
     pub fn decode<T>(&self) -> Result<T>
     where
         T: serde::de::DeserializeOwned,
     {
         serde_json::from_value(self.data.clone()).map_err(|err| {
-            crate::error::Error::Storage(format!(
+            Error::Storage(format!(
                 "state deserialization ({}, v{}): {err}",
                 self.kind, self.version
             ))
@@ -239,6 +241,45 @@ impl StateBlob {
         self.kind == kind && self.version == version
     }
 
+    /// Rejects restoring this blob into a reader that expects `kind` at
+    /// `version`.
+    ///
+    /// The fallible form of [`is`](StateBlob::is), for restore paths: a blob
+    /// written by another producer or at a schema version the reader does not
+    /// migrate is refused as incompatible persisted state rather than decoded.
+    /// `what` names the state being restored (`"sampler state"`,
+    /// `"scheduler state"`, …) and becomes the error's `param`.
+    ///
+    /// ```
+    /// use atune_core::error::Error;
+    /// use atune_core::storage::StateBlob;
+    ///
+    /// let blob = StateBlob::new("asha", 1, serde_json::json!({}));
+    /// blob.ensure_schema("asha", 1, "scheduler state")
+    ///     .expect("matching state schema is valid");
+    /// assert!(matches!(
+    ///     blob.ensure_schema("asha", 2, "scheduler state"),
+    ///     Err(Error::Incompatible { param, .. }) if param == "scheduler state"
+    /// ));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Incompatible`] naming
+    /// `what` if the blob has another kind or schema version.
+    pub fn ensure_schema(&self, kind: &str, version: u32, what: &str) -> Result<()> {
+        if self.is(kind, version) {
+            return Ok(());
+        }
+        Err(Error::Incompatible {
+            param: what.to_owned(),
+            reason: format!(
+                "cannot restore `{}` v{} (expected `{kind}` v{version})",
+                self.kind, self.version
+            ),
+        })
+    }
+
     /// Rejects replacing this blob with a different kind or schema version.
     ///
     /// Lifecycle backends call this while holding their owner/transaction
@@ -247,13 +288,13 @@ impl StateBlob {
     ///
     /// # Errors
     ///
-    /// [`Error::Incompatible`](crate::error::Error::Incompatible) if the
+    /// [`Error::Incompatible`] if the
     /// replacement has a different kind or schema version.
     pub fn ensure_schema_compatible(&self, replacement: &Self) -> Result<()> {
         if self.is(&replacement.kind, replacement.version) {
             return Ok(());
         }
-        Err(crate::error::Error::Incompatible {
+        Err(Error::Incompatible {
             param: format!("state `{}`", replacement.kind),
             reason: format!(
                 "existing state is `{}` v{}; replacement is `{}` v{}",
@@ -533,23 +574,23 @@ fn read_outbox_pages<S: Storage + ?Sized>(
         match (page_more, page_next, page_last) {
             (false, None, _) => break,
             (false, Some(_), _) => {
-                return Err(crate::error::Error::Conflict(
+                return Err(Error::Conflict(
                     "outbox page supplied a continuation after the final page".into(),
                 ));
             }
             (true, None, _) => {
-                return Err(crate::error::Error::Conflict(
+                return Err(Error::Conflict(
                     "outbox page marked more data without a continuation".into(),
                 ));
             }
             (true, Some(_), None) => {
-                return Err(crate::error::Error::Conflict(
+                return Err(Error::Conflict(
                     "outbox page marked more data without an item".into(),
                 ));
             }
             (true, Some(next), Some(last)) => {
                 if next != last || next.study() != study || next.horizon() != page_horizon {
-                    return Err(crate::error::Error::Conflict(
+                    return Err(Error::Conflict(
                         "outbox page continuation does not follow its final item".into(),
                     ));
                 }
@@ -558,7 +599,7 @@ fn read_outbox_pages<S: Storage + ?Sized>(
                     .after()
                     .is_some_and(|after| next_position <= (after.position(), after.key()))
                 {
-                    return Err(crate::error::Error::Conflict(
+                    return Err(Error::Conflict(
                         "outbox page continuation did not advance".into(),
                     ));
                 }
@@ -582,7 +623,7 @@ fn read_outbox_page_items<S: Storage + ?Sized>(
 ) -> Result<(Option<OutboxCursor>, Vec<OutboxRecord>)> {
     if let Some(horizon) = *expected_horizon {
         if page_horizon != horizon {
-            return Err(crate::error::Error::Conflict(
+            return Err(Error::Conflict(
                 "outbox page horizon changed during snapshot traversal".into(),
             ));
         }
@@ -595,28 +636,28 @@ fn read_outbox_page_items<S: Storage + ?Sized>(
     for item in items {
         let cursor = item.cursor;
         if cursor.study() != study {
-            return Err(crate::error::Error::Conflict(
+            return Err(Error::Conflict(
                 "outbox page returned a cursor for another study".into(),
             ));
         }
         if cursor.horizon() != page_horizon {
-            return Err(crate::error::Error::Conflict(
+            return Err(Error::Conflict(
                 "outbox page item cursor has an incompatible horizon".into(),
             ));
         }
         if cursor.key() != item.record.key {
-            return Err(crate::error::Error::Conflict(
+            return Err(Error::Conflict(
                 "outbox page item cursor does not match its record key".into(),
             ));
         }
         if !seen_keys.insert(item.record.key) {
-            return Err(crate::error::Error::Conflict(
+            return Err(Error::Conflict(
                 "outbox page traversal returned a duplicate record".into(),
             ));
         }
         let position = (cursor.position(), cursor.key());
         if previous.is_some_and(|previous| position <= previous) {
-            return Err(crate::error::Error::Conflict(
+            return Err(Error::Conflict(
                 "outbox page traversal did not advance in terminal order".into(),
             ));
         }
@@ -773,9 +814,9 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Conflict`](crate::error::Error::Conflict) if a study with the
+    /// [`Error::Conflict`] if a study with the
     /// same name already exists and the backend enforces unique names;
-    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) if the
+    /// [`Error::InvalidSpace`] if the
     /// configuration does not validate. Note that [`StudyConfig`] validates on
     /// construction *and* on deserialization, so an invalid one cannot be
     /// handed to this method through any public API; a backend that
@@ -792,7 +833,7 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
+    /// [`Error::NotFound`] if the study does
     /// not exist.
     fn study_config(&self, study: StudyId) -> Result<StudyConfig>;
 
@@ -804,12 +845,12 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotFound`](crate::error::Error::NotFound) if the study
+    /// Returns [`Error::NotFound`] if the study
     /// does not exist, or a backend-specific error if the metadata cannot be
     /// read. The default implementation returns
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    /// [`Error::Unsupported`].
     fn study_user_attrs(&self, _study: StudyId) -> Result<UserAttrs> {
-        Err(crate::error::Error::Unsupported(
+        Err(Error::Unsupported(
             "study user attributes are not implemented by this storage".into(),
         ))
     }
@@ -821,18 +862,18 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotFound`](crate::error::Error::NotFound) if the study
-    /// does not exist, [`Error::Conflict`](crate::error::Error::Conflict) for
+    /// Returns [`Error::NotFound`] if the study
+    /// does not exist, [`Error::Conflict`] for
     /// a reserved key, or a backend-specific error if the value cannot be
     /// stored. The default implementation returns
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    /// [`Error::Unsupported`].
     fn set_study_user_attr(
         &self,
         _study: StudyId,
         _key: &str,
         _value: serde_json::Value,
     ) -> Result<()> {
-        Err(crate::error::Error::Unsupported(
+        Err(Error::Unsupported(
             "study user attributes are not implemented by this storage".into(),
         ))
     }
@@ -862,9 +903,9 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
+    /// [`Error::NotFound`] if the study does
     /// not exist; a backend-specific
-    /// [`Error::Storage`](crate::error::Error::Storage) otherwise. A `parent`
+    /// [`Error::Storage`] otherwise. A `parent`
     /// naming a trial that does not exist is **not** validated — the
     /// reference is recorded verbatim, since storage never resolves the link.
     fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord>;
@@ -893,10 +934,10 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the trial does
-    /// not exist; [`Error::Conflict`](crate::error::Error::Conflict) if `from`
+    /// [`Error::NotFound`] if the trial does
+    /// not exist; [`Error::Conflict`] if `from`
     /// is the trial's current state but `from -> to` is not a legal transition;
-    /// [`Error::Storage`](crate::error::Error::Storage) on a backend fault.
+    /// [`Error::Storage`] on a backend fault.
     fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool>;
 
     /// Records sampled parameters together with the distributions they came
@@ -916,22 +957,22 @@ pub trait Storage: Send + Sync {
     /// - The compatibility gate is **study-wide**: a parameter *name* keeps the
     ///   distribution kind, log flag and categorical choice set it was first
     ///   recorded with, across trials. Writing an incompatible one fails with
-    ///   [`Error::Incompatible`](crate::error::Error::Incompatible) naming the
+    ///   [`Error::Incompatible`] naming the
     ///   offending parameter (see [`Distribution::is_compatible_with`]).
     ///   Numeric **bound drift is accepted** — a define-by-run space may widen
     ///   or narrow between trials — and the drifted distribution is recorded on
     ///   the trial that used it. The gate does not extend across studies.
     /// - Writing to a finished trial fails with
-    ///   [`Error::Conflict`](crate::error::Error::Conflict).
+    ///   [`Error::Conflict`].
     /// - An **empty batch is accepted**.
     ///
     /// # Errors
     ///
-    /// As above, plus [`Error::NotFound`](crate::error::Error::NotFound) and —
+    /// As above, plus [`Error::NotFound`] and —
     /// in the reference backend, which validates what it stores —
-    /// [`Error::InvalidSpace`](crate::error::Error::InvalidSpace) for a
+    /// [`Error::InvalidSpace`] for a
     /// malformed distribution and
-    /// [`Error::OutOfRange`](crate::error::Error::OutOfRange) for a value its
+    /// [`Error::OutOfRange`] for a value its
     /// own distribution does not [`contain`](Distribution::contains).
     fn write_params(
         &self,
@@ -960,11 +1001,11 @@ pub trait Storage: Send + Sync {
     ///   diverging run, not something to reject or round. An empty `values` is
     ///   accepted.
     /// - Reporting to a finished trial fails with
-    ///   [`Error::Conflict`](crate::error::Error::Conflict).
+    ///   [`Error::Conflict`].
     ///
     /// # Errors
     ///
-    /// As above, plus [`Error::NotFound`](crate::error::Error::NotFound).
+    /// As above, plus [`Error::NotFound`].
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()>;
 
     /// Records a trial's final objective values.
@@ -974,7 +1015,7 @@ pub trait Storage: Send + Sync {
     /// - The number of values must match the study's direction count exactly;
     ///   too few (including none) and too many are both **rejected with an
     ///   error**. The reference backend uses
-    ///   [`Error::Conflict`](crate::error::Error::Conflict); the conformance
+    ///   [`Error::Conflict`]; the conformance
     ///   suite requires only that it is an error.
     /// - Accepted values are stored **verbatim**, non-finite ones included.
     /// - The recorded values take precedence over the last intermediate when a
@@ -985,7 +1026,7 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// As above, plus [`Error::NotFound`](crate::error::Error::NotFound).
+    /// As above, plus [`Error::NotFound`].
     fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()>;
 
     /// Records why a trial failed.
@@ -1008,12 +1049,12 @@ pub trait Storage: Send + Sync {
     /// - A later call **replaces** the message; it does not append.
     /// - It marks the trial changed for the next [`sync`](Storage::sync).
     /// - Recording an error on a finished trial fails with
-    ///   [`Error::Conflict`](crate::error::Error::Conflict) — finished trials
+    ///   [`Error::Conflict`] — finished trials
     ///   are immutable, and this method is no exception.
     ///
     /// # Errors
     ///
-    /// As above, plus [`Error::NotFound`](crate::error::Error::NotFound).
+    /// As above, plus [`Error::NotFound`].
     fn set_error(&self, trial: TrialId, message: &str) -> Result<()>;
 
     /// Records that the trial's owner is still alive at `now_millis`.
@@ -1032,12 +1073,12 @@ pub trait Storage: Send + Sync {
     /// - A trial has no heartbeat until one is recorded.
     /// - Legal in every non-terminal state (`Waiting`, `Running`, `Paused`).
     /// - Beating a finished trial fails with
-    ///   [`Error::Conflict`](crate::error::Error::Conflict): a heartbeat is a
+    ///   [`Error::Conflict`]: a heartbeat is a
     ///   write like any other, and finished trials are immutable.
     ///
     /// # Errors
     ///
-    /// As above, plus [`Error::NotFound`](crate::error::Error::NotFound) if the
+    /// As above, plus [`Error::NotFound`] if the
     /// trial does not exist.
     fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()>;
 
@@ -1049,18 +1090,18 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotFound`](crate::error::Error::NotFound) if the trial
-    /// does not exist, [`Error::Conflict`](crate::error::Error::Conflict) for
+    /// Returns [`Error::NotFound`] if the trial
+    /// does not exist, [`Error::Conflict`] for
     /// a reserved key or a finished trial, or a backend-specific error if the
     /// value cannot be stored. The default implementation returns
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    /// [`Error::Unsupported`].
     fn set_trial_user_attr(
         &self,
         _trial: TrialId,
         _key: &str,
         _value: serde_json::Value,
     ) -> Result<()> {
-        Err(crate::error::Error::Unsupported(
+        Err(Error::Unsupported(
             "trial user attributes are not implemented by this storage".into(),
         ))
     }
@@ -1079,8 +1120,8 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the scope's owner
-    /// does not exist; [`Error::Storage`](crate::error::Error::Storage) on a
+    /// [`Error::NotFound`] if the scope's owner
+    /// does not exist; [`Error::Storage`] on a
     /// backend fault.
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()>;
 
@@ -1088,7 +1129,7 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`](crate::error::Error::Storage) on a backend fault. A
+    /// [`Error::Storage`] on a backend fault. A
     /// missing blob is `Ok(None)`, not an error.
     fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>>;
 
@@ -1137,9 +1178,7 @@ pub trait Storage: Send + Sync {
         {
             match read_outbox_pages(self, lifecycle, request.study) {
                 Ok(page_outboxes) => outboxes = page_outboxes,
-                Err(
-                    crate::error::Error::Unsupported(_) | crate::error::Error::ResourceLimit { .. },
-                ) => {
+                Err(Error::Unsupported(_) | Error::ResourceLimit { .. }) => {
                     // A full snapshot is an explicitly unbounded public
                     // result. Preserve the old source-compatible behavior
                     // when a backend has no page capability or one record is
@@ -1168,7 +1207,7 @@ pub trait Storage: Send + Sync {
     ///
     /// This default keeps existing storage implementations source-compatible.
     /// A caller requiring ownership-safe lifecycle operations must treat
-    /// `None` as [`Error::Unsupported`](crate::error::Error::Unsupported), not
+    /// `None` as [`Error::Unsupported`], not
     /// reconstruct the operations from the raw CRUD methods.
     fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
         None
@@ -1179,7 +1218,7 @@ pub trait Storage: Send + Sync {
     ///
     /// This additive default keeps existing storage implementations source
     /// compatible. Import callers must treat `None` as
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported), not emulate
+    /// [`Error::Unsupported`], not emulate
     /// atomic publication with a sequence of ordinary CRUD calls.
     fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
         None
@@ -1189,7 +1228,7 @@ pub trait Storage: Send + Sync {
     ///
     /// This default keeps existing storage implementations source-compatible.
     /// A caller requiring catalog identity operations must treat `None` as
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported), not emulate
+    /// [`Error::Unsupported`], not emulate
     /// lookup by probing guessed [`StudyId`] values.
     fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
         None
@@ -1220,7 +1259,7 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
+    /// [`Error::NotFound`] if the study does
     /// not exist.
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)>;
 
@@ -1250,7 +1289,7 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the study does
+    /// [`Error::NotFound`] if the study does
     /// not exist.
     fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
         let (mut deltas, next) = self.sync(study, cursor)?;
@@ -1282,13 +1321,12 @@ pub trait Storage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`](crate::error::Error::NotFound) if the trial does
+    /// [`Error::NotFound`] if the trial does
     /// not exist.
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial>;
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Cursor, Scope, SnapshotRequest, StateBlob, Storage};
     use crate::id::{StudyId, TrialId, TrialNumber};
@@ -1296,7 +1334,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     /// The trait must stay object-safe: the study holds `Arc<dyn Storage>`.
-    #[allow(dead_code, reason = "compile-time assertion only")]
+    #[expect(dead_code, reason = "compile-time assertion only")]
     fn assert_object_safe(storage: &dyn Storage) -> &dyn Storage {
         storage
     }
@@ -1381,6 +1419,7 @@ mod tests {
     #[test]
     fn decoding_a_mismatched_payload_is_an_error_not_a_panic() {
         let blob = StateBlob::new("tpe", 1, serde_json::json!({"unexpected": true}));
-        assert!(blob.decode::<Rungs>().is_err());
+        blob.decode::<Rungs>()
+            .expect_err("mismatched state payload cannot decode as Rungs");
     }
 }

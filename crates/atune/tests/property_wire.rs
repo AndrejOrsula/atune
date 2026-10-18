@@ -35,13 +35,10 @@
 //! confuses one call's answer for another's, and never panics.
 
 #![cfg(feature = "remote")]
-#![allow(missing_docs)]
+#![expect(clippy::unwrap_used, reason = "integration test helpers may unwrap")]
 #![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
     clippy::float_cmp,
-    reason = "an integration test may panic and compare exact values"
+    reason = "an integration test compares exact values"
 )]
 
 use atune::storage::RemoteStorage;
@@ -404,7 +401,7 @@ fn fixture(recipe: Recipe) -> (Arc<MemStorage>, MutatingProxy) {
     let backend = Arc::new(MemStorage::new());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let backend_addr = listener.local_addr().unwrap();
-    let served: Arc<dyn Storage> = backend.clone();
+    let served: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
     thread::spawn(move || atune::remote::serve(served, listener));
     (backend, MutatingProxy::spawn(backend_addr, recipe))
 }
@@ -560,7 +557,7 @@ proptest! {
                 Err(_) => {}
             }
         }
-        if let Ok(true) = transitioned {
+        if matches!(transitioned, Ok(true)) {
             let actual = backend.get_trial(trial)?;
             prop_assert!(
                 actual.state != TrialState::Waiting,
@@ -854,10 +851,9 @@ fn a_surplus_response_frame_must_not_make_a_later_call_return_another_calls_ok()
         stored.as_deref().is_none_or(<[(u64, Vec<f64>)]>::is_empty),
         "the finished trial must never hold an intermediate value, got {stored:?}"
     );
-    assert!(
-        reported.is_err(),
-        "a surplus response frame desynchronised the client silently: report returned \
-         {reported:?} for an operation the server never answered with an Ok of its own — \
-         it read some other call's frame"
+    reported.as_ref().expect_err(
+        "a surplus response frame desynchronised the client silently: report succeeded for an \
+         operation the server never answered with an Ok of its own — it read some other call's \
+         frame",
     );
 }

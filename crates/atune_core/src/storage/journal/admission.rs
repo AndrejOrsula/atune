@@ -251,12 +251,12 @@ struct CountingWriter {
 }
 
 impl Write for CountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.count = self.count.saturating_add(bytes.len());
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
         if self.count > self.limit {
             self.exceeded = true;
         }
-        Ok(bytes.len())
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -353,19 +353,25 @@ impl<'de> Visitor<'de> for CollectionVisitor<'_> {
         Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> core::result::Result<(), A::Error> {
-        while let Some(()) = sequence.next_element_seed(CollectionSeed {
-            counter: self.counter,
-        })? {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> core::result::Result<(), A::Error> {
+        while seq
+            .next_element_seed(CollectionSeed {
+                counter: self.counter,
+            })?
+            .is_some()
+        {
             self.counter.bump()?;
         }
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> core::result::Result<(), A::Error> {
-        while let Some(()) = map.next_key_seed(CollectionSeed {
-            counter: self.counter,
-        })? {
+        while map
+            .next_key_seed(CollectionSeed {
+                counter: self.counter,
+            })?
+            .is_some()
+        {
             self.counter.bump()?;
             map.next_value_seed(CollectionSeed {
                 counter: self.counter,
@@ -441,7 +447,7 @@ mod tests {
         assert_eq!(DEFAULT_MAX_SNAPSHOT_BYTES, limits.snapshot_bytes);
         assert_eq!(DEFAULT_MAX_RECORDS, limits.records);
         assert_eq!(DEFAULT_MAX_RECORD_ENTRIES, limits.record_entries);
-        assert!(limits.validate().is_ok());
+        limits.validate().expect("default limits are valid");
     }
 
     #[test]
@@ -501,11 +507,21 @@ mod tests {
         assert_eq!(super::probe_limit(SNAPSHOT_BYTES_RESOURCE, 7).unwrap(), 8);
         assert_eq!(super::probe_limit(RECORDS_RESOURCE, 2).unwrap(), 3);
         assert_eq!(super::probe_limit(RECORD_ENTRIES_RESOURCE, 2).unwrap(), 3);
-        assert!(limits.check_record_bytes(3).is_ok());
-        assert!(limits.check_u64_journal_bytes(5).is_ok());
-        assert!(limits.check_snapshot_bytes(7).is_ok());
-        assert!(limits.check_records(2).is_ok());
-        assert!(limits.check_record_entries(b"[0,1]").is_ok());
+        limits
+            .check_record_bytes(3)
+            .expect("record bytes are within limit");
+        limits
+            .check_u64_journal_bytes(5)
+            .expect("journal bytes are within limit");
+        limits
+            .check_snapshot_bytes(7)
+            .expect("snapshot bytes are within limit");
+        limits
+            .check_records(2)
+            .expect("record count is within limit");
+        limits
+            .check_record_entries(b"[0,1]")
+            .expect("record entries are within limit");
         for error in [
             limits.check_record_bytes(4).unwrap_err(),
             limits.check_u64_journal_bytes(6).unwrap_err(),

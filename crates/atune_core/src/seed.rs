@@ -245,7 +245,6 @@ pub fn rng_from_seed(seed: u64) -> ChaCha8Rng {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Stream, rng_for, rng_from_seed, seed_for, seed_for_name};
     use rand::RngExt;

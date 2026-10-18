@@ -29,13 +29,10 @@
 //! passes. Regenerate only when an intentional change to TPE moves the curve;
 //! review the diff, because that file *is* the record of the sampler's quality.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants, and average a handful of seeds"
+    reason = "an integration test may unwrap and averages a handful of seeds"
 )]
 
 use atune_bench::{Problem, SamplerKind, optimize};

@@ -71,7 +71,7 @@ impl ReevalReport {
     /// Builds the report from a core
     /// [`FinalReport`](atune_facade::study::FinalReport).
     pub(crate) fn new(py: Python<'_>, report: &atune_facade::study::FinalReport) -> PyResult<Self> {
-        let direction = crate::convert::direction_label(report.direction);
+        let direction = report.direction.as_str();
         let entries = pyo3::types::PyList::empty(py);
         for entry in &report.entries {
             entries.append(Bound::new(py, ReevalEntry::new(entry))?)?;

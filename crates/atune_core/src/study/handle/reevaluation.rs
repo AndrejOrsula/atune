@@ -239,7 +239,7 @@ impl Study {
         for (trial, plan) in ranked.iter().zip(plans) {
             let tune_value = trial
                 .single_objective_value()
-                .unwrap_or(direction.worst_value());
+                .unwrap_or_else(|| direction.worst_value());
             let (replicates, store) =
                 self.candidate_replicates(objective, &snapshot, trial, plan, test_seeds);
             // Eligibility is a prerequisite for aggregation. A robust

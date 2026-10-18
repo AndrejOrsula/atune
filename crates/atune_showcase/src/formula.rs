@@ -162,31 +162,38 @@ impl Binary {
     }
 }
 
+/// A built-in function: one argument or two.
+#[derive(Debug, Clone, Copy)]
+enum Function {
+    Unary(Unary),
+    Binary(Binary),
+}
+
 /// The function named `name`, if the language has one.
-fn function(name: &str) -> Option<Result<Unary, Binary>> {
+fn function(name: &str) -> Option<Function> {
     Some(match name {
-        "sin" => Ok(Unary::Sin),
-        "cos" => Ok(Unary::Cos),
-        "tan" => Ok(Unary::Tan),
-        "asin" => Ok(Unary::Asin),
-        "acos" => Ok(Unary::Acos),
-        "atan" => Ok(Unary::Atan),
-        "sinh" => Ok(Unary::Sinh),
-        "cosh" => Ok(Unary::Cosh),
-        "tanh" => Ok(Unary::Tanh),
-        "exp" => Ok(Unary::Exp),
-        "log" | "ln" => Ok(Unary::Ln),
-        "log10" => Ok(Unary::Log10),
-        "log2" => Ok(Unary::Log2),
-        "sqrt" => Ok(Unary::Sqrt),
-        "abs" => Ok(Unary::Abs),
-        "floor" => Ok(Unary::Floor),
-        "ceil" => Ok(Unary::Ceil),
-        "sign" => Ok(Unary::Sign),
-        "min" => Err(Binary::Min),
-        "max" => Err(Binary::Max),
-        "atan2" => Err(Binary::Atan2),
-        "hypot" => Err(Binary::Hypot),
+        "sin" => Function::Unary(Unary::Sin),
+        "cos" => Function::Unary(Unary::Cos),
+        "tan" => Function::Unary(Unary::Tan),
+        "asin" => Function::Unary(Unary::Asin),
+        "acos" => Function::Unary(Unary::Acos),
+        "atan" => Function::Unary(Unary::Atan),
+        "sinh" => Function::Unary(Unary::Sinh),
+        "cosh" => Function::Unary(Unary::Cosh),
+        "tanh" => Function::Unary(Unary::Tanh),
+        "exp" => Function::Unary(Unary::Exp),
+        "log" | "ln" => Function::Unary(Unary::Ln),
+        "log10" => Function::Unary(Unary::Log10),
+        "log2" => Function::Unary(Unary::Log2),
+        "sqrt" => Function::Unary(Unary::Sqrt),
+        "abs" => Function::Unary(Unary::Abs),
+        "floor" => Function::Unary(Unary::Floor),
+        "ceil" => Function::Unary(Unary::Ceil),
+        "sign" => Function::Unary(Unary::Sign),
+        "min" => Function::Binary(Binary::Min),
+        "max" => Function::Binary(Binary::Max),
+        "atan2" => Function::Binary(Binary::Atan2),
+        "hypot" => Function::Binary(Binary::Hypot),
         _ => return None,
     })
 }
@@ -523,11 +530,11 @@ impl Parser {
         self.nest()?;
         self.expression()?;
         match function {
-            Ok(unary) => {
+            Function::Unary(unary) => {
                 self.expect_close(&format!("after the argument of {name}"))?;
                 self.emit(Op::Unary(unary))?;
             }
-            Err(binary) => {
+            Function::Binary(binary) => {
                 if self.peek() != &Token::Comma {
                     return self.error(format!("{name} takes two arguments, as in {name}(x, y)"));
                 }
@@ -557,7 +564,7 @@ const fn binds_to_exponent(token: &Token) -> bool {
     matches!(token, Token::Caret)
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "the value is checked to be a whole number within ±16 first"
 )]
@@ -616,7 +623,7 @@ impl Formula {
     /// Evaluates the formula at `(x, y)`. Domain errors give NaN or an
     /// infinity, as the underlying float operations do.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::many_single_char_names,
         reason = "x, y and the operands a, b read as the mathematics"
     )]
@@ -660,6 +667,14 @@ impl Formula {
     }
 }
 
+impl core::str::FromStr for Formula {
+    type Err = ParseError;
+
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        Self::parse(source)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::f64::consts::{E, PI};
@@ -674,6 +689,19 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    #[test]
+    fn from_str_matches_parse() {
+        let parsed: Formula = "x * y + 1".parse().expect("a valid formula");
+        assert_eq!(
+            parsed.evaluate(2.0, 3.0).to_bits(),
+            eval("x * y + 1", 2.0, 3.0).to_bits()
+        );
+        assert_eq!(
+            "x +".parse::<Formula>().expect_err("an incomplete formula"),
+            Formula::parse("x +").expect_err("an incomplete formula"),
+        );
     }
 
     #[test]
@@ -812,7 +840,7 @@ mod tests {
                 .contains("nesting")
         );
         let signs = "-".repeat(MAX_NESTING + 2) + "x";
-        assert!(Formula::parse(&signs).is_err());
+        Formula::parse(&signs).expect_err("excessive unary nesting must fail");
         // Pending operands at every level stay within the stack.
         let deep = "x+x*(".repeat(MAX_NESTING - 1) + "x" + &")".repeat(MAX_NESTING - 1);
         // 1 + 1·(1 + 1·(… x)) with 31 levels is 32 at x = 1.

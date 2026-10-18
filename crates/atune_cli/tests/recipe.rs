@@ -1,8 +1,7 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    reason = "an integration test may panic and compare exact values"
+    reason = "integration test helpers may unwrap"
 )]
 //! End-to-end tests for `atune recipe`: a forked trial's recipe is read from a
 //! real journal, written to stdout or `--out` with identical bytes, and an

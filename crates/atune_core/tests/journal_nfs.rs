@@ -1,6 +1,8 @@
-// Without the `system` feature the journal backend does not exist and this
-// whole file compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "without the `system` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
 #![cfg(feature = "system")]
 //! The NFS / shared-filesystem profile.
 //!
@@ -43,15 +45,22 @@
 //!
 //! This ignored test checks lease contention on the specified NFS mount.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
     reason = "a failing assertion is the point of a test"
+)]
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::expect_used,
+        reason = "a failing assertion is the point of a test; the expects sit in Linux-only tests"
+    )
 )]
 
 #[path = "support/journal.rs"]
 mod journal_support;
+mod support;
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -63,48 +72,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-// =========================================================================
-// a self-cleaning temp directory
-// =========================================================================
-
-struct TempDir {
-    path: PathBuf,
-    owned: bool,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-journal-nfs-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path, owned: true }
-    }
-
-    /// A directory the caller supplied (e.g. a real NFS mount): used but never
-    /// removed, because it is not ours to delete.
-    fn borrowed(path: PathBuf) -> Self {
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path, owned: false }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.owned {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
+use support::TempDir;
 
 fn quiet_options(worker: u64) -> JournalOptions {
     JournalOptions::new()
@@ -522,7 +490,7 @@ fn nfs_real_filesystem_contention() {
         "ATUNE_NFS_DIR must be an absolute scratch path; refusing to call a relative path live-NFS evidence"
     );
     let dir = TempDir::borrowed(base.join(format!("run-{}", std::process::id())));
-    let filesystem = require_real_nfs_mount(&dir.path);
+    let filesystem = require_real_nfs_mount(dir.path());
     let path = dir.join("study.jsonl");
     // A fresh study for the workers to share.
     {
@@ -561,14 +529,11 @@ fn nfs_real_filesystem_contention() {
         "nfs-real"
     );
     drop(reclaimer);
-    assert!(
-        old_ticket.symlink_metadata().is_err(),
-        "stale reclaim must remove the observed generation's append ticket before takeover"
+    old_ticket.symlink_metadata().expect_err(
+        "stale reclaim must remove the observed generation's append ticket before takeover",
     );
-    assert!(
-        std::fs::rename(&old_ticket, &path).is_err(),
-        "a delayed stale writer must have no ticket pathname left to publish"
-    );
+    std::fs::rename(&old_ticket, &path)
+        .expect_err("a delayed stale writer must have no ticket pathname left to publish");
     assert_eq!(
         std::fs::read(&path).unwrap(),
         journal_before_reclaim,
@@ -582,19 +547,19 @@ fn nfs_real_filesystem_contention() {
     // non-recursive directory; the successor must remain visible.
     let _ = std::fs::remove_file(lock_path.join(format!("lease-{old_nonce}")));
     let _ = std::fs::remove_dir(&lock_path);
-    assert!(
-        lock_path.symlink_metadata().is_ok(),
-        "a delayed old generation must not unlink a successor lease"
-    );
-    assert!(
-        append_ticket_path(&lock_path, successor_nonce)
-            .symlink_metadata()
-            .is_ok(),
-        "delayed old cleanup must not remove the successor's append ticket"
-    );
+    lock_path
+        .symlink_metadata()
+        .expect("a delayed old generation must not unlink a successor lease");
+    append_ticket_path(&lock_path, successor_nonce)
+        .symlink_metadata()
+        .expect("delayed old cleanup must not remove the successor's append ticket");
     remove_planted_lease(&lock_path, successor_nonce);
 
     let exe = std::env::current_exe().expect("current exe");
+    #[expect(
+        clippy::needless_collect,
+        reason = "the collect starts every worker child before the first join; iterating lazily would run them one at a time"
+    )]
     let children: Vec<Child> = (1..=WORKERS)
         .map(|w| {
             Command::new(&exe)
@@ -630,9 +595,8 @@ fn nfs_real_filesystem_contention() {
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
     drop(storage);
-    assert!(
-        lock_path.symlink_metadata().is_err(),
-        "a normally released lease directory must not remain after the real-filesystem run"
+    lock_path.symlink_metadata().expect_err(
+        "a normally released lease directory must not remain after the real-filesystem run",
     );
     eprintln!(
         "real-{filesystem} lease contention OK: {WORKERS} workers x {PER_WORKER} trials, all \

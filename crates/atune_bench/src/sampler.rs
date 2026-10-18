@@ -67,6 +67,7 @@ use atune::sampler::{Cmaes, GpEi};
 use atune_core::sampler::{Qmc, Random, Sampler, Tpe};
 use atune_core::space::SpaceSchema;
 use atune_core::study::{Budget, Direction};
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// The direction list a context-free [`build`](SamplerKind::build) assumes.
@@ -160,23 +161,6 @@ impl SamplerKind {
         }
     }
 
-    /// Parses a flag label, accepting `qmc` as an alias of `sobol`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the unrecognized label so a caller can report it.
-    pub fn parse(label: &str) -> Result<Self, String> {
-        match label {
-            "random" => Ok(Self::Random),
-            "sobol" | "qmc" => Ok(Self::Sobol),
-            "tpe" => Ok(Self::Tpe),
-            "gp" => Ok(Self::Gp),
-            "cmaes" => Ok(Self::Cmaes),
-            "auto" => Ok(Self::Auto),
-            other => Err(other.to_owned()),
-        }
-    }
-
     /// Builds a fresh boxed sampler of this kind, without a study context.
     ///
     /// Every kind except [`Auto`](Self::Auto) is a fixed sampler, so this is the
@@ -227,6 +211,24 @@ impl SamplerKind {
                 atune::auto_sampler(space, budget, directions, &atune::space::SpacePolicy::new())
                     .unwrap_or_else(|_| Arc::new(Tpe::new()))
             }
+        }
+    }
+}
+
+/// Parses a flag label, accepting `qmc` as an alias of `sobol`; the error is
+/// the unrecognized label, so a caller can report it.
+impl FromStr for SamplerKind {
+    type Err = String;
+
+    fn from_str(label: &str) -> Result<Self, String> {
+        match label {
+            "random" => Ok(Self::Random),
+            "sobol" | "qmc" => Ok(Self::Sobol),
+            "tpe" => Ok(Self::Tpe),
+            "gp" => Ok(Self::Gp),
+            "cmaes" => Ok(Self::Cmaes),
+            "auto" => Ok(Self::Auto),
+            other => Err(other.to_owned()),
         }
     }
 }
@@ -374,13 +376,13 @@ impl OptIn {
                 | Self::OptunaInit
         )
     }
+}
 
-    /// Parses a flag label.
-    ///
-    /// # Errors
-    ///
-    /// A message listing every accepted label.
-    pub fn parse(label: &str) -> Result<Self, String> {
+/// Parses a flag label; the error is a message listing every accepted label.
+impl FromStr for OptIn {
+    type Err = String;
+
+    fn from_str(label: &str) -> Result<Self, String> {
         Self::ALL
             .into_iter()
             .find(|opt| opt.label() == label)
@@ -674,7 +676,6 @@ impl SamplerConfig {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{OptIn, SINGLE_OBJECTIVE, SamplerConfig, SamplerKind};
     use crate::problem::Problem;
@@ -691,7 +692,7 @@ mod tests {
     /// **exhaustive** `match`.
     ///
     /// `ALL_KINDS` is an array literal, so a variant added to
-    /// [`label`](SamplerKind::label) and [`parse`](SamplerKind::parse) but
+    /// [`label`](SamplerKind::label) and [`from_str`](SamplerKind::from_str) but
     /// forgotten there would escape the round-trip test, the CLI help and the
     /// tier partition with nothing red. Adding a variant makes this `match`
     /// non-exhaustive and **stops the build**; the only completion that compiles
@@ -718,10 +719,12 @@ mod tests {
     #[test]
     fn labels_round_trip_and_qmc_is_an_alias() {
         for kind in SamplerKind::ALL_KINDS {
-            assert_eq!(SamplerKind::parse(kind.label()).unwrap(), kind);
+            assert_eq!(kind.label().parse::<SamplerKind>().unwrap(), kind);
         }
-        assert_eq!(SamplerKind::parse("qmc").unwrap(), SamplerKind::Sobol);
-        assert!(SamplerKind::parse("nope").is_err());
+        assert_eq!("qmc".parse::<SamplerKind>().unwrap(), SamplerKind::Sobol);
+        "nope"
+            .parse::<SamplerKind>()
+            .expect_err("unknown sampler label is rejected");
     }
 
     /// [`SamplerKind::ALL_KINDS`] holds every variant, exactly once, in the
@@ -754,7 +757,7 @@ mod tests {
         let problem = Problem::shifted_sphere(2);
         let space = problem.schema().unwrap();
         for (index, opt_in) in OptIn::ALL.into_iter().enumerate() {
-            assert_eq!(OptIn::parse(opt_in.label()).unwrap(), opt_in);
+            assert_eq!(opt_in.label().parse::<OptIn>().unwrap(), opt_in);
             assert!(
                 !OptIn::ALL[..index]
                     .iter()
@@ -770,7 +773,12 @@ mod tests {
                 .unwrap();
             assert_eq!(suggested_points(&*sampler, &problem, 5, 16).len(), 16);
         }
-        assert!(OptIn::parse("nope").unwrap_err().contains("log-scoring|"));
+        assert!(
+            "nope"
+                .parse::<OptIn>()
+                .unwrap_err()
+                .contains("log-scoring|")
+        );
     }
 
     /// Opting out of every promoted setting of a kind draws exactly the
@@ -855,10 +863,9 @@ mod tests {
                 let out = config.clone().with_opt_out(opt).unwrap();
                 assert!(out.with_opt_in(opt).unwrap_err().contains("both"));
                 let in_then_out = config.with_opt_in(opt).unwrap().with_opt_out(opt);
-                assert!(
-                    in_then_out.is_ok(),
-                    "{opt:?}: a no-op opt-in records nothing"
-                );
+                in_then_out.unwrap_or_else(|error| {
+                    panic!("{opt:?}: a no-op opt-in records nothing: {error}");
+                });
             } else {
                 let err = config.clone().with_opt_out(opt).unwrap_err();
                 assert!(err.contains("already off by default"), "{opt:?}: {err}");

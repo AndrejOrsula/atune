@@ -21,338 +21,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use atune::prelude::{
-    Budget, Direction, Error, Outcome, ParamValue, Random, Sampler, Study, StudyConfig, Tpe,
-    TrialCtx,
-};
-use atune::sampler::{Carbs, Cmaes, Dehb, GpEi, Grid, HyperFit, Nsga2, Qmc};
-use atune::scheduler::{
-    AshaPruner, FreezeThaw, HyperbandPruner, MedianPruner, Patient, Pb2, Pbt, Scheduler,
-    WilcoxonPruner,
-};
-use atune::space::{Distribution, ParamSpec, SpaceSchema};
-use atune_core::space::MAX_GRID_POINTS;
+use atune::prelude::{Error, Outcome, ParamValue, Study, TrialCtx};
+use atune::sampler::{Cmaes, Dehb};
+use atune::space::SpaceSchema;
 use atune_core::study::StudySnapshot;
 
 use crate::cartpole::{self, Learner};
-use crate::landscape;
+
+mod config;
+mod sampler;
+mod scheduler;
+
+pub use config::{
+    DEFAULT_BUDGET, DEFAULT_SEED, MAX_GRID_SIDE, MIN_BUDGET, RunConfig, clamp_budget,
+};
+pub use sampler::{NSGA2_POPULATION, SamplerChoice};
+pub use scheduler::{POPULATION_INTERVAL, REDUCTION_FACTOR, SchedulerChoice};
+
 use crate::problem::Problem;
 use crate::training::{self, STEPS};
-
-/// The public seed every demo run starts from.
-pub const DEFAULT_SEED: u64 = 42;
-
-/// The browser demo's default trial budget.
-pub const DEFAULT_BUDGET: u64 = 100;
-
-/// The smallest trial budget the page offers: a 2 × 2 Grid lattice. A budget
-/// has no upper limit: GP-EI, CARBS and the model map fit their
-/// Gaussian processes to the most recent `atune::gp::MAX_TRAIN` trials, so a
-/// trial's cost stops growing there.
-pub const MIN_BUDGET: u64 = 4;
-
-/// The most points per axis of Grid's lattice: the side of the largest square
-/// within atune's grid bound, [`MAX_GRID_POINTS`] (2²⁰, so 1024).
-pub const MAX_GRID_SIDE: u64 = MAX_GRID_POINTS.isqrt();
-
-/// NSGA-II's generation size: six generations fit the default budget.
-pub const NSGA2_POPULATION: usize = 16;
-
-/// How many steps apart PBT, PB2 and freeze-thaw decide.
-pub const POPULATION_INTERVAL: u64 = 3;
-
-/// The reduction factor of the ASHA, Hyperband and DEHB ladders (`1, 3, 9`).
-pub const REDUCTION_FACTOR: u32 = 3;
-
-/// A sampler the demo can run. Each choice is a separate, separately seeded
-/// run; the demo never ranks them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SamplerChoice {
-    /// Independent uniform draws.
-    Random,
-    /// An exhaustive square lattice in a fixed order, as large as the budget
-    /// holds.
-    Grid,
-    /// The Sobol low-discrepancy sequence.
-    Qmc,
-    /// Tree-structured Parzen estimator; its first ten trials are uniform
-    /// startup draws before the model takes over.
-    Tpe,
-    /// Covariance matrix adaptation evolution strategy over the declared box.
-    Cmaes,
-    /// Gaussian-process expected improvement with closed-form
-    /// hyperparameters.
-    GpEi,
-    /// NSGA-II, an elitist genetic algorithm with one objective.
-    Nsga2,
-    /// Differential-evolution Hyperband over the `1, 3, 9` step ladder.
-    Dehb,
-    /// Cost-aware Bayesian optimization over a declared second objective.
-    Carbs,
-}
-
-impl SamplerChoice {
-    /// Every choice, in display order.
-    pub const ALL: [Self; 9] = [
-        Self::Random,
-        Self::Grid,
-        Self::Qmc,
-        Self::Tpe,
-        Self::Cmaes,
-        Self::GpEi,
-        Self::Nsga2,
-        Self::Dehb,
-        Self::Carbs,
-    ];
-
-    /// The stable identifier used in URLs and form values.
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Random => "random",
-            Self::Grid => "grid",
-            Self::Qmc => "qmc",
-            Self::Tpe => "tpe",
-            Self::Cmaes => "cmaes",
-            Self::GpEi => "gp",
-            Self::Nsga2 => "nsga2",
-            Self::Dehb => "dehb",
-            Self::Carbs => "carbs",
-        }
-    }
-
-    /// The display name.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Random => "Random",
-            Self::Grid => "Grid",
-            Self::Qmc => "QMC (Sobol)",
-            Self::Tpe => "TPE",
-            Self::Cmaes => "CMA-ES",
-            Self::GpEi => "GP-EI",
-            Self::Nsga2 => "NSGA-II",
-            Self::Dehb => "DEHB",
-            Self::Carbs => "CARBS",
-        }
-    }
-
-    /// One factual sentence on how the sampler proposes trials.
-    #[must_use]
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Random => {
-                "Random draws each trial uniformly from the box, independent of earlier results."
-            }
-            Self::Grid => {
-                "Grid walks a square lattice over the box in a fixed order, one point per trial: the largest lattice the trial budget holds."
-            }
-            Self::Qmc => {
-                "QMC draws the Sobol low-discrepancy sequence, which spreads points more evenly over the box than independent draws."
-            }
-            Self::Tpe => {
-                "TPE draws its first 10 trials uniformly (startup), then proposes points from density models of the better and worse trials so far."
-            }
-            Self::Cmaes => {
-                "CMA-ES samples generations from a multivariate normal distribution whose mean and covariance adapt to the ranked results."
-            }
-            Self::GpEi => {
-                "GP-EI draws its first 5 trials uniformly, then fits a Gaussian process to the results and proposes the point of highest expected improvement. Here its kernel uses closed-form hyperparameters, so each trial fits in a frame, and it searches a seeded random candidate set (atune's earlier GP-EI search) rather than the default Optuna-style search."
-            }
-            Self::Nsga2 => {
-                "NSGA-II breeds generations of 16 by tournament selection, simulated binary crossover and polynomial mutation; with one objective it is an elitist genetic algorithm."
-            }
-            Self::Dehb => {
-                "DEHB breeds points by differential evolution inside Hyperband brackets. Each trial trains for the 1, 3 or 9 steps its bracket assigns, so a short trial's value is its loss at that step."
-            }
-            Self::Carbs => {
-                "CARBS is cost-aware: this study has a second objective, a declared cost that rises from 1 at the left edge to 2 at the right, and CARBS searches along the frontier of value against cost. The chart shows that frontier."
-            }
-        }
-    }
-
-    /// Parses a [`Self::slug`].
-    #[must_use]
-    pub fn from_slug(slug: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|choice| choice.slug() == slug)
-    }
-
-    /// Whether the study has CARBS's second, cost objective.
-    #[must_use]
-    pub const fn has_cost(self) -> bool {
-        matches!(self, Self::Carbs)
-    }
-
-    /// Builds the sampler over `space`. DEHB and CMA-ES also come back typed,
-    /// so the controller can read DEHB's per-trial fidelity and CMA-ES's
-    /// search distribution.
-    fn build(self, space: &SpaceSchema) -> atune::Result<BuiltSampler> {
-        let mut built = BuiltSampler {
-            sampler: Arc::new(Random::new()),
-            dehb: None,
-            cmaes: None,
-        };
-        built.sampler = match self {
-            Self::Random => built.sampler,
-            Self::Grid => Arc::new(Grid::new(space.clone())?),
-            Self::Qmc => Arc::new(Qmc::new()),
-            Self::Tpe => Arc::new(Tpe::new()),
-            Self::Cmaes => {
-                let cmaes = Arc::new(Cmaes::new());
-                built.cmaes = Some(Arc::clone(&cmaes));
-                cmaes
-            }
-            // The earlier search, not the default Optuna-style one: its
-            // continuous L-BFGS refinement turns last-bit differences between
-            // the native and wasm builds' `exp`, `ln` and faer kernels into
-            // fourth-decimal differences, so the page would not list the
-            // host's trials to the displayed precision.
-            Self::GpEi => Arc::new(
-                GpEi::new()
-                    .with_optuna_search(false)
-                    .with_hyperparameter_fit(HyperFit::MedianHeuristic),
-            ),
-            Self::Nsga2 => Arc::new(Nsga2::with_population_size(NSGA2_POPULATION)?),
-            Self::Dehb => {
-                let dehb = Arc::new(Dehb::new(1, STEPS)?);
-                built.dehb = Some(Arc::clone(&dehb));
-                dehb
-            }
-            Self::Carbs => Arc::new(Carbs::new()),
-        };
-        Ok(built)
-    }
-}
-
-/// A built sampler, plus DEHB or CMA-ES typed when it is the sampler.
-struct BuiltSampler {
-    sampler: Arc<dyn Sampler>,
-    dehb: Option<Arc<Dehb>>,
-    cmaes: Option<Arc<Cmaes>>,
-}
-
-/// A scheduler (pruner or population scheduler) the demo can run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SchedulerChoice {
-    /// No scheduler: every trial is one exact evaluation.
-    None,
-    /// Median stopping.
-    Median,
-    /// Asynchronous successive halving over `1, 3, 9`.
-    Asha,
-    /// Asynchronous Hyperband over `1, 3, 9`.
-    Hyperband,
-    /// Paired Wilcoxon signed-rank pruning against the incumbent.
-    Wilcoxon,
-    /// Median, honored only once a trial stops improving.
-    Patient,
-    /// Population-based training.
-    Pbt,
-    /// Population-based bandits.
-    Pb2,
-    /// Freeze-thaw: pause, extrapolate, resume.
-    FreezeThaw,
-}
-
-impl SchedulerChoice {
-    /// Every choice, in display order.
-    pub const ALL: [Self; 9] = [
-        Self::None,
-        Self::Median,
-        Self::Asha,
-        Self::Hyperband,
-        Self::Wilcoxon,
-        Self::Patient,
-        Self::Pbt,
-        Self::Pb2,
-        Self::FreezeThaw,
-    ];
-
-    /// The stable identifier used in URLs and form values.
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Median => "median",
-            Self::Asha => "asha",
-            Self::Hyperband => "hyperband",
-            Self::Wilcoxon => "wilcoxon",
-            Self::Patient => "patient",
-            Self::Pbt => "pbt",
-            Self::Pb2 => "pb2",
-            Self::FreezeThaw => "freeze-thaw",
-        }
-    }
-
-    /// The display name.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Median => "Median",
-            Self::Asha => "ASHA",
-            Self::Hyperband => "Hyperband",
-            Self::Wilcoxon => "Wilcoxon",
-            Self::Patient => "Patient (Median)",
-            Self::Pbt => "PBT",
-            Self::Pb2 => "PB2",
-            Self::FreezeThaw => "Freeze-thaw",
-        }
-    }
-
-    /// One factual sentence on what the scheduler decides.
-    #[must_use]
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::None => "No scheduler: no trial is stopped early, forked, or paused.",
-            Self::Median => {
-                "Median prunes a trial whose loss at a step is above the median of the losses that completed trials reported at that step, once 5 trials have completed."
-            }
-            Self::Asha => {
-                "ASHA keeps the best third of the trials that reach step 1 or 3 and prunes the rest (rungs 1, 3 and 9)."
-            }
-            Self::Hyperband => {
-                "Hyperband spreads trials over ASHA brackets that start at different rungs of the same 1, 3, 9 ladder, so some trials are never stopped early."
-            }
-            Self::Wilcoxon => {
-                "Wilcoxon pairs a trial's reports step by step with the best completed trial's and prunes it when a signed-rank test finds it significantly worse."
-            }
-            Self::Patient => {
-                "Patient wraps Median and honors a prune only after a report that did not improve the trial's own best."
-            }
-            Self::Pbt => {
-                "PBT ranks trials every 3 steps; one in the bottom fifth forks a top-fifth trial, scaling its x and y by 0.8 or 1.2, and trains on from that trial's checkpoint."
-            }
-            Self::Pb2 => {
-                "PB2 forks like PBT, but chooses the new x and y with a time-varying Gaussian-process bandit instead of a random scaling."
-            }
-            Self::FreezeThaw => {
-                "Freeze-thaw pauses trials every 3 steps, extrapolates their curves, and resumes the most promising when a slot frees up; trials still paused when the budget runs out stay paused."
-            }
-        }
-    }
-
-    /// Parses a [`Self::slug`].
-    #[must_use]
-    pub fn from_slug(slug: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|choice| choice.slug() == slug)
-    }
-
-    fn build(self) -> atune::Result<Option<Arc<dyn Scheduler>>> {
-        let ladder = || AshaPruner::new(1, STEPS, REDUCTION_FACTOR);
-        Ok(Some(match self {
-            Self::None => return Ok(None),
-            Self::Median => Arc::new(MedianPruner::new()),
-            Self::Asha => Arc::new(ladder()?),
-            Self::Hyperband => Arc::new(HyperbandPruner::new(1, STEPS, REDUCTION_FACTOR)?),
-            Self::Wilcoxon => Arc::new(WilcoxonPruner::new()),
-            Self::Patient => Arc::new(Patient::new(1, Arc::new(MedianPruner::new()))),
-            Self::Pbt => Arc::new(Pbt::new(POPULATION_INTERVAL)?),
-            Self::Pb2 => Arc::new(Pb2::new(POPULATION_INTERVAL)?),
-            Self::FreezeThaw => Arc::new(FreezeThaw::new(POPULATION_INTERVAL)?),
-        }))
-    }
-}
 
 /// Why a run is paused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,189 +154,6 @@ impl TrialRecord {
     }
 }
 
-/// What a run is configured with.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RunConfig {
-    /// The function to minimize.
-    pub problem: Problem,
-    /// The sampler proposing trials.
-    pub sampler: SamplerChoice,
-    /// The scheduler deciding on reports.
-    pub scheduler: SchedulerChoice,
-    /// The study seed.
-    pub seed: u64,
-    /// How many trials a run creates.
-    pub budget: u64,
-}
-
-impl RunConfig {
-    /// A browser demo run with the defaults: seed 42, 100 trials.
-    #[must_use]
-    pub const fn demo(
-        problem: Problem,
-        sampler: SamplerChoice,
-        scheduler: SchedulerChoice,
-    ) -> Self {
-        Self {
-            problem,
-            sampler,
-            scheduler,
-            seed: DEFAULT_SEED,
-            budget: DEFAULT_BUDGET,
-        }
-    }
-
-    /// The same run from another study seed.
-    #[must_use]
-    pub const fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
-        self
-    }
-
-    /// The same run with another trial budget, raised to at least
-    /// [`MIN_BUDGET`].
-    #[must_use]
-    pub const fn with_budget(mut self, budget: u64) -> Self {
-        self.budget = clamp_budget(budget);
-        self
-    }
-
-    /// Points per axis of the Grid sampler's lattice: the largest square the
-    /// budget holds, at least 2 and at most [`MAX_GRID_SIDE`].
-    #[must_use]
-    pub const fn grid_side(&self) -> u64 {
-        let side = self.budget.isqrt();
-        if side < 2 {
-            2
-        } else if side > MAX_GRID_SIDE {
-            MAX_GRID_SIDE
-        } else {
-            side
-        }
-    }
-
-    /// The sampler's sentence for this run: [`SamplerChoice::description`],
-    /// with Grid's lattice spelled out for the budget.
-    #[must_use]
-    pub fn sampler_note(&self) -> String {
-        if self.sampler != SamplerChoice::Grid {
-            return self.sampler.description().to_owned();
-        }
-        let side = self.grid_side();
-        let points = side * side;
-        let fit = match points.cmp(&self.budget) {
-            core::cmp::Ordering::Equal => "the whole budget".to_owned(),
-            core::cmp::Ordering::Less if self.budget.isqrt() > MAX_GRID_SIDE => format!(
-                "the most atune's Grid enumerates, fewer than the {}-trial budget, so the run ends after them",
-                self.budget
-            ),
-            core::cmp::Ordering::Less => format!(
-                "the largest square lattice within the {}-trial budget, so the run ends after them",
-                self.budget
-            ),
-            core::cmp::Ordering::Greater => format!(
-                "more than the {}-trial budget, so the run stops before the lattice is complete",
-                self.budget
-            ),
-        };
-        let forks = if matches!(self.scheduler, SchedulerChoice::Pbt | SchedulerChoice::Pb2) {
-            " A fork takes a trial number, so the lattice point of that number is skipped."
-        } else {
-            ""
-        };
-        format!(
-            "Grid walks a {side} × {side} lattice over the box in a fixed order, one point per trial; the {points} points are {fit}.{forks}"
-        )
-    }
-
-    /// Whether trials are simulated training runs that report every step
-    /// (any scheduler, or DEHB's fidelities), rather than one evaluation.
-    #[must_use]
-    pub const fn trains(&self) -> bool {
-        !matches!(self.scheduler, SchedulerChoice::None)
-            || matches!(self.sampler, SamplerChoice::Dehb)
-    }
-
-    /// The scheduler's sentence for this run: [`SchedulerChoice::description`],
-    /// with cart-pole's parameters named by what they are.
-    #[must_use]
-    pub fn scheduler_note(&self) -> String {
-        let text = self.scheduler.description();
-        if self.problem.is_learner() {
-            text.replace("its x and y", "its log10 step size and log10 noise")
-                .replace("the new x and y", "the new log10 step size and log10 noise")
-        } else {
-            text.to_owned()
-        }
-    }
-
-    /// What one trial of this run is, as the page explains it.
-    #[must_use]
-    pub fn trial_note(&self) -> String {
-        if self.problem.is_learner() {
-            return self.policy_trial_note();
-        }
-        if !self.trains() {
-            return "Each trial evaluates f(x, y) once, so its value is exact.".to_owned();
-        }
-        let ceiling = self.problem.ceiling();
-        let start = if ceiling.abs() >= 10.0 {
-            format!("{ceiling:.0}")
-        } else {
-            landscape::short(ceiling)
-        };
-        let mut note = format!(
-            "Each trial is a simulated {STEPS}-step training run at its point: the loss starts near {start} and falls, with seeded noise, to exactly f(x, y) at step {STEPS}. A trial stopped early keeps its last reported loss, which lies above f(x, y); the heatmap draws it hollow."
-        );
-        if self.sampler.has_cost() && self.scheduler != SchedulerChoice::None {
-            note.push(' ');
-            note.push_str(self.scheduler.label());
-            note.push_str(
-                " ranks a single objective, so it leaves this two-objective CARBS study alone: every trial trains to the end.",
-            );
-        }
-        note
-    }
-
-    /// [`Self::trial_note`] for cart-pole: every trial is a real training run.
-    fn policy_trial_note(&self) -> String {
-        let episodes = 2 * cartpole::DIRECTIONS;
-        let mut note = format!(
-            "Each trial is a full training run in your browser: Augmented Random Search trains a fresh linear policy for {STEPS} epochs of {} iterations, each iteration {episodes} episodes at the trial's step size and noise in {} random directions, and after every epoch evaluates it on {} fixed episodes. The trial's value is the mean shortfall from 500 steps over its epochs: the area above its learning curve.",
-            cartpole::ITERATIONS,
-            cartpole::DIRECTIONS,
-            cartpole::EVAL_EPISODES,
-        );
-        if self.trains() {
-            note.push_str(
-                " The trial reports that mean so far after every epoch and checkpoints the policy's weights with it, so the scheduler decides on real learning curves: a pruned trial stops training, a PBT or PB2 fork trains on from its parent's weights and running mean with its own step size and noise, and Freeze-thaw resumes paused weights. A trial stopped early keeps its last reported value; the heatmap draws it hollow.",
-            );
-        } else {
-            note.push_str(" It reports once, after the last epoch.");
-        }
-        if self.sampler.has_cost() && self.scheduler != SchedulerChoice::None {
-            note.push(' ');
-            note.push_str(self.scheduler.label());
-            note.push_str(
-                " ranks a single objective, so it leaves this two-objective CARBS study alone: every trial trains to the end.",
-            );
-        }
-        note
-    }
-
-    /// The stable run identifier: `problem/sampler/scheduler`. Seed and
-    /// budget are separate keys.
-    #[must_use]
-    pub fn key(&self) -> String {
-        format!(
-            "{}/{}/{}",
-            self.problem.slug(),
-            self.sampler.slug(),
-            self.scheduler.slug()
-        )
-    }
-}
-
 /// The training segment a paused trial resumes into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Segment {
@@ -698,7 +202,7 @@ impl Controller {
     ///
     /// The study could not be created (an invalid space or budget).
     pub fn new(config: RunConfig) -> atune::Result<Self> {
-        let built = new_study(&config)?;
+        let built = config::new_study(&config)?;
         Ok(Self {
             config,
             evaluate: Problem::evaluate,
@@ -739,7 +243,8 @@ impl Controller {
     /// tie).
     #[must_use]
     pub fn best(&self) -> Option<&TrialRecord> {
-        self.best.and_then(|index| self.records.get(index))
+        let index = self.best?;
+        self.records.get(index)
     }
 
     /// How many distinct trials the run has created (forks included, resumes
@@ -853,7 +358,7 @@ impl Controller {
     /// The study could not be created; the controller keeps its previous
     /// configuration and run.
     pub fn apply(&mut self, config: RunConfig) -> atune::Result<()> {
-        let built = new_study(&config)?;
+        let built = config::new_study(&config)?;
         self.config = config;
         self.study = built.study;
         self.space = built.space;
@@ -1020,7 +525,7 @@ impl Controller {
     /// Suggests, evaluates, trains if the run schedules, and tells. A failure
     /// after `ask` is told as a failed trial before it is reported, so the
     /// study records why the run stopped.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one transaction, read top to bottom; each exit tells the study"
     )]
@@ -1074,11 +579,11 @@ impl Controller {
             }
         };
         let cost = config.sampler.has_cost().then(|| cost_at(problem, &params));
-        let objectives = |performance: f64| {
-            let mut values = vec![performance];
-            values.extend(cost);
-            values
-        };
+        let objective_count = 1 + usize::from(cost.is_some());
+        let mut objective_values = [0.0; 2];
+        if let Some(cost) = cost {
+            objective_values[1] = cost;
+        }
         let mut record = TrialRecord {
             number,
             sampler_seed: meta.sampler_seed,
@@ -1102,8 +607,12 @@ impl Controller {
                 }
             };
             record.value = value;
+            objective_values[0] = value;
             study
-                .tell(ctx, Outcome::from(objectives(value)))
+                .tell(
+                    ctx,
+                    Outcome::from(objective_values[..objective_count].to_vec()),
+                )
                 .map_err(|error| format!("recording the trial failed: {error}"))?;
             return Ok(record);
         }
@@ -1134,7 +643,8 @@ impl Controller {
                 let _ = study.tell_failed(ctx, &message);
                 return Err(message);
             }
-            match ctx.report(step, &objectives(value)) {
+            objective_values[0] = value;
+            match ctx.report(step, &objective_values[..objective_count]) {
                 Ok(()) => {}
                 Err(Error::TrialPruned) => {
                     record.outcome = TrialOutcome::Pruned { step };
@@ -1161,8 +671,12 @@ impl Controller {
         let value = reported.unwrap_or_else(|| trainer.current());
         record.value = value;
         record.policy = trainer.policy();
+        objective_values[0] = value;
         study
-            .tell(ctx, Outcome::from(objectives(value)))
+            .tell(
+                ctx,
+                Outcome::from(objective_values[..objective_count].to_vec()),
+            )
             .map_err(|error| format!("recording the trial failed: {error}"))?;
         Ok(record)
     }
@@ -1314,81 +828,6 @@ fn fork_parent(snapshot: &StudySnapshot, number: u64) -> Option<u64> {
     view.all()
         .find(|trial| trial.id == parent)
         .map(|trial| trial.number.get())
-}
-
-/// The declared space: continuous over each bound, or the stepped lattice the
-/// Grid sampler enumerates.
-fn space(config: &RunConfig) -> atune::Result<SpaceSchema> {
-    let specs = config
-        .problem
-        .bounds()
-        .iter()
-        .map(|bound| {
-            let distribution = if config.sampler == SamplerChoice::Grid {
-                let step = (bound.high - bound.low) / grid_intervals(config);
-                Distribution::float_step(bound.low, bound.high, step)?
-            } else {
-                Distribution::float(bound.low, bound.high)?
-            };
-            ParamSpec::new(bound.name, distribution)
-        })
-        .collect::<atune::Result<Vec<_>>>()?;
-    SpaceSchema::new(specs)
-}
-
-/// The intervals per axis of Grid's lattice: one fewer than its points.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the side is at most 1024, exact in f64"
-)]
-fn grid_intervals(config: &RunConfig) -> f64 {
-    (config.grid_side() - 1) as f64
-}
-
-/// Raises a requested budget to at least [`MIN_BUDGET`]; there is no upper
-/// limit.
-#[must_use]
-pub const fn clamp_budget(budget: u64) -> u64 {
-    if budget < MIN_BUDGET {
-        MIN_BUDGET
-    } else {
-        budget
-    }
-}
-
-/// A fresh study for a configuration, with its space and typed samplers.
-struct NewStudy {
-    study: Study,
-    space: SpaceSchema,
-    dehb: Option<Arc<Dehb>>,
-    cmaes: Option<Arc<Cmaes>>,
-}
-
-fn new_study(config: &RunConfig) -> atune::Result<NewStudy> {
-    let space = space(config)?;
-    let BuiltSampler {
-        sampler,
-        dehb,
-        cmaes,
-    } = config.sampler.build(&space)?;
-    let mut study_config = StudyConfig::new(config.problem.name())
-        .with_seed(config.seed)
-        .with_space(space.clone());
-    if config.sampler.has_cost() {
-        study_config = study_config.with_directions([Direction::Minimize, Direction::Minimize])?;
-    }
-    let mut builder = Study::builder()
-        .sampler(sampler)
-        .budget(Budget::trials(config.budget));
-    if let Some(scheduler) = config.scheduler.build()? {
-        builder = builder.scheduler(scheduler);
-    }
-    Ok(NewStudy {
-        study: builder.create(study_config)?,
-        space,
-        dehb,
-        cmaes,
-    })
 }
 
 #[cfg(test)]
@@ -1932,7 +1371,7 @@ mod tests {
             );
 
             let generation = run.generation();
-            assert!(run.reset().is_ok());
+            run.reset().expect("reset succeeds");
             assert_eq!(run.generation(), generation + 1);
             assert_eq!(run.status(), &Status::Ready);
             assert!(run.records().is_empty() && run.best().is_none() && run.snapshot().is_none());
@@ -1975,7 +1414,8 @@ mod tests {
         let mut run = controller(rastrigin(SamplerChoice::Random));
         assert!(run.start());
         assert!(run.tick());
-        assert!(run.select_sampler(SamplerChoice::Cmaes).is_ok());
+        run.select_sampler(SamplerChoice::Cmaes)
+            .expect("CMA-ES sampler selection succeeds");
         assert_eq!(run.config().sampler, SamplerChoice::Cmaes);
         assert_eq!(run.status(), &Status::Ready);
         assert_eq!(run.generation(), 1);
@@ -1989,10 +1429,8 @@ mod tests {
             SamplerChoice::Carbs,
             SchedulerChoice::Hyperband,
         );
-        assert!(
-            run.reconfigure(target.problem.clone(), target.sampler, target.scheduler)
-                .is_ok()
-        );
+        run.reconfigure(target.problem.clone(), target.sampler, target.scheduler)
+            .expect("valid target reconfiguration");
         assert_eq!(run.config(), &target);
         assert_eq!(run.generation(), 2);
         run_to_end(&mut run);
@@ -2024,12 +1462,14 @@ mod tests {
             assert!(message.contains("non-finite"), "{message}");
             assert!(run.records().len() < 100);
             assert!(!run.start() && !run.tick() && !run.step());
-            let failed = run.study.view().map(|view| {
-                view.all()
-                    .filter(|trial| trial.state == TrialState::Failed)
-                    .count()
-            });
-            assert_eq!(failed.ok(), Some(1));
+            let failed = run
+                .study
+                .view()
+                .expect("the failed run's study is readable")
+                .all()
+                .filter(|trial| trial.state == TrialState::Failed)
+                .count();
+            assert_eq!(failed, 1);
         }
     }
 

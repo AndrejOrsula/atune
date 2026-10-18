@@ -15,21 +15,14 @@
 //! point: if the guarantee is real it is observable from outside the crate.
 
 #![cfg(feature = "remote")]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "an integration test may panic and compare exact values"
+    reason = "integration test helpers may unwrap"
 )]
-#![allow(
+#![expect(
     clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
     reason = "fixture sizes and report payloads are small, exact integers"
-)]
-#![allow(
-    clippy::too_many_lines,
-    reason = "a scale scenario reads better as one narrative than as split halves"
 )]
 
 use atune::remote::{ServeConfig, serve_with};
@@ -159,7 +152,7 @@ fn dense_trial(
 /// `Arc::clone(&x)` infers its argument from the *expected* type, so the
 /// unsizing coercion needs a named return type to land on.
 fn shared(backend: &Arc<MemStorage>) -> Arc<dyn Storage> {
-    backend.clone()
+    Arc::<MemStorage>::clone(backend)
 }
 
 /// Serves `backend` on an ephemeral loopback port and returns its address.
@@ -802,12 +795,12 @@ impl Storage for HookedBackend {
     fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
         let snapshot = self.inner.read_snapshot(request)?;
         if let Some(block) = &self.block_snapshot {
-            if let Some(sender) = block
+            let sender = block
                 .entered
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
+                .take();
+            if let Some(sender) = sender {
                 sender.send(()).unwrap();
             }
             block
@@ -824,12 +817,12 @@ impl Storage for HookedBackend {
     }
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         if let Some(block) = &self.block_sync {
-            if let Some(sender) = block
+            let sender = block
                 .entered
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
+                .take();
+            if let Some(sender) = sender {
                 sender.send(()).unwrap();
             }
             block
@@ -1077,7 +1070,7 @@ fn an_evicted_sync_limited_session_requires_a_whole_walk_restart() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let config = ServeConfig::new().with_max_page_session_entries(1);
-    let server_backend: Arc<dyn Storage> = backend.clone();
+    let server_backend: Arc<dyn Storage> = Arc::<MemStorage>::clone(&backend);
     thread::spawn(move || serve_with(server_backend, listener, config));
 
     let first = RemoteStorage::connect(addr).unwrap();

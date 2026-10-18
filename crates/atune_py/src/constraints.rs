@@ -1,6 +1,5 @@
 //! Named Python constraints projected onto core's positional finite vector.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
@@ -11,29 +10,12 @@ use crate::errors::{AtuneError, err_to_py};
 /// Binding-owned metadata, portable through the existing user-attribute seam.
 pub(crate) const KEYS_ATTR: &str = "atune_py.constraint_keys";
 
-/// Exactly the ordering used by Optuna 5's named-constraint importer:
-/// arbitrary-length unsigned decimals first, numeric value then lexical tie.
-fn key_cmp(a: &str, b: &str) -> Ordering {
-    let numeric = |key: &str| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit());
-    match (numeric(a), numeric(b)) {
-        (true, true) => {
-            let left = a.trim_start_matches('0');
-            let right = b.trim_start_matches('0');
-            left.len()
-                .cmp(&right.len())
-                .then_with(|| left.cmp(right))
-                .then_with(|| a.cmp(b))
-        }
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => a.cmp(b),
-    }
-}
-
-/// Sorts names and values together, without a numeric-width limit on names.
+/// Sorts names and values together, without a numeric-width limit on names,
+/// in the key order the Optuna importer uses
+/// ([`compare_keys`](atune_facade::constraint_order::compare_keys)).
 pub(crate) fn ordered(values: &BTreeMap<String, f64>) -> (Vec<String>, Vec<f64>) {
     let mut entries: Vec<_> = values.iter().collect();
-    entries.sort_by(|(a, _), (b, _)| key_cmp(a, b));
+    entries.sort_by(|(a, _), (b, _)| atune_facade::constraint_order::compare_keys(a, b));
     entries
         .into_iter()
         .map(|(key, value)| (key.clone(), *value))
@@ -77,10 +59,10 @@ pub(crate) fn validate_keys(study: &atune_facade::Study, keys: &[String]) -> PyR
     if keys.is_empty() {
         return Ok(());
     }
-    let attrs = study.user_attrs().map_err(err_to_py)?;
-    let expected = if let Some(value) = attrs.get(KEYS_ATTR) {
+    let mut attrs = study.user_attrs().map_err(err_to_py)?;
+    let expected = if let Some(value) = attrs.remove(KEYS_ATTR) {
         Some(
-            serde_json::from_value::<Vec<String>>(value.clone())
+            serde_json::from_value::<Vec<String>>(value)
                 .map_err(|_| AtuneError::new_err("invalid atune_py.constraint_keys metadata"))?,
         )
     } else {

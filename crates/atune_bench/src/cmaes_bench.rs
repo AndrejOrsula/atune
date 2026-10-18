@@ -62,6 +62,7 @@
 //! [`Cmaes`]: atune::cmaes::Cmaes
 
 use crate::isotropic_es::IsotropicEs;
+use crate::kernel;
 use crate::sampler::SamplerKind;
 use atune::cmaes::Cmaes;
 use atune_core::Result;
@@ -82,10 +83,10 @@ use std::sync::Arc;
 /// for a searcher with no notion of scale.)
 pub const CONDITION: f64 = 1e4;
 
-/// A dimension count as an exact `f64` (the counts here are tiny, so the `u16`
-/// hop is lossless and no `as` cast is needed).
+/// A dimension count as an exact `f64`, without an `as` cast. The `u32` hop is
+/// lossless for any dimension whose vectors fit in memory.
 fn exact(n: usize) -> f64 {
-    f64::from(u16::try_from(n.max(1)).unwrap_or(u16::MAX))
+    f64::from(u32::try_from(n.max(1)).unwrap_or(u32::MAX))
 }
 
 // ================================================================== the landscapes
@@ -382,7 +383,7 @@ impl Landscape {
 /// The base function of `kind` at `y`, whose global minimum is `0` at `y = 0`.
 fn base_value(kind: Kind, y: &[f64]) -> f64 {
     match kind {
-        Kind::Sphere => y.iter().map(|v| v * v).sum(),
+        Kind::Sphere => kernel::sphere(y),
         Kind::Rosenbrock => {
             // Written in `u = y + 1` so the classic minimizer `u = 1` becomes
             // `y = 0`, keeping "the minimizer is `shift`" true for every kind.
@@ -401,12 +402,7 @@ fn base_value(kind: Kind, y: &[f64]) -> f64 {
                 })
                 .sum()
         }
-        Kind::Rastrigin => {
-            10.0 * exact(y.len())
-                + y.iter()
-                    .map(|v| v.mul_add(*v, -10.0 * (2.0 * std::f64::consts::PI * v).cos()))
-                    .sum::<f64>()
-        }
+        Kind::Rastrigin => kernel::rastrigin(exact(y.len()), y),
         Kind::Ellipsoid { condition } => {
             // Coefficient `cond^(i/(d−1))`: `1` on the flattest axis, `cond` on
             // the stiffest, geometrically spaced in between — so the Hessian's
@@ -482,8 +478,8 @@ pub fn rotation_matrix(dim: usize) -> Vec<f64> {
     let mut r = vec![0.0; dim.saturating_mul(dim)];
     for k in 0..dim {
         for j in 0..dim {
-            // `2k + 1` and `2j + 1` stay far inside `u16` for any dimension a
-            // benchmark declares, so `exact` converts them losslessly.
+            // `2k + 1` and `2j + 1` stay far inside `u32` for any dimension
+            // whose `dim × dim` matrix fits in memory, so `exact` is lossless.
             let angle = std::f64::consts::PI * exact(2 * k + 1) * exact(2 * j + 1) / (4.0 * n);
             if let Some(slot) = r.get_mut(k * dim + j) {
                 *slot = scale * angle.cos();
@@ -750,11 +746,7 @@ fn report_from_study(landscape: &Landscape, study: &Study, label: &str) -> Resul
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{CONDITION, Landscape, Searcher, rayleigh, rotation_matrix, run};
     use atune_core::space::{Assignment, ParamValue};
@@ -785,6 +777,13 @@ mod tests {
                 landscape.name()
             );
         }
+    }
+
+    #[test]
+    fn rastrigin_stays_zero_at_its_minimizer_past_u16_dimensions() {
+        let landscape = Landscape::rastrigin(70_000).unwrap();
+        let value = landscape.eval(&point(landscape.shift()));
+        assert!(value.abs() < 1e-9, "f(minimizer) = {value}");
     }
 
     #[test]

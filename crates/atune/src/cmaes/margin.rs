@@ -263,7 +263,7 @@ pub(super) fn norm_cdf(x: f64) -> f64 {
 /// `p` is clamped into `[1e-15, 1 − 1e-15]`, so the function is total and
 /// finite. `√(χ²₁ quantile at 1 − 2p)`, the reference's spelling, is the same
 /// number.
-#[allow(
+#[expect(
     clippy::unreadable_literal,
     clippy::excessive_precision,
     reason = "these are the published Acklam coefficients, verbatim"

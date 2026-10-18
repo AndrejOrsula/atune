@@ -1,7 +1,5 @@
 //! Executable storage-count, artifact, and cleanup coverage for the overhead arm.
 #![cfg(feature = "overhead")]
-// Test assertions may panic; production paths return errors.
-#![allow(clippy::unwrap_used)]
 
 use serde_json::Value;
 use std::process::Command;
@@ -61,7 +59,9 @@ fn tiny_storage_arm_reaches_counts_and_removes_files() {
         let q1 = row["q1_ns"].as_f64().unwrap();
         let q3 = row["q3_ns"].as_f64().unwrap();
         let median = row["median_ns"].as_f64().unwrap();
-        assert!(q1 > 0.0 && q1 <= median && median <= q3);
+        assert!(q1 > 0.0, "q1 {q1} is positive");
+        assert!(q1 <= median, "q1 {q1} is at most the median {median}");
+        assert!(median <= q3, "the median {median} is at most q3 {q3}");
         // The binary writes exactly `q3 - q1`.
         assert_eq!(
             row["iqr_ns"].as_f64().unwrap().to_bits(),

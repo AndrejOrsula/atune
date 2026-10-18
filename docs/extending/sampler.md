@@ -128,6 +128,10 @@ typed, versioned blob and take it back in `restore_state`; the framework persist
 it under the study's sampler scope and hands it back on resume. The two must
 round-trip **exactly**, and a blob whose version you no longer understand is an
 error to report, not a struct to guess at.
+Call `StateBlob::ensure_schema` before decoding: it refuses a blob from another
+sampler, or at a version you do not migrate, as
+[`Error::Incompatible`](../reference/errors.md#errorincompatible), the variant
+every built-in restore uses for persisted state it cannot read.
 
 That is the whole reason state is data here rather than object innards: a pickled
 sampler cannot cross a process boundary, and a study that resumes with a

@@ -72,6 +72,8 @@ mod study;
 mod trial;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 use convert::directions_from_py;
@@ -164,7 +166,7 @@ use study::{HandleSettings, Study};
     target_value=None,
     resource_unit=None,
 ))]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "this is the single public entry point; each argument is an Optuna-familiar knob"
 )]
@@ -378,7 +380,7 @@ fn resource_unit_from_py(unit: &str) -> PyResult<atune_facade::study::ResourceUn
     fan_sync_steps=None,
     target_value=None,
 ))]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "the reopen entry point mirrors create_study's keywords"
 )]
@@ -750,7 +752,10 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// `--all-features` `pyo3/extension-module` suppresses the link and any target
 /// that calls this fails to link; that was already true of this crate's own
 /// test binary before `atune_dev` existed.
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "PyO3's module registration expands to a bare `unsafe` block; see the comment inside"
+)]
 pub fn init_python() {
     use std::sync::Once;
     static REGISTER: Once = Once::new();

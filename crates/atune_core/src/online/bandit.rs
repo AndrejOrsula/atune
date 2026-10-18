@@ -28,7 +28,9 @@
 //! # Hot path
 //!
 //! Both [`select`](MabcEngine::select) and [`observe`](MabcEngine::observe) are
-//! `O(clusters × arms)` (arms is a small constant) and **allocation-free**: the
+//! `O(clusters × arms)` (arms is a small constant) and **allocation-free**,
+//! except that `observe` rescans a cluster's window, `O(window)`, on the
+//! exceptional path where a reward sum stops being finite: the
 //! per-arm stats and the fixed-capacity ring buffer are sized once at
 //! construction, and the hot path only mutates them in place — no `Vec` growth,
 //! no `Box`, no `format!`. The
@@ -112,10 +114,6 @@ impl MabcEngine {
 
     /// Writes each cluster's UCB-selected arm value into `out` and records it as
     /// that cluster's active arm. Allocation-free.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "ring_len is a tiny round count, exact in f64"
-    )]
     pub(crate) fn select(&mut self, out: &mut [f64]) {
         for (cluster, slot) in self.clusters.iter_mut().zip(out.iter_mut()) {
             // t = the number of rounds currently in the window; ln 1 = 0 keeps the
@@ -152,6 +150,7 @@ impl MabcEngine {
         let window = self.window as usize;
         for cluster in &mut self.clusters {
             let arm = cluster.active;
+            let mut recompute_arm = None;
             // Evict the oldest round if the window is already full, subtracting it
             // from its arm before it is overwritten (the sliding part).
             if cluster.ring_len >= self.window {
@@ -160,6 +159,9 @@ impl MabcEngine {
                 {
                     a.win_count = a.win_count.saturating_sub(1);
                     a.win_sum -= old_reward;
+                    if !a.win_sum.is_finite() || !old_reward.is_finite() {
+                        recompute_arm = Some(old_arm);
+                    }
                 }
             } else {
                 cluster.ring_len += 1;
@@ -173,6 +175,26 @@ impl MabcEngine {
             if let Some(a) = cluster.arms.get_mut(arm) {
                 a.win_count += 1;
                 a.win_sum += signed;
+            }
+            if let Some(recompute_arm) = recompute_arm {
+                // Subtraction cannot recover a finite sum from NaN or infinity.
+                // Rebuild only on that exceptional path, after the new round is
+                // in the ring, so a same-arm replacement is counted exactly once.
+                // Start at the next eviction slot to preserve chronological
+                // accumulation order when the ring has wrapped.
+                let ring_len = cluster.ring.len();
+                let mut recovered_sum = 0.0;
+                for offset in 0..ring_len {
+                    let ring_index = (cluster.ring_head + offset) % ring_len;
+                    if let Some(&(entry_arm, reward)) = cluster.ring.get(ring_index)
+                        && entry_arm == recompute_arm
+                    {
+                        recovered_sum += reward;
+                    }
+                }
+                if let Some(a) = cluster.arms.get_mut(recompute_arm) {
+                    a.win_sum = recovered_sum;
+                }
             }
         }
     }
@@ -203,9 +225,8 @@ impl MabcEngine {
 
 #[cfg(test)]
 #[allow(
-    clippy::unwrap_used,
     clippy::float_cmp,
-    reason = "unit tests may panic and compare exact reproduced constants"
+    reason = "unit tests compare exact reproduced constants"
 )]
 mod tests {
     use super::MabcEngine;
@@ -268,6 +289,77 @@ mod tests {
             engine.clusters[0].arms[0].win_sum, 7.0,
             "a window that kept 3 rounds would sum arm0 to 7"
         );
+    }
+
+    /// A non-finite return stops affecting the bandit once its round leaves the
+    /// window. Later finite returns still determine the arm ranking.
+    #[test]
+    fn evicting_nonfinite_rewards_restores_finite_arm_sums_and_ranking() {
+        for invalid_reward in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut engine = MabcEngine::new(&[vec![10.0, 20.0]], 2, 0.0);
+            let mut out = [0.0];
+            let positive_infinity = invalid_reward == f64::INFINITY;
+
+            engine.select(&mut out);
+            assert_eq!(out[0], 10.0);
+            engine.observe(Direction::Maximize, invalid_reward);
+
+            engine.select(&mut out);
+            // A +∞ mean ties an unpulled arm's +∞ UCB, so the lowest-index
+            // arm remains selected. NaN and -∞ leave arm 1 as the winner.
+            assert_eq!(out[0], if positive_infinity { 10.0 } else { 20.0 });
+            engine.observe(Direction::Maximize, 0.0);
+
+            // The invalid round is evicted by this observation. For NaN and
+            // -∞, arm 1 is selected and evicts arm 0's invalid reward. For
+            // +∞, arm 0 is selected again and evicts its own invalid reward.
+            engine.select(&mut out);
+            assert_eq!(out[0], if positive_infinity { 10.0 } else { 20.0 });
+            engine.observe(Direction::Maximize, 100.0);
+            let expected_sum = if positive_infinity { 100.0 } else { 0.0 };
+            assert_eq!(
+                engine.clusters[0].arms[0].win_sum, expected_sum,
+                "arm 0 sum after evicting {invalid_reward}"
+            );
+
+            // NaN/-∞ leave arm 0 unpulled; +∞ leaves arm 1 unpulled. Each must
+            // be explored first. Then arm 0's retained finite reward ranks it
+            // above arm 1 in both traces.
+            engine.select(&mut out);
+            assert_eq!(
+                out[0],
+                if positive_infinity { 20.0 } else { 10.0 },
+                "unpulled-arm priority after {invalid_reward}"
+            );
+            engine.observe(
+                Direction::Maximize,
+                if positive_infinity { 0.0 } else { 101.0 },
+            );
+            engine.select(&mut out);
+            assert_eq!(out[0], 10.0, "finite arm ranking after {invalid_reward}");
+        }
+    }
+
+    /// Exceptional recovery folds a wrapped ring from oldest to newest, so a
+    /// finite sequence that temporarily overflowed recovers its logical sum.
+    #[test]
+    fn finite_overflow_recovery_follows_wrapped_ring_order() {
+        let mut engine = MabcEngine::new(&[vec![10.0]], 3, 0.0);
+        let mut out = [0.0];
+        let largest = f64::MAX;
+
+        for reward in [largest, largest, -largest] {
+            engine.select(&mut out);
+            engine.observe(Direction::Maximize, reward);
+        }
+        assert!(engine.clusters[0].arms[0].win_sum.is_infinite());
+
+        // Evict the first `largest` and wrap the ring. Chronological order for
+        // the retained values is [largest, -largest, largest], summing to the
+        // finite maximum. Physical slot order would still overflow.
+        engine.select(&mut out);
+        engine.observe(Direction::Maximize, largest);
+        assert_eq!(engine.clusters[0].arms[0].win_sum, largest);
     }
 
     /// Minimize is Maximize on the negated reward: the lower-reward arm is chosen.

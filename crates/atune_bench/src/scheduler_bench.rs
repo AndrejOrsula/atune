@@ -231,11 +231,6 @@ fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "unit tests may panic and compare exact constants"
-)]
 mod tests {
     use super::run;
     use crate::synthetic::{LabeledCurve, LearningCurve};

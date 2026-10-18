@@ -36,7 +36,7 @@ use crate::trial::TrialMeta;
 ///
 /// # Bracket assignment
 ///
-/// [`bracket_of`]`(study, trial_number, n_brackets)` —
+/// <code>[bracket_of]\(study, trial_number, n_brackets)</code> —
 /// `crc32(study ‖ trial_number) mod n_brackets`. It is a pure function of
 /// identifiers every worker already has, so no bracket-assignment table is
 /// shared or persisted: two processes place the same trial in the same bracket
@@ -220,12 +220,6 @@ impl Scheduler for HyperbandPruner {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::super::rung::bracket_of;
     use super::HyperbandPruner;

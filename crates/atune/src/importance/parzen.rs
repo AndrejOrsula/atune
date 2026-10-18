@@ -453,7 +453,7 @@ fn row_normalize(row: &mut [f64]) {
 // PED-ANOVA works with (grids <= 50, trial counts well under 2^53) and saturate
 // rather than wrap otherwise, so none can panic.
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "grid index / count to f64; values are far below 2^53"
 )]
@@ -461,7 +461,7 @@ fn usize_to_f64(value: usize) -> f64 {
     value as f64
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "integer bound to f64; ranges beyond 2^53 lose resolution by design, matching the transform layer"
 )]
@@ -469,7 +469,7 @@ fn int_to_f64(value: i64) -> f64 {
     value as f64
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "trial count to f64; counts are far below 2^53"
 )]
@@ -482,7 +482,7 @@ fn usize_from_u32(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "non-negative, integer-valued input; `as` saturates and maps NaN to 0"
@@ -497,7 +497,7 @@ fn f64_to_usize(value: f64) -> usize {
     }
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "non-negative, integer-valued input; `as` saturates and maps NaN to 0"

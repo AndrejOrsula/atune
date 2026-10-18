@@ -1,9 +1,8 @@
 //! Failover's bounded outbox traversal and all-or-nothing replay probes.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used,
     reason = "the test uses small deterministic fixtures"
 )]
 
@@ -81,7 +80,8 @@ impl TrialLifecycleStorage for ScriptedLifecycle {
     }
 
     fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
-        if let Some(page) = self.pages.lock().expect("page script lock").pop_front() {
+        let scripted = self.pages.lock().expect("page script lock").pop_front();
+        if let Some(page) = scripted {
             return page;
         }
         self.delegate().list_outbox_page(request)

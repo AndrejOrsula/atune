@@ -1,9 +1,5 @@
 //! Protocol, schedule, and independently calculated numerical regressions.
-#![allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests compare exact deterministic state and may unwrap"
-)]
+#![expect(clippy::float_cmp, reason = "tests compare exact deterministic state")]
 
 use super::*;
 use atune_core::space::{ParamSpec, ParamValue};
@@ -134,22 +130,22 @@ fn initial_survivors_and_exploit_are_exact() {
 fn report_protocol_and_inactive_slots() {
     let mut p = population();
     let pristine = p.snapshot().unwrap();
-    assert!(p.decide().is_err());
+    p.decide().unwrap_err();
     assert_eq!(p.snapshot().unwrap(), pristine);
-    assert!(p.report(0, 1.0, true).is_err());
-    assert!(p.report_start(16, 0.0).is_err());
+    p.report(0, 1.0, true).unwrap_err();
+    p.report_start(16, 0.0).unwrap_err();
     p.report_start(0, 0.0).unwrap();
-    assert!(p.report_start(0, 0.0).is_err());
+    p.report_start(0, 0.0).unwrap_err();
     p.report(0, -1.0, true).unwrap();
-    assert!(p.report(0, 0.0, true).is_err());
+    p.report(0, 0.0, true).unwrap_err();
     for slot in 1..16 {
         p.report_start(slot, 0.0).unwrap();
         p.report(slot, count_as_f64(slot), true).unwrap();
     }
     p.decide().unwrap();
-    assert!(p.report(0, 0.0, true).is_err());
-    assert!(p.report_start(15, 0.0).is_err());
-    assert!(p.decide().is_err());
+    p.report(0, 0.0, true).unwrap_err();
+    p.report_start(15, 0.0).unwrap_err();
+    p.decide().unwrap_err();
 }
 
 #[test]
@@ -167,8 +163,8 @@ fn last_two_steps_and_once_only_floor_split() {
     }
     assert_eq!(steps, [5.0, 5.0, 5.0, 4.0, 5.0]);
     assert_eq!(p.clock(), 24.0);
-    assert!(p.decide().is_err());
-    assert!(p.report(0, 1.0, true).is_err());
+    p.decide().unwrap_err();
+    p.report(0, 1.0, true).unwrap_err();
     let mut p = Ipbt::builder(space(), 2, 23.0, 5.0)
         .oversample(1)
         .build()
@@ -645,42 +641,39 @@ fn snapshot_rejects_wrong_kind_version_configuration_and_corruption_atomically()
     let original = p.state.clone();
     let mut wrong = blob.clone();
     wrong.kind = "elsewhere".into();
-    assert!(p.restore(&wrong).is_err());
+    p.restore(&wrong).unwrap_err();
     let mut wrong = blob.clone();
     wrong.version = 2;
-    assert!(p.restore(&wrong).is_err());
+    p.restore(&wrong).unwrap_err();
     let mut other = Ipbt::builder(space(), 8, 1000.0, 1.0)
         .seed(8)
         .history(8)
         .build()
         .unwrap();
-    assert!(other.restore(&blob).is_err());
+    other.restore(&blob).unwrap_err();
     let mut other = Ipbt::builder(space(), 8, 1000.0, 1.0)
         .seed(7)
         .history(9)
         .build()
         .unwrap();
-    assert!(other.restore(&blob).is_err());
+    other.restore(&blob).unwrap_err();
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.members[15].source = Some(usize::MAX);
-    assert!(
-        p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
-            .is_err()
-    );
+
+    p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+        .unwrap_err();
     assert_eq!(p.state, original);
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.rows[0].source = usize::MAX;
-    assert!(
-        p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
-            .is_err()
-    );
+
+    p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+        .unwrap_err();
     assert_eq!(p.state, original);
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.members[15].theta[0] = -1.0;
-    assert!(
-        p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
-            .is_err()
-    );
+
+    p.restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
+        .unwrap_err();
 }
 
 #[test]

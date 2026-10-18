@@ -73,7 +73,6 @@ pub const ITERATIONS: u32 = 2;
 
 /// Training draws per epoch: per iteration and direction, one sign per weight
 /// and one start-state component per state variable.
-#[allow(clippy::cast_possible_truncation, reason = "the product is 72")]
 const DRAWS_PER_EPOCH: u64 =
     ((WEIGHTS + size_of::<State>() / size_of::<f64>()) * DIRECTIONS) as u64 * ITERATIONS as u64;
 
@@ -152,11 +151,12 @@ pub fn cos(x: f64) -> f64 {
 
 /// `10^x` from basic arithmetic: `x = n + f` with `n = ⌊x⌋`, `10^f` as
 /// `exp(f ln 10 / 16)¹⁶` by a degree-11 Taylor polynomial, and `10^|n|` by
-/// exact multiplication (for `|n| ≤ 22`). Within `1e-14` relative of
-/// `f64::powf` on `[−22, 22]`; outside, the result is clamped to `1e±22`
-/// times `10^f`.
+/// exact multiplication (for `|n| ≤ 22`).
+///
+/// Within `1e-14` relative of `f64::powf` on `[−22, 22]`; outside, the result
+/// is clamped to `1e±22` times `10^f`.
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "the integer part is clamped to ±22 first"
 )]
@@ -315,7 +315,7 @@ impl Learner {
     /// The value to report: the mean shortfall over the completed epochs, or
     /// the current policy's shortfall before the first.
     #[must_use]
-    #[allow(clippy::cast_precision_loss, reason = "epoch counts are a few dozen")]
+    #[expect(clippy::cast_precision_loss, reason = "epoch counts are a few dozen")]
     pub fn value(&self) -> f64 {
         if self.epoch == 0 {
             evaluate(&self.weights)
@@ -332,7 +332,7 @@ impl Learner {
     }
 
     /// One ARS iteration at `hyper`.
-    #[allow(clippy::cast_precision_loss, reason = "direction counts are a handful")]
+    #[expect(clippy::cast_precision_loss, reason = "direction counts are a handful")]
     pub fn iterate(&mut self, hyper: Hyper) {
         let mut deltas = [[0.0; WEIGHTS]; DIRECTIONS];
         let mut returns = [[0.0; 2]; DIRECTIONS];
@@ -416,7 +416,7 @@ impl Learner {
             return None;
         }
         let shortfall = f64::from_bits(number()?);
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "the epoch is at most 2³², exact in f64"
         )]

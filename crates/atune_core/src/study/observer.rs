@@ -164,7 +164,7 @@ where
 pub struct TracingObserver;
 
 impl StudyObserver for TracingObserver {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one structured-log arm per event variant; splitting would scatter the mapping"
     )]

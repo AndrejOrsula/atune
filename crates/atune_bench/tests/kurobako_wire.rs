@@ -44,8 +44,7 @@
 //! [`an_exhausted_search_space_keeps_answering_instead_of_failing_the_run`] run
 //! on.
 
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
     clippy::panic,
     clippy::float_cmp,
@@ -504,7 +503,8 @@ fn every_captured_session_is_answered_message_for_message() {
         let received_types = types(&received);
         let asks = sent_types.iter().filter(|t| *t == "ASK_CALL").count();
         let tells = sent_types.iter().filter(|t| *t == "TELL_CALL").count();
-        assert!(asks > 0 && tells > 0, "{name}: a session with no work");
+        assert!(asks > 0, "{name}: a session with no asks");
+        assert!(tells > 0, "{name}: a session with no tells");
 
         assert_eq!(
             received_types

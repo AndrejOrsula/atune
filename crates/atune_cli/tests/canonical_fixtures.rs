@@ -1,9 +1,6 @@
-#![allow(
+#![expect(
     clippy::expect_used,
-    clippy::float_cmp,
     clippy::panic,
-    clippy::unwrap_used,
-    missing_docs,
     reason = "cross-surface fixture checks use direct exact assertions"
 )]
 //! End-to-end checks over the immutable canonical journals.

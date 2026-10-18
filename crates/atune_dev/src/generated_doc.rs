@@ -366,12 +366,6 @@ fn drift(doc: &dyn GeneratedDoc, expected: &str, actual: &str) -> Error {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{GeneratedDoc, drift, normalise_final_newline, splice};
     use crate::error::{Error, Result};

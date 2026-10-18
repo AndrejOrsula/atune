@@ -5,22 +5,19 @@
 //! The trait-level contract is asserted by the shared conformance suite, which
 //! runs against this backend in `tests/sqlite_storage.rs`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
+#![expect(
     clippy::unreachable,
-    clippy::float_cmp,
     clippy::too_many_lines,
-    reason = "tests may panic and compare exact constants"
+    reason = "tests reject impossible variants with `unreachable!`, and some cover many columns"
 )]
 
 use super::encode::{
     TAG_NAN, TAG_NEG_ZERO, join_f64, param_columns, param_from_columns, scope_key, seq_bound,
-    split_f64, state_from_text, state_text, to_i64, to_u64,
+    split_f64, state_from_text, to_i64, to_u64,
 };
 use super::schema::SCHEMA_VERSION;
 use super::{MAX_BUSY_TIMEOUT_MILLIS, SqliteOptions, SqliteStorage};
+use crate::test_support::TempDir;
 use atune_core::OperationId;
 use atune_core::error::Error;
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -48,7 +45,6 @@ use atune_core::study::{StudyBuilder, StudyConfig, StudyReader};
 use atune_core::trial::{TrialState, TrialTemplate};
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,8 +236,8 @@ fn the_two_untellable_floats_travel_as_tags() {
             .is_sign_negative()
     );
     // Neither column set, or both, is corruption — reported, never guessed at.
-    assert!(join_f64("x", None, None).is_err());
-    assert!(join_f64("x", Some(1.0), Some("nonsense")).is_err());
+    join_f64("x", None, None).unwrap_err();
+    join_f64("x", Some(1.0), Some("nonsense")).unwrap_err();
 }
 
 // =========================================================================
@@ -286,9 +282,57 @@ fn every_trial_state_round_trips_through_its_text() {
         TrialState::Pruned,
         TrialState::Failed,
     ] {
-        assert_eq!(state_from_text(state_text(state)).unwrap(), state);
+        assert_eq!(state_from_text(state.as_str()).unwrap(), state);
     }
-    assert!(state_from_text("zombie").is_err());
+    state_from_text("zombie").unwrap_err();
+}
+
+/// The text columns hold the exact spellings people query by, so a change to
+/// the core enums' text cannot silently rewrite stored rows.
+#[test]
+fn directions_and_states_are_stored_as_their_stable_text() {
+    use atune_core::study::Direction;
+
+    let storage = SqliteStorage::in_memory().unwrap();
+    let config = StudyConfig::new("spelling")
+        .with_directions([Direction::Minimize, Direction::Maximize])
+        .unwrap();
+    let study = storage.create_study(config).unwrap();
+    let trial = storage.create_trial(study, None).unwrap().id;
+    let state = |conn: &Connection| -> String {
+        conn.query_row(
+            "SELECT state FROM trial WHERE id = ?1",
+            [to_i64(trial.get())],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    {
+        let conn = storage.lock().unwrap();
+        let directions: String = conn
+            .query_row(
+                "SELECT directions FROM study WHERE id = ?1",
+                [to_i64(study.get())],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(directions, "minimize,maximize");
+        assert_eq!(state(&conn), "waiting");
+    }
+    storage
+        .try_transition(trial, TrialState::Waiting, TrialState::Running)
+        .unwrap();
+    assert_eq!(state(&storage.lock().unwrap()), "running");
+    for (state, text) in [
+        (TrialState::Waiting, "waiting"),
+        (TrialState::Running, "running"),
+        (TrialState::Paused, "paused"),
+        (TrialState::Complete, "complete"),
+        (TrialState::Pruned, "pruned"),
+        (TrialState::Failed, "failed"),
+    ] {
+        assert_eq!(state_from_text(text).unwrap(), state);
+    }
 }
 
 #[test]
@@ -309,8 +353,8 @@ fn every_param_value_round_trips_through_its_columns() {
             (a, b) => assert_eq!(a, b),
         }
     }
-    assert!(param_from_columns("p", "quaternion", None, None, None).is_err());
-    assert!(param_from_columns("p", "i64", None, None, None).is_err());
+    param_from_columns("p", "quaternion", None, None, None).unwrap_err();
+    param_from_columns("p", "i64", None, None, None).unwrap_err();
 }
 
 /// Scope keys must be distinct for every scope the model has — including the
@@ -708,7 +752,7 @@ fn options_are_honoured() {
     let storage = SqliteStorage::in_memory_with(
         SqliteOptions::new()
             .worker(WorkerId::new(9))
-            .clock(clock.clone())
+            .clock(Arc::<atune_core::clock::ManualClock>::clone(&clock))
             .busy_timeout_millis(250),
     )
     .unwrap();
@@ -727,15 +771,12 @@ fn options_are_honoured() {
     assert_eq!(frozen.worker, Some(WorkerId::new(9)));
 }
 
-fn lifecycle_temp_path(tag: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "atune-sqlite-lifecycle-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("study.db")
+/// A fresh directory, removed when the returned guard drops, and the database
+/// path inside it.
+fn lifecycle_temp_path(tag: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(&format!("sqlite-lifecycle-{tag}"));
+    let path = dir.join("study.db");
+    (dir, path)
 }
 
 fn sqlite_sidecar_path(path: &std::path::Path, suffix: &str) -> PathBuf {
@@ -913,7 +954,7 @@ fn preserve_sqlite_on_incompatible<T>(
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one durable SQLite matrix covers every state-bearing lifecycle rejection"
 )]
@@ -1310,7 +1351,7 @@ fn malformed_complete_outbox_payload_does_not_mutate_sqlite_rows() {
             token,
             TerminalOutcome::Complete(vec![0.5]),
         ));
-    assert!(terminal.is_ok());
+    terminal.unwrap();
     let key = OutboxKey::from_token(token);
     {
         let conn = storage.lock().unwrap();
@@ -1792,7 +1833,7 @@ fn v5_migration_normalizes_completed_replacement_owner_and_recovery_finishes() {
         )
         .unwrap();
     let loaded = StudyBuilder::new()
-        .storage(storage.clone())
+        .storage(Arc::<SqliteStorage>::clone(&storage))
         .load(study)
         .unwrap();
     assert_eq!(
@@ -2059,7 +2100,7 @@ fn v5_migration_rejects_ambiguous_workerless_replacement_parent() {
 
 #[test]
 fn lifecycle_metadata_and_ownership_survive_reopen() {
-    let path = lifecycle_temp_path("reopen");
+    let (_dir, path) = lifecycle_temp_path("reopen");
     let (study, trial, token) = {
         let storage = SqliteStorage::open(&path).unwrap();
         let study = storage
@@ -2135,12 +2176,11 @@ fn lifecycle_metadata_and_ownership_survive_reopen() {
     };
     assert_eq!(metadata, (None, 1, 2));
     drop(reopened);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
 fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
-    let path = lifecycle_temp_path("constraints");
+    let (_dir, path) = lifecycle_temp_path("constraints");
     let (study, trial, scope, blob) = {
         let storage = SqliteStorage::open(&path).unwrap();
         let study = storage
@@ -2293,7 +2333,6 @@ fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
         Some(WorkerId::new(31))
     );
     drop(reopened);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
@@ -2301,7 +2340,7 @@ fn lifecycle_budget_and_claim_races_use_separate_handles() {
     const HANDLES: usize = 8;
     const LIMIT: u64 = 5;
 
-    let path = lifecycle_temp_path("race");
+    let (_dir, path) = lifecycle_temp_path("race");
     let creator = SqliteStorage::open(&path).unwrap();
     let study = creator
         .create_study(StudyConfig::new("lifecycle-race"))
@@ -2410,7 +2449,6 @@ fn lifecycle_budget_and_claim_races_use_separate_handles() {
     );
 
     drop(storage);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 fn pending_outbox(storage: &SqliteStorage, study: StudyId, worker: WorkerId) -> OutboxKey {
@@ -2452,7 +2490,7 @@ fn read_snapshot_is_atomic_hydrated_and_study_scoped() {
         .unwrap();
     let study = StudyBuilder::new()
         .storage(Arc::clone(&storage) as Arc<dyn Storage>)
-        .policy(policy.clone())
+        .policy(policy)
         .create(StudyConfig::new("snapshot-primary").with_space(schema))
         .unwrap();
     let study_id = study.id();
@@ -2586,11 +2624,11 @@ fn sqlite_snapshot_batches_state_and_outbox_reads() {
     assert_eq!(
         probe.statements,
         [
-            super::SnapshotStatement::StateBatch {
+            super::snapshot::SnapshotStatement::StateBatch {
                 scope_count: scopes.len(),
                 bind_count: scopes.len() * 3,
             },
-            super::SnapshotStatement::OutboxPayload,
+            super::snapshot::SnapshotStatement::OutboxPayload,
         ]
     );
 }
@@ -2601,7 +2639,7 @@ fn sqlite_snapshot_chunks_large_state_requests() {
     let study = storage
         .create_study(StudyConfig::new("snapshot-state-chunks"))
         .unwrap();
-    let scopes = (0..=super::SNAPSHOT_STATE_SCOPES_PER_QUERY)
+    let scopes = (0..=super::snapshot::SNAPSHOT_STATE_SCOPES_PER_QUERY)
         .map(|index| Scope::Named(study, format!("plugin.state.{index}")))
         .collect::<Vec<_>>();
     let blob = StateBlob::new("plugin", 1, serde_json::json!({"ok": true}));
@@ -2617,11 +2655,11 @@ fn sqlite_snapshot_chunks_large_state_requests() {
     assert_eq!(
         probe.statements,
         [
-            super::SnapshotStatement::StateBatch {
-                scope_count: super::SNAPSHOT_STATE_SCOPES_PER_QUERY,
-                bind_count: super::SNAPSHOT_STATE_SCOPES_PER_QUERY * 3,
+            super::snapshot::SnapshotStatement::StateBatch {
+                scope_count: super::snapshot::SNAPSHOT_STATE_SCOPES_PER_QUERY,
+                bind_count: super::snapshot::SNAPSHOT_STATE_SCOPES_PER_QUERY * 3,
             },
-            super::SnapshotStatement::StateBatch {
+            super::snapshot::SnapshotStatement::StateBatch {
                 scope_count: 1,
                 bind_count: 3,
             },
@@ -2815,7 +2853,7 @@ fn reader_refresh_observes_state_only_writes_without_advancing_cursor() {
 /// observable contract without timing-based synchronization.
 #[test]
 fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
-    let path = lifecycle_temp_path("reader");
+    let (_dir, path) = lifecycle_temp_path("reader");
     let writer = SqliteStorage::open(&path).unwrap();
     let study = writer
         .create_study(StudyConfig::new("read-only-reader"))
@@ -2835,21 +2873,20 @@ fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
 
     let before = writer.sync(study, Cursor::BEGIN).unwrap().1;
     let read_only = Arc::new(SqliteStorage::open_read_only(&path).unwrap());
-    let read_only_storage: Arc<dyn Storage> = read_only.clone();
+    let read_only_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&read_only);
     let mut reader = StudyReader::new(read_only_storage, study).unwrap();
     assert_eq!(reader.consistency(), SnapshotConsistency::Atomic);
     assert_eq!(reader.view().len(), 1);
     assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().1, before);
 
-    assert!(read_only.create_trial(study, None).is_err());
-    assert!(
-        read_only
-            .put_state(
-                Scope::Study(study),
-                StateBlob::new("observer-test", 1, serde_json::json!({"write": true})),
-            )
-            .is_err()
-    );
+    read_only.create_trial(study, None).unwrap_err();
+
+    read_only
+        .put_state(
+            Scope::Study(study),
+            StateBlob::new("observer-test", 1, serde_json::json!({"write": true})),
+        )
+        .unwrap_err();
     assert_eq!(writer.sync(study, Cursor::BEGIN).unwrap().1, before);
 
     let second = writer.create_trial(study, None).unwrap();
@@ -2870,12 +2907,11 @@ fn read_only_reader_does_not_mutate_and_coexists_with_live_writer() {
     drop(reader);
     drop(read_only);
     drop(writer);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
 fn sqlite_read_only_observer_preserves_live_wal_database_and_sidecars() {
-    let path = lifecycle_temp_path("reader-wal-sidecars");
+    let (_dir, path) = lifecycle_temp_path("reader-wal-sidecars");
     let writer = SqliteStorage::open(&path).unwrap();
     assert_eq!(writer.journal_mode().unwrap(), "wal");
     let study = writer
@@ -2907,7 +2943,7 @@ fn sqlite_read_only_observer_preserves_live_wal_database_and_sidecars() {
     let before_entries = sqlite_directory_entries(path.parent().unwrap());
 
     let read_only = Arc::new(SqliteStorage::open_read_only(&path).unwrap());
-    let read_only_storage: Arc<dyn Storage> = read_only.clone();
+    let read_only_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&read_only);
     let mut reader = StudyReader::new(read_only_storage, study).unwrap();
     assert_eq!(reader.view().len(), 1);
     reader.refresh().unwrap();
@@ -2927,12 +2963,11 @@ fn sqlite_read_only_observer_preserves_live_wal_database_and_sidecars() {
     drop(reader);
     drop(read_only);
     drop(writer);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
 fn sqlite_reader_refreshes_pending_outbox_without_mutating_database() {
-    let path = lifecycle_temp_path("reader-pending-refresh");
+    let (_dir, path) = lifecycle_temp_path("reader-pending-refresh");
     let writer = SqliteStorage::open(&path).unwrap();
     let study = writer
         .create_study(StudyConfig::new("pending-reader"))
@@ -2970,7 +3005,6 @@ fn sqlite_reader_refreshes_pending_outbox_without_mutating_database() {
 
     drop(reader);
     drop(writer);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
@@ -2984,7 +3018,7 @@ fn sqlite_reader_reports_corrupt_outbox_without_rewriting_database() {
             "finalization intent",
         ),
     ] {
-        let path = lifecycle_temp_path(&format!("reader-corrupt-{tag}"));
+        let (_dir, path) = lifecycle_temp_path(&format!("reader-corrupt-{tag}"));
         let writer = SqliteStorage::open(&path).unwrap();
         let study = writer
             .create_study(StudyConfig::new("corrupt-reader"))
@@ -3024,7 +3058,6 @@ fn sqlite_reader_reports_corrupt_outbox_without_rewriting_database() {
 
         drop(reader);
         drop(writer);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
 
@@ -3082,7 +3115,7 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
         storage.study_user_attrs(existing).unwrap()["retained"],
         serde_json::json!(true)
     );
-    assert!(storage.study_config(StudyId::new(2)).is_err());
+    storage.study_config(StudyId::new(2)).unwrap_err();
     assert_eq!(
         storage.get_trial(retained_trial.id).unwrap().user_attrs["retained-trial"],
         serde_json::json!(true)
@@ -3316,7 +3349,7 @@ fn sqlite_finalization_noop_replays_survive_activation() {
 
 #[test]
 fn sqlite_finalization_claim_survives_reopen_and_takeover() {
-    let path = lifecycle_temp_path("finalization-reopen");
+    let (_dir, path) = lifecycle_temp_path("finalization-reopen");
     let (study, first, observed) = {
         let storage = SqliteStorage::open(&path).unwrap();
         let study = storage
@@ -3364,7 +3397,6 @@ fn sqlite_finalization_claim_survives_reopen_and_takeover() {
         Err(Error::LeaseLost)
     ));
     drop(reopened);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[cfg(feature = "importance")]
@@ -3403,7 +3435,7 @@ fn sqlite_study_reader_excludes_malformed_objectives_from_importance() {
         .into_iter()
         .map(|x| add_complete(x, x))
         .collect::<Vec<_>>();
-    let reader_storage: Arc<dyn Storage> = storage.clone();
+    let reader_storage: Arc<dyn Storage> = Arc::<SqliteStorage>::clone(&storage);
     let mut reader = StudyReader::new(reader_storage, study).unwrap();
     let before = crate::importance::param_importances_snapshot(reader.snapshot(), 0).unwrap();
     assert_eq!(before.len(), 1);

@@ -72,7 +72,7 @@ impl ViewKind {
     }
 
     /// Parses one stable lower-case route slug.
-    pub(crate) fn parse_slug(slug: &str) -> Option<Self> {
+    pub(crate) fn from_slug(slug: &str) -> Option<Self> {
         match slug {
             "history" => Some(Self::History),
             "bands" => Some(Self::Bands),
@@ -117,8 +117,8 @@ impl Default for Selection {
 pub(crate) struct SelectionError(String);
 
 impl fmt::Display for SelectionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -147,7 +147,7 @@ impl Selection {
         }
 
         let view = match one(map, "view")? {
-            Some(slug) => ViewKind::parse_slug(slug)
+            Some(slug) => ViewKind::from_slug(slug)
                 .ok_or_else(|| SelectionError(format!("unknown view slug `{slug}`")))?,
             None => ViewKind::History,
         };
@@ -161,7 +161,7 @@ impl Selection {
 
         let trial = parse_u64(one(map, "trial")?, "trial")?;
         let parameter = one(map, "param")?.map(str::to_owned);
-        let fanned = fanned_trials(&studies[study]);
+        let fanned = studies[study].fanned_trials();
         let parameters = studies[study].parameter_names();
 
         let band_trial = match (view, trial) {
@@ -257,14 +257,6 @@ fn parse_u64(value: Option<&str>, key: &str) -> Result<Option<u64>, SelectionErr
         .transpose()
 }
 
-fn fanned_trials(data: &StudyData) -> Vec<u64> {
-    data.view
-        .all()
-        .filter(|trial| !trial.replicates.is_empty())
-        .map(|trial| trial.number.get())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Selection, ViewKind};
@@ -327,7 +319,7 @@ mod tests {
     #[test]
     fn every_view_has_a_stable_round_trip_slug() {
         for kind in ViewKind::ALL {
-            assert_eq!(ViewKind::parse_slug(kind.slug()), Some(kind));
+            assert_eq!(ViewKind::from_slug(kind.slug()), Some(kind));
         }
     }
 
@@ -375,7 +367,7 @@ mod tests {
             (String::from("study"), vec![String::from("0")]),
             (String::from("trial"), vec![String::from("1")]),
         ]);
-        assert!(Selection::from_map(&invalid, &studies).is_err());
+        Selection::from_map(&invalid, &studies).expect_err("invalid selection must fail");
     }
 
     #[test]
@@ -423,19 +415,20 @@ mod tests {
         let studies = demo::demo_studies();
 
         let unknown_view = BTreeMap::from([(String::from("view"), vec![String::from("nope")])]);
-        assert!(Selection::from_map(&unknown_view, &studies).is_err());
+        Selection::from_map(&unknown_view, &studies).expect_err("unknown view must fail");
 
         let unknown_study = BTreeMap::from([
             (String::from("view"), vec![String::from("history")]),
             (String::from("study"), vec![String::from("99")]),
         ]);
-        assert!(Selection::from_map(&unknown_study, &studies).is_err());
+        Selection::from_map(&unknown_study, &studies).expect_err("unknown study must fail");
 
         let irrelevant_param = BTreeMap::from([
             (String::from("view"), vec![String::from("history")]),
             (String::from("param"), vec![String::from("missing")]),
         ]);
-        assert!(Selection::from_map(&irrelevant_param, &studies).is_err());
+        Selection::from_map(&irrelevant_param, &studies)
+            .expect_err("irrelevant parameter must fail");
     }
 
     #[test]

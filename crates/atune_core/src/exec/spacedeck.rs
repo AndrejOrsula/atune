@@ -247,8 +247,10 @@ impl Objective for SpacedeckExecutor {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
+/// Unix only: the fake `spacedeck` is a `/bin/sh` script made executable
+/// through `std::os::unix` permissions.
+#[cfg(all(test, unix))]
+#[expect(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::SpacedeckExecutor;
     use crate::exec::CommandTemplate;
@@ -266,12 +268,7 @@ mod tests {
     /// Runs one trial against a fake `spacedeck` whose shell `body` checks its
     /// argv and environment, then prints `envelope` as its `--json` answer.
     fn run_one(name: &str, body: &str, envelope: &str) -> FrozenTrial {
-        let root = std::env::temp_dir().join(format!(
-            "atune-spacedeck-executor-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_support::TempDir::new(&format!("spacedeck-executor-{name}"));
         let cli = root.join("spacedeck");
         std::fs::write(
             &cli,
@@ -298,9 +295,7 @@ mod tests {
             )
             .unwrap();
         executor.run(&study).unwrap();
-        let trial = study.view().unwrap().all().next().unwrap().clone();
-        std::fs::remove_dir_all(root).unwrap();
-        trial
+        study.view().unwrap().all().next().unwrap().clone()
     }
 
     fn ok_row(rest: &str) -> String {

@@ -23,6 +23,8 @@ mod generators;
 mod markdown;
 mod parity;
 mod rust_source;
+#[cfg(test)]
+mod test_support;
 
 use clap::{Parser, Subcommand};
 use generated_doc::Mode;

@@ -1,6 +1,8 @@
 //! The demo's own charts beside `atune_gui`'s history chart: each
 //! trial's gap to the reference minimum on a log scale, and each parameter
-//! per trial. Painting only; the numbers come from the controller's records.
+//! per trial.
+//!
+//! Painting only; the numbers come from the controller's records.
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
@@ -63,9 +65,11 @@ pub struct Palette {
 }
 
 /// Paints each trial's gap `value − reference` on a log scale, with the
-/// best-so-far gap as a step line. Pruned and paused trials are hollow: their
-/// value is a partial report. Returns the plot rectangle, if it fits.
-#[allow(
+/// best-so-far gap as a step line.
+///
+/// Pruned and paused trials are hollow: their value is a partial report.
+/// Returns the plot rectangle, if it fits.
+#[expect(
     clippy::cast_possible_truncation,
     reason = "chart coordinates fit f32 screen space"
 )]
@@ -157,7 +161,7 @@ pub fn paint_gap(
 
 /// Paints each parameter against the trial number, one strip per parameter,
 /// with dashed lines at the minimizers' coordinates. Returns the strips.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     reason = "chart coordinates fit f32 screen space"
@@ -282,8 +286,7 @@ fn axis_last(controller: &Controller) -> u64 {
 }
 
 /// Maps a record to its x position: trial numbers from 0 to [`axis_last`].
-#[allow(
-    clippy::cast_possible_truncation,
+#[expect(
     clippy::cast_precision_loss,
     reason = "a trial axis is drawn to f32 screen precision"
 )]
@@ -304,7 +307,7 @@ fn frame(painter: &Painter, plot: Rect, controller: &Controller, palette: Palett
 }
 
 /// Trial-number ticks at the start, middle, and end of the trial axis.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "a trial axis is drawn to f32 screen precision"
 )]
@@ -346,7 +349,7 @@ fn short_gap(gap: f64) -> String {
     if gap <= GAP_FLOOR {
         format!("≤{}", decade_label(GAP_FLOOR.log10()))
     } else if (0.01..1e4).contains(&gap) {
-        #[allow(
+        #[expect(
             clippy::cast_possible_truncation,
             reason = "the gap is in [0.01, 1e4), so its decade is in [-2, 3]"
         )]

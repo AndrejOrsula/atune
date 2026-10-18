@@ -6,13 +6,7 @@
 //! round-trip through the sampler-state seam, single-worker determinism, and the
 //! degenerate cases.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{
     Dehb, MAX_TOTAL_POP_SIZE, MIN_POP_SIZE, Schedule, bracket_schedule, pop_cap, should_replace,
@@ -24,7 +18,7 @@ use crate::objective::{Outcome, TrialCtx};
 use crate::sampler::Sampler;
 use crate::scheduler::HyperbandPruner;
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
-use crate::storage::{MemStorage, Storage};
+use crate::storage::{MemStorage, StateBlob, Storage};
 use crate::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState, TrialTemplate};
 use std::sync::Arc;
@@ -127,9 +121,9 @@ fn the_fidelity_ladder_is_the_rungs_plus_the_finish_line() {
     assert_eq!(dehb2.fidelities(), [2, 4, 8, 16]);
 
     // A nonsense ladder is refused, not clamped — RungLadder's contract.
-    assert!(Dehb::new(0, 10).is_err(), "a fidelity of 0 is nonsense");
-    assert!(Dehb::new(10, 5).is_err(), "max below min");
-    assert!(Dehb::with_eta(1, 10, 1).is_err(), "eta 1 never grows");
+    Dehb::new(0, 10).expect_err("a fidelity of 0 is nonsense");
+    Dehb::new(10, 5).expect_err("max below min");
+    Dehb::with_eta(1, 10, 1).expect_err("eta 1 never grows");
 }
 
 /// The Hyperband bracket schedule: bracket 0 is the full ladder with the most
@@ -325,7 +319,7 @@ fn a_single_fidelity_ladder_is_refused_not_silently_random_search() {
         format!("{err}").contains("min_fidelity"),
         "the message must name what is wrong: {err}"
     );
-    assert!(Dehb::with_eta(5, 5, 2).is_err(), "…for every eta");
+    Dehb::with_eta(5, 5, 2).expect_err("…for every eta");
 
     // The smallest ladder that IS multi-fidelity still works: two budgets.
     let dehb = Dehb::new(5, 15).unwrap();
@@ -486,7 +480,7 @@ fn a_higher_budget_population_is_grown_from_the_one_below() {
         state
             .evaluated_sorted(0)
             .into_iter()
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.to_vec())
             .collect()
     };
     assert_ne!(bottom, [] as [Vec<f64>; 0]);
@@ -498,7 +492,7 @@ fn a_higher_budget_population_is_grown_from_the_one_below() {
             let fidelity = dehb.target_fidelity(n).unwrap();
             assert_eq!(fidelity, 3, "trial {n} must step up to the second budget");
             let state = dehb.state.lock().unwrap();
-            state.trial_jobs.get(&n).unwrap().vector.clone()
+            state.trial_jobs[&n].vector.clone()
         })
         .collect();
 
@@ -533,7 +527,7 @@ fn later_cycles_breed_instead_of_promoting() {
         let assignment = dehb.sample_relative(&v, &meta(n, 31), &space).unwrap();
         let (fidelity_index, vector) = {
             let state = dehb.state.lock().unwrap();
-            let job = state.trial_jobs.get(&n).unwrap();
+            let job = &state.trial_jobs[&n];
             (job.fidelity, job.vector.clone())
         };
         if fidelity_index > 0 {
@@ -653,7 +647,7 @@ fn a_template_trial_is_dropped_instead_of_poisoning_the_population() {
     let before = dehb.state.lock().unwrap().clone();
 
     // …and it reports the optimum's objective, 0.0.
-    dehb.after_trial(&v, &finished(0, template.fixed.clone(), 0.0))
+    dehb.after_trial(&v, &finished(0, template.fixed, 0.0))
         .unwrap();
 
     let after = dehb.state.lock().unwrap().clone();
@@ -860,7 +854,7 @@ fn the_state_blob_is_typed_versioned_and_json_safe() {
     assert!(!json.contains("NaN"), "no NaN in the state blob");
     assert!(!json.contains("Infinity"), "no infinity in the state blob");
     // And it survives a full serialize/parse cycle unchanged.
-    let back: crate::storage::StateBlob = serde_json::from_str(&json).unwrap();
+    let back: StateBlob = serde_json::from_str(&json).unwrap();
     assert_eq!(back, blob);
 }
 
@@ -869,14 +863,23 @@ fn the_state_blob_is_typed_versioned_and_json_safe() {
 #[test]
 fn restoring_a_foreign_blob_is_an_error() {
     let dehb = Dehb::new(1, 9).unwrap();
-    let foreign = crate::storage::StateBlob::new("cmaes", 1, serde_json::json!({}));
-    assert!(dehb.restore_state(&foreign).is_err());
-    let wrong_version = crate::storage::StateBlob::new("dehb", 99, serde_json::json!({}));
-    assert!(dehb.restore_state(&wrong_version).is_err());
+    let foreign = StateBlob::new("cmaes", 1, serde_json::json!({}));
+    assert!(matches!(
+        dehb.restore_state(&foreign),
+        Err(crate::error::Error::Incompatible { .. })
+    ));
+    let wrong_version = StateBlob::new("dehb", 99, serde_json::json!({}));
+    assert!(matches!(
+        dehb.restore_state(&wrong_version),
+        Err(crate::error::Error::Incompatible { .. })
+    ));
     // A v1 blob predates the ladder identity, so it is refused by the version
     // gate rather than adopted with an unknown shape.
-    let v1 = crate::storage::StateBlob::new("dehb", 1, serde_json::json!({}));
-    assert!(dehb.restore_state(&v1).is_err());
+    let v1 = StateBlob::new("dehb", 1, serde_json::json!({}));
+    assert!(matches!(
+        dehb.restore_state(&v1),
+        Err(crate::error::Error::Incompatible { .. })
+    ));
 }
 
 /// **Restoring into a different fidelity ladder is a clean error, never a panic.**
@@ -928,10 +931,9 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
 
     // The reduction factor is part of the identity too, not just the endpoints.
     let same_ends_other_eta = Dehb::with_eta(1, 9, 2).unwrap();
-    assert!(
-        same_ends_other_eta.restore_state(&blob).is_err(),
-        "a different eta is a different ladder"
-    );
+    same_ends_other_eta
+        .restore_state(&blob)
+        .expect_err("a different eta is a different ladder");
 
     // A **matched** ladder still restores and continues identically — the
     // rejection must not be a blanket refusal.
@@ -1042,11 +1044,10 @@ fn an_infinite_loss_is_refused_and_the_state_round_trips() {
     // it would read back, so no fitness changes meaning across a reopen.
     let blob = dehb.state().unwrap().unwrap();
     let text = serde_json::to_string(&blob).unwrap();
-    let parsed: crate::storage::StateBlob = serde_json::from_str(&text).unwrap();
+    let parsed: StateBlob = serde_json::from_str(&text).unwrap();
     let decoded: super::DehbState = parsed.decode().unwrap();
     assert_eq!(decoded, after, "the decoded state is the live state");
-    let re_encoded =
-        crate::storage::StateBlob::encode("dehb", super::STATE_VERSION, &decoded).unwrap();
+    let re_encoded = StateBlob::encode("dehb", super::STATE_VERSION, &decoded).unwrap();
     assert_eq!(re_encoded, blob, "decode → encode must be a fixed point");
 }
 
@@ -1077,7 +1078,7 @@ fn a_restored_sampler_breeds_the_identical_next_config() {
     let blob = original.state().unwrap().unwrap();
     // Round-trip through JSON text, exactly as storage does.
     let text = serde_json::to_string(&blob).unwrap();
-    let parsed: crate::storage::StateBlob = serde_json::from_str(&text).unwrap();
+    let parsed: StateBlob = serde_json::from_str(&text).unwrap();
     let resumed = Dehb::new(1, 27).unwrap();
     resumed.restore_state(&parsed).unwrap();
 
@@ -1181,7 +1182,7 @@ fn a_single_valued_parameter_does_not_silently_stop_selection() {
         .create(
             StudyConfig::new("dehb-pinned")
                 .with_seed(7)
-                .with_space(space.clone()),
+                .with_space(space),
         )
         .unwrap();
     study

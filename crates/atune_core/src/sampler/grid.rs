@@ -97,7 +97,7 @@ impl Axis {
 /// assert_eq!(second.get("amp"), Some(&ParamValue::Bool(true)));
 ///
 /// // And the fifth trial has nothing left to evaluate.
-/// assert!(grid.point_at(4).is_err());
+/// grid.point_at(4).expect_err("the fifth point is out of range");
 /// ```
 #[derive(Debug, Clone)]
 pub struct Grid {
@@ -243,10 +243,19 @@ impl Grid {
                 continue;
             }
             let value = *axis.values.get(usize::try_from(digit).ok()?)?;
-            return dist.contains(&value).then_some(value);
+            return admit(value, dist);
         }
         None
     }
+}
+
+/// `value` if `dist` accepts it, else `None` (route to the uniform fallback).
+///
+/// The one acceptance rule shared by [`Grid::grid_value`] and the decoded
+/// point lookup in `sample_relative`, so both keep the seam contract ("each
+/// value must lie in its declared support") identically.
+fn admit(value: ParamValue, dist: &Distribution) -> Option<ParamValue> {
+    dist.contains(&value).then_some(value)
 }
 
 impl super::Sampler for Grid {
@@ -305,13 +314,15 @@ impl super::Sampler for Grid {
         if index >= self.points {
             return Err(Error::SpaceExhausted);
         }
+        // Decode the mixed-radix point once; every covered parameter is then a
+        // lookup rather than a fresh decomposition of `index`.
+        let point = self.point_at(index)?;
         let mut params = Assignment::new();
         for spec in space {
-            let value = match self.grid_value(index, spec.name(), spec.distribution()) {
+            let dist = spec.distribution();
+            let value = match point.get(spec.name()).and_then(|value| admit(*value, dist)) {
                 Some(value) => value,
-                None => self
-                    .fallback
-                    .draw(trial.sampler_seed, spec.name(), spec.distribution())?,
+                None => self.fallback.draw(trial.sampler_seed, spec.name(), dist)?,
             };
             params.insert(spec.name(), value);
         }
@@ -367,12 +378,6 @@ impl super::Sampler for Grid {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::Grid;
     use crate::error::Error;
@@ -512,17 +517,15 @@ mod tests {
         let grid = Grid::new(space.clone()).unwrap();
         let view = view(Some(space.clone()));
 
-        assert!(grid.point_at(17).is_ok());
+        grid.point_at(17).unwrap();
         assert!(matches!(grid.point_at(18), Err(Error::SpaceExhausted)));
         assert!(matches!(
             grid.point_at(u64::MAX),
             Err(Error::SpaceExhausted)
         ));
 
-        assert!(
-            grid.sample_relative(&view, &meta(17), &space).is_ok(),
-            "the last trial still gets a point"
-        );
+        grid.sample_relative(&view, &meta(17), &space)
+            .expect("the last trial still gets a point");
         assert!(matches!(
             grid.sample_relative(&view, &meta(18), &space),
             Err(Error::SpaceExhausted)
@@ -592,7 +595,7 @@ mod tests {
         }
 
         // The same holds inside `sample_relative` for a wider space.
-        let mut wider = space.clone();
+        let mut wider = space;
         wider.declare("lr", outside.clone()).unwrap();
         let params = grid.sample_relative(&view, &meta(4), &wider).unwrap();
         assert_eq!(params.len(), 4);

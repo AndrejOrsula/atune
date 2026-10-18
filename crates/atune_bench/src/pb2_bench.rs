@@ -1,7 +1,8 @@
-//! The PB2 oracle's driver: prove [`Pb2`] — the time-varying **GP-bandit**
-//! variant of PBT — beats a **random-perturbation** PBT on a non-stationary
-//! problem where modelling `(time, hyperparameter) → improvement` genuinely
-//! pays.
+//! The PB2 oracle's driver.
+//!
+//! It proves [`Pb2`] — the time-varying **GP-bandit** variant of PBT — beats a
+//! **random-perturbation** PBT on a non-stationary problem where modelling
+//! `(time, hyperparameter) → improvement` genuinely pays.
 //!
 //! This is the sibling of [`pbt_bench`](crate::pbt_bench): it drives the **real
 //! study loop** with the real `Pb2` scheduler over the same
@@ -22,7 +23,7 @@
 //! wasted evaluations, so at a matched budget PB2 reaches a higher total.
 //!
 //! The **regression-bite** the oracle rests on: run PB2 with its GP-UCB explore
-//! step turned **off** ([`Pb2::with_gp_exploit`]`(false)`) and it *is* PBT's
+//! step turned **off** (<code>[Pb2::with_gp_exploit]\(false)</code>) and it *is* PBT's
 //! population machinery driven by a blind local perturbation — the win must
 //! collapse. It does (see `tests/pb2_oracle.rs`), which is what proves the win is
 //! the GP-bandit's doing rather than the fork/checkpoint plumbing's.
@@ -185,8 +186,9 @@ pub fn tuned_pb2() -> Result<Pb2> {
         .with_beta(2.0))
 }
 
-/// The **control arm**: the tuned PB2 with its GP-UCB explore step turned off, so
-/// every exploit uses a blind random perturbation — PBT's population machinery
+/// The **control arm**: the tuned PB2 with its GP-UCB explore step turned off.
+///
+/// Every exploit uses a blind random perturbation — PBT's population machinery
 /// without the bandit. The regression-bite compares against this.
 ///
 /// # Errors
@@ -197,11 +199,6 @@ pub fn control_pb2() -> Result<Pb2> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "unit tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{control_pb2, run_pb2, tuned_pb2};
     use crate::pbt_bench::ScheduleProblem;

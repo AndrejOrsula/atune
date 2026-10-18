@@ -1,7 +1,5 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
     reason = "an integration test may panic and unwrap"
 )]
 //! End-to-end tests for `atune report` and `atune top` against the real binary.

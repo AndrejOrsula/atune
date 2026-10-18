@@ -21,6 +21,8 @@
 //! kernel covers every distribution kind.
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
+use super::linalg::count_as_f64;
+
 /// `√5`, the Matérn-5/2 shape constant.
 pub const SQRT5: f64 = 2.236_067_977_499_79;
 
@@ -156,7 +158,7 @@ const HAMMING_TOL: f64 = 1e-9;
 ///
 /// This is the parametrization Optuna's `Matern52Kernel` uses
 /// (`optuna/_gp/gp.py`): the ARD kernel multiplies it by `σ_f²`. With
-/// `s = r²/ℓ²` it equals [`matern52`]`(r, ℓ, 1)`. A non-positive `s` returns `1`.
+/// `s = r²/ℓ²` it equals <code>[matern52](r, ℓ, 1)</code>. A non-positive `s` returns `1`.
 ///
 /// ```
 /// use atune::gp::{matern52, matern52_squared};
@@ -252,8 +254,7 @@ impl ArdMatern52 {
             .iter()
             .map(|w| -0.5 * w.ln())
             .sum();
-        let mean_lengthscale =
-            (log_sum / f64::from(u32::try_from(count).unwrap_or(u32::MAX))).exp();
+        let mean_lengthscale = (log_sum / count_as_f64(count)).exp();
         Self {
             inverse_squared_lengthscales,
             categorical,
@@ -335,12 +336,7 @@ pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{Matern52, euclidean_distance, matern52};
 

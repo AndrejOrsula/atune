@@ -1,9 +1,6 @@
-// A test target documents itself in prose, not in rustdoc on every helper.
-#![allow(missing_docs)]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
     clippy::unreachable,
     reason = "a failing assertion is the point of a test"
 )]
@@ -396,7 +393,7 @@ impl<'a> Harness<'a> {
             .map_or(1, |(_, arity)| *arity)
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one arm per generated operation; splitting the dispatch would \
                   hide the language it implements"

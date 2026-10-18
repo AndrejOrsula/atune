@@ -1,12 +1,12 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::expect_used,
-    clippy::float_cmp,
     clippy::panic,
     clippy::too_many_lines,
     clippy::unwrap_used,
     missing_docs,
-    reason = "fixture construction uses exact values and direct assertions"
+    reason = "fixture construction casts small counts and asserts directly in long helpers; without the \
+              `system` feature this whole file compiles away, and the empty crate has nothing to document"
 )]
 #![cfg(feature = "system")]
 //! Canonical persisted observations shared by the cross-surface tests.
@@ -17,6 +17,7 @@
 
 #[path = "support/journal.rs"]
 mod journal_support;
+mod support;
 
 use atune_core::OperationId;
 use atune_core::clock::{Clock, ManualClock};
@@ -40,6 +41,7 @@ use atune_core::trial::TrialState;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use support::TempDir;
 
 const VERSION_PLACEHOLDER: &str = "0.0.0-CANONICAL";
 const FIXTURE_DIR: &str = "tests/fixtures/canonical";
@@ -50,34 +52,6 @@ fn fixture_dir() -> PathBuf {
 
 fn fixture_path(name: &str) -> PathBuf {
     fixture_dir().join(name)
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-canonical-fixture-{tag}-{}-{serial}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create fixture temp directory");
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
 }
 
 fn canonical_space() -> SpaceSchema {
@@ -210,7 +184,7 @@ fn build_single(path: &Path) {
     let config = StudyConfig::new("canonical-single")
         .with_seed(0xCAFE_0001)
         .with_seed_protocol(protocol)
-        .with_space(space.clone());
+        .with_space(space);
 
     // Trials 0 and 1 are lifecycle-managed.  Keeping the canonical winner
     // under the lifecycle capability makes the copied fixture suitable for the
@@ -609,7 +583,7 @@ fn assert_same_bytes(actual: &[u8], expected: &[u8], context: &str) {
         .iter()
         .zip(expected)
         .position(|(left, right)| left != right)
-        .unwrap_or(actual.len().min(expected.len()));
+        .unwrap_or_else(|| actual.len().min(expected.len()));
     let line = String::from_utf8_lossy(&actual[..first_difference])
         .matches('\n')
         .count();

@@ -1,6 +1,8 @@
-// Without the `system` feature the journal backend does not exist and this
-// whole file compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "without the `system` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
 #![cfg(feature = "system")]
 //! Byte-level goldens for a full study.
 //!
@@ -51,17 +53,18 @@
 //! same raw-CRUD trace with the v4 header; lifecycle ops are covered by focused
 //! tests in the journal module.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::float_cmp,
     clippy::too_many_lines,
-    reason = "a test may panic, compare exact float constants, and drive a long linear study"
+    reason = "test helpers may panic, and one test drives a long linear study"
 )]
+#![allow(clippy::float_cmp, reason = "a test compares exact float constants")]
 
 #[path = "support/journal.rs"]
 mod journal_support;
+mod support;
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, WorkerId};
@@ -72,6 +75,7 @@ use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{TrialState, TrialTemplate};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use support::TempDir;
 
 /// The placeholder the volatile `atune` version string is normalised to.
 const VERSION_PLACEHOLDER: &str = "0.0.0";
@@ -101,35 +105,6 @@ fn goldens_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("goldens")
-}
-
-/// A self-cleaning unique temp directory (the crate takes no `tempfile` dep).
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-journal-golden-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
 }
 
 /// Drives a fixed, representative "full study" into the journal at `path`.

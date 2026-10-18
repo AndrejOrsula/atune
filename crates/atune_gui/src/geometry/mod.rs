@@ -100,7 +100,7 @@ pub(crate) fn bounds(values: impl Iterator<Item = f64>) -> (f64, f64) {
 /// The fraction `i / (n - 1)` a categorical/index axis maps to, centred at `0.5`
 /// when there is a single item. Used to place trials along the x axis and axes
 /// along a parallel-coordinates plot.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "indices are small counts of trials/axes; f64 is exact far past any count a GUI renders"
 )]

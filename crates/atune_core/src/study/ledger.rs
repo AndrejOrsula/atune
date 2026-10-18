@@ -188,7 +188,6 @@ pub(in crate::study) fn build_ledger(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{EvaluationStage, LedgerEvaluation, build_ledger};
     use crate::id::{StudyId, TrialId, TrialNumber};

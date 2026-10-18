@@ -95,8 +95,7 @@ impl TrialCheckpoints {
     #[must_use]
     pub fn latest(&self) -> Option<(u64, &str)> {
         self.refs
-            .iter()
-            .next_back()
+            .last_key_value()
             .map(|(step, reference)| (*step, reference.as_str()))
     }
 
@@ -127,8 +126,7 @@ impl TrialCheckpoints {
     pub fn latest_for(&self, replicate: u32) -> Option<(u64, &str)> {
         self.replicates
             .get(&replicate)?
-            .iter()
-            .next_back()
+            .last_key_value()
             .map(|(step, reference)| (*step, reference.as_str()))
     }
 
@@ -145,7 +143,6 @@ impl TrialCheckpoints {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{
         CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, TrialCheckpoints, checkpoint_scope,

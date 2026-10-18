@@ -107,12 +107,6 @@ pub(crate) fn parse_checkpoint(stdout: &[u8]) -> Option<(u64, String)> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::parse_objective;
 
@@ -168,12 +162,12 @@ mod tests {
 
     #[test]
     fn garbage_is_a_clean_error_not_a_panic() {
-        assert!(parse_objective(b"").is_err());
-        assert!(parse_objective(b"   \n  \n").is_err());
-        assert!(parse_objective(b"not a number").is_err());
-        assert!(parse_objective(br#"{"unexpected": true}"#).is_err());
-        assert!(parse_objective(br#"{"values": []}"#).is_err());
+        parse_objective(b"").expect_err("empty objective must be rejected");
+        parse_objective(b"   \n  \n").expect_err("whitespace objective must be rejected");
+        parse_objective(b"not a number").expect_err("non-numeric objective must be rejected");
+        parse_objective(br#"{"unexpected": true}"#).expect_err("unknown object must be rejected");
+        parse_objective(br#"{"values": []}"#).expect_err("empty values must be rejected");
         // A bare JSON array is not a `value`/`values` object.
-        assert!(parse_objective(b"[1, 2]").is_err());
+        parse_objective(b"[1, 2]").expect_err("bare array must be rejected");
     }
 }

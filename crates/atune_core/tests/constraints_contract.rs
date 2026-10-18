@@ -1,9 +1,7 @@
 //! Constraint declaration and storage compatibility regressions.
 
-#![allow(
+#![expect(
     clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
     reason = "integration assertions use explicit panics"
 )]
 
@@ -12,6 +10,8 @@ use atune_core::pareto::constraint_scope;
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Study, StudyConfig};
 use std::sync::Arc;
+
+mod support;
 
 fn empty_then_nonempty_and_objective_only(storage: &Arc<dyn Storage>, name: &str) {
     let study = Study::builder()
@@ -98,14 +98,9 @@ fn memory_empty_constraints_are_undeclared_and_later_declaration_works() {
 #[cfg(feature = "system")]
 #[test]
 fn journal_empty_constraints_are_undeclared_and_later_declaration_works() {
-    let path = std::env::temp_dir().join(format!(
-        "atune-empty-constraints-{}-{}.atj",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = std::fs::remove_file(&path);
-    let storage: Arc<dyn Storage> =
-        Arc::new(atune_core::storage::JournalStorage::open(&path).expect("open journal"));
+    let dir = support::TempDir::new("empty-constraints");
+    let storage: Arc<dyn Storage> = Arc::new(
+        atune_core::storage::JournalStorage::open(dir.join("study.atj")).expect("open journal"),
+    );
     empty_then_nonempty_and_objective_only(&storage, "journal-constraints");
-    let _ = std::fs::remove_file(path);
 }

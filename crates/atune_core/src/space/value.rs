@@ -327,8 +327,8 @@ struct VersionedCatChoices {
 /// assert_eq!(choices.label(1), Some("sgd"));
 /// assert_eq!(choices.index_of("adam"), Some(0));
 ///
-/// assert!(CatChoices::new(["a", "a"]).is_err());
-/// assert!(CatChoices::new(Vec::<String>::new()).is_err());
+/// CatChoices::new(["a", "a"]).unwrap_err();
+/// CatChoices::new(Vec::<String>::new()).unwrap_err();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatChoices {
@@ -348,7 +348,11 @@ impl CatChoices {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self::try_from(labels.into_iter().map(Into::into).collect::<Vec<String>>())
+        Self::from_typed(labels.into_iter().map(|label| {
+            let label: String = label.into();
+            let value = CatChoiceValue::String(label.clone());
+            (label, value)
+        }))
     }
 
     /// Builds a choice set from stable labels and exact scalar payloads.
@@ -489,10 +493,7 @@ impl TryFrom<Vec<String>> for CatChoices {
     type Error = Error;
 
     fn try_from(labels: Vec<String>) -> Result<Self> {
-        Self::from_typed(labels.into_iter().map(|label| {
-            let value = CatChoiceValue::String(label.clone());
-            (label, value)
-        }))
+        Self::new(labels)
     }
 }
 
@@ -572,7 +573,6 @@ impl<'a> IntoIterator for &'a CatChoices {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{CatChoiceValue, CatChoices, ParamValue};
     use crate::error::Error;
@@ -648,7 +648,7 @@ mod tests {
             CatChoices::new(["adam", "sgd", "adam"]),
             Err(Error::InvalidSpace(_))
         ));
-        assert!(CatChoices::new(["adam", "sgd"]).is_ok());
+        CatChoices::new(["adam", "sgd"]).unwrap();
     }
 
     #[test]
@@ -691,8 +691,8 @@ mod tests {
             r#"{"version":1,"choices":[{"label":"a","value":{"type":"string","value":"a"}},{"label":"b","value":{"type":"string","value":"b"}}]}"#
         );
         assert_eq!(serde_json::from_str::<CatChoices>(&json).unwrap(), choices);
-        assert!(serde_json::from_str::<CatChoices>(r#"["a","a"]"#).is_err());
-        assert!(serde_json::from_str::<CatChoices>("[]").is_err());
+        serde_json::from_str::<CatChoices>(r#"["a","a"]"#).unwrap_err();
+        serde_json::from_str::<CatChoices>("[]").unwrap_err();
     }
 
     #[test]

@@ -97,6 +97,12 @@ pub mod study;
 pub mod telemetry;
 pub mod trial;
 
+/// The self-cleaning temporary directory the integration tests share,
+/// compiled into the unit tests too so the crate keeps one copy.
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 pub use attrs::{RESERVED_USER_ATTR_PREFIX, UserAttrs, validate_user_attr_key};
 pub use error::{Error, Result};
 pub use storage::{

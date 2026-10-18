@@ -152,6 +152,11 @@ pub struct RunArgs {
     pub std_lambda: Option<f64>,
 
     /// Kill and fail a child that runs longer than this many seconds.
+    ///
+    /// On Unix, timeout cleanup kills the child's process group and bounds pipe
+    /// draining. On other platforms, it kills only the direct child; a surviving
+    /// descendant holding stdout or stderr open can keep the run waiting
+    /// indefinitely while its pipe reader is joined.
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<f64>,
 

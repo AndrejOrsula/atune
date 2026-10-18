@@ -127,7 +127,6 @@ impl IntoIterator for Assignment {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::Assignment;
     use crate::space::ParamValue;

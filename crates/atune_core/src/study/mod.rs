@@ -76,6 +76,19 @@ pub enum Direction {
 }
 
 impl Direction {
+    /// The stable lowercase spelling: `"minimize"` or `"maximize"`.
+    ///
+    /// Storage text columns, the Python API, and the CLI reports all use this
+    /// spelling, so it is written out here rather than derived from `Debug`:
+    /// a change to an unrelated derive must not be able to rewrite it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimize => "minimize",
+            Self::Maximize => "maximize",
+        }
+    }
+
     /// `true` if `candidate` is strictly better than `incumbent`.
     ///
     /// NaN is never better than anything, and nothing is better than NaN —
@@ -98,6 +111,13 @@ impl Direction {
             Self::Minimize => f64::INFINITY,
             Self::Maximize => f64::NEG_INFINITY,
         }
+    }
+}
+
+/// Writes [`as_str`](Direction::as_str).
+impl core::fmt::Display for Direction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.pad(self.as_str())
     }
 }
 
@@ -539,17 +559,23 @@ impl From<StudyConfig> for StudyConfigRepr {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{Budget, Direction, ResourceUnit, StudyConfig};
     use crate::error::Error;
     use crate::seed_protocol::{Aggregate, SeedProtocol};
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
+
+    #[test]
+    fn direction_spellings_are_stable() {
+        for (direction, text) in [
+            (Direction::Minimize, "minimize"),
+            (Direction::Maximize, "maximize"),
+        ] {
+            assert_eq!(direction.as_str(), text);
+            assert_eq!(direction.to_string(), text);
+        }
+    }
 
     #[test]
     fn direction_comparisons_are_nan_safe() {
@@ -642,7 +668,8 @@ mod tests {
         assert_eq!(back, cfg);
 
         let bad = r#"{"name":"s","directions":[],"seed":0,"resource_unit":"Steps","space":null,"metric_names":null}"#;
-        assert!(serde_json::from_str::<StudyConfig>(bad).is_err());
+        serde_json::from_str::<StudyConfig>(bad)
+            .expect_err("study config without objective directions is invalid");
     }
 
     /// A non-finite `MeanMinusStd` risk-aversion λ is rejected by `validate`, so
@@ -652,7 +679,7 @@ mod tests {
     fn a_non_finite_risk_aversion_lambda_is_rejected() {
         let good = StudyConfig::new("s")
             .with_seed_protocol(SeedProtocol::new().with_aggregate(Aggregate::MeanMinusStd(0.5)));
-        assert!(good.validate().is_ok(), "a finite λ is valid");
+        good.validate().expect("a finite λ is valid");
 
         for lambda in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let bad = StudyConfig::new("s").with_seed_protocol(
@@ -679,7 +706,7 @@ mod tests {
                 .with_tune_seeds(MAX_FAN_WIDTH)
                 .with_test_seeds(MAX_FAN_WIDTH),
         );
-        assert!(widest.validate().is_ok(), "the cap itself is legal");
+        widest.validate().expect("the cap itself is legal");
 
         for protocol in [
             SeedProtocol::new().with_tune_seeds(MAX_FAN_WIDTH + 1),

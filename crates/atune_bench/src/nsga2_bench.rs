@@ -650,13 +650,13 @@ fn zdt_g(x: &[f64]) -> f64 {
     9.0f64.mul_add(tail.iter().sum::<f64>() / count(tail.len()), 1.0)
 }
 
-/// A count as an exact `f64` (the counts here are tiny, so the `u16` hop is
-/// lossless and no `as` cast is needed).
+/// A count as an exact `f64`, without an `as` cast. The `u32` hop is lossless
+/// for any count whose vectors fit in memory.
 ///
 /// **Numerators only.** `0` maps to `0.0`, which is what a count of nothing
 /// means; [`count`] is the clamped form and is for denominators.
 fn exact_count(n: usize) -> f64 {
-    f64::from(u16::try_from(n).unwrap_or(u16::MAX))
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// A **denominator** as an exact `f64`, never zero.
@@ -669,10 +669,9 @@ fn count(n: usize) -> f64 {
     exact_count(n.max(1))
 }
 
-/// `i / n` as an exact fraction, without an `as` cast (both are small counts).
+/// `i / n` as an exact fraction, without an `as` cast.
 fn fraction(i: usize, n: usize) -> f64 {
-    f64::from(u16::try_from(i).unwrap_or(u16::MAX))
-        / f64::from(u16::try_from(n.max(1)).unwrap_or(u16::MAX))
+    exact_count(i) / count(n)
 }
 
 /// Everything the oracle knows about a problem's true Pareto front: a fine
@@ -859,8 +858,9 @@ pub struct MoReport {
     pub directions: Vec<Direction>,
     /// Every completed trial's objective vector, in trial-number order.
     pub values: Vec<Vec<f64>>,
-    /// Each trial's constraint values, parallel to [`values`](MoReport::values);
-    /// an empty entry means the trial declared none.
+    /// Each trial's constraint values: parallel to [`values`](MoReport::values)
+    /// when the problem is constrained (an empty entry means the trial declared
+    /// none), and empty when it is unconstrained.
     pub constraints: Vec<Vec<f64>>,
     /// The Pareto front the study reports, in trial-number order.
     pub front: Vec<Vec<f64>>,
@@ -1253,11 +1253,7 @@ fn report_from_study(problem: &MoProblem, study: &Study, label: &str) -> Result<
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{MoProblem, MoReport, MoSearcher, run};
     use atune_core::space::{Assignment, ParamValue};

@@ -17,7 +17,7 @@
 //!   `(time, hyperparameter) → improvement` matters — a **non-stationary**
 //!   objective whose optimum drifts *fast*. The **regression-bite** — replace the
 //!   GP-UCB explore step with the random perturbation
-//!   ([`Pb2::with_gp_exploit`]`(false)`) and the win collapses to PBT's level —
+//!   (<code>[Pb2::with_gp_exploit]\(false)</code>) and the win collapses to PBT's level —
 //!   proves the win is the GP-bandit's doing, not the fork/checkpoint plumbing's.
 //!
 //! # The honest boundary of the claim
@@ -39,14 +39,14 @@
 //! quality claims are asserted as **margins and win-rates with tolerance**, robust
 //! to a last-ULP wobble — the same stance the PBT oracle takes.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
+#![expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants and cast small counts"
+    reason = "an integration test pins full-precision reference constants and casts small counts"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "an integration test compares exact constants"
 )]
 
 use atune::pb2::{TvGp, TvKernel};
@@ -339,8 +339,7 @@ fn d104_fixes_are_measured_on_the_drift_problem() {
         ("trust_region_0.2", base.clone().with_trust_region(0.2)),
         (
             "all",
-            base.clone()
-                .with_estimated_noise(true)
+            base.with_estimated_noise(true)
                 .with_round_time(true)
                 .with_segments(true)
                 .with_start_fitness(true)

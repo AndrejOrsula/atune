@@ -37,7 +37,7 @@ use atune_core::{Error, Result};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The decisions a [`RecordingScheduler`] observed, keyed by trial id.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecisionLog {
     /// Every [`Decision::Pause`] as
     /// `(trial, step)`, in the order they were decided.
@@ -254,7 +254,7 @@ pub fn run(
         .with_directions([direction])?;
     let study = Study::builder()
         .clock(Arc::new(atune_core::clock::ManualClock::new(0)))
-        .scheduler(recording.clone())
+        .scheduler(Arc::<RecordingScheduler>::clone(&recording))
         .budget(Budget::trials(count))
         .create(config)?;
 
@@ -333,11 +333,6 @@ fn curve_at(curves: &[LabeledCurve], number: u64) -> Result<&LabeledCurve> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "unit tests may panic and compare exact constants"
-)]
 mod tests {
     use super::run;
     use crate::synthetic::{LabeledCurve, LearningCurve};

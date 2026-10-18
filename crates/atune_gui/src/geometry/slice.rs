@@ -63,7 +63,7 @@ pub(crate) fn slice_geometry(points: &[SlicePoint]) -> SliceGeometry {
 }
 
 /// Encodes a typed value to a scalar (categoricals/booleans by index).
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "parameter magnitudes shown in a GUI are far within f64's exact-integer range"
 )]
@@ -83,10 +83,6 @@ fn encode(value: &ParamValue) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    reason = "geometry maps exact hand-computed constants"
-)]
 mod tests {
     use super::{slice_geometry, slice_points};
     use crate::demo;

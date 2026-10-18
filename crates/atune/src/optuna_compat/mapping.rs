@@ -162,7 +162,7 @@ fn named_distribution(dist: &Distribution) -> Json {
 /// Returns `None` only if the value's kind does not match the distribution's,
 /// which an atune-produced study never does — the caller drops such a param
 /// rather than emit an inconsistent one.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "i64 -> f64 is Optuna's own internal repr; the >2^53 loss is the \
               framework-wide wide-integer limitation documented on `Distribution::Int`"
@@ -178,7 +178,6 @@ pub(crate) fn internal_repr(dist: &Distribution, value: &ParamValue) -> Option<f
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{direction_code, distribution_json, internal_repr, state_code};
     use atune_core::space::{CatChoices, Distribution, ParamValue};

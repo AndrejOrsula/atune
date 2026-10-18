@@ -153,6 +153,7 @@
 //! the numbering, re-derives the same seeds, and re-runs only what is left to
 //! run.
 
+mod process;
 mod result;
 mod spacedeck;
 mod template;
@@ -167,18 +168,12 @@ use crate::scheduler::RestartMode;
 use crate::space::{ParamValue, SpaceSchema};
 use crate::study::Study;
 use crate::telemetry::{Metric, OperationId, Outcome as Measured, record};
+use process::Wait;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::io::Write;
-use std::io::{self, Read};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// The exit code a child uses to say "prune this trial", by default.
@@ -493,29 +488,14 @@ pub const MAX_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024 * 1024;
 /// How many characters of stderr are embedded in a failed trial's record.
 const STDERR_IN_MESSAGE_LIMIT: usize = 2_048;
 
-/// How often a timed wait polls the child for exit.
-const POLL_INTERVAL_MS: u64 = 5;
-
-/// How long the post-exit/post-kill pipe drain may wait before cancellation.
-///
-/// Once the child this executor waited on has exited (or been killed), its own
-/// output is already in the pipe buffer and copies out in microseconds. If
-/// end-of-file still does not arrive within this grace, a **surviving
-/// descendant** is holding the pipe's write-end open — the cancellable reader is
-/// woken and joined, so a run can never hang past a bounded margin of its
-/// child's exit. On Unix the process-group kill (see [`kill_group`]) normally
-/// closes those descendants too, making this a safety net rather than the common
-/// path; it is deliberately far shorter than any realistic training run yet far
-/// longer than draining a full [`OUTPUT_CAPTURE_LIMIT`] buffer.
-const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
-
 /// The error recorded for a trial whose child process failed.
 ///
 /// Wrapped in [`Error::Objective`] so it flows through the study loop like any
 /// other objective failure; the message names the exit status and keeps a tail
 /// of the child's stderr. A caller can recover it by downcasting the boxed
 /// source of an [`Error::Objective`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
 pub struct SubprocessError {
     /// The human-readable failure description.
     message: String,
@@ -533,14 +513,6 @@ impl SubprocessError {
         &self.message
     }
 }
-
-impl core::fmt::Display for SubprocessError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl core::error::Error for SubprocessError {}
 
 /// Runs each trial as a child process, feeding it sampled parameters.
 ///
@@ -613,7 +585,7 @@ impl Subprocess {
     ///
     /// [`Error::InvalidSpace`] if the template references a parameter the
     /// schema does not declare.
-    #[allow(
+    #[expect(
         clippy::needless_pass_by_value,
         reason = "kept by value to match the sibling FidelityObjective::new/SegmentedObjective::new \
                   constructors and every existing caller's `schema.clone()` pattern; only `names` is \
@@ -718,7 +690,7 @@ impl Subprocess {
 
     /// Retains at most `bytes` of each stream (default 64 KiB).
     ///
-    /// `bytes` must lie in `1..=`[`MAX_OUTPUT_CAPTURE_LIMIT`]. Like
+    /// `bytes` must lie in <code>1..=[MAX_OUTPUT_CAPTURE_LIMIT]</code>. Like
     /// [`prune_exit_code`](Self::prune_exit_code) the value is checked when the
     /// executor is used rather than here, so the builder stays infallible and
     /// `const`; [`run`](Self::run) and [`evaluate`](Objective::evaluate) return
@@ -886,17 +858,18 @@ impl Subprocess {
         let remaining_timeout = self
             .timeout
             .map(|timeout| timeout.saturating_sub(started.elapsed()));
-        let waited = match wait_capped(&mut child, remaining_timeout, self.capture_limit, true) {
-            Ok(waited) => waited,
-            Err(err) => {
-                return (
-                    Measured::Failed,
-                    Err(Error::objective(SubprocessError::new(format!(
-                        "child i/o: {err}"
-                    )))),
-                );
-            }
-        };
+        let waited =
+            match process::wait_capped(&mut child, remaining_timeout, self.capture_limit, true) {
+                Ok(waited) => waited,
+                Err(err) => {
+                    return (
+                        Measured::Failed,
+                        Err(Error::objective(SubprocessError::new(format!(
+                            "child i/o: {err}"
+                        )))),
+                    );
+                }
+            };
 
         match waited {
             Wait::TimedOut { stderr, .. } => {
@@ -1021,11 +994,7 @@ impl Subprocess {
         // `process_group` is a SAFE, stable `std` API (it is NOT `pre_exec`), so
         // `#![forbid(unsafe_code)]` is upheld. Process groups differ off Unix,
         // where the child alone is killed, matching the previous behaviour.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
+        process::isolate_process_group(&mut command);
 
         // The exported-parameter namespace belongs to this invocation, not to
         // the ambient process. Remove every inherited reserved key first; an
@@ -1196,16 +1165,17 @@ pub enum CappedRun {
 }
 
 /// Runs `command` to completion under an optional wall-clock `timeout`, capturing
-/// stdout and stderr, and never hanging past a bounded margin of the child's exit
-/// no matter what it spawned.
+/// stdout and stderr.
 ///
 /// This is the [`Subprocess`] executor's own `wait_capped` machinery made
 /// public for a caller that spawns its *own* child processes rather than going
-/// through the executor: it normally puts the child in its own process group
-/// (Unix), drains both pipes on their own threads into `cap`-bounded buffers, and — if `timeout`
-/// elapses — kills the whole group (reaching a grandchild the child spawned) with
-/// the same bounded drain, so a wedged process becomes a `TimedOut` result rather
-/// than an unbounded block.
+/// through the executor. It drains both pipes on their own threads into
+/// `cap`-bounded buffers. On Unix it puts the child in its own process group, so
+/// if `timeout` elapses it kills the whole group (reaching a grandchild the child
+/// spawned), and cancellable readers bound the drain after exit or timeout. On
+/// other platforms, timeout cleanup kills only the direct child and joins the
+/// pipe readers; a descendant that inherited a pipe can keep that join waiting
+/// indefinitely, so timeout does not guarantee bounded return there.
 ///
 /// The child's stdio is overridden to captured pipes and, on Unix, its process
 /// group is set to itself regardless of ambient environment variables or how
@@ -1280,14 +1250,10 @@ fn run_capped_inner(
     // that path is reserved for a caller whose owning launcher controls the
     // surrounding group.
     if own_process_group {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
+        process::isolate_process_group(&mut command);
     }
     let mut child = command.spawn()?;
-    match wait_capped(&mut child, timeout, cap, own_process_group)? {
+    match process::wait_capped(&mut child, timeout, cap, own_process_group)? {
         Wait::Exited {
             status,
             stdout,
@@ -1299,533 +1265,6 @@ fn run_capped_inner(
         }),
         Wait::TimedOut { stderr } => Ok(CappedRun::TimedOut { stderr }),
     }
-}
-
-/// The result of waiting for a child: it exited, or it was killed on timeout.
-enum Wait {
-    /// The child exited on its own; its status and captured output.
-    Exited {
-        /// The exit status.
-        status: ExitStatus,
-        /// Captured stdout (the last [`OUTPUT_CAPTURE_LIMIT`] bytes).
-        stdout: Vec<u8>,
-        /// Captured stderr (the last [`OUTPUT_CAPTURE_LIMIT`] bytes).
-        stderr: Vec<u8>,
-    },
-    /// The child overran its deadline and was killed; its captured stderr.
-    TimedOut {
-        /// Captured stderr up to the kill.
-        stderr: Vec<u8>,
-    },
-}
-
-/// Waits for `child`, capturing its output and enforcing an optional deadline.
-///
-/// stdout and stderr are drained on their own threads so a full pipe can never
-/// deadlock the wait, and each is capped at `cap` bytes (keeping the tail). A
-/// `timeout` that elapses kills the child's whole process group in ordinary
-/// owning mode, or only the direct child in explicit parent-group mode, then
-/// reaps it.
-///
-/// Crucially, the reader threads are given a bounded
-/// [`READER_DRAIN_GRACE`]. If a reader has not reached end-of-file, its Unix
-/// cancellation socket wakes it and the thread is joined before the result is
-/// returned; no blocked reader or descriptor is detached into the background.
-/// A timed-out trial therefore becomes `Failed` within a bounded margin of its
-/// deadline no matter what the child spawned.
-fn wait_capped(
-    child: &mut Child,
-    timeout: Option<Duration>,
-    cap: usize,
-    own_process_group: bool,
-) -> io::Result<Wait> {
-    let mut cleanup = ChildCleanup::new(child, own_process_group);
-    let out_reader = required_reader(cleanup.child().stdout.take(), cap, "stdout")?;
-    let err_reader = required_reader(cleanup.child().stderr.take(), cap, "stderr")?;
-
-    let timed_out = match timeout {
-        None => {
-            // Waits for exit *without reaping*, so the child stays a zombie and
-            // its pid — which is also its process-group id — cannot be recycled
-            // before the group kill below. See `await_exit`.
-            await_exit(cleanup.child())?;
-            // Normal exit still ends ownership of the whole process group.
-            // A shell can return while a background descendant retains the
-            // inherited pipes; kill the group before joining the readers.
-            kill_group(cleanup.child(), own_process_group);
-            false
-        }
-        Some(dur) => {
-            if wait_deadline(cleanup.child(), dur)? {
-                // The direct child exited before the deadline but has not been
-                // reaped, so its pid still names its group. Its process group
-                // remains owned until the readers have observed EOF.
-                kill_group(cleanup.child(), own_process_group);
-                false
-            } else {
-                tracing::warn!(
-                    target: "atune_core::exec",
-                    process_id = cleanup.child().id(),
-                    timeout_ms = dur.as_millis(),
-                    event = "process_timed_out",
-                    "child process timed out"
-                );
-                // The deadline passed. Kill the whole process group — a bare
-                // `child.kill()` would leave a grandchild running and holding
-                // the pipe open — then reap the direct child. A kill error means
-                // the child already exited, which is fine.
-                kill_group(cleanup.child(), own_process_group);
-                cleanup.child().wait()?;
-                true
-            }
-        }
-    };
-
-    // Drain within a bounded grace so a descendant that inherited a pipe can
-    // never stall the run (see `READER_DRAIN_GRACE`). One shared deadline for
-    // both streams bounds the total wait, not twice it.
-    let drain_deadline = Instant::now()
-        .checked_add(READER_DRAIN_GRACE)
-        .unwrap_or_else(Instant::now);
-    let stdout = join_reader_bounded(out_reader, drain_deadline)?;
-    let stderr = join_reader_bounded(err_reader, drain_deadline)?;
-
-    if timed_out {
-        // `stdout` is drained but not reported: a killed child's partial stdout
-        // is not a valid objective.
-        drop(stdout);
-        let result = Wait::TimedOut { stderr };
-        cleanup.disarm();
-        Ok(result)
-    } else {
-        // This is the reap. The waits above deliberately leave the child a
-        // zombie so the group kill cannot land on a recycled pid, so the status
-        // is collected here, once the group is gone; the child has already
-        // exited, so it does not block.
-        let status = cleanup.child().wait()?;
-        let result = Wait::Exited {
-            status,
-            stdout,
-            stderr,
-        };
-        cleanup.disarm();
-        Ok(result)
-    }
-}
-
-/// Owns cleanup while [`wait_capped`] performs fallible setup, waiting, and
-/// output joining.  Any error path kills the owned process/group and reaps the
-/// direct child before the error escapes.
-struct ChildCleanup<'a> {
-    child: &'a mut Child,
-    own_process_group: bool,
-    armed: bool,
-}
-
-impl<'a> ChildCleanup<'a> {
-    fn new(child: &'a mut Child, own_process_group: bool) -> Self {
-        Self {
-            child,
-            own_process_group,
-            armed: true,
-        }
-    }
-
-    fn child(&mut self) -> &mut Child {
-        self.child
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ChildCleanup<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            kill_group(self.child, self.own_process_group);
-            let _ = self.child.wait();
-        }
-    }
-}
-
-#[cfg(unix)]
-fn required_reader<R>(pipe: Option<R>, cap: usize, stream: &str) -> io::Result<Reader>
-where
-    R: Read + Send + 'static + rustix::fd::AsFd,
-{
-    spawn_reader(pipe, cap)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("wait_capped requires a piped child {stream} stream"),
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn required_reader<R>(pipe: Option<R>, cap: usize, stream: &str) -> io::Result<Reader>
-where
-    R: Read + Send + 'static,
-{
-    spawn_reader(pipe, cap)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("wait_capped requires a piped child {stream} stream"),
-        )
-    })
-}
-
-/// Ends ownership of a child and, in owning mode, every process in its group.
-///
-/// On Unix the child is its own process-group leader in owning mode (set in
-/// `build_command` for [`Subprocess`] and in [`run_capped_inner`] for the public
-/// runner), so signalling its process group with `SIGKILL` reaches a grandchild
-/// that inherited the pipes — the documented
-/// `train.sh -> python` case — which a one-pid [`Child::kill`] would leave
-/// running. In explicit parent-group mode, only the direct child is killed and
-/// the trusted caller retains ownership of descendants. This cleanup runs after
-/// normal direct-child exit as well as after a timeout in owning mode: a
-/// background descendant is not part of the caller's surviving process tree.
-/// `rustix::process::kill_process_group` is a **safe** wrapper, so no `unsafe` is
-/// needed. The direct child is killed too, as a fallback for the (unreachable)
-/// case where the group id cannot be formed.
-///
-/// Off Unix, process groups work differently and only the child is killed —
-/// the behaviour this path always had.
-fn kill_group(child: &mut Child, own_process_group: bool) {
-    #[cfg(not(unix))]
-    let _ = own_process_group;
-
-    #[cfg(unix)]
-    if own_process_group {
-        // The pgid equals the leader's pid; `Pid::from_raw` only rejects a
-        // non-positive value, which a live child's pid never is. Best effort:
-        // an `ESRCH` merely means the group is already gone.
-        if let Ok(raw) = i32::try_from(child.id())
-            && let Some(pid) = rustix::process::Pid::from_raw(raw)
-            && let Err(err) =
-                rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
-        {
-            tracing::debug!(
-                target: "atune_core::exec",
-                error = %err,
-                process_id = child.id(),
-                event = "process_group_kill_failed",
-                "process group kill failed or process already exited"
-            );
-        }
-    }
-    // A kill error means the child already exited, which is fine.
-    if let Err(err) = child.kill() {
-        tracing::debug!(
-            target: "atune_core::exec",
-            error = %err,
-            process_id = child.id(),
-            event = "process_kill_failed",
-            "child kill failed or process already exited"
-        );
-    }
-}
-
-/// Polls `child` until it exits or `dur` elapses.
-///
-/// `Ok(Some(status))` if it exited in time, `Ok(None)` if the deadline passed.
-/// Polling (rather than a blocking timed wait, which `std` does not offer) with
-/// a small interval keeps the CPU idle while remaining responsive for the short
-/// timeouts tests use.
-fn wait_deadline(child: &mut Child, dur: Duration) -> io::Result<bool> {
-    let deadline = Instant::now().checked_add(dur);
-    let interval = Duration::from_millis(POLL_INTERVAL_MS);
-    loop {
-        if has_exited(child)? {
-            return Ok(true);
-        }
-        let nap = match deadline {
-            // Sleep no longer than what remains, so a short timeout still fires
-            // promptly; a `None` deadline (an overflowing `dur`) just polls.
-            Some(at) => {
-                let now = Instant::now();
-                if now >= at {
-                    return Ok(false);
-                }
-                (at - now).min(interval)
-            }
-            None => interval,
-        };
-        thread::sleep(nap);
-    }
-}
-
-/// Whether `child` has exited, **without reaping it**.
-///
-/// # Why not `Child::try_wait`
-///
-/// `try_wait` reaps. The moment it reports an exit, the kernel is free to hand
-/// that pid to somebody else — and the pid of a child spawned by this module is
-/// also its **process-group id**, because `build_command` makes it a group
-/// leader. [`kill_group`] then signals whatever now owns that number.
-///
-/// The window is short, and on a machine that never recycles a pid it is empty.
-/// But an HPO sweep is precisely the workload that recycles them: thousands of
-/// short-lived subprocess trials, on hosts whose `pid_max` is often the 32768
-/// default. And the process that would inherit the number is most likely
-/// *another trial of the same sweep*, which calls `setpgid` and so really does
-/// become the leader of a group with that id. The failure is then a `SIGKILL`
-/// delivered to a healthy trial's whole process tree, reported as that trial
-/// failing for no visible reason.
-///
-/// `waitid` with `WNOWAIT` reports the exit and leaves the zombie in place, so
-/// the pid stays reserved until the explicit reap after the group is gone. It
-/// is a safe `rustix` wrapper; no `unsafe` is involved.
-#[cfg(unix)]
-fn has_exited(child: &mut Child) -> io::Result<bool> {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-
-    let Ok(raw) = i32::try_from(child.id()) else {
-        // Unreachable for a live child's pid; fall back to the reaping poll
-        // rather than claim the child is still running forever.
-        return Ok(child.try_wait()?.is_some());
-    };
-    let Some(pid) = Pid::from_raw(raw) else {
-        return Ok(child.try_wait()?.is_some());
-    };
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    Ok(waitid(WaitId::Pid(pid), options)?.is_some())
-}
-
-/// The non-Unix poll. There is no process group to protect here — [`kill_group`]
-/// signals only the child, and `std` refuses that on an already-reaped one — so
-/// the ordinary reaping poll is correct.
-#[cfg(not(unix))]
-fn has_exited(child: &mut Child) -> io::Result<bool> {
-    Ok(child.try_wait()?.is_some())
-}
-
-/// Blocks until `child` exits, **without reaping it**. See [`has_exited`].
-#[cfg(unix)]
-fn await_exit(child: &mut Child) -> io::Result<()> {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-
-    let Ok(raw) = i32::try_from(child.id()) else {
-        child.wait()?;
-        return Ok(());
-    };
-    let Some(pid) = Pid::from_raw(raw) else {
-        child.wait()?;
-        return Ok(());
-    };
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-    waitid(WaitId::Pid(pid), options)?;
-    Ok(())
-}
-
-/// The non-Unix blocking wait. See [`has_exited`] for why this one may reap.
-#[cfg(not(unix))]
-fn await_exit(child: &mut Child) -> io::Result<()> {
-    child.wait()?;
-    Ok(())
-}
-
-/// A reader thread draining one child pipe into a **shared**, capped buffer.
-///
-/// The buffer is shared so that if cancellation is requested while a drain is
-/// in progress, the bytes captured so far are still available to the caller.
-/// On Unix the reader polls both the child pipe and a private cancellation
-/// socket, so it can always be joined; it is never detached while blocked on a
-/// descendant-owned pipe.
-struct Reader {
-    /// The bytes captured so far; the thread appends, the caller reads.
-    buffer: Arc<Mutex<Vec<u8>>>,
-    /// Fires (sends `()`, or disconnects) exactly when the thread reaches EOF.
-    done: mpsc::Receiver<()>,
-    /// The first pipe error observed by the reader thread, if any.
-    error: Arc<Mutex<Option<io::ErrorKind>>>,
-    /// Unix endpoint used to wake a reader that outlives its drain grace.
-    #[cfg(unix)]
-    cancel: UnixStream,
-    /// The thread handle; always joined before the process result is returned.
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = (&self.cancel).write_all(&[1]);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Spawns a thread that drains `pipe` into a shared capped buffer.
-#[cfg(unix)]
-fn spawn_reader<R>(pipe: Option<R>, cap: usize) -> io::Result<Option<Reader>>
-where
-    R: Read + Send + 'static + rustix::fd::AsFd,
-{
-    let Some(mut reader) = pipe else {
-        return Ok(None);
-    };
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let thread_buffer = Arc::clone(&buffer);
-    let (cancel, mut signal) = UnixStream::pair()?;
-    let (tx, done) = mpsc::channel();
-    let thread_error: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
-    let error = Arc::clone(&thread_error);
-    let handle = thread::Builder::new().spawn(move || {
-        if let Err(error_kind) =
-            read_capped_cancellable(&mut reader, &mut signal, cap, &thread_buffer)
-        {
-            *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error_kind);
-        }
-        // Signal end-of-file. The receiver may already be gone because the
-        // drain grace elapsed and cancellation was requested; that is fine.
-        let _ = tx.send(());
-    })?;
-    Ok(Some(Reader {
-        buffer,
-        done,
-        error: thread_error,
-        cancel,
-        handle: Some(handle),
-    }))
-}
-
-/// Spawns a reader on platforms without a pollable Unix file descriptor.
-///
-/// Those platforms do not have the process-group ownership primitive used by
-/// the normal cleanup path either. The direct child is still reaped and the
-/// reader is always joined; Unix is the supported bounded-descendant path.
-#[cfg(not(unix))]
-fn spawn_reader<R>(pipe: Option<R>, cap: usize) -> io::Result<Option<Reader>>
-where
-    R: Read + Send + 'static,
-{
-    let Some(mut reader) = pipe else {
-        return Ok(None);
-    };
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let thread_buffer = Arc::clone(&buffer);
-    let (tx, done) = mpsc::channel();
-    let thread_error: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
-    let error = Arc::clone(&thread_error);
-    let handle = thread::Builder::new().spawn(move || {
-        if let Err(error_kind) = read_capped_into(&mut reader, cap, &thread_buffer) {
-            *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error_kind);
-        }
-        let _ = tx.send(());
-    })?;
-    Ok(Some(Reader {
-        buffer,
-        done,
-        error: thread_error,
-        handle: Some(handle),
-    }))
-}
-
-/// Joins a reader within `deadline`, cancelling it if necessary.
-///
-/// If the thread reaches end-of-file in time it is joined cleanly; if the grace
-/// elapses (a surviving descendant is holding the pipe open), Unix wakes it
-/// through its private cancellation socket and then joins it. The bytes
-/// captured so far are returned, so a killed or exited child's output is never
-/// discarded merely because a descendant outlived it.
-fn join_reader_bounded(mut reader: Reader, deadline: Instant) -> io::Result<Vec<u8>> {
-    let wait = deadline.saturating_duration_since(Instant::now());
-    if reader.done.recv_timeout(wait).is_err() {
-        // Wake a reader that is still waiting on a descendant-held pipe. The
-        // cancellation path is poll-based on Unix, so joining cannot leave a
-        // blocked thread or its file descriptor behind.
-        #[cfg(unix)]
-        let _ = (&reader.cancel).write_all(&[1]);
-    }
-    if let Some(handle) = reader.handle.take() {
-        let _ = handle.join();
-    }
-    if let Some(error) = *reader.error.lock().unwrap_or_else(PoisonError::into_inner) {
-        return Err(io::Error::from(error));
-    }
-    let guard = reader.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(guard.clone())
-}
-
-/// Reads a child pipe while also waiting for a cancellation signal.
-#[cfg(unix)]
-fn read_capped_cancellable<R>(
-    reader: &mut R,
-    cancel: &mut UnixStream,
-    cap: usize,
-    buffer: &Mutex<Vec<u8>>,
-) -> std::result::Result<(), io::ErrorKind>
-where
-    R: Read + rustix::fd::AsFd,
-{
-    use rustix::event::{PollFd, PollFlags, poll};
-
-    let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
-    let mut chunk = [0_u8; 8_192];
-    loop {
-        let mut fds = [PollFd::new(&*reader, events), PollFd::new(cancel, events)];
-        if poll(&mut fds, None).is_err() {
-            return Err(io::ErrorKind::Other);
-        }
-
-        if fds[1].revents().intersects(events) {
-            break;
-        }
-        if !fds[0].revents().intersects(events) {
-            continue;
-        }
-
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.extend_from_slice(&chunk[..n]);
-                if cap > 0 && guard.len() > cap {
-                    let excess = guard.len() - cap;
-                    guard.drain(..excess);
-                }
-            }
-            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            // Propagate a read error so the owning wait can kill and reap the
-            // process before returning the failure.
-            Err(error) => return Err(error.kind()),
-        }
-    }
-    Ok(())
-}
-
-/// Reads `reader` to end into `buffer`, retaining at most the last `cap` bytes.
-///
-/// Appends each chunk under the buffer's lock so the caller can read a coherent
-/// snapshot at any moment.
-#[cfg(not(unix))]
-fn read_capped_into(
-    reader: &mut dyn Read,
-    cap: usize,
-    buffer: &Mutex<Vec<u8>>,
-) -> std::result::Result<(), io::ErrorKind> {
-    let mut chunk = [0_u8; 8_192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.extend_from_slice(&chunk[..n]);
-                if cap > 0 && guard.len() > cap {
-                    let excess = guard.len() - cap;
-                    guard.drain(..excess);
-                }
-            }
-            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {}
-            // Propagate a read error so the owning wait can kill and reap the
-            // process before returning the failure.
-            Err(error) => return Err(error.kind()),
-        }
-    }
-    Ok(())
 }
 
 /// A trimmed tail of `bytes` as a string, at most `limit` characters.
@@ -1844,59 +1283,17 @@ fn tail_message(bytes: &[u8], limit: usize) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Subprocess, tail_message};
     #[cfg(unix)]
     use super::{run_capped, run_capped_in_parent_group};
     use crate::error::Error;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
-
     #[cfg(unix)]
-    #[test]
-    fn wait_capped_setup_error_kills_and_reaps_child() {
-        use std::process::Command;
-        use std::time::Duration;
-
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 30"])
-            .spawn()
-            .expect("spawn test child");
-
-        let Err(error) = super::wait_capped(&mut child, Some(Duration::ZERO), 16, true) else {
-            panic!("missing captured pipes must be a setup error");
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(
-            child
-                .try_wait()
-                .expect("query child after setup failure")
-                .is_some(),
-            "setup failure must leave no live child behind"
-        );
-    }
-
+    use std::thread::sleep;
     fn schema() -> SpaceSchema {
         SpaceSchema::new([ParamSpec::new("lr", Distribution::float(0.0, 1.0).unwrap()).unwrap()])
             .unwrap()
-    }
-
-    #[cfg(unix)]
-    fn fresh_process_group_test_dir(tag: &str) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir();
-        for _ in 0..1024 {
-            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = root.join(format!("atune-exec-{tag}-{}-{n}", std::process::id()));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => return dir,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("create test directory {}: {error}", dir.display()),
-            }
-        }
-        panic!("could not create an exclusive test directory for {tag}");
     }
 
     #[cfg(unix)]
@@ -1942,7 +1339,7 @@ mod tests {
                 if waitid(WaitId::Pid(pid), options)?.is_some() {
                     return Ok(());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                sleep(std::time::Duration::from_millis(5));
             }
         }
 
@@ -1970,67 +1367,16 @@ mod tests {
             }
         }
     }
-
-    /// The waits that precede a process-group kill must leave the child
-    /// **unreaped**, so its pid — which is also its group id — cannot be handed
-    /// to another process before the signal is sent.
-    ///
-    /// Asserted through the kernel rather than through this module's own
-    /// bookkeeping: a child that exited and was not reaped is a zombie, and
-    /// Linux says so in `/proc/<pid>/stat`. A `has_exited` that reaped would
-    /// leave nothing there to find, and the later `wait` would have no child to
-    /// collect.
-    #[cfg(unix)]
-    #[test]
-    fn the_waits_before_a_group_kill_leave_the_child_unreaped() {
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("`true` is on every Unix");
-        let pid = child.id();
-
-        super::await_exit(&mut child).expect("the child exits promptly");
-        assert!(
-            super::has_exited(&mut child).expect("a second look is cheap"),
-            "an exited child must still report as exited"
-        );
-
-        // Linux only; other Unixes have no `/proc` of this shape, and the
-        // `wait` below is the portable half of the same assertion.
-        let stat = std::path::PathBuf::from(format!("/proc/{pid}/stat"));
-        if let Ok(text) = std::fs::read_to_string(&stat) {
-            // `... ) <state> ...` — split after the comm field, which may itself
-            // contain spaces and parentheses.
-            let state = text
-                .rsplit_once(") ")
-                .and_then(|(_, rest)| rest.split_whitespace().next())
-                .expect("a stat line has a state field");
-            assert_eq!(
-                state, "Z",
-                "the pid must still be held by a zombie, not free for reuse"
-            );
-        }
-
-        // The portable half: the reap still finds a child to collect. Had the
-        // waits above reaped it, this would fail with `ECHILD`.
-        let status = child.wait().expect("the explicit reap collects the status");
-        assert!(status.success(), "`true` exits zero");
-    }
-
     #[test]
     fn a_template_naming_an_undeclared_parameter_is_rejected() {
         let template = super::CommandTemplate::new("prog", ["--x={undeclared}"]).unwrap();
-        assert!(Subprocess::new(schema(), template).is_err());
+        Subprocess::new(schema(), template).expect_err("undeclared parameter must be rejected");
     }
 
     #[test]
     fn a_template_using_only_declared_parameters_is_accepted() {
         let template = super::CommandTemplate::new("prog", ["--lr={lr}"]).unwrap();
-        assert!(Subprocess::new(schema(), template).is_ok());
+        Subprocess::new(schema(), template).expect("declared parameter must be accepted");
     }
 
     /// `new` cannot check the eventual study's declared space (none exists
@@ -2118,13 +1464,11 @@ mod tests {
     #[test]
     fn prune_exit_code_must_fit_the_unix_status_byte() {
         for code in [i32::MIN, -1, 0, 256, i32::MAX] {
-            assert!(
-                super::validate_prune_exit_code(code).is_err(),
-                "code {code} must be rejected"
-            );
+            super::validate_prune_exit_code(code)
+                .expect_err(&format!("code {code} must be rejected"));
         }
         for code in [1, 42, 255] {
-            assert!(super::validate_prune_exit_code(code).is_ok());
+            super::validate_prune_exit_code(code).expect("valid prune exit code must be accepted");
         }
     }
 
@@ -2147,44 +1491,42 @@ mod tests {
         // Zero is the reader's "retain everything" sentinel. Accepting it would
         // leave a runaway child's output unbounded while the builder's own
         // documentation promised a limit.
-        assert!(super::validate_capture_limit(0).is_err());
-        assert!(super::validate_capture_limit(super::MAX_OUTPUT_CAPTURE_LIMIT + 1).is_err());
+        super::validate_capture_limit(0).expect_err("zero capture limit must be rejected");
+        super::validate_capture_limit(super::MAX_OUTPUT_CAPTURE_LIMIT + 1)
+            .expect_err("capture limit above maximum must be rejected");
         for bytes in [
             1,
             super::OUTPUT_CAPTURE_LIMIT,
             super::MAX_OUTPUT_CAPTURE_LIMIT,
         ] {
-            assert!(
-                super::validate_capture_limit(bytes).is_ok(),
-                "{bytes} must be accepted"
-            );
+            super::validate_capture_limit(bytes).unwrap_or_else(|error| {
+                panic!("{bytes} must be accepted: {error}");
+            });
         }
     }
 
     #[test]
     fn invalid_export_keys_are_rejected_only_when_exports_are_enabled() {
-        assert!(
-            super::validate_param_exports(
-                &["good".to_owned(), "bad=key".to_owned()],
-                Some("ATUNE_PARAM_")
-            )
-            .is_err()
-        );
-        assert!(
-            super::validate_param_exports(&["bad\0key".to_owned()], Some("ATUNE_PARAM_")).is_err()
-        );
-        assert!(super::validate_param_exports(&[String::new()], Some("ATUNE_PARAM_")).is_err());
-        assert!(super::validate_param_exports(&["good".to_owned()], Some("")).is_err());
-        assert!(super::validate_param_exports(&["bad=key".to_owned()], None).is_ok());
+        super::validate_param_exports(
+            &["good".to_owned(), "bad=key".to_owned()],
+            Some("ATUNE_PARAM_"),
+        )
+        .expect_err("equals in export key must be rejected");
+        super::validate_param_exports(&["bad\0key".to_owned()], Some("ATUNE_PARAM_"))
+            .expect_err("NUL in export key must be rejected");
+        super::validate_param_exports(&[String::new()], Some("ATUNE_PARAM_"))
+            .expect_err("empty export key must be rejected");
+        super::validate_param_exports(&["good".to_owned()], Some(""))
+            .expect_err("empty export prefix must be rejected");
+        super::validate_param_exports(&["bad=key".to_owned()], None)
+            .expect("export key is ignored without a prefix");
     }
 
     #[cfg(windows)]
     #[test]
     fn case_colliding_export_keys_are_rejected_on_windows() {
-        assert!(
-            super::validate_param_exports(&["x".to_owned(), "X".to_owned()], Some("ATUNE_PARAM_"))
-                .is_err()
-        );
+        super::validate_param_exports(&["x".to_owned(), "X".to_owned()], Some("ATUNE_PARAM_"))
+            .expect_err("case-insensitive duplicate export keys must be rejected");
     }
 
     #[cfg(unix)]
@@ -2216,7 +1558,7 @@ mod tests {
             std::env::var("ATUNE_EXEC_PARENT_GROUP").ok().as_deref(),
             Some("1")
         );
-        let dir = fresh_process_group_test_dir("stale-parent-group");
+        let dir = crate::test_support::TempDir::new("exec-stale-parent-group");
         let marker = dir.join("descendant-survived");
         let mut command = Command::new("/bin/sh");
         command
@@ -2231,13 +1573,12 @@ mod tests {
         assert!(matches!(result, super::CappedRun::TimedOut { .. }));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            sleep(Duration::from_millis(20));
         }
         assert!(
             !marker.exists(),
             "stale marker must not disable group cleanup"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
@@ -2256,7 +1597,7 @@ mod tests {
             }
         }
 
-        let dir = fresh_process_group_test_dir("parent-group-mode");
+        let dir = crate::test_support::TempDir::new("exec-parent-group-mode");
         let marker = dir.join("descendant-finished");
         let late_marker = dir.join("descendant-survived-owner-cleanup");
         let ready = dir.join("owner-ready");
@@ -2270,13 +1611,13 @@ mod tests {
                 "--",
                 "atune-parent-group-owner",
             ])
-            .arg(&dir);
+            .arg(dir.path());
         owner.process_group(0);
         let mut owner = TestProcessGroup::new(owner.spawn().unwrap());
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !ready.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            sleep(Duration::from_millis(20));
         }
         let owner_observed_descendant = marker.exists();
 
@@ -2285,10 +1626,9 @@ mod tests {
         owner.kill_group();
         let _ = std::fs::write(&release, b"");
         let _ = owner.wait_and_cleanup();
-        std::thread::sleep(Duration::from_secs(5));
+        sleep(Duration::from_secs(5));
         let descendant_was_cleaned = !late_marker.exists();
         let owner_ready = ready.exists();
-        let _ = std::fs::remove_dir_all(dir);
 
         assert!(owner_ready, "the nested timeout owner never became ready");
         assert!(
@@ -2324,7 +1664,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            sleep(Duration::from_millis(20));
         }
         assert!(
             marker.exists(),
@@ -2332,7 +1672,7 @@ mod tests {
         );
         std::fs::write(dir.join("owner-ready"), b"").unwrap();
         while !dir.join("owner-release").exists() {
-            std::thread::sleep(Duration::from_millis(20));
+            sleep(Duration::from_millis(20));
         }
     }
 

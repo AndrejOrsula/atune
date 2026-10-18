@@ -26,12 +26,8 @@
 //! encoding without resting an assertion on the estimator-dependent magnitude
 //! of a categorical.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::unreadable_literal,

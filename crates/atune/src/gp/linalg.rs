@@ -61,10 +61,17 @@ fn at(m: &[f64], dim: usize, i: usize, j: usize) -> f64 {
     m.get(i * dim + j).copied().unwrap_or(0.0)
 }
 
-/// `dim` as an `f64`, without a lossy `as` cast: the callers cap `dim` at the
-/// training-set bound, well within `u32`.
-fn dim_as_f64(dim: usize) -> f64 {
-    f64::from(u32::try_from(dim).unwrap_or(u32::MAX))
+/// A count as an `f64`, without a lossy `as` cast: the GP and PB2 callers
+/// bound every count (training rows, dimensions, population) well within
+/// `u32`, so the saturating fallback is unreachable.
+pub(crate) fn count_as_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The dot product of two equal-length vectors, summed left to right (the
+/// shorter length if they differ, which the callers never let happen).
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// The Cholesky factorization `K = L·Lᵀ` of a symmetric positive-definite
@@ -93,7 +100,7 @@ impl Cholesky {
             return None;
         }
         let trace: f64 = (0..dim).map(|i| at(matrix, dim, i, i)).sum();
-        let seed = SEED_JITTER_FRACTION * (trace / dim_as_f64(dim)).max(f64::MIN_POSITIVE);
+        let seed = SEED_JITTER_FRACTION * (trace / count_as_f64(dim)).max(f64::MIN_POSITIVE);
         let mut jitter = initial_jitter.max(0.0);
 
         for _ in 0..MAX_JITTER_TRIES {
@@ -204,11 +211,7 @@ impl Cholesky {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::Cholesky;
 

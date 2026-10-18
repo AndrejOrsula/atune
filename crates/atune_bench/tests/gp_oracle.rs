@@ -32,14 +32,13 @@
 //! `cargo tree -p atune_core --all-features | grep -c faer` is `0`, and the wasm
 //! and `--no-default-features` gates stay green.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
+#![expect(
     clippy::excessive_precision,
+    reason = "an integration test pins full-precision reference constants"
+)]
+#![allow(
     clippy::float_cmp,
-    clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants and cast small counts"
+    reason = "an integration test compares exact constants"
 )]
 
 use atune::gp::{Gp, HyperFit, erfcx, log_ei, log_h};

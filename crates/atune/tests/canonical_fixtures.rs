@@ -1,12 +1,13 @@
 //! Facade checks over the canonical journals consumed by later surfaces.
 
 #![cfg(all(feature = "system", feature = "importance", feature = "diagnose"))]
-#![allow(
+#![expect(
     clippy::expect_used,
-    clippy::float_cmp,
     clippy::panic,
-    clippy::unwrap_used,
-    missing_docs,
+    reason = "cross-surface fixture checks use direct exact assertions"
+)]
+#![allow(
+    clippy::float_cmp,
     reason = "cross-surface fixture checks use direct exact assertions"
 )]
 

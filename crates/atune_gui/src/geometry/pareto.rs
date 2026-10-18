@@ -79,10 +79,6 @@ fn pair(trial: &atune_core::trial::FrozenTrial) -> Option<(f64, f64)> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    reason = "geometry maps exact hand-computed constants"
-)]
 mod tests {
     use super::pareto_geometry;
     use crate::demo;

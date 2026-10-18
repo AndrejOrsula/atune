@@ -11,6 +11,7 @@ use crate::id::StudyId;
 use crate::storage::outbox::{OutboxKey, OutboxRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::io::{self, Write};
 
 /// The default maximum number of outbox records in one page.
@@ -258,9 +259,8 @@ pub(crate) struct BorrowedOutboxRecord<'a> {
 }
 
 impl core::fmt::Debug for BorrowedOutboxRecord<'_> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("BorrowedOutboxRecord")
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BorrowedOutboxRecord")
             .field("terminal_seq", &self.terminal_seq)
             .field("key", &self.key)
             .finish_non_exhaustive()
@@ -284,22 +284,20 @@ where
     let after = request
         .after()
         .map(|cursor| (cursor.position(), cursor.key()));
-    let selected = select_candidates(request, horizon, candidates)?;
+    let selected = select_candidates(request, horizon, after, candidates)?;
     materialize_page(request, horizon, after, selected)
 }
 
 fn select_candidates<'a, I>(
     request: &OutboxPageRequest,
     horizon: u64,
+    after: Option<(u64, OutboxKey)>,
     candidates: I,
 ) -> Result<BTreeMap<(u64, OutboxKey), &'a OutboxRecord>>
 where
     I: IntoIterator<Item = Result<BorrowedOutboxRecord<'a>>>,
 {
     request.validate()?;
-    let after = request
-        .after()
-        .map(|cursor| (cursor.position(), cursor.key()));
     let retained_limit =
         request
             .max_records()
@@ -323,12 +321,16 @@ where
         if after.is_some_and(|after| position <= after) {
             continue;
         }
-        if selected.contains_key(&position) {
-            return Err(Error::Conflict(
-                "outbox page selector returned a duplicate candidate".into(),
-            ));
+        match selected.entry(position) {
+            Entry::Occupied(_) => {
+                return Err(Error::Conflict(
+                    "outbox page selector returned a duplicate candidate".into(),
+                ));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(candidate.record);
+            }
         }
-        selected.insert(position, candidate.record);
         if selected.len() > retained_limit {
             let _ = selected.pop_last();
         }
@@ -455,17 +457,17 @@ struct CountingWriter {
 }
 
 impl Write for CountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let remaining = self.limit.saturating_sub(self.bytes);
-        if bytes.len() > remaining {
+        if buf.len() > remaining {
             self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "encoded outbox record exceeds page byte budget",
             ));
         }
-        self.bytes += bytes.len();
-        Ok(bytes.len())
+        self.bytes += buf.len();
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -474,11 +476,6 @@ impl Write for CountingWriter {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "page tests may panic"
-)]
 mod tests {
     use super::{
         BorrowedOutboxRecord, DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS,

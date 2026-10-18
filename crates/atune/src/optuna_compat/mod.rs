@@ -160,7 +160,7 @@ pub use rdb::{export_reader_rdb, export_study_rdb};
 /// `None`, the writer falls back to
 /// [`FrozenTrial::replicates`](atune_core::trial::FrozenTrial::replicates) (the
 /// tune replicates a fan-aware reader may already have attached).
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ExportTrial<'a> {
     /// The trial snapshot.
     pub trial: &'a FrozenTrial,
@@ -205,18 +205,11 @@ pub fn export_study<W: Write>(study: &Study, writer: W) -> Result<()> {
     let snapshot = study.snapshot()?;
     let view = snapshot.view();
 
-    // `all()` is already ordered by trial number; collect owned snapshots so the
-    // fans can be fetched and then borrowed by the writer.
-    let trials: Vec<FrozenTrial> = view.all().cloned().collect();
-    let fans: Vec<Option<ReplicateFan>> = trials
-        .iter()
-        .map(|trial| snapshot.trial_fan(trial.id).cloned())
-        .collect();
-
-    let exports: Vec<ExportTrial<'_>> = trials
-        .iter()
-        .zip(fans.iter())
-        .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
+    // `all()` is already ordered by trial number; the writer borrows each trial
+    // and its fan straight from the snapshot.
+    let exports: Vec<ExportTrial<'_>> = view
+        .all()
+        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
         .collect();
 
     write_journal_with_attrs(writer, config, &user_attrs, &exports)
@@ -236,15 +229,10 @@ pub fn export_reader<W: Write>(reader: &StudyReader, writer: W) -> Result<()> {
     let config = reader.config();
     let user_attrs = reader.user_attrs()?;
     let snapshot = reader.snapshot();
-    let trials: Vec<FrozenTrial> = snapshot.view().all().cloned().collect();
-    let fans: Vec<Option<ReplicateFan>> = trials
-        .iter()
-        .map(|trial| snapshot.trial_fan(trial.id).cloned())
-        .collect();
-    let exports: Vec<ExportTrial<'_>> = trials
-        .iter()
-        .zip(fans.iter())
-        .map(|(trial, fan)| ExportTrial::new(trial, fan.as_ref()))
+    let view = snapshot.view();
+    let exports: Vec<ExportTrial<'_>> = view
+        .all()
+        .map(|trial| ExportTrial::new(trial, snapshot.trial_fan(trial.id)))
         .collect();
 
     write_journal_with_attrs(writer, config, &user_attrs, &exports)
@@ -659,12 +647,6 @@ fn aggregate_label(aggregate: Aggregate) -> String {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{EXPORT_WORKER_ID, ExportTrial, write_journal, write_journal_with_attrs};
     use atune_core::UserAttrs;

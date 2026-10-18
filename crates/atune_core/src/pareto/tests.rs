@@ -9,11 +9,7 @@
 // Design provenance:
 // the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{
     MAX_EXACT_HYPERVOLUME_DIM, Point, constrained_dominates, crowding_distance, dominates,
@@ -818,6 +814,44 @@ fn hypervolume_3d_matches_the_hand_computed_volume() {
     assert_eq!(hypervolume(&nested, &[1.0, 1.0, 1.0], &dirs).unwrap(), 1.0);
 }
 
+/// A span of `1e-200 × 1e-200 × 2e308` has finite volume `2e-92`, even though
+/// subtracting the third coordinate directly overflows. A ratio avoids an
+/// absolute tolerance that would accept zero for this value.
+#[test]
+fn hypervolume_3d_preserves_a_finite_volume_with_an_overflowed_span() {
+    let dirs = [Minimize; 3];
+    let front = vec![vec![1e-200, 1e-200, -1e308]];
+    let reference = [2e-200, 2e-200, 1e308];
+    let expected = 2e-92;
+    let actual = hypervolume(&front, &reference, &dirs).unwrap();
+    assert!(
+        (actual / expected - 1.0).abs() < 1e-12,
+        "span product is 1e-200 × 1e-200 × 2e308 = 2e-92: {actual}"
+    );
+}
+
+/// The product `1e-200 × 1e-200` underflows before multiplication by `1e308`,
+/// although the mathematical box volume is `1e-92`.
+#[test]
+fn hypervolume_3d_preserves_a_finite_volume_after_product_underflow() {
+    let front = vec![vec![0.0, 0.0, 0.0]];
+    let reference = [1e-200, 1e-200, 1e308];
+    let expected = 1e-92;
+    let actual = hypervolume(&front, &reference, &[Minimize; 3]).unwrap();
+    assert!(
+        (actual / expected - 1.0).abs() < 1e-12,
+        "span product is 1e-200 × 1e-200 × 1e308 = 1e-92: {actual}"
+    );
+}
+
+/// Genuine mathematical overflow remains positive infinity.
+#[test]
+fn hypervolume_3d_reports_true_overflow_as_infinity() {
+    let dirs = [Minimize; 3];
+    let actual = hypervolume(&[vec![-1e200; 3]], &[0.0; 3], &dirs).unwrap();
+    assert_eq!(actual, f64::INFINITY);
+}
+
 /// One objective, the trivial exact case.
 #[test]
 fn hypervolume_1d_is_the_span_to_the_reference() {
@@ -856,9 +890,9 @@ fn hypervolume_refuses_what_it_cannot_answer_exactly() {
     assert_eq!(MAX_EXACT_HYPERVOLUME_DIM, 3);
 
     // No directions, a mismatched reference, a non-finite reference.
-    assert!(hypervolume(&[], &[], &[]).is_err());
-    assert!(hypervolume(&[], &[1.0], &[Minimize, Minimize]).is_err());
-    assert!(hypervolume(&[], &[f64::INFINITY], &[Minimize]).is_err());
+    hypervolume(&[], &[], &[]).unwrap_err();
+    hypervolume(&[], &[1.0], &[Minimize, Minimize]).unwrap_err();
+    hypervolume(&[], &[f64::INFINITY], &[Minimize]).unwrap_err();
 
     // A malformed or hopeless *point* is skipped, not fatal.
     let mixed = vec![

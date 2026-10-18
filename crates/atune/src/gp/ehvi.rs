@@ -27,6 +27,7 @@
 //! (`ChaCha8` and Box–Muller) rather than scrambled Sobol.
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`.
 
+use super::linalg::count_as_f64;
 use atune_core::seed::{rng_from_seed, seed_for_name};
 use rand::RngExt;
 
@@ -195,7 +196,7 @@ impl NonDominatedBoxes {
             return max;
         }
         let sum: f64 = terms.iter().map(|t| (t - max).exp()).sum();
-        let count = f64::from(u32::try_from(samples.len().max(1)).unwrap_or(u32::MAX));
+        let count = count_as_f64(samples.len().max(1));
         max + sum.ln() - count.ln()
     }
 }
@@ -238,11 +239,7 @@ pub(crate) fn base_samples(seed: u64, n_objectives: usize) -> Vec<Vec<f64>> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{NonDominatedBoxes, base_samples, reference_point};
     use atune_core::pareto::hypervolume;

@@ -400,8 +400,8 @@ fn capture(mut command: Command, origin: &str) -> Result<String> {
         .map_err(|source| Error::arm(origin, format!("could not be started: {source}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        let mut tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+        tail.reverse();
         return Err(Error::arm(
             origin,
             format!(

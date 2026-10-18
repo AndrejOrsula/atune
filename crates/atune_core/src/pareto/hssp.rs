@@ -7,6 +7,7 @@
 
 use core::cmp::Ordering;
 
+use super::arithmetic::{Scaled, Volume};
 use super::hypervolume::minimise_indexed;
 use super::wfg::{hv_minimised, inclusive_hv, lex_cmp, limit};
 use crate::error::{Error, Result};
@@ -18,11 +19,11 @@ use crate::study::Direction;
 /// The exact problem is NP-hard; the greedy answer — repeatedly add the point
 /// with the largest hypervolume contribution to those already chosen — is a
 /// `1 − 1/e` approximation because hypervolume is monotone submodular
-/// (Guerreiro, Fonseca, Paquete 2016). This is Optuna's `_solve_hssp`
-/// (`optuna/_hypervolume/hssp.py`), the tie-breaker MOTPE uses to split the
-/// last non-domination rank that does not fit into its "below" set; passing
-/// loss vectors with every direction [`Direction::Minimize`] reproduces that
-/// call exactly.
+/// (Guerreiro, Fonseca, Paquete 2016). Its selection and tie rules follow
+/// Optuna's `_solve_hssp` (`optuna/_hypervolume/hssp.py`), the tie-breaker
+/// MOTPE uses to split the last non-domination rank that does not fit into its
+/// "below" set. Near the exponent limits, scaled volumes retain contribution
+/// ordering beyond `f64`'s range while keeping `f64` precision.
 ///
 /// Returns indices into `points`, **sorted ascending**.
 ///
@@ -114,6 +115,8 @@ pub fn hssp(
     }
 
     let (reference, mut contributing) = minimise_indexed(points, reference, directions);
+    let rows = contributing.iter().map(|(_, row)| row.as_slice());
+    let scaled_arithmetic = super::arithmetic::needs_scaling(&rows, &reference);
     let mut is_contributing = vec![false; points.len()];
     for (index, _) in &contributing {
         if let Some(flag) = is_contributing.get_mut(*index) {
@@ -147,7 +150,13 @@ pub fn hssp(
             .collect()
     } else {
         let (indices, rows): (Vec<usize>, Vec<Vec<f64>>) = unique.into_iter().unzip();
-        let picked = if is_2d_staircase(&rows) {
+        let picked = if scaled_arithmetic {
+            if is_2d_staircase(&rows) {
+                greedy_2d_with::<Scaled>(&rows, subset_size, &reference)
+            } else {
+                greedy_lazy_with::<Scaled>(rows, subset_size, &reference)
+            }
+        } else if is_2d_staircase(&rows) {
             greedy_2d(&rows, subset_size, &reference)
         } else {
             greedy_lazy(rows, subset_size, &reference)
@@ -172,11 +181,11 @@ fn is_2d_staircase(rows: &[Vec<f64>]) -> bool {
 
 /// The first index of the largest value (`np.argmax`): later equal values
 /// never displace an earlier one.
-fn first_argmax(values: &[f64]) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
+fn first_argmax<V: Volume>(values: &[V]) -> Option<usize> {
+    let mut best: Option<(usize, V)> = None;
     for (index, &value) in values.iter().enumerate() {
         match best {
-            Some((_, top)) if value.total_cmp(&top) != Ordering::Greater => {}
+            Some((_, top)) if value.compare(top) != Ordering::Greater => {}
             _ => best = Some((index, value)),
         }
     }
@@ -191,6 +200,14 @@ fn first_argmax(values: &[f64]) -> Option<usize> {
 /// every candidate before it in the staircase and the second coordinate for
 /// every candidate after it. `O(k·N)`.
 pub(super) fn greedy_2d(rows: &[Vec<f64>], subset_size: usize, reference: &[f64]) -> Vec<usize> {
+    greedy_2d_with::<f64>(rows, subset_size, reference)
+}
+
+fn greedy_2d_with<V: Volume>(
+    rows: &[Vec<f64>],
+    subset_size: usize,
+    reference: &[f64],
+) -> Vec<usize> {
     let (Some(&ref_x), Some(&ref_y)) = (reference.first(), reference.get(1)) else {
         return Vec::new();
     };
@@ -202,9 +219,9 @@ pub(super) fn greedy_2d(rows: &[Vec<f64>], subset_size: usize, reference: &[f64]
         .collect();
     let mut picked = Vec::with_capacity(subset_size);
     for _ in 0..subset_size {
-        let contributions: Vec<f64> = alive
+        let contributions: Vec<V> = alive
             .iter()
-            .map(|&(_, x, y, corner_x, corner_y)| (corner_x - x) * (corner_y - y))
+            .map(|&(_, x, y, corner_x, corner_y)| V::span(corner_x, x) * V::span(corner_y, y))
             .collect();
         let Some(best) = first_argmax(&contributions) else {
             break;
@@ -233,20 +250,28 @@ pub(super) fn greedy_lazy(
     subset_size: usize,
     reference: &[f64],
 ) -> Vec<usize> {
-    let mut contributions: Vec<f64> = rows
+    greedy_lazy_with::<f64>(rows, subset_size, reference)
+}
+
+fn greedy_lazy_with<V: Volume>(
+    rows: Vec<Vec<f64>>,
+    subset_size: usize,
+    reference: &[f64],
+) -> Vec<usize> {
+    let mut contributions: Vec<V> = rows
         .iter()
-        .map(|row| inclusive_hv(row, reference))
+        .map(|row| inclusive_hv::<V>(row, reference))
         .collect();
     let mut positions: Vec<usize> = (0..rows.len()).collect();
     let mut remaining = rows;
     let mut selected_rows: Vec<Vec<f64>> = Vec::with_capacity(subset_size);
     let mut picked = Vec::with_capacity(subset_size);
-    let mut hv_selected = 0.0;
+    let mut hv_selected = V::zero();
     for step in 0..subset_size {
         let Some(best) = first_argmax(&contributions) else {
             break;
         };
-        hv_selected += contributions.remove(best);
+        hv_selected = hv_selected + contributions.remove(best);
         picked.push(positions.remove(best));
         selected_rows.push(remaining.remove(best));
         if step + 1 == subset_size {
@@ -272,27 +297,29 @@ pub(super) fn greedy_lazy(
 /// `H({t, j}) − H({t})` bound `H(T ∪ {j}) − H(T)` from above. A candidate
 /// whose bound is already below an exact contribution cannot be the next
 /// argmax and keeps its (stale) bound.
-fn lazy_update(
-    contributions: &mut [f64],
+fn lazy_update<V: Volume>(
+    contributions: &mut [V],
     candidates: &[Vec<f64>],
     selected: &[Vec<f64>],
     reference: &[f64],
-    hv_selected: f64,
+    hv_selected: V,
 ) {
     if hv_selected.is_infinite() {
-        contributions.fill(f64::INFINITY);
+        contributions.fill(V::infinity());
         return;
     }
     let Some(latest) = selected.last() else {
         return;
     };
-    let inclusive: Vec<f64> = candidates
+    let inclusive: Vec<V> = candidates
         .iter()
-        .map(|row| inclusive_hv(row, reference))
+        .map(|row| inclusive_hv::<V>(row, reference))
         .collect();
     for ((bound, row), boxed) in contributions.iter_mut().zip(candidates).zip(&inclusive) {
-        let pairwise = boxed - inclusive_hv(&limit(row, latest), reference);
-        *bound = bound.min(pairwise);
+        let pairwise = *boxed - inclusive_hv::<V>(&limit(row, latest), reference);
+        if (*bound).compare(pairwise) == Ordering::Greater {
+            *bound = pairwise;
+        }
     }
 
     // Largest bound first; ties by position so the visiting order is stable.
@@ -300,12 +327,12 @@ fn lazy_update(
     order.sort_by(|&a, &b| {
         let (x, y) = (contributions.get(a), contributions.get(b));
         match (x, y) {
-            (Some(x), Some(y)) => y.total_cmp(x).then(a.cmp(&b)),
+            (Some(x), Some(y)) => y.compare(*x).then(a.cmp(&b)),
             _ => a.cmp(&b),
         }
     });
     let incremental = reference.len() <= 3;
-    let mut max_contribution: f64 = 0.0;
+    let mut max_contribution = V::zero();
     let mut with_candidate: Vec<Vec<f64>> = selected.to_vec();
     for index in order {
         let (Some(slot), Some(row), Some(&boxed)) = (
@@ -316,24 +343,26 @@ fn lazy_update(
             continue;
         };
         if boxed.is_infinite() {
-            *slot = f64::INFINITY;
-            max_contribution = f64::INFINITY;
+            *slot = V::infinity();
+            max_contribution = V::infinity();
             continue;
         }
-        if *slot < max_contribution {
+        if (*slot).compare(max_contribution) == Ordering::Less {
             continue;
         }
         *slot = if incremental {
             // H(T ∪ {j}) − H(T): cheap when the hypervolume is a sweep.
             with_candidate.push(row.clone());
-            let hv_plus = hv_minimised(&with_candidate, reference);
+            let hv_plus = hv_minimised::<V>(&with_candidate, reference);
             with_candidate.pop();
             hv_plus - hv_selected
         } else {
             // H({j}) − H(T ∩ {j}): the intersection is T limited to j.
             let limited: Vec<Vec<f64>> = selected.iter().map(|s| limit(row, s)).collect();
-            boxed - hv_minimised(&limited, reference)
+            boxed - hv_minimised::<V>(&limited, reference)
         };
-        max_contribution = max_contribution.max(*slot);
+        if (*slot).compare(max_contribution) == Ordering::Greater {
+            max_contribution = *slot;
+        }
     }
 }

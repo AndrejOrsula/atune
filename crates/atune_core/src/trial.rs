@@ -54,6 +54,23 @@ pub enum TrialState {
 }
 
 impl TrialState {
+    /// The stable lowercase spelling, such as `"complete"` or `"pruned"`.
+    ///
+    /// Storage text columns, the Python API, and the CLI reports all use this
+    /// spelling, so it is written out here rather than derived from `Debug`:
+    /// a change to an unrelated derive must not be able to rewrite it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Complete => "complete",
+            Self::Pruned => "pruned",
+            Self::Failed => "failed",
+        }
+    }
+
     /// `true` for the terminal states: `Complete`, `Pruned`, `Failed`.
     ///
     /// Finished trials are immutable.
@@ -97,6 +114,13 @@ impl TrialState {
                 )
                 | (Self::Paused, Self::Running | Self::Pruned | Self::Failed)
         )
+    }
+}
+
+/// Writes [`as_str`](TrialState::as_str).
+impl core::fmt::Display for TrialState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.pad(self.as_str())
     }
 }
 
@@ -310,8 +334,8 @@ impl FrozenTrial {
         match self.state {
             TrialState::Complete => self.values.as_deref(),
             TrialState::Pruned => self.values.as_deref().or_else(|| {
-                self.last_intermediate()
-                    .and_then(|(_, values)| (!values.is_empty()).then_some(values.as_slice()))
+                let (_, values) = self.last_intermediate()?;
+                (!values.is_empty()).then_some(values.as_slice())
             }),
             _ => None,
         }
@@ -519,7 +543,6 @@ pub fn require_objective_value(trial: &FrozenTrial) -> Result<&[f64]> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{FrozenTrial, TrialDelta, TrialMeta, TrialState, TrialTemplate};
     use crate::id::{StudyId, TrialId, TrialNumber};
@@ -528,6 +551,21 @@ mod tests {
 
     fn trial() -> FrozenTrial {
         FrozenTrial::new(TrialId::new(7), TrialNumber::new(3), StudyId::new(1), 1_000)
+    }
+
+    #[test]
+    fn state_spellings_are_stable() {
+        for (state, text) in [
+            (TrialState::Waiting, "waiting"),
+            (TrialState::Running, "running"),
+            (TrialState::Paused, "paused"),
+            (TrialState::Complete, "complete"),
+            (TrialState::Pruned, "pruned"),
+            (TrialState::Failed, "failed"),
+        ] {
+            assert_eq!(state.as_str(), text);
+            assert_eq!(state.to_string(), text);
+        }
     }
 
     #[test]
@@ -614,7 +652,7 @@ mod tests {
             "a failed trial contributes no objective value"
         );
         assert_eq!(trial.error.as_deref(), Some("boom"), "but keeps its error");
-        assert!(super::require_objective_value(&trial).is_err());
+        super::require_objective_value(&trial).expect_err("missing objective value must fail");
     }
 
     #[test]

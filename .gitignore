@@ -40,3 +40,15 @@ __pycache__/
 ## OS noise
 .DS_Store
 Thumbs.db
+
+## Local environments and test dumps
+## `uv` and `python -m venv` self-ignore their directory with a nested
+## `.gitignore`, and so does `crates/atune_cli/dump/`; these lines make the
+## rule visible at the root and survive an environment created without one.
+/.venv/
+/crates/atune_cli/dump/
+
+## Secrets never enter the tree; CI reads them from repository secrets.
+.env
+.env.*
+*.pem

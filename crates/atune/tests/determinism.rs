@@ -14,9 +14,8 @@
 //! loop and real threads — by comparing the whole trial-number-to-assignment
 //! map.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "a failing assertion is the point of a test"
 )]
 

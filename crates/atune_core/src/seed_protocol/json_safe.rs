@@ -42,12 +42,12 @@ impl<'de> Deserialize<'de> for SafeF64 {
         impl Visitor<'_> for AnyFloat {
             type Value = SafeF64;
 
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<SafeF64, E> {
-                Ok(SafeF64(value))
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<SafeF64, E> {
+                Ok(SafeF64(v))
             }
 
             #[expect(
@@ -55,20 +55,20 @@ impl<'de> Deserialize<'de> for SafeF64 {
                 reason = "a JSON integer this large is already beyond f64's exact range; reading it \
                           as closely as f64 allows beats refusing it"
             )]
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<SafeF64, E> {
-                Ok(SafeF64(value as f64))
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<SafeF64, E> {
+                Ok(SafeF64(v as f64))
             }
 
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "see visit_i64: read as closely as f64 allows"
             )]
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<SafeF64, E> {
-                Ok(SafeF64(value as f64))
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<SafeF64, E> {
+                Ok(SafeF64(v as f64))
             }
 
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<SafeF64, E> {
-                match value {
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<SafeF64, E> {
+                match v {
                     "NaN" => Ok(SafeF64(f64::NAN)),
                     "Infinity" => Ok(SafeF64(f64::INFINITY)),
                     "-Infinity" => Ok(SafeF64(f64::NEG_INFINITY)),

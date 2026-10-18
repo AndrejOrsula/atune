@@ -87,7 +87,7 @@ impl RungLadder {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if `min_resource` is `0`, if `max_resource <
-    /// min_resource`, or if `reduction_factor < `[`MIN_REDUCTION_FACTOR`] — none
+    /// min_resource`, or if <code>reduction_factor < [MIN_REDUCTION_FACTOR]</code> — none
     /// of which describe a usable ladder, and each of which is reported rather
     /// than clamped so the caller learns its schedule was nonsense.
     pub fn new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
@@ -198,7 +198,9 @@ pub(crate) fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Optio
         .and_then(|(_, values)| values.get(obj).copied())
 }
 
-/// Whether a trial's life-cycle state lets it occupy a rung.
+/// Whether a trial's life-cycle state lets it occupy a rung — or, by the same
+/// rule, a [`Pbt`](super::Pbt) population interval or the
+/// [`FreezeThaw`](super::FreezeThaw) extrapolation bar.
 ///
 /// A rung records "which trials reached this resource, and how they did". A
 /// `Failed` trial crashed — it is invisible to samplers ([`StudyView::visible`])
@@ -207,7 +209,7 @@ pub(crate) fn value_at_step(trial: &FrozenTrial, step: u64, obj: usize) -> Optio
 /// reported at the rung is a legitimate occupant, including a trial that was
 /// itself pruned *at* that rung and a still-running trial that has passed it
 /// (the asynchronous part of ASHA).
-const fn occupies_rungs(state: TrialState) -> bool {
+pub(super) const fn occupies_population(state: TrialState) -> bool {
     matches!(
         state,
         TrialState::Complete | TrialState::Pruned | TrialState::Running | TrialState::Paused
@@ -231,7 +233,7 @@ pub(crate) fn competitors_at_rung(
     in_bracket: impl Fn(TrialNumber) -> bool,
 ) -> Vec<f64> {
     view.all()
-        .filter(|trial| occupies_rungs(trial.state) && in_bracket(trial.number))
+        .filter(|trial| occupies_population(trial.state) && in_bracket(trial.number))
         .filter_map(|trial| value_at_step(trial, resource, obj))
         .collect()
 }
@@ -406,16 +408,10 @@ pub fn bracket_of(study: StudyId, number: TrialNumber, n_brackets: u32) -> u32 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{
         RungLadder, RungTable, bracket_of, competitors_at_rung, crc32_ieee, is_promotable,
-        value_at_step,
+        occupies_population, value_at_step,
     };
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::storage::StateBlob;
@@ -434,6 +430,22 @@ mod tests {
         trial.state = state;
         trial.intermediates = curve.iter().map(|&(s, v)| (s, vec![v])).collect();
         trial
+    }
+
+    // ---- occupancy ---------------------------------------------------------
+
+    #[test]
+    fn occupancy_admits_reporting_states_only() {
+        for (state, occupies) in [
+            (TrialState::Waiting, false),
+            (TrialState::Running, true),
+            (TrialState::Paused, true),
+            (TrialState::Complete, true),
+            (TrialState::Pruned, true),
+            (TrialState::Failed, false),
+        ] {
+            assert_eq!(occupies_population(state), occupies, "{state:?}");
+        }
     }
 
     // ---- the ladder --------------------------------------------------------
@@ -468,10 +480,10 @@ mod tests {
 
     #[test]
     fn ladder_rejects_nonsense_schedules_without_panicking() {
-        assert!(RungLadder::new(0, 10, 3).is_err(), "rung at step 0");
-        assert!(RungLadder::new(10, 5, 3).is_err(), "max below min");
-        assert!(RungLadder::new(1, 10, 1).is_err(), "reduction factor 1");
-        assert!(RungLadder::new(1, 10, 0).is_err(), "reduction factor 0");
+        RungLadder::new(0, 10, 3).expect_err("rung at step 0");
+        RungLadder::new(10, 5, 3).expect_err("max below min");
+        RungLadder::new(1, 10, 1).expect_err("reduction factor 1");
+        RungLadder::new(1, 10, 0).expect_err("reduction factor 0");
     }
 
     #[test]

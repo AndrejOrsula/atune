@@ -130,7 +130,6 @@ impl TrialStateSpec {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::TrialStateSpec;
     use crate::error::Error;
@@ -194,7 +193,7 @@ mod tests {
         let malformed = StateBlob::new(FAN.kind, FAN.version, serde_json::json!("not-a-fan"));
 
         storage.put_state(scope.clone(), malformed.clone()).unwrap();
-        assert_eq!(storage.get_state(scope.clone()).unwrap(), Some(malformed));
+        assert_eq!(storage.get_state(scope).unwrap(), Some(malformed));
         assert!(matches!(
             FAN.read::<Vec<u64>>(&storage, study, trial),
             Err(Error::Storage(_))

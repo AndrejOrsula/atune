@@ -1,8 +1,3 @@
-#![allow(
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "tests may panic and unwrap to verify observer isolation"
-)]
 //! Integration tests for typed study lifecycle observers.
 
 use atune_core::clock::ManualClock;

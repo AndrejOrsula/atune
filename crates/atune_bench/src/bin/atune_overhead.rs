@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,15 +41,19 @@ enum Arm {
     Tpe,
 }
 
-impl Arm {
-    fn parse(value: &str) -> Result<Self> {
+impl FromStr for Arm {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, String> {
         match value {
             "random" => Ok(Self::Random),
             "tpe" => Ok(Self::Tpe),
-            _ => Err(format!("sampler must be random or tpe, got {value}").into()),
+            _ => Err(format!("sampler must be random or tpe, got {value}")),
         }
     }
+}
 
+impl Arm {
     fn sampler(self) -> Arc<dyn Sampler> {
         match self {
             Self::Random => Arc::new(Random),
@@ -124,7 +129,7 @@ impl Options {
                         .collect::<std::result::Result<_, _>>()?;
                 }
                 "--backends" => options.backends = value.split(',').map(str::to_owned).collect(),
-                "--sampler" => options.arm = Arm::parse(&value)?,
+                "--sampler" => options.arm = value.parse()?,
                 "--seed" => options.seed = value.parse()?,
                 "--repeats" => options.repeats = value.parse()?,
                 "--out" => options.out = value.into(),
@@ -426,7 +431,9 @@ mod tests {
         })?;
         assert_eq!(report.protocol, "tpe-ask-suggest-tell-square-v1");
         assert_eq!(report.rows[0].completed_trials, 40);
-        assert!(Arm::parse("cmaes").is_err());
+        "cmaes"
+            .parse::<Arm>()
+            .expect_err("CMA-ES has no overhead arm");
         Ok(())
     }
 }

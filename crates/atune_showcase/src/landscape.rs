@@ -1,6 +1,8 @@
-//! The custom objective: a [`Formula`] on the fixed box `[-5, 5]²`,
-//! plus the grid statistics the page, the heatmap, and the simulated training
-//! curve need, and the brush that draws valleys and hills into the formula.
+//! The custom objective: a [`Formula`] on the fixed box `[-5, 5]²`.
+//!
+//! The module also holds the grid statistics the page, the heatmap, and the
+//! simulated training curve need, and the brush that draws valleys and hills
+//! into the formula.
 
 use core::fmt::Write as _;
 
@@ -111,10 +113,6 @@ impl Landscape {
     ///
     /// The source is not a formula, or the function is not finite at a grid
     /// point; the message says where.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "grid indices are at most a few hundred"
-    )]
     pub fn parse(source: &str) -> Result<Self, String> {
         let formula = Formula::parse(source).map_err(|error| error.to_string())?;
         let mut lowest = [0.0, 0.0];
@@ -149,7 +147,7 @@ impl Landscape {
 
     /// The default custom function.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::missing_panics_doc,
         clippy::expect_used,
         reason = "the default formula is a constant that a test parses"
@@ -250,7 +248,7 @@ fn squared(variable: char, centre: f64) -> String {
     }
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "grid indices are at most a few hundred"
 )]
@@ -265,7 +263,7 @@ fn round_decimals(value: f64, decimals: i32) -> f64 {
     rounded + 0.0
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "a finite positive float's decimal exponent fits i32"
 )]
@@ -326,7 +324,7 @@ mod tests {
                 .starts_with("column 5")
         );
         // Singular only off the grid: accepted, and the run reports it then.
-        assert!(Landscape::parse("1 / (x - 0.01)").is_ok());
+        Landscape::parse("1 / (x - 0.01)").expect("singularity outside sampled grid is accepted");
     }
 
     #[test]
@@ -361,14 +359,12 @@ mod tests {
             .with_stroke(BrushKind::Hill, BrushSize::Large, &points)
             .unwrap();
         assert_eq!(long.source().matches("exp").count(), MAX_STROKE);
-        assert!(
-            flat.with_stroke(BrushKind::Hill, BrushSize::Large, &[])
-                .is_err()
-        );
+        flat.with_stroke(BrushKind::Hill, BrushSize::Large, &[])
+            .expect_err("empty stroke must fail");
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss, reason = "at most 32 points")]
+    #[expect(clippy::cast_precision_loss, reason = "at most 32 points")]
     fn a_full_formula_refuses_more_strokes() {
         let mut landscape = Landscape::parse("0").unwrap();
         let points: Vec<[f64; 2]> = (0..MAX_STROKE)

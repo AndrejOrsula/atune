@@ -43,7 +43,7 @@ pub const MAX_EPSILON: f64 = 0.5;
 /// `ε` is the per-unit-time forgetting rate; `ε = 0` is no forgetting (a
 /// stationary kernel), and a larger `ε` down-weights the past faster. `ε` is used
 /// verbatim here (the caller — [`TvKernel::new`] — is responsible for clamping it
-/// into `[0, `[`MAX_EPSILON`]`]`); `|Δt|` makes the factor symmetric, exactly as
+/// into <code>[0, [MAX_EPSILON]]</code>); `|Δt|` makes the factor symmetric, exactly as
 /// PB2's `pairwise_distances(..., 'cityblock')` on the single time column does.
 ///
 /// ```
@@ -68,7 +68,7 @@ pub fn temporal_factor(dt: f64, epsilon: f64) -> f64 {
 /// [module documentation](self) for the closed form.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TvKernel {
-    /// The temporal forgetting rate `ε ∈ [0, `[`MAX_EPSILON`]`]`.
+    /// The temporal forgetting rate <code>ε ∈ [0, [MAX_EPSILON]]</code>.
     epsilon: f64,
     /// The spatial (Matérn-5/2) lengthscale `ℓ`, in unit-hypercube coordinates.
     lengthscale: f64,
@@ -78,7 +78,7 @@ pub struct TvKernel {
 
 impl TvKernel {
     /// A kernel with forgetting rate `epsilon` (clamped to
-    /// `[0, `[`MAX_EPSILON`]`]`), spatial lengthscale `lengthscale` and signal
+    /// <code>[0, [MAX_EPSILON]]</code>), spatial lengthscale `lengthscale` and signal
     /// variance `signal_variance`.
     #[must_use]
     pub fn new(epsilon: f64, lengthscale: f64, signal_variance: f64) -> Self {
@@ -125,12 +125,11 @@ impl TvKernel {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
+#[expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
+    reason = "tests pin full-precision reference constants"
 )]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{MAX_EPSILON, TvKernel, temporal_factor};
     use crate::gp::matern52;

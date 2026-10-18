@@ -51,7 +51,7 @@ pub(super) fn das_dennis_count(n_objectives: usize, divisions: usize) -> Option<
 /// Empty for zero objectives; a single point `[1.0]` for one objective;
 /// `divisions == 0` (refused by the builder) yields no points.
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "division counts are tiny integers, exactly representable"
 )]
@@ -146,7 +146,7 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
 
     let extremes: Vec<Vec<f64>> = (0..m)
         .map(|axis| {
-            let asf = |row: &Vec<f64>| -> f64 {
+            let asf = |row: &[f64]| -> f64 {
                 row.iter()
                     .enumerate()
                     .map(|(k, value)| {
@@ -158,14 +158,14 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
                     })
                     .fold(f64::NEG_INFINITY, f64::max)
             };
-            let mut best: Option<(f64, &Vec<f64>)> = None;
-            for row in objectives.iter() {
+            let mut best: Option<(f64, &[f64])> = None;
+            for row in objectives.iter().map(Vec::as_slice) {
                 let value = asf(row);
                 if best.is_none_or(|(incumbent, _)| value < incumbent) {
                     best = Some((value, row));
                 }
             }
-            best.map_or_else(|| vec![0.0; m], |(_, row)| row.clone())
+            best.map_or_else(|| vec![0.0; m], |(_, row)| row.to_vec())
         })
         .collect();
 
@@ -199,7 +199,7 @@ pub(super) fn normalize(objectives: &mut [Vec<f64>]) {
 /// `None` when the matrix is (numerically) singular — a pivot no larger than
 /// `n·ε` times the largest entry, the scale `numpy.linalg.matrix_rank` uses —
 /// or any input or result is non-finite.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "an objective count is far below 2^53"
 )]

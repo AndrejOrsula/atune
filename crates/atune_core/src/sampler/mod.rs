@@ -30,10 +30,11 @@
 //! |---|---|---|---|
 //! | [`Random`] | uniformly over each support, independently | `(sampler seed, parameter name)` | strongest (stateless) |
 //! | [`Grid`] | every point of a finite space, once each | the trial number | strongest (stateless) |
-//! | [`Qmc`] | a low-discrepancy Sobol point, filling space evenly | the trial number | strongest (stateless) |
+//! | [`Qmc`] | a low-discrepancy Sobol (default) or Halton point, filling space evenly | the trial number | strongest (stateless) |
 //! | [`Tpe`] | the point a learned density ratio prefers | the history it is shown | single-worker + replay |
 //! | [`Dehb`] | a differential-evolution child of a per-fidelity population | the DE state it carries | single-worker + replay |
 //! | [`Nsga2`] | a crossover-and-mutation child of a Pareto-ranked population | the population it carries | single-worker + replay |
+//! | [`Nsga3`] | an NSGA-II child, kept by reference-direction survival | the population it carries | single-worker + replay |
 //!
 //! [`Random`], [`Grid`] and [`Qmc`] are **stateless**: their draw is a pure
 //! function of the trial number and the space, so they carry the strongest
@@ -59,14 +60,20 @@
 //! study reopened from storage continues with the exact populations it left.
 //! Like [`Tpe`] it is single-worker deterministic and parallel-replayable.
 //!
-//! [`Nsga2`] is the **multi-objective** sampler: it carries a Pareto-ranked
+//! [`Nsga2`] is the general **multi-objective** sampler: it carries a Pareto-ranked
 //! population, ranks it by non-domination and crowding distance
 //! ([`pareto`](crate::pareto)), and answers the question
 //! [`StudyView::best`](crate::study::StudyView::best) deliberately refuses for a
 //! multi-objective study. Like [`Dehb`] it is stateful, single-worker
 //! deterministic and parallel-replayable.
+//!
+//! [`Nsga3`] is its **many-objective** counterpart: it breeds the same way but
+//! replaces crowding distance with survival along reference directions, which
+//! keeps a population spread where, beyond three objectives, nearly every
+//! solution is non-dominated. It carries the same promises as [`Nsga2`].
 
 pub mod dehb;
+mod genetic;
 mod grid;
 pub mod nsga2;
 pub mod nsga3;
@@ -85,7 +92,7 @@ pub use qmc::{HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, SOBOL_POINT
 pub use random::Random;
 pub use tpe::Tpe;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::study::StudyView;
@@ -125,7 +132,7 @@ pub trait Sampler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`](crate::error::Error::Sampler) if the space cannot be
+    /// [`Error::Sampler`] if the space cannot be
     /// inferred.
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema>;
 
@@ -136,8 +143,8 @@ pub trait Sampler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`](crate::error::Error::Sampler) on failure;
-    /// [`Error::SpaceExhausted`](crate::error::Error::SpaceExhausted) when an
+    /// [`Error::Sampler`] on failure;
+    /// [`Error::SpaceExhausted`] when an
     /// exhaustive sampler has handed out every configuration.
     fn sample_relative(
         &self,
@@ -153,7 +160,7 @@ pub trait Sampler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`](crate::error::Error::Sampler) on failure.
+    /// [`Error::Sampler`] on failure.
     fn sample_independent(
         &self,
         study: &StudyView,
@@ -169,7 +176,7 @@ pub trait Sampler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`](crate::error::Error::Sampler) on failure. A failure
+    /// [`Error::Sampler`] on failure. A failure
     /// here does not fail the trial.
     fn after_trial(&self, study: &StudyView, trial: &crate::trial::FrozenTrial) -> Result<()> {
         let _ = (study, trial);
@@ -184,7 +191,7 @@ pub trait Sampler: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`](crate::error::Error::Sampler) if the state cannot be
+    /// [`Error::Sampler`] if the state cannot be
     /// serialized.
     fn state(&self) -> Result<Option<SamplerState>> {
         Ok(None)
@@ -229,23 +236,27 @@ pub trait Sampler: Send + Sync {
     /// mutability (as [`Patient`](crate::scheduler::Patient) and the Wilcoxon
     /// machinery already do), so `&self` is enough to overwrite it.
     ///
-    /// The default is a **no-op**, which is correct for every stateless sampler
-    /// ([`Random`], [`Grid`], [`Qmc`], [`Tpe`]): they recompute their decision
-    /// from the trial number and the [`StudyView`], persist nothing
-    /// ([`state`](Sampler::state) is `None`, so this is never called with a blob
-    /// of theirs), and would be broken by a restore. A stateful sampler
-    /// (CMA-ES, whose evolution path cannot be recomputed from history)
-    /// overrides both methods together, and the pair must round-trip **exactly**
-    /// — a study torn down and resumed must reproduce, bit for bit, what a
-    /// never-closed study would have sampled next.
+    /// The default rejects a blob: stateless samplers persist nothing, so a
+    /// blob here belongs to a different sampler or an incompatible prior
+    /// implementation. Silently accepting it would make an algorithm switch
+    /// look like a successful resume. A stateful sampler overrides both methods
+    /// together, and the pair must round-trip **exactly** — a study torn down
+    /// and resumed must reproduce, bit for bit, what a never-closed study would
+    /// have sampled next.
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`](crate::error::Error::Sampler) if the blob cannot be
-    /// decoded — for instance a version this sampler no longer understands.
+    /// [`Error::Incompatible`] if the
+    /// default restore receives a blob; [`Error::Sampler`]
+    /// if an overriding implementation cannot decode it.
     fn restore_state(&self, blob: &SamplerState) -> Result<()> {
-        let _ = blob;
-        Ok(())
+        Err(Error::Incompatible {
+            param: "sampler state".into(),
+            reason: format!(
+                "stateless sampler cannot restore `{}` v{}",
+                blob.kind, blob.version
+            ),
+        })
     }
 
     /// Reseeds the sampler.
@@ -257,7 +268,6 @@ pub trait Sampler: Send + Sync {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Sampler, SamplerState};
     use crate::error::Result;
@@ -304,15 +314,30 @@ mod tests {
         assert!(sampler.infer_relative_space(&view).unwrap().is_empty());
         let state: Option<SamplerState> = sampler.state().unwrap();
         assert!(state.is_none(), "stateless samplers persist nothing");
-        // The default `restore_state` is inert: a stateless sampler ignores any
-        // blob without erroring.
-        sampler
-            .restore_state(&crate::storage::StateBlob::new(
-                "anything",
+        // A state-less sampler must not silently accept state from another
+        // algorithm. That would make a sampler switch look like a valid resume.
+        assert!(matches!(
+            sampler.restore_state(&crate::storage::StateBlob::new(
+                "another-sampler",
                 1,
                 serde_json::json!({}),
-            ))
-            .unwrap();
+            )),
+            Err(crate::error::Error::Incompatible { .. })
+        ));
         sampler.reseed(1);
+    }
+
+    #[test]
+    fn random_rejects_foreign_state() {
+        let sampler = super::Random::new();
+        assert!(sampler.state().unwrap().is_none());
+        assert!(matches!(
+            sampler.restore_state(&crate::storage::StateBlob::new(
+                "stateful-sampler",
+                1,
+                serde_json::json!({ "generation": 3 }),
+            )),
+            Err(crate::error::Error::Incompatible { .. })
+        ));
     }
 }

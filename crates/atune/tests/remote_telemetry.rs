@@ -6,7 +6,6 @@
 //! only reason the operation id is on the event at all. That is what this
 //! file checks, over a real socket.
 #![cfg(feature = "remote")]
-#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
 
 use atune::remote::RemoteStorage;
 use atune::remote::{ServeConfig, serve_with};

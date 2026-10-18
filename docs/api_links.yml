@@ -610,6 +610,7 @@ rust:
   "atune::storage::TrialLifecycleStorage": "atune/storage/trait.TrialLifecycleStorage.html"
   "atune::storage::TrialOwnerToken": "atune/storage/struct.TrialOwnerToken.html"
   "atune::storage::TrialReservation": "atune/storage/struct.TrialReservation.html"
+  "atune::storage::append_terminal_trial": "atune/storage/fn.append_terminal_trial.html"
   "atune::storage::conformance": "atune/storage/conformance/index.html"
   "atune::storage::conformance::check_absurd_inputs_do_not_panic": "atune/storage/conformance/fn.check_absurd_inputs_do_not_panic.html"
   "atune::storage::conformance::check_contiguous_trial_numbers": "atune/storage/conformance/fn.check_contiguous_trial_numbers.html"

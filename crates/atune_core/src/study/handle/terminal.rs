@@ -16,16 +16,15 @@ impl Study {
     /// context's owner/epoch fence. A stale worker therefore cannot complete a
     /// trial after another worker has reclaimed it.
     ///
+    /// This and the other terminal `tell_*` methods consume the context, so
+    /// the handle of a finished or suspended trial cannot stay usable.
+    ///
     /// # Errors
     ///
     /// [`Error::Conflict`] if the value count does not match the study's
     /// directions or the trial has already finished; [`Error::Scheduler`] if the
     /// scheduler asks to resume a trial that is not paused; plus anything storage
     /// or a stateful seam reports.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "consuming the context is the point: the handle of a finished trial must not stay usable"
-    )]
     pub fn tell(&self, mut ctx: TrialCtx<'_>, outcome: Outcome) -> Result<()> {
         self.tell_recoverable(&mut ctx, outcome)
     }
@@ -52,10 +51,6 @@ impl Study {
     /// # Errors
     ///
     /// As [`tell`](Study::tell), minus the value-count conflict.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "consuming the context is the point: the handle of a finished trial must not stay usable"
-    )]
     pub fn tell_pruned(&self, mut ctx: TrialCtx<'_>) -> Result<()> {
         self.tell_pruned_recoverable(&mut ctx)
     }
@@ -76,10 +71,6 @@ impl Study {
     /// # Errors
     ///
     /// As [`tell`](Study::tell).
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "consuming the context is the point: the handle of a finished trial must not stay usable"
-    )]
     pub fn tell_failed(&self, mut ctx: TrialCtx<'_>, message: &str) -> Result<()> {
         self.tell_failed_recoverable(&mut ctx, message)
     }
@@ -218,10 +209,6 @@ impl Study {
     /// [`Error::Storage`] on a backend fault; anything a stateful sampler's or
     /// scheduler's [`state`](crate::sampler::Sampler::state) reports while its
     /// blob is persisted.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "consuming the context is the point: the handle of a suspended trial must not stay usable"
-    )]
     pub fn tell_paused(&self, mut ctx: TrialCtx<'_>) -> Result<()> {
         self.tell_paused_recoverable(&mut ctx)
     }
@@ -351,7 +338,7 @@ impl Study {
 
     /// Terminalizes a failure while the caller already owns local finalization
     /// admission.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "the recovery boundary records the exact lifecycle token, trial identity, cause, intent, and diagnostic context"
     )]
@@ -404,10 +391,6 @@ impl Study {
 
     /// Commits terminal outcome plus initial callback/effect state, then drives
     /// its durable outbox. A failed atomic commit leaves `ctx` live and usable.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the durable outbox phase machine keeps its ordered recovery steps together"
-    )]
     pub(super) fn terminal_ctx(
         &self,
         ctx: &mut TrialCtx<'_>,
@@ -439,9 +422,10 @@ impl Study {
         self.complete_finalization_owned(admission, result)
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
-        reason = "the durable outbox phase machine keeps its ordered recovery steps together"
+        reason = "each argument is a separate piece of terminal-transition state the outbox phase \
+                  machine records; bundling them would only rename the list"
     )]
     fn terminal_ctx_owned(
         &self,
@@ -594,7 +578,7 @@ impl Study {
     /// Commits a failed terminal outcome after state-free preparation or commit
     /// failed. The fallback intent contains only the already-decided retry;
     /// fork preparation is intentionally not attempted again.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "the state-free recovery boundary records the exact lifecycle token, trial identity, cause, intent, and diagnostic context"
     )]
@@ -905,7 +889,7 @@ impl Study {
     }
 
     /// Drives one outbox while the caller owns local finalization admission.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "the durable outbox phase machine keeps its ordered recovery steps together"
     )]

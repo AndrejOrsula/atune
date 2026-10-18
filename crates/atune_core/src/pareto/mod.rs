@@ -51,6 +51,7 @@
 //! records one vector per replicate and carries their componentwise worst
 //! ([`worst_constraints`]), because feasibility has to hold on every seed.
 
+mod arithmetic;
 pub mod constraint;
 mod crowding;
 mod dominance;

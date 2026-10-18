@@ -21,10 +21,8 @@ pub struct StudyLocator<'a> {
 }
 
 impl core::fmt::Debug for StudyLocator<'_> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("StudyLocator")
-            .finish_non_exhaustive()
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StudyLocator").finish_non_exhaustive()
     }
 }
 

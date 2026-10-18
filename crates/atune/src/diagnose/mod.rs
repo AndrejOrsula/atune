@@ -73,7 +73,7 @@ pub const INERT_THRESHOLD: f64 = 0.01;
 /// fixes ([`Rule::BudgetStarved`], and [`Rule::SamplerMismatch`] since this
 /// module cannot confirm the CLI's current sampler-flag spelling) are prose
 /// only, so `param_line` is `None` for those, not a guessed string.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Fix {
     /// What to do, in words, independent of whether a literal CLI line exists.
     pub description: String,
@@ -187,7 +187,7 @@ pub struct Finding {
 pub struct Diagnosis {
     /// How many trials had completed when this diagnosis was computed.
     pub completed: u64,
-    /// `true` when `completed < `[`MIN_TRIALS_TO_DIAGNOSE`], in which case
+    /// `true` when <code>completed < [MIN_TRIALS_TO_DIAGNOSE]</code>, in which case
     /// `findings` is always empty because no rule was even evaluated —
     /// distinct from a study with plenty of trials and genuinely nothing to
     /// report.

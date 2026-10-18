@@ -407,8 +407,8 @@ impl<'a> Iterator for Iter<'a> {
 }
 
 impl fmt::Debug for Trials {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_map().entries(self.iter()).finish()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 
@@ -440,7 +440,6 @@ impl<'de> Deserialize<'de> for Trials {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::*;
     use crate::id::{StudyId, TrialId};

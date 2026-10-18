@@ -22,7 +22,7 @@ pub const NOISE: f64 = 0.5;
 /// `start_loss` and converges to `value` at `horizon`. Past the horizon it
 /// stays at `value`.
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "step counts are at most a few dozen"
 )]
@@ -43,7 +43,7 @@ pub fn reported(value: f64, loss: f64, trial_seed: u64, step: u64) -> f64 {
 
 /// A value in `[−1, 1)` from `seed` and `step` (`SplitMix64` finalizer).
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "a 53-bit integer converts to f64 exactly"
 )]

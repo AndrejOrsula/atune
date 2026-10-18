@@ -55,6 +55,27 @@ const ZDT6_F1_MIN: f64 = 0.280_775_318_8;
 const DTLZ7_SEGMENTS: [(f64, f64); 2] =
     [(0.0, 0.251_411_836_9), (0.631_626_530_7, 0.859_400_857_1)];
 
+/// A suite problem's constructor, taking its decision-space dimension.
+type Build = fn(usize) -> Result<MoProblem>;
+
+/// The whole ZDT/DTLZ family in [`MoProblem::suite`] order: each problem's
+/// name, its canonical decision-space dimension, and its constructor. The one
+/// source of those dimensions, for the suite and for name lookups alike.
+const SUITE: [(&str, usize, Build); 12] = [
+    ("zdt1", 30, MoProblem::zdt1),
+    ("zdt2", 30, MoProblem::zdt2),
+    ("zdt3", 30, MoProblem::zdt3),
+    ("zdt4", 10, MoProblem::zdt4),
+    ("zdt6", 10, MoProblem::zdt6),
+    ("dtlz1", 7, MoProblem::dtlz1),
+    ("dtlz2", 12, MoProblem::dtlz2),
+    ("dtlz3", 12, MoProblem::dtlz3),
+    ("dtlz4", 12, MoProblem::dtlz4),
+    ("dtlz5", 12, MoProblem::dtlz5),
+    ("dtlz6", 12, MoProblem::dtlz6),
+    ("dtlz7", 22, MoProblem::dtlz7),
+];
+
 /// DTLZ4's meta-variable exponent `α`, the papers' value.
 const DTLZ4_ALPHA: f64 = 100.0;
 
@@ -495,20 +516,31 @@ impl MoProblem {
     /// [`Error::InvalidSpace`] if a schema is malformed — never, for these fixed
     /// dimensions.
     pub fn suite() -> Result<Vec<Self>> {
-        Ok(vec![
-            Self::zdt1(30)?,
-            Self::zdt2(30)?,
-            Self::zdt3(30)?,
-            Self::zdt4(10)?,
-            Self::zdt6(10)?,
-            Self::dtlz1(7)?,
-            Self::dtlz2(12)?,
-            Self::dtlz3(12)?,
-            Self::dtlz4(12)?,
-            Self::dtlz5(12)?,
-            Self::dtlz6(12)?,
-            Self::dtlz7(22)?,
-        ])
+        SUITE.iter().map(|&(_, dim, build)| build(dim)).collect()
+    }
+
+    /// The canonical decision-space dimension of the suite problem `name`
+    /// (`"zdt1"` … `"dtlz7"`), the one [`suite`](Self::suite) builds it at;
+    /// `None` for a name outside the suite.
+    #[must_use]
+    pub fn canonical_dim(name: &str) -> Option<usize> {
+        SUITE
+            .iter()
+            .find(|&&(known, _, _)| known == name)
+            .map(|&(_, dim, _)| dim)
+    }
+
+    /// Builds the suite problem `name` (`"zdt1"` … `"dtlz7"`) in `dim`
+    /// dimensions; `None` for a name outside the suite.
+    ///
+    /// # Errors
+    ///
+    /// The inner [`Error::InvalidSpace`] if `dim` is too small for the problem.
+    pub fn named(name: &str, dim: usize) -> Option<Result<Self>> {
+        SUITE
+            .iter()
+            .find(|&&(known, _, _)| known == name)
+            .map(|&(_, _, build)| build(dim))
     }
 
     /// **ZDT3** in `dim` dimensions over `[0, 1]^dim` (Zitzler, Deb and Thiele
@@ -761,14 +793,10 @@ fn degenerate_arc(u: f64) -> Vec<f64> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[expect(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{
-        DTLZ7_SEGMENTS, MoProblem, SuiteKind, ZDT3_SEGMENTS, ZDT6_F1_MIN, dtlz7_q,
+        DTLZ7_SEGMENTS, MoProblem, SUITE, SuiteKind, ZDT3_SEGMENTS, ZDT6_F1_MIN, dtlz7_q,
         project_onto_simplex,
     };
     use crate::nsga2_bench::{MoSearcher, run_with_population};
@@ -907,12 +935,12 @@ mod tests {
 
     #[test]
     fn dtlz_pareto_points_evaluate_to_the_analytic_front() {
-        let positions = [(0.0, 0.0), (0.2, 0.9), (0.5, 0.5), (0.73, 0.11), (1.0, 1.0)];
+        let positions = [[0.0, 0.0], [0.2, 0.9], [0.5, 0.5], [0.73, 0.11], [1.0, 1.0]];
 
         // DTLZ1: Σ f = ½ on the front, ½(1 + g) off it.
         let dtlz1 = MoProblem::dtlz1(7).unwrap();
-        for (x0, x1) in positions {
-            let f = dtlz1.eval(&point(&padded(&[x0, x1], 0.5, 7)));
+        for position in positions {
+            let f = dtlz1.eval(&point(&padded(&position, 0.5, 7)));
             assert!((f.iter().sum::<f64>() - 0.5).abs() < 1e-12, "{f:?}");
             assert!(dtlz1.distance_to_front(&f) < 1e-12, "{f:?}");
         }
@@ -925,8 +953,8 @@ mod tests {
 
         // DTLZ3 and DTLZ4: Σ f² = 1 on the front.
         for problem in [MoProblem::dtlz3(12).unwrap(), MoProblem::dtlz4(12).unwrap()] {
-            for (x0, x1) in positions {
-                let f = problem.eval(&point(&padded(&[x0, x1], 0.5, 12)));
+            for position in positions {
+                let f = problem.eval(&point(&padded(&position, 0.5, 12)));
                 let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
                 assert!((norm_sq - 1.0).abs() < 1e-12, "{}: {f:?}", problem.name());
                 assert!(problem.distance_to_front(&f) < 1e-12);
@@ -943,8 +971,8 @@ mod tests {
             (MoProblem::dtlz5(12).unwrap(), 0.5),
             (MoProblem::dtlz6(12).unwrap(), 0.0),
         ] {
-            for (x0, x1) in positions {
-                let f = problem.eval(&point(&padded(&[x0, x1], fill, 12)));
+            for position in positions {
+                let f = problem.eval(&point(&padded(&position, fill, 12)));
                 let norm_sq = f.iter().map(|v| v * v).sum::<f64>();
                 assert!((f[0] - f[1]).abs() < 1e-12, "{}: {f:?}", problem.name());
                 assert!((norm_sq - 1.0).abs() < 1e-12, "{}: {f:?}", problem.name());
@@ -1074,9 +1102,9 @@ mod tests {
 
     #[test]
     fn too_few_dimensions_is_an_error_not_a_nan_problem() {
-        assert!(MoProblem::zdt3(1).is_err());
-        assert!(MoProblem::zdt4(1).is_err());
-        assert!(MoProblem::zdt6(0).is_err());
+        MoProblem::zdt3(1).expect_err("zdt3 requires at least two dimensions");
+        MoProblem::zdt4(1).expect_err("zdt4 requires at least two dimensions");
+        MoProblem::zdt6(0).expect_err("zdt6 requires at least two dimensions");
         for build in [
             MoProblem::dtlz1,
             MoProblem::dtlz3,
@@ -1085,12 +1113,35 @@ mod tests {
             MoProblem::dtlz6,
             MoProblem::dtlz7,
         ] {
-            assert!(build(2).is_err());
-            assert!(build(3).is_ok());
+            build(2).expect_err("DTLZ requires at least three dimensions");
+            build(3).expect("three dimensions are accepted");
         }
         // A malformed vector evaluates to NaN objectives instead of panicking.
         let short = SuiteKind::Dtlz7.evaluate(&[0.1]);
         assert!(short[0] == 0.1 && short[1].is_nan() && short[2].is_nan());
+    }
+
+    #[test]
+    fn name_lookups_agree_with_the_suite() {
+        let suite = MoProblem::suite().unwrap();
+        assert_eq!(suite.len(), SUITE.len());
+        for (problem, &(name, dim, _)) in suite.iter().zip(&SUITE) {
+            assert_eq!(MoProblem::canonical_dim(name), Some(dim));
+            let built = MoProblem::named(name, dim).unwrap().unwrap();
+            assert_eq!(built.name(), problem.name());
+            assert_eq!(built.bounds(), problem.bounds());
+        }
+        // A non-canonical dimension still builds; an unknown name does not.
+        assert_eq!(
+            MoProblem::named("zdt1", 5).unwrap().unwrap().bounds().len(),
+            5
+        );
+        MoProblem::named("zdt3", 1)
+            .unwrap()
+            .expect_err("zdt3 requires at least two dimensions");
+        assert_eq!(MoProblem::canonical_dim("zdt5"), None);
+        assert!(MoProblem::named("zdt5", 10).is_none());
+        assert_eq!(MoProblem::canonical_dim(""), None);
     }
 
     #[test]

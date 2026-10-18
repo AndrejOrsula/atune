@@ -272,12 +272,6 @@ fn format_f64(v: f64) -> String {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{ArgTemplate, CommandTemplate, render_value};
     use crate::space::{Distribution, ParamValue};
@@ -327,11 +321,11 @@ mod tests {
 
     #[test]
     fn malformed_braces_are_clean_errors() {
-        assert!(CommandTemplate::new("p", ["{unterminated"]).is_err());
-        assert!(CommandTemplate::new("p", ["{}"]).is_err());
-        assert!(CommandTemplate::new("p", ["dangling}"]).is_err());
+        CommandTemplate::new("p", ["{unterminated"]).expect_err("unterminated brace must fail");
+        CommandTemplate::new("p", ["{}"]).expect_err("empty placeholder must fail");
+        CommandTemplate::new("p", ["dangling}"]).expect_err("unmatched brace must fail");
         // A doubled brace is fine, a single one is not.
-        assert!(CommandTemplate::new("p", ["ok}}"]).is_ok());
+        CommandTemplate::new("p", ["ok}}"]).expect("escaped brace must be accepted");
     }
 
     #[test]
@@ -349,7 +343,9 @@ mod tests {
     #[test]
     fn a_missing_value_is_an_unknown_param_error() {
         let template = CommandTemplate::new("p", ["{absent}"]).unwrap();
-        assert!(template.substitute(&values(&[("present", "1")])).is_err());
+        template
+            .substitute(&values(&[("present", "1")]))
+            .expect_err("missing placeholder value must fail");
     }
 
     #[test]
@@ -383,6 +379,7 @@ mod tests {
             "sgd"
         );
         // An index with no label is an error, not a panic.
-        assert!(render_value("opt", &opt, ParamValue::Cat(9)).is_err());
+        render_value("opt", &opt, ParamValue::Cat(9))
+            .expect_err("unknown category index must fail");
     }
 }

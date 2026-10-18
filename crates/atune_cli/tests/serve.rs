@@ -1,10 +1,9 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::float_cmp,
     clippy::cast_possible_truncation,
-    reason = "an integration test may panic, compare exact values, and index with small counts"
+    reason = "integration test helpers may panic and index with small counts"
 )]
 //! `atune serve` + `RemoteStorage` over loopback.
 //!

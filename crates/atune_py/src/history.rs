@@ -3,17 +3,10 @@
 use std::collections::BTreeMap;
 
 use atune_facade::clock::{Clock, SystemClock};
-use atune_facade::id::{StudyId, TrialId, TrialNumber, WorkerId};
-use atune_facade::pareto::{
-    CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint_scope,
-};
+use atune_facade::id::{StudyId, TrialId, TrialNumber};
 use atune_facade::space::{CatChoices, Distribution, ParamValue};
-use atune_facade::storage::{
-    AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
-    FinalizationAcquireRequest, FinalizationIntent, FinalizationToken, OutboxAdvanceRequest,
-    OutboxPhase, ReservationOutcome, ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome,
-    TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
-};
+use atune_facade::storage::Storage;
+use atune_facade::storage::append_terminal_trial;
 use atune_facade::trial::TrialState;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -140,7 +133,7 @@ pub(crate) fn parameter_from_py(
 /// destination numbers and timestamps. The returned object stays immutable.
 #[pyfunction]
 #[pyo3(signature = (*, state="complete", value=None, values=None, params=None, distributions=None, user_attrs=None, intermediate_values=None, constraints=None))]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "Optuna-familiar trial construction keywords"
 )]
@@ -263,200 +256,65 @@ pub(crate) fn constraint_keys(trial: &atune_facade::trial::FrozenTrial) -> PyRes
     Ok(keys)
 }
 
-/// Appends via reserve/claim/fenced writes/terminal intent. No sampler draws,
-/// queue consumption, scheduler reports, or objective evaluations occur.
+/// Appends via reserve/claim/fenced writes/terminal intent under held study
+/// finalization (core's lifecycle sequence). No sampler draws, queue
+/// consumption, scheduler reports, or objective evaluations occur.
 pub(crate) fn append(
     storage: &dyn Storage,
     study: StudyId,
     trial: &atune_facade::trial::FrozenTrial,
 ) -> atune_facade::Result<()> {
-    let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
-        atune_facade::Error::Unsupported("add_trial requires lifecycle storage".into())
-    })?;
-    let owner = lifecycle.acquire_finalization(FinalizationAcquireRequest::new(study))?;
-    let result = append_owned(storage, lifecycle, owner, study, trial);
-    // No return before release, even if reservation, writes, cleanup, or outbox
-    // advancement failed. Report both errors when release also fails.
-    let release = lifecycle.release_finalization(owner);
-    match (result, release) {
-        (Ok(()), result) | (result, Ok(())) => result,
-        (Err(error), Err(cleanup)) => Err(cleanup_error(&error, &cleanup)),
-    }
+    append_terminal_trial(storage, study, trial, &SystemClock::new())
 }
 
-fn append_owned(
-    storage: &dyn Storage,
-    lifecycle: &dyn TrialLifecycleStorage,
-    owner: FinalizationToken,
-    study: StudyId,
-    trial: &atune_facade::trial::FrozenTrial,
-) -> atune_facade::Result<()> {
-    let params = trial
-        .params
-        .iter()
-        .map(|(name, value)| {
-            let distribution = trial.distributions.get(name).ok_or_else(|| {
-                atune_facade::Error::Conflict(format!(
-                    "history parameter {name:?} has no distribution"
-                ))
-            })?;
-            Ok((name.clone(), distribution.clone(), *value))
-        })
-        .collect::<atune_facade::Result<Vec<_>>>()?;
-    let reservation =
-        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
-            ReservationOutcome::Created(reservation) => reservation,
-            ReservationOutcome::Exhausted => {
-                return Err(atune_facade::Error::Conflict(
-                    "unbounded history reservation was exhausted".into(),
-                ));
-            }
-        };
-    let token = match lifecycle.claim(
-        ClaimRequest::new(
-            ClaimTarget::Reservation(reservation),
-            WorkerId::new(0),
-            SystemClock::new().now_millis(),
-        )
-        .with_params(params),
-    ) {
-        Ok(token) => token,
-        Err(error) => {
-            let cleanup = lifecycle.abandon(AbandonRequest::new(
-                reservation,
-                format!("add_trial claim failed: {error}"),
-            ));
-            return match cleanup {
-                Ok(true) => Err(error),
-                Ok(false) => Err(atune_facade::Error::LostRace),
-                Err(cleanup) => Err(cleanup_error(&error, &cleanup)),
-            };
+#[cfg(test)]
+mod tests {
+    use pyo3::prelude::*;
+    use pyo3::types::PyModule;
+
+    /// `add_trial`/`add_trials` through the real module on memory and journal
+    /// storage: numbering, states, side data, durability, sequential batches.
+    #[test]
+    fn add_trials_appends_terminal_history() {
+        let dir = crate::test_support::TempDir::new("py-history");
+        let journal = dir.join("h.atj");
+        crate::init_python();
+        for storage in [":memory:".to_owned(), journal.display().to_string()] {
+            let code = format!(
+                r#"
+import atune
+STORAGE = {storage:?}
+s = atune.create_study(storage=STORAGE, seed=7)
+d = {{"x": {{"kind": "float", "low": 0, "high": 1}}}}
+frozen = atune.create_trial(value=1.5, params={{"x": 0.5}}, distributions=d, intermediate_values={{2: 2.0, 1: 3.0}}, user_attrs={{"source": ["prior", 1]}}, constraints={{"limit": -1}})
+s.add_trial(frozen)
+s.add_trials(iter([atune.create_trial(state=atune.TrialState.PRUNED, params={{"x": 0.2}}, distributions=d, intermediate_values={{1: 4.0}}), atune.create_trial(state="failed")]))
+assert [t.number for t in s.trials] == [0, 1, 2]
+assert [t.state for t in s.trials] == ["complete", "pruned", "failed"]
+assert s.trials[0].user_attrs["source"] == ["prior", 1]
+assert s.trials[0].constraints == [-1]
+assert s.trials[0].intermediate_values == {{1: 3.0, 2: 2.0}}
+assert s.trials[1].value == 4
+assert frozen.number == -1
+if STORAGE != ":memory:":
+    s = atune.load_study(STORAGE)
+    assert s.trials[0].constraints == [-1]
+    assert [t.state for t in s.trials] == ["complete", "pruned", "failed"]
+batch = atune.create_study()
+try:
+    batch.add_trials([atune.create_trial(value=1), atune.create_trial(values=[1, 2])])
+except atune.AtuneError:
+    pass
+else:
+    raise AssertionError("invalid batch accepted")
+assert len(batch.trials) == 1
+"#
+            );
+            let code = std::ffi::CString::new(code).unwrap();
+            Python::attach(|py| {
+                PyModule::from_code(py, &code, c"history_test.py", c"history_test")
+                    .unwrap_or_else(|error| panic!("python raised:\n{error}"));
+            });
         }
-    };
-    if let Err(error) = write_history(lifecycle, owner, token, study, trial) {
-        // A terminal operation can have committed before outbox advancement
-        // fails. Never overwrite a committed complete/pruned record with Failed.
-        let cleanup = || -> atune_facade::Result<()> {
-            if storage.get_trial(token.trial_id())?.state == TrialState::Running {
-                let key = lifecycle.terminal_with_intent_owned(
-                    owner,
-                    TerminalRequest::new(
-                        token,
-                        TerminalOutcome::Failed(format!("add_trial aborted: {error}")),
-                    ),
-                    FinalizationIntent::default(),
-                )?;
-                finish_empty_outbox(lifecycle, owner, key)?;
-            }
-            Ok(())
-        };
-        return match cleanup() {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(cleanup_error(&error, &cleanup)),
-        };
     }
-    Ok(())
-}
-
-fn write_history(
-    lifecycle: &dyn TrialLifecycleStorage,
-    owner: FinalizationToken,
-    token: TrialOwnerToken,
-    study: StudyId,
-    trial: &atune_facade::trial::FrozenTrial,
-) -> atune_facade::Result<()> {
-    if !trial.constraints.is_empty() {
-        let blob = StateBlob::encode(
-            CONSTRAINT_BLOB_KIND,
-            CONSTRAINT_BLOB_VERSION,
-            &TrialConstraints::new(trial.constraints.clone()),
-        )?;
-        let arity = u32::try_from(trial.constraints.len())
-            .map_err(|_| atune_facade::Error::Conflict("too many constraints".into()))?;
-        lifecycle.mutate_owned(
-            owner,
-            FencedMutationRequest::new(
-                token,
-                FencedMutation::PutConstraints {
-                    scope: constraint_scope(study, token.trial_id()),
-                    blob,
-                    arity,
-                },
-            ),
-        )?;
-    }
-    for (key, value) in &trial.user_attrs {
-        lifecycle.mutate_owned(
-            owner,
-            FencedMutationRequest::new(
-                token,
-                FencedMutation::SetUserAttr {
-                    key: key.clone(),
-                    value: value.clone(),
-                },
-            ),
-        )?;
-    }
-    for (step, values) in &trial.intermediates {
-        lifecycle.mutate_owned(
-            owner,
-            FencedMutationRequest::new(
-                token,
-                FencedMutation::Report {
-                    step: *step,
-                    values: values.clone(),
-                },
-            ),
-        )?;
-    }
-    let outcome = match trial.state {
-        TrialState::Complete => {
-            TerminalOutcome::Complete(trial.values.clone().ok_or_else(|| {
-                atune_facade::Error::Conflict("complete history requires values".into())
-            })?)
-        }
-        TrialState::Pruned => TerminalOutcome::Pruned,
-        TrialState::Failed => TerminalOutcome::Failed(trial.error.clone().unwrap_or_default()),
-        _ => {
-            return Err(atune_facade::Error::Conflict(
-                "history must be terminal".into(),
-            ));
-        }
-    };
-    let key = lifecycle.terminal_with_intent_owned(
-        owner,
-        TerminalRequest::new(token, outcome),
-        FinalizationIntent::default(),
-    )?;
-    finish_empty_outbox(lifecycle, owner, key)
-}
-
-fn finish_empty_outbox(
-    lifecycle: &dyn TrialLifecycleStorage,
-    owner: FinalizationToken,
-    key: atune_facade::storage::OutboxKey,
-) -> atune_facade::Result<()> {
-    for phase in [
-        OutboxPhase::Initial,
-        OutboxPhase::Sampler,
-        OutboxPhase::Scheduler,
-        OutboxPhase::Resume,
-        OutboxPhase::Effects,
-    ] {
-        lifecycle.advance_outbox_owned(
-            owner,
-            OutboxAdvanceRequest::new(key, phase),
-            atune_facade::telemetry::OperationId::NONE,
-        )?;
-    }
-    Ok(())
-}
-
-fn cleanup_error(
-    error: &atune_facade::Error,
-    cleanup: &atune_facade::Error,
-) -> atune_facade::Error {
-    atune_facade::Error::Storage(format!(
-        "add_trial failed ({error}); cleanup failed ({cleanup})"
-    ))
 }

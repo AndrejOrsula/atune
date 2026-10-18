@@ -17,7 +17,7 @@
 //!   expensive, so the global optimum is the *most expensive* corner. The metric is
 //!   the best loss reached **within a cost cap** (performance-per-cost).
 //!   The **regression-bite** — turn cost-awareness off
-//!   ([`Carbs::with_cost_aware`]`(false)`) and the advantage collapses to the
+//!   (<code>[Carbs::with_cost_aware]\(false)</code>) and the advantage collapses to the
 //!   cost-blind level — proves the win is the cost model's doing, not the GP's.
 //!
 //! # Feature isolation
@@ -27,14 +27,15 @@
 //! feature combination is a gate command, not a unit test:
 //! `cargo tree -p atune_core --all-features | grep -c faer` is `0`.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
     clippy::excessive_precision,
-    clippy::float_cmp,
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants and cast small counts"
+    reason = "an integration test may unwrap, pins full-precision reference constants, and casts small counts"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "an integration test compares exact constants"
 )]
 
 use atune::carbs::{expected_improvement, log_cost};

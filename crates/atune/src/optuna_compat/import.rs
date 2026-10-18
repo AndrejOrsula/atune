@@ -89,7 +89,6 @@
 //! tokens — **only outside JSON strings** — to quoted sentinels before parsing
 //! and maps them back when reading a numeric field, so a diverged `NaN`/`±inf`
 //! objective value survives an atune → export → import round trip verbatim.
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::BufRead;
 
@@ -101,32 +100,26 @@ use atune_core::storage::{
     ImportBatch, ImportBatchResult, ImportOutcome as BatchOutcome, ImportStudy, ImportTrial,
     ImportTrialOutcome, Storage,
 };
-use atune_core::study::{Direction, ResourceUnit, StudyConfig};
+use atune_core::study::{ResourceUnit, StudyConfig};
 use serde_json::Value;
 
-// Optuna `JournalOperation` op codes (verified against Optuna 5.0.0).
-const OP_CREATE_STUDY: i64 = 0;
-const OP_DELETE_STUDY: i64 = 1;
-const OP_SET_STUDY_USER_ATTR: i64 = 2;
-const OP_SET_STUDY_SYSTEM_ATTR: i64 = 3;
-const OP_CREATE_TRIAL: i64 = 4;
-const OP_SET_TRIAL_PARAM: i64 = 5;
-const OP_SET_TRIAL_STATE_VALUES: i64 = 6;
-const OP_SET_TRIAL_INTERMEDIATE_VALUE: i64 = 7;
-const OP_SET_TRIAL_USER_ATTR: i64 = 8;
-const OP_SET_TRIAL_SYSTEM_ATTR: i64 = 9;
-const OP_DISCARD_TRIALS: i64 = 10;
+mod constraints;
+mod input;
+mod model;
+
+use constraints::{
+    effective_constraints, parse_constraints, source_constraint_width, validate_constraint_keys,
+    validate_constraint_widths,
+};
+use input::{parse_ops, preflight_json_entries, sanitize_non_finite_limited};
+use model::{
+    ModelAdmission, PendingModel, PendingParam, PendingStudy, PendingTrial, build_model_op,
+};
 
 // Optuna `TrialState` integers.
 const STATE_COMPLETE: i64 = 1;
 const STATE_PRUNED: i64 = 2;
 const STATE_FAIL: i64 = 3;
-
-// Quoted sentinels the non-finite sanitizer substitutes for the bare Python
-// JSON tokens, chosen so they cannot collide with real string data.
-const SENTINEL_NAN: &str = "\"@@atune_nonfinite:nan@@\"";
-const SENTINEL_POS_INF: &str = "\"@@atune_nonfinite:+inf@@\"";
-const SENTINEL_NEG_INF: &str = "\"@@atune_nonfinite:-inf@@\"";
 
 /// The default maximum number of source bytes admitted by an Optuna import.
 pub const DEFAULT_IMPORT_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -142,14 +135,6 @@ const IMPORT_LINE_BYTES_RESOURCE: &str = "Optuna import line bytes";
 const IMPORT_OPERATIONS_RESOURCE: &str = "Optuna import operations";
 const IMPORT_MODEL_ENTRIES_RESOURCE: &str = "Optuna import model entries";
 const IMPORT_MODEL_BYTES_RESOURCE: &str = "Optuna import model bytes";
-
-// serde_json 1.0.151's Deserializer starts with remaining_depth = 128 and
-// accepts 127 nested containers; the container that would decrement it to
-// zero is rejected. Keep the admission walk at that accepted maximum, so
-// malformed deep input cannot grow its own frame stack up to the much larger
-// model-entry limit. The unit test below checks this boundary against the
-// actual dependency as well as checking the import path's error.
-const JSON_MAX_FRAMES: usize = 127;
 
 /// Finite admission limits for an Optuna journal import.
 ///
@@ -243,7 +228,7 @@ fn validate_import_limit(resource: &str, limit: usize) -> Result<()> {
 /// compatibility and remains zero on a returned error. Backend and
 /// malformed-source failures are returned, never converted into a successful
 /// best-effort report.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     /// Complete source trial records decoded from the journal.
     pub parsed: usize,
@@ -332,7 +317,9 @@ pub fn import_journal<R: BufRead>(reader: R, storage: &dyn Storage) -> Result<Im
 }
 
 /// Replays an Optuna journal op log with explicit finite input-admission
-/// limits. Source decoding and model folding finish before destination
+/// limits.
+///
+/// Source decoding and model folding finish before destination
 /// reconstruction begins, so a source read/decode failure cannot publish a
 /// partial import. The complete staged model is submitted through one
 /// [`AtomicImportStorage`](atune_core::storage::AtomicImportStorage) call, so
@@ -386,729 +373,11 @@ pub fn import_journal_with_options<R: BufRead>(
     Ok(report)
 }
 
-/// Reads bounded lines, sanitizing non-finite tokens and passing one decoded
-/// operation at a time to `consume`. A malformed line or source admission
-/// failure aborts before destination creation.
-fn parse_ops<R, F>(reader: R, options: &ImportOptions, mut consume: F) -> Result<()>
-where
-    R: BufRead,
-    F: FnMut(Value) -> Result<()>,
-{
-    let mut reader = reader;
-    let mut source_bytes = 0usize;
-    let mut line_number = 0usize;
-    let mut operations = 0usize;
-    loop {
-        line_number = line_number
-            .checked_add(1)
-            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
-        let Some(raw_line) = read_bounded_line(&mut reader, options, &mut source_bytes)? else {
-            break;
-        };
-        let line = String::from_utf8(raw_line).map_err(|error| {
-            malformed(format!(
-                "journal line {line_number} is not valid UTF-8: {error}"
-            ))
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        operations = operations
-            .checked_add(1)
-            .ok_or_else(|| resource_limit(IMPORT_OPERATIONS_RESOURCE, options.operations))?;
-        if operations > options.operations {
-            return Err(resource_limit(
-                IMPORT_OPERATIONS_RESOURCE,
-                options.operations,
-            ));
-        }
-        let sanitized = sanitize_non_finite_limited(trimmed, options.line_bytes)?;
-        preflight_json_entries(sanitized.as_ref(), options.model_entries)?;
-        let value = serde_json::from_str::<Value>(&sanitized)
-            .map_err(|err| malformed(format!("journal line {line_number}: {err}")))?;
-        if !value.is_object() {
-            return Err(malformed(format!(
-                "journal line {line_number} is not an object"
-            )));
-        }
-        consume(value)?;
-    }
-    Ok(())
-}
-
-/// Reads one JSONL line without letting `BufRead` allocate an unbounded line.
-/// The line limit excludes the newline delimiter; the source limit includes
-/// every consumed byte, including delimiters and blank lines. At most one byte
-/// beyond either limit is consumed to distinguish an exact boundary from an
-/// oversize source.
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    options: &ImportOptions,
-    source_bytes: &mut usize,
-) -> Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    let mut line_len = 0usize;
-    loop {
-        let buffer = reader
-            .fill_buf()
-            .map_err(|error| Error::Storage(format!("reading journal: {error}")))?;
-        if buffer.is_empty() {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(line))
-            };
-        }
-
-        let source_remaining = options.source_bytes.saturating_sub(*source_bytes);
-        if source_remaining == 0 {
-            reader.consume(1);
-            *source_bytes = options.source_bytes.checked_add(1).ok_or_else(|| {
-                resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-            })?;
-            return Err(resource_limit(
-                IMPORT_SOURCE_BYTES_RESOURCE,
-                options.source_bytes,
-            ));
-        }
-
-        let line_remaining = options.line_bytes - line_len;
-        let scan_limit = line_remaining
-            .checked_add(1)
-            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?
-            .min(source_remaining)
-            .min(buffer.len());
-        let prefix = &buffer[..scan_limit];
-        let newline = prefix.iter().position(|&byte| byte == b'\n');
-        let payload_len = newline.unwrap_or(scan_limit);
-        if payload_len > line_remaining {
-            let extra = line_remaining
-                .checked_add(1)
-                .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
-            if extra > source_remaining {
-                reader.consume(source_remaining);
-                *source_bytes = source_bytes.checked_add(source_remaining).ok_or_else(|| {
-                    resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-                })?;
-                return Err(resource_limit(
-                    IMPORT_SOURCE_BYTES_RESOURCE,
-                    options.source_bytes,
-                ));
-            }
-            reader.consume(extra);
-            *source_bytes = source_bytes.checked_add(extra).ok_or_else(|| {
-                resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-            })?;
-            return Err(resource_limit(
-                IMPORT_LINE_BYTES_RESOURCE,
-                options.line_bytes,
-            ));
-        }
-
-        let take = newline.map_or(scan_limit, |index| index + 1);
-        if payload_len != 0 {
-            line.try_reserve_exact(payload_len)
-                .map_err(|_| Error::Storage("allocating bounded Optuna journal line".to_owned()))?;
-        }
-        line.extend_from_slice(&buffer[..payload_len]);
-        reader.consume(take);
-        *source_bytes = source_bytes
-            .checked_add(take)
-            .ok_or_else(|| resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes))?;
-        line_len = line_len
-            .checked_add(payload_len)
-            .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
-        if newline.is_some() {
-            return Ok(Some(line));
-        }
-    }
-}
-
 fn resource_limit(resource: &str, limit: usize) -> Error {
     Error::ResourceLimit {
         resource: resource.to_owned(),
         limit,
     }
-}
-
-/// Counts JSON container entries without materializing a [`Value`]. This
-/// preflight runs before the normal decode, so an otherwise compact line with
-/// millions of ignored fields or array elements cannot first allocate a large
-/// tree and only then be refused by [`ModelAdmission`].
-fn preflight_json_entries(text: &str, limit: usize) -> Result<()> {
-    match JsonEntryScanner::new(text.as_bytes(), limit).scan() {
-        Err(JsonScanError::Limit) => Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, limit)),
-        // Let serde_json produce the authoritative malformed-source error on
-        // the normal decode pass. The scanner only exists for admission.
-        Ok(()) | Err(JsonScanError::Malformed) => Ok(()),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JsonFrame {
-    Array(ArrayState),
-    Object(ObjectState),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArrayState {
-    ValueOrEnd,
-    ValueRequired,
-    CommaOrEnd,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ObjectState {
-    KeyOrEnd,
-    KeyRequired,
-    Colon,
-    Value,
-    CommaOrEnd,
-}
-
-enum JsonScanError {
-    Malformed,
-    Limit,
-}
-
-/// A bounded lexical JSON walk used solely for collection admission. Syntax
-/// validity remains `serde_json`'s responsibility; this walk only needs to
-/// distinguish a complete value from a malformed one and count entries before
-/// the allocating decode.
-struct JsonEntryScanner<'a> {
-    bytes: &'a [u8],
-    index: usize,
-    limit: usize,
-    entries: usize,
-    frames: Vec<JsonFrame>,
-    root_done: bool,
-}
-
-impl<'a> JsonEntryScanner<'a> {
-    fn new(bytes: &'a [u8], limit: usize) -> Self {
-        Self {
-            bytes,
-            index: 0,
-            limit,
-            entries: 0,
-            frames: Vec::new(),
-            root_done: false,
-        }
-    }
-
-    fn scan(mut self) -> core::result::Result<(), JsonScanError> {
-        loop {
-            self.skip_whitespace();
-            match self.frames.last().copied() {
-                Some(JsonFrame::Array(ArrayState::ValueOrEnd)) => {
-                    if self.take(b']') {
-                        self.frames.pop();
-                        self.complete_value()?;
-                    } else {
-                        self.start_value(true)?;
-                    }
-                }
-                Some(JsonFrame::Array(ArrayState::ValueRequired)) => {
-                    if self.peek() == Some(b']') {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.start_value(true)?;
-                }
-                Some(JsonFrame::Array(ArrayState::CommaOrEnd)) => match self.peek() {
-                    Some(b',') => {
-                        self.index += 1;
-                        self.set_array_state(ArrayState::ValueRequired)?;
-                    }
-                    Some(b']') => {
-                        self.index += 1;
-                        self.frames.pop();
-                        self.complete_value()?;
-                    }
-                    _ => return Err(JsonScanError::Malformed),
-                },
-                Some(JsonFrame::Object(ObjectState::KeyOrEnd)) => {
-                    if self.take(b'}') {
-                        self.frames.pop();
-                        self.complete_value()?;
-                    } else {
-                        self.start_object_key()?;
-                    }
-                }
-                Some(JsonFrame::Object(ObjectState::KeyRequired)) => {
-                    if self.peek() != Some(b'"') {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.start_object_key()?;
-                }
-                Some(JsonFrame::Object(ObjectState::Colon)) => {
-                    if !self.take(b':') {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.set_object_state(ObjectState::Value)?;
-                }
-                Some(JsonFrame::Object(ObjectState::Value)) => {
-                    self.start_value(false)?;
-                }
-                Some(JsonFrame::Object(ObjectState::CommaOrEnd)) => match self.peek() {
-                    Some(b',') => {
-                        self.index += 1;
-                        self.set_object_state(ObjectState::KeyRequired)?;
-                    }
-                    Some(b'}') => {
-                        self.index += 1;
-                        self.frames.pop();
-                        self.complete_value()?;
-                    }
-                    _ => return Err(JsonScanError::Malformed),
-                },
-                None if !self.root_done => self.start_value(false)?,
-                None => {
-                    return if self.index == self.bytes.len() {
-                        Ok(())
-                    } else {
-                        Err(JsonScanError::Malformed)
-                    };
-                }
-            }
-        }
-    }
-
-    fn start_value(&mut self, count_entry: bool) -> core::result::Result<(), JsonScanError> {
-        self.skip_whitespace();
-        let byte = self.peek().ok_or(JsonScanError::Malformed)?;
-        if count_entry {
-            self.bump_entry()?;
-        }
-        match byte {
-            b'{' => {
-                self.index += 1;
-                self.push_frame(JsonFrame::Object(ObjectState::KeyOrEnd))?;
-            }
-            b'[' => {
-                self.index += 1;
-                self.push_frame(JsonFrame::Array(ArrayState::ValueOrEnd))?;
-            }
-            b'"' => {
-                self.scan_string()?;
-                self.complete_value()?;
-            }
-            b't' => {
-                self.scan_literal(b"true")?;
-                self.complete_value()?;
-            }
-            b'f' => {
-                self.scan_literal(b"false")?;
-                self.complete_value()?;
-            }
-            b'n' => {
-                self.scan_literal(b"null")?;
-                self.complete_value()?;
-            }
-            b'-' | b'0'..=b'9' => {
-                self.scan_number();
-                self.complete_value()?;
-            }
-            _ => return Err(JsonScanError::Malformed),
-        }
-        Ok(())
-    }
-
-    fn start_object_key(&mut self) -> core::result::Result<(), JsonScanError> {
-        if self.peek() != Some(b'"') {
-            return Err(JsonScanError::Malformed);
-        }
-        self.scan_string()?;
-        self.bump_entry()?;
-        self.set_object_state(ObjectState::Colon)
-    }
-
-    fn complete_value(&mut self) -> core::result::Result<(), JsonScanError> {
-        match self.frames.last_mut() {
-            None => {
-                if self.root_done {
-                    return Err(JsonScanError::Malformed);
-                }
-                self.root_done = true;
-            }
-            Some(JsonFrame::Array(state)) => {
-                if !matches!(*state, ArrayState::ValueOrEnd | ArrayState::ValueRequired) {
-                    return Err(JsonScanError::Malformed);
-                }
-                *state = ArrayState::CommaOrEnd;
-            }
-            Some(JsonFrame::Object(state)) => {
-                if *state != ObjectState::Value {
-                    return Err(JsonScanError::Malformed);
-                }
-                *state = ObjectState::CommaOrEnd;
-            }
-        }
-        Ok(())
-    }
-
-    fn set_array_state(&mut self, state: ArrayState) -> core::result::Result<(), JsonScanError> {
-        match self.frames.last_mut() {
-            Some(JsonFrame::Array(current)) if *current == ArrayState::CommaOrEnd => {
-                *current = state;
-                Ok(())
-            }
-            _ => Err(JsonScanError::Malformed),
-        }
-    }
-
-    fn set_object_state(&mut self, state: ObjectState) -> core::result::Result<(), JsonScanError> {
-        match self.frames.last_mut() {
-            Some(JsonFrame::Object(current)) => {
-                *current = state;
-                Ok(())
-            }
-            _ => Err(JsonScanError::Malformed),
-        }
-    }
-
-    fn push_frame(&mut self, frame: JsonFrame) -> core::result::Result<(), JsonScanError> {
-        if self.frames.len() >= JSON_MAX_FRAMES {
-            return Err(JsonScanError::Malformed);
-        }
-        self.frames
-            .try_reserve_exact(1)
-            .map_err(|_| JsonScanError::Limit)?;
-        self.frames.push(frame);
-        Ok(())
-    }
-
-    fn bump_entry(&mut self) -> core::result::Result<(), JsonScanError> {
-        let next = self.entries.checked_add(1).ok_or(JsonScanError::Limit)?;
-        if next > self.limit {
-            return Err(JsonScanError::Limit);
-        }
-        self.entries = next;
-        Ok(())
-    }
-
-    fn scan_string(&mut self) -> core::result::Result<(), JsonScanError> {
-        if !self.take(b'"') {
-            return Err(JsonScanError::Malformed);
-        }
-        while let Some(byte) = self.peek() {
-            self.index += 1;
-            match byte {
-                b'"' => return Ok(()),
-                b'\\' => {
-                    if self.peek().is_none() {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.index += 1;
-                }
-                0..=0x1f => return Err(JsonScanError::Malformed),
-                _ => {}
-            }
-        }
-        Err(JsonScanError::Malformed)
-    }
-
-    fn scan_literal(&mut self, literal: &[u8]) -> core::result::Result<(), JsonScanError> {
-        let end = self
-            .index
-            .checked_add(literal.len())
-            .ok_or(JsonScanError::Malformed)?;
-        if self.bytes.get(self.index..end) != Some(literal) {
-            return Err(JsonScanError::Malformed);
-        }
-        self.index = end;
-        Ok(())
-    }
-
-    fn scan_number(&mut self) {
-        while let Some(byte) = self.peek() {
-            if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}') {
-                break;
-            }
-            self.index += 1;
-        }
-    }
-
-    fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-            self.index += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.index).copied()
-    }
-
-    fn take(&mut self, expected: u8) -> bool {
-        if self.peek() == Some(expected) {
-            self.index += 1;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-// ---------------------------------------------------------------- parse model
-
-/// A study being reconstructed: its journal identity, config seeds and the
-/// `atune:`-prefixed provenance attrs to restore.
-#[derive(Debug)]
-struct PendingStudy {
-    name: String,
-    directions: Vec<Direction>,
-    user_attrs: Vec<(String, Value)>,
-    deleted: bool,
-}
-
-/// A trial being reconstructed, in whichever op-4 form produced it.
-#[derive(Debug)]
-struct PendingTrial {
-    /// The journal study this trial belongs to (0-based, creation order).
-    study: usize,
-    /// The Optuna `TrialState` integer, once a `SET_TRIAL_STATE_VALUES` (or a
-    /// template `CREATE_TRIAL`) has supplied one. `None` = still unfinished.
-    state: Option<i64>,
-    /// The objective vector, once known (op 6 `values`, or template
-    /// `value`/`values`).
-    objective: Option<Vec<f64>>,
-    params: Vec<PendingParam>,
-    /// Intermediate reports, keyed by step (last write wins), so iteration is
-    /// ascending by step.
-    intermediates: BTreeMap<u64, f64>,
-    user_attrs: Vec<(String, Value)>,
-    system_attrs: Vec<(String, Value)>,
-}
-
-impl PendingTrial {
-    fn new(study: usize) -> Self {
-        Self {
-            study,
-            state: None,
-            objective: None,
-            params: Vec::new(),
-            intermediates: BTreeMap::new(),
-            user_attrs: Vec::new(),
-            system_attrs: Vec::new(),
-        }
-    }
-}
-
-/// The source model folded incrementally while the journal is decoded.
-#[derive(Debug)]
-struct PendingModel {
-    studies: Vec<PendingStudy>,
-    trials: Vec<PendingTrial>,
-    admission: ModelAdmission,
-}
-
-impl PendingModel {
-    fn new(options: &ImportOptions) -> Self {
-        Self {
-            studies: Vec::new(),
-            trials: Vec::new(),
-            admission: ModelAdmission {
-                max_entries: options.model_entries,
-                entries: 0,
-                max_json_bytes: options.source_bytes,
-                json_bytes: 0,
-            },
-        }
-    }
-}
-
-/// Accounts model collection growth and retained JSON values before a clone or
-/// typed collection allocation is performed.
-#[derive(Debug)]
-struct ModelAdmission {
-    max_entries: usize,
-    entries: usize,
-    max_json_bytes: usize,
-    json_bytes: usize,
-}
-
-impl ModelAdmission {
-    fn admit_entries(&mut self, count: usize) -> Result<()> {
-        let next = self
-            .entries
-            .checked_add(count)
-            .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries))?;
-        if next > self.max_entries {
-            return Err(resource_limit(
-                IMPORT_MODEL_ENTRIES_RESOURCE,
-                self.max_entries,
-            ));
-        }
-        self.entries = next;
-        Ok(())
-    }
-
-    fn admit_bytes(&mut self, count: usize) -> Result<()> {
-        let next = self
-            .json_bytes
-            .checked_add(count)
-            .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes))?;
-        if next > self.max_json_bytes {
-            return Err(resource_limit(
-                IMPORT_MODEL_BYTES_RESOURCE,
-                self.max_json_bytes,
-            ));
-        }
-        self.json_bytes = next;
-        Ok(())
-    }
-
-    fn admit_json(&mut self, value: &Value) -> Result<()> {
-        let (bytes, entries) = json_shape(
-            value,
-            self.max_entries.saturating_sub(self.entries),
-            self.max_json_bytes.saturating_sub(self.json_bytes),
-        )?;
-        self.admit_shape(bytes, entries)
-    }
-
-    fn admit_json_array(&mut self, values: &[Value]) -> Result<()> {
-        let mut bytes = 2usize;
-        let mut entries = values.len();
-        if entries > self.max_entries.saturating_sub(self.entries) {
-            return Err(resource_limit(
-                IMPORT_MODEL_ENTRIES_RESOURCE,
-                self.max_entries,
-            ));
-        }
-        for (index, value) in values.iter().enumerate() {
-            let (value_bytes, value_entries) = json_shape(
-                value,
-                self.max_entries
-                    .saturating_sub(self.entries)
-                    .saturating_sub(entries),
-                self.max_json_bytes
-                    .saturating_sub(self.json_bytes)
-                    .saturating_sub(bytes),
-            )?;
-            bytes = bytes
-                .checked_add(value_bytes)
-                .and_then(|bytes| bytes.checked_add(usize::from(index > 0)))
-                .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes))?;
-            entries = entries
-                .checked_add(value_entries)
-                .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries))?;
-        }
-        self.admit_shape(bytes, entries)
-    }
-
-    fn admit_shape(&mut self, bytes: usize, entries: usize) -> Result<()> {
-        let next_entries = self
-            .entries
-            .checked_add(entries)
-            .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, self.max_entries))?;
-        if next_entries > self.max_entries {
-            return Err(resource_limit(
-                IMPORT_MODEL_ENTRIES_RESOURCE,
-                self.max_entries,
-            ));
-        }
-        let next_bytes = self
-            .json_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, self.max_json_bytes))?;
-        if next_bytes > self.max_json_bytes {
-            return Err(resource_limit(
-                IMPORT_MODEL_BYTES_RESOURCE,
-                self.max_json_bytes,
-            ));
-        }
-        self.entries = next_entries;
-        self.json_bytes = next_bytes;
-        Ok(())
-    }
-}
-
-/// Computes a checked upper bound for a JSON value's encoded size and the
-/// number of entries in its arrays/objects. The traversal uses an explicit
-/// stack so deeply nested source JSON cannot consume the Rust call stack. The
-/// supplied limits stop traversal before an oversized collection is expanded.
-fn json_shape(value: &Value, max_entries: usize, max_bytes: usize) -> Result<(usize, usize)> {
-    let mut bytes = 0usize;
-    let mut entries = 0usize;
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Null => checked_shape_bytes(&mut bytes, 4, max_bytes)?,
-            Value::Bool(value) => {
-                checked_shape_bytes(&mut bytes, if *value { 4 } else { 5 }, max_bytes)?;
-            }
-            Value::Number(value) => {
-                checked_shape_bytes(&mut bytes, value.to_string().len(), max_bytes)?;
-            }
-            Value::String(value) => {
-                checked_shape_bytes(&mut bytes, json_string_len(value)?, max_bytes)?;
-            }
-            Value::Array(values) => {
-                checked_shape_bytes(&mut bytes, 2, max_bytes)?;
-                let next_entries = entries
-                    .checked_add(values.len())
-                    .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries))?;
-                if next_entries > max_entries {
-                    return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries));
-                }
-                entries = next_entries;
-                checked_shape_bytes(&mut bytes, values.len().saturating_sub(1), max_bytes)?;
-                pending.extend(values.iter());
-            }
-            Value::Object(values) => {
-                checked_shape_bytes(&mut bytes, 2, max_bytes)?;
-                let next_entries = entries
-                    .checked_add(values.len())
-                    .ok_or_else(|| resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries))?;
-                if next_entries > max_entries {
-                    return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries));
-                }
-                entries = next_entries;
-                checked_shape_bytes(&mut bytes, values.len().saturating_sub(1), max_bytes)?;
-                for (key, value) in values {
-                    checked_shape_bytes(&mut bytes, json_string_len(key)?, max_bytes)?;
-                    checked_shape_bytes(&mut bytes, 1, max_bytes)?;
-                    pending.push(value);
-                }
-            }
-        }
-    }
-    Ok((bytes, entries))
-}
-
-fn checked_shape_bytes(bytes: &mut usize, added: usize, limit: usize) -> Result<()> {
-    *bytes = bytes
-        .checked_add(added)
-        .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, limit))?;
-    if *bytes > limit {
-        return Err(resource_limit(IMPORT_MODEL_BYTES_RESOURCE, limit));
-    }
-    Ok(())
-}
-
-fn json_string_len(value: &str) -> Result<usize> {
-    let mut length = 2usize;
-    for byte in value.bytes() {
-        let added = match byte {
-            b'"' | b'\\' => 2,
-            0x00..=0x1f => 6,
-            _ => 1,
-        };
-        length = length
-            .checked_add(added)
-            .ok_or_else(|| resource_limit(IMPORT_MODEL_BYTES_RESOURCE, usize::MAX))?;
-    }
-    Ok(length)
-}
-
-/// One recorded parameter: its name, its parsed distribution document (the
-/// stringified `distribution` field), and Optuna's float internal value.
-#[derive(Debug)]
-struct PendingParam {
-    name: String,
-    distribution: Option<Value>,
-    internal: Option<f64>,
 }
 
 /// A completely validated trial ready for atomic batch publication.
@@ -1142,479 +411,6 @@ fn incompatible(param: impl Into<String>, reason: impl Into<String>) -> Error {
         param: param.into(),
         reason: reason.into(),
     }
-}
-
-/// Folds one decoded operation into the pending study/trial model.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the parser performs one ordered pass over dependent Optuna journal records"
-)]
-fn build_model_op(op: &Value, model: &mut PendingModel, report: &mut ImportReport) -> Result<()> {
-    match op.get("op_code").and_then(Value::as_i64) {
-        Some(OP_CREATE_STUDY) => {
-            let name = op
-                .get("study_name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| malformed("CREATE_STUDY has no string study_name"))?
-                .to_owned();
-            let directions = parse_directions(op.get("directions"), &mut model.admission)?;
-            model.admission.admit_entries(1)?;
-            model.admission.admit_bytes(name.len())?;
-            model.studies.push(PendingStudy {
-                name,
-                directions,
-                user_attrs: Vec::new(),
-                deleted: false,
-            });
-        }
-        Some(OP_DELETE_STUDY) => {
-            let index =
-                study_index(op).ok_or_else(|| malformed("DELETE_STUDY has no valid study_id"))?;
-            let study = model
-                .studies
-                .get_mut(index)
-                .ok_or_else(|| malformed("DELETE_STUDY references an unknown study_id"))?;
-            study.deleted = true;
-            report.incompatible(&format!("study {index}"), "deleted study is not imported");
-        }
-        Some(OP_SET_STUDY_USER_ATTR) => {
-            let index = study_index(op)
-                .ok_or_else(|| malformed("SET_STUDY_USER_ATTR has no valid study_id"))?;
-            let study = model
-                .studies
-                .get_mut(index)
-                .ok_or_else(|| malformed("SET_STUDY_USER_ATTR references an unknown study_id"))?;
-            let attrs = attr_map(op, "user_attr", "user_attr_str")?;
-            for (key, value) in attrs {
-                model.admission.admit_entries(1)?;
-                model.admission.admit_bytes(key.len())?;
-                model.admission.admit_json(value)?;
-                study.user_attrs.push((key.clone(), value.clone()));
-            }
-        }
-        Some(OP_SET_STUDY_SYSTEM_ATTR) => {
-            let index = study_index(op)
-                .ok_or_else(|| malformed("SET_STUDY_SYSTEM_ATTR has no valid study_id"))?;
-            if model.studies.get(index).is_none() {
-                return Err(malformed(
-                    "SET_STUDY_SYSTEM_ATTR references an unknown study_id",
-                ));
-            }
-            attr_map(op, "system_attr", "system_attr_str")?;
-            report.incompatible(
-                "study system attr",
-                "Optuna sampler state has no atune representation",
-            );
-        }
-        Some(OP_CREATE_TRIAL) => {
-            let study =
-                study_index(op).ok_or_else(|| malformed("CREATE_TRIAL has no valid study_id"))?;
-            model.admission.admit_entries(1)?;
-            let mut trial = PendingTrial::new(study);
-            if is_template_form(op) {
-                populate_template(&mut trial, op, report, &mut model.admission)?;
-            }
-            model.trials.push(trial);
-        }
-        Some(OP_SET_TRIAL_PARAM) => {
-            let trial_id = trial_index(op)
-                .ok_or_else(|| malformed("SET_TRIAL_PARAM references an unknown trial_id"))?;
-            let param = param_from_op(op, &mut model.admission)?;
-            model.admission.admit_entries(1)?;
-            let trial = model
-                .trials
-                .get_mut(trial_id)
-                .ok_or_else(|| malformed("SET_TRIAL_PARAM references an unknown trial_id"))?;
-            trial.params.push(param);
-        }
-        Some(OP_SET_TRIAL_STATE_VALUES) => {
-            let trial_id = trial_index(op).ok_or_else(|| {
-                malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
-            })?;
-            let state = op
-                .get("state")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| malformed("SET_TRIAL_STATE_VALUES has no integer state"))?;
-            let objective = parse_optional_values(op.get("values"), &mut model.admission)?;
-            let trial = model.trials.get_mut(trial_id).ok_or_else(|| {
-                malformed("SET_TRIAL_STATE_VALUES references an unknown trial_id")
-            })?;
-            trial.state = Some(state);
-            trial.objective = objective;
-        }
-        Some(OP_SET_TRIAL_INTERMEDIATE_VALUE) => {
-            apply_intermediate_op(op, &mut model.trials, &mut model.admission)?;
-        }
-        Some(OP_SET_TRIAL_USER_ATTR) => {
-            let trial_id = trial_index(op)
-                .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR references an unknown trial_id"))?;
-            let trial = model
-                .trials
-                .get_mut(trial_id)
-                .ok_or_else(|| malformed("SET_TRIAL_USER_ATTR references an unknown trial_id"))?;
-            let attrs = attr_map(op, "user_attr", "user_attr_str")?;
-            for (key, value) in attrs {
-                model.admission.admit_entries(1)?;
-                model.admission.admit_bytes(key.len())?;
-                model.admission.admit_json(value)?;
-                trial.user_attrs.push((key.clone(), value.clone()));
-            }
-        }
-        Some(OP_SET_TRIAL_SYSTEM_ATTR) => {
-            let trial_id = trial_index(op)
-                .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id"))?;
-            let trial = model
-                .trials
-                .get_mut(trial_id)
-                .ok_or_else(|| malformed("SET_TRIAL_SYSTEM_ATTR references an unknown trial_id"))?;
-            let attrs = attr_map(op, "system_attr", "system_attr_str")?;
-            retain_system_attrs(
-                trial,
-                attrs,
-                op.get("system_attr_str").is_some(),
-                report,
-                &mut model.admission,
-            )?;
-        }
-        Some(OP_DISCARD_TRIALS) => {
-            validate_discard_trials(op, model.trials.len())?;
-            report.note("DISCARD_TRIALS (op 10) skipped; trials kept, matching Optuna 5 and rustuna default replay");
-        }
-        Some(other) => report.incompatible(
-            &format!("op code {other}"),
-            "Optuna operation is not represented by atune",
-        ),
-        None => return Err(malformed("operation has no integer op_code")),
-    }
-    Ok(())
-}
-
-/// Selects rustuna string attrs in preference to its JSON dummy map.
-fn attr_map<'a>(
-    op: &'a Value,
-    field: &str,
-    string_field: &str,
-) -> Result<&'a serde_json::Map<String, Value>> {
-    let string_values = op.get(string_field);
-    let attrs = string_values
-        .or_else(|| op.get(field))
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed(format!("operation has no object {field}/{string_field}")))?;
-    if string_values.is_some() && attrs.values().any(|value| !value.is_string()) {
-        return Err(malformed(format!(
-            "{string_field} contains a non-string value"
-        )));
-    }
-    Ok(attrs)
-}
-
-fn validate_param_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(incompatible(
-            "parameter name",
-            "empty parameter names are unsupported by atune's search space",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_discard_trials(op: &Value, trials: usize) -> Result<()> {
-    let ids = op
-        .get("trial_ids")
-        .and_then(Value::as_array)
-        .ok_or_else(|| malformed("DISCARD_TRIALS has no array trial_ids"))?;
-    for id in ids {
-        let id = id
-            .as_u64()
-            .and_then(|id| usize::try_from(id).ok())
-            .ok_or_else(|| malformed("DISCARD_TRIALS has an invalid trial id"))?;
-        if id >= trials {
-            return Err(malformed("DISCARD_TRIALS references an unknown trial_id"));
-        }
-    }
-    Ok(())
-}
-
-fn retain_system_attrs(
-    trial: &mut PendingTrial,
-    attrs: &serde_json::Map<String, Value>,
-    string_values: bool,
-    report: &mut ImportReport,
-    admission: &mut ModelAdmission,
-) -> Result<()> {
-    for (key, value) in attrs {
-        if key == "constraints" || key.starts_with("constraints:") {
-            admission.admit_entries(1)?;
-            admission.admit_bytes(key.len())?;
-            admission.admit_json(value)?;
-            let value = if string_values {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| malformed("constraint attr is not a string"))?;
-                let parsed = if key == "constraints" {
-                    preflight_json_entries(
-                        text,
-                        admission.max_entries.saturating_sub(admission.entries),
-                    )?;
-                    serde_json::from_str(text)
-                        .map_err(|_| malformed("constraints string is not a JSON list"))?
-                } else {
-                    let number = text
-                        .parse::<f64>()
-                        .map_err(|_| malformed("named constraint is not a decimal number"))?;
-                    serde_json::Number::from_f64(number)
-                        .map(Value::Number)
-                        .ok_or_else(|| malformed("named constraint is non-finite"))?
-                };
-                admission.admit_json(&parsed)?;
-                parsed
-            } else {
-                value.clone()
-            };
-            trial.system_attrs.push((key.clone(), value));
-        } else {
-            report.incompatible(
-                "trial system attr",
-                "Optuna sampler state has no atune representation",
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Builds a [`PendingParam`] from a `SET_TRIAL_PARAM` op's fields.
-fn param_from_op(op: &Value, admission: &mut ModelAdmission) -> Result<PendingParam> {
-    let name = op
-        .get("param_name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed("SET_TRIAL_PARAM has no string param_name"))?;
-    validate_param_name(name)?;
-    let distribution_text = op
-        .get("distribution")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed(format!("param `{name}` has no distribution string")))?;
-    let distribution = parse_distribution_doc(
-        distribution_text,
-        admission
-            .max_json_bytes
-            .saturating_sub(admission.json_bytes),
-        admission.max_entries.saturating_sub(admission.entries),
-    )?
-    .ok_or_else(|| {
-        malformed(format!(
-            "param `{name}` has an invalid distribution document"
-        ))
-    })?;
-    admission.admit_json(&distribution)?;
-    let internal = op
-        .get("param_value_internal")
-        .and_then(tolerant_f64)
-        .ok_or_else(|| malformed(format!("param `{name}` has no numeric internal value")))?;
-    admission.admit_bytes(name.len())?;
-    if let Some(internal) = op.get("param_value_internal") {
-        admission.admit_json(internal)?;
-    }
-    Ok(PendingParam {
-        name: name.to_owned(),
-        distribution: Some(distribution),
-        internal: Some(internal),
-    })
-}
-
-/// Applies a `SET_TRIAL_INTERMEDIATE_VALUE` op and rejects malformed fields.
-fn apply_intermediate_op(
-    op: &Value,
-    trials: &mut [PendingTrial],
-    admission: &mut ModelAdmission,
-) -> Result<()> {
-    let trial_id = trial_index(op)
-        .ok_or_else(|| malformed("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id"))?;
-    if trials.get(trial_id).is_none() {
-        return Err(malformed(
-            "SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id",
-        ));
-    }
-    let step = op
-        .get("step")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| malformed("intermediate value has no unsigned step"))?;
-    let value = op
-        .get("intermediate_value")
-        .and_then(tolerant_f64)
-        .ok_or_else(|| malformed("intermediate value is not numeric"))?;
-    let replaces = trials[trial_id].intermediates.contains_key(&step);
-    if !replaces {
-        admission.admit_entries(1)?;
-        if let Some(value) = op.get("intermediate_value") {
-            admission.admit_json(value)?;
-        }
-    }
-    trials[trial_id].intermediates.insert(step, value);
-    Ok(())
-}
-
-/// Fills a template-form `CREATE_TRIAL` (the whole trial in one op).
-#[allow(
-    clippy::too_many_lines,
-    reason = "template conversion validates every retained field before publication"
-)]
-fn populate_template(
-    trial: &mut PendingTrial,
-    op: &Value,
-    report: &mut ImportReport,
-    admission: &mut ModelAdmission,
-) -> Result<()> {
-    trial.state = match op.get("state") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_i64()
-                .ok_or_else(|| malformed("template trial state is not an integer"))?,
-        ),
-    };
-    // Template objective: `values` (multi-objective) wins, else `value`.
-    trial.objective = match op.get("values") {
-        None | Some(Value::Null) => match op.get("value") {
-            None | Some(Value::Null) => None,
-            Some(value) => {
-                admission.admit_json(value)?;
-                Some(vec![tolerant_f64(value).ok_or_else(|| {
-                    malformed("template trial value is not numeric")
-                })?])
-            }
-        },
-        Some(values) => parse_optional_values(Some(values), admission)?,
-    };
-
-    let distributions = op
-        .get("distributions")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("template trial has no object distributions"))?;
-    let params = op
-        .get("params")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("template trial has no object params"))?;
-    for name in distributions.keys().chain(params.keys()) {
-        validate_param_name(name)?;
-    }
-    for (name, internal) in params {
-        let distribution_text = distributions
-            .get(name)
-            .and_then(Value::as_str)
-            .ok_or_else(|| malformed(format!("template param `{name}` has no distribution")))?;
-        let distribution = parse_distribution_doc(
-            distribution_text,
-            admission
-                .max_json_bytes
-                .saturating_sub(admission.json_bytes),
-            admission.max_entries.saturating_sub(admission.entries),
-        )?
-        .ok_or_else(|| {
-            malformed(format!(
-                "template param `{name}` has an invalid distribution document"
-            ))
-        })?;
-        admission.admit_entries(1)?;
-        admission.admit_bytes(name.len())?;
-        admission.admit_json(&distribution)?;
-        admission.admit_json(internal)?;
-        trial.params.push(PendingParam {
-            name: name.clone(),
-            distribution: Some(distribution),
-            internal: Some(tolerant_f64(internal).ok_or_else(|| {
-                malformed(format!(
-                    "template param `{name}` has no numeric internal value"
-                ))
-            })?),
-        });
-    }
-    if distributions.keys().any(|name| !params.contains_key(name)) {
-        return Err(malformed(
-            "template distributions contain a parameter absent from params",
-        ));
-    }
-
-    if let Some(intermediates) = op.get("intermediate_values") {
-        let intermediates = intermediates
-            .as_object()
-            .ok_or_else(|| malformed("template intermediate_values is not an object"))?;
-        for (step, value) in intermediates {
-            admission.admit_entries(1)?;
-            admission.admit_bytes(step.len())?;
-            admission.admit_json(value)?;
-            let step = step
-                .parse::<u64>()
-                .map_err(|_| malformed("template intermediate step is not an unsigned integer"))?;
-            let value = tolerant_f64(value)
-                .ok_or_else(|| malformed("template intermediate value is not numeric"))?;
-            trial.intermediates.insert(step, value);
-        }
-    }
-    if let Some(attrs) = op.get("user_attrs") {
-        let attrs = attrs
-            .as_object()
-            .ok_or_else(|| malformed("template user_attrs is not an object"))?;
-        for (key, value) in attrs {
-            admission.admit_entries(1)?;
-            admission.admit_bytes(key.len())?;
-            admission.admit_json(value)?;
-            trial.user_attrs.push((key.clone(), value.clone()));
-        }
-    }
-    if let Some(system) = op.get("system_attrs") {
-        let system = system
-            .as_object()
-            .ok_or_else(|| malformed("template system_attrs is not an object"))?;
-        retain_system_attrs(trial, system, false, report, admission)?;
-    }
-    Ok(())
-}
-
-/// `true` if a `CREATE_TRIAL` carries the whole trial (template form).
-fn is_template_form(op: &Value) -> bool {
-    op.get("state").is_some() || op.get("params").is_some() || op.get("distributions").is_some()
-}
-
-/// The journal `study_id` of an op as a `Vec` index, if present and in range.
-fn study_index(op: &Value) -> Option<usize> {
-    usize::try_from(op.get("study_id").and_then(Value::as_i64)?).ok()
-}
-
-/// The global, 0-based trial index an op's `trial_id` refers to.
-fn trial_index(op: &Value) -> Option<usize> {
-    let id = usize::try_from(op.get("trial_id").and_then(Value::as_i64)?).ok()?;
-    Some(id)
-}
-
-/// Maps Optuna's `directions` array to atune directions (1 → Minimize,
-/// 2 → Maximize). Missing, empty, or unknown direction data is malformed
-/// source input rather than a silent default.
-fn parse_directions(
-    value: Option<&Value>,
-    admission: &mut ModelAdmission,
-) -> Result<Vec<Direction>> {
-    let array = value
-        .and_then(Value::as_array)
-        .ok_or_else(|| malformed("study has no directions array"))?;
-    if array.is_empty() {
-        return Err(malformed("study has an empty directions array"));
-    }
-    admission.admit_json_array(array)?;
-    let mut directions = Vec::with_capacity(array.len());
-    for entry in array {
-        directions.push(match entry.as_i64() {
-            Some(2) => Direction::Maximize,
-            Some(1) => Direction::Minimize,
-            Some(other) => {
-                return Err(incompatible(
-                    "study direction",
-                    format!("unknown Optuna direction code {other}"),
-                ));
-            }
-            None => return Err(malformed("study direction is not an integer")),
-        });
-    }
-    Ok(directions)
 }
 
 // -------------------------------------------------------- batch reconstruction
@@ -1664,55 +460,8 @@ fn stage_trials(
     Ok(staged)
 }
 
-/// Validates the study-wide constraint schema before destination creation.
-///
-/// An empty vector is represented by `None` and remains undeclared. The first
-/// non-empty vector in each source study establishes that study's width; a
-/// later non-empty vector with another width aborts with a study-wide typed
-/// incompatibility. Widths come from every non-deleted
-/// source row, including rows whose other fields returned
-/// `Error::Incompatible`. Keeping this pass after per-trial staging lets any
-/// malformed field win over a cross-trial incompatibility.
-fn validate_constraint_widths(
-    studies: &[PendingStudy],
-    constraint_widths: &[(usize, usize)],
-) -> Result<()> {
-    let mut widths = vec![None; studies.len()];
-    for &(study, width) in constraint_widths {
-        let expected = widths.get_mut(study).ok_or_else(|| {
-            malformed(format!(
-                "trial references unknown study {study} while validating constraints"
-            ))
-        })?;
-        match expected {
-            Some(expected) if *expected != width => {
-                return Err(incompatible(
-                    format!("study {study} constraints"),
-                    format!("ragged constraint widths: expected {expected}, got {width}"),
-                ));
-            }
-            None => *expected = Some(width),
-            Some(_) => {}
-        }
-    }
-    Ok(())
-}
-
-/// Reads the effective constraint width from a source row that was not staged.
-///
-/// `stage_trial` has already parsed this metadata before returning an
-/// incompatibility, so this second pass only retains the width and does not
-/// change report accounting. Repeating the last-write-wins walk keeps duplicate
-/// source attrs consistent with `trial_metadata`.
-fn source_constraint_width(
-    trial: &PendingTrial,
-    max_model_entries: usize,
-) -> Result<Option<usize>> {
-    Ok(effective_constraints(trial, max_model_entries)?.map(|(_, values)| values.len()))
-}
-
 /// Semantically validates one complete source trial without touching storage.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one staged trial validates all fields before any destination mutation"
 )]
@@ -2137,133 +886,6 @@ fn trial_metadata(
     Ok((error, constraints, user_attrs))
 }
 
-fn validate_constraint_keys(
-    studies: &[PendingStudy],
-    trials: &[PendingTrial],
-    limit: usize,
-) -> Result<()> {
-    let mut expected = vec![None; studies.len()];
-    for trial in trials {
-        if studies.get(trial.study).is_some_and(|study| !study.deleted)
-            && let Some((keys, _)) = effective_constraints(trial, limit)?
-        {
-            let schema = &mut expected[trial.study];
-            match schema {
-                Some(previous) if *previous != keys => {
-                    return Err(incompatible(
-                        format!("study {} constraints", trial.study),
-                        format!(
-                            "inconsistent constraint key set: expected {previous:?}, got {keys:?}"
-                        ),
-                    ));
-                }
-                None => *schema = Some(keys),
-                Some(_) => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Merge the effective list with last-written named entries, like Optuna 5.
-fn effective_constraints(
-    trial: &PendingTrial,
-    limit: usize,
-) -> Result<Option<(Vec<String>, Vec<f64>)>> {
-    let mut list = None;
-    let mut named = BTreeMap::new();
-    let attrs = if trial.system_attrs.is_empty() {
-        &trial.user_attrs
-    } else {
-        &trial.system_attrs
-    };
-    for (key, value) in attrs {
-        if (!trial.system_attrs.is_empty() && key == "constraints")
-            || (trial.system_attrs.is_empty() && key == "atune:constraints")
-        {
-            list = parse_constraints(value, limit)?;
-        } else if !trial.system_attrs.is_empty()
-            && let Some(key) = key.strip_prefix("constraints:")
-        {
-            let number = tolerant_f64(value)
-                .filter(|number| number.is_finite())
-                .ok_or_else(|| malformed("named constraint is not a finite number"))?;
-            named.insert(key.to_owned(), number);
-        }
-    }
-    let mut merged: BTreeMap<String, f64> = list
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| (index.to_string(), value))
-        .collect();
-    merged.extend(named);
-    if merged.is_empty() {
-        return Ok(None);
-    }
-    if merged.len() > limit {
-        return Err(resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, limit));
-    }
-    let mut entries: Vec<_> = merged.into_iter().collect();
-    entries.sort_by(|(a, _), (b, _)| constraint_key_cmp(a, b));
-    Ok(Some(entries.into_iter().unzip()))
-}
-
-/// Arbitrary-length unsigned decimal keys first, numeric value then lexical tie.
-fn constraint_key_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let numeric = |key: &str| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit());
-    match (numeric(a), numeric(b)) {
-        (true, true) => {
-            let left = a.trim_start_matches('0');
-            let right = b.trim_start_matches('0');
-            left.len()
-                .cmp(&right.len())
-                .then_with(|| left.cmp(right))
-                .then_with(|| a.cmp(b))
-        }
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => a.cmp(b),
-    }
-}
-
-/// Parses the finite constraint vector emitted by atune's exporters.
-///
-/// An empty vector means that no constraint was declared and therefore does
-/// not create a typed state blob. Non-finite values are rejected: atune's
-/// objective API never emits them, and accepting one here would make a
-/// malformed source look feasible after a lossy conversion.
-fn parse_constraints(value: &Value, max_model_entries: usize) -> Result<Option<Vec<f64>>> {
-    let values = value
-        .as_array()
-        .ok_or_else(|| malformed("constraints is not an array"))?;
-    if values.len() > max_model_entries {
-        return Err(resource_limit(
-            IMPORT_MODEL_ENTRIES_RESOURCE,
-            max_model_entries,
-        ));
-    }
-    let mut constraints = Vec::with_capacity(values.len());
-    for value in values {
-        let constraint =
-            tolerant_f64(value).ok_or_else(|| malformed("constraints contains a non-number"))?;
-        if !constraint.is_finite() {
-            return Err(malformed("constraints contains a non-finite value"));
-        }
-        constraints.push(constraint);
-    }
-    if constraints.is_empty() {
-        return Ok(None);
-    }
-    if u32::try_from(constraints.len()).is_err() {
-        return Err(Error::OutOfRange {
-            param: "constraints".to_owned(),
-            detail: "constraint vector has more than u32::MAX dimensions".to_owned(),
-        });
-    }
-    Ok(Some(constraints))
-}
-
 // -------------------------------------------------------------- value mapping
 
 /// Builds a `(Distribution, ParamValue)` for one recorded param. Every field
@@ -2410,7 +1032,12 @@ fn tolerant_f64(value: &Value) -> Option<f64> {
 
 /// An integer field, accepting a JSON integer or a whole-valued JSON float
 /// (Optuna writes int bounds as integers, but a hand-edited journal may not).
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "the bounds are compared as f64 and the cast happens only once the value is a \
+              finite whole number inside them"
+)]
 fn tolerant_i64(value: &Value) -> Option<i64> {
     if let Some(value) = value.as_i64() {
         return Some(value);
@@ -2465,7 +1092,12 @@ fn parse_distribution_doc(
 }
 
 /// Converts an Optuna integer internal value without clamping malformed data.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "the bounds are compared as f64 and the cast happens only once the value is a \
+              finite whole number inside them"
+)]
 fn checked_i64(value: f64, param: &str) -> Result<i64> {
     if !value.is_finite()
         || value.fract() != 0.0
@@ -2481,7 +1113,12 @@ fn checked_i64(value: f64, param: &str) -> Result<i64> {
 }
 
 /// Converts and bounds-checks an Optuna categorical internal index.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is a finite, non-negative whole number before the cast, and the index \
+              is bounds-checked against the choices after it"
+)]
 fn checked_index(value: f64, choices: usize, param: &str) -> Result<u32> {
     if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
         return Err(Error::OutOfRange {
@@ -2499,132 +1136,13 @@ fn checked_index(value: f64, choices: usize, param: &str) -> Result<u32> {
     Ok(index as u32)
 }
 
-// ------------------------------------------------------------- non-finite scan
-
-/// Replaces the bare Python-JSON tokens `NaN` / `Infinity` / `-Infinity` with
-/// quoted sentinels, **only outside JSON strings**, so `serde_json` (which
-/// rejects the bare tokens) can parse the line. Lines with no such token are
-/// borrowed unchanged.
-fn sanitize_non_finite(line: &str) -> Cow<'_, str> {
-    if !line.contains("Infinity") && !line.contains("NaN") {
-        return Cow::Borrowed(line);
-    }
-    let bytes = line.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if in_string {
-            out.push(byte);
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if byte == b'"' {
-            in_string = true;
-            out.push(byte);
-            i += 1;
-            continue;
-        }
-        // Match longest first: `-Infinity` before `Infinity`.
-        if let Some((len, sentinel)) = match_non_finite(&bytes[i..]) {
-            out.extend_from_slice(sentinel.as_bytes());
-            i += len;
-        } else {
-            out.push(byte);
-            i += 1;
-        }
-    }
-    // Every out byte is either a copied UTF-8 byte or ASCII sentinel text, so
-    // the result is valid UTF-8; the fallback keeps the function total.
-    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| line.to_owned()))
-}
-
-/// Sanitizes one already bounded line without first allocating an unchecked
-/// replacement buffer. Non-finite replacements count toward the line budget,
-/// because they expand the JSON document before decoding.
-fn sanitize_non_finite_limited(line: &str, limit: usize) -> Result<Cow<'_, str>> {
-    let length = sanitized_non_finite_len(line)?;
-    if length > limit {
-        return Err(resource_limit(IMPORT_LINE_BYTES_RESOURCE, limit));
-    }
-    Ok(sanitize_non_finite(line))
-}
-
-/// Computes the sanitized byte length while preserving the sanitizer's
-/// string-aware token matching rules.
-fn sanitized_non_finite_len(line: &str) -> Result<usize> {
-    let bytes = line.as_bytes();
-    let mut length = bytes.len();
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if byte == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if let Some((token_len, sentinel)) = match_non_finite(&bytes[i..]) {
-            length = length
-                .checked_sub(token_len)
-                .and_then(|length| length.checked_add(sentinel.len()))
-                .ok_or_else(|| resource_limit(IMPORT_LINE_BYTES_RESOURCE, usize::MAX))?;
-            i += token_len;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(length)
-}
-
-/// If `rest` begins with a bare non-finite token, the token's byte length and
-/// the quoted sentinel that replaces it.
-fn match_non_finite(rest: &[u8]) -> Option<(usize, &'static str)> {
-    if rest.starts_with(b"-Infinity") {
-        Some((9, SENTINEL_NEG_INF))
-    } else if rest.starts_with(b"Infinity") {
-        Some((8, SENTINEL_POS_INF))
-    } else if rest.starts_with(b"NaN") {
-        Some((3, SENTINEL_NAN))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
+    use super::input::{JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError, sanitize_non_finite};
     use super::{
         DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES,
         DEFAULT_IMPORT_MAX_OPERATIONS, DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions,
-        JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError, constraint_key_cmp, import_journal,
-        import_journal_with_options, sanitize_non_finite,
+        import_journal, import_journal_with_options,
     };
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId};
@@ -2702,14 +1220,17 @@ mod tests {
         assert_eq!(DEFAULT_IMPORT_MAX_LINE_BYTES, 64 * 1024 * 1024);
         assert_eq!(DEFAULT_IMPORT_MAX_OPERATIONS, 1_048_576);
         assert_eq!(DEFAULT_IMPORT_MAX_MODEL_ENTRIES, 1_048_576);
-        assert!(options.validate().is_ok());
-        assert!(ImportOptions::new().max_source_bytes(0).validate().is_err());
-        assert!(
-            ImportOptions::new()
-                .max_line_bytes(usize::MAX)
-                .validate()
-                .is_err()
-        );
+        options
+            .validate()
+            .expect("default import options must be valid");
+        ImportOptions::new()
+            .max_source_bytes(0)
+            .validate()
+            .expect_err("zero source byte limit must be rejected");
+        ImportOptions::new()
+            .max_line_bytes(usize::MAX)
+            .validate()
+            .expect_err("unbounded line byte limit must be rejected");
     }
 
     #[test]
@@ -2830,12 +1351,11 @@ mod tests {
     #[test]
     fn lexical_depth_matches_the_current_serde_json_boundary() {
         let accepted = nested_arrays(JSON_MAX_FRAMES);
-        assert!(serde_json::from_str::<serde_json::Value>(&accepted).is_ok());
-        assert!(
-            JsonEntryScanner::new(accepted.as_bytes(), JSON_MAX_FRAMES + 16)
-                .scan()
-                .is_ok()
-        );
+        serde_json::from_str::<serde_json::Value>(&accepted)
+            .expect("accepted JSON frame stream must parse");
+        let Ok(()) = JsonEntryScanner::new(accepted.as_bytes(), JSON_MAX_FRAMES + 16).scan() else {
+            panic!("accepted JSON frame stream must scan successfully");
+        };
 
         for depth in [JSON_MAX_FRAMES + 1, JSON_MAX_FRAMES + 2] {
             let rejected = nested_arrays(depth);
@@ -2922,12 +1442,12 @@ mod tests {
     }
 
     impl Read for ErrorAfterBytes {
-        fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.position == self.bytes.len() {
                 return Err(io::Error::other("injected source read failure"));
             }
-            let count = target.len().min(self.bytes.len() - self.position);
-            target[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+            let count = buf.len().min(self.bytes.len() - self.position);
+            buf[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
             self.position += count;
             Ok(count)
         }
@@ -3384,7 +1904,9 @@ mod tests {
                 .values,
             vec![-1.0]
         );
-        assert!(storage.get_trial(TrialId::new(1)).is_err());
+        storage
+            .get_trial(TrialId::new(1))
+            .expect_err("trial 1 must not exist");
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3708,32 +2230,6 @@ mod tests {
             reader.snapshot().view().all().next().unwrap().constraints,
             vec![-1.0, -3.0, -7.0, -10.0, -5.0, -6.0]
         );
-        let mut keys = [
-            "10",
-            "2",
-            "01",
-            "1",
-            "18446744073709551616",
-            "9999999999999999999",
-            "a",
-            "",
-            "0",
-        ];
-        keys.sort_by(|a, b| constraint_key_cmp(a, b));
-        assert_eq!(
-            keys,
-            [
-                "0",
-                "01",
-                "1",
-                "2",
-                "10",
-                "9999999999999999999",
-                "18446744073709551616",
-                "",
-                "a"
-            ]
-        );
     }
 
     #[test]
@@ -3941,8 +2437,12 @@ mod tests {
         let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
         assert!(matches!(error, Error::Storage(_)));
         assert!(!matches!(error, Error::Incompatible { .. }));
-        assert!(storage.study_config(StudyId::new(0)).is_err());
-        assert!(storage.get_trial(TrialId::new(0)).is_err());
+        storage
+            .study_config(StudyId::new(0))
+            .expect_err("failed import must not publish a study");
+        storage
+            .get_trial(TrialId::new(0))
+            .expect_err("failed import must not publish a trial");
     }
 
     #[test]
@@ -3957,7 +2457,9 @@ mod tests {
         assert_eq!(report.incompatible, 1);
         assert_eq!(report.failed, 0);
         assert_eq!(report.skipped_total(), 1);
-        assert!(storage.get_trial(TrialId::new(0)).is_err());
+        storage
+            .get_trial(TrialId::new(0))
+            .expect_err("incompatible import must not publish a trial");
     }
 
     #[test]

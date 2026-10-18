@@ -421,7 +421,7 @@ fn default_rate(dim: usize) -> f64 {
     if dim == 0 {
         0.0
     } else {
-        1.0 / f64::from(u16::try_from(dim).unwrap_or(u16::MAX))
+        1.0 / f64::from(u32::try_from(dim).unwrap_or(u32::MAX))
     }
 }
 
@@ -442,21 +442,22 @@ fn evaluated_the_bred_config(space: &SpaceSchema, params: &Assignment, genes: &[
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::CrowdlessNsga2;
     use atune_core::sampler::{MAX_POPULATION_SIZE, Nsga2};
 
     #[test]
     fn the_ablation_shares_the_real_samplers_population_bounds() {
-        assert!(CrowdlessNsga2::with_population_size(1).is_err());
-        assert!(CrowdlessNsga2::with_population_size(MAX_POPULATION_SIZE + 1).is_err());
+        CrowdlessNsga2::with_population_size(1).expect_err("population size is too small");
+        CrowdlessNsga2::with_population_size(MAX_POPULATION_SIZE + 1)
+            .expect_err("population size exceeds the maximum");
         let ablation = CrowdlessNsga2::with_population_size(24).unwrap();
         assert_eq!(ablation.population_size(), 24);
         assert_eq!(ablation.generation(), 0);
         // The real sampler agrees on both bounds, which is what makes a paired
         // comparison configurable at every size.
-        assert!(Nsga2::with_population_size(1).is_err());
-        assert!(Nsga2::with_population_size(MAX_POPULATION_SIZE + 1).is_err());
+        Nsga2::with_population_size(1).expect_err("population size is too small");
+        Nsga2::with_population_size(MAX_POPULATION_SIZE + 1)
+            .expect_err("population size exceeds the maximum");
     }
 }

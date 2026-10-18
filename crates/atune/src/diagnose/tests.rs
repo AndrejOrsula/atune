@@ -12,14 +12,14 @@
 //! with no `StudyView` history to construct yet inherits the guard — cannot
 //! be shown any other way.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
+#![expect(
     clippy::unreachable,
-    clippy::float_cmp,
     clippy::cast_precision_loss,
     reason = "tests may panic (unreachable! included) and compare test-derived floats exactly"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "tests compare test-derived floats exactly"
 )]
 
 use super::rules::variable_params;

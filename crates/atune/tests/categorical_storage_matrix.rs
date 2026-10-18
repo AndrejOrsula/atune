@@ -1,6 +1,6 @@
 //! Categorical schema/value preservation across every storage backend.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
     clippy::unwrap_used,
@@ -222,7 +222,7 @@ fn legacy_untagged_string_fixture_remains_storage_compatible() {
     );
 
     let distribution: Distribution = serde_json::from_str(LEGACY_DISTRIBUTION_FIXTURE).unwrap();
-    assert_eq!(distribution, Distribution::cat(choices.clone()));
+    assert_eq!(distribution, Distribution::cat(choices));
 
     let storage = MemStorage::new();
     let space =

@@ -47,9 +47,11 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
         .map(|(i, e)| (e.trial, i))
         .collect();
 
-    let depths: Vec<usize> = (0..entries.len())
-        .map(|i| depth_of(i, entries, &index))
+    let parents: Vec<Option<usize>> = entries
+        .iter()
+        .map(|entry| entry.parent.and_then(|parent| index.get(&parent).copied()))
         .collect();
+    let depths = depths_of(&parents);
     let max_depth = depths.iter().copied().max().unwrap_or(0);
 
     // Left-to-right slot within each depth level, assigned in trial-number order.
@@ -76,15 +78,10 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
         })
         .collect();
 
-    let edges = entries
+    let edges = parents
         .iter()
         .enumerate()
-        .filter_map(|(child, entry)| {
-            entry
-                .parent
-                .and_then(|p| index.get(&p))
-                .map(|&parent| (parent, child))
-        })
+        .filter_map(|(child, parent)| parent.map(|parent| (parent, child)))
         .collect();
 
     LineageTree {
@@ -94,28 +91,84 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
     }
 }
 
-/// The generations between entry `i` and its root, by walking parent pointers.
-/// Parents outside the view (a truncated read) or a self-reference end the walk.
-fn depth_of(
-    mut i: usize,
-    entries: &[LineageEntry],
-    index: &BTreeMap<atune_core::id::TrialId, usize>,
-) -> usize {
-    let mut depth = 0;
-    let mut guard = 0;
-    while let Some(parent) = entries[i].parent.and_then(|p| index.get(&p).copied()) {
-        if parent == i || guard > entries.len() {
-            break;
+/// Resolve every node's generations from its parent index.
+///
+/// Parents outside the view and self-references end a walk. A nontrivial cycle
+/// preserves `depth_of`'s historical guard result: every node whose ancestry
+/// enters the cycle gets `entries.len() + 1` generations. Each node is added to
+/// one path at most once, so traversal is linear after parent lookup.
+fn depths_of(parents: &[Option<usize>]) -> Vec<usize> {
+    let mut depths = vec![0; parents.len()];
+    let mut resolved = vec![false; parents.len()];
+    let mut reaches_cycle = vec![false; parents.len()];
+    let mut path_positions = vec![usize::MAX; parents.len()];
+    let cycle_depth = parents.len() + 1;
+    let mut path = Vec::new();
+
+    for start in 0..parents.len() {
+        if resolved[start] {
+            continue;
         }
-        depth += 1;
-        i = parent;
-        guard += 1;
+
+        path.clear();
+        let mut current = start;
+        let cycle = loop {
+            if resolved[current] {
+                break false;
+            }
+            if path_positions[current] != usize::MAX {
+                break true;
+            }
+
+            path_positions[current] = path.len();
+            path.push(current);
+            match parents[current] {
+                None => {
+                    resolved[current] = true;
+                    break false;
+                }
+                Some(parent) if parent == current => {
+                    resolved[current] = true;
+                    break false;
+                }
+                Some(parent) => current = parent,
+            }
+        };
+
+        if cycle {
+            for &node in &path {
+                depths[node] = cycle_depth;
+                resolved[node] = true;
+                reaches_cycle[node] = true;
+            }
+        } else {
+            for &node in path.iter().rev() {
+                if !resolved[node] {
+                    match parents[node] {
+                        Some(parent) if reaches_cycle[parent] => {
+                            // A cached nontrivial cycle keeps every incoming
+                            // tail at the old walk's same n+1 guard depth.
+                            depths[node] = cycle_depth;
+                            reaches_cycle[node] = true;
+                        }
+                        Some(parent) => depths[node] = depths[parent] + 1,
+                        None => depths[node] = 0,
+                    }
+                    resolved[node] = true;
+                }
+            }
+        }
+
+        for &node in &path {
+            path_positions[node] = usize::MAX;
+        }
     }
-    depth
+
+    depths
 }
 
 /// Root at the top (`y = 1`), deepest generation at the bottom (`y = 0`).
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "generation counts are tiny and exactly representable in f64"
 )]
@@ -128,7 +181,7 @@ fn level_y(depth: usize, max_depth: usize) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::float_cmp,
     reason = "geometry maps exact hand-computed constants"
 )]
@@ -136,7 +189,8 @@ mod tests {
     use super::lineage_tree;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
-    use atune_core::study::{Direction, StudyView, fork_lineage};
+    use atune_core::space::Assignment;
+    use atune_core::study::{Direction, LineageEntry, StudyView, fork_lineage};
     use atune_core::trial::{FrozenTrial, TrialState};
 
     fn trial(number: u64, parent: Option<TrialId>, value: f64) -> FrozenTrial {
@@ -150,6 +204,62 @@ mod tests {
         t.values = Some(vec![value]);
         t.parent = parent;
         t
+    }
+
+    fn entries(parents: &[(u64, Option<u64>)]) -> Vec<LineageEntry> {
+        parents
+            .iter()
+            .enumerate()
+            .map(|(number, &(trial, parent))| LineageEntry {
+                trial: TrialId::new(trial + 1),
+                number: TrialNumber::new(number as u64),
+                parent: parent.map(|parent| TrialId::new(parent + 1)),
+                mutation: Assignment::new(),
+                value: None,
+                origin: None,
+            })
+            .collect()
+    }
+
+    /// Independent copy of the original bounded ancestor walk, used as the
+    /// behavior oracle for varied parent graphs.
+    fn reference_depths(entries: &[LineageEntry]) -> Vec<usize> {
+        let index: std::collections::BTreeMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.trial, index))
+            .collect();
+        entries
+            .iter()
+            .enumerate()
+            .map(|(start, _)| {
+                let mut current = start;
+                let mut depth = 0;
+                let mut guard = 0;
+                while let Some(parent) = entries[current]
+                    .parent
+                    .and_then(|parent| index.get(&parent).copied())
+                {
+                    if parent == current || guard > entries.len() {
+                        break;
+                    }
+                    depth += 1;
+                    current = parent;
+                    guard += 1;
+                }
+                depth
+            })
+            .collect()
+    }
+
+    fn assert_depths_match_reference(parents: &[(u64, Option<u64>)]) {
+        let entries = entries(parents);
+        let actual: Vec<_> = lineage_tree(&entries)
+            .nodes
+            .iter()
+            .map(|node| node.depth)
+            .collect();
+        assert_eq!(actual, reference_depths(&entries), "parents: {parents:?}");
     }
 
     #[test]
@@ -197,5 +307,71 @@ mod tests {
             "the demo forks at least one generation"
         );
         assert!(!tree.edges.is_empty(), "and records the parent edges");
+    }
+
+    #[test]
+    fn depths_match_the_reference_walk_for_varied_parent_graphs() {
+        // Reordered roots, branches, and an orphan.
+        assert_depths_match_reference(&[
+            (3, Some(1)),
+            (0, None),
+            (2, Some(1)),
+            (1, Some(0)),
+            (4, Some(99)),
+        ]);
+        // A self-parent is a root for depth, while its children keep their
+        // ordinary distance from it.
+        assert_depths_match_reference(&[(2, Some(1)), (1, Some(1)), (3, Some(2)), (4, Some(99))]);
+        // Both nodes in a nontrivial cycle, plus a tail entering it, retain the
+        // original guard's n+1 depth. An unrelated root stays at zero.
+        assert_depths_match_reference(&[
+            (4, Some(2)),
+            (1, Some(2)),
+            (0, None),
+            (2, Some(1)),
+            (3, Some(4)),
+        ]);
+        // A cycle with several incoming branches and a longer tail.
+        assert_depths_match_reference(&[
+            (5, Some(4)),
+            (3, Some(5)),
+            (4, Some(3)),
+            (2, Some(3)),
+            (1, Some(2)),
+            (0, None),
+        ]);
+        // A tail visited after its cycle has already been cached must keep the
+        // same n+1 depth as the cycle nodes.
+        assert_depths_match_reference(&[(0, Some(1)), (1, Some(0)), (2, Some(0))]);
+    }
+
+    #[test]
+    fn depths_match_the_reference_walk_for_all_parent_graphs_through_four_nodes() {
+        for count in 0_u32..=4 {
+            let count_as_id = u64::from(count);
+            let radix = count_as_id + 1;
+            let graph_count = radix.pow(count);
+            for mut encoding in 0..graph_count {
+                let mut graph = Vec::new();
+                for node in 0..count {
+                    let parent = encoding % radix;
+                    encoding /= radix;
+                    graph.push((u64::from(node), (parent < count_as_id).then_some(parent)));
+                }
+                assert_depths_match_reference(&graph);
+            }
+        }
+    }
+
+    #[test]
+    fn depths_match_the_reference_walk_for_long_forward_and_reverse_chains() {
+        let count = 1_024_u64;
+        let forward: Vec<_> = (0..count)
+            .map(|number| (number, (number > 0).then_some(number.saturating_sub(1))))
+            .collect();
+        assert_depths_match_reference(&forward);
+
+        let reverse: Vec<_> = forward.iter().rev().copied().collect();
+        assert_depths_match_reference(&reverse);
     }
 }

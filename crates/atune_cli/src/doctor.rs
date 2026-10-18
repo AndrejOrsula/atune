@@ -59,7 +59,8 @@ use crate::summary;
 /// on a backend fault; [`CliError::Json`](crate::common::CliError::Json) if
 /// `--format json` somehow fails to render (the `Diagnosis` shape is always
 /// serializable; this only guards the `Result` `serde_json::to_string_pretty`
-/// returns).
+/// returns); [`CliError::Io`](crate::common::CliError::Io) if the report
+/// cannot be flushed to stdout before the findings exit.
 pub(crate) fn doctor(args: &DoctorArgs) -> CliResult<()> {
     let study = common::load_study_read_only(&args.study)?;
     let snapshot = study.snapshot();
@@ -71,7 +72,8 @@ pub(crate) fn doctor(args: &DoctorArgs) -> CliResult<()> {
     }
     summary::emit_observer_status(snapshot.consistency(), study.pending_finalizations());
     if !diagnosis.findings.is_empty() {
-        let _ = io::Write::flush(&mut io::stdout());
+        // An undelivered report must not masquerade as a findings exit.
+        io::Write::flush(&mut io::stdout())?;
         std::process::exit(3);
     }
     Ok(())
@@ -160,7 +162,6 @@ fn finding_block(finding: &Finding) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     //! Snapshot tests for both renderers (the renderer contract gate): the exact
     //! bytes a user or a `jq` pipeline sees, pinned — not field asserts,

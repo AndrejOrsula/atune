@@ -17,7 +17,7 @@ to a `Cargo.toml`, a Python package you import, and a command-line binary called
 | To use | You need |
 |---|---|
 | The Rust library | Rust **1.92** or newer. That is the workspace's `rust-version`, and the crates are edition 2024; an older toolchain refuses the build outright rather than failing halfway through it. |
-| The Python package | GIL-enabled (non-free-threaded) CPython **3.10** or newer, and `numpy` 1.21 or newer, which the package depends on for `trials_dataframe()`. Until there is a wheel to download you also need a Rust toolchain, [maturin](https://www.maturin.rs/), and a C compiler (bundled SQLite). |
+| The Python package | GIL-enabled (non-free-threaded) CPython **3.10** or newer, with no required Python dependencies; `trials_dataframe()` needs `numpy` 1.21 or newer, from the `atune[dataframe]` extra. Until there is a wheel to download you also need a Rust toolchain, [maturin](https://www.maturin.rs/), and a C compiler (bundled SQLite). |
 | The `atune` binary | Rust 1.92 or newer, **and a C compiler**. The CLI bundles SQLite and compiles the amalgamation from source, so it needs no system `libsqlite3` and every machine ends up with the same SQLite — at the price of a C toolchain at build time. |
 
 A release will shorten the Python row. The published wheels target

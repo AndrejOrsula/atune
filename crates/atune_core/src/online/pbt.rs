@@ -132,9 +132,8 @@ impl PbtEngine {
 
 #[cfg(test)]
 #[allow(
-    clippy::unwrap_used,
     clippy::float_cmp,
-    reason = "unit tests may panic and compare exact reproduced constants"
+    reason = "unit tests compare exact reproduced constants"
 )]
 mod tests {
     use super::PbtEngine;

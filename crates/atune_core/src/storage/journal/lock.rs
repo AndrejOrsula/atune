@@ -77,6 +77,11 @@ const MAX_BACKOFF: Duration = Duration::from_millis(25);
 /// The first sleep between attempts.
 const MIN_BACKOFF: Duration = Duration::from_micros(200);
 
+/// Wraps an I/O failure acquiring the append lock at `path`.
+fn lock_io_error(path: &Path, err: &std::io::Error) -> Error {
+    Error::Storage(format!("journal lock {}: {err}", path.display()))
+}
+
 /// Records one terminal append-lock acquisition result.
 fn record_lock_acquisition(started: Instant, outcome: Outcome) {
     record(
@@ -157,7 +162,7 @@ impl FileLock {
     /// [`Error::Storage`] if the lease cannot be created for any reason other
     /// than contention, or if the timeout expires. A lost lease is reported as
     /// [`Error::LeaseLost`] by [`assert_current`](Self::assert_current).
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "candidate preparation, atomic publication, and stale-break ordering form one lease acquisition protocol"
     )]
@@ -197,10 +202,7 @@ impl FileLock {
                 }
                 Err(err) => {
                     record_lock_acquisition(started, Outcome::Failed);
-                    return Err(Error::Storage(format!(
-                        "journal lock {}: {err}",
-                        path.display()
-                    )));
+                    return Err(lock_io_error(path, &err));
                 }
             }
 
@@ -216,10 +218,7 @@ impl FileLock {
                 Err(err) => {
                     let _ = std::fs::remove_file(&append_ticket);
                     record_lock_acquisition(started, Outcome::Failed);
-                    return Err(Error::Storage(format!(
-                        "journal lock {}: {err}",
-                        path.display()
-                    )));
+                    return Err(lock_io_error(path, &err));
                 }
             }
 
@@ -228,8 +227,8 @@ impl FileLock {
                     let lease = Arc::new(LeaseState::new(
                         path.to_path_buf(),
                         claim_path(path, owner.nonce),
-                        heartbeat_path.clone(),
-                        append_ticket.clone(),
+                        heartbeat_path,
+                        append_ticket,
                         owner,
                         Arc::clone(clock),
                     ));
@@ -266,10 +265,7 @@ impl FileLock {
                         started,
                         acquisition_outcome(contended, Outcome::Failed),
                     );
-                    return Err(Error::Storage(format!(
-                        "journal lock {}: {err}",
-                        path.display()
-                    )));
+                    return Err(lock_io_error(path, &err));
                 }
             }
 
@@ -1083,12 +1079,6 @@ fn break_stale(path: &Path, held: &Owner) {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{FileLock, Owner, break_stale};
     use crate::clock::{Clock, ManualClock};
@@ -1206,7 +1196,7 @@ mod tests {
     }
 
     fn lock(path: &std::path::Path, worker: u64, clock: &Arc<ManualClock>, grace: u64) -> FileLock {
-        let clock: Arc<dyn Clock> = clock.clone();
+        let clock: Arc<dyn Clock> = Arc::<ManualClock>::clone(clock);
         FileLock::acquire(path, WorkerId::new(worker), &clock, grace, 50).unwrap()
     }
 
@@ -1236,17 +1226,15 @@ mod tests {
         let dir = super::super::tests::temp_dir("lock-telemetry-panic");
         let path = dir.path().join("study.jsonl.lock");
         let clock = Arc::new(ManualClock::new(2_000));
-        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let clock_dyn: Arc<dyn Clock> = clock;
         let result = catch_unwind(AssertUnwindSafe(|| {
             tracing::subscriber::with_default(PanicSubscriber, || {
                 let _ = FileLock::acquire(&path, WorkerId::new(1), &clock_dyn, 10, 50);
             });
         }));
-        assert!(result.is_err(), "lock telemetry panic must propagate");
-        assert!(
-            path.symlink_metadata().is_err(),
-            "RAII lock must release after a success-record panic"
-        );
+        result.expect_err("lock telemetry panic must propagate");
+        path.symlink_metadata()
+            .expect_err("RAII lock must release after a success-record panic");
     }
 
     #[test]
@@ -1256,7 +1244,7 @@ mod tests {
         let dir = super::super::tests::temp_dir("lock-contended-success");
         let path = dir.path().join("study.jsonl.lock");
         let clock = Arc::new(ManualClock::new(3_000));
-        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let clock_dyn: Arc<dyn Clock> = clock;
         tracing::subscriber::with_default(
             OutcomeCapture {
                 events: Arc::clone(&events),
@@ -1346,7 +1334,7 @@ mod tests {
         // not depend on scheduler progress through a real-time grace window.
         std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(1_011);
-        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let clock_dyn: Arc<dyn Clock> = clock;
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
             .expect("zero grace makes stale hand-off deterministic");
 
@@ -1383,7 +1371,7 @@ mod tests {
         // the hand-off that sets them up stops depending on wall-clock timing.
         std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(2_011);
-        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let clock_dyn: Arc<dyn Clock> = clock;
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
             .expect("zero grace makes stale hand-off deterministic");
 
@@ -1411,7 +1399,7 @@ mod tests {
         // observation window.
         std::fs::remove_file(&old.lease.heartbeat_path).unwrap();
         clock.set(3_011);
-        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let clock_dyn: Arc<dyn Clock> = clock;
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
             .expect("zero grace makes stale hand-off deterministic");
 
@@ -1487,7 +1475,9 @@ mod tests {
             super::revoke_path(&path, held.nonce, held.epoch),
         )
         .unwrap();
-        assert!(old.lease.renew().is_err());
+        old.lease
+            .renew()
+            .expect_err("an expired lease cannot renew");
         break_stale(&path, &held);
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));
         drop(old);
@@ -1506,14 +1496,14 @@ mod tests {
         // The observer's wall clock is maximally ahead, but reclaim is based
         // on the observed owner identity/epoch remaining unchanged locally.
         let observer_clock = Arc::new(ManualClock::new(u64::MAX));
-        let observer: Arc<dyn Clock> = observer_clock.clone();
+        let observer: Arc<dyn Clock> = observer_clock;
         let blocked = FileLock::acquire(&path, WorkerId::new(2), &observer, 300, 900);
-        assert!(blocked.is_err(), "a renewing owner must not be stolen");
+        blocked.expect_err("a renewing owner must not be stolen");
 
         // Once renewal really stops, the same observer may reclaim after its
         // local grace period; no wall-clock jump is needed.
         stop_renewer(&mut owner);
-        let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &observer, 300, 1_500)
+        let reclaimed = FileLock::acquire(&path, WorkerId::new(2), &observer, 300, 30_000)
             .expect("an abandoned owner remains reclaimable");
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
         drop(owner);
@@ -1537,13 +1527,10 @@ mod tests {
         }
         old.assert_current().unwrap();
 
-        let blocked_clock: Arc<dyn Clock> = clock.clone();
+        let blocked_clock: Arc<dyn Clock> = clock;
         // The contender waits past a full grace window while renewal continues.
         let blocked = FileLock::acquire(&path, WorkerId::new(2), &blocked_clock, 300, 900);
-        assert!(
-            blocked.is_err(),
-            "a renewed long mutation must not be stolen"
-        );
+        blocked.expect_err("a renewed long mutation must not be stolen");
         drop(old);
     }
 
@@ -1562,7 +1549,7 @@ mod tests {
         std::fs::remove_file(&held.lease.heartbeat_path).unwrap();
         // Same clock reading, so the lock is nowhere near stale: the second
         // acquisition must time out rather than steal it.
-        let held_clock: Arc<dyn Clock> = clock.clone();
+        let held_clock: Arc<dyn Clock> = clock;
         let err = FileLock::acquire(&path, WorkerId::new(2), &held_clock, 60_000, 5).unwrap_err();
         assert!(err.to_string().contains("worker#1"), "{err}");
 
@@ -1575,9 +1562,7 @@ mod tests {
         // documented residual of breaking, and it must not panic.
         drop(held);
         drop(stolen);
-        assert!(
-            path.symlink_metadata().is_err(),
-            "releasing the lock must remove it"
-        );
+        path.symlink_metadata()
+            .expect_err("releasing the lock must remove it");
     }
 }

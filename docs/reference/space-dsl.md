@@ -124,14 +124,18 @@ the `Open` builder in Rust.
 
 ### Round trip
 
-`Distribution` implements `Display`, and
-`parse(&d.to_string())` reconstructs an **equal** distribution for every
-distribution `parse` can produce (a property test in this module asserts it
-across every kind). The canonical text a valid distribution renders to is
+`Distribution` implements `Display` as a
+human-readable DSL representation. `parse(&d.to_string())` reconstructs an
+**equal** distribution for every distribution `parse` can produce (a
+property test in this module asserts it across every kind). Such output is
 one of the grammar forms above; floats are rendered in the shortest form
 that round-trips and always carry float syntax where a bare integer would
-otherwise be re-read as an `int`. Display of a *hand-built invalid*
-distribution is best-effort and is not promised to re-parse.
+otherwise be re-read as an `int`. Display is not lossless serialization for
+arbitrary hand-built distributions: choice syntax has no escaping, so empty
+labels, commas, and leading or trailing whitespace cannot round-trip, and
+typed choice payloads are omitted. Quotes and backslashes are ordinary
+label characters, not escape syntax. Use serialization that preserves
+payloads when those must be retained.
 
 `render_growing` extends the same guarantee to a growth policy:
 `parse_growing(&render_growing(&d, open.as_ref()))` reconstructs an equal

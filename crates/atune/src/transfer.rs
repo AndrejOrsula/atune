@@ -482,12 +482,6 @@ fn aborted_with_report(error: Error, report: TransferReport) -> Error {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -941,7 +935,7 @@ mod tests {
         let (dest_storage, dest) = fresh_dest();
         // Nothing was ever created in the prior storage.
         let result = seed_study(&prior_storage, StudyId::new(0), &dest_storage, dest);
-        assert!(result.is_err(), "a missing prior study is a typed error");
+        result.expect_err("a missing prior study is a typed error");
     }
 
     /// A prior whose distributions clash with a parameter already seeded into the
@@ -1059,7 +1053,9 @@ mod tests {
                 .unwrap();
 
             let first = seed_study(&prior_storage, prior, &destination, study);
-            assert!(first.is_err(), "fault point {fault} must abort");
+            first
+                .as_ref()
+                .expect_err(&format!("fault point {fault} must abort"));
             assert!(
                 matches!(
                     &first,

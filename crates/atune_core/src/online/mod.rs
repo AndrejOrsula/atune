@@ -274,10 +274,8 @@ impl<'a> Choice<'a> {
     /// The chosen value of the cluster named `name`, if there is one.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<f64> {
-        self.names
-            .iter()
-            .position(|declared| declared == name)
-            .and_then(|index| self.values.get(index).copied())
+        let index = self.names.iter().position(|declared| declared == name)?;
+        self.values.get(index).copied()
     }
 
     /// The number of clusters (choices).
@@ -294,9 +292,24 @@ impl<'a> Choice<'a> {
 
     /// Iterates `(cluster name, chosen value)` in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = (&'a str, f64)> + '_ {
+        self.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &Choice<'a> {
+    type Item = (&'a str, f64);
+    type IntoIter = core::iter::Zip<
+        core::iter::Map<core::slice::Iter<'a, String>, fn(&'a String) -> &'a str>,
+        core::iter::Copied<core::slice::Iter<'a, f64>>,
+    >;
+
+    /// Iterates `(cluster name, chosen value)` in declaration order, as
+    /// [`Choice::iter`].
+    fn into_iter(self) -> Self::IntoIter {
+        let names: fn(&'a String) -> &'a str = String::as_str;
         self.names
             .iter()
-            .map(String::as_str)
+            .map(names)
             .zip(self.values.iter().copied())
     }
 }
@@ -351,7 +364,8 @@ impl OnlineTuner {
 
     /// Credits `round_return` to the arms/knobs the last
     /// [`suggest`](OnlineTuner::suggest) chose, sliding the policy forward one
-    /// round. `O(clusters)` and **allocation-free**.
+    /// round. `O(clusters)` and **allocation-free** (a cluster whose reward sum
+    /// stops being finite is rebuilt from its window instead).
     ///
     /// Direction is honoured here: under [`Direction::Minimize`] a smaller return
     /// is better. Call once per round, after `suggest`.
@@ -455,16 +469,11 @@ impl OnlineTuner {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the blob is not an
-    /// [`ONLINE_BLOB_KIND`] payload, cannot be decoded, or does not match this
-    /// tuner's shape.
+    /// [`Error::Incompatible`] if the blob is not an [`ONLINE_BLOB_KIND`]
+    /// payload of [`ONLINE_BLOB_VERSION`]. [`Error::Storage`] if it cannot be
+    /// decoded or does not match this tuner's shape.
     pub fn restore(&mut self, blob: &StateBlob) -> Result<()> {
-        if !blob.is(ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION) {
-            return Err(Error::Storage(format!(
-                "online snapshot: expected {ONLINE_BLOB_KIND} v{ONLINE_BLOB_VERSION}, got {} v{}",
-                blob.kind, blob.version
-            )));
-        }
+        blob.ensure_schema(ONLINE_BLOB_KIND, ONLINE_BLOB_VERSION, "online snapshot")?;
         let state: OnlineState = blob.decode()?;
         if state.names != self.names {
             return Err(Error::Storage(

@@ -392,12 +392,7 @@ fn dispersion_sorted(sorted: &[f64], measure: Dispersion) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{Decision, Dispersion, MedianPruner, Scheduler, percentile_sorted};
     use crate::id::{StudyId, TrialId, TrialNumber};
@@ -595,11 +590,11 @@ mod tests {
 
     #[test]
     fn percentile_constructor_rejects_out_of_range() {
-        assert!(MedianPruner::percentile(0.0).is_err());
-        assert!(MedianPruner::percentile(100.0).is_err());
-        assert!(MedianPruner::percentile(f64::NAN).is_err());
-        assert!(MedianPruner::percentile(f64::INFINITY).is_err());
-        assert!(MedianPruner::percentile(25.0).is_ok());
+        MedianPruner::percentile(0.0).expect_err("zero percentile must be rejected");
+        MedianPruner::percentile(100.0).expect_err("100th percentile must be rejected");
+        MedianPruner::percentile(f64::NAN).expect_err("NaN percentile must be rejected");
+        MedianPruner::percentile(f64::INFINITY).expect_err("infinite percentile must be rejected");
+        MedianPruner::percentile(25.0).expect("valid percentile must be accepted");
         assert!(MedianPruner::new().state().unwrap().is_none());
     }
 
@@ -613,17 +608,17 @@ mod tests {
             MedianPruner::new().with_min_trials(0),
             MedianPruner::new().with_objective(1),
         ] {
-            assert!(pruner.on_report(&view, &meta(), 1, &[0.5]).is_err());
+            pruner
+                .on_report(&view, &meta(), 1, &[0.5])
+                .expect_err("invalid report must be rejected");
         }
 
         // Zero startup and warmup steps remain intentional, valid settings.
-        assert!(
-            MedianPruner::new()
-                .with_startup_trials(0)
-                .with_warmup_steps(0)
-                .on_report(&view, &meta(), 1, &[0.5])
-                .is_ok()
-        );
+        MedianPruner::new()
+            .with_startup_trials(0)
+            .with_warmup_steps(0)
+            .on_report(&view, &meta(), 1, &[0.5])
+            .expect("zero startup and warmup steps are valid");
     }
 
     /// End to end: median pruning flows through the loop, a pruned trial adopts

@@ -109,9 +109,11 @@ pub fn open_storage(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 ///
 /// # Errors
 ///
-/// [`Error::Unsupported`] for `:memory:` or a remote endpoint that rejects
-/// observer negotiation, a typed feature error when a backend is not compiled
-/// in, or the underlying backend's read/open error for an existing file.
+/// [`Error::Unsupported`] for `:memory:`, when the `remote` feature is disabled,
+/// or when a remote endpoint rejects observer negotiation. [`Error::Storage`]
+/// for an unrecognized spec or Optuna URL, when a file backend's feature is
+/// disabled, or for the underlying backend's read/open error for an existing
+/// file.
 pub fn open_storage_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     if spec == ":memory:" {
         return Err(read_only_unsupported(
@@ -226,8 +228,8 @@ fn open_remote_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     )?))
 }
 
-/// The `atune://` read arm, when `remote` is off: a typed error naming the
-/// missing feature.
+/// The `atune://` read arm, when `remote` is off: [`Error::Unsupported`] because
+/// read-only observation is unavailable in this build.
 #[cfg(not(feature = "remote"))]
 fn open_remote_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     Err(read_only_unsupported(
@@ -330,7 +332,6 @@ fn feature_unavailable(feature: &str, kind: &str, spec: &str) -> Error {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{open_storage, open_storage_read_only};
     use crate::study::StudyConfig;
@@ -339,39 +340,8 @@ mod tests {
     #[cfg(feature = "remote")]
     use atune_core::storage::{MemStorage, Storage};
 
-    // A unique temporary directory that removes itself on drop. The crate takes
-    // no `tempfile` dependency (mirrors the pattern in `tests/sqlite_storage.rs`).
     #[cfg(any(feature = "system", feature = "sqlite"))]
-    #[derive(Debug)]
-    struct TempDir {
-        path: std::path::PathBuf,
-    }
-
-    #[cfg(any(feature = "system", feature = "sqlite"))]
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "atune-open-storage-{tag}-{}-{unique}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> std::path::PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    #[cfg(any(feature = "system", feature = "sqlite"))]
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[cfg(all(feature = "system", unix))]
     struct FileModeGuard {
@@ -462,11 +432,17 @@ mod tests {
         let dir = TempDir::new("journal-read-only-missing");
         let path = dir.join("missing.atj");
         let spec = path.to_str().expect("utf-8 temp path");
+        let expected_error = std::fs::File::open(&path)
+            .expect_err("the observer target must start missing")
+            .to_string();
         let error = open_storage_read_only(spec)
             .err()
             .expect("a missing observer target must fail");
         assert!(!path.exists(), "read-only opening never creates a journal");
-        assert!(error.to_string().contains("No such file"), "{error}");
+        assert!(
+            error.to_string().contains(&expected_error),
+            "expected underlying open error {expected_error:?}, got {error}"
+        );
     }
 
     #[cfg(feature = "system")]
@@ -532,7 +508,7 @@ mod tests {
             )
             .expect("commit pending finalization");
         let before = std::fs::read(&path).expect("read journal before observer");
-        let before_entries = storage_directory_entries(&dir.path);
+        let before_entries = storage_directory_entries(dir.path());
 
         // Keep the writable facade handle alive: the observer must not need
         // the writer lock, recover the pending outbox, or publish a side file.
@@ -555,7 +531,7 @@ mod tests {
             std::fs::read(&path).expect("read journal after observer"),
             before
         );
-        assert_eq!(storage_directory_entries(&dir.path), before_entries);
+        assert_eq!(storage_directory_entries(dir.path()), before_entries);
     }
 
     #[cfg(all(feature = "system", unix))]
@@ -569,7 +545,7 @@ mod tests {
             .create_study(StudyConfig::new("observer"))
             .expect("create study");
         let before = std::fs::read(&path).expect("read journal before observer");
-        let before_entries = storage_directory_entries(&dir.path);
+        let before_entries = storage_directory_entries(dir.path());
         let _restore_mode = read_only_file_mode(&path, 0o444);
 
         let storage = open_storage_read_only(spec).expect("open read-only journal");
@@ -580,7 +556,7 @@ mod tests {
             std::fs::read(&path).expect("read journal after observer"),
             before
         );
-        assert_eq!(storage_directory_entries(&dir.path), before_entries);
+        assert_eq!(storage_directory_entries(dir.path()), before_entries);
     }
 
     #[test]
@@ -717,7 +693,7 @@ mod tests {
             .expect("commit pending finalization");
         let before_trial = writer.get_trial(trial).expect("read trial before observer");
         let before = std::fs::read(&path).expect("read database before observer");
-        let before_entries = storage_directory_entries(&dir.path);
+        let before_entries = storage_directory_entries(dir.path());
 
         // Keep the writable facade handle alive. SQLite may manage WAL/SHM
         // contents while both handles are open; only the main file and names
@@ -745,7 +721,7 @@ mod tests {
             std::fs::read(&path).expect("read database after observer"),
             before
         );
-        assert_eq!(storage_directory_entries(&dir.path), before_entries);
+        assert_eq!(storage_directory_entries(dir.path()), before_entries);
     }
 
     #[test]

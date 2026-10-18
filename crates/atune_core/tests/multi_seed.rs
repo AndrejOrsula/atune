@@ -3,9 +3,8 @@
 //! tune/test split re-ranking, the fan-free k=1 path, and the clean-not-panic
 //! edge cases (k=0, no test seeds, a NaN replicate).
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::float_cmp,
     reason = "an integration test may panic and compare exact constants"
 )]
@@ -19,6 +18,8 @@ use atune_core::study::{Budget, Direction, FinalReport, Study, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod support;
 
 /// One trial's row of the per-seed trace: `(number, params, seeds, per-seed
 /// values, aggregate)`.
@@ -662,14 +663,10 @@ fn a_seed_protocol_round_trips_through_mem_storage() {
 #[test]
 fn a_seed_protocol_round_trips_through_journal_storage() {
     use atune_core::storage::JournalStorage;
-    use std::sync::atomic::AtomicU64;
 
-    // A unique temp dir, so a leftover journal from an earlier run can never be
-    // replayed into this one (the crate takes no `tempfile` dep in this suite).
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("atune-proto-rt-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // A fresh directory, so a leftover journal from an earlier run can never be
+    // replayed into this one.
+    let dir = support::TempDir::new("proto-rt");
     let path = dir.join("rt.jsonl");
 
     let protocol = SeedProtocol::new()
@@ -694,8 +691,6 @@ fn a_seed_protocol_round_trips_through_journal_storage() {
         protocol,
         "the protocol survived the journal write→reopen cycle"
     );
-    drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `max_fidelity_units` budget counts a fan's *k* replicates.

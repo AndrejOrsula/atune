@@ -27,7 +27,7 @@ pub(crate) struct InRunPopulation {
 impl InRunPopulation {
     #[new]
     #[pyo3(signature = (search_space, members, *, direction="maximize", explore="pb2", quantile=0.25, ready_reports=2, resample_probability=0.25, candidates=256, start_fitness_input=true, max_observations=256, trust_region=0.2, initial=None, seed=0))]
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "the constructor exposes the Rust builder's independent settings"
     )]
@@ -190,7 +190,7 @@ pub(crate) struct Ipbt {
 impl Ipbt {
     #[new]
     #[pyo3(signature = (search_space, members, budget, initial_step, *, direction="maximize", oversample=2, quantile=0.25, patience=3, slow_window=15, shrink=0.2, perturb=0.1, random_params_on_restart=0.5, random_weights_on_restart=0.5, step_multiplier=2.0, history=100, candidates=3, seed=0))]
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "the constructor exposes the Rust builder's independent settings"
     )]

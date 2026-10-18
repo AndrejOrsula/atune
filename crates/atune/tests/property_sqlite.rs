@@ -1,11 +1,12 @@
-// Without the `sqlite` feature the backend does not exist and this whole file
-// compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
-#![cfg(feature = "sqlite")]
 #![allow(
+    missing_docs,
+    reason = "without the `sqlite` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
+#![cfg(feature = "sqlite")]
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
     clippy::too_many_lines,
     reason = "a failing assertion is the point of a test"
 )]

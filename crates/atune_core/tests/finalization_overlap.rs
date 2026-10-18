@@ -5,10 +5,9 @@
 //! handles, so the overlap can be characterized from evidence rather
 //! than from source inspection alone.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used,
     reason = "the test is a deterministic lifecycle probe"
 )]
 
@@ -309,13 +308,13 @@ impl Scheduler for PreAdmittedJoinScheduler {
         self.join.trigger.send(()).map_err(|error| {
             Error::Scheduler(format!("pre-admitted worker trigger failed: {error}"))
         })?;
-        match self
+        let received = self
             .join
             .result
             .lock()
             .expect("pre-admitted result lock")
-            .recv_timeout(GATE_TIMEOUT)
-        {
+            .recv_timeout(GATE_TIMEOUT);
+        match received {
             Ok(Ok(())) => Ok(Vec::new()),
             Ok(Err(error)) => Err(Error::Scheduler(format!(
                 "pre-admitted worker failed: {error}"
@@ -2070,7 +2069,7 @@ fn callback_triggered_reentry_gets_typed_backpressure() {
     let (storage, study) = new_study();
     let probe = Arc::new(Probe::new(false, false));
     let reentry = Arc::new(Reentry::new());
-    let owner_storage: Arc<dyn Storage> = storage.clone();
+    let owner_storage: Arc<dyn Storage> = Arc::<MemStorage>::clone(&storage);
 
     let owner = Arc::new(
         Study::builder()
@@ -2087,10 +2086,7 @@ fn callback_triggered_reentry_gets_typed_backpressure() {
             .load(study)
             .expect("load owner before outbox exists"),
     );
-    assert!(
-        reentry.owner.set(Arc::clone(&owner)).is_ok(),
-        "install reentrant owner"
-    );
+    reentry.owner.set(Arc::clone(&owner)).unwrap();
 
     let ctx = owner
         .ask()
@@ -2162,10 +2158,7 @@ fn callback_cross_thread_join_gets_typed_backpressure_without_deadlock() {
             .create(StudyConfig::new("cross-thread-join"))
             .expect("create callback-join study"),
     );
-    assert!(
-        join.owner.set(Arc::clone(&owner)).is_ok(),
-        "install callback owner handle"
-    );
+    join.owner.set(Arc::clone(&owner)).unwrap();
 
     let ctx = owner
         .ask()
@@ -2176,7 +2169,8 @@ fn callback_cross_thread_join_gets_typed_backpressure_without_deadlock() {
     // A timed-out probe must release the finalizer before the test joins its
     // child, so even a regressed waiting implementation cannot strand a test
     // thread. The assertion below remains red for that implementation.
-    if let Some(child) = join.child.lock().expect("child handle lock").take() {
+    let child = join.child.lock().expect("child handle lock").take();
+    if let Some(child) = child {
         let _ = child.join().expect("callback child cleanup");
     }
     if join.timed_out.load(Ordering::SeqCst) {
@@ -2393,7 +2387,8 @@ fn observer_cross_thread_reentry_gets_bounded_backpressure() {
     owner
         .tell(context, Outcome::from(1.0))
         .expect("observer finalizer context terminalizes");
-    if let Some(child) = child_slot.lock().expect("child slot lock").take() {
+    let child = child_slot.lock().expect("child slot lock").take();
+    if let Some(child) = child {
         child.join().expect("observer child thread");
     }
     assert!(

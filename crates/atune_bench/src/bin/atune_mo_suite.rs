@@ -109,19 +109,6 @@ struct Config {
     out: Option<String>,
 }
 
-/// The canonical decision-space dimension of a named problem: the papers'
-/// values, the ones [`MoProblem::suite`] uses.
-fn canonical_dim(name: &str) -> Option<usize> {
-    Some(match name {
-        "zdt1" | "zdt2" | "zdt3" => 30,
-        "zdt4" | "zdt6" => 10,
-        "dtlz1" => 7,
-        "dtlz2" | "dtlz3" | "dtlz4" | "dtlz5" | "dtlz6" => 12,
-        "dtlz7" => 22,
-        _ => return None,
-    })
-}
-
 /// Builds the problem `spec` names: `NAME` at its canonical dimension or
 /// `NAME:DIM`.
 fn problem(spec: &str) -> Result<MoProblem, String> {
@@ -133,24 +120,12 @@ fn problem(spec: &str) -> Result<MoProblem, String> {
         ),
         None => (
             spec,
-            canonical_dim(spec).ok_or_else(|| format!("unknown problem `{spec}`\n{USAGE}"))?,
+            MoProblem::canonical_dim(spec)
+                .ok_or_else(|| format!("unknown problem `{spec}`\n{USAGE}"))?,
         ),
     };
-    let built = match name {
-        "zdt1" => MoProblem::zdt1(dim),
-        "zdt2" => MoProblem::zdt2(dim),
-        "zdt3" => MoProblem::zdt3(dim),
-        "zdt4" => MoProblem::zdt4(dim),
-        "zdt6" => MoProblem::zdt6(dim),
-        "dtlz1" => MoProblem::dtlz1(dim),
-        "dtlz2" => MoProblem::dtlz2(dim),
-        "dtlz3" => MoProblem::dtlz3(dim),
-        "dtlz4" => MoProblem::dtlz4(dim),
-        "dtlz5" => MoProblem::dtlz5(dim),
-        "dtlz6" => MoProblem::dtlz6(dim),
-        "dtlz7" => MoProblem::dtlz7(dim),
-        _ => return Err(format!("unknown problem `{name}`\n{USAGE}")),
-    };
+    let built =
+        MoProblem::named(name, dim).ok_or_else(|| format!("unknown problem `{name}`\n{USAGE}"))?;
     built.map_err(|err| format!("problem `{spec}`: {err}"))
 }
 
@@ -819,11 +794,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{Method, comparisons, exact_p, median, paired, parse, wilcoxon};
     use atune_bench::nsga2_bench::MoSearcher;
@@ -1007,7 +978,7 @@ mod tests {
             "--jobs",
             "--bogus 1",
         ] {
-            assert!(parse(args(bad)).is_err(), "`{bad}` must be rejected");
+            parse(args(bad)).expect_err(&format!("`{bad}` must be rejected"));
         }
         assert!(parse(args("--help")).unwrap().is_none());
     }

@@ -30,8 +30,9 @@ The guarantees are narrower than a general API stability promise:
   conformance suite is what an out-of-tree backend is held to. See
   [Extending](../extending/sampler.md).
 - **The on-disk journal has a version field and a compatibility rule.** This
-  build writes format version 5; a reader refuses a journal whose header names a
-  *higher* version rather than guessing at it, and still opens a lower one. The
+  build writes format version 6; a reader refuses a journal whose header names a
+  *higher* version rather than guessing at it, and still opens a lower one
+  (a writable open migrates it once). The
   format is documented field by field on the
   [journal reference](../reference/journal-format.md) and pinned by a committed
   golden file.

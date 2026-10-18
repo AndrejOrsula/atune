@@ -463,7 +463,7 @@ impl Distribution {
     /// A *predicate*, deliberately kept off the suggest hot path: the
     /// monotonicity property test and `atune doctor` are its consumers.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::similar_names,
         reason = "the seed's fields deliberately mirror the live ones, field for field"
     )]
@@ -501,9 +501,13 @@ impl Distribution {
                         // Same grid pitch (compared as the stored bits, not
                         // as arithmetic — the pitch is frozen, never
                         // derived), and the anchor moved by a whole number
-                        // of steps (or not at all).
+                        // of steps (or not at all). The cell test alone
+                        // accepts a shift below `f64::EPSILON` of a coarse
+                        // step, so the live grid must also contain the
+                        // seed's anchor.
                         step.to_bits() == seed_step.to_bits()
                             && is_representable_cell(cells_between(*seed_low, *low, *step))
+                            && self.contains(&ParamValue::F64(*seed_low))
                     }
                     _ => true,
                 }
@@ -772,7 +776,7 @@ impl Distribution {
                     // The cast is exact for every `cell` a grid can hold at all
                     // (`MAX_GRID_POINTS` is far below 2^53); the clamp keeps the
                     // value inside the support regardless of rounding.
-                    #[allow(
+                    #[expect(
                         clippy::cast_precision_loss,
                         reason = "grid index to float; see comment"
                     )]
@@ -1104,7 +1108,7 @@ fn cell_index(u: f64, count: u32) -> u32 {
     u32::try_from(index.min(i128::from(count - 1))).unwrap_or(count - 1)
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "transforms are defined in f64; ranges beyond 2^53 lose resolution by design"
 )]
@@ -1130,7 +1134,7 @@ fn int_relative_log(value: i64, base: i64) -> f64 {
     (int_to_f64_i128(offset) / int_to_f64(base)).ln_1p()
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "unit coordinates are f64; exact i128 differences preserve endpoints and nearby integer offsets"
 )]
@@ -1138,7 +1142,7 @@ fn int_to_f64_i128(v: i128) -> f64 {
     v as f64
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "transforms are defined in f64; counts beyond 2^53 lose resolution by design"
 )]
@@ -1146,7 +1150,7 @@ fn int_to_f64_u(v: u64) -> f64 {
     v as f64
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "`as` on floats saturates and maps NaN to 0, which is exactly the wanted total behaviour"
@@ -1155,7 +1159,7 @@ fn f64_to_u64_saturating(v: f64) -> u64 {
     v as u64
 }
 
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "`as` on floats saturates and maps NaN to 0, which is exactly the wanted total behaviour"
 )]
@@ -1269,12 +1273,9 @@ impl From<Distribution> for DistributionRepr {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
+#[expect(
     clippy::float_cmp,
-    reason = "tests may panic, and grid values are compared exactly on purpose"
+    reason = "grid values are compared exactly on purpose"
 )]
 mod tests {
     use super::{Distribution, MAX_GRID_POINTS, Scale};
@@ -1341,14 +1342,14 @@ mod tests {
 
     #[test]
     fn constructors_accept_the_well_formed_cases() {
-        assert!(Distribution::float(0.0, 1.0).is_ok());
-        assert!(Distribution::float(1.0, 1.0).is_ok(), "degenerate is legal");
-        assert!(Distribution::float_log(1e-5, 1e-2).is_ok());
-        assert!(Distribution::float_step(0.0, 1.0, 0.25).is_ok());
-        assert!(Distribution::int(-5, 5).is_ok());
-        assert!(Distribution::int_log(1, 1024).is_ok());
-        assert!(Distribution::int_step(0, 10, 5).is_ok());
-        assert!(Distribution::cat_labels(["a"]).is_ok());
+        Distribution::float(0.0, 1.0).unwrap();
+        Distribution::float(1.0, 1.0).expect("degenerate is legal");
+        Distribution::float_log(1e-5, 1e-2).unwrap();
+        Distribution::float_step(0.0, 1.0, 0.25).unwrap();
+        Distribution::int(-5, 5).unwrap();
+        Distribution::int_log(1, 1024).unwrap();
+        Distribution::int_step(0, 10, 5).unwrap();
+        Distribution::cat_labels(["a"]).unwrap();
     }
 
     /// Methods must tolerate a hand-built invalid distribution, not panic.
@@ -1730,7 +1731,9 @@ mod tests {
         ];
 
         for (distribution, expected) in cases.into_iter().zip([9, two_to_53 + 9, -2]) {
-            assert!(distribution.validate().is_ok(), "{distribution:?}");
+            distribution.validate().unwrap_or_else(|error| {
+                panic!("{distribution:?}: {error:?}");
+            });
             let Distribution::Int { high, .. } = &distribution else {
                 panic!("expected an integer distribution, got {distribution:?}");
             };
@@ -1752,7 +1755,7 @@ mod tests {
     /// The [`MAX_GRID_POINTS`] ceiling is exact, and does not touch counting.
     #[test]
     fn grid_values_declines_beyond_the_ceiling_but_cardinality_does_not() {
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "MAX_GRID_POINTS is a power of two well below 2^53"
         )]
@@ -2166,6 +2169,13 @@ mod tests {
             step: Some(1.0),
         };
         assert!(!expanded.is_expansion_of(&seed));
+
+        // A shift far below one coarse step has a cell fraction under
+        // `f64::EPSILON`, yet the live grid no longer holds the seed's anchor.
+        let seed = Distribution::float_step(0.0, 1e20, 1e20).unwrap();
+        let shifted = Distribution::float_step(-1000.0, 1e20, 1e20).unwrap();
+        assert!(!shifted.contains(&ParamValue::F64(0.0)));
+        assert!(!shifted.is_expansion_of(&seed));
     }
 
     /// The anchor difference may overflow even though the number of cells is
@@ -2188,8 +2198,8 @@ mod tests {
             log: false,
             step: Some(step),
         };
-        assert!(seed.validate().is_ok());
-        assert!(aligned.validate().is_ok());
+        seed.validate().unwrap();
+        aligned.validate().unwrap();
         assert_eq!(seed_low - (-1.0e308), f64::INFINITY);
         assert!(aligned.is_expansion_of(&seed));
 
@@ -2199,7 +2209,7 @@ mod tests {
             log: false,
             step: Some(step),
         };
-        assert!(misaligned.validate().is_ok());
+        misaligned.validate().unwrap();
         assert!(!misaligned.is_expansion_of(&seed));
     }
 
@@ -2257,7 +2267,7 @@ mod tests {
             assert_eq!(back, d, "{json}");
         }
         let bad = r#"{"Float":{"low":10.0,"high":0.0,"log":false,"step":null}}"#;
-        assert!(serde_json::from_str::<Distribution>(bad).is_err());
+        serde_json::from_str::<Distribution>(bad).unwrap_err();
     }
 
     #[test]

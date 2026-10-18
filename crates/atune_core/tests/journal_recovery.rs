@@ -1,6 +1,8 @@
-// Without the `system` feature the journal backend does not exist and this
-// whole file compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "without the `system` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
 #![cfg(feature = "system")]
 //! Crash recovery.
 //!
@@ -33,15 +35,15 @@
 //! cover both the byte-level torn-record logic and the process-level crash it
 //! models.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
     reason = "a failing assertion is the point of a test"
 )]
 
 #[path = "support/journal.rs"]
 mod journal_support;
+mod support;
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::error::Error;
@@ -58,41 +60,13 @@ use atune_core::trial::TrialState;
 use atune_core::trial::TrialTemplate;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-// =========================================================================
-// a self-cleaning temp directory
-// =========================================================================
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-journal-recovery-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+use support::TempDir;
 
 fn options(clock: &Arc<ManualClock>) -> JournalOptions {
     JournalOptions::new()
@@ -263,10 +237,9 @@ fn truncating_at_every_offset_recovers_the_exact_prefix() {
 
         if k == 0 {
             // Header only (or header + a torn first record): no study yet.
-            assert!(
-                storage.study_config(StudyId::new(0)).is_err(),
-                "truncation to {t} bytes should leave no study"
-            );
+            storage
+                .study_config(StudyId::new(0))
+                .expect_err(&format!("truncation to {t} bytes should leave no study"));
             continue;
         }
 
@@ -319,10 +292,9 @@ fn an_empty_file_becomes_a_fresh_journal() {
     // A zero-byte file is exactly what a worker that died between `create(2)`
     // and its first `write(2)` leaves. Opening initialises it as a new journal.
     let storage = JournalStorage::open(&path).unwrap();
-    assert!(
-        storage.study_config(StudyId::new(0)).is_err(),
-        "no study yet"
-    );
+    storage
+        .study_config(StudyId::new(0))
+        .expect_err("no study yet");
     let study = storage.create_study(StudyConfig::new("fresh")).unwrap();
     assert_eq!(storage.create_trial(study, None).unwrap().number.get(), 0);
 }
@@ -340,10 +312,9 @@ fn a_header_only_file_opens_to_an_empty_journal() {
     );
 
     let resumed = JournalStorage::open(&path).unwrap();
-    assert!(
-        resumed.study_config(StudyId::new(0)).is_err(),
-        "no study yet"
-    );
+    resumed
+        .study_config(StudyId::new(0))
+        .expect_err("no study yet");
     let study = resumed.create_study(StudyConfig::new("later")).unwrap();
     assert_eq!(resumed.create_trial(study, None).unwrap().number.get(), 0);
 }
@@ -407,7 +378,7 @@ fn garbage_bytes_in_the_middle_are_a_clean_error_not_a_panic() {
         "mid-file garbage must be a clean error, got: {msg}"
     );
     // And it never touched the good file it was copied from.
-    assert!(JournalStorage::open(&reference).is_ok());
+    JournalStorage::open(&reference).unwrap();
 }
 
 #[test]
@@ -816,14 +787,22 @@ fn kill9_worker_child() {
         .unwrap()
         .parse()
         .unwrap();
+    write_until_killed(&path, &marker, grace);
+}
 
+/// Opens the journal and completes trials until the parent's SIGKILL lands.
+#[expect(
+    clippy::expect_used,
+    reason = "a re-executed test child aborts loudly on any journal failure"
+)]
+fn write_until_killed(path: &str, marker: &str, grace: u64) -> ! {
     let options = JournalOptions::new()
         .worker(WorkerId::new(1))
         .durability(Durability::Record)
         .lock_grace_millis(grace)
         .lock_timeout_millis(10_000)
         .snapshot_every(None);
-    let storage = JournalStorage::with_options(&path, options).expect("child opens the journal");
+    let storage = JournalStorage::with_options(path, options).expect("child opens the journal");
     let study = StudyId::new(0); // the parent created it before spawning us.
 
     let mut written = 0_u64;
@@ -850,7 +829,7 @@ fn kill9_worker_child() {
         if written == 1 {
             // Tell the parent we are alive and have produced at least one
             // recoverable trial.
-            std::fs::write(&marker, b"alive").expect("marker");
+            std::fs::write(marker, b"alive").expect("marker");
         }
         // A short pause keeps the file from ballooning and widens the window in
         // which the kill can land between records as well as during one.
@@ -1015,7 +994,7 @@ fn reopened_floats_are_bit_for_bit_identical() {
                 let rec = storage.create_trial(study, None).unwrap();
                 let dist = Distribution::float(-1e9, 1e9).unwrap();
                 storage
-                    .write_params(rec.id, &[("x".to_string(), dist, ParamValue::F64(v))])
+                    .write_params(rec.id, &[("x".to_owned(), dist, ParamValue::F64(v))])
                     .unwrap();
                 storage
                     .try_transition(rec.id, TrialState::Waiting, TrialState::Running)

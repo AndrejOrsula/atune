@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 
 use atune_facade::atune_core::telemetry::{OperationId, Outcome as TelemetryOutcome};
@@ -40,6 +40,10 @@ use serde_json::Value;
 
 use crate::convert::outcome_from_py;
 use crate::errors::AtuneError;
+
+mod active_run;
+
+pub(crate) use active_run::{ActiveRunGuard, ActiveRunSlot};
 
 /// The `tracing` target every best-effort-cleanup failure event is emitted on.
 ///
@@ -195,112 +199,6 @@ fn error_kind(error: &atune_facade::Error) -> &'static str {
     }
 }
 
-/// The per-wrapper slot for one active mutation run.
-///
-/// The slot owns only a run-local stop flag. It never retains the Python
-/// wrapper, objective, callback or core handle, so a callback scheduler cannot
-/// form a cycle back to its owner.
-#[derive(Debug, Default)]
-pub(crate) struct ActiveRunSlot {
-    active: Mutex<Option<Arc<ActiveRunState>>>,
-}
-
-/// State owned by one [`ActiveRunGuard`].
-#[derive(Debug)]
-struct ActiveRunState {
-    stop: Arc<AtomicBool>,
-}
-
-/// RAII ownership of one active mutation run.
-///
-/// Dropping the guard clears the slot on every return path, including Python
-/// exceptions, storage errors, timeout and panic unwinding.
-#[derive(Debug)]
-pub(crate) struct ActiveRunGuard {
-    slot: Arc<ActiveRunSlot>,
-    state: Arc<ActiveRunState>,
-}
-
-impl ActiveRunSlot {
-    /// Creates an empty run slot.
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Claims the slot, or refuses a nested/competing mutation.
-    pub(crate) fn acquire(self: &Arc<Self>) -> PyResult<ActiveRunGuard> {
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.is_some() {
-            return Err(active_run_error());
-        }
-        let state = Arc::new(ActiveRunState {
-            stop: Arc::new(AtomicBool::new(false)),
-        });
-        *active = Some(Arc::clone(&state));
-        Ok(ActiveRunGuard {
-            slot: Arc::clone(self),
-            state,
-        })
-    }
-
-    /// Refuses a mutation while another run owns the slot.
-    pub(crate) fn ensure_idle(&self) -> PyResult<()> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.is_some() {
-            Err(active_run_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Requests stop for the current run, if one exists.
-    pub(crate) fn stop(&self) {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = active.as_ref() {
-            state.stop.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-impl ActiveRunGuard {
-    /// Clones the run-local stop flag for the core clock.
-    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.state.stop)
-    }
-}
-
-impl Drop for ActiveRunGuard {
-    fn drop(&mut self) {
-        let mut active = self
-            .slot
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &self.state))
-        {
-            active.take();
-        }
-    }
-}
-
-/// Error returned when a Study mutation is already in progress.
-pub(crate) fn active_run_error() -> PyErr {
-    AtuneError::new_err(
-        "a Study mutation is already running: nested optimize(), ask(), tell(), or reevaluate() is not allowed",
-    )
-}
-
 /// A parked, owning ask/tell context.
 ///
 /// The `slot` field is declared before `finalizer`: when it still contains a
@@ -343,7 +241,7 @@ impl Drop for ParkedFrame<'_> {
                 .owner
                 .slot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner);
             let ParkedSlot::Entered { pending } = &mut *slot else {
                 // Only this frame can replace Entered, and it does so once.
                 return;
@@ -396,10 +294,7 @@ impl ParkedTrial {
             return Err(wrong_thread("Trial"));
         }
         let entered = {
-            let mut slot = self
-                .slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
             match std::mem::replace(&mut *slot, ParkedSlot::Closed) {
                 ParkedSlot::Present(ctx) => {
                     *slot = ParkedSlot::Entered { pending: None };
@@ -446,10 +341,7 @@ impl ParkedTrial {
 
     /// Whether this owner is the exact operation represented by `trial`.
     pub(crate) fn is_active(&self) -> bool {
-        let slot = self
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(
             &*slot,
             ParkedSlot::Present(_) | ParkedSlot::Entered { pending: None }
@@ -469,10 +361,7 @@ impl ParkedTrial {
 
     fn request_cleanup(&self, intent: CleanupIntent) {
         let ctx = {
-            let mut slot = self
-                .slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
             match std::mem::replace(&mut *slot, ParkedSlot::Closed) {
                 ParkedSlot::Present(ctx) => Some(ctx),
                 ParkedSlot::Entered { pending: None } => {
@@ -546,7 +435,10 @@ pub(crate) struct BorrowedCtx {
 
 // SAFETY: the pointer is never dereferenced unless `owner_thread` matches the
 // current thread. Cross-thread destruction only updates `active` atomically.
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "the SAFETY comment above states why this is sound"
+)]
 unsafe impl Send for BorrowedCtx {}
 
 // SAFETY: sharing the wrapper cannot create two mutable accesses. Only the
@@ -554,7 +446,10 @@ unsafe impl Send for BorrowedCtx {}
 // every other thread can only observe or clear the atomic liveness flag. That
 // alone bounds it to one thread but not to one *frame*, so `entered` bounds it
 // to one frame as well — see the field, and `with_ctx`.
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "the SAFETY comment above states why this is sound"
+)]
 unsafe impl Sync for BorrowedCtx {}
 
 impl BorrowedCtx {
@@ -572,7 +467,10 @@ impl BorrowedCtx {
         )
     }
 
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "dereferences the borrowed context; the `unsafe` block carries its SAFETY argument"
+    )]
     pub(crate) fn with_ctx<R>(
         &self,
         f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>,
@@ -713,8 +611,7 @@ pub(crate) fn trial_user_attrs(
 /// `Study` in its finalizer. The context is dropped before that `Arc` field.
 #[allow(
     unsafe_code,
-    clippy::useless_transmute,
-    clippy::missing_transmute_annotations
+    reason = "erases the context borrow's lifetime; the `unsafe` block carries its SAFETY argument"
 )]
 fn erase_ctx_lifetime(ctx: TrialCtx<'_>) -> TrialCtx<'static> {
     // SAFETY: `ParkedTrial::new` stores the returned context in a field that is
@@ -725,11 +622,6 @@ fn erase_ctx_lifetime(ctx: TrialCtx<'_>) -> TrialCtx<'static> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "small ownership helpers are tested directly, and a test may panic"
-)]
 mod tests {
     //! The `Drop`-cleanup event is a *string* contract with a log aggregator:
     //! its target, its field names and the vocabulary of its constant-string
@@ -756,7 +648,7 @@ mod tests {
     use atune_facade::{Distribution, ParamValue, Result, StudyConfig, UserAttrs};
     use pyo3::prelude::Python;
     use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     /// Fault selector: the backend behaves exactly like the real thing.
     const FAULT_NONE: u8 = 0;
@@ -838,7 +730,7 @@ mod tests {
             event.record(&mut captured);
             self.events
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .push(captured);
         }
 
@@ -1155,9 +1047,7 @@ mod tests {
             events: Arc::clone(&events),
         };
         tracing::subscriber::with_default(subscriber, body);
-        let mut events = events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = events.lock().unwrap_or_else(PoisonError::into_inner);
         core::mem::take(&mut events)
     }
 
@@ -1451,7 +1341,7 @@ mod tests {
                     owner.close();
                     Err(PyRuntimeError::new_err("expected context error"))
                 });
-                assert!(error.is_err(), "the closure error is preserved");
+                error.expect_err("the closure error is preserved");
             }
             "unwind" => {
                 let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1460,7 +1350,7 @@ mod tests {
                         panic!("expected context unwind");
                     });
                 }));
-                assert!(panic.is_err(), "the closure panic is preserved");
+                panic.expect_err("the closure panic is preserved");
             }
             "foreign-close" => {
                 owner
@@ -1499,7 +1389,7 @@ mod tests {
                         "expected recoverable context error",
                     ))
                 });
-                assert!(error.is_err(), "the context error is preserved");
+                error.expect_err("the context error is preserved");
                 owner
                     .with_ctx(|_| Ok(()))
                     .expect("a recoverable error without close restores the context");
@@ -1511,7 +1401,7 @@ mod tests {
                         panic!("expected recoverable context unwind");
                     });
                 }));
-                assert!(panic.is_err(), "the context panic is preserved");
+                panic.expect_err("the context panic is preserved");
                 owner
                     .with_ctx(|_| Ok(()))
                     .expect("an unwind without close restores the context");
@@ -1658,9 +1548,7 @@ mod tests {
         let fault = Arc::new(AtomicU8::new(FAULT_NONE));
         let states = Mutex::new(Vec::new());
         let events = captured(|| {
-            *states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            *states.lock().unwrap_or_else(PoisonError::into_inner) =
                 park_then_drop(&fault, FAULT_NONE);
         });
 
@@ -1669,9 +1557,7 @@ mod tests {
             "deterministic cleanup is not news: {events:?}"
         );
         assert_eq!(
-            *states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            *states.lock().unwrap_or_else(PoisonError::into_inner),
             vec![TrialState::Failed],
             "the abandoned trial is still terminalized"
         );
@@ -1684,16 +1570,12 @@ mod tests {
             let without = park_then_drop(&fault, armed);
             let with = Mutex::new(Vec::new());
             let events = captured(|| {
-                *with
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                *with.lock().unwrap_or_else(PoisonError::into_inner) =
                     park_then_drop(&fault, armed);
             });
             assert_eq!(
                 without,
-                *with
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                *with.lock().unwrap_or_else(PoisonError::into_inner),
                 "fault {armed} must reach the same durable states either way"
             );
             assert_eq!(

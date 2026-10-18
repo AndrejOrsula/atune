@@ -218,10 +218,7 @@ pub fn run() -> core::result::Result<(), Vec<Error>> {
         let Some(relative) = relative_to_root(root, path) else {
             continue;
         };
-        // A non-UTF-8 file is not documentation. Read failures on a file that was
-        // just listed are the same case (a race, a permission), and neither can
-        // carry a citation.
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_scanned_file(path, &relative, &mut failures) else {
             continue;
         };
         scanned += 1;
@@ -306,6 +303,12 @@ fn check_repository_form(relative: &str, line: usize, text: &str) -> Vec<Error> 
 
 /// Check 2: the page a site-absolute citation names exists.
 fn check_page_exists(root: &Path, relative: &str, line: usize, citation: &str) -> Option<Error> {
+    if has_unsafe_page_path(citation) {
+        return Some(unclassifiable(format!(
+            "{relative}:{line} cites `{SITE_PAGE_PREFIX}{citation}`, whose page path contains an \
+             absolute, parent, or root component. Guide citations must stay within `{DOCS_DIR}/`"
+        )));
+    }
     let page = page_source(citation);
     if root.join(&page).is_file() {
         return None;
@@ -317,6 +320,21 @@ fn check_page_exists(root: &Path, relative: &str, line: usize, citation: &str) -
          API map rather than prose. Either the page was renamed — cite the new one — or the \
          citation was guessed"
     )))
+}
+
+/// Whether a citation can escape the guide tree when mapped back to a source page.
+fn has_unsafe_page_path(citation: &str) -> bool {
+    let path = citation.split('#').next().unwrap_or(citation);
+    let path = Path::new(path);
+    path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
 }
 
 /// Check 3: no generated page under `docs/` publishes a site-absolute URL.
@@ -514,8 +532,23 @@ fn collect_files(
         // `metadata` follows the link; `file_type` would not. A broken link resolves
         // to nothing and is silently dropped, which is the one case that costs
         // nothing: it carries no text and names no file.
-        let Ok(kind) = std::fs::metadata(&path) else {
-            continue;
+        let kind = match std::fs::metadata(&path) {
+            Ok(kind) => kind,
+            // A dangling symlink has no target to scan. `DirEntry::file_type` does not
+            // follow the link, so a regular file deleted mid-walk is not mistaken for
+            // one. Every other metadata error means the walk is incomplete and is
+            // reported with its repo-relative path.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && entry.file_type().is_ok_and(|kind| kind.is_symlink()) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                let relative = relative_to_root(repo_root(), &path)
+                    .unwrap_or_else(|| path.display().to_string());
+                return Err(Error::io(relative, error));
+            }
         };
         if kind.is_dir() {
             collect_files(&path, into, visited)?;
@@ -542,18 +575,24 @@ fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
+/// Reads one discovered file, skipping only content that is not UTF-8.
+fn read_scanned_file(path: &Path, relative: &str, failures: &mut Vec<Error>) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => None,
+        Err(error) => {
+            failures.push(Error::io(relative, error));
+            None
+        }
+    }
+}
+
 /// Wraps a message as this command's fail-closed error.
 fn unclassifiable(detail: String) -> Error {
     Error::unclassifiable(CHECKER, detail)
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{
         NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT, check_page_exists,
@@ -741,15 +780,11 @@ mod tests {
         assert_eq!(VERSION_EXEMPT.len(), 1);
         let (path, _) = VERSION_EXEMPT[0];
         let text = std::fs::read_to_string(repo_root().join(path)).unwrap();
-        let offending: Vec<_> = text
+        let has_offending = text
             .lines()
             .flat_map(site_citations)
-            .filter(|(segment, _)| *segment != markdown::SITE_VERSION)
-            .collect();
-        assert!(
-            !offending.is_empty(),
-            "{path} no longer needs its exemption"
-        );
+            .any(|(segment, _)| segment != markdown::SITE_VERSION);
+        assert!(has_offending, "{path} no longer needs its exemption");
     }
 
     #[test]
@@ -808,6 +843,47 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_path_citation_is_rejected() {
+        let error = check_page_exists(
+            repo_root(),
+            "crates/atune/src/lib.rs",
+            12,
+            "../repository-only/",
+        )
+        .expect("parent components must not resolve outside docs");
+        let message = error.to_string();
+        assert!(message.contains("crates/atune/src/lib.rs:12"), "{message}");
+        assert!(message.contains("parent"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_scanned_file_is_a_failure_when_permissions_are_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TempDir::new("guide-links-unreadable");
+        let root = dir.path();
+        let path = root.join("unreadable.md");
+        std::fs::write(&path, "content\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut files = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        super::collect_files(root, &mut files, &mut visited).unwrap();
+        assert_eq!(files.as_slice(), std::slice::from_ref(&path));
+
+        let mut failures = Vec::new();
+        let result = super::read_scanned_file(&files[0], "docs/unreadable.md", &mut failures);
+        if result.is_some() {
+            // Root and some ACL configurations can still read mode-000 files.
+            return;
+        }
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let message = failures[0].to_string();
+        assert!(message.contains("docs/unreadable.md"), "{message}");
+    }
+
+    #[test]
     fn a_citation_is_found_in_every_spelling_the_tree_uses() {
         // The three the sweep met: an inline link, an autolink, and a bare URL in a
         // runtime message string. Check 2 has to see all of them — a page rename
@@ -833,20 +909,19 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::path::PathBuf;
 
-        let root =
-            std::env::temp_dir().join(format!("atune-guide-links-symlinks-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = crate::test_support::TempDir::new("guide-links-symlinks");
+        let root = dir.path();
         std::fs::create_dir_all(root.join("real")).unwrap();
         std::fs::write(root.join("real/page.md"), "text\n").unwrap();
         symlink(root.join("real/page.md"), root.join("linked.md")).unwrap();
         symlink(root.join("real"), root.join("linked-dir")).unwrap();
         symlink(root.join("absent.md"), root.join("broken.md")).unwrap();
         // The cycle: a directory that contains a link back to its own parent.
-        symlink(&root, root.join("real/loop")).unwrap();
+        symlink(root, root.join("real/loop")).unwrap();
 
         let mut files = Vec::new();
         let mut visited = BTreeSet::new();
-        super::collect_files(&root, &mut files, &mut visited).unwrap();
+        super::collect_files(root, &mut files, &mut visited).unwrap();
         files.sort();
 
         assert!(files.contains(&root.join("linked.md")), "{files:?}");
@@ -865,8 +940,6 @@ mod tests {
             pages[0].canonicalize().unwrap(),
             root.join("real/page.md").canonicalize().unwrap()
         );
-
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

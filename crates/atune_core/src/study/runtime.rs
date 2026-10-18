@@ -46,7 +46,10 @@ use std::time::{Duration, Instant};
 ///
 /// This is deliberately execution-level rather than report-driven: an
 /// objective that emits no intermediate metrics is still live work. Every
-/// lifecycle-capable backend accepts this conservative cadence.
+/// system build attempts renewal every second (10 ms in tests). Scheduling
+/// delays and backend I/O can stretch that interval, so this is not a timing
+/// guarantee. A fail-over grace should exceed the renewal interval with margin
+/// for both; a shorter grace can expire a live trial.
 #[cfg(feature = "system")]
 #[cfg(not(test))]
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(1);
@@ -220,12 +223,10 @@ impl LeaseGuard {
         {
             let storage = Arc::clone(storage);
             Self::start_with_gauge_and_renewer(token, clock, operation, gauge, move |request| {
-                storage
-                    .trial_lifecycle()
-                    .ok_or_else(|| {
-                        Error::Unsupported("trial lifecycle capability disappeared".into())
-                    })
-                    .and_then(|lifecycle| lifecycle.renew(request))
+                let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
+                    Error::Unsupported("trial lifecycle capability disappeared".into())
+                })?;
+                lifecycle.renew(request)
             })
         }
 
@@ -314,7 +315,13 @@ impl LeaseGuard {
     }
 
     /// Fails promptly once background renewal has lost ownership.
-    #[cfg_attr(not(feature = "system"), allow(clippy::unnecessary_wraps))]
+    #[cfg_attr(
+        not(feature = "system"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "infallible without `system`, whose renewal is what can fail"
+        )
+    )]
     pub(crate) fn check(&self) -> Result<()> {
         #[cfg(feature = "system")]
         if self.lost.load(Ordering::SeqCst) {
@@ -693,7 +700,6 @@ pub(crate) fn sole_value(dist: &Distribution) -> Result<ParamValue> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic, reason = "tests may panic")]
 mod tests {
     use super::sole_value;
     use crate::space::{Distribution, ParamValue};
@@ -1016,7 +1022,7 @@ mod tests {
                     LeaseGuard::start_with_gauge(&storage, clock, token, OperationId::NONE, gauge);
             });
         }));
-        assert!(result.is_err(), "startup subscriber panic must propagate");
+        result.expect_err("startup subscriber panic must propagate");
         assert_eq!(gauge.current(), 0, "startup panic must not leak the gauge");
     }
 
@@ -1038,7 +1044,7 @@ mod tests {
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while guard.check().is_ok() {
             assert!(
                 Instant::now() < deadline,
@@ -1047,7 +1053,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(guard.check(), Err(Error::LeaseLost)));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while gauge.current() != 0 {
             assert!(
                 Instant::now() < deadline,

@@ -7,11 +7,6 @@
 //! excluded), the `encode`/`decode` round-trips, and that a derived space can
 //! actually drive an optimization — plus the failure modes (a hostile
 //! assignment decodes to a clean `Err`, never a panic).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "a failing assertion is the point of a test"
-)]
 
 use atune::prelude::*;
 use atune::space::{Assignment, Distribution, ParamValue};
@@ -370,7 +365,7 @@ fn a_study_optimizes_a_derived_space_with_tpe() {
 /// the typed struct — is only `f32`-precise, because the schema stores `f64`
 /// and `decode` must narrow it.
 #[test]
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "the f64 -> f32 narrowing is exactly the behaviour under test"
 )]
@@ -481,9 +476,7 @@ fn the_derive_declares_open_parameters_and_the_study_enforces_them() {
 
     // The refusal bites: a caller-owned range on the derive-opened field.
     let mut ctx = study.ask().unwrap().unwrap();
-    assert!(
-        ctx.suggest_f64("lr", 1e-5..=1e-2, Scale::Log).is_err(),
-        "a closed suggest on a derive-opened parameter must be refused"
-    );
+    ctx.suggest_f64("lr", 1e-5..=1e-2, Scale::Log)
+        .expect_err("a closed suggest on a derive-opened parameter must be refused");
     study.tell_failed(ctx, "refused as designed").unwrap();
 }

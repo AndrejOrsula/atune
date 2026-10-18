@@ -11,11 +11,11 @@
 //!   trials as JSON, and assert they match what atune exported. Explicitly ignored
 //!   outside the pinned environment; missing/wrong Optuna fails when invoked.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::float_cmp,
-    clippy::panic
+    clippy::panic,
+    reason = "fixture builders and the shared interop helper outside `#[test]` unwrap and assert directly"
 )]
 
 mod interop_support;
@@ -435,10 +435,10 @@ fn optuna_5_0_constrained_journal_and_rdb_resume_without_warnings() {
     use atune::storage::MemStorage;
 
     let clock = Arc::new(ManualClock::new(1_609_459_200_123));
-    let storage = Arc::new(MemStorage::with_clock(clock.clone()));
+    let storage = Arc::new(MemStorage::with_clock(Arc::<ManualClock>::clone(&clock)));
     let study = Study::builder()
         .storage(storage)
-        .clock(clock.clone())
+        .clock(Arc::<ManualClock>::clone(&clock))
         .create(
             StudyConfig::new("constrained")
                 .with_directions([Direction::Minimize, Direction::Maximize])

@@ -31,10 +31,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{AskArgs, SamplerKind, TellArgs};
 use crate::common::{
-    self, CliError, CliResult, ENV_SAMPLER, ScriptSession, build_sampler,
-    canonical_storage_identity, direction, locate_study, open_journal, parse_sampler_kind,
-    read_session, resolve_study_path, study_name,
+    self, CliError, CliResult, ENV_SAMPLER, build_sampler, direction, locate_study, open_journal,
+    resolve_study_path, study_name,
 };
+use session::{
+    ScriptSession, canonical_storage_identity, clear_session, parse_sampler_kind, read_session,
+    write_session,
+};
+
+mod session;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSource {
@@ -76,7 +81,7 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
     }
     let study = if let Some(id) = existing_id {
         Study::builder()
-            .storage(storage.clone())
+            .storage(Arc::<JournalStorage>::clone(&storage))
             .sampler(Arc::clone(&sampler))
             .load(id)?
     } else {
@@ -103,7 +108,7 @@ pub(crate) fn ask(args: &AskArgs) -> CliResult<()> {
             }
         };
         Study::builder()
-            .storage(storage.clone())
+            .storage(Arc::<JournalStorage>::clone(&storage))
             .sampler(Arc::clone(&sampler))
             .load(id)?
     };
@@ -166,7 +171,7 @@ fn resolve_ask_target(
             // A prior tell may have committed and crashed before pointer cleanup.
             // Study recovery above has finished its outbox, so this stale local
             // convenience pointer can now be retired before starting new work.
-            common::clear_session(path);
+            clear_session(path);
             Ok(None)
         }
         state => Err(CliError::usage(format!(
@@ -248,7 +253,7 @@ fn create_and_sample(
         epoch: token.epoch(),
         sampler: sampler_kind,
     };
-    if let Err(error) = common::write_session(path, &session) {
+    if let Err(error) = write_session(path, &session) {
         retire_failed_handoff(study, &mut ctx, &error)?;
         return Err(error);
     }
@@ -311,7 +316,7 @@ pub(crate) fn tell(args: &TellArgs) -> CliResult<()> {
     let sampler = build_sampler(session.sampler, None)?;
     reject_stateful_script_sampler(&sampler)?;
     let study = Study::builder()
-        .storage(storage.clone())
+        .storage(Arc::<JournalStorage>::clone(&storage))
         .sampler(sampler)
         .load(session.study)?;
     study.recover_finalizations()?;
@@ -350,7 +355,7 @@ pub(crate) fn tell(args: &TellArgs) -> CliResult<()> {
     study.finalize_owned(session.token(), outcome)?;
 
     if pending.source == SessionSource::Pointer {
-        common::clear_session(&path);
+        clear_session(&path);
     }
     let rendered: Vec<String> = args.values.iter().map(ToString::to_string).collect();
     eprintln!(
@@ -445,11 +450,10 @@ fn resolve_session_identity(path: &Path) -> CliResult<Option<PendingSession>> {
         ENV_TRIAL_EPOCH,
         ENV_SAMPLER,
     ];
-    let values = names.map(read_env);
-    let mut parsed = Vec::with_capacity(names.len());
-    for value in values {
-        parsed.push(value?);
-    }
+    let parsed = names
+        .into_iter()
+        .map(read_env)
+        .collect::<CliResult<Vec<_>>>()?;
     if parsed.iter().all(Option::is_none) {
         return Ok(read_session(path)?.map(|identity| PendingSession {
             identity,
@@ -497,10 +501,6 @@ fn parse_env_u64(name: &str, value: &str) -> CliResult<u64> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "tests may panic on invalid built-in configuration"
-)]
 mod tests {
     use super::*;
 

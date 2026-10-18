@@ -78,7 +78,7 @@ const SHARPEN_SCALE: f64 = 0.08;
 /// It never exceeds Optuna's floor, so the kernels may only be sharper; they
 /// are sharpest relative to Optuna in few dimensions, where a handful of
 /// points already sits densely.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "observation and dimension counts are far below 2^53"
 )]
@@ -91,7 +91,7 @@ pub(crate) fn sharpened_sigmas(mus: &[f64], lo: f64, hi: f64, dims: usize) -> Ve
 
 /// Optuna's magic-clip floor for `n` observations on an interval of `width`;
 /// the prior counts as one more kernel.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "observation counts are far below 2^53"
 )]
@@ -432,13 +432,6 @@ impl CategoricalParzen {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
 mod tests {
     use super::{Bandwidth, CategoricalParzen, NumericParzen, optuna_sigmas, sharpened_sigmas};
     use rand_chacha::ChaCha8Rng;

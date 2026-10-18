@@ -115,7 +115,7 @@ impl Grid {
                 ..
             } => {
                 // `low >= 1` for any valid log integer, so `low − 1/2 > 0`.
-                #[allow(
+                #[expect(
                     clippy::cast_precision_loss,
                     reason = "an approximate log span past 2^53 only blurs cell edges, as `to_unit` does"
                 )]
@@ -136,7 +136,7 @@ impl Grid {
                 if count <= 1 {
                     return Some(single(dist));
                 }
-                #[allow(
+                #[expect(
                     clippy::cast_precision_loss,
                     reason = "a grid of more than 2^53 points is spaced finer than any unit coordinate resolves"
                 )]
@@ -162,7 +162,7 @@ impl Grid {
         match (self.shape, value) {
             (GridShape::Linear { half }, _) => Some((point, point - half, point + half)),
             (GridShape::Log { span }, ParamValue::I64(v)) => {
-                #[allow(
+                #[expect(
                     clippy::cast_precision_loss,
                     reason = "cell edges of integers past 2^53 are approximate, as the unit map is"
                 )]
@@ -378,7 +378,7 @@ fn cell_of(u: f64, count: u32) -> u32 {
         count - 1
     } else {
         // `0 < raw < count − 1 <= u32::MAX`, an exact integer.
-        #[allow(
+        #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "bounded to (0, count − 1) above"
@@ -431,7 +431,7 @@ impl JointParzen {
         }
         let log_weights = weights.iter().map(|w| w.ln()).collect();
 
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "observation counts are far below 2^53"
         )]
@@ -608,13 +608,7 @@ fn adaptive_sigmas(mus: &[f64], prior_mu: f64, sigma_min: f64, sigma_max: f64) -
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{DimSpec, Draw, JointParzen};
     use crate::sampler::tpe::math::ln_norm_pdf;

@@ -7,7 +7,7 @@ use atune_facade::space::{Distribution, ParamValue};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 
-use crate::convert::{categorical_value, datetime_from_millis, distribution_dict, state_label};
+use crate::convert::{categorical_value, datetime_from_millis, distribution_dict};
 use crate::dto::user_attrs_dict;
 use crate::enums::state_member;
 
@@ -296,10 +296,9 @@ impl FrozenTrial {
     /// those raises rather than silently comparing two different scales.
     #[getter]
     fn datetime_start<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        match self.start_millis() {
-            Some(millis) => Ok(Some(datetime_from_millis(py, millis)?)),
-            None => Ok(None),
-        }
+        self.start_millis()
+            .map(|millis| datetime_from_millis(py, millis))
+            .transpose()
     }
 
     /// When the trial finished, as a timezone-aware UTC `datetime.datetime`.
@@ -310,10 +309,10 @@ impl FrozenTrial {
     /// not complete.
     #[getter]
     fn datetime_complete<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        match self.inner.finished_at_millis {
-            Some(millis) => Ok(Some(datetime_from_millis(py, millis)?)),
-            None => Ok(None),
-        }
+        self.inner
+            .finished_at_millis
+            .map(|millis| datetime_from_millis(py, millis))
+            .transpose()
     }
 
     /// How long the trial took, as a `datetime.timedelta`, or `None` unless it
@@ -375,7 +374,7 @@ impl FrozenTrial {
         format!(
             "<atune.FrozenTrial number={} state={}>",
             self.number(),
-            state_label(self.inner.state)
+            self.inner.state.as_str()
         )
     }
 

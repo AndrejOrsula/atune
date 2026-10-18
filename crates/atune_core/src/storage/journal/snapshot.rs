@@ -107,9 +107,8 @@ pub(super) fn load_with_limits(
         }
         return Ok(None);
     }
-    let snapshot: Snapshot = match serde_json::from_slice(&bytes) {
-        Ok(snapshot) => snapshot,
-        Err(_) => return Ok(None),
+    let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
+        return Ok(None);
     };
     if snapshot.ops > u64::try_from(limits.records).unwrap_or(u64::MAX) {
         return Err(admission::limit_error(

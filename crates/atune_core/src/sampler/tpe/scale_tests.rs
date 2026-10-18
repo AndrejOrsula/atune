@@ -1,5 +1,4 @@
 //! Differential coverage of the compact marginal path against the general model.
-#![allow(clippy::unwrap_used, reason = "tests may panic")]
 
 use super::*;
 use crate::id::{StudyId, TrialId, TrialNumber};

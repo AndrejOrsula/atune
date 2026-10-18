@@ -39,6 +39,11 @@ struct FailoverProbe {
 /// This deliberately adds one grace interval after a sweeper first discovers
 /// an abandoned lease; a clock-skewed healthy owner cannot be stolen merely
 /// because its heartbeat timestamp is far behind another node's clock.
+/// A zero grace permits fail-over on the next sweep after that first
+/// observation; it deliberately accepts the risk that a live worker's renewal
+/// is delayed. The system runtime attempts renewal every second, but this is
+/// not a timing guarantee: choose a grace longer than that cadence with margin
+/// for scheduling and backend I/O. A shorter grace can expire live work.
 /// The worker is used in the explanatory error, and `requeue` controls whether
 /// the failed configuration is created again as a waiting trial.
 ///
@@ -199,7 +204,7 @@ impl FailoverPolicy {
 ///
 /// [`Error::NotFound`] if the study does not exist; [`Error::Storage`] on a
 /// backend fault.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "preflight, durable recovery, and conditional commit stay together to make the zero-partial-write ordering auditable"
 )]
@@ -306,16 +311,17 @@ pub fn fail_over_stale(
             "failed over by {}: lease unchanged for {grace} ms (last reported heartbeat {last} ms)",
             policy.worker()
         );
-        let replacement_spec = policy.requeue().then(|| {
-            ReplacementSpec::new(
-                TrialTemplate::fixed(trial.params.clone()),
-                trial.retries.saturating_add(1),
-                Some(trial.id),
-            )
-        });
+        let requeue = policy.requeue();
         let mut intent = FinalizationIntent::new();
-        if let Some(spec) = replacement_spec.clone() {
-            intent = intent.with_effect(OutboxEffectIntent::replacement(0, spec));
+        if requeue {
+            intent = intent.with_effect(OutboxEffectIntent::replacement(
+                0,
+                ReplacementSpec::new(
+                    TrialTemplate::fixed(trial.params.clone()),
+                    trial.retries.saturating_add(1),
+                    Some(trial.id),
+                ),
+            ));
         }
         // Both outcomes are recorded. Losing the adjudication is the *normal*
         // case under concurrency — the trial was alive after all, or another
@@ -347,13 +353,14 @@ pub fn fail_over_stale(
             ))
         })?;
         let key = OutboxKey::new(trial.id, previous_owner, observation.epoch());
-        let replacement = match replacement_spec {
-            Some(_) => match lifecycle.create_replacement(OutboxEffectKey::new(key, 0))? {
+        let replacement = if requeue {
+            match lifecycle.create_replacement(OutboxEffectKey::new(key, 0))? {
                 ReplacementOutcome::Created(reservation)
                 | ReplacementOutcome::AlreadyCreated(reservation) => Some(reservation.trial_id()),
                 ReplacementOutcome::Exhausted => None,
-            },
-            None => None,
+            }
+        } else {
+            None
         };
         tracing::warn!(
             target: "atune_core::storage",
@@ -383,7 +390,7 @@ pub fn fail_over_stale(
 /// preflight. Done records and already-completed effects are retained in the
 /// keyset; the lifecycle operation is idempotent and this preserves the legacy
 /// recovery behavior for a response lost after effect completion.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "page traversal validation stays together to make preflight ordering auditable"
 )]
@@ -608,14 +615,8 @@ fn latest_terminal_sequences(deltas: &[TrialDelta]) -> BTreeMap<TrialId, u64> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
-    use super::{FailoverPolicy, fail_over_stale, latest_snapshots};
+    use super::{FailedOver, FailoverPolicy, fail_over_stale, latest_snapshots};
     use crate::id::WorkerId;
     use crate::space::{Assignment, ParamValue};
     use crate::storage::{
@@ -681,11 +682,11 @@ mod tests {
         let backend: &dyn Storage = &storage;
         assert_eq!(
             fail_over_stale(backend, study, 1_000, &policy).unwrap(),
-            [] as [crate::storage::failover::FailedOver; 0]
+            [] as [FailedOver; 0]
         );
         assert_eq!(
             fail_over_stale(backend, study, 1_999, &policy).unwrap(),
-            [] as [crate::storage::failover::FailedOver; 0]
+            [] as [FailedOver; 0]
         );
 
         let failed = fail_over_stale(backend, study, 2_000, &policy).unwrap();
@@ -846,7 +847,7 @@ mod tests {
 
         assert_eq!(
             fail_over_stale(&storage, study, 1_000, &policy).unwrap(),
-            [] as [crate::storage::failover::FailedOver; 0]
+            [] as [FailedOver; 0]
         );
         lifecycle
             .renew(RenewRequest::new(healthy_token, 1))
@@ -883,7 +884,7 @@ mod tests {
         let policy = FailoverPolicy::new(1_000, WorkerId::new(3)).with_requeue(true);
         assert_eq!(
             fail_over_stale(&storage, study, 0, &policy).unwrap(),
-            [] as [crate::storage::failover::FailedOver; 0]
+            [] as [FailedOver; 0]
         );
         let failed = fail_over_stale(&storage, study, 1_000, &policy).unwrap();
         assert_eq!(failed.len(), 1);
@@ -916,7 +917,7 @@ mod tests {
         );
         assert_eq!(
             fail_over_stale(&storage, study, 2_000, &policy).unwrap(),
-            [] as [crate::storage::failover::FailedOver; 0]
+            [] as [FailedOver; 0]
         );
     }
 }

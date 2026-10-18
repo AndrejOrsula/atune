@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "grid indices are at most a few hundred"
     )]
@@ -487,10 +487,6 @@ mod tests {
     /// Each built-in's formula-language expression is its closed form, so the
     /// parser is checked against four independent implementations.
     #[test]
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "grid indices are at most a few dozen"
-    )]
     fn every_expression_is_its_closed_form() {
         use crate::formula::Formula;
         for problem in Problem::SHOWN {

@@ -28,7 +28,7 @@
 //! # The algorithm, precisely
 //!
 //! Everything operates in the transform-layer **unit hypercube** `[0, 1]^d`
-//! (`d = `[`SpaceSchema::len`](crate::space::SpaceSchema::len)), so a single DE
+//! (<code>d = [SpaceSchema::len](crate::space::SpaceSchema::len)</code>), so a single DE
 //! implementation covers every distribution kind — the mapping to the declared
 //! support is [`Distribution::from_unit`](crate::space::Distribution::from_unit),
 //! applied once when the config is assigned. The operators live in the [`de`]
@@ -169,6 +169,7 @@
 pub mod de;
 
 use crate::error::{Error, Result};
+use crate::sampler::genetic::evaluated_the_bred_config;
 use crate::sampler::{Random, Sampler, SamplerState};
 use crate::scheduler::{DEFAULT_REDUCTION_FACTOR, RungLadder};
 use crate::seed::{rng_from_seed, seed_for_name};
@@ -180,7 +181,7 @@ use de::{BoundaryFix, crossover_bin, mutation_rand1, random_unit_vector, sample_
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The default DE scale factor `F` in the rand/1 mutation `x_r1 + F·(x_r2 −
 /// x_r3)` (the DEHB reference default).
@@ -410,7 +411,7 @@ impl Dehb {
     /// [`after_trial`](Sampler::after_trial)) returns `None`.
     #[must_use]
     pub fn target_fidelity(&self, trial_number: u64) -> Option<u64> {
-        let state = self.state.lock().ok()?;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let job = state.trial_jobs.get(&trial_number)?;
         self.schedule.fidelities.get(job.fidelity).copied()
     }
@@ -635,16 +636,12 @@ impl Sampler for Dehb {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] if the blob is not a DEHB blob of the expected
-    /// version, was saved for a different fidelity ladder, cannot be decoded, or
-    /// the lock is poisoned.
+    /// [`Error::Incompatible`] if the blob is not a DEHB blob of the expected
+    /// version. [`Error::Storage`] if the payload cannot be decoded.
+    /// [`Error::Sampler`] if the blob was saved for a different fidelity
+    /// ladder or the lock is poisoned.
     fn restore_state(&self, blob: &SamplerState) -> Result<()> {
-        if !blob.is(STATE_KIND, STATE_VERSION) {
-            return Err(Error::Sampler(format!(
-                "dehb cannot restore a {}/v{} state blob (expected {STATE_KIND}/v{STATE_VERSION})",
-                blob.kind, blob.version
-            )));
-        }
+        blob.ensure_schema(STATE_KIND, STATE_VERSION, "sampler state")?;
         let restored: DehbState = blob.decode()?;
         let live = self.schedule.ladder_id();
         if restored.ladder != live {
@@ -696,38 +693,7 @@ fn should_replace(current: Option<f64>, loss: f64) -> bool {
     if !loss.is_finite() {
         return false;
     }
-    match current {
-        None => true,
-        Some(existing) => loss <= existing,
-    }
-}
-
-/// Whether the point a finished trial actually evaluated is the one its job bred.
-///
-/// The job's vector is one unit coordinate per schema entry, in schema order, and
-/// [`sample_relative`](Sampler::sample_relative) turned each into the value the
-/// study loop wrote to storage. Mapping the vector *forward* again and comparing
-/// the resulting [`ParamValue`]s is therefore an **exact** equality test (it
-/// re-runs the same pure function on the same input), where comparing unit
-/// coordinates would need a tolerance — `to_unit ∘ from_unit` is not the identity
-/// for a stepped, integral or categorical support.
-///
-/// `false` — drop the job, select nothing — when the shape disagrees, a declared
-/// parameter is missing from the record, its distribution cannot map the
-/// coordinate, or any value differs. All four mean the trial evaluated something
-/// other than the bred configuration.
-fn evaluated_the_bred_config(space: &SpaceSchema, params: &Assignment, vector: &[f64]) -> bool {
-    if space.len() != vector.len() {
-        return false;
-    }
-    space.iter().enumerate().all(|(k, spec)| {
-        let (Some(recorded), Some(coord)) = (params.get(spec.name()), vector.get(k)) else {
-            return false;
-        };
-        spec.distribution()
-            .from_unit(*coord)
-            .is_ok_and(|bred| bred == *recorded)
-    })
+    current.is_none_or(|existing| loss <= existing)
 }
 
 // =========================================================================
@@ -743,7 +709,7 @@ struct Schedule {
     /// The geometric fidelity ladder, ascending, ending at `max`.
     fidelities: Vec<u64>,
     /// The DE subpopulation size per fidelity (capped at
-    /// [`pop_cap`]`(n_fid)`, so the total stays inside
+    /// <code>[pop_cap]\(n_fid)</code>, so the total stays inside
     /// [`MAX_TOTAL_POP_SIZE`]).
     pop_sizes: Vec<usize>,
 }
@@ -811,7 +777,7 @@ impl Schedule {
 ///
 /// Returns the fidelity indices this bracket touches (ascending) and the number
 /// of configurations at each, all counts clamped to
-/// `[1, `[`pop_cap`]`(n_fid)]` with saturating arithmetic so a wide ladder can
+/// <code>\[1, [pop_cap]\(n_fid)]</code> with saturating arithmetic so a wide ladder can
 /// never overflow or demand an unbounded allocation.
 fn bracket_schedule(n_fid: usize, eta: u32, it: u64) -> (Vec<usize>, Vec<usize>) {
     if n_fid == 0 {
@@ -1088,7 +1054,7 @@ impl DehbState {
             .evaluated_sorted(lower)
             .into_iter()
             .take(num_configs.max(1))
-            .map(|(_, vector)| vector.clone())
+            .map(|(_, vector)| vector.to_vec())
             .collect();
         pool.retain(|vector| vector.as_slice() != target);
         while pool.len() < MIN_DONORS {
@@ -1098,15 +1064,15 @@ impl DehbState {
     }
 
     /// The evaluated individuals of fidelity `i`, best (smallest loss) first.
-    fn evaluated_sorted(&self, i: usize) -> Vec<(f64, &Vec<f64>)> {
+    fn evaluated_sorted(&self, i: usize) -> Vec<(f64, &[f64])> {
         let Some(sub) = self.subpops.get(i) else {
             return Vec::new();
         };
-        let mut evaluated: Vec<(f64, &Vec<f64>)> = sub
+        let mut evaluated: Vec<(f64, &[f64])> = sub
             .fitness
             .iter()
             .zip(&sub.vectors)
-            .filter_map(|(fit, vector)| fit.map(|loss| (loss, vector)))
+            .filter_map(|(fit, vector)| fit.map(|loss| (loss, vector.as_slice())))
             .collect();
         evaluated.sort_by(|a, b| a.0.total_cmp(&b.0));
         evaluated
@@ -1124,14 +1090,11 @@ impl DehbState {
     fn take_promotion(&mut self, lower: usize, i: usize, num_configs: usize) -> Option<Vec<f64>> {
         if self.promotion_queue.get(i).is_some_and(Vec::is_empty) {
             // Clone out of the immutable borrow before touching the queue.
-            let candidates: Vec<Vec<f64>> = self
-                .evaluated_sorted(lower)
-                .into_iter()
-                .map(|(_, vector)| vector.clone())
-                .collect();
             let fresh: Vec<Vec<f64>> = match self.subpops.get(i) {
-                Some(higher) => candidates
+                Some(higher) => self
+                    .evaluated_sorted(lower)
                     .into_iter()
+                    .map(|(_, vector)| vector.to_vec())
                     .filter(|vector| !higher.vectors.iter().any(|held| held == vector))
                     .take(num_configs.max(1))
                     .collect(),

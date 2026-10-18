@@ -83,7 +83,6 @@ use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::study::StudyView;
 use crate::trial::TrialMeta;
 use rand::RngExt;
-use std::collections::BTreeMap;
 
 /// Bits of resolution in a Sobol coordinate (`u32` direction numbers).
 const BITS: usize = 32;
@@ -412,7 +411,7 @@ impl super::Sampler for Qmc {
     fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
         match study.space() {
             Some(declared) => Ok(declared.clone()),
-            None => intersection_space(study),
+            None => study.intersection_space(),
         }
     }
 
@@ -655,7 +654,7 @@ const fn first_primes() -> [u64; HALTON_DIMENSIONS] {
 /// `0..base` — `SciPy`'s scrambled `van_der_corput` (Owen 2017, Algorithm 1),
 /// which permutes all `K` digit positions, including the leading zeros of a
 /// small index.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "numerator and denominator are integers below 2^53, so both casts are exact"
 )]
@@ -695,7 +694,7 @@ fn halton_coordinate(index: u64, dim: usize, scramble: Option<u64>) -> Option<f6
 /// The unscrambled radical inverse using `SciPy`'s low-to-high floating-point
 /// accumulation order. Kept on the explicit schema-order path so its values
 /// match `SciPy`'s `qmc.Halton` reference while the default stays bit-identical.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "bases and digits are below 2^53, so the integer-to-float casts are exact"
 )]
@@ -735,50 +734,14 @@ fn digit_permutations(dim: usize, base: u64, digits: usize, seed: u64) -> Vec<Ve
         .collect()
 }
 
-/// The intersection of the visible trials' parameter sets — the inferred
-/// relative space for a define-by-run study, matching the other samplers.
-fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
-    let mut visible = study.visible();
-    let Some(first) = visible.next() else {
-        return Ok(SpaceSchema::empty());
-    };
-
-    let mut common: BTreeMap<&str, &Distribution> = first
-        .distributions
-        .iter()
-        .map(|(name, dist)| (name.as_str(), dist))
-        .collect();
-
-    for trial in visible {
-        if common.is_empty() {
-            break;
-        }
-        common.retain(|name, dist| {
-            trial
-                .distributions
-                .get(*name)
-                .is_some_and(|other| dist.is_compatible_with(other))
-        });
-    }
-
-    let mut schema = SpaceSchema::empty();
-    for (name, dist) in common {
-        schema.declare(name, dist.clone())?;
-    }
-    Ok(schema)
-}
-
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
+#[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "tests may panic, compare exact constants, and bin coordinates into grid cells"
+    reason = "tests bin coordinates into grid cells"
 )]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{
         HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, halton_coordinate,
@@ -789,7 +752,7 @@ mod tests {
     use crate::sampler::{Random, Sampler};
     use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
     use crate::study::StudyView;
-    use crate::trial::TrialMeta;
+    use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 
     const STUDY: StudyId = StudyId::new(1);
 
@@ -1002,6 +965,52 @@ mod tests {
                 .infer_relative_space(&view(Some(space.clone())))
                 .unwrap(),
             space
+        );
+    }
+
+    /// A define-by-run study infers the visible, compatible intersection with
+    /// the earliest trial's bounds — the same space [`Random`] infers.
+    #[test]
+    fn an_inferred_space_is_the_visible_compatible_intersection() {
+        let mut study = view(None);
+        let record = |number: u64, state: TrialState, params: &[(&str, Distribution)]| {
+            let mut trial =
+                FrozenTrial::new(TrialId::new(number + 1), TrialNumber::new(number), STUDY, 0);
+            trial.state = state;
+            for (name, dist) in params {
+                trial.distributions.insert((*name).to_owned(), dist.clone());
+            }
+            trial
+        };
+        let early = Distribution::float(-1.0, 1.0).unwrap();
+        study.upsert(record(
+            3,
+            TrialState::Complete,
+            &[
+                ("x", Distribution::float(0.0, 9.0).unwrap()),
+                ("kind", Distribution::boolean()),
+            ],
+        ));
+        study.upsert(record(
+            1,
+            TrialState::Pruned,
+            &[
+                ("x", early.clone()),
+                ("kind", Distribution::int(0, 3).unwrap()),
+            ],
+        ));
+        study.upsert(record(0, TrialState::Failed, &[("y", early.clone())]));
+        study.upsert(record(2, TrialState::Running, &[]));
+
+        let inferred = Qmc::new().infer_relative_space(&study).unwrap();
+        assert_eq!(inferred.distribution("x"), Some(&early));
+        assert_eq!(inferred.len(), 1);
+        assert_eq!(inferred, Random.infer_relative_space(&study).unwrap());
+        assert!(
+            Qmc::new()
+                .infer_relative_space(&view(None))
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -1229,7 +1238,7 @@ mod tests {
     /// intentionally expose lexical ordering (`p10` sorts before `p2`); the
     /// values are hardcoded from `SciPy` to pin declaration-order assignment.
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "the complete independent SciPy matrix is the regression fixture"
     )]
@@ -1536,7 +1545,7 @@ mod tests {
     /// A scrambled coordinate equals the plain one only if every one of its
     /// `K` permuted digits happens to be fixed (probability `≤ 2^-52` in base
     /// 2), so "differs at every point" holds for these fixed seeds.
-    #[allow(
+    #[expect(
         clippy::cast_possible_wrap,
         reason = "Halton digit-position exponents are at most 52"
     )]

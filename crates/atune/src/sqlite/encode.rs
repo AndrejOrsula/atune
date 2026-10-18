@@ -28,7 +28,6 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::ParamValue;
 use atune_core::storage::Scope;
-use atune_core::study::Direction;
 use atune_core::trial::TrialState;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -93,30 +92,6 @@ pub(super) fn join_f64(what: &str, value: Option<f64>, tag: Option<&str>) -> Res
         (value, tag) => Err(Error::Storage(format!(
             "sqlite: {what} holds neither a value nor a known tag (value {value:?}, tag {tag:?})"
         ))),
-    }
-}
-
-/// The stable text a [`Direction`] is stored as.
-///
-/// Spelled out rather than derived from `Debug`: this string lands in a column
-/// a person queries, so a change to an unrelated derive must not be able to
-/// rewrite it.
-pub(super) const fn direction_text(direction: Direction) -> &'static str {
-    match direction {
-        Direction::Minimize => "minimize",
-        Direction::Maximize => "maximize",
-    }
-}
-
-/// The stable text a [`TrialState`] is stored as.
-pub(super) const fn state_text(state: TrialState) -> &'static str {
-    match state {
-        TrialState::Waiting => "waiting",
-        TrialState::Running => "running",
-        TrialState::Paused => "paused",
-        TrialState::Complete => "complete",
-        TrialState::Pruned => "pruned",
-        TrialState::Failed => "failed",
     }
 }
 
@@ -257,11 +232,6 @@ pub(super) fn overflow(what: &str) -> Error {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "focused SQLite encoding tests use direct assertions"
-)]
 mod tests {
     use super::{CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, from_json};
     use atune_core::error::Error;

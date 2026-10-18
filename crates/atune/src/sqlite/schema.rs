@@ -44,7 +44,7 @@ pub const SCHEMA_VERSION: u32 = 7;
 ///   move to the companion `*_tag` column;
 /// - `trial.parent` deliberately carries **no** foreign key: a fork reference
 ///   is recorded verbatim and never resolved (`Storage::create_trial`).
-const V1: &str = r"
+const V1: &str = "
 CREATE TABLE atune_meta (
     key   TEXT NOT NULL PRIMARY KEY,
     value TEXT NOT NULL
@@ -167,7 +167,7 @@ LEFT JOIN trial_value v ON v.trial = t.id AND v.idx = 0;
 /// Raw CRUD trials therefore remain raw, while the owner, epoch and heartbeat
 /// sequence never reuse the public `trial` columns.  `owner IS NULL` means the
 /// lifecycle trial is currently unowned (waiting, paused, or terminal).
-const V2: &str = r"
+const V2: &str = "
 CREATE TABLE trial_lifecycle (
     trial         INTEGER NOT NULL PRIMARY KEY REFERENCES trial(id),
     owner         INTEGER,
@@ -181,7 +181,7 @@ CREATE TABLE trial_lifecycle (
 /// The constraint arity is a study invariant, not a property of one trial.
 /// Keeping it in its own table makes the addition explicit and leaves the v1
 /// study columns with their original meanings.
-const V3: &str = r"
+const V3: &str = "
 CREATE TABLE study_lifecycle (
     study            INTEGER NOT NULL PRIMARY KEY REFERENCES study(id),
     constraint_arity INTEGER NOT NULL
@@ -195,7 +195,7 @@ CREATE TABLE study_lifecycle (
 /// together. Replacement creation has a second table because the effect key
 /// must remain an idempotency key even after the caller crashes between trial
 /// creation and receiving the result.
-const V4: &str = r"
+const V4: &str = "
 CREATE TABLE outbox (
     trial             INTEGER NOT NULL REFERENCES trial(id),
     epoch             INTEGER NOT NULL,
@@ -224,7 +224,7 @@ CREATE INDEX outbox_by_phase ON outbox (phase, trial, epoch);
 /// backfilled from `trial.worker`: that column is mutable current-trial state,
 /// not proof of the worker that owns an older terminal epoch. V6 either copies
 /// an explicit worker or rejects the legacy row.
-const V5: &str = r"
+const V5: &str = "
 ALTER TABLE outbox ADD COLUMN worker INTEGER;
 ";
 
@@ -239,7 +239,7 @@ ALTER TABLE outbox ADD COLUMN worker INTEGER;
 /// Before these statements run, [`normalize_v5_completed_effects`] rewrites
 /// legacy nested effect keys with an omitted worker to that explicit row owner
 /// and rejects every conflicting or malformed nested identity.
-const V6: &str = r"
+const V6: &str = "
 DROP INDEX IF EXISTS outbox_by_phase;
 
 ALTER TABLE outbox_replacement RENAME TO outbox_replacement_legacy;
@@ -322,7 +322,7 @@ CREATE INDEX outbox_by_phase ON outbox (phase, trial, worker, epoch);
 /// means old data, no attrs, or corruption. The DDL is emitted conditionally by
 /// [`migrate_user_attrs`] because a legacy version stamp can coexist with one
 /// or both columns after an interrupted or previously attempted upgrade.
-const V7: &str = r"
+const V7: &str = "
 -- user_attrs columns are added conditionally by migrate_user_attrs.
 ";
 

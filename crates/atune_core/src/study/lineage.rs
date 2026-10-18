@@ -403,7 +403,6 @@ pub(crate) fn build_recipe(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{
         ForkOrigin, RECIPE_SCHEMA, Restart, build_recipe, fork_lineage, fork_lineage_with,

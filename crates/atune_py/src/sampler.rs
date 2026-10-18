@@ -85,7 +85,7 @@ impl Sampler {
 #[pymethods]
 impl Sampler {
     /// A short, stable repr naming the handle.
-    #[allow(clippy::unused_self, reason = "pyo3 requires `&self` on a `__repr__`")]
+    #[expect(clippy::unused_self, reason = "pyo3 requires `&self` on a `__repr__`")]
     fn __repr__(&self) -> &'static str {
         "<atune.samplers.Sampler>"
     }
@@ -522,7 +522,7 @@ pub(crate) fn nsga3(
     name = "CmaEs",
     signature = (*, sigma0=None, popsize=None, use_separable_cma=false, with_margin=false, active=false, optuna_init=true, source_trials=None)
 )]
-#[allow(
+#[expect(
     clippy::fn_params_excessive_bools,
     reason = "these independent booleans mirror the established Python sampler keyword API"
 )]

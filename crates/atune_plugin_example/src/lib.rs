@@ -48,11 +48,11 @@
 //! the framework hands a sampler the trial *number* and a seed derived from it.
 //!
 //! One property comes out of the trait's own contract rather than from this
-//! implementation being careful: **per-name derivation**, so a value survives an
-//! edit to the search space. The seed for a parameter is
-//! [`seed_for_name`]`(trial seed, name)`, never the next number out of one
-//! per-trial stream, which is what makes `x` keep its value when `y` is added
-//! beside it.
+//! implementation being careful: **per-name derivation**, so a value survives
+//! an edit to the search space. The seed for a parameter is
+//! <code>[seed_for_name]\(trial seed, name)</code>, never the next number out
+//! of one per-trial stream, which is what makes `x` keep its value when `y` is
+//! added beside it.
 //!
 //! # What writing it found out, and what it costs
 //!
@@ -173,7 +173,7 @@ const ONE_BELOW: f64 = 1.0 - f64::EPSILON / 2.0;
 ///
 /// 53 bits is what an `f64` holds exactly, so the division cannot round.
 fn fraction(seed: u64) -> f64 {
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "`seed >> 11` is 53 bits, which an f64 holds exactly — that is the point of the \
                   shift"
@@ -235,12 +235,6 @@ impl Sampler for Antithetic {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::Antithetic;
     use atune_core::error::{Error, Result};

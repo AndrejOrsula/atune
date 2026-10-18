@@ -140,7 +140,8 @@ impl SpaceSchema {
     /// The declaration for `name`, if it exists.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&ParamSpec> {
-        self.index.get(name).and_then(|at| self.specs.get(*at))
+        let at = self.index.get(name)?;
+        self.specs.get(*at)
     }
 
     /// The support declared for `name`, if it exists.
@@ -239,7 +240,6 @@ impl<'a> IntoIterator for &'a SpaceSchema {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{ParamSpec, SpaceSchema};
     use crate::error::Error;
@@ -350,6 +350,6 @@ mod tests {
         assert_eq!(back.names().collect::<Vec<_>>(), ["lr", "batch", "amp"]);
 
         let dup = r#"[{"name":"x","distribution":"Bool"},{"name":"x","distribution":"Bool"}]"#;
-        assert!(serde_json::from_str::<SpaceSchema>(dup).is_err());
+        serde_json::from_str::<SpaceSchema>(dup).unwrap_err();
     }
 }

@@ -19,6 +19,12 @@ fn as_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
+/// Wraps an I/O failure opening or inspecting the journal at `path`, before a
+/// [`Log`] exists to name it.
+fn path_io_error(path: &Path, err: &std::io::Error) -> Error {
+    Error::Storage(format!("journal {}: {err}", path.display()))
+}
+
 /// When the log asks the filesystem to make publication metadata durable.
 ///
 /// Both settings sync each immutable extent and the bounded head before its
@@ -76,7 +82,10 @@ impl Log {
     /// [`Error::Storage`] if the file cannot be opened or created, if its
     /// first line is not a journal header. [`Error::Incompatible`] if its
     /// header declares a format version this build does not understand.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "a test seam; only tests call it")
+    )]
     pub(super) fn open(
         path: &Path,
         worker: WorkerId,
@@ -109,11 +118,11 @@ impl Log {
             .append(true)
             .create(true)
             .open(path)
-            .map_err(|err| Error::Storage(format!("journal {}: {err}", path.display())))?;
+            .map_err(|err| path_io_error(path, &err))?;
 
         let len = file
             .metadata()
-            .map_err(|err| Error::Storage(format!("journal {}: {err}", path.display())))?
+            .map_err(|err| path_io_error(path, &err))?
             .len();
         let mut log = Self {
             path: path.to_path_buf(),
@@ -174,7 +183,7 @@ impl Log {
         let file = OpenOptions::new()
             .read(true)
             .open(path)
-            .map_err(|err| Error::Storage(format!("journal {}: {err}", path.display())))?;
+            .map_err(|err| path_io_error(path, &err))?;
 
         let mut log = Self {
             path: path.to_path_buf(),

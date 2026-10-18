@@ -21,12 +21,11 @@
 //!    measured and printed — never a single lucky seed.
 //! 3. **Determinism**: the same seeds decide identically.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::float_cmp,
     clippy::print_stdout,
     clippy::cast_precision_loss,
-    reason = "an integration oracle may panic, compare exact reproduced values, cast tiny step counts and print margins"
+    reason = "an integration oracle may unwrap, casts tiny step counts, and prints margins"
 )]
 
 use atune_bench::freeze_thaw_bench::{FreezeThawReport, run};

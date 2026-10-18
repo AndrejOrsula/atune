@@ -182,15 +182,11 @@ pub fn sample_distinct(rng: &mut ChaCha8Rng, n: usize, k: usize) -> Vec<usize> {
 /// fallback for the initial population and for filling an under-sized donor pool.
 #[must_use]
 pub fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
-    (0..dim).map(|_| rng.random::<f64>()).collect()
+    crate::sampler::genetic::random_unit_vector(rng, dim)
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[expect(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{BoundaryFix, crossover_bin, mutation_rand1, random_unit_vector, sample_distinct};
     use rand::{RngExt, SeedableRng};

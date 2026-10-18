@@ -28,11 +28,7 @@
 //! Optuna 5.0.0.dev's conditional PED-ANOVA ([`conditional_optuna_golden`]).
 // Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
+#![expect(
     clippy::unreadable_literal,
     clippy::too_many_lines,
     clippy::map_unwrap_or,
@@ -41,8 +37,9 @@
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "tests may panic, compare exact constants, embed verbatim Optuna golden data, and cast small test quantities"
+    reason = "tests embed verbatim Optuna golden data and cast small test quantities"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{
     PedAnova, evaluate, evaluate_conditional, normalized, param_importances, top_quantile,
@@ -1063,7 +1060,7 @@ impl SplitMix64 {
     }
 
     /// A float in `[0, 1)` with 53 bits of resolution.
-    #[allow(clippy::cast_precision_loss, reason = "53-bit mantissa fill is exact")]
+    #[expect(clippy::cast_precision_loss, reason = "53-bit mantissa fill is exact")]
     fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
@@ -1089,7 +1086,7 @@ fn a_float_range_wider_than_f64_max_still_resolves_importance() {
     let narrow = Distribution::float(0.0, 1.0).unwrap();
     let dists: BTreeMap<String, Distribution> = [
         ("wide".to_owned(), wide.clone()),
-        ("narrow".to_owned(), narrow.clone()),
+        ("narrow".to_owned(), narrow),
     ]
     .into_iter()
     .collect();
@@ -1600,7 +1597,7 @@ fn conditional_is_deterministic() {
     );
 }
 
-/// Conditional importances on [`conditional_study`]`(80, 0xC0DE_D00D)` match
+/// Conditional importances on <code>[conditional_study](80, 0xC0DE_D00D)</code> match
 /// the values Optuna 5.0.0.dev's `PedAnovaImportanceEvaluator().evaluate`
 /// (conditional PED-ANOVA) produced on the same trials, to within `1e-17`
 /// observed. `lr` scores `0.0` because no `mlp` trial reaches the top set.

@@ -1,9 +1,11 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
+    reason = "integration test helpers may unwrap and panic"
+)]
+#![allow(
     clippy::float_cmp,
-    reason = "an integration test may panic and compare exact values"
+    reason = "an integration test compares exact values"
 )]
 //! The open-space declaration surface, end to end: the per-parameter policy
 //! slots, the write-once rule across surfaces, the closed-suggest refusal,
@@ -15,7 +17,8 @@
 //! drive the active half itself.
 
 #[cfg(feature = "system")]
-use std::path::PathBuf;
+mod support;
+
 use std::sync::Arc;
 
 use atune_core::error::Error;
@@ -26,42 +29,11 @@ use atune_core::space::{Distribution, Open, ParamSpec, SpacePolicy, SpaceSchema}
 use atune_core::storage::{JournalStorage, OutboxPhase};
 use atune_core::storage::{MemStorage, Storage};
 use atune_core::study::{Budget, Study, StudyConfig};
+#[cfg(feature = "system")]
+use support::TempDir;
 
 fn lr_policy() -> Open {
     Open::log(1e-5..=1e-2).up()
-}
-
-/// The crate's own self-cleaning temp-dir idiom (`journal_recovery.rs`) —
-/// `atune_core` deliberately has no dev-dependency on `tempfile`.
-#[cfg(feature = "system")]
-struct TempDir {
-    path: PathBuf,
-}
-
-#[cfg(feature = "system")]
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-open-policy-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-#[cfg(feature = "system")]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
 }
 
 /// A declared-space study whose `lr` is open: the builder writes the slot at

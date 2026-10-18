@@ -15,11 +15,10 @@
 //!   reads the study back — missing/wrong Optuna fails when the pinned gate
 //!   runs.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::float_cmp,
-    clippy::panic
+    reason = "fixture builders and the shared interop helper outside `#[test]` unwrap directly"
 )]
 
 mod interop_support;

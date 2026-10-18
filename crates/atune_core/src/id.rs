@@ -96,7 +96,6 @@ define_id! {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{StudyId, TrialId, TrialNumber, WorkerId};
 

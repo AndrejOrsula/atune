@@ -103,6 +103,7 @@ pub use inrun::{Exploit, Explore, InRunPopulation, InRunPopulationBuilder, Linea
 pub use ipbt::{Action, Best, Ipbt, IpbtBuilder, Round};
 pub use kernel::{MAX_EPSILON, TvKernel, temporal_factor};
 
+use crate::gp::linalg::count_as_f64;
 use atune_core::error::{Error, Result};
 use atune_core::id::TrialId;
 use atune_core::scheduler::{
@@ -137,7 +138,9 @@ pub const DEFAULT_REFINEMENT_ROUNDS: usize = 6;
 pub const MAX_CANDIDATES: usize = 4096;
 
 /// The smallest number of `(t, θ) → y` improvement observations before PB2 trusts
-/// the GP. Below it the exploit falls back to a random perturbation (the warmup
+/// the GP.
+///
+/// Below it the exploit falls back to a random perturbation (the warmup
 /// regime, exactly as [`GpEi`](crate::gp::GpEi) draws from `Qmc` under its warmup
 /// floor).
 pub const MIN_OBSERVATIONS: usize = 3;
@@ -184,11 +187,6 @@ fn step_as_f64(step: u64) -> f64 {
     step as f64
 }
 
-/// A count as an `f64` without a lossy cast (bounded by the population).
-fn count_as_f64(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
-}
-
 /// A value oriented so **higher is better** for either direction — the frame the
 /// improvement `y` and the acquisition are computed in.
 fn oriented(value: f64, direction: Direction) -> f64 {
@@ -200,10 +198,8 @@ fn oriented(value: f64, direction: Direction) -> f64 {
 
 /// The last `(step, value)` a trial reported for objective `obj`, if any.
 fn last_report(trial: &FrozenTrial, obj: usize) -> Option<(u64, f64)> {
-    trial
-        .intermediates
-        .last()
-        .and_then(|(step, values)| values.get(obj).map(|v| (*step, *v)))
+    let (step, values) = trial.intermediates.last()?;
+    values.get(obj).map(|v| (*step, *v))
 }
 
 /// A trial's objective value at an exact resource level `step` — the facade
@@ -425,7 +421,7 @@ impl Pb2 {
     }
 
     /// Sets the number of seeded acquisition candidates, clamped to
-    /// `1..=`[`MAX_CANDIDATES`].
+    /// <code>1..=[MAX_CANDIDATES]</code>.
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
         self.candidates = if candidates < 1 {
@@ -694,7 +690,7 @@ impl Pb2 {
     /// Finite fractions preserve the existing clamping behavior; non-finite
     /// values are retained by the infallible builders and rejected before any
     /// population or GP work. Candidate count retains the established
-    /// `1..=`[`MAX_CANDIDATES`] bound; refinement rounds are an intentional
+    /// <code>1..=[MAX_CANDIDATES]</code> bound; refinement rounds are an intentional
     /// caller-selected work count and are not capped here.
     fn validate(&self) -> Result<()> {
         if self.interval == 0 {
@@ -1135,11 +1131,7 @@ impl Pb2 {
                 (lo.min(v), hi.max(v))
             });
         let scale = |v: f64| unit_in(v, lo, hi);
-        let query_start = if self.start_fitness {
-            Some(donor_start.map_or(0.5, scale))
-        } else {
-            None
-        };
+        let query_start = self.start_fitness.then(|| donor_start.map_or(0.5, scale));
 
         let times: Vec<f64> = observations.iter().map(|o| time(o.time)).collect();
         let inputs: Vec<Vec<f64>> = observations

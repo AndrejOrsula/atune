@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "system")]
 use std::sync::mpsc::{self, SyncSender};
+use std::thread;
 #[cfg(feature = "system")]
 use std::thread::JoinHandle;
 #[cfg(feature = "system")]
@@ -71,7 +72,7 @@ pub(super) fn acquire_finalization_for_recovery(
             if elapsed >= RECOVERY_FINALIZATION_GRACE {
                 return acquire_for_observation(lifecycle, study, observed);
             }
-            std::thread::sleep(
+            thread::sleep(
                 RECOVERY_FINALIZATION_POLL.min(RECOVERY_FINALIZATION_GRACE.saturating_sub(elapsed)),
             );
             let current = lifecycle.observe_finalization(study)?;
@@ -114,7 +115,7 @@ struct State {
     finalization: bool,
     /// Thread that entered finalization, used to reject callback reentry while
     /// allowing unrelated same-handle workers to wait for the seam safely.
-    finalization_thread: Option<std::thread::ThreadId>,
+    finalization_thread: Option<thread::ThreadId>,
     /// Generation of the currently active finalization guard. The generation
     /// prevents an older guard's `Drop` from clearing a newer guard which
     /// acquired local admission in the meantime.
@@ -122,7 +123,7 @@ struct State {
     /// Threads currently executing user callback code. A worker spawned by
     /// one of those callbacks cannot safely wait for the callback to release
     /// finalization when the callback joins the worker.
-    callback_threads: Vec<std::thread::ThreadId>,
+    callback_threads: Vec<thread::ThreadId>,
     /// A terminal call arrived while the active drainer was running.
     rescan_requested: bool,
     /// A callback mutated a seam whose durable baseline was absent and then
@@ -202,7 +203,7 @@ impl FinalizationRuntime {
             match self.enter_seam() {
                 Ok(call) => return Ok(call),
                 Err(error @ Error::Backpressure(_)) => {
-                    let current = std::thread::current().id();
+                    let current = thread::current().id();
                     let (active, owned_by_current, callback_active) = {
                         let state = self.lock()?;
                         (
@@ -221,7 +222,7 @@ impl FinalizationRuntime {
                     if owned_by_current || callback_active {
                         return Err(error);
                     }
-                    std::thread::yield_now();
+                    thread::yield_now();
                 }
                 Err(error) => return Err(error),
             }
@@ -252,7 +253,7 @@ impl FinalizationRuntime {
             .checked_add(1)
             .ok_or_else(|| Error::Storage("study finalization generation overflowed".into()))?;
         state.finalization = true;
-        state.finalization_thread = Some(std::thread::current().id());
+        state.finalization_thread = Some(thread::current().id());
         state.rescan_requested = false;
         state.finalization_generation = generation;
         Ok(Finalization {
@@ -300,14 +301,14 @@ impl FinalizationRuntime {
     /// Whether the current thread is executing a finalization callback.
     #[cfg(feature = "system")]
     pub(crate) fn callback_active_on_current_thread(&self) -> Result<bool> {
-        let current = std::thread::current().id();
+        let current = thread::current().id();
         Ok(self.lock()?.callback_threads.contains(&current))
     }
 
     /// Whether the current thread owns the active finalization pipeline.
     #[cfg(feature = "system")]
     pub(crate) fn finalization_active_on_current_thread(&self) -> Result<bool> {
-        Ok(self.lock()?.finalization_thread == Some(std::thread::current().id()))
+        Ok(self.lock()?.finalization_thread == Some(thread::current().id()))
     }
 
     /// Poisons this local seam runtime after an unrecoverable absent-baseline
@@ -325,7 +326,7 @@ impl FinalizationRuntime {
     /// backpressure immediately: the callback may be joining that thread.
     fn enter_callback(&self) -> Result<Callback<'_>> {
         let mut state = self.lock()?;
-        let thread = std::thread::current().id();
+        let thread = thread::current().id();
         state.callback_threads.push(thread);
         Ok(Callback {
             runtime: self,
@@ -363,7 +364,7 @@ impl Drop for SeamCall<'_> {
 /// Marker for the user-callback portion of finalization.
 struct Callback<'a> {
     runtime: &'a FinalizationRuntime,
-    thread: std::thread::ThreadId,
+    thread: thread::ThreadId,
 }
 
 impl Drop for Callback<'_> {
@@ -506,7 +507,13 @@ pub(crate) struct FinalizationLease<'a> {
 
 impl<'a> FinalizationLease<'a> {
     /// Starts the durable claim's heartbeat owner.
-    #[cfg_attr(not(feature = "system"), allow(clippy::unnecessary_wraps))]
+    #[cfg_attr(
+        not(feature = "system"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "infallible without `system`, whose heartbeat is what can fail"
+        )
+    )]
     pub(crate) fn start(
         local: Finalization<'a>,
         storage: Arc<dyn Storage>,
@@ -518,7 +525,7 @@ impl<'a> FinalizationLease<'a> {
             let thread_lost = Arc::clone(&lost);
             let thread_storage = Arc::clone(&storage);
             let (stop, wake) = mpsc::sync_channel(1);
-            let renewer = match std::thread::Builder::new()
+            let renewer = match thread::Builder::new()
                 .name(format!("atune-finalization-{}", token.study().get()))
                 .spawn(move || {
                     let result = catch_unwind(AssertUnwindSafe(|| loop {
@@ -526,17 +533,15 @@ impl<'a> FinalizationLease<'a> {
                             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 let renewed = catch_unwind(AssertUnwindSafe(|| {
-                                    thread_storage
+                                    let lifecycle = thread_storage
                                         .trial_lifecycle()
                                         .ok_or_else(|| {
                                             Error::Unsupported(
                                                 "finalization renewal requires TrialLifecycleStorage"
                                                     .into(),
                                             )
-                                        })
-                                        .and_then(|lifecycle| {
-                                            lifecycle.renew_finalization(token).map(|_| ())
-                                        })
+                                        })?;
+                                    lifecycle.renew_finalization(token).map(|_| ())
                                 }));
                                 if !matches!(renewed, Ok(Ok(()))) {
                                     thread_lost.store(true, Ordering::SeqCst);
@@ -591,7 +596,11 @@ impl<'a> FinalizationLease<'a> {
     /// Fails promptly after the heartbeat owner lost its durable claim.
     #[cfg_attr(
         not(feature = "system"),
-        allow(clippy::unnecessary_wraps, clippy::unused_self)
+        allow(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "infallible without `system`, whose heartbeat is what can fail"
+        )
     )]
     pub(crate) fn check(&self) -> Result<()> {
         #[cfg(feature = "system")]
@@ -703,14 +712,9 @@ impl Drop for FinalizationLease<'_> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "coordinator tests use infallible setup"
-)]
 mod tests {
     use super::{FinalizationRuntime, acquire_finalization_for_recovery};
-    use crate::error::Error;
+    use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId};
     use crate::storage::{
         AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest,
@@ -748,7 +752,7 @@ mod tests {
             let last = observations
                 .front()
                 .copied()
-                .unwrap_or(FinalizationObservation::new(study, 0, 0, false));
+                .unwrap_or_else(|| FinalizationObservation::new(study, 0, 0, false));
             Self {
                 study,
                 observations: Mutex::new(observations),
@@ -763,22 +767,19 @@ mod tests {
         fn reserve_and_create_if_budget(
             &self,
             _request: ReserveAndCreateRequest,
-        ) -> crate::error::Result<ReservationOutcome> {
+        ) -> Result<ReservationOutcome> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn abandon(&self, _request: AbandonRequest) -> crate::error::Result<bool> {
+        fn abandon(&self, _request: AbandonRequest) -> Result<bool> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn observe(&self, _trial: TrialId) -> crate::error::Result<LeaseObservation> {
+        fn observe(&self, _trial: TrialId) -> Result<LeaseObservation> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn observe_finalization(
-            &self,
-            study: StudyId,
-        ) -> crate::error::Result<FinalizationObservation> {
+        fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
             assert_eq!(study, self.study);
             let mut observations = self.observations.lock().unwrap();
             if let Some(observed) = observations.pop_front() {
@@ -792,7 +793,7 @@ mod tests {
         fn acquire_finalization(
             &self,
             request: FinalizationAcquireRequest,
-        ) -> crate::error::Result<FinalizationToken> {
+        ) -> Result<FinalizationToken> {
             self.acquisitions.lock().unwrap().push(request);
             if self.acquisition_error {
                 return Err(Error::Storage("ambiguous acquire response".into()));
@@ -803,26 +804,23 @@ mod tests {
             Ok(FinalizationToken::new(request.study, fence))
         }
 
-        fn claim(&self, _request: ClaimRequest) -> crate::error::Result<TrialOwnerToken> {
+        fn claim(&self, _request: ClaimRequest) -> Result<TrialOwnerToken> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn renew(
-            &self,
-            _request: crate::storage::RenewRequest,
-        ) -> crate::error::Result<LeaseObservation> {
+        fn renew(&self, _request: crate::storage::RenewRequest) -> Result<LeaseObservation> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn fail_stale(&self, _request: FailStaleRequest) -> crate::error::Result<bool> {
+        fn fail_stale(&self, _request: FailStaleRequest) -> Result<bool> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn fenced_mutate(&self, _request: FencedMutationRequest) -> crate::error::Result<()> {
+        fn fenced_mutate(&self, _request: FencedMutationRequest) -> Result<()> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
 
-        fn terminal(&self, _request: TerminalRequest) -> crate::error::Result<()> {
+        fn terminal(&self, _request: TerminalRequest) -> Result<()> {
             Err(Error::Unsupported("unused recovery probe operation".into()))
         }
     }
@@ -839,54 +837,48 @@ mod tests {
         fn reserve_and_create_if_budget(
             &self,
             request: ReserveAndCreateRequest,
-        ) -> crate::error::Result<ReservationOutcome> {
+        ) -> Result<ReservationOutcome> {
             self.storage.reserve_and_create_if_budget(request)
         }
 
-        fn abandon(&self, request: AbandonRequest) -> crate::error::Result<bool> {
+        fn abandon(&self, request: AbandonRequest) -> Result<bool> {
             self.storage.abandon(request)
         }
 
-        fn observe(&self, trial: TrialId) -> crate::error::Result<LeaseObservation> {
+        fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
             self.storage.observe(trial)
         }
 
-        fn observe_finalization(
-            &self,
-            study: StudyId,
-        ) -> crate::error::Result<FinalizationObservation> {
+        fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
             self.storage.observe_finalization(study)
         }
 
         fn acquire_finalization(
             &self,
             request: FinalizationAcquireRequest,
-        ) -> crate::error::Result<FinalizationToken> {
+        ) -> Result<FinalizationToken> {
             self.acquire_calls.fetch_add(1, Ordering::SeqCst);
             self.storage.renew_finalization(self.owner)?;
             self.storage.acquire_finalization(request)
         }
 
-        fn claim(&self, request: ClaimRequest) -> crate::error::Result<TrialOwnerToken> {
+        fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
             self.storage.claim(request)
         }
 
-        fn renew(
-            &self,
-            request: crate::storage::RenewRequest,
-        ) -> crate::error::Result<LeaseObservation> {
+        fn renew(&self, request: crate::storage::RenewRequest) -> Result<LeaseObservation> {
             self.storage.renew(request)
         }
 
-        fn fail_stale(&self, request: FailStaleRequest) -> crate::error::Result<bool> {
+        fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
             self.storage.fail_stale(request)
         }
 
-        fn fenced_mutate(&self, request: FencedMutationRequest) -> crate::error::Result<()> {
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
             self.storage.fenced_mutate(request)
         }
 
-        fn terminal(&self, request: TerminalRequest) -> crate::error::Result<()> {
+        fn terminal(&self, request: TerminalRequest) -> Result<()> {
             self.storage.terminal(request)
         }
     }
@@ -904,7 +896,8 @@ mod tests {
         let study = StudyId::new(91);
         let observed = vacant(study, 4, 9);
         let probe = RecoveryProbe::new(study, [observed], false);
-        assert!(acquire_finalization_for_recovery(&probe, study).is_ok());
+        acquire_finalization_for_recovery(&probe, study)
+            .expect("recovery acquires vacant finalization");
         assert_eq!(
             *probe.acquisitions.lock().unwrap(),
             [FinalizationAcquireRequest::new(study).with_stale_observation(observed)]
@@ -918,7 +911,8 @@ mod tests {
         let observed = held(study, 3, 7);
         let probe = RecoveryProbe::new(study, [observed], false);
         let started = std::time::Instant::now();
-        assert!(acquire_finalization_for_recovery(&probe, study).is_ok());
+        acquire_finalization_for_recovery(&probe, study)
+            .expect("recovery acquires finalization after grace period");
         assert!(started.elapsed() >= super::RECOVERY_FINALIZATION_GRACE);
         assert_eq!(
             *probe.acquisitions.lock().unwrap(),
@@ -947,7 +941,8 @@ mod tests {
         let initial = held(study, 3, 7);
         let released = vacant(study, 3, 8);
         let probe = RecoveryProbe::new(study, [initial, released], false);
-        assert!(acquire_finalization_for_recovery(&probe, study).is_ok());
+        acquire_finalization_for_recovery(&probe, study)
+            .expect("recovery acquires finalization after release");
         assert_eq!(
             *probe.acquisitions.lock().unwrap(),
             [FinalizationAcquireRequest::new(study).with_stale_observation(released)]
@@ -1010,7 +1005,9 @@ mod tests {
             Err(Error::Backpressure(_))
         ));
         drop(finalization);
-        assert!(runtime.enter_seam().is_ok());
+        runtime
+            .enter_seam()
+            .expect("seam enters after finalization drops");
     }
 
     #[test]
@@ -1022,7 +1019,9 @@ mod tests {
             Err(Error::Backpressure(_))
         ));
         drop(seam);
-        assert!(runtime.enter_finalization().is_ok());
+        runtime
+            .enter_finalization()
+            .expect("finalization enters after seam drops");
     }
 
     #[test]
@@ -1053,7 +1052,9 @@ mod tests {
         finalization.poison().unwrap();
         drop(finalization);
         assert!(matches!(runtime.enter_seam(), Err(Error::Conflict(_))));
-        assert!(FinalizationRuntime::new().enter_seam().is_ok());
+        FinalizationRuntime::new()
+            .enter_seam()
+            .expect("a fresh runtime admits a seam");
     }
 
     #[test]

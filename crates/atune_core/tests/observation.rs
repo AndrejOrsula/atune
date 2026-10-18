@@ -1,10 +1,9 @@
 //! Read-only observer regressions.
 
 #![cfg(feature = "system")]
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used,
     reason = "integration-test fixtures use direct assertions"
 )]
 

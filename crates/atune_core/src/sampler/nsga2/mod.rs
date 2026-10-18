@@ -22,8 +22,9 @@
 //!    solution is inside its own front, and is the secondary fitness. It is what
 //!    keeps the population spread along the front instead of clustering on one
 //!    convenient corner of it.
-//! 3. **Binary tournament** ([`binary_tournament`]) on `(rank, crowding)` picks
-//!    two parents.
+//! 3. **Binary tournament**
+//!    ([`binary_tournament`](variation::binary_tournament)) on
+//!    `(rank, crowding)` picks two parents.
 //! 4. **Variation** in the transform layer's unit hypercube produces one child:
 //!    [SBX](variation::sbx_child) crossover (`η_c` =
 //!    [`DEFAULT_CROSSOVER_ETA`]) and [polynomial
@@ -109,6 +110,7 @@ pub mod variation;
 
 use crate::error::{Error, Result};
 use crate::pareto::{Point, crowding_distance, fast_non_dominated_sort};
+use crate::sampler::genetic::{self, Individual, Operators, RestoredPopulation, sane_eta};
 use crate::sampler::{Random, Sampler, SamplerState};
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -119,7 +121,6 @@ use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
-use variation::{GeneKind, binary_tournament, crossover, mutate, random_unit_vector};
 
 /// The default population size — the number of trials in one generation.
 ///
@@ -226,6 +227,16 @@ impl Params {
             mutation_rate: None,
         }
     }
+
+    /// The variation knobs the shared breeding step reads.
+    const fn operators(&self) -> Operators {
+        Operators {
+            crossover_eta: self.crossover_eta,
+            mutation_eta: self.mutation_eta,
+            swapping_prob: self.swapping_prob,
+            mutation_rate: self.mutation_rate,
+        }
+    }
 }
 
 impl Default for Nsga2 {
@@ -301,11 +312,7 @@ impl Nsga2 {
     /// Clamped into `[0, 1]`; a non-finite value restores the `1/d` default.
     #[must_use]
     pub fn with_mutation_rate(mut self, rate: f64) -> Self {
-        self.params.mutation_rate = if rate.is_finite() {
-            Some(rate.clamp(0.0, 1.0))
-        } else {
-            None
-        };
+        self.params.mutation_rate = rate.is_finite().then(|| rate.clamp(0.0, 1.0));
         self
     }
 
@@ -532,7 +539,7 @@ impl Sampler for Nsga2 {
         let Some(space) = study.space() else {
             return Ok(());
         };
-        if !evaluated_the_bred_config(space, &trial.params, &genes) {
+        if !genetic::evaluated_the_bred_config(space, &trial.params, &genes) {
             return Ok(());
         }
         state.admit(
@@ -573,16 +580,12 @@ impl Sampler for Nsga2 {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] if the blob is not an NSGA-II blob of the expected
-    /// version, was saved for a different population size, fails validation,
-    /// cannot be decoded, or the lock is poisoned.
+    /// [`Error::Incompatible`] if the blob is not an NSGA-II blob of the
+    /// expected version. [`Error::Storage`] if the payload cannot be decoded.
+    /// [`Error::Sampler`] if the blob was saved for a different population
+    /// size, fails validation, or the lock is poisoned.
     fn restore_state(&self, blob: &SamplerState) -> Result<()> {
-        if !blob.is(STATE_KIND, STATE_VERSION) {
-            return Err(Error::Sampler(format!(
-                "nsga2 cannot restore a {}/v{} state blob (expected {STATE_KIND}/v{STATE_VERSION})",
-                blob.kind, blob.version
-            )));
-        }
+        blob.ensure_schema(STATE_KIND, STATE_VERSION, "sampler state")?;
         let restored: Nsga2State = blob.decode()?;
         restored.validate(self.params.population_size)?;
         let mut state = self.lock_state()?;
@@ -598,95 +601,9 @@ impl Sampler for Nsga2 {
     fn reseed(&self, _seed: u64) {}
 }
 
-/// Clamps a distribution index to something a spread factor can be computed
-/// from, falling back to `fallback`.
-fn sane_eta(eta: f64, fallback: f64) -> f64 {
-    if eta.is_finite() && eta >= 0.0 {
-        eta
-    } else {
-        fallback
-    }
-}
-
-/// The customary per-gene mutation probability `1/d` — one gene changed per
-/// child in expectation.
-///
-/// `0` for an empty genome (there is nothing to mutate). A real search space is
-/// far below `2^53` parameters, so the cast is exact.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "a parameter count is far below 2^53"
-)]
-fn default_rate(dim: usize) -> f64 {
-    if dim == 0 { 0.0 } else { 1.0 / dim as f64 }
-}
-
-/// Which variation operators each declared parameter takes.
-///
-/// [`Float`](Distribution::Float) and [`Int`](Distribution::Int) are numeric —
-/// their unit coordinate is a position on a monotone axis, whatever the log or
-/// step settings do to the mapping. [`Cat`](Distribution::Cat) and
-/// [`Bool`](Distribution::Bool) are labels (see [`variation`]).
-fn gene_kinds(space: &SpaceSchema) -> Vec<GeneKind> {
-    space
-        .iter()
-        .map(|spec| match spec.distribution() {
-            Distribution::Float { .. } | Distribution::Int { .. } => GeneKind::Numeric,
-            Distribution::Cat { .. } | Distribution::Bool => GeneKind::Categorical,
-        })
-        .collect()
-}
-
-/// Whether the point a finished trial actually evaluated is the one its job bred.
-///
-/// The genome is one unit coordinate per schema entry, in schema order, and
-/// [`sample_relative`](Sampler::sample_relative) turned each into the value the
-/// study loop wrote to storage. Mapping the genome *forward* again and comparing
-/// the resulting [`ParamValue`]s is therefore an **exact** equality test (it
-/// re-runs the same pure function on the same input), where comparing unit
-/// coordinates would need a tolerance — `to_unit ∘ from_unit` is not the identity
-/// for a stepped, integral or categorical support.
-///
-/// `false` — drop the job, admit nothing — when the shape disagrees, a declared
-/// parameter is missing from the record, its distribution cannot map the
-/// coordinate, or any value differs. All four mean the trial evaluated something
-/// other than the bred configuration. This is the guard
-/// [`Dehb`](crate::sampler::Dehb) also carries; it is duplicated here rather
-/// than shared — a follow-up should lift one copy into
-/// [`sampler`](crate::sampler).
-fn evaluated_the_bred_config(space: &SpaceSchema, params: &Assignment, genes: &[f64]) -> bool {
-    if space.len() != genes.len() {
-        return false;
-    }
-    space.iter().enumerate().all(|(index, spec)| {
-        let (Some(recorded), Some(coordinate)) = (params.get(spec.name()), genes.get(index)) else {
-            return false;
-        };
-        spec.distribution()
-            .from_unit(*coordinate)
-            .is_ok_and(|bred| bred == *recorded)
-    })
-}
-
 // =========================================================================
 // The evolving state (serialized through the sampler-state seam)
 // =========================================================================
-
-/// One member of the population: its genome and what it scored.
-///
-/// Only **evaluated** individuals are ever stored, so there is no `Option`
-/// fitness to mean "not yet run" — and therefore no way for a non-finite value
-/// to round-trip through JSON as `null` and silently change meaning.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Individual {
-    /// The genome: one unit coordinate in `[0, 1]` per declared parameter.
-    genes: Vec<f64>,
-    /// The objective values, one per study direction. All finite.
-    values: Vec<f64>,
-    /// The constraint values, if the trial recorded any (`≤ 0` satisfied).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    constraints: Vec<f64>,
-}
 
 /// The mutable NSGA-II state persisted through
 /// [`Scope::Sampler`](crate::storage::Scope).
@@ -738,15 +655,6 @@ impl Nsga2State {
         directions: &[Direction],
         rng: &mut ChaCha8Rng,
     ) -> Vec<f64> {
-        let dim = space.len();
-        if self.elite.is_empty() {
-            return random_unit_vector(rng, dim);
-        }
-        let points: Vec<Point<'_>> = self
-            .elite
-            .iter()
-            .map(|individual| Point::new(&individual.values, &individual.constraints))
-            .collect();
         // Rank and crowding are recomputed here rather than cached on the
         // population: a crowding distance is `∞` at every front boundary, and an
         // infinity in the persisted blob is exactly the `null` round-trip trap
@@ -758,29 +666,9 @@ impl Nsga2State {
         // front's own extremes. Measuring it globally would hand the infinities
         // to the population's extremes instead and rank every other front's
         // boundary as ordinary interior.
-        let (ranks, crowding) = rank_and_crowd(&points, directions);
-
-        let first = binary_tournament(&ranks, &crowding, rng);
-        let second = binary_tournament(&ranks, &crowding, rng);
-        let kinds = gene_kinds(space);
-        let rate = params.mutation_rate.unwrap_or_else(|| default_rate(dim));
-        let parent_a = first
-            .and_then(|index| self.elite.get(index))
-            .map_or_else(|| vec![0.5; dim], |individual| individual.genes.clone());
-        let parent_b = second
-            .and_then(|index| self.elite.get(index))
-            .map_or_else(|| parent_a.clone(), |individual| individual.genes.clone());
-
-        let mut child = crossover(
-            &parent_a,
-            &parent_b,
-            &kinds,
-            params.crossover_eta,
-            params.swapping_prob,
-            rng,
-        );
-        mutate(&mut child, &kinds, params.mutation_eta, rate, rng);
-        child
+        genetic::breed(&self.elite, space, params.operators(), rng, |points| {
+            rank_and_crowd(points, directions)
+        })
     }
 
     /// Records an in-flight job, refusing the work once the map is at
@@ -888,58 +776,19 @@ impl Nsga2State {
     ///
     /// [`Error::Sampler`] naming the first inconsistency.
     fn validate(&self, live_population_size: usize) -> Result<()> {
-        if self.population_size != live_population_size {
-            return Err(Error::Sampler(format!(
-                "nsga2 state was saved for a population of {} but this sampler runs {}: reopen \
-                 the study with the population size it was created with, or start a new study",
-                self.population_size, live_population_size
-            )));
+        RestoredPopulation {
+            kind: STATE_KIND,
+            population_size: self.population_size,
+            dim: self.dim,
+            n_objectives: self.n_objectives,
+            elite: &self.elite,
+            offspring: &self.offspring,
+            pending: &self.pending,
+            max_pending: MAX_PENDING_JOBS,
+            non_finite: "nsga2 state holds a non-finite objective or constraint value (a JSON \
+                         `null` round-trip would silently change its meaning)",
         }
-        if self.elite.len() > self.population_size || self.offspring.len() > self.population_size {
-            return Err(Error::Sampler(format!(
-                "nsga2 state holds {} elite and {} offspring for a population of {}",
-                self.elite.len(),
-                self.offspring.len(),
-                self.population_size
-            )));
-        }
-        if self.pending.len() > MAX_PENDING_JOBS {
-            return Err(Error::Sampler(format!(
-                "nsga2 state holds {} in-flight jobs, above the {MAX_PENDING_JOBS} cap",
-                self.pending.len()
-            )));
-        }
-        for individual in self.elite.iter().chain(&self.offspring) {
-            check_genes(&individual.genes, self.dim)?;
-            if individual.values.len() != self.n_objectives {
-                return Err(Error::Sampler(format!(
-                    "nsga2 state holds an individual with {} objective values, not {}",
-                    individual.values.len(),
-                    self.n_objectives
-                )));
-            }
-            if individual
-                .values
-                .iter()
-                .chain(&individual.constraints)
-                .any(|value| !value.is_finite())
-            {
-                return Err(Error::Sampler(
-                    "nsga2 state holds a non-finite objective or constraint value (a JSON `null` \
-                     round-trip would silently change its meaning)"
-                        .into(),
-                ));
-            }
-        }
-        for genes in self.pending.values() {
-            check_genes(genes, self.dim)?;
-        }
-        if self.dim == 0 && !(self.elite.is_empty() && self.offspring.is_empty()) {
-            return Err(Error::Sampler(
-                "nsga2 state has individuals but no genome dimension".into(),
-            ));
-        }
-        Ok(())
+        .validate(live_population_size)
     }
 }
 
@@ -968,26 +817,6 @@ fn rank_and_crowd(points: &[Point<'_>], directions: &[Direction]) -> (Vec<usize>
         }
     }
     (ranks, crowding)
-}
-
-/// Checks one genome: the right length, and every coordinate a finite unit
-/// coordinate.
-fn check_genes(genes: &[f64], dim: usize) -> Result<()> {
-    if genes.len() != dim {
-        return Err(Error::Sampler(format!(
-            "nsga2 state holds a genome of {} coordinates, not {dim}",
-            genes.len()
-        )));
-    }
-    if genes
-        .iter()
-        .any(|gene| !gene.is_finite() || *gene < 0.0 || *gene > 1.0)
-    {
-        return Err(Error::Sampler(
-            "nsga2 state holds a genome coordinate outside [0, 1]".into(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

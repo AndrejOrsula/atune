@@ -16,10 +16,10 @@
 //! A CARBS study is **two-objective**: `directions = [<performance>, Minimize]`.
 //! The sampler reads
 //!
-//! - `values[`[`PERF_INDEX`]`]` (default `0`) — **performance**, optimized in the
+//! - <code>values[[PERF_INDEX]]</code> (default `0`) — **performance**, optimized in the
 //!   study's declared direction (either [`Minimize`](Direction::Minimize) or
 //!   [`Maximize`](Direction::Maximize)); and
-//! - `values[`[`COST_INDEX`]`]` (default `1`) — **cost**, a user-returned scalar
+//! - <code>values[[COST_INDEX]]</code> (default `1`) — **cost**, a user-returned scalar
 //!   the study **minimizes**: wall-clock seconds, FLOPs, dollars — whatever the
 //!   objective reports. It is a *value the user returns*, exactly as CARBS's
 //!   `ObservationInParam.cost` is, and deliberately **not** measured from the
@@ -187,7 +187,7 @@ const PERF_STREAM: &str = "carbs-perf-mle";
 const COST_STREAM: &str = "carbs-cost-mle";
 
 /// The default warmup floor for a `d`-dimensional driven space:
-/// `max(`[`MIN_WARMUP`]`, 2·d)`.
+/// <code>max([MIN_WARMUP], 2·d)</code>.
 fn default_warmup(dim: usize) -> usize {
     dim.saturating_mul(2).max(MIN_WARMUP)
 }
@@ -229,11 +229,7 @@ fn is_driven(dist: &Distribution) -> bool {
 /// ```
 #[must_use]
 pub fn log_cost(cost: f64) -> Option<f64> {
-    if cost.is_finite() && cost > 0.0 {
-        Some(cost.ln())
-    } else {
-        None
-    }
+    (cost.is_finite() && cost > 0.0).then(|| cost.ln())
 }
 
 /// The resolved two-objective layout: which index is performance, which is cost,
@@ -331,7 +327,7 @@ impl Carbs {
     /// A CARBS sampler with the standard defaults: performance at
     /// [`PERF_INDEX`], cost at [`COST_INDEX`], [`DEFAULT_CANDIDATES_PER_ORIGIN`]
     /// candidates per origin, a [`DEFAULT_SEARCH_RADIUS`] ball, the
-    /// `max(`[`MIN_WARMUP`]`, 2·d)` warmup floor, the deterministic median-heuristic
+    /// <code>max([MIN_WARMUP], 2·d)</code> warmup floor, the deterministic median-heuristic
     /// hyperparameters, cost-awareness **on** and no exploration bias.
     #[must_use]
     pub const fn new() -> Self {
@@ -349,7 +345,7 @@ impl Carbs {
     }
 
     /// Sets the number of Gaussian-ball candidates drawn per frontier origin,
-    /// clamped to `1..=`[`MAX_CANDIDATES_PER_ORIGIN`].
+    /// clamped to <code>1..=[MAX_CANDIDATES_PER_ORIGIN]</code>.
     #[must_use]
     pub const fn with_candidates(mut self, candidates: usize) -> Self {
         self.config.candidates_per_origin = if candidates < 1 {
@@ -457,7 +453,7 @@ impl Carbs {
     }
 
     /// The warmup floor for a `d`-dimensional driven space (the explicit override,
-    /// or `max(`[`MIN_WARMUP`]`, 2·d)`).
+    /// or <code>max([MIN_WARMUP], 2·d)</code>).
     #[must_use]
     pub fn warmup(&self, dim: usize) -> usize {
         self.config.warmup.unwrap_or_else(|| default_warmup(dim))

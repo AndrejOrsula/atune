@@ -131,7 +131,9 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
 - `--std-lambda <LAMBDA>` — The dispersion weight for `--aggregate mean-minus-std` (ignored otherwise).
 
     Defaults to `1.0`. Part of the persisted seed protocol — see `--seeds` for the create-vs-resume rules.
-- `--timeout <SECONDS>` — Kill and fail a child that runs longer than this many seconds
+- `--timeout <SECONDS>` — Kill and fail a child that runs longer than this many seconds.
+
+    On Unix, timeout cleanup kills the child's process group and bounds pipe draining. On other platforms, it kills only the direct child; a surviving descendant holding stdout or stderr open can keep the run waiting indefinitely while its pipe reader is joined.
 - `--prune-exit-code <CODE>` — The child exit code that means "prune this trial" (1..=255; default 42)
 - `--export-params` — Also export each sampled parameter to the child as `ATUNE_PARAM_<name>`
 - `--name <NAME>` — A name for the study — only used when the study is first created

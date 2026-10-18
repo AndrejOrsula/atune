@@ -1,9 +1,8 @@
 //! Focused ownership and legacy-fence checks for `MemStorage`.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used,
     reason = "these tests use small deterministic fixtures"
 )]
 

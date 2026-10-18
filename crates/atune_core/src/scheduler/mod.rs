@@ -553,25 +553,30 @@ pub trait Scheduler: Send + Sync {
     /// handle left off. State lives behind interior mutability, so `&self`
     /// suffices.
     ///
-    /// The default is a **no-op**, correct for every built-in scheduler
+    /// The default rejects a blob: stateless schedulers persist nothing, so a
+    /// blob here belongs to a different scheduler or an incompatible prior
+    /// implementation. Silently accepting it would make an algorithm switch
+    /// look like a successful resume. Built-in stateless schedulers
     /// ([`NopScheduler`], [`MedianPruner`], [`AshaPruner`], [`HyperbandPruner`],
-    /// [`Patient`], [`WilcoxonPruner`]): they are stateless-by-recomputation
-    /// (rung tables are rebuilt from the [`StudyView`]), persist nothing
-    /// ([`state`](Scheduler::state) is `None`, so this is never called with a
-    /// blob of theirs), and would be broken by a restore.
+    /// [`Patient`], [`WilcoxonPruner`]) recompute their decisions from the
+    /// [`StudyView`] and are unaffected when no blob is present.
     ///
     /// # Errors
     ///
-    /// [`Error::Scheduler`] if the blob cannot
-    /// be decoded.
+    /// [`Error::Incompatible`] if the default restore receives a blob;
+    /// [`Error::Scheduler`] if an overriding implementation cannot decode it.
     fn restore_state(&self, blob: &SchedulerState) -> Result<()> {
-        let _ = blob;
-        Ok(())
+        Err(Error::Incompatible {
+            param: "scheduler state".into(),
+            reason: format!(
+                "stateless scheduler cannot restore `{}` v{}",
+                blob.kind, blob.version
+            ),
+        })
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{
         AshaPruner, Command, Decision, FanReportMode, FreezeThaw, HyperbandPruner, MedianPruner,
@@ -641,15 +646,30 @@ mod tests {
             scheduler.resume_candidates(&view).unwrap(),
             [] as [Command; 0]
         );
-        // The default `restore_state` is inert: a stateless scheduler ignores
-        // any blob without erroring.
-        scheduler
-            .restore_state(&crate::storage::StateBlob::new(
-                "anything",
+        // A stateless scheduler must not silently accept state from another
+        // algorithm, which would make a scheduler switch look like a resume.
+        assert!(matches!(
+            scheduler.restore_state(&crate::storage::StateBlob::new(
+                "another-scheduler",
                 1,
                 serde_json::json!({}),
-            ))
-            .unwrap();
+            )),
+            Err(Error::Incompatible { .. })
+        ));
+    }
+
+    #[test]
+    fn nop_scheduler_rejects_foreign_state() {
+        let scheduler = NopScheduler::new();
+        assert!(scheduler.state().unwrap().is_none());
+        assert!(matches!(
+            scheduler.restore_state(&crate::storage::StateBlob::new(
+                "stateful-scheduler",
+                1,
+                serde_json::json!({ "generation": 3 }),
+            )),
+            Err(Error::Incompatible { .. })
+        ));
     }
 
     #[test]
@@ -671,7 +691,9 @@ mod tests {
 
     #[test]
     fn restart_modes_validate_their_parameters() {
-        assert!(RestartMode::Fresh.validate().is_ok());
+        RestartMode::Fresh
+            .validate()
+            .expect("fresh restart mode is valid");
         assert!(!RestartMode::Fresh.inherits_checkpoint());
         let mode = RestartMode::shrink_perturb(1.0, 0.0).unwrap();
         assert!(mode.inherits_checkpoint());

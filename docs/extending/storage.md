@@ -92,6 +92,44 @@ tests named for their invariants; put it in its own module because it defines
 fixed item names. Each check gets a fresh backend and reports the invariant and
 observed result on failure. `run_all` runs the same checks as one smoke test.
 
+## A full `Study` backend runs four suites
+
+`storage_conformance_tests!` checks the base `Storage` trait only. A backend a
+`Study` drives must also return its `TrialLifecycleStorage` from
+`Storage::trial_lifecycle`, and three more macros, defined in
+[`crates/atune_core/src/storage/lifecycle_conformance.rs`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_core/src/storage/lifecycle_conformance.rs),
+check that capability. They come from the same `conformance` feature and are
+exported at `atune_core`'s root as well. The facade re-exports neither these
+macros nor the `lifecycle_conformance` module, so name `atune_core` here too.
+Every lifecycle check panics at its first call if `trial_lifecycle` returns
+`None`.
+
+| Capability | Suite | Tests |
+|---|---|---|
+| The base trait: CRUD, contiguous numbering, cursor reads, state blobs, and `StudyCatalog` when present | `atune_core::storage_conformance_tests!` | 34 |
+| Budgeted reservation, claim and heartbeat renewal, abandon, `fail_stale`, fenced mutations, terminal writes, pause and epoch-advancing reclaim, and the state-compatibility matrix | `atune_core::lifecycle_conformance_tests!` | 10 |
+| Pause that atomically replaces both seam states (`FencedMutation::PauseWithState`) | `atune_core::lifecycle_state_conformance_tests!` | 1 |
+| The terminal-finalization outbox: `terminal_with_intent`, `advance_outbox`, outbox reads, `create_replacement`, `put_finalized_state`, and `fail_stale` outbox atomicity | `atune_core::outbox_conformance_tests!` | 4 |
+
+Every built-in backend runs all four. A `Study` reaches each row: it reserves,
+claims, and fences every trial, replaces both seam states atomically when a
+scheduler pauses one, and finalizes every trial through the outbox. The
+lifecycle macros are separate so an adapter can land ownership first and opt
+into the outbox once it is durable, but such an adapter cannot yet run a
+`Study` to completion. The four macros' test names do not collide, so they can
+share one module, kept apart from your own tests.
+`atune_core::storage::lifecycle_conformance::run_all` runs all fifteen
+lifecycle checks as one smoke test.
+
+The four suites are not the whole contract. They do not call the finalization
+claim operations (`observe_finalization`, `acquire_finalization`,
+`renew_finalization`, `release_finalization`), the owned and operation-tagged
+writes the study loop issues (`terminal_with_intent_owned`, `mutate_owned`,
+`advance_outbox_owned`, and the `*_with_operation` methods), or bounded
+`list_outbox_page` reads. A `Study` acquires a finalization claim before it
+finalizes a trial, and recovery needs paging, so cover those methods with your
+backend's own tests, as each built-in backend does.
+
 ## Four backends already run it
 
 | Backend | How it runs the suite |

@@ -278,7 +278,7 @@ fn load_values(
         let value = join_f64("an objective value", value, tag.as_deref())?;
         trial_mut(trials, raw, "trial_value")?
             .values
-            .get_or_insert_with(Vec::new)
+            .get_or_insert_default()
             .push(value);
     }
     Ok(())

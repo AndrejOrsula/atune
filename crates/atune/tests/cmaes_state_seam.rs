@@ -23,12 +23,10 @@
 //! `float_roundtrip`, without which a reopened f64 can land 1 ULP off) is
 //! exercised through a whole covariance matrix rather than a scalar.
 #![cfg(feature = "cmaes")]
+#![expect(clippy::unwrap_used, reason = "test helpers may unwrap")]
 #![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
     clippy::float_cmp,
-    reason = "tests may panic and compare exact values — exactness is the point"
+    reason = "tests compare exact values; exactness is the point"
 )]
 
 use atune::clock::ManualClock;
@@ -37,6 +35,8 @@ use atune::prelude::*;
 use atune::space::{Assignment, Distribution, ParamSpec, ParamValue};
 use atune::storage::Storage;
 use std::sync::Arc;
+
+mod support;
 
 /// Half a run. Two halves must cover several CMA-ES generations (λ = 6 for this
 /// two-parameter space), or the test could pass with a broken restore.
@@ -347,20 +347,9 @@ fn a_reopened_cmaes_study_continues_identically_over_a_journal() {
     use atune::storage::{Durability, JournalOptions, JournalStorage};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TempDir {
-        path: std::path::PathBuf,
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!("atune-cmaes-seam-{}", std::process::id()));
-    std::fs::create_dir_all(&path).unwrap();
-    let dir = TempDir { path };
-    let root = dir.path.clone();
+    let dir = support::TempDir::new("cmaes-seam");
+    let root = dir.path().to_path_buf();
 
     acceptance(
         &move || {

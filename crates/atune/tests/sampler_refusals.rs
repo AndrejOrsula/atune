@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "an integration test may panic"
-)]
+#![expect(clippy::unwrap_used, reason = "an integration test may panic")]
 //! The open-search-space sampler refusal, asserted mechanically over the
 //! built-in samplers (a registry sweep): a study with an open search space
 //! refuses every bound-coupled sampler at `create`, and the refusal

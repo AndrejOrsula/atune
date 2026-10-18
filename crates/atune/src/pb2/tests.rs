@@ -5,14 +5,11 @@
 //! [`kernel`](super::kernel) and [`gp`](super::gp); the beats-random-PBT ablation
 //! lives in `atune_bench`'s `pb2_oracle`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
-    reason = "unit tests may panic, compare exact constants and cast tiny counts"
+    reason = "unit tests cast tiny counts to `f64`"
 )]
+#![allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 
 use super::Pb2;
 use crate::scheduler::{
@@ -136,7 +133,7 @@ fn a_configured_restart_replaces_the_fork_with_the_same_choice() {
             shrink: 2.0,
             noise: 0.0,
         });
-    assert!(invalid.on_report(&v, &reporter(9), 2, &[99.0]).is_err());
+    invalid.on_report(&v, &reporter(9), 2, &[99.0]).unwrap_err();
 }
 
 /// A report at or past the declared horizon never forks; an interior
@@ -165,13 +162,12 @@ fn a_terminal_report_is_recorded_but_never_forks() {
             .on_report(&v, &reporter(9), 2, &[99.0])
             .unwrap()
     );
-    assert!(
-        Pb2::new(2)
-            .unwrap()
-            .with_horizon(0)
-            .on_report(&v, &reporter(9), 2, &[99.0])
-            .is_err()
-    );
+
+    Pb2::new(2)
+        .unwrap()
+        .with_horizon(0)
+        .on_report(&v, &reporter(9), 2, &[99.0])
+        .unwrap_err();
 }
 
 /// A fully tied population never exploits under the strict default; the
@@ -574,10 +570,7 @@ fn multi_objective_is_never_forked() {
 
 #[test]
 fn a_zero_interval_is_rejected_and_config_is_exposed() {
-    assert!(
-        Pb2::new(0).is_err(),
-        "an interval of 0 gates before any run"
-    );
+    Pb2::new(0).expect_err("an interval of 0 gates before any run");
     let pb2 = Pb2::new(5)
         .unwrap()
         .with_bottom_fraction(2.0)
@@ -649,10 +642,8 @@ fn invalid_pb2_configuration_is_rejected_at_report() {
         Pb2::new(5).unwrap().with_beta(-1.0),
         Pb2::new(5).unwrap().with_objective(1),
     ] {
-        assert!(
-            pb2.on_report(&view, &trial, 5, &[0.5]).is_err(),
-            "invalid PB2 configuration must fail before scheduling"
-        );
+        pb2.on_report(&view, &trial, 5, &[0.5])
+            .expect_err("invalid PB2 configuration must fail before scheduling");
     }
 
     let intentional = Pb2::new(5)
@@ -661,7 +652,7 @@ fn invalid_pb2_configuration_is_rejected_at_report() {
         .with_refinement_rounds(usize::MAX);
     assert_eq!(intentional.candidates(), 1);
     assert_eq!(intentional.refinement_rounds, usize::MAX);
-    assert!(intentional.on_report(&view, &trial, 5, &[0.5]).is_ok());
+    intentional.on_report(&view, &trial, 5, &[0.5]).unwrap();
 }
 
 #[test]
@@ -827,19 +818,15 @@ fn d104_settings_are_exposed_and_validated() {
         .unwrap_err();
     assert!(error.to_string().contains("with_segments"), "{error}");
     for radius in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
-        assert!(
-            pb2.clone()
-                .with_trust_region(radius)
-                .on_report(&v, &reporter(9), 6, &[-1.0])
-                .is_err(),
-            "trust region {radius} must be rejected"
-        );
-    }
-    assert!(
-        pb2.with_trust_region(1.0)
+        pb2.clone()
+            .with_trust_region(radius)
             .on_report(&v, &reporter(9), 6, &[-1.0])
-            .is_ok()
-    );
+            .expect_err(&format!("trust region {radius} must be rejected"));
+    }
+
+    pb2.with_trust_region(1.0)
+        .on_report(&v, &reporter(9), 6, &[-1.0])
+        .unwrap();
 }
 
 #[test]
@@ -901,8 +888,7 @@ fn each_d104_setting_forks_deterministically_inside_the_space() {
         base.clone().with_segments(true).with_start_fitness(true),
         base.clone().with_sibling_diversity(true),
         base.clone().with_trust_region(0.2),
-        base.clone()
-            .with_estimated_noise(true)
+        base.with_estimated_noise(true)
             .with_round_time(true)
             .with_segments(true)
             .with_start_fitness(true)

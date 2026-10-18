@@ -356,7 +356,8 @@ impl PageTree for FsPageTree {
         let index = path.join("index.html");
         match std::fs::symlink_metadata(&index) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                std::fs::metadata(&index).and_then(|metadata| index_is_file(&index, &metadata))
+                let metadata = std::fs::metadata(&index)?;
+                index_is_file(&index, &metadata)
             }
             Ok(metadata) => index_is_file(&index, &metadata),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -700,18 +701,12 @@ fn unclassifiable(detail: String) -> Error {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::too_many_lines,
-    reason = "tests may panic"
-)]
 mod tests {
+    #[cfg(unix)]
+    use super::FsPageTree;
     use super::{
-        FsPageTree, ITEM_PREFIXES, PageTree, UNCLAIMABLE, check, check_anchors,
-        check_rust_reverse_with, collect_pages, parse_cargo_metadata, read_identifiers,
-        rustdoc_tree,
+        ITEM_PREFIXES, PageTree, UNCLAIMABLE, check, check_anchors, check_rust_reverse_with,
+        collect_pages, parse_cargo_metadata, read_identifiers, rustdoc_tree,
     };
     use crate::generators::api_links;
     use std::collections::{BTreeMap, BTreeSet};
@@ -719,43 +714,11 @@ mod tests {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const CHILD_MODE: &str = "ATUNE_DEV_CHECK_API_LINKS_CHILD_MODE";
     const PROBE_PREFIX: &str = "ATUNE_DEV_CHECK_API_LINKS_PROBE:";
 
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            for _ in 0..1_000 {
-                let path = std::env::temp_dir().join(format!(
-                    "atune-dev-check-api-links-{label}-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ));
-                match std::fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => panic!("failed to create {}: {error}", path.display()),
-                }
-            }
-            panic!("could not allocate a unique temporary directory")
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::test_support::TempDir;
 
     fn write_file(path: &Path, contents: &[u8]) {
         if let Some(parent) = path.parent() {
@@ -1163,7 +1126,7 @@ mod tests {
         let map = api_links::map().unwrap();
         write_complete_fixture(&map, &doc, &site);
 
-        assert!(check(Some(doc), Some(site)).is_ok());
+        check(Some(doc), Some(site)).expect("complete API link fixtures pass");
     }
 
     #[test]
@@ -1221,9 +1184,10 @@ mod tests {
         }
 
         let fixture = TempDir::new("metadata-child");
-        let mut targets = vec![fixture.path().join("target with spaces-Δ")];
-        #[cfg(unix)]
-        targets.push(fixture.path().join(r#"target "quoted" \backslash-Δ"#));
+        // Windows forbids quotes in file names, so only Unix covers them.
+        let targets: Vec<PathBuf> = std::iter::once(fixture.path().join("target with spaces-Δ"))
+            .chain(cfg!(unix).then(|| fixture.path().join(r#"target "quoted" \backslash-Δ"#)))
+            .collect();
         for target in &targets {
             let output = run_child("target", target, None);
             assert!(

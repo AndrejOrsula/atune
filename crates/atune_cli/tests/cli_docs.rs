@@ -1,4 +1,4 @@
-#![allow(
+#![expect(
     clippy::panic,
     reason = "an integration test refuses a hostile environment by panicking"
 )]

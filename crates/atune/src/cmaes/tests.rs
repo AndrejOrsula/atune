@@ -20,13 +20,7 @@
 //! errors through — see that test's own documentation for which ones, and for
 //! the injection results that show it catches them.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::linalg::{self, MAX_CONDITION};
 use super::{
@@ -278,7 +272,7 @@ fn the_normal_stream_is_standard_and_reproducible() {
     let long = standard_normals(&mut c, 10);
     let mut d = rng_from_seed(seed_for_name(7, "cmaes"));
     let short = standard_normals(&mut d, 9);
-    assert_eq!(&long[..9], &short[..]);
+    assert_eq!(&long[..9], &*short);
 }
 
 // ---- the eigendecomposition ---------------------------------------------
@@ -1503,7 +1497,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
 
     let huge = || Distribution::float(-1e308, 1e308).unwrap();
     // The distribution is perfectly valid, and both of its bounds are finite.
-    assert!(huge().validate().is_ok());
+    huge().validate().unwrap();
     let Distribution::Float { low, high, .. } = huge() else {
         panic!("float(..) must build a Float")
     };
@@ -1811,7 +1805,7 @@ fn a_mismatched_restore_is_a_clean_error() {
     let err = legacy().restore_state(&foreign).unwrap_err();
     assert!(err.to_string().contains("cannot restore"), "{err}");
     let old = StateBlob::new(STATE_KIND, STATE_VERSION + 1, blob.data.clone());
-    assert!(legacy().restore_state(&old).is_err());
+    legacy().restore_state(&old).unwrap_err();
 
     // A different space: same dimension, different parameter names. The restore
     // itself cannot see the space, so the rejection lands at the first sample —
@@ -1837,11 +1831,10 @@ fn a_mismatched_restore_is_a_clean_error() {
     .unwrap();
     let resumed = legacy();
     resumed.restore_state(&blob).unwrap();
-    assert!(
-        resumed
-            .sample_relative(&view(Some(wider.clone())), &meta(12, 5), &wider)
-            .is_err()
-    );
+
+    resumed
+        .sample_relative(&view(Some(wider.clone())), &meta(12, 5), &wider)
+        .unwrap_err();
 
     // A blob saved under a different population size is refused at restore, by
     // the sampler that was explicitly configured for another one.
@@ -1971,9 +1964,9 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
         let mut broken = good.clone();
         corrupt(&mut broken);
         let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &broken).unwrap();
-        let err = legacy()
-            .restore_state(&blob)
-            .expect_err("corruption '{needle}' must be refused");
+        let Err(err) = legacy().restore_state(&blob) else {
+            panic!("corruption '{needle}' must be refused");
+        };
         assert!(
             err.to_string().contains(needle),
             "expected '{needle}' in: {err}"
@@ -1985,7 +1978,7 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
     let mut data = serde_json::to_value(&good).unwrap();
     data["sigma"] = serde_json::Value::Null;
     let blob = StateBlob::new(STATE_KIND, STATE_VERSION, data);
-    assert!(legacy().restore_state(&blob).is_err());
+    legacy().restore_state(&blob).unwrap_err();
 }
 
 // ---- the state round-trip ------------------------------------------------

@@ -3,7 +3,7 @@
 //! failed to carry the signal — the cost of ending a study by returning
 //! `Error::SpaceExhausted` from a sampler.
 
-#![allow(clippy::unwrap_used, reason = "tests may panic")]
+#![expect(clippy::unwrap_used, reason = "tests may panic")]
 
 use atune_core::clock::ManualClock;
 use atune_core::error::Error;

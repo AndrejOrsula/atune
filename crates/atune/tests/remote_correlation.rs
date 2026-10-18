@@ -6,7 +6,6 @@
 //! subscriber can be installed once per process, so this file is its own test
 //! binary and holds one test.
 #![cfg(feature = "remote")]
-#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests may panic")]
 
 use atune::remote::RemoteStorage;
 use atune_core::error::{Error, Result};
@@ -307,7 +306,7 @@ impl tracing::Subscriber for Capture {
 /// through the serialized lifecycle envelope either way: the worker's observer
 /// and the server's log can be joined on it afterwards.
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one cross-process scenario checks every lifecycle correlation path"
 )]
@@ -389,39 +388,31 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
         ("lifecycle.create_replacement", OperationId::new(70_103)),
         ("lifecycle.put_finalized_state", OperationId::new(70_104)),
     ];
-    assert!(
-        low_lifecycle
-            .advance_outbox_with_operation(
-                OutboxAdvanceRequest::new(missing, OutboxPhase::Initial),
-                correlated[0].1,
-            )
-            .is_err()
-    );
-    assert!(
-        low_lifecycle
-            .complete_outbox_effect_with_operation(
-                OutboxEffectCompletion::new(OutboxEffectKey::new(missing, 0)),
-                correlated[1].1,
-            )
-            .is_err()
-    );
-    assert!(
-        low_lifecycle
-            .create_replacement_with_operation(OutboxEffectKey::new(missing, 0), correlated[2].1)
-            .is_err()
-    );
-    assert!(
-        low_lifecycle
-            .put_finalized_state_with_operation(
-                FinalizedStateRequest::new(
-                    missing.trial_id(),
-                    Scope::Trial(missing.trial_id()),
-                    StateBlob::new("test", 1, serde_json::Value::Null),
-                ),
-                correlated[3].1,
-            )
-            .is_err()
-    );
+    low_lifecycle
+        .advance_outbox_with_operation(
+            OutboxAdvanceRequest::new(missing, OutboxPhase::Initial),
+            correlated[0].1,
+        )
+        .expect_err("missing outbox must fail the initial advance");
+    low_lifecycle
+        .complete_outbox_effect_with_operation(
+            OutboxEffectCompletion::new(OutboxEffectKey::new(missing, 0)),
+            correlated[1].1,
+        )
+        .expect_err("missing outbox effect must fail completion");
+    low_lifecycle
+        .create_replacement_with_operation(OutboxEffectKey::new(missing, 0), correlated[2].1)
+        .expect_err("missing outbox effect must fail replacement creation");
+    low_lifecycle
+        .put_finalized_state_with_operation(
+            FinalizedStateRequest::new(
+                missing.trial_id(),
+                Scope::Trial(missing.trial_id()),
+                StateBlob::new("test", 1, serde_json::Value::Null),
+            ),
+            correlated[3].1,
+        )
+        .expect_err("missing trial must fail finalized state publication");
 
     // Every id the worker's own trial events carried.
     let worker_ids: Vec<u64> = events

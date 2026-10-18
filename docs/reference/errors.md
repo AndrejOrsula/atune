@@ -45,16 +45,18 @@ The `?`-able sibling of `TrialPruned`, returned by `TrialCtx::report` / `TrialCt
 
 ### `Error::Incompatible`
 
-**Message:** ``parameter `{param}` is incompatible with the recorded distribution: {reason}``
+**Message:** `` `{param}` is incompatible with the recorded data: {reason} ``
 
-A parameter's distribution is incompatible with the one already recorded for that name in this study.
+A parameter's distribution is incompatible with the one already recorded for that name in this study, or persisted data cannot be adopted by the code reading it.
 
-Numeric bound drift is *accepted*; a change of categorical choice set, of log scaling, or of distribution kind is rejected — see `Distribution::is_compatible_with`.
+For distributions, numeric bound drift is *accepted*; a change of categorical choice set, of log scaling, or of distribution kind is rejected — see `Distribution::is_compatible_with`.
+
+For persisted state, `param` names the state (for example `sampler state`) rather than a parameter. A restore or replacement refuses a blob of another kind or of a schema version the reader does not migrate — see `StateBlob::ensure_schema` — and leaves the stored data untouched.
 
 **Fields**
 
-- `param` — The parameter name.
-- `reason` — Why the two distributions cannot describe the same parameter.
+- `param` — The parameter name, or the persisted state's name.
+- `reason` — Why the two distributions cannot describe the same parameter, or why the persisted data cannot be adopted.
 
 ### `Error::UnknownParam`
 

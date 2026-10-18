@@ -49,8 +49,8 @@
 //! acquisition is `EI × ball-weight`.
 
 use crate::gp::{Gp, euclidean_distance, log_ei, log_std_normal_pdf, std_normal_cdf};
+use crate::normal::standard_normals;
 use atune_core::study::Direction;
-use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 
 /// The analytic Expected Improvement `σ·(φ(z) + z·Φ(z))` of a posterior
@@ -151,32 +151,6 @@ fn log_ball_weight(theta: &[f64], origins: &[Vec<f64>], search_radius: f64) -> f
     max + sum_exp.ln() - count.ln()
 }
 
-/// Two standard-normal deviates from a pair of uniforms via Box–Muller. `u1` must
-/// lie in `(0, 1]` so `ln u1` is finite; both outputs are finite for every
-/// admissible input.
-fn box_muller(u1: f64, u2: f64) -> (f64, f64) {
-    let radius = (-2.0 * u1.ln()).sqrt();
-    let angle = std::f64::consts::TAU * u2;
-    let (sin, cos) = angle.sin_cos();
-    (radius * cos, radius * sin)
-}
-
-/// Draws `dim` standard-normal deviates from `rng`, consuming exactly two
-/// uniforms per pair in `(u1, u2)` order.
-fn standard_normals(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(dim);
-    while out.len() < dim {
-        let u1 = 1.0 - rng.random::<f64>();
-        let u2 = rng.random::<f64>();
-        let (z0, z1) = box_muller(u1, u2);
-        out.push(z0);
-        if out.len() < dim {
-            out.push(z1);
-        }
-    }
-    out
-}
-
 /// Maximizes `log(EI × ball-weight)` over a seeded Gaussian-ball candidate set
 /// around each `origin`, returning the winning unit point, or `None` if no
 /// candidate scored finite (the caller then falls back to the space-filling
@@ -207,7 +181,7 @@ pub(crate) fn select_candidate(
         // is never empty.
         consider(origin.clone(), &mut best);
         for _ in 0..candidates_per_origin {
-            let z = standard_normals(rng, dim);
+            let z = standard_normals(rng, dim, dim);
             let candidate: Vec<f64> = origin
                 .iter()
                 .zip(z.iter())
@@ -221,12 +195,11 @@ pub(crate) fn select_candidate(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
+#[expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "a unit test may unwrap and compare exact constants"
+    reason = "a unit test pins full-precision reference constants"
 )]
+#[allow(clippy::float_cmp, reason = "a unit test compares exact constants")]
 mod tests {
     use super::Surrogates;
     use crate::gp::Gp;

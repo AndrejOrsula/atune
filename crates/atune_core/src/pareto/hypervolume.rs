@@ -23,6 +23,11 @@ pub const MAX_EXACT_HYPERVOLUME_DIM: usize = 3;
 /// (diversity), which no single-objective summary of a multi-objective study
 /// can do. Larger is always better, whatever the directions are.
 ///
+/// Arithmetic near the exponent limits uses scaled volumes with `f64`
+/// precision, so intermediate overflow or underflow need not destroy a
+/// representable result. The final result is `+∞` if it exceeds `f64`'s range,
+/// or zero if it is too small to represent.
+///
 /// # The reference point
 ///
 /// The hypervolume is only defined relative to a point that every solution is
@@ -103,11 +108,22 @@ pub fn hypervolume(
         return Ok(0.0);
     }
 
-    Ok(match dim {
-        1 => hv_1d(&minimised, &reference),
-        2 => hv_2d(&minimised, &reference),
-        _ => hv_3d(&minimised, &reference),
-    })
+    let ordinary: f64 = match dim {
+        1 => hv_1d::<f64>(&minimised, &reference),
+        2 => hv_2d::<f64>(&minimised, &reference),
+        _ => hv_3d::<f64>(&minimised, &reference),
+    };
+    let rows = minimised.iter().map(Vec::as_slice);
+    if !ordinary.is_finite() || super::arithmetic::needs_scaling(&rows, &reference) {
+        let scaled = match dim {
+            1 => hv_1d::<super::arithmetic::Scaled>(&minimised, &reference),
+            2 => hv_2d::<super::arithmetic::Scaled>(&minimised, &reference),
+            _ => hv_3d::<super::arithmetic::Scaled>(&minimised, &reference),
+        };
+        Ok(super::arithmetic::Volume::to_f64(scaled))
+    } else {
+        Ok(ordinary)
+    }
 }
 
 /// The **nadir point** of a set of objective vectors: the componentwise worst
@@ -225,15 +241,18 @@ fn to_min(value: f64, direction: Direction) -> f64 {
 }
 
 /// One objective: the span from the best value to the reference.
-pub(super) fn hv_1d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_1d<V: super::arithmetic::Volume>(points: &[Vec<f64>], reference: &[f64]) -> V {
     let Some(&bound) = reference.first() else {
-        return 0.0;
+        return V::zero();
     };
     let best = points
         .iter()
         .filter_map(|point| point.first().copied())
         .fold(f64::INFINITY, f64::min);
-    (bound - best).max(0.0)
+    if best >= bound {
+        return V::zero();
+    }
+    V::span(bound, best)
 }
 
 /// Two objectives: sort by the first, then walk the staircase, adding one
@@ -241,9 +260,9 @@ pub(super) fn hv_1d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
 ///
 /// `O(N log N)`. Dominated points never improve the running best and so add
 /// nothing, which is why no separate filtering pass is needed.
-pub(super) fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_2d<V: super::arithmetic::Volume>(points: &[Vec<f64>], reference: &[f64]) -> V {
     let (Some(&ref_x), Some(&ref_y)) = (reference.first(), reference.get(1)) else {
-        return 0.0;
+        return V::zero();
     };
     let mut sorted: Vec<(f64, f64)> = points
         .iter()
@@ -251,11 +270,11 @@ pub(super) fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
         .collect();
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    let mut area = 0.0;
+    let mut area = V::zero();
     let mut ceiling = ref_y;
     for (x, y) in sorted {
         if y < ceiling {
-            area += (ref_x - x) * (ceiling - y);
+            area = area + V::span(ref_x, x) * V::span(ceiling, y);
             ceiling = y;
         }
     }
@@ -268,17 +287,17 @@ pub(super) fn hv_2d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
 /// the dominated region is a prism whose cross-section is the 2-D hypervolume of
 /// every point with `z ≤ z_k`. Summing `area × thickness` over the slabs is
 /// exact. `O(N² log N)` — one 2-D sweep per slab.
-pub(super) fn hv_3d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
+pub(super) fn hv_3d<V: super::arithmetic::Volume>(points: &[Vec<f64>], reference: &[f64]) -> V {
     let Some(&ref_z) = reference.get(2) else {
-        return 0.0;
+        return V::zero();
     };
-    let mut sorted: Vec<&Vec<f64>> = points.iter().collect();
+    let mut sorted: Vec<&[f64]> = points.iter().map(Vec::as_slice).collect();
     sorted.sort_by(|a, b| match (a.get(2), b.get(2)) {
         (Some(x), Some(y)) => x.total_cmp(y),
         _ => core::cmp::Ordering::Equal,
     });
 
-    let mut total = 0.0;
+    let mut total = V::zero();
     for (index, point) in sorted.iter().enumerate() {
         let Some(&z) = point.get(2) else {
             continue;
@@ -287,8 +306,7 @@ pub(super) fn hv_3d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
             .get(index + 1)
             .and_then(|next| next.get(2).copied())
             .unwrap_or(ref_z);
-        let thickness = z_next - z;
-        if thickness <= 0.0 {
+        if z_next <= z {
             continue;
         }
         let slab: Vec<Vec<f64>> = sorted
@@ -297,7 +315,7 @@ pub(super) fn hv_3d(points: &[Vec<f64>], reference: &[f64]) -> f64 {
             .iter()
             .filter_map(|p| Some(vec![*p.first()?, *p.get(1)?]))
             .collect();
-        total += hv_2d(&slab, reference) * thickness;
+        total = total + hv_2d::<V>(&slab, reference) * V::span(z_next, z);
     }
     total
 }

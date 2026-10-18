@@ -236,12 +236,6 @@ pub fn doc_summary(generator: &'static str, attrs: &[Attribute]) -> Result<Optio
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{cfg_feature, doc_summary, items, walk};
 

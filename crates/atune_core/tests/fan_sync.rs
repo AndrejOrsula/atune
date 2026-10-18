@@ -5,12 +5,7 @@
 //! in segments that end at each sync step, so a prune there stops every
 //! replicate; each segment resumes a replicate from its own checkpoint.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
-    reason = "an integration test may panic and compare exact constants"
-)]
+#![expect(clippy::unwrap_used, reason = "integration test helpers may unwrap")]
 
 use atune_core::clock::ManualClock;
 use atune_core::error::{Error, Result};

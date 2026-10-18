@@ -52,7 +52,7 @@
 // the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 use super::kernel::{euclidean_distance, matern52, matern52_dlengthscale};
-use super::linalg::Cholesky;
+use super::linalg::{Cholesky, count_as_f64, dot};
 use super::logei::HALF_LN_2PI;
 use atune_core::seed::{rng_from_seed, seed_for_name};
 use rand::RngExt;
@@ -123,17 +123,6 @@ pub(crate) struct Hyperparameters {
     pub(crate) signal_variance: f64,
     /// The observation noise `σ_n²`.
     pub(crate) noise_variance: f64,
-}
-
-/// `n` as an `f64` without a lossy `as` cast (`n` is capped at the training
-/// bound, well within `u32`).
-fn n_as_f64(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
-}
-
-/// The dot product of two equal-length vectors (walks the shorter one).
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
 /// A linear interpolation `a + (b − a)·t` for `t ∈ [0, 1]`.
@@ -220,14 +209,14 @@ fn lml_value_dists(
     let alpha = chol.solve(targets);
     let quad = dot(targets, &alpha);
     let logdet = chol.log_det();
-    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - n_as_f64(n) * HALF_LN_2PI)
+    Some(0.5f64.mul_add(-quad, -0.5 * logdet) - count_as_f64(n) * HALF_LN_2PI)
 }
 
 /// The log marginal likelihood **and** its gradient in log-hyperparameters, from
 /// precomputed distances.
 ///
 /// `None` when `K` cannot be factored even after the jitter escalation.
-#[allow(
+#[expect(
     clippy::similar_names,
     reason = "sf2/sn2 mirror the standard GP hyperparameter names σ_f² and σ_n²"
 )]
@@ -247,7 +236,7 @@ fn lml_grad_dists(
     let kinv = chol.inverse();
     let quad = dot(targets, &alpha);
     let logdet = chol.log_det();
-    let lml = 0.5f64.mul_add(-quad, -0.5 * logdet) - n_as_f64(n) * HALF_LN_2PI;
+    let lml = 0.5f64.mul_add(-quad, -0.5 * logdet) - count_as_f64(n) * HALF_LN_2PI;
 
     let dkl = dkernel_dl_matrix(dists, l, sf2);
     let t_l = trace_term(&alpha, &kinv, &dkl, n);
@@ -470,12 +459,9 @@ pub(crate) fn fit_hyperparameters(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
+#[expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    clippy::many_single_char_names,
-    reason = "tests may compare exact constants, unwrap, and use math-style names"
+    reason = "tests pin full-precision reference constants"
 )]
 mod tests {
     use super::{HyperFit, fit_hyperparameters, lml_and_gradient, log_marginal_likelihood};

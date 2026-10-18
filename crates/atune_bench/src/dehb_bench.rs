@@ -305,7 +305,7 @@ impl MultiFidelity {
     /// standard shape of a learning curve's remaining error, which is what a
     /// fidelity *is*.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "a fidelity is a resource count in the tens or thousands, exact in f64"
     )]
@@ -342,7 +342,7 @@ impl MultiFidelity {
 
     /// The displaced proxy bowl at unit coordinates `units`:
     /// `bias · mean_i (uᵢ − cᵢ)²`.
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "the dimension count is tiny; casting it to f64 is exact"
     )]
@@ -398,7 +398,7 @@ impl MultiFidelity {
     /// dominates the ordering. This is the number that says the fixture is not
     /// handing multi-fidelity search a free win.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -659,7 +659,10 @@ pub fn fidelity_schedule(problem: &MultiFidelity, jobs: usize, seed: u64) -> Res
         let meta = TrialMeta::derive(TrialId::new(n + 1), TrialNumber::new(n), seed);
         let space = dehb.infer_relative_space(&view)?;
         dehb.sample_relative(&view, &meta, &space)?;
-        schedule.push(dehb.target_fidelity(n).unwrap_or(problem.max_fidelity()));
+        schedule.push(
+            dehb.target_fidelity(n)
+                .unwrap_or_else(|| problem.max_fidelity()),
+        );
     }
     Ok(schedule)
 }
@@ -750,7 +753,7 @@ fn report_from_study(problem: &MultiFidelity, study: &Study, label: &str) -> Res
 /// definition; `0.0` for a degenerate sample (fewer than two points, or a
 /// constant series) rather than a `NaN` that would silently pass a band check.
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "a sample count is a test-scale integer, exact in f64"
 )]
@@ -777,7 +780,7 @@ fn spearman(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// Average ranks (`0`-based) of `values`, ties sharing their mean rank.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "a rank index is a test-scale integer, exact in f64"
 )]
@@ -804,7 +807,7 @@ fn ranks(values: &[f64]) -> Vec<f64> {
 /// fidelity sees the same wobble (a training run is reproducible, not re-rolled).
 ///
 /// Quantizes each unit coordinate to 2²⁰ buckets and folds them together.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the coordinate is clamped into [0, 1] before scaling, so the cast is in range"
@@ -819,7 +822,7 @@ fn config_key(units: &[f64]) -> u64 {
 }
 
 /// A bounded deterministic wobble in `[-1, 1)`, keyed by `(config, fidelity, seed)`.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
@@ -830,7 +833,7 @@ fn unit_noise(config: u64, fidelity: u64, seed: u64) -> f64 {
 
 /// A deterministic draw in `[0, 1)` keyed by `(seed, index)` — the uniform sample
 /// [`MultiFidelity::rank_correlation`] measures over.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
@@ -850,12 +853,7 @@ const fn splitmix64(x: u64) -> u64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    clippy::cast_precision_loss,
-    reason = "unit tests may panic, compare exact constants and cast small counts"
-)]
+#[allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 mod tests {
     use super::{DeKnobs, MultiFidelity, fidelity_schedule, run_dehb, run_full_fidelity};
     use crate::sampler::SamplerKind;

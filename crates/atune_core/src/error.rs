@@ -58,16 +58,26 @@ pub enum Error {
     TrialPaused,
 
     /// A parameter's distribution is incompatible with the one already
-    /// recorded for that name in this study.
+    /// recorded for that name in this study, or persisted data cannot be
+    /// adopted by the code reading it.
     ///
-    /// Numeric bound drift is *accepted*; a change of categorical choice set,
-    /// of log scaling, or of distribution kind is rejected — see
+    /// For distributions, numeric bound drift is *accepted*; a change of
+    /// categorical choice set, of log scaling, or of distribution kind is
+    /// rejected — see
     /// [`Distribution::is_compatible_with`](crate::space::Distribution::is_compatible_with).
-    #[error("parameter `{param}` is incompatible with the recorded distribution: {reason}")]
+    ///
+    /// For persisted state, `param` names the state (for example
+    /// `sampler state`) rather than a parameter. A restore or replacement
+    /// refuses a blob of another kind or of a schema version the reader does
+    /// not migrate — see
+    /// [`StateBlob::ensure_schema`](crate::storage::StateBlob::ensure_schema) —
+    /// and leaves the stored data untouched.
+    #[error("`{param}` is incompatible with the recorded data: {reason}")]
     Incompatible {
-        /// The parameter name.
+        /// The parameter name, or the persisted state's name.
         param: String,
-        /// Why the two distributions cannot describe the same parameter.
+        /// Why the two distributions cannot describe the same parameter, or
+        /// why the persisted data cannot be adopted.
         reason: String,
     },
 
@@ -236,7 +246,6 @@ impl Error {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{Error, Result};
 

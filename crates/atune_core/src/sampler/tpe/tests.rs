@@ -7,19 +7,17 @@
 //! identically. The heavy tests run sequentially with a fixed seed, so they are
 //! deterministic computations rather than statistical flukes.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
     clippy::needless_pass_by_value,
-    reason = "tests may panic, compare exact constants, average small counts, and take spaces by value for readability"
+    reason = "tests average small counts and take spaces by value for readability"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
+use super::motpe::{motpe_reference, split_multi_objective};
 use super::{
-    Draw, Obs, ParamEstimator, Tpe, decompose, linear_split_point, motpe_reference, normalize_loss,
-    recency_weights, split_multi_objective, split_point,
+    Draw, Obs, ParamEstimator, Tpe, decompose, linear_split_point, normalize_loss, recency_weights,
+    split_point,
 };
 use crate::clock::ManualClock;
 use crate::error::Result;
@@ -165,22 +163,20 @@ fn invalid_tpe_configuration_is_rejected_at_use() {
         Tpe::new().with_prior_weight(f64::INFINITY),
         Tpe::new().with_prior_weight(0.0),
     ] {
-        assert!(sampler.infer_relative_space(&view).is_err());
-        assert!(sampler.sample_relative(&view, &trial, &space).is_err());
-        assert!(
-            sampler
-                .sample_independent(&view, &trial, "x", &dist)
-                .is_err()
-        );
+        sampler.infer_relative_space(&view).unwrap_err();
+        sampler.sample_relative(&view, &trial, &space).unwrap_err();
+        sampler
+            .sample_independent(&view, &trial, "x", &dist)
+            .unwrap_err();
     }
 
     // Zero is normalized by the existing infallible candidate builder, and a
     // deliberately huge count remains accepted because startup sampling does
     // not allocate or iterate over candidates.
     let normalized = Tpe::new().with_ei_candidates(0);
-    assert!(normalized.sample_relative(&view, &trial, &space).is_ok());
+    normalized.sample_relative(&view, &trial, &space).unwrap();
     let intentional = Tpe::new().with_ei_candidates(usize::MAX);
-    assert!(intentional.sample_relative(&view, &trial, &space).is_ok());
+    intentional.sample_relative(&view, &trial, &space).unwrap();
 }
 
 /// The direction normalization: minimize keeps the value, maximize flips it, so
@@ -271,7 +267,7 @@ fn model_group_samples_near_the_good_region() {
             loss: objective,
             losses: vec![objective],
             violation: 0.0,
-            coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
+            coords: BTreeMap::from([(name.to_owned(), Draw::Unit(x))]),
             pending: false,
             moved: false,
         });
@@ -567,7 +563,7 @@ fn a_resumed_study_continues_identically_through_memstorage() {
     // with a fresh TPE, run 20 more.
     let storage = Arc::new(MemStorage::new());
     let first = Study::builder()
-        .storage(storage.clone())
+        .storage(Arc::<MemStorage>::clone(&storage))
         .sampler(Arc::new(Tpe::new()))
         .clock(Arc::new(ManualClock::new(0)))
         .budget(Budget::trials(20))
@@ -617,38 +613,15 @@ fn a_resumed_study_continues_identically_through_memstorage() {
 fn a_journal_reopen_reconstructs_tpe_deterministically() {
     use crate::storage::JournalStorage;
 
-    struct TempDir {
-        path: std::path::PathBuf,
-    }
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "atune-tpe-{tag}-{}-{:?}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-        fn file(&self) -> std::path::PathBuf {
-            self.path.join("study.jsonl")
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
     // Run the whole tear-down-and-resume procedure on a fresh journal: 20
     // trials, drop *everything*, reopen the file, load, run 20 more.
     let split_run = |tag: &str| -> BTreeMap<u64, Assignment> {
-        let dir = TempDir::new(tag);
+        let dir = crate::test_support::TempDir::new(&format!("tpe-{tag}"));
         let id = {
             let first = Study::builder()
-                .storage(Arc::new(JournalStorage::open(dir.file()).unwrap()))
+                .storage(Arc::new(
+                    JournalStorage::open(dir.join("study.jsonl")).unwrap(),
+                ))
                 .sampler(Arc::new(Tpe::new()))
                 .clock(Arc::new(ManualClock::new(0)))
                 .budget(Budget::trials(20))
@@ -663,7 +636,9 @@ fn a_journal_reopen_reconstructs_tpe_deterministically() {
             id
         };
         let resumed = Study::builder()
-            .storage(Arc::new(JournalStorage::open(dir.file()).unwrap()))
+            .storage(Arc::new(
+                JournalStorage::open(dir.join("study.jsonl")).unwrap(),
+            ))
             .sampler(Arc::new(Tpe::new()))
             .clock(Arc::new(ManualClock::new(0)))
             .budget(Budget::trials(40))
@@ -879,7 +854,7 @@ fn a_feasibility_first_split_samples_the_feasible_region() {
                     } else {
                         0.0
                     },
-                    coords: [(name.to_owned(), Draw::Unit(x))].into_iter().collect(),
+                    coords: BTreeMap::from([(name.to_owned(), Draw::Unit(x))]),
                     pending: false,
                     moved: false,
                 }
@@ -970,7 +945,7 @@ fn a_constraint_aware_study_concentrates_on_the_constrained_optimum() {
 fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
     let storage = Arc::new(crate::storage::MemStorage::new());
     let first = Study::builder()
-        .storage(storage.clone())
+        .storage(Arc::<crate::storage::MemStorage>::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
         .budget(Budget::trials(5))
         .create(
@@ -992,7 +967,7 @@ fn a_loaded_study_hydrates_constraints_only_for_a_sampler_that_reads_them() {
 
     let constraint_rows = |tpe: Tpe| {
         let loaded = Study::builder()
-            .storage(storage.clone())
+            .storage(Arc::<crate::storage::MemStorage>::clone(&storage))
             .sampler(Arc::new(tpe))
             .clock(Arc::new(ManualClock::new(0)))
             .load(id)
@@ -1066,6 +1041,7 @@ fn mixed_study(sampler: Tpe, seed: u64, trials: u64) -> Study {
 }
 
 /// An FNV-1a digest of every sampled value's exact bits, in trial order.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut eat = |bytes: &[u8]| {
@@ -1257,7 +1233,7 @@ fn sharpening_stands_aside_once_the_space_moved() {
                     loss: objective,
                     losses: vec![objective],
                     violation: 0.0,
-                    coords: [("x".to_owned(), Draw::Unit(x))].into_iter().collect(),
+                    coords: BTreeMap::from([("x".to_owned(), Draw::Unit(x))]),
                     pending: false,
                     moved: moved_at == Some(k),
                 }

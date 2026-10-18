@@ -70,7 +70,7 @@ pub fn reward(round: u64, x: f64, noise_amp: f64, seed: u64) -> f64 {
 
 /// The arm index whose value equals `x` (the online tuner only ever suggests an
 /// arm value), or `ARMS.len()` if it matches none (never, in practice).
-#[allow(
+#[expect(
     clippy::float_cmp,
     reason = "x is one of the exact ARMS values the tuner suggested, so equality is exact"
 )]
@@ -99,7 +99,7 @@ pub struct OnlineReport {
 ///
 /// If the tuner configuration is invalid (it is not — `window ≥ 1`, finite arms).
 #[must_use]
-#[allow(
+#[expect(
     clippy::expect_used,
     reason = "the tuner config is a compile-time constant and always valid"
 )]
@@ -171,7 +171,7 @@ pub fn run_static_best(noise_amp: f64, seed: u64) -> (usize, f64) {
 ///
 /// If the tuner configuration is invalid (it is not).
 #[must_use]
-#[allow(
+#[expect(
     clippy::expect_used,
     reason = "the tuner config is a compile-time constant and always valid"
 )]
@@ -223,7 +223,7 @@ pub fn ablation_row(seed: u64, noise_amp: f64, window: u32, c: f64, period: u32)
 }
 
 /// A bounded deterministic wobble in `[-1, 1)`, keyed by `(seed, round)`.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "only the top 53 bits are taken, which form an exact f64 mantissa"
 )]
@@ -242,11 +242,7 @@ const fn splitmix64(x: u64) -> u64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "unit tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 mod tests {
     use super::{ARMS, optimal_arm, reward, run_online, run_static_best, x_star};
 

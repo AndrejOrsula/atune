@@ -554,11 +554,6 @@ pub fn validate_finalization_guard(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "pure planner tests may panic"
-)]
 mod tests {
     use super::*;
 
@@ -608,10 +603,8 @@ mod tests {
             validate_guarded_access(None, study(), None, FinalizationWriteKind::Owned),
             Err(Error::LeaseLost)
         ));
-        assert!(
-            validate_guarded_access(None, study(), None, FinalizationWriteKind::CanonicalState)
-                .is_ok()
-        );
+        validate_guarded_access(None, study(), None, FinalizationWriteKind::CanonicalState)
+            .expect("unguarded canonical-state writes are allowed");
     }
 
     #[test]
@@ -642,7 +635,8 @@ mod tests {
         let study = study();
         let held = state_blob(3, 4, true, true);
         let current = read_finalization_observation(study, Some(&held)).unwrap();
-        assert!(validate_finalization_observation(current, current).is_ok());
+        validate_finalization_observation(current, current)
+            .expect("matching finalization observations are valid");
         assert!(
             validate_finalization_observation(
                 current,
@@ -680,7 +674,8 @@ mod tests {
             )
             .is_err()
         );
-        assert!(plan_finalization_renew(Some(&released), token).is_err());
+        plan_finalization_renew(Some(&released), token)
+            .expect_err("released finalization cannot be renewed");
     }
 
     #[test]
@@ -691,14 +686,16 @@ mod tests {
             FINALIZATION_BLOB_VERSION,
             serde_json::json!({"held": true}),
         );
-        assert!(read_finalization_observation(study, Some(&malformed)).is_err());
+        read_finalization_observation(study, Some(&malformed))
+            .expect_err("malformed finalization observation is rejected");
         let incompatible = StateBlob::new("other", 1, serde_json::json!({}));
         assert!(matches!(
             read_finalization_observation(study, Some(&incompatible)),
             Err(Error::Incompatible { .. })
         ));
         let contradiction = state_blob(0, 1, false, false);
-        assert!(read_finalization_observation(study, Some(&contradiction)).is_err());
+        read_finalization_observation(study, Some(&contradiction))
+            .expect_err("contradictory finalization observation is rejected");
     }
 
     #[test]

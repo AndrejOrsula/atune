@@ -1,6 +1,8 @@
-// Without the `system` feature the journal backend does not exist and this
-// whole file compiles away; keep the empty crate documentation-clean.
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "without the `system` feature this whole file compiles away, and the empty crate has \
+              nothing to document"
+)]
 #![cfg(feature = "system")]
 //! Concurrency and locking, across **real processes**.
 //!
@@ -33,12 +35,14 @@
 //! exclusive-create/atomic-rename lease serialises genuinely separate address
 //! spaces — is what this file adds.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     reason = "a failing assertion is the point of a test"
 )]
+
+mod support;
 
 use atune_core::clock::{Clock, ManualClock};
 use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -53,38 +57,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-// =========================================================================
-// a self-cleaning temp directory
-// =========================================================================
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "atune-journal-conc-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use support::TempDir;
 
 /// How many worker processes each contention test spawns.
 const WORKERS: usize = 4;
@@ -599,10 +572,9 @@ fn a_legacy_lock_times_out_until_manually_removed() {
         err.to_string().contains("timed out"),
         "expected a clean timeout, got: {err}"
     );
-    assert!(
-        lock_path.symlink_metadata().is_ok(),
-        "a within-grace lock must be left in place, not broken"
-    );
+    lock_path
+        .symlink_metadata()
+        .expect("a within-grace lock must be left in place, not broken");
 
     // Even an extreme clock jump does not change that fail-closed decision.
     clock.set(ACQUIRED_AT + GRACE + 1);
@@ -611,10 +583,9 @@ fn a_legacy_lock_times_out_until_manually_removed() {
         err.to_string().contains("timed out"),
         "a legacy lock must not be stolen after a clock jump, got: {err}"
     );
-    assert!(
-        lock_path.symlink_metadata().is_ok(),
-        "a legacy lock must remain until manual cleanup"
-    );
+    lock_path
+        .symlink_metadata()
+        .expect("a legacy lock must remain until manual cleanup");
 
     // Coordinated cleanup is explicit for the pre-lease representation.
     std::fs::remove_file(&lock_path).unwrap();

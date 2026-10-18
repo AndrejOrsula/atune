@@ -1,13 +1,15 @@
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used,
     reason = "the PTY regression test reports its own fixture and transcript failures"
 )]
 #![cfg_attr(
     not(target_os = "linux"),
-    allow(dead_code),
-    reason = "the util-linux PTY implementation is Linux-only"
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "the util-linux PTY implementation is Linux-only"
+    )
 )]
 //! End-to-end proof for `atune top` in a real pseudo-terminal.
 //!

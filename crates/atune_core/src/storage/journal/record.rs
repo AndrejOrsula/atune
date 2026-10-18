@@ -115,33 +115,33 @@ impl<'de> Deserialize<'de> for JsonF64 {
         impl Visitor<'_> for AnyFloat {
             type Value = JsonF64;
 
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
             }
 
-            fn visit_f64<E: de::Error>(self, value: f64) -> core::result::Result<JsonF64, E> {
-                Ok(JsonF64(value))
+            fn visit_f64<E: de::Error>(self, v: f64) -> core::result::Result<JsonF64, E> {
+                Ok(JsonF64(v))
             }
 
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "a JSON integer that large is already beyond f64's exact range; the \
                           alternative is refusing to read it at all"
             )]
-            fn visit_i64<E: de::Error>(self, value: i64) -> core::result::Result<JsonF64, E> {
-                Ok(JsonF64(value as f64))
+            fn visit_i64<E: de::Error>(self, v: i64) -> core::result::Result<JsonF64, E> {
+                Ok(JsonF64(v as f64))
             }
 
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "see visit_i64: the value is read as closely as f64 allows"
             )]
-            fn visit_u64<E: de::Error>(self, value: u64) -> core::result::Result<JsonF64, E> {
-                Ok(JsonF64(value as f64))
+            fn visit_u64<E: de::Error>(self, v: u64) -> core::result::Result<JsonF64, E> {
+                Ok(JsonF64(v as f64))
             }
 
-            fn visit_str<E: de::Error>(self, value: &str) -> core::result::Result<JsonF64, E> {
-                match value {
+            fn visit_str<E: de::Error>(self, v: &str) -> core::result::Result<JsonF64, E> {
+                match v {
                     "NaN" => Ok(JsonF64(f64::NAN)),
                     "Infinity" => Ok(JsonF64(f64::INFINITY)),
                     "-Infinity" => Ok(JsonF64(f64::NEG_INFINITY)),
@@ -337,7 +337,7 @@ pub(super) enum TerminalOutcomeOp {
 /// One line of a journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "kebab-case")]
-#[allow(
+#[expect(
     clippy::large_enum_variant,
     reason = "a line is transiently encoded or decoded once; boxing would complicate the persisted mirror"
 )]
@@ -750,11 +750,6 @@ pub(super) fn decode_limited(bytes: &[u8], at_byte: u64, limits: JournalLimits) 
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "focused record-format tests use direct assertions"
-)]
 mod tests {
     use super::{
         CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, Distribution, Line, Op, OpRecord, StudyConfig,

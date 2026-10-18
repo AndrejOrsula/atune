@@ -79,11 +79,6 @@ pub fn run(mode: Mode) -> Result<(), Vec<Error>> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "registry assertions use fixed in-memory values"
-)]
 mod tests {
     use super::generators;
     use std::collections::BTreeSet;

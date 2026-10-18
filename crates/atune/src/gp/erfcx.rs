@@ -10,11 +10,11 @@
 //!
 //! # Method (two regimes, `~1e-12`-accurate or better on `x ≥ 0`)
 //!
-//! - **`0 ≤ x < `[`ASYMPTOTIC_THRESHOLD`]** — the product `exp(x²)·erfc(x)` is
+//! - **<code>0 ≤ x < [ASYMPTOTIC_THRESHOLD]</code>** — the product `exp(x²)·erfc(x)` is
 //!   evaluated directly with `libm`'s FDLIBM `erfc` (sub-ULP) and `exp`. Below
 //!   the threshold `x² < 676 < 709`, so `exp(x²)` is finite and the product is
 //!   accurate to ~1 ULP.
-//! - **`x ≥ `[`ASYMPTOTIC_THRESHOLD`]** — the direct product would overflow, so
+//! - **<code>x ≥ [ASYMPTOTIC_THRESHOLD]</code>** — the direct product would overflow, so
 //!   the asymptotic series
 //!   `erfcx(x) = 1/(x√π)·Σ_{k≥0} (−1)^k (2k−1)!! / (2x²)^k` is summed instead. It
 //!   is an *asymptotic* (eventually divergent) series, so the sum stops as soon
@@ -45,7 +45,7 @@ pub const ASYMPTOTIC_THRESHOLD: f64 = 26.0;
 
 /// The largest number of asymptotic-series terms summed before giving up.
 ///
-/// A guard, not a tuning knob: at `x ≥ `[`ASYMPTOTIC_THRESHOLD`] the series
+/// A guard, not a tuning knob: at <code>x ≥ [ASYMPTOTIC_THRESHOLD]</code> the series
 /// reaches full precision in well under ten terms and the divergence test stops
 /// it earlier still, so this bound is never the reason the sum ends. It exists
 /// only so the loop is provably finite.
@@ -104,11 +104,9 @@ pub fn erfcx(x: f64) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
+#[expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
+    reason = "tests pin full-precision reference constants"
 )]
 mod tests {
     use super::{ASYMPTOTIC_THRESHOLD, erfcx};

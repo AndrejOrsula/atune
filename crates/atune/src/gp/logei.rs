@@ -215,12 +215,11 @@ pub fn log_ei(mean: f64, sigma: f64, best: f64, direction: Direction) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
+#[expect(
     clippy::excessive_precision,
-    clippy::float_cmp,
-    reason = "tests may compare exact constants and unwrap"
+    reason = "tests pin full-precision reference constants"
 )]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{
         HALF_LN_2PI, NEG_INV_SQRT_EPS, log_ei, log_h, log_std_normal_cdf, log_std_normal_pdf,

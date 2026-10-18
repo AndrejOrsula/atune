@@ -69,7 +69,6 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::finding_lines;
     use atune_core::id::{StudyId, TrialId, TrialNumber};

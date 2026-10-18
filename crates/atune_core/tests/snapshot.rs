@@ -1,6 +1,6 @@
 //! Canonical hydrated observation regressions.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     clippy::panic,
     clippy::unwrap_used,
@@ -312,7 +312,7 @@ fn assert_hydrated_constraints_fan_and_policy(storage: Arc<dyn Storage>) {
     // prefix selector.
     put_policy(storage.as_ref(), study, "late", &late_policy);
 
-    let reader = StudyReader::new(storage.clone(), study).expect("read hydrated study");
+    let reader = StudyReader::new(Arc::clone(&storage), study).expect("read hydrated study");
     let snapshot = reader.snapshot();
     assert_eq!(snapshot.consistency(), SnapshotConsistency::Atomic);
     let feasible_view = snapshot
@@ -664,7 +664,8 @@ fn source_compatible_default_snapshot_has_bounded_structural_reads() {
     let discovered_policy = Open::linear(0.0..=1.0).up();
     put_policy(storage.as_ref(), study, "discovered", &discovered_policy);
 
-    let reader = StudyReader::new(storage.clone(), study).expect("read study");
+    let reader =
+        StudyReader::new(Arc::<DefaultOnlyStorage>::clone(&storage), study).expect("read study");
     assert_eq!(reader.consistency(), SnapshotConsistency::BestEffort);
     assert_eq!(
         reader
@@ -745,7 +746,7 @@ fn reader_refresh_failure_preserves_previous_snapshot() {
         .create_study(StudyConfig::new("refresh-failure"))
         .expect("create study");
     let trial = complete_trial(storage.as_ref(), study, 1.0);
-    let mut reader = StudyReader::new(storage.clone(), study).expect("read study");
+    let mut reader = StudyReader::new(Arc::clone(&storage), study).expect("read study");
     let before = reader.snapshot().clone();
 
     storage
@@ -766,7 +767,8 @@ fn reader_refresh_reuses_the_immutable_study_config() {
         .create_study(StudyConfig::new("config-immutable"))
         .expect("create study");
     complete_trial(storage.as_ref(), study, 1.0);
-    let mut reader = StudyReader::new(storage.clone(), study).expect("read study");
+    let mut reader =
+        StudyReader::new(Arc::<DefaultOnlyStorage>::clone(&storage), study).expect("read study");
     assert_eq!(storage.config_reads(), 1);
 
     reader.refresh().expect("refresh study");
@@ -782,11 +784,12 @@ fn reader_uses_only_config_and_snapshot_seams_and_preserves_failed_refresh() {
     complete_trial(backend.as_ref(), study, 1.0);
 
     let spy = Arc::new(ReaderStorageSpy::new(backend));
-    let mut reader = StudyReader::new(spy.clone(), study).expect("read study");
+    let mut reader =
+        StudyReader::new(Arc::<ReaderStorageSpy>::clone(&spy), study).expect("read study");
     let before = reader.snapshot().clone();
     reader.refresh().expect("refresh study");
     spy.fail_next_snapshot();
-    assert!(reader.refresh().is_err(), "failed read must be returned");
+    reader.refresh().expect_err("failed read must be returned");
 
     assert_eq!(reader.snapshot(), &before);
     assert_eq!(spy.config_reads(), 1, "refresh retains the original config");
@@ -1065,7 +1068,7 @@ fn assert_refresh_catches_state_only_writes<F>(
 #[test]
 fn mem_reader_refreshes_state_only_constraint_fan_and_policy_writes() {
     let storage = Arc::new(MemStorage::new());
-    assert_refresh_catches_state_only_writes(storage.clone().as_ref(), storage, || {});
+    assert_refresh_catches_state_only_writes(Arc::clone(&storage).as_ref(), storage, || {});
 }
 
 #[test]
@@ -1334,7 +1337,7 @@ fn snapshot_emits_structural_counts_once_per_read() {
     let _pending = create_pending(storage.as_ref(), study, 7, 2.0);
 
     tracing::subscriber::with_default(capture, || {
-        StudyReader::new(storage.clone(), study).expect("read study");
+        StudyReader::new(Arc::<MemStorage>::clone(&storage), study).expect("read study");
     });
 
     let events = events.lock().expect("metric capture lock").clone();
@@ -1827,7 +1830,7 @@ fn lineage_uses_one_hydrated_snapshot_and_preserves_genealogy() {
     );
 
     let study = StudyBuilder::new()
-        .storage(storage.clone())
+        .storage(Arc::<LineageStorageSpy>::clone(&storage))
         .load(study_id)
         .expect("load study");
     assert_eq!(storage.snapshot_reads(), 0, "load uses the raw resume seam");

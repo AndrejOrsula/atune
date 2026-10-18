@@ -24,13 +24,14 @@
 //! rather than as exact goldens. That is the same tolerance stance the design
 //! reserves for the faer-backed numeric paths.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants, and cast a tiny schedule length to f64"
+    reason = "an integration test may unwrap and casts a tiny schedule length to `f64`"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "an integration test compares exact constants"
 )]
 
 use atune_bench::pbt_bench::{Member, ScheduleProblem, random_search_best, run_pbt, tuned_pbt};

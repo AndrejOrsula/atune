@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration assertions"
-)]
+#![expect(clippy::unwrap_used, reason = "integration assertions")]
 //! Output publication must never overwrite a study or its storage sidecars.
 
 use std::path::Path;

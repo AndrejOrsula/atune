@@ -100,7 +100,7 @@ fn numeric_projected(
 fn numeric_value(value: ParamValue) -> Option<f64> {
     match value {
         ParamValue::F64(v) if v.is_finite() => Some(v),
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "parameter magnitudes in a real study are far below 2^53; this feeds a \
                       heuristic ratio test, not exact arithmetic"
@@ -162,7 +162,7 @@ fn enough_evidence(values_len: usize, top_len: usize) -> bool {
 /// compared as the *stored* fields of one distribution, never as the result
 /// of arithmetic on two different values, so there is no rounding to be
 /// fooled by.
-#[allow(
+#[expect(
     clippy::float_cmp,
     reason = "comparing a distribution's own stored low/high fields for exact degeneracy, not \
               two independently computed floats"
@@ -473,7 +473,7 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
 const EXACT_F64_WINDOW: i64 = 1 << 53;
 
 /// `i64 -> f64`, only when the value is exactly representable.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "guarded: |v| <= 2^53 makes the conversion exact"
 )]
@@ -483,12 +483,12 @@ fn exact_f64(v: i64) -> Option<f64> {
 
 /// `f64 -> i64`, only for a finite integral value inside the exact window —
 /// the checked-conversion idiom `suggest_cat` established: never a bare cast.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "guarded: finite, integral, |v| <= 2^53"
 )]
 fn exact_i64(v: f64) -> Option<i64> {
-    #[allow(clippy::cast_precision_loss, reason = "2^53 is exactly representable")]
+    #[expect(clippy::cast_precision_loss, reason = "2^53 is exactly representable")]
     let window = EXACT_F64_WINDOW as f64;
     (v.is_finite() && v.fract() == 0.0 && v.abs() <= window).then_some(v as i64)
 }
@@ -727,7 +727,7 @@ fn scale_mismatch_for(
 /// An `i64` bound's `f64` projection, for the decade-span ratio test.
 /// Declared bounds of a real study are far below `2^53`, so this is a
 /// heuristic-comparison cast, not exact arithmetic.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "declared bounds of a real int_log parameter are far below 2^53; this feeds a \
               heuristic ratio test, not exact arithmetic"

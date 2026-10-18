@@ -12,6 +12,7 @@
 //! under `references/` were consulted for the canonical formulae and domains,
 //! none of their code is used.
 
+use crate::kernel;
 use atune_core::Result;
 use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use std::f64::consts::{E, PI};
@@ -308,7 +309,7 @@ impl Problem {
         Self::build(
             &format!("sphere{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
-            |x| x.iter().map(|v| v * v).sum(),
+            kernel::sphere,
             0.0,
         )
     }
@@ -329,7 +330,7 @@ impl Problem {
         let mut problem = Self::build(
             &format!("shifted_sphere{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
-            |x| x.iter().map(|v| v * v).sum(),
+            kernel::sphere,
             0.0,
         );
         problem.offsets = (0..dim)
@@ -356,7 +357,7 @@ impl Problem {
     /// `docs/project/contributing.md#numerical-validation`).
     /// Minimum `0` at `c`.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "the dimension count and index are tiny; casting to f64 is exact"
     )]
@@ -393,7 +394,7 @@ impl Problem {
     /// origin. A learning sampler should still beat random here, by a smaller
     /// margin than on the sphere.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "the dimension count is tiny; casting it to f64 is exact"
     )]
@@ -401,12 +402,7 @@ impl Problem {
         Self::build(
             &format!("rastrigin{dim}d"),
             Self::boxed(dim, -5.12, 5.12),
-            |x| {
-                10.0 * x.len() as f64
-                    + x.iter()
-                        .map(|v| v.mul_add(*v, -10.0 * (2.0 * PI * v).cos()))
-                        .sum::<f64>()
-            },
+            |x| kernel::rastrigin(x.len() as f64, x),
             0.0,
         )
     }
@@ -417,7 +413,7 @@ impl Problem {
     /// the origin. Punishing for uniform random (the funnel is a small target),
     /// which is exactly why a sampler that concentrates its draws does better.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "the dimension count is tiny; casting it to f64 is exact"
     )]
@@ -441,7 +437,7 @@ impl Problem {
     /// ≈ `0.397887`. Smooth and low-dimensional, so — like the sphere — a
     /// clear separator between a learning sampler and random.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::many_single_char_names,
         reason = "a, b, c, r, s, t are the standard, conventionally-named Branin coefficients"
     )]
@@ -587,11 +583,7 @@ impl CostProblem {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::float_cmp,
-    reason = "tests may panic and compare exact constants"
-)]
+#[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
     use super::{CostProblem, Curve, Problem};
     use atune_core::space::{Assignment, ParamValue};

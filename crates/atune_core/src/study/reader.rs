@@ -29,9 +29,8 @@ pub struct StudyReader {
 }
 
 impl std::fmt::Debug for StudyReader {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StudyReader")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudyReader")
             .field("storage", &"<dyn Storage>")
             .field("id", &self.id)
             .field("config", &self.config)

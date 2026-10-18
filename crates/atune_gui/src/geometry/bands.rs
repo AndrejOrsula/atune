@@ -175,7 +175,7 @@ pub(crate) fn bands_geometry(curves: &[SeedCurve]) -> BandsGeometry {
     }
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "resource steps and small replicate counts are exactly representable in f64"
 )]
@@ -183,7 +183,7 @@ fn as_f64(step: u64) -> f64 {
     step as f64
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "the number of replicates in a fan is tiny"
 )]
@@ -192,10 +192,9 @@ fn as_f64_len(len: usize) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::float_cmp,
-    clippy::expect_used,
-    reason = "geometry maps exact hand-computed constants; tests may panic"
+    reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
     use super::{band_envelope, bands_geometry, seed_curves};

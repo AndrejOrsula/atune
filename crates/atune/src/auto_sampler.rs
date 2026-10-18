@@ -72,7 +72,7 @@
 //! the fit's restart count are absorbed into the budget) stays within the
 //! budget, and asks [`Tpe`] — the ladder's own non-GP continuous route — from
 //! then on. Equivalently, GP-EI serves every ask made with at most
-//! [`gp_cost_trial_cap`]`(d, budget)` completed trials and TPE every later one.
+//! <code>[gp_cost_trial_cap](d, budget)</code> completed trials and TPE every later one.
 //! The rule reads only the trial count and the dimension: **no wall clock**, so
 //! the switch lands on the same trial on every machine. Completed trials stay
 //! completed, so the switch happens at most once.
@@ -338,7 +338,7 @@ impl AutoSamplerSettings {
     }
 
     /// Enables cost-aware GP routing: when the ladder picks `GpEi`, ask GP-EI
-    /// only while [`gp_ask_cost`]`(n, d) <= budget` for the `n` completed trials
+    /// only while <code>[gp_ask_cost](n, d) <= budget</code> for the `n` completed trials
     /// (capped at the fit window) of a `d`-dimensional space, and [`Tpe`] from
     /// then on (the [module docs](self#cost-aware-gp-routing-opt-in) state the
     /// model). [`DEFAULT_GP_COST_BUDGET`] is the calibrated starting point;
@@ -357,7 +357,7 @@ impl AutoSamplerSettings {
     }
 }
 
-/// The calibrated per-ask GP cost budget: [`gp_ask_cost`]`(256, 8)` =
+/// The calibrated per-ask GP cost budget: <code>[gp_ask_cost](256, 8)</code> =
 /// `17_301_504`.
 ///
 /// At the largest dimension the ladder hands to GP-EI (8), this budget keeps
@@ -392,7 +392,7 @@ pub const fn gp_ask_cost(n_train: u64, dim: u64) -> u64 {
 }
 
 /// The largest completed-trial count whose GP-EI ask fits `budget`: the
-/// largest `n` with [`gp_ask_cost`]`(n, dim) <= budget`.
+/// largest `n` with <code>[gp_ask_cost](n, dim) <= budget</code>.
 ///
 /// Under [`AutoSamplerSettings::with_gp_cost_budget`] the router asks GP-EI
 /// while at most this many trials have completed and [`Tpe`] once more have —
@@ -507,7 +507,7 @@ fn arc<S: Sampler + 'static>(sampler: S) -> Arc<dyn Sampler> {
 
 /// The cost-aware GP router [`auto_sampler_with`] builds under
 /// [`AutoSamplerSettings::with_gp_cost_budget`]: GP-EI while
-/// [`gp_ask_cost`]`(n, d)` fits the budget, [`Tpe`] after.
+/// <code>[gp_ask_cost](n, d)</code> fits the budget, [`Tpe`] after.
 ///
 /// Every trait call routes on the view it is handed, by the same pure rule
 /// ([`GpCostRouter::routes_to_gp`]), so one ask's `infer_relative_space` and
@@ -622,10 +622,9 @@ impl Sampler for GpCostRouter {
 /// budget always does). Only the model-based continuous arms consult it.
 #[cfg(any(feature = "gp", feature = "cmaes"))]
 fn budget_at_least(budget: &Budget, need: usize) -> bool {
-    match budget.max_trials {
-        None => true,
-        Some(max) => u64::try_from(need).is_ok_and(|need| max >= need),
-    }
+    budget
+        .max_trials
+        .is_none_or(|max| u64::try_from(need).is_ok_and(|need| max >= need))
 }
 
 /// The minimum trial budget at which CMA-ES is worthwhile: it adapts a full
@@ -638,7 +637,6 @@ pub(crate) fn cmaes_min_budget(dim: usize) -> usize {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{
         AutoSamplerSettings, DEFAULT_GP_COST_BUDGET, SamplerChoice, auto_sampler,
@@ -788,7 +786,9 @@ mod tests {
             let sampler =
                 auto_sampler(&space, &Budget::trials(100), &MIN, &SpacePolicy::new()).unwrap();
             let view = StudyView::new(atune_core::id::StudyId::new(0), MIN.to_vec(), Some(space));
-            assert!(sampler.infer_relative_space(&view).is_ok());
+            sampler
+                .infer_relative_space(&view)
+                .expect("sampler must infer a relative space");
         }
     }
 

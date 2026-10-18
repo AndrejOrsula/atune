@@ -523,12 +523,6 @@ fn kebab_case(variant: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests may panic"
-)]
 mod tests {
     use super::{JournalFormat, field_of, kebab_case, operation_kind};
     use crate::generated_doc::GeneratedDoc;

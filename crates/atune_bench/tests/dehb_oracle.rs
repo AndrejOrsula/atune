@@ -48,13 +48,13 @@
 //! asserted as **margins and rates**, not as exact goldens, so a last-ULP wobble
 //! cannot flake the gate.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
-    reason = "an integration test may panic, compare exact constants and cast tiny counts"
+    reason = "an integration test casts tiny counts"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "an integration test compares exact constants"
 )]
 
 use atune_bench::dehb_bench::{

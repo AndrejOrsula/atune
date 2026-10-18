@@ -138,7 +138,7 @@ impl GuiApp {
     fn view_controls(&mut self, ui: &mut egui::Ui) {
         match self.view {
             ViewKind::Bands => {
-                let fanned = fanned_trials(self.active());
+                let fanned = self.active().fanned_trials();
                 if fanned.is_empty() {
                     ui.label("no multi-seed trials");
                     return;
@@ -475,7 +475,7 @@ fn draw_findings(painter: &egui::Painter, plot: Rect, palette: &Palette, data: &
                 pos2(plot.left() + 8.0, y),
                 Align2::LEFT_TOP,
                 "…",
-                font.clone(),
+                font,
                 palette.weak,
             );
             break;
@@ -809,7 +809,7 @@ fn small() -> FontId {
 }
 
 /// The last-index bound `n - 1` as an `f64`, for the history x-axis label.
-#[allow(clippy::cast_precision_loss, reason = "trial counts are tiny")]
+#[expect(clippy::cast_precision_loss, reason = "trial counts are tiny")]
 fn points_len_minus_one(n: usize) -> f64 {
     n.saturating_sub(1) as f64
 }
@@ -820,7 +820,7 @@ fn frac_in(value: f64, range: (f64, f64)) -> f64 {
 }
 
 /// A blue→red heat colour for a fraction in `[0, 1]`.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "channels are computed in [0, 255] then narrowed to the u8 they represent"
@@ -834,7 +834,7 @@ fn heat(frac: f64) -> Color32 {
 }
 
 /// `f64` narrowing helper for the egui `f32` boundary.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "plot coordinates are bounded"
 )]
@@ -843,12 +843,12 @@ fn xf(x: f64) -> f32 {
 }
 
 /// Row count / index as `f32`, for bar layout.
-#[allow(clippy::cast_precision_loss, reason = "importance-bar counts are tiny")]
+#[expect(clippy::cast_precision_loss, reason = "importance-bar counts are tiny")]
 fn row_count(rows: usize) -> f32 {
     rows.max(1) as f32
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "importance-bar indices are tiny"
 )]
@@ -857,15 +857,6 @@ fn rowf(i: usize) -> f32 {
 }
 
 // ------------------------------------------------------------- selectors ----
-
-/// The trial numbers of the active study that carry a replicate fan.
-fn fanned_trials(data: &StudyData) -> Vec<u64> {
-    data.view
-        .all()
-        .filter(|t| !t.replicates.is_empty())
-        .map(|t| t.number.get())
-        .collect()
-}
 
 /// The status line distinguishes bundled fixtures from an explicitly loaded
 /// storage spec; a loaded study must never present itself as demo data.
@@ -904,7 +895,6 @@ fn pending_line(record: &OutboxRecord) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::{
         GuiApp, Selection, ViewKind, axis_title_positions, chart_plot_rect, source_caption,

@@ -1,8 +1,7 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    reason = "an integration test may panic and compare exact values"
+    reason = "integration test helpers may unwrap"
 )]
 //! The **benchmark arms** for open search spaces: does widening help at all,
 //! and does *automated* growth match the manual loop it replaces?
@@ -281,7 +280,7 @@ fn median(mut gaps: Vec<f64>) -> f64 {
 /// round-gated loop that misses a finding pays a whole `ROUND` before its
 /// next chance. Censoring at the budget keeps a never-solved run expensive
 /// rather than invisible.
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "trial counts are far within f64's exact-integer range"
 )]
@@ -348,7 +347,7 @@ fn compare(problem: &Problem, kind: SamplerKind, choice: SamplerChoice) -> Compa
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one table-driven walk over every (problem, sampler) arm with its assertions"
 )]
@@ -451,7 +450,7 @@ fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
                     problem.name(),
                     kind.label(),
                 );
-                #[allow(
+                #[expect(
                     clippy::cast_precision_loss,
                     reason = "the budget is far within f64's exact-integer range"
                 )]

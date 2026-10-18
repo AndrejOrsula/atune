@@ -41,9 +41,9 @@ pub(crate) enum Json {
     /// A JSON string (escaped on render).
     Str(String),
     /// A JSON array.
-    Array(Vec<Json>),
+    Array(Vec<Self>),
     /// A JSON object, rendered in the given field order.
-    Object(Vec<(String, Json)>),
+    Object(Vec<(String, Self)>),
 }
 
 impl Json {
@@ -141,7 +141,6 @@ fn escape(out: &mut String, value: &str) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests may panic")]
 mod tests {
     use super::Json;
 

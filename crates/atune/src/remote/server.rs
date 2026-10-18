@@ -21,35 +21,41 @@
 
 use crate::remote::wire::{
     AtomicImportCapability, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
-    AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, ChunkWork, ClientHello,
-    ClientRole, FinalizationOwnershipCapability, FrameSeq, HANDSHAKE_TIMEOUT, LifecycleAttempt,
-    LifecycleCapability, LifecycleOperationId, LifecycleRequestEnvelope, LifecycleStateWriteRepr,
-    LifecycleV1Request, LifecycleV1Response, MAX_FRAME_BYTES, OutboxPagesCapability,
-    PAGE_ITEM_TOO_LARGE_PREFIX, PageToken, Payload, REQUEST_ID_UNKNOWN, Request, RequestEnvelope,
-    ResponseEnvelopeRef, SEQ_UNKNOWN, ServerHello, SnapshotPageRepr, SnapshotRequestRepr,
-    WIRE_VERSION, WireError, WireF64, WireResult, batch_from_repr, chunk_trial_with_work,
-    encoded_len, encoded_len_frozen_trial, encoded_len_trial_delta, encoded_len_trial_deltas,
-    is_page_item_too_large, lifecycle_batch_from_repr, read_frame, read_frame_with_deadline,
-    set_io_deadline, set_io_timeouts, trim_outbox_page_response, write_frame,
-    write_frame_with_deadline, write_response, write_response_atomic_import_commit,
+    AtomicImportV1Request, AtomicImportV1Response, ChunkWork, ClientHello, ClientRole,
+    FinalizationOwnershipCapability, FrameSeq, HANDSHAKE_TIMEOUT, LifecycleCapability,
+    LifecycleRequestEnvelope, LifecycleStateWriteRepr, LifecycleV1Request, LifecycleV1Response,
+    MAX_FRAME_BYTES, OutboxPagesCapability, PAGE_ITEM_TOO_LARGE_PREFIX, PageToken, Payload,
+    REQUEST_ID_UNKNOWN, Request, RequestEnvelope, ResponseEnvelopeRef, SEQ_UNKNOWN, ServerHello,
+    SnapshotPageRepr, SnapshotRequestRepr, WIRE_VERSION, WireError, WireF64, WireResult,
+    batch_from_repr, chunk_trial_with_work, encoded_len, encoded_len_frozen_trial,
+    encoded_len_trial_delta, encoded_len_trial_deltas, is_page_item_too_large,
+    lifecycle_batch_from_repr, read_frame, read_frame_with_deadline, set_io_deadline,
+    set_io_timeouts, trim_outbox_page_response, write_frame, write_frame_with_deadline,
+    write_response, write_response_atomic_import_commit,
 };
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
 use atune_core::storage::{
-    AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, ImportBatch,
-    ImportStudy, ImportTrial, RenewRequest, ReserveAndCreateRequest, SnapshotRequest, Storage,
-    StorageSnapshot, TerminalRequest,
+    AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, RenewRequest,
+    ReserveAndCreateRequest, SnapshotRequest, Storage, StorageSnapshot, TerminalRequest,
 };
 use atune_core::telemetry::{Metric, OperationId, Outcome, record};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod import_session;
+mod page_session;
+mod replay;
+
+use import_session::{ImportOwnerGuard, ImportSessionCache};
+use page_session::{ActiveTrialProgress, PageSessionCache, PageSessionData, PageSessionProgress};
+use replay::{ReplayCoordinator, ReplayDecision};
 
 /// How long an accept loop sleeps after an `accept()` error before retrying.
 ///
@@ -71,15 +77,19 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 /// How many completed lifecycle mutations one server remembers for replay
-/// unless configured otherwise. Reaching it evicts the oldest entry; a later
-/// replay of that operation fails closed instead of re-executing it.
+/// unless configured otherwise.
+///
+/// Reaching it evicts the oldest entry; a later replay of that operation fails
+/// closed instead of re-executing it.
 pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 4096;
 
 /// How many encoded request/response bytes of completed lifecycle replay
-/// entries are accounted for by default. A response larger than this cap is
-/// never cached, so a replay after response loss fails closed instead of
-/// growing the replay ledger without an encoded-size bound. Container and
-/// allocator overhead is not included in this accounting value.
+/// entries are accounted for by default.
+///
+/// A response larger than this cap is never cached, so a replay after response
+/// loss fails closed instead of growing the replay ledger without an
+/// encoded-size bound. Container and allocator overhead is not included in this
+/// accounting value.
 pub const DEFAULT_MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many encoded bytes of immutable read sessions a server accounts for by
@@ -272,7 +282,8 @@ impl ServeConfig {
         self
     }
 
-    /// Bounds how long a duplicate lifecycle request waits for its owner.
+    /// Bounds how long a duplicate lifecycle request waits for its owner. A
+    /// timeout too large to represent as an `Instant` waits without a bound.
     #[must_use]
     pub fn with_lifecycle_wait_timeout(mut self, timeout: Duration) -> Self {
         self.lifecycle_wait_timeout = timeout;
@@ -566,1116 +577,11 @@ fn refuse(stream: &TcpStream, limit: usize) {
     let _ = write_frame(stream, &hello);
 }
 
-/// Completed V1 lifecycle mutations, shared by every connection a server
-/// accepts: a client that lost a response reconnects and replays the exact
-/// request, and gets the recorded answer instead of a second reservation.
-///
-/// # Invariants
-///
-/// The ledger holds at most `capacity` entries and accounts for at most
-/// `byte_capacity` encoded request/response bytes; recording the next one
-/// evicts oldest entries until both policy bounds hold. Map, allocator, and
-/// response-container overhead is separate. An evicted operation is not a
-/// cache miss: a replay is refused with a typed unavailable result rather than
-/// re-executing a mutation. Durable receipts are intentionally deferred, so
-/// restart-safe replay is not promised.
-#[derive(Debug, Clone)]
-struct ReplayEntry {
-    request: Vec<u8>,
-    response: WireResult,
-    /// Encoded request/response bytes counted against the replay policy;
-    /// container and allocator overhead is not represented here.
-    bytes: usize,
-}
-
-impl ReplayEntry {
-    /// Builds one ledger entry and measures it before the coordinator lock is
-    /// acquired. Response serialization can be large, so keeping it outside
-    /// metadata coordination preserves progress for unrelated operations.
-    fn new(request: Vec<u8>, response: WireResult) -> Self {
-        let bytes = request
-            .len()
-            .saturating_add(encoded_len(&response).unwrap_or(usize::MAX));
-        Self {
-            request,
-            response,
-            bytes,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ReplayCache {
-    entries: HashMap<LifecycleOperationId, ReplayEntry>,
-    /// Record order, oldest first — the eviction order above.
-    order: VecDeque<LifecycleOperationId>,
-    capacity: usize,
-    byte_capacity: usize,
-    bytes: usize,
-}
-
-impl ReplayCache {
-    /// An empty ledger holding at most `capacity` completed mutations and
-    /// accounting for `byte_capacity` encoded request/response bytes.
-    fn with_limits(capacity: usize, byte_capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity: capacity.max(1),
-            byte_capacity: byte_capacity.max(1),
-            bytes: 0,
-        }
-    }
-
-    /// The recorded outcome of `operation`, if it is still remembered.
-    fn lookup(&self, operation: &LifecycleOperationId) -> Option<&ReplayEntry> {
-        self.entries.get(operation)
-    }
-
-    /// Records a completed mutation, evicting oldest entries until both caps
-    /// hold. An entry larger than the byte cap is deliberately not retained;
-    /// a later replay is safely unavailable rather than silently re-executed.
-    fn record(&mut self, operation: LifecycleOperationId, entry: ReplayEntry) {
-        if entry.bytes > self.byte_capacity {
-            return;
-        }
-        if let Some(previous) = self.entries.remove(&operation) {
-            self.bytes = self.bytes.saturating_sub(previous.bytes);
-            self.order.retain(|key| key != &operation);
-        }
-        self.bytes = self.bytes.saturating_add(entry.bytes);
-        self.entries.insert(operation, entry);
-        self.order.push_back(operation);
-        while self.order.len() > self.capacity || self.bytes > self.byte_capacity {
-            let Some(evicted) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&evicted) {
-                self.bytes = self.bytes.saturating_sub(entry.bytes);
-                record(
-                    Metric::RemoteReplayEviction,
-                    Outcome::Ok,
-                    1,
-                    evicted.telemetry_operation(),
-                );
-                tracing::debug!(
-                    target: "atune::remote",
-                    event = "replay_eviction",
-                    reason = "completed_ledger_bound",
-                    operation = evicted.telemetry_operation().get(),
-                    entries = self.entries.len() as u64,
-                    bytes = self.bytes as u64,
-                    "remote lifecycle replay entry evicted"
-                );
-            }
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-#[derive(Debug)]
-struct InFlight {
-    request: Vec<u8>,
-    result: Mutex<Option<WireResult>>,
-    ready: Condvar,
-}
-
-impl InFlight {
-    fn new(request: Vec<u8>) -> Self {
-        Self {
-            request,
-            result: Mutex::new(None),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn wait_until(&self, deadline: Instant) -> WireResult {
-        let mut result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-        while result.is_none() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return WireResult::Err(WireError::ReplayUnavailable(
-                    "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
-                        .to_owned(),
-                ));
-            }
-            let (next, timeout) = self
-                .ready
-                .wait_timeout(result, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            result = next;
-            if timeout.timed_out() && result.is_none() {
-                return WireResult::Err(WireError::ReplayUnavailable(
-                    "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
-                        .to_owned(),
-                ));
-            }
-        }
-        result.as_ref().cloned().unwrap_or_else(|| {
-            WireResult::Err(WireError::Storage(
-                "remote lifecycle waiter was notified without a result".to_owned(),
-            ))
-        })
-    }
-
-    fn finish(&self, response: WireResult) {
-        let mut result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-        if result.is_none() {
-            *result = Some(response);
-        }
-        self.ready.notify_all();
-    }
-}
-
-#[derive(Debug)]
-struct ReplayCoordinator {
-    state: Arc<Mutex<ReplayState>>,
-}
-
-#[derive(Debug)]
-struct ReplayState {
-    completed: ReplayCache,
-    inflight: HashMap<LifecycleOperationId, Arc<InFlight>>,
-    shutting_down: bool,
-    owners: usize,
-    waiters: usize,
-    max_owners: usize,
-    max_waiters: usize,
-    max_activity: usize,
-    waiter_timeout: Duration,
-}
-
-#[derive(Debug)]
-enum ReplayDecision {
-    Return(Box<WireResult>),
-    Wait {
-        inflight: Arc<InFlight>,
-        permit: WaiterPermit,
-    },
-    Execute(OwnerPermit),
-}
-
-/// A duplicate lifecycle request's bounded right to wait for its owner.
-///
-/// The permit is deliberately independent of the `InFlight` reference: a
-/// disconnected or timed-out waiter releases its slot while the owner remains
-/// in the ledger and can still publish its result.
-#[derive(Debug)]
-struct WaiterPermit {
-    state: Arc<Mutex<ReplayState>>,
-    deadline: Instant,
-    active: bool,
-}
-
-impl Drop for WaiterPermit {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.waiters = state.waiters.saturating_sub(1);
-    }
-}
-
-/// The right to execute one lifecycle owner operation.
-///
-/// Dropping an armed permit is an owner failure, not a cancellation proof. It
-/// records an explicit unknown outcome and wakes waiters, retaining the
-/// operation identity so a later replay cannot execute it a second time.
-#[derive(Debug)]
-struct OwnerPermit {
-    state: Arc<Mutex<ReplayState>>,
-    operation: LifecycleOperationId,
-    request: Vec<u8>,
-    inflight: Arc<InFlight>,
-    active: bool,
-}
-
-impl OwnerPermit {
-    fn finish(mut self, response: WireResult) {
-        self.active = false;
-        complete_owner(
-            &self.state,
-            self.operation,
-            &self.inflight,
-            self.request.clone(),
-            response,
-            true,
-        );
-    }
-}
-
-impl Drop for OwnerPermit {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        let response = WireResult::Err(WireError::ReplayUnavailable(
-            "lifecycle owner dropped before completion; outcome is unknown and was not retried"
-                .to_owned(),
-        ));
-        // A destructor must not turn cleanup into a second panic. The result
-        // and waiter wake-up still happen even if a tracing callback panics.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            complete_owner(
-                &self.state,
-                self.operation,
-                &self.inflight,
-                self.request.clone(),
-                response,
-                true,
-            );
-        }));
-    }
-}
-
-/// Completes an owner only while its `Arc<InFlight>` is still the identity in
-/// the map. A stale owner can wake its own waiters, but cannot remove or
-/// overwrite a newer ledger entry.
-fn complete_owner(
-    state_ref: &Arc<Mutex<ReplayState>>,
-    operation: LifecycleOperationId,
-    inflight: &Arc<InFlight>,
-    request: Vec<u8>,
-    response: WireResult,
-    resume_panic: bool,
-) {
-    let entry = ReplayEntry::new(request, response.clone());
-    let recording = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut state = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_current = state
-            .inflight
-            .get(&operation)
-            .is_some_and(|current| Arc::ptr_eq(current, inflight));
-        if !is_current {
-            return;
-        }
-        state.inflight.remove(&operation);
-        state.owners = state.owners.saturating_sub(1);
-        state.completed.record(operation, entry);
-    }));
-    // Always publish the result after the identity check. This wakes waiters
-    // even when cache diagnostics or accounting panicked.
-    inflight.finish(response);
-    if resume_panic && let Err(payload) = recording {
-        std::panic::resume_unwind(payload);
-    }
-}
-
-impl ReplayCoordinator {
-    #[cfg(test)]
-    fn with_limits(entries: usize, bytes: usize) -> Self {
-        Self::with_all_limits(
-            entries,
-            bytes,
-            DEFAULT_MAX_LIFECYCLE_OWNERS,
-            DEFAULT_MAX_LIFECYCLE_WAITERS,
-            DEFAULT_MAX_CONNECTIONS,
-            DEFAULT_LIFECYCLE_WAIT_TIMEOUT,
-        )
-    }
-
-    fn with_all_limits(
-        entries: usize,
-        bytes: usize,
-        owners: usize,
-        waiters: usize,
-        max_connections: usize,
-        waiter_timeout: Duration,
-    ) -> Self {
-        let max_activity = max_connections.saturating_sub(2).max(1);
-        Self {
-            state: Arc::new(Mutex::new(ReplayState {
-                completed: ReplayCache::with_limits(entries, bytes),
-                inflight: HashMap::new(),
-                shutting_down: false,
-                owners: 0,
-                waiters: 0,
-                max_owners: owners.max(1).min(max_activity),
-                max_waiters: waiters.max(1).min(max_activity),
-                max_activity,
-                waiter_timeout,
-            })),
-        }
-    }
-
-    fn decide(
-        &self,
-        operation: LifecycleOperationId,
-        request: Vec<u8>,
-        attempt: LifecycleAttempt,
-    ) -> ReplayDecision {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.shutting_down {
-            return ReplayDecision::Return(Box::new(WireResult::Err(
-                WireError::ReplayUnavailable(
-                    "remote server is shutting down; lifecycle request did not execute".to_owned(),
-                ),
-            )));
-        }
-        if let Some(entry) = state.completed.lookup(&operation) {
-            if entry.request == request {
-                return ReplayDecision::Return(Box::new(entry.response.clone()));
-            }
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::Conflict(
-                "lifecycle operation id was reused with a different request".to_owned(),
-            ))));
-        }
-        if let Some(inflight) = state.inflight.get(&operation).cloned() {
-            if inflight.request == request {
-                if state.waiters >= state.max_waiters
-                    || state.owners.saturating_add(state.waiters) >= state.max_activity
-                {
-                    return ReplayDecision::Return(Box::new(WireResult::Err(
-                        WireError::Storage(
-                            "remote backpressure: lifecycle duplicate waiter capacity is full; request did not execute"
-                                .to_owned(),
-                        ),
-                    )));
-                }
-                state.waiters = state.waiters.saturating_add(1);
-                return ReplayDecision::Wait {
-                    inflight,
-                    permit: WaiterPermit {
-                        state: Arc::clone(&self.state),
-                        deadline: Instant::now()
-                            .checked_add(state.waiter_timeout)
-                            .unwrap_or_else(Instant::now),
-                        active: true,
-                    },
-                };
-            }
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::Conflict(
-                "lifecycle operation id was reused with a different request".to_owned(),
-            ))));
-        }
-        if matches!(attempt, LifecycleAttempt::Replay) {
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::ReplayUnavailable(
-                "operation result was evicted, expired, or belongs to another server incarnation"
-                    .to_owned(),
-            ))));
-        }
-        if state.owners >= state.max_owners
-            || state.owners.saturating_add(state.waiters) >= state.max_activity
-        {
-            return ReplayDecision::Return(Box::new(WireResult::Err(WireError::Storage(
-                "remote backpressure: lifecycle owner capacity is full; request did not execute"
-                    .to_owned(),
-            ))));
-        }
-        let inflight = Arc::new(InFlight::new(request));
-        state.owners = state.owners.saturating_add(1);
-        state.inflight.insert(operation, Arc::clone(&inflight));
-        ReplayDecision::Execute(OwnerPermit {
-            state: Arc::clone(&self.state),
-            operation,
-            request: inflight.request.clone(),
-            inflight,
-            active: true,
-        })
-    }
-
-    fn finish(owner: OwnerPermit, response: WireResult) {
-        owner.finish(response);
-    }
-
-    /// Stops new lifecycle admission and wakes every duplicate waiter before
-    /// handler joins begin. Owners already inside backend work remain tracked;
-    /// their completion cannot overwrite the explicit shutdown result.
-    fn shutdown(&self) {
-        let inflight = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.shutting_down = true;
-            state.inflight.values().cloned().collect::<Vec<_>>()
-        };
-        let response = WireResult::Err(WireError::ReplayUnavailable(
-            "remote server is shutting down; lifecycle outcome is unavailable".to_owned(),
-        ));
-        for operation in inflight {
-            operation.finish(response.clone());
-        }
-    }
-
-    #[cfg(test)]
-    fn cache_len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .completed
-            .len()
-    }
-}
-
-/// One immutable read snapshot retained while a client walks its pages.
-#[derive(Debug)]
-enum PageSessionData {
-    /// A trial read, including all intermediate reports.
-    Trial {
-        trial: atune_core::trial::FrozenTrial,
-        limit: crate::remote::wire::PageLimit,
-    },
-    /// A sync feed materialized at one backend read epoch. `active` identifies
-    /// a trial whose intermediate window is currently being completed through
-    /// the same token; this avoids duplicating the trial in a second cache
-    /// entry.
-    Sync {
-        study: StudyId,
-        start_cursor: atune_core::storage::Cursor,
-        limit: crate::remote::wire::PageLimit,
-        deltas: Vec<atune_core::trial::TrialDelta>,
-        cursor: atune_core::storage::Cursor,
-    },
-    /// A canonical storage snapshot. `active` identifies a trial delta whose
-    /// intermediate reports are being completed through `GetTrial` before the
-    /// next snapshot page can advance.
-    Snapshot {
-        snapshot: StorageSnapshot,
-        start_cursor: atune_core::storage::Cursor,
-        request: SnapshotRequestRepr,
-        limit: crate::remote::wire::PageLimit,
-        /// Stable key index for side-state paging. Looking up each key in the
-        /// retained B-tree is logarithmic; repeatedly calling `nth` on the
-        /// map would make a multi-page walk quadratic in the number of slots.
-        state_scopes: Vec<atune_core::storage::Scope>,
-    },
-}
-
-#[derive(Debug)]
-enum PageSessionProgress {
-    Trial {
-        next_from: u64,
-    },
-    Sync {
-        resume_cursor: atune_core::storage::Cursor,
-        next: usize,
-        active: Option<ActiveTrialProgress>,
-    },
-    Snapshot {
-        next_delta: usize,
-        active: Option<ActiveTrialProgress>,
-        next_state: usize,
-        next_outbox: usize,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ActiveTrialProgress {
-    index: usize,
-    next_from: u64,
-}
-
-/// One immutable payload plus independently synchronized continuation state.
-///
-/// The cache metadata mutex never protects this value's chunk construction or
-/// encoding. Borrowers keep the byte charge alive after logical eviction until
-/// their final guard is dropped.
-#[derive(Debug)]
-struct PageSession {
-    data: Arc<PageSessionData>,
-    progress: Mutex<PageSessionProgress>,
-    /// Encoded session bytes counted against the page-session policy;
-    /// container and allocator overhead is not represented here.
-    bytes: usize,
-    borrowers: AtomicUsize,
-    removed: AtomicBool,
-    accounted: AtomicBool,
-    cache: std::sync::Weak<PageSessionCache>,
-}
-
-#[derive(Debug)]
-struct PageSessionRecord {
-    session: Arc<PageSession>,
-    touched: Instant,
-}
-
-#[derive(Debug)]
-struct PageSessionState {
-    sessions: HashMap<PageToken, PageSessionRecord>,
-    order: VecDeque<PageToken>,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-    ttl: Duration,
-    incarnation: u64,
-    next_sequence: u64,
-}
-
-/// A borrowed page session. Its drop is the release point for retained-byte
-/// accounting, even if the session was evicted while this request encoded.
-#[derive(Debug)]
-struct PageSessionBorrow {
-    session: Arc<PageSession>,
-}
-
-impl std::ops::Deref for PageSessionBorrow {
-    type Target = PageSession;
-
-    fn deref(&self) -> &Self::Target {
-        &self.session
-    }
-}
-
-impl Drop for PageSessionBorrow {
-    fn drop(&mut self) {
-        if self.session.borrowers.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.session.removed.load(Ordering::SeqCst)
-        {
-            self.session.release_accounting();
-        }
-    }
-}
-
-/// Bounded, expiring page-session cache.
-#[derive(Debug)]
-struct PageSessionCache {
-    state: Mutex<PageSessionState>,
-    self_ref: std::sync::Weak<PageSessionCache>,
-}
-
-impl PageSessionCache {
-    fn with_limits(
-        incarnation: u64,
-        max_entries: usize,
-        max_bytes: usize,
-        ttl: Duration,
-    ) -> Arc<Self> {
-        Arc::new_cyclic(|self_ref| Self {
-            state: Mutex::new(PageSessionState {
-                sessions: HashMap::new(),
-                order: VecDeque::new(),
-                bytes: 0,
-                max_entries: max_entries.max(1),
-                max_bytes: max_bytes.max(1),
-                ttl,
-                incarnation,
-                next_sequence: 1,
-            }),
-            self_ref: self_ref.clone(),
-        })
-    }
-
-    #[cfg(test)]
-    fn insert(&self, data: PageSessionData, bytes: usize) -> Result<PageToken> {
-        self.insert_inner(data, bytes).map(|(token, borrow)| {
-            drop(borrow);
-            token
-        })
-    }
-
-    fn insert_borrowed(
-        &self,
-        data: PageSessionData,
-        bytes: usize,
-    ) -> Result<(PageToken, PageSessionBorrow)> {
-        self.insert_inner(data, bytes)
-    }
-
-    fn insert_inner(
-        &self,
-        data: PageSessionData,
-        bytes: usize,
-    ) -> Result<(PageToken, PageSessionBorrow)> {
-        let progress = PageSessionProgress::for_data(&data);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if bytes > state.max_bytes {
-            return Err(Error::Storage(format!(
-                "remote page session exceeds the {}-byte encoded accounting bound",
-                state.max_bytes
-            )));
-        }
-        Self::expire_locked(&mut state);
-        while state.order.len().saturating_add(1) > state.max_entries
-            || state.bytes.saturating_add(bytes) > state.max_bytes
-        {
-            let Some(evicted) = state.order.iter().copied().find(|token| {
-                state
-                    .sessions
-                    .get(token)
-                    .is_some_and(|record| record.session.borrowers.load(Ordering::SeqCst) == 0)
-            }) else {
-                return Err(Error::Backpressure(
-                    "remote page session admission is full; all capacity is borrowed".to_owned(),
-                ));
-            };
-            Self::remove_locked(&mut state, evicted);
-        }
-        let sequence = state.next_sequence;
-        state.next_sequence = sequence.checked_add(1).ok_or_else(|| {
-            Error::Storage("remote page session token space is exhausted".to_owned())
-        })?;
-        let token = PageToken::new(state.incarnation, sequence);
-        let session = Arc::new(PageSession {
-            data: Arc::new(data),
-            progress: Mutex::new(progress),
-            bytes,
-            borrowers: AtomicUsize::new(1),
-            removed: AtomicBool::new(false),
-            accounted: AtomicBool::new(true),
-            cache: self.self_ref.clone(),
-        });
-        state.bytes = state.bytes.saturating_add(bytes);
-        state.sessions.insert(
-            token,
-            PageSessionRecord {
-                session: Arc::clone(&session),
-                touched: Instant::now(),
-            },
-        );
-        state.order.push_back(token);
-        Ok((token, PageSessionBorrow { session }))
-    }
-
-    fn expire_locked(state: &mut PageSessionState) {
-        let now = Instant::now();
-        let ttl = state.ttl;
-        let expired: Vec<PageToken> = state
-            .sessions
-            .iter()
-            .filter_map(|(token, session)| {
-                (now.saturating_duration_since(session.touched) >= ttl).then_some(*token)
-            })
-            .collect();
-        for token in expired {
-            Self::remove_locked(state, token);
-        }
-    }
-
-    fn remove(&self, token: PageToken) -> Option<Arc<PageSession>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::remove_locked(&mut state, token)
-    }
-
-    fn remove_locked(state: &mut PageSessionState, token: PageToken) -> Option<Arc<PageSession>> {
-        state.order.retain(|candidate| candidate != &token);
-        let session = state.sessions.remove(&token).map(|record| record.session);
-        if let Some(session) = &session {
-            session.removed.store(true, Ordering::SeqCst);
-            if session.borrowers.load(Ordering::SeqCst) == 0 {
-                Self::release_accounting_locked(state, session);
-            }
-        }
-        session
-    }
-
-    fn get_mut(&self, token: PageToken) -> Result<PageSessionBorrow> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if token.server_incarnation != state.incarnation {
-            return Err(Error::Storage(
-                "remote page session belongs to another server incarnation".to_owned(),
-            ));
-        }
-        Self::expire_locked(&mut state);
-        let record = state.sessions.get_mut(&token).ok_or_else(|| {
-            Error::Storage(
-                "remote page session expired or was evicted; restart the read".to_owned(),
-            )
-        })?;
-        record.touched = Instant::now();
-        let session = Arc::clone(&record.session);
-        // A checked increment, spelled as a compare-exchange loop because
-        // `fetch_update` is deprecated and its replacement, `try_update`, is
-        // newer than the 1.92 MSRV.
-        let mut count = session.borrowers.load(Ordering::SeqCst);
-        loop {
-            let next = count.checked_add(1).ok_or_else(|| {
-                Error::Backpressure("remote page session borrower count is exhausted".to_owned())
-            })?;
-            match session.borrowers.compare_exchange_weak(
-                count,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => count = actual,
-            }
-        }
-        Ok(PageSessionBorrow { session })
-    }
-
-    fn release_accounting_locked(state: &mut PageSessionState, session: &PageSession) {
-        if session.accounted.swap(false, Ordering::SeqCst) {
-            state.bytes = state.bytes.saturating_sub(session.bytes);
-        }
-    }
-
-    fn release_accounting(&self, session: &PageSession) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::release_accounting_locked(&mut state, session);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sessions
-            .len()
-    }
-
-    #[cfg(test)]
-    fn bytes(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bytes
-    }
-}
-
-impl PageSessionProgress {
-    fn for_data(data: &PageSessionData) -> Self {
-        match data {
-            PageSessionData::Trial { .. } => Self::Trial { next_from: 0 },
-            PageSessionData::Sync { start_cursor, .. } => Self::Sync {
-                resume_cursor: *start_cursor,
-                next: 0,
-                active: None,
-            },
-            PageSessionData::Snapshot { .. } => Self::Snapshot {
-                next_delta: 0,
-                active: None,
-                next_state: 0,
-                next_outbox: 0,
-            },
-        }
-    }
-}
-
-impl PageSession {
-    fn release_accounting(&self) {
-        if let Some(cache) = self.cache.upgrade() {
-            cache.release_accounting(self);
-        }
-    }
-}
-
-/// The encoded staging portion of one atomic-import session.  It is separate
-/// from the page-session cache because an import has no read continuation and
-/// must never be evicted into a backend mutation.
-#[derive(Debug)]
-struct ImportSessionRecord {
-    owner: u64,
-    batch: ImportBatch,
-    expected_studies: usize,
-    expected_trials: usize,
-    /// Encoded chunk bytes retained for this session. Container and allocator
-    /// overhead is deliberately outside this policy account.
-    bytes: usize,
-    touched: Instant,
-}
-
-#[derive(Debug)]
-struct ImportSessionState {
-    sessions: HashMap<AtomicImportToken, ImportSessionRecord>,
-    order: VecDeque<AtomicImportToken>,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-    ttl: Duration,
-    incarnation: u64,
-    next_sequence: u64,
-}
-
-/// Bounded, expiring staging for the optional whole-import capability.
-///
-/// A session is only a collection of decoded source values.  `take` removes it
-/// before calling the backend, making commit one-shot even if its response is
-/// lost and a caller later presents the same opaque token again.
-#[derive(Debug)]
-struct ImportSessionCache {
-    state: Mutex<ImportSessionState>,
-}
-
-#[derive(Serialize)]
-struct ImportChunkRef<'a> {
-    studies: &'a [ImportStudy],
-    trials: &'a [ImportTrial],
-}
-
-impl ImportSessionCache {
-    fn with_limits(
-        incarnation: u64,
-        max_entries: usize,
-        max_bytes: usize,
-        ttl: Duration,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ImportSessionState {
-                sessions: HashMap::new(),
-                order: VecDeque::new(),
-                bytes: 0,
-                max_entries: max_entries.max(1),
-                max_bytes: max_bytes.max(1),
-                ttl,
-                incarnation,
-                next_sequence: 1,
-            }),
-        })
-    }
-
-    fn begin_for_owner(
-        &self,
-        owner: u64,
-        expected_studies: u64,
-        expected_trials: u64,
-    ) -> Result<AtomicImportToken> {
-        let expected_studies =
-            usize::try_from(expected_studies).map_err(|_| Error::ResourceLimit {
-                resource: "atomic import study count".to_owned(),
-                limit: usize::MAX,
-            })?;
-        let expected_trials =
-            usize::try_from(expected_trials).map_err(|_| Error::ResourceLimit {
-                resource: "atomic import trial count".to_owned(),
-                limit: usize::MAX,
-            })?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::expire_locked(&mut state);
-        if state.sessions.len() >= state.max_entries {
-            return Err(Error::Backpressure(
-                "remote atomic-import staging session capacity is full".to_owned(),
-            ));
-        }
-        let sequence = state.next_sequence;
-        state.next_sequence = sequence.checked_add(1).ok_or_else(|| {
-            Error::Storage("remote atomic-import session token space is exhausted".to_owned())
-        })?;
-        let token = AtomicImportToken::new(state.incarnation, sequence);
-        state.sessions.insert(
-            token,
-            ImportSessionRecord {
-                owner,
-                batch: ImportBatch {
-                    studies: Vec::new(),
-                    trials: Vec::new(),
-                },
-                expected_studies,
-                expected_trials,
-                bytes: 0,
-                touched: Instant::now(),
-            },
-        );
-        state.order.push_back(token);
-        Ok(token)
-    }
-
-    fn append_for_owner(
-        &self,
-        owner: u64,
-        token: AtomicImportToken,
-        studies: Vec<ImportStudy>,
-        trials: Vec<ImportTrial>,
-    ) -> Result<()> {
-        if studies.is_empty() && trials.is_empty() {
-            return Err(Error::Conflict(
-                "remote atomic-import staging chunk is empty".to_owned(),
-            ));
-        }
-        let chunk_bytes = encoded_len(&ImportChunkRef {
-            studies: &studies,
-            trials: &trials,
-        })
-        .map_err(|err| {
-            Error::Storage(format!("remote atomic-import chunk sizing failed: {err}"))
-        })?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::expire_locked(&mut state);
-        Self::check_token(&state, token)?;
-        let max_bytes = state.max_bytes;
-        let retained_bytes = state.bytes;
-        let record = state.sessions.get_mut(&token).ok_or_else(|| {
-            Error::Storage(
-                "remote atomic-import staging session expired or was abandoned".to_owned(),
-            )
-        })?;
-        if record.owner != owner {
-            return Err(Error::Conflict(
-                "remote atomic-import staging session belongs to another connection".to_owned(),
-            ));
-        }
-        let next_studies = record
-            .batch
-            .studies
-            .len()
-            .checked_add(studies.len())
-            .ok_or_else(|| Error::ResourceLimit {
-                resource: "atomic import study count".to_owned(),
-                limit: record.expected_studies,
-            })?;
-        let next_trials = record
-            .batch
-            .trials
-            .len()
-            .checked_add(trials.len())
-            .ok_or_else(|| Error::ResourceLimit {
-                resource: "atomic import trial count".to_owned(),
-                limit: record.expected_trials,
-            })?;
-        if next_studies > record.expected_studies {
-            return Err(Error::Conflict(format!(
-                "remote atomic-import staging received {next_studies} studies, expected {}",
-                record.expected_studies
-            )));
-        }
-        if next_trials > record.expected_trials {
-            return Err(Error::Conflict(format!(
-                "remote atomic-import staging received {next_trials} trials, expected {}",
-                record.expected_trials
-            )));
-        }
-        if chunk_bytes > max_bytes
-            || record.bytes.saturating_add(chunk_bytes) > max_bytes
-            || retained_bytes.saturating_add(chunk_bytes) > max_bytes
-        {
-            return Err(Error::ResourceLimit {
-                resource: "atomic import staging bytes".to_owned(),
-                limit: max_bytes,
-            });
-        }
-        record.batch.studies.extend(studies);
-        record.batch.trials.extend(trials);
-        record.bytes = record.bytes.saturating_add(chunk_bytes);
-        record.touched = Instant::now();
-        state.bytes = state.bytes.saturating_add(chunk_bytes);
-        Ok(())
-    }
-
-    /// Removes one complete session and returns its batch.  The staging byte
-    /// account is released before backend work starts.
-    fn take_for_owner(&self, owner: u64, token: AtomicImportToken) -> Result<ImportBatch> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::expire_locked(&mut state);
-        Self::check_token(&state, token)?;
-        let Some(record) = state.sessions.get(&token) else {
-            return Err(Error::Storage(
-                "remote atomic-import staging session expired or was abandoned".to_owned(),
-            ));
-        };
-        if record.owner != owner {
-            return Err(Error::Conflict(
-                "remote atomic-import staging session belongs to another connection".to_owned(),
-            ));
-        }
-        if record.batch.studies.len() != record.expected_studies
-            || record.batch.trials.len() != record.expected_trials
-        {
-            return Err(Error::Conflict(format!(
-                "remote atomic-import staging is incomplete ({} of {} studies, {} of {} trials)",
-                record.batch.studies.len(),
-                record.expected_studies,
-                record.batch.trials.len(),
-                record.expected_trials
-            )));
-        }
-        let record = state.sessions.remove(&token).ok_or_else(|| {
-            Error::Storage(
-                "remote atomic-import staging session expired or was abandoned".to_owned(),
-            )
-        })?;
-        state.order.retain(|candidate| candidate != &token);
-        state.bytes = state.bytes.saturating_sub(record.bytes);
-        Ok(record.batch)
-    }
-
-    fn abort_for_owner(&self, owner: u64, token: AtomicImportToken) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::expire_locked(&mut state);
-        Self::check_token(&state, token)?;
-        if state
-            .sessions
-            .get(&token)
-            .is_some_and(|record| record.owner != owner)
-        {
-            return Err(Error::Conflict(
-                "remote atomic-import staging session belongs to another connection".to_owned(),
-            ));
-        }
-        if let Some(record) = state.sessions.remove(&token) {
-            state.order.retain(|candidate| candidate != &token);
-            state.bytes = state.bytes.saturating_sub(record.bytes);
-        }
-        Ok(())
-    }
-
-    fn abort_owner(&self, owner: u64) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::expire_locked(&mut state);
-        let owned_tokens: Vec<AtomicImportToken> = state
-            .sessions
-            .iter()
-            .filter_map(|(token, record)| (record.owner == owner).then_some(*token))
-            .collect();
-        for token in owned_tokens {
-            if let Some(record) = state.sessions.remove(&token) {
-                state.bytes = state.bytes.saturating_sub(record.bytes);
-            }
-            state.order.retain(|candidate| candidate != &token);
-        }
-    }
-
-    fn check_token(state: &ImportSessionState, token: AtomicImportToken) -> Result<()> {
-        if token.server_incarnation() != state.incarnation {
-            return Err(Error::Conflict(
-                "remote atomic-import session belongs to another server incarnation".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn expire_locked(state: &mut ImportSessionState) {
-        let now = Instant::now();
-        let ttl = state.ttl;
-        let expired: Vec<AtomicImportToken> = state
-            .sessions
-            .iter()
-            .filter_map(|(token, record)| {
-                (now.saturating_duration_since(record.touched) >= ttl).then_some(*token)
-            })
-            .collect();
-        for token in expired {
-            if let Some(record) = state.sessions.remove(&token) {
-                state.bytes = state.bytes.saturating_sub(record.bytes);
-            }
-            state.order.retain(|candidate| candidate != &token);
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ImportOwnerGuard<'a> {
-    cache: &'a ImportSessionCache,
-    owner: u64,
-}
-
-impl Drop for ImportOwnerGuard<'_> {
-    fn drop(&mut self) {
-        self.cache.abort_owner(self.owner);
-    }
-}
-
 /// Serves `storage` on `listener` forever under the default [`ServeConfig`].
 ///
 /// This never returns — it is the body of `atune serve`. See [`serve_with`] for
 /// what the loop does, what it bounds, and what shutdown means for a server
 /// that has no owner to hand a stop signal to.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "serve owns the storage and listener for the whole life of the process; it never \
-              returns, so by-value is the correct signature"
-)]
 pub fn serve(storage: Arc<dyn Storage>, listener: TcpListener) -> ! {
     serve_with(storage, listener, ServeConfig::default())
 }
@@ -1701,7 +607,7 @@ pub fn serve(storage: Arc<dyn Storage>, listener: TcpListener) -> ! {
 /// variant of this loop is the one the embedded server owns, and it guarantees
 /// only that no handler is left waiting on the *network*: a call already inside
 /// the backend runs to completion rather than being cancelled halfway.
-#[allow(
+#[expect(
     clippy::needless_pass_by_value,
     reason = "serve owns the storage and listener for the whole life of the process; it never \
               returns, so by-value is the correct signature"
@@ -1751,11 +657,6 @@ pub fn serve_with(storage: Arc<dyn Storage>, listener: TcpListener, config: Serv
 /// `_slot` is the admission guard. It is consumed here so that it is released
 /// when this function ends — through any exit, panic included — and never one
 /// statement earlier.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "each handler owns a cache reference and its admission slot for the complete \
-              connection lifetime"
-)]
 #[cfg(test)]
 fn handle_connection(
     stream: TcpStream,
@@ -1782,7 +683,7 @@ fn handle_connection(
     );
 }
 
-#[allow(
+#[expect(
     clippy::needless_pass_by_value,
     clippy::too_many_lines,
     reason = "the handler owns shared caches and its admission slot for the complete framed loop"
@@ -1967,7 +868,7 @@ fn recover_request_id(bytes: &[u8]) -> u64 {
 /// Exchanges the version handshake. Returns `true` if the client's version was
 /// accepted and the request loop should proceed.
 #[derive(Debug, Clone, Copy)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each optional protocol capability is negotiated independently"
 )]
@@ -1991,7 +892,7 @@ fn handshake(
     handshake_with_capabilities(reader, backend_has_lifecycle, false, incarnation)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "explicit capability-version checks keep handshake rejection fail closed"
 )]
@@ -2290,7 +1191,7 @@ fn dispatch_with_replay_capabilities(
         Ok(request) => request,
         Err(error) => return WireResult::Err(error),
     };
-    match replay.decide(operation_id, canonical_request.clone(), attempt) {
+    match replay.decide(operation_id, canonical_request, attempt) {
         ReplayDecision::Return(response) => *response,
         ReplayDecision::Wait { inflight, permit } => {
             let response = inflight.wait_until(permit.deadline);
@@ -2370,24 +1271,30 @@ fn page_item_error(kind: &str, item_bytes: usize, budget: usize) -> Error {
     ))
 }
 
+/// The storage error for a page session whose encoded size could not be
+/// measured.
+fn session_sizing_error(error: &io::Error) -> Error {
+    Error::Storage(format!("remote page session sizing failed: {error}"))
+}
+
 /// Measures every component retained by one canonical snapshot session. The
 /// backend has already materialized the revision; this second pass controls
 /// how much of that revision the server is willing to retain for a paged
 /// client, without allocating one encoded monolith just to measure it.
 fn snapshot_session_bytes(snapshot: &StorageSnapshot) -> Result<usize> {
-    let mut bytes = encoded_len(&snapshot.cursor())
-        .map_err(|err| Error::Storage(format!("remote page session sizing failed: {err}")))?;
+    let mut bytes =
+        encoded_len(&snapshot.cursor()).map_err(|error| session_sizing_error(&error))?;
     for delta in snapshot.deltas() {
         bytes = bytes.saturating_add(
             encoded_len_trial_delta(delta)
-                .map_err(|err| Error::Storage(format!("remote page session sizing failed: {err}")))?
+                .map_err(|error| session_sizing_error(&error))?
                 .saturating_add(1),
         );
     }
     for (scope, blob) in snapshot.states() {
         bytes = bytes.saturating_add(
             encoded_len(&(scope, blob))
-                .map_err(|err| Error::Storage(format!("remote page session sizing failed: {err}")))?
+                .map_err(|error| session_sizing_error(&error))?
                 .saturating_add(1),
         );
     }
@@ -2395,7 +1302,7 @@ fn snapshot_session_bytes(snapshot: &StorageSnapshot) -> Result<usize> {
         let repr = crate::remote::wire::LifecycleOutboxRecordRepr::from(outbox.clone());
         bytes = bytes.saturating_add(
             encoded_len(&repr)
-                .map_err(|err| Error::Storage(format!("remote page session sizing failed: {err}")))?
+                .map_err(|error| session_sizing_error(&error))?
                 .saturating_add(1),
         );
     }
@@ -2454,8 +1361,7 @@ fn encoded_page_len<T: Serialize>(value: &T, work: &mut PageWork) -> io::Result<
 /// Builds a snapshot page while holding only this session's progress mutex.
 /// The cache metadata lock is not involved in chunk construction, cloning, or
 /// encoding.
-#[allow(
-    clippy::too_many_arguments,
+#[expect(
     clippy::too_many_lines,
     reason = "the page builder keeps one deterministic accounting path for all snapshot scopes"
 )]
@@ -2633,10 +1539,6 @@ fn build_snapshot_page(
 /// deltas, requested state, and outbox records come from the one backend
 /// `read_snapshot` call retained in the page session. A follow-up `GetTrial`
 /// uses the same token while a delta's report history is split.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the page builder keeps one bounded accounting path for deltas, state, and outbox"
-)]
 fn page_snapshot(
     backend: &dyn Storage,
     sessions: &PageSessionCache,
@@ -2646,7 +1548,7 @@ fn page_snapshot(
 ) -> Result<Payload> {
     let request_repr = request.clone();
     let (token, session, initial) = if let Some(token) = token {
-        let session = sessions.get_mut(token)?;
+        let session = sessions.borrow(token)?;
         (token, session, false)
     } else {
         let request: SnapshotRequest = request_repr.clone().into();
@@ -2714,7 +1616,6 @@ fn page_snapshot(
 /// Builds one immutable sync page while holding only this session's progress
 /// mutex. The retained trial reports are indexed directly; no prefix is
 /// cloned or rescanned for a continuation.
-#[allow(clippy::too_many_arguments)]
 fn build_sync_page(
     data: &PageSessionData,
     progress: &mut PageSessionProgress,
@@ -2826,7 +1727,7 @@ fn page_sync(
     token: Option<PageToken>,
 ) -> Result<Payload> {
     let (token, session, initial) = if let Some(token) = token {
-        let session = sessions.get_mut(token)?;
+        let session = sessions.borrow(token)?;
         (token, session, false)
     } else {
         let (deltas, end_cursor) = backend.sync(study, cursor)?;
@@ -2838,8 +1739,8 @@ fn page_sync(
                 session: None,
             });
         }
-        let bytes = encoded_len_trial_deltas(&deltas)
-            .map_err(|err| Error::Storage(format!("remote page session sizing failed: {err}")))?;
+        let bytes =
+            encoded_len_trial_deltas(&deltas).map_err(|error| session_sizing_error(&error))?;
         let (token, session) = sessions.insert_borrowed(
             PageSessionData::Sync {
                 study,
@@ -2885,7 +1786,11 @@ fn page_sync(
 }
 
 /// Materializes and serves one immutable trial page session.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear materialize-then-serve sequence; splitting it would scatter the \
+              session's invariants across helpers"
+)]
 fn page_trial(
     backend: &dyn Storage,
     sessions: &PageSessionCache,
@@ -2896,8 +1801,8 @@ fn page_trial(
 ) -> Result<Payload> {
     if token.is_none() {
         let snapshot = backend.get_trial(trial)?;
-        let bytes = encoded_len_frozen_trial(&snapshot)
-            .map_err(|err| Error::Storage(format!("remote page session sizing failed: {err}")))?;
+        let bytes =
+            encoded_len_frozen_trial(&snapshot).map_err(|error| session_sizing_error(&error))?;
         let mut work = PageWork::default();
         let mut chunk_work = ChunkWork::default();
         let (mut chunk, _) =
@@ -2932,7 +1837,7 @@ fn page_trial(
     let token = token.ok_or_else(|| {
         Error::Conflict("remote trial page continuation is missing its session token".to_owned())
     })?;
-    let session = sessions.get_mut(token)?;
+    let session = sessions.borrow(token)?;
     let mut work = PageWork {
         page_lookups: 1,
         ..PageWork::default()
@@ -3079,7 +1984,7 @@ fn page_trial(
     Ok(Payload::Trial(chunk))
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "exhaustive request dispatch keeps every wire operation fail closed"
 )]
@@ -3248,10 +2153,6 @@ fn execute_with_capabilities(
 /// A raw `Storage` implementation can therefore never receive an emulated
 /// sequence of CRUD calls.
 #[cfg(test)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one exhaustive versioned DTO dispatch keeps every lifecycle operation fail closed"
-)]
 fn execute_lifecycle(
     backend: &dyn Storage,
     envelope: LifecycleRequestEnvelope,
@@ -3266,7 +2167,7 @@ fn execute_lifecycle(
     execute_lifecycle_with_capabilities(backend, capabilities, envelope)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one exhaustive versioned lifecycle dispatch preserves typed backend errors"
 )]
@@ -3391,7 +2292,7 @@ fn execute_lifecycle_with_capabilities(
                 ),
                 LifecycleV1Request::FencedMutate { token, mutation } => {
                     lifecycle.fenced_mutate(
-                        FencedMutationRequest::new(token.into(), mutation.into_core()?)
+                        FencedMutationRequest::new(token.into(), mutation.try_into()?)
                             .with_operation(correlation),
                     )?;
                     LifecycleV1Response::Unit
@@ -3438,7 +2339,7 @@ fn execute_lifecycle_with_capabilities(
                 } => {
                     lifecycle.mutate_owned(
                         owner.into(),
-                        FencedMutationRequest::new(token.into(), mutation.into_core()?)
+                        FencedMutationRequest::new(token.into(), mutation.try_into()?)
                             .with_operation(correlation),
                     )?;
                     LifecycleV1Response::Unit
@@ -3606,7 +2507,7 @@ impl Drop for EmbeddedServer {
 /// [`serve_with`] holds a flag nothing can set, so for it this is the forever
 /// loop it has always been; the embedded server sets the flag and gets a stop
 /// that neither leaks a thread nor waits on a peer that stopped answering.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "the accept loop receives independent shared lifetimes and policy controls"
 )]
@@ -3729,31 +2630,24 @@ fn refuse_off_the_accept_loop(desk: &mut Option<RefusalDesk>, limit: usize, stre
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "focused remote decode and admission tests use direct assertions, and one of them \
-              panics on purpose to prove the admission guard unwinds"
-)]
 mod tests {
+    use super::replay::{ReplayCache, ReplayEntry};
     use super::{
         Admission, CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, ClientRole, DEFAULT_MAX_CONNECTIONS,
-        DEFAULT_MAX_REPLAY_ENTRIES, EmbeddedServer, ImportSessionCache, LifecycleAttempt,
-        LifecycleOperationId, PageSessionCache, PageSessionData, Payload, REQUEST_ID_UNKNOWN,
-        ReplayCache, ReplayCoordinator, ReplayEntry, Request, SEQ_UNKNOWN, ServeConfig,
-        SnapshotRequestRepr, WireError, decode_request, dispatch_with_replay, execute_lifecycle,
-        handle_connection, page_snapshot, recover_request_id, recover_seq,
+        DEFAULT_MAX_REPLAY_ENTRIES, EmbeddedServer, ImportSessionCache, PageSessionCache,
+        PageSessionData, Payload, REQUEST_ID_UNKNOWN, ReplayCoordinator, Request, SEQ_UNKNOWN,
+        ServeConfig, SnapshotRequestRepr, WireError, decode_request, dispatch_with_replay,
+        execute_lifecycle, handle_connection, page_snapshot, recover_request_id, recover_seq,
     };
     use super::{
         LifecycleRequestEnvelope, LifecycleV1Request, LifecycleV1Response, WireResult, dispatch,
     };
     use crate::remote::RemoteStorage;
-    use crate::remote::wire::RequestEnvelopeRef;
     use crate::remote::wire::{
         ClientHello, LifecycleOutboxPhaseRepr, LifecycleResponseEnvelope,
         LifecycleV1RequestEnvelope, OutboxPagesCapability, PageLimit, ServerHello, WIRE_VERSION,
     };
+    use crate::remote::wire::{LifecycleAttempt, LifecycleOperationId, RequestEnvelopeRef};
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId};
     use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamSpec, SpaceSchema};
@@ -4364,7 +3258,7 @@ mod tests {
             panic!("a handler dies mid-request");
         }));
 
-        assert!(outcome.is_err(), "the panic must have unwound");
+        let _panic = outcome.expect_err("the panic must have unwound");
         assert_eq!(
             admission.in_use(),
             0,
@@ -4474,7 +3368,7 @@ mod tests {
         let first = LifecycleOperationId::v1(9, 1);
         let second = LifecycleOperationId::v1(9, 2);
         let request = b"same-request".to_vec();
-        let owner = match coordinator.decide(first, request.clone(), LifecycleAttempt::Initial) {
+        let owner = match coordinator.decide(first, request, LifecycleAttempt::Initial) {
             super::ReplayDecision::Execute(owner) => owner,
             other => panic!("first operation must execute, got {other:?}"),
         };
@@ -4488,7 +3382,7 @@ mod tests {
             panic!("same operation must wait for the owner");
         };
         let waiter = thread::spawn(move || {
-            let response = waiting.wait_until(Instant::now() + SETTLE);
+            let response = waiting.wait_until(Some(Instant::now() + SETTLE));
             drop(permit);
             response
         });
@@ -4503,7 +3397,7 @@ mod tests {
         };
         let response = WireResult::Ok(Payload::Bool(true));
         ReplayCoordinator::finish(other, response.clone());
-        ReplayCoordinator::finish(owner, response.clone());
+        ReplayCoordinator::finish(owner, response);
         assert!(matches!(
             waiter.join().expect("waiter joined"),
             WireResult::Ok(_)
@@ -4535,12 +3429,12 @@ mod tests {
         ) -> Result<ReservationOutcome> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call == 0 {
-                if let Some(sender) = self
+                let sender = self
                     .entered
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some(sender) = sender {
                     sender.send(()).expect("panic backend barrier remains live");
                 }
                 self.release
@@ -4696,7 +3590,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one end-to-end scenario, read top to bottom"
+    )]
     fn a_panicking_lifecycle_wakes_waiters_without_reexecuting_or_deadlocking() {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -4788,10 +3685,7 @@ mod tests {
         let waiter_result = waiter
             .join()
             .expect("the same-operation waiter must be woken");
-        assert!(
-            owner_result.is_err(),
-            "the subscriber must panic after replay completion"
-        );
+        let _panic = owner_result.expect_err("the subscriber must panic after replay completion");
 
         let replay = dispatch_with_replay(
             backend.as_ref(),
@@ -4999,7 +3893,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one end-to-end scenario, read top to bottom"
+    )]
     fn passed_and_done_advance_payloads_keep_planner_noop_semantics() {
         let backend = MemStorage::new();
         let study = backend
@@ -5162,14 +4059,16 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions.bytes(), 32);
         assert!(matches!(
-            sessions.get_mut(first),
+            sessions.borrow(first),
             Err(Error::Storage(message)) if message.contains("expired or was evicted")
         ));
         assert!(matches!(
-            sessions.get_mut(super::PageToken::new(43, second.sequence)),
+            sessions.borrow(super::PageToken::new(43, second.sequence)),
             Err(Error::Storage(message)) if message.contains("another server incarnation")
         ));
-        assert!(sessions.get_mut(second).is_ok());
+        sessions
+            .borrow(second)
+            .expect("current page session token must still be valid");
 
         let expiring = PageSessionCache::with_limits(42, 1, 64, Duration::ZERO);
         let token = expiring
@@ -5187,7 +4086,7 @@ mod tests {
             )
             .expect("expiring session fits");
         assert!(matches!(
-            expiring.get_mut(token),
+            expiring.borrow(token),
             Err(Error::Storage(message)) if message.contains("expired or was evicted")
         ));
         assert!(matches!(
@@ -5272,7 +4171,7 @@ mod tests {
             )
             .expect("the session fits");
         assert!(matches!(
-            sessions.get_mut(token),
+            sessions.borrow(token),
             Err(Error::Storage(message)) if message.contains("expired or was evicted")
         ));
         assert_eq!(sessions.bytes(), 32);
@@ -5298,7 +4197,9 @@ mod tests {
         ));
 
         sessions.abort_owner(7);
-        assert!(sessions.begin_for_owner(8, 0, 0).is_ok());
+        sessions
+            .begin_for_owner(8, 0, 0)
+            .expect("a new owner must begin after the prior owner aborts");
     }
 
     #[test]
@@ -5332,6 +4233,38 @@ mod tests {
             assert_eq!(state.waiters, 0);
         }
         ReplayCoordinator::finish(owner, WireResult::Ok(Payload::Unit));
+    }
+
+    #[test]
+    fn an_unrepresentable_waiter_timeout_waits_for_the_owner() {
+        // `Duration::MAX` overflows every `Instant`; the waiter must wait for
+        // the owner rather than treat the overflow as an expired deadline.
+        let coordinator = ReplayCoordinator::with_all_limits(8, 8 * 1024, 1, 1, 8, Duration::MAX);
+        let operation = LifecycleOperationId::v1(92, 1);
+        let owner =
+            match coordinator.decide(operation, b"request".to_vec(), LifecycleAttempt::Initial) {
+                super::ReplayDecision::Execute(owner) => owner,
+                other => panic!("owner admission failed: {other:?}"),
+            };
+        let super::ReplayDecision::Wait { inflight, permit } =
+            coordinator.decide(operation, b"request".to_vec(), LifecycleAttempt::Replay)
+        else {
+            panic!("the duplicate must become a waiter");
+        };
+        assert_eq!(permit.deadline, None);
+        let waiter = thread::spawn(move || {
+            let response = inflight.wait_until(permit.deadline);
+            drop(permit);
+            response
+        });
+        // Give the waiter time to block; a buggy expired deadline returns at once.
+        thread::sleep(Duration::from_millis(50));
+        ReplayCoordinator::finish(owner, WireResult::Ok(Payload::Unit));
+        let response = waiter.join().expect("waiter joined");
+        assert!(
+            matches!(response, WireResult::Ok(Payload::Unit)),
+            "the waiter must receive the owner's outcome, got {response:?}"
+        );
     }
 
     #[test]
@@ -5429,14 +4362,11 @@ mod tests {
         // the backend a second time.
         let other_operation = LifecycleOperationId::v1(17, 2);
         let other_request = b"second".to_vec();
-        let other_owner = match coordinator.decide(
-            other_operation,
-            other_request.clone(),
-            LifecycleAttempt::Initial,
-        ) {
-            super::ReplayDecision::Execute(owner) => owner,
-            other => panic!("second operation must execute, got {other:?}"),
-        };
+        let other_owner =
+            match coordinator.decide(other_operation, other_request, LifecycleAttempt::Initial) {
+                super::ReplayDecision::Execute(owner) => owner,
+                other => panic!("second operation must execute, got {other:?}"),
+            };
         ReplayCoordinator::finish(other_owner, WireResult::Ok(Payload::Unit));
 
         let replay = coordinator.decide(operation, request, LifecycleAttempt::Replay);

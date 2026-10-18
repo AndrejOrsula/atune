@@ -5,13 +5,11 @@
 //! setting that has nothing to act on reproduces the default output bit for
 //! bit, so the defaults (and every existing golden) are untouched.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
-    reason = "tests may panic, compare exact constants, and cast small counts"
+    reason = "tests cast small counts to `f64`"
 )]
+#![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::{Gp, GpEi, MAX_PENDING};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -297,7 +295,7 @@ fn kriging_believer_lowers_the_acquisition_at_a_pending_point() {
         gp.best_target(Direction::Minimize)
     );
     // A malformed pending point is refused.
-    assert!(gp.condition_on_pending(&[vec![0.5]]).is_err());
+    gp.condition_on_pending(&[vec![0.5]]).unwrap_err();
 }
 
 /// Pending points through the sampler: a running sibling at the default
@@ -361,7 +359,7 @@ fn hamming_kernel_treats_categories_as_equidistant() {
     // The Euclidean kernel would make 0.3 closer to the data than 0.95.
     let euclid = Gp::fit_map(&inputs, &[0.0, 1.0, 2.0], &[false], false).unwrap();
     assert!((euclid.posterior(&[0.3]).1 - euclid.posterior(&[0.95]).1).abs() > 1e-6);
-    assert!(Gp::fit_map(&inputs, &[0.0, 1.0, 2.0], &[true, false], false).is_err());
+    Gp::fit_map(&inputs, &[0.0, 1.0, 2.0], &[true, false], false).unwrap_err();
 }
 
 /// MIXED SPACE through the sampler: categorical and integer proposals are legal,
@@ -460,7 +458,7 @@ fn multi_objective_log_ehvi_drives_the_proposal() {
 
     let constraint = |p: &Assignment| vec![f(p, "x") - 0.6];
     let mut constrained_view = populated(&space, directions, 20, two_objectives, constraint);
-    let composed = mo.clone().with_constraints(true).with_pending_points(true);
+    let composed = mo.with_constraints(true).with_pending_points(true);
     let got = composed
         .sample_relative(&constrained_view, &meta(4, 20), &space)
         .unwrap();
