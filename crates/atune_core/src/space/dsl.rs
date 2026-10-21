@@ -14,7 +14,8 @@
 //!
 //! # Grammar
 //!
-//! Whitespace (ASCII or Unicode) is insignificant everywhere. Function names
+//! Whitespace (ASCII or Unicode) between tokens and around arguments is
+//! insignificant; spaces inside a choice label are part of the label. Function names
 //! and the keywords `bool`, `log`, `step`, `open`, `limit`, `times`, `plus`,
 //! `up` and `down` are lower-case and case-sensitive.
 //!

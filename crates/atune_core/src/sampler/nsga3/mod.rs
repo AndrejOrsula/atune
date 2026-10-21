@@ -71,7 +71,9 @@ mod niching;
 
 use crate::error::{Error, Result};
 use crate::pareto::{Point, fast_non_dominated_sort, non_domination_ranks};
-use crate::sampler::genetic::{self, Individual, Operators, RestoredPopulation, sane_eta};
+use crate::sampler::genetic::{
+    self, FitnessCache, Individual, Operators, RestoredPopulation, sane_eta,
+};
 use crate::sampler::nsga2::{
     DEFAULT_CROSSOVER_ETA, DEFAULT_MUTATION_ETA, DEFAULT_POPULATION_SIZE, DEFAULT_SWAPPING_PROB,
     MAX_POPULATION_SIZE, MIN_POPULATION_SIZE,
@@ -143,6 +145,8 @@ pub struct Nsga3 {
     reference_points: Option<Vec<Vec<f64>>>,
     /// The evolving population, behind interior mutability so `&self` suffices.
     state: Mutex<Nsga3State>,
+    /// The elite's tournament ranking, shared by the children of a generation.
+    fitness: FitnessCache,
 }
 
 /// The NSGA-III knobs.
@@ -406,6 +410,7 @@ impl Nsga3 {
                 population_size: params.population_size,
                 ..Nsga3State::default()
             }),
+            fitness: FitnessCache::default(),
         }
     }
 
@@ -468,6 +473,7 @@ impl Sampler for Nsga3 {
 
         let genes = {
             let mut state = self.lock_state()?;
+            genetic::release_failed_jobs(&mut state.pending, study);
             if state.dim == 0 {
                 state.dim = dim;
             }
@@ -484,7 +490,13 @@ impl Sampler for Nsga3 {
                 state.survival_seed = Some(seed_for_name(trial.sampler_seed, "nsga3/survival"));
             }
             let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, STATE_KIND));
-            let genes = state.breed(&self.params, space, study.directions(), &mut rng);
+            let genes = state.breed(
+                &self.params,
+                space,
+                study.directions(),
+                &self.fitness,
+                &mut rng,
+            );
             state.record_job(trial.number.get(), genes.clone())?;
             genes
         };
@@ -630,15 +642,24 @@ impl Nsga3State {
         params: &Params,
         space: &SpaceSchema,
         directions: &[Direction],
+        fitness: &FitnessCache,
         rng: &mut ChaCha8Rng,
     ) -> Vec<f64> {
-        genetic::breed(&self.elite, space, params.operators(), rng, |points| {
-            let ranks = non_domination_ranks(points, directions);
-            // Rank-only tournament: with no crowding, an equal-rank pair goes to
-            // the second draw (see the module documentation).
-            let crowding = vec![0.0; ranks.len()];
-            (ranks, crowding)
-        })
+        genetic::breed(
+            &self.elite,
+            space,
+            params.operators(),
+            directions,
+            fitness,
+            rng,
+            |points, directions| {
+                let ranks = non_domination_ranks(points, directions);
+                // Rank-only tournament: with no crowding, an equal-rank pair goes
+                // to the second draw (see the module documentation).
+                let crowding = vec![0.0; ranks.len()];
+                (ranks, crowding)
+            },
+        )
     }
 
     /// Records an in-flight job, refusing work at [`MAX_PENDING_JOBS`].

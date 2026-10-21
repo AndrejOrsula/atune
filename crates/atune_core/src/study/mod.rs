@@ -12,10 +12,18 @@
 //!
 //! # One sync per decision point
 //!
-//! A handle keeps its view and advances it through a [`Cursor`], so a decision
-//! costs exactly one incremental storage read — never a re-read of the study,
-//! and never one read per suggest. The
-//! decision points are `ask` and each terminal `tell`.
+//! A handle keeps its view and advances it through a [`Cursor`]. `Study::view`
+//! calls storage sync once from that cursor and folds in the returned deltas.
+//! `ask` has this sync on its fresh-trial path; stop, budget, resume, and
+//! replacement paths can return before it. The decision points are `ask` and
+//! each terminal `tell`.
+//!
+//! Other reads ride beside the sync, each only when its feature is in use: a
+//! full snapshot per `ask` when the study has a target, each newly reporting
+//! trial's `atune.lineage` record, once, under a fidelity budget, and constraint
+//! state for newly synced completed and pruned trials when the sampler reads
+//! constraints. Resumes, replacements and forks also read the trial records and
+//! checkpoints they start from.
 
 pub(crate) mod finalization;
 pub(crate) mod runtime;
@@ -28,6 +36,8 @@ mod lineage;
 mod locator;
 mod observer;
 mod reader;
+#[cfg(feature = "system")]
+mod renewer;
 mod snapshot;
 mod stop;
 mod view;
@@ -50,7 +60,7 @@ pub use observer::{StudyEvent, StudyObserver, TracingObserver};
 pub use reader::StudyReader;
 pub use snapshot::StudySnapshot;
 pub use stop::StopHandle;
-pub use view::StudyView;
+pub use view::{IncumbentPoint, StudyView};
 
 // The identity data types live beside the storage capability, but are
 // re-exported here because adapters meet them through `StudyLocator`.
@@ -175,10 +185,12 @@ pub struct Budget {
     ///
     /// The overshoot is bounded, not unknown. Admission stops the instant the
     /// durable total reaches the limit, so everything above it is work that was
-    /// already in flight: with `P` handles running concurrently and a per-trial
-    /// charge of at most `F` units, the total can exceed the limit by at most
-    /// `P * F`. A single handle therefore overshoots by at most the one trial
-    /// that crossed the line.
+    /// already in flight: with at most `P` trials in flight at once, across all
+    /// handles and each handle's
+    /// [`parallelism`](crate::study::StudyBuilder::parallelism) workers, and a
+    /// per-trial charge of at most `F` units, the total can exceed the limit by
+    /// at most `P * F`. A handle running one trial at a time, alone, therefore
+    /// overshoots by at most the one trial that crossed the line.
     ///
     /// A hard atomic reservation was considered and deliberately not built: it
     /// would need an owning cross-process protocol to reserve and settle units

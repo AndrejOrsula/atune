@@ -32,8 +32,9 @@ pub enum BoundaryFix {
     /// mass on the bounds.
     Clamp,
     /// Reflect across the violated bound (`−0.2 → 0.2`, `1.2 → 0.8`), folding
-    /// repeatedly until the value lands in range. Keeps the interior density
-    /// smoother than [`Clamp`](BoundaryFix::Clamp) at the edges.
+    /// across the bounds as often as the overshoot needs (`3.3 → 0.7`). Keeps
+    /// the interior density smoother than [`Clamp`](BoundaryFix::Clamp) at the
+    /// edges.
     Reflect,
 }
 
@@ -65,30 +66,31 @@ impl BoundaryFix {
     }
 }
 
-/// Reflects `x` into `[0, 1]` by folding across whichever bound it crossed,
-/// repeatedly until it lands in range.
+/// Reflects `x` into `[0, 1]` by folding across whichever bound it crossed, as
+/// many times as the overshoot needs.
 ///
-/// A non-finite input has nothing to reflect and is clamped to the midpoint —
-/// it can only arise from a caller feeding a `NaN`/`inf` coordinate, which the
-/// DE arithmetic here never produces from finite unit vectors.
-fn reflect_into_unit(mut x: f64) -> f64 {
+/// The reflect map on `[0, 1]` is even and periodic with period `2` (a triangle
+/// wave), so an out-of-range input is folded in closed form rather than by
+/// iteration: `|x| % 2` lands in `[0, 2)` and the upper half is reflected down
+/// once. Every step is exact in binary floating point — `abs` only clears the
+/// sign, `%` is the exact IEEE remainder (`fmod`), and `2 − r` for `r` in
+/// `(1, 2)` is exact by Sterbenz's lemma — so the result is the exact
+/// reflection of the input for every finite magnitude, and it is bit-identical
+/// to the old pass-by-pass fold wherever that fold converged.
+///
+/// An in-range input is returned unchanged (including `-0.0`). A non-finite
+/// input has nothing to reflect and maps to the midpoint — it can only arise
+/// from a caller feeding a `NaN`/`inf` coordinate, which the DE arithmetic here
+/// never produces from finite unit vectors.
+fn reflect_into_unit(x: f64) -> f64 {
     if !x.is_finite() {
         return 0.5;
     }
-    // Fold into `[0, 2]` first (the period of a reflect map on `[0, 1]`), then
-    // reflect the upper half down. Bounded iteration: each pass halves the
-    // distance to the interval, and a finite value converges in a handful of
-    // steps; the cap is a belt-and-braces guard against a pathological input.
-    for _ in 0..64 {
-        if x < 0.0 {
-            x = -x;
-        } else if x > 1.0 {
-            x = 2.0 - x;
-        } else {
-            return x;
-        }
+    if (0.0..=1.0).contains(&x) {
+        return x;
     }
-    x.clamp(0.0, 1.0)
+    let r = x.abs() % 2.0;
+    if r > 1.0 { 2.0 - r } else { r }
 }
 
 /// The rand/1 mutation: `x_r1 + F·(x_r2 − x_r3)`, coordinate by coordinate.
@@ -188,7 +190,10 @@ pub fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{BoundaryFix, crossover_bin, mutation_rand1, random_unit_vector, sample_distinct};
+    use super::{
+        BoundaryFix, crossover_bin, mutation_rand1, random_unit_vector, reflect_into_unit,
+        sample_distinct,
+    };
     use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -242,6 +247,92 @@ mod tests {
         );
         // In-range values are untouched by both.
         assert_eq!(BoundaryFix::Reflect.apply_one(0.37), 0.37);
+    }
+
+    /// The reflection as it was before the closed form, verbatim: up to 64
+    /// single folds, then a clamp. `None` when the clamp decided (the 64 folds
+    /// did not reach `[0, 1]`); a value the 64th fold brought into range passed
+    /// the clamp unchanged, so it converged too.
+    fn reflect_by_passes(mut x: f64) -> Option<f64> {
+        if !x.is_finite() {
+            return Some(0.5);
+        }
+        for _ in 0..64 {
+            if x < 0.0 {
+                x = -x;
+            } else if x > 1.0 {
+                x = 2.0 - x;
+            } else {
+                return Some(x);
+            }
+        }
+        (0.0..=1.0).contains(&x).then_some(x)
+    }
+
+    /// The closed-form fold reproduces the pass-by-pass fold **bit for bit**
+    /// wherever the latter converged — every `k/64` in `[-65, 65]`, both
+    /// neighbours of `0`, `1`, `2` and each odd integer up to `63` (either
+    /// sign), and the non-finite inputs — so no seeded run that ever reflected
+    /// can change.
+    #[test]
+    fn closed_form_reflection_is_bit_identical_where_the_fold_converged() {
+        let mut inputs: Vec<f64> = (-4160_i32..=4160).map(|k| f64::from(k) / 64.0).collect();
+        let anchors = [0.0_f64, 1.0, 2.0]
+            .into_iter()
+            .chain((1_i32..=63).step_by(2).map(f64::from));
+        for anchor in anchors {
+            for x in [anchor, -anchor] {
+                inputs.extend([x.next_down(), x, x.next_up()]);
+            }
+        }
+        inputs.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+
+        let mut compared = 0_usize;
+        for &x in &inputs {
+            let Some(old) = reflect_by_passes(x) else {
+                continue;
+            };
+            let new = reflect_into_unit(x);
+            assert_eq!(
+                new.to_bits(),
+                old.to_bits(),
+                "x = {x:e}: closed form {new:e}, pass-by-pass {old:e}"
+            );
+            compared += 1;
+        }
+        // Everything with |x| <= 62 converges, and so do the overshoots the
+        // 64th fold brings into range (64.25 lands on 0.25), so almost the
+        // whole sweep is compared; a vacuous run would compare nothing.
+        assert_eq!(reflect_by_passes(64.25), Some(0.25));
+        assert!(compared > 8_000, "only {compared} inputs were compared");
+    }
+
+    /// An overshoot beyond the old 64-pass reach is reflected, not clamped,
+    /// and a multi-period overshoot lands exactly where the triangle wave puts
+    /// it.
+    #[test]
+    fn reflection_folds_overshoots_of_any_size() {
+        // The old fold ran out of passes here and clamped to 1.0.
+        assert!(reflect_by_passes(65.25).is_none());
+        assert_eq!(reflect_into_unit(65.25), 0.75);
+        assert_eq!(reflect_into_unit(-65.25), 0.75);
+        // Half a million periods away, exactly.
+        assert_eq!(reflect_into_unit(1e6 + 0.25), 0.25);
+        assert_eq!(reflect_into_unit(-(1e6 + 0.25)), 0.25);
+        assert_eq!(reflect_into_unit(1e6 + 1.25), 0.75);
+        // An odd integer reflects onto the upper bound, an even one onto zero.
+        assert_eq!(reflect_into_unit(1_000_001.0), 1.0);
+        assert_eq!(reflect_into_unit(1_000_000.0), 0.0);
+        // Magnitudes beyond 2^53 are even integers: they fold onto zero.
+        assert_eq!(reflect_into_unit(1e300), 0.0);
+        assert_eq!(reflect_into_unit(f64::MAX), 0.0);
+        assert_eq!(reflect_into_unit(f64::MIN), 0.0);
+        // The boundary fix routes through the same fold.
+        assert_eq!(BoundaryFix::Reflect.apply_one(1e6 + 0.25), 0.25);
+        assert_eq!(BoundaryFix::Reflect.apply_one(f64::NAN), 0.5);
+        // In range is untouched, including the sign of zero.
+        assert_eq!(reflect_into_unit(-0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(reflect_into_unit(1.0), 1.0);
     }
 
     #[test]

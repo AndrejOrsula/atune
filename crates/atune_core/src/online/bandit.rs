@@ -210,16 +210,26 @@ impl MabcEngine {
         }
     }
 
-    /// `true` if `other` describes the same clusters/arms/window — the shape a
+    /// `true` if `other` describes the same window, exploration constant and
+    /// clusters with the same candidate values, arm for arm — the shape a
     /// snapshot must match to be restorable into this engine.
+    ///
+    /// The values are compared bit for bit, not only counted: a snapshot's arm
+    /// statistics are credit for *its* candidates, so adopting them under other
+    /// values would silently swap what each arm means, and a restore adopts the
+    /// snapshot's values, so even `-0.0` against `0.0` is a different shape.
+    /// The exploration constant is compared bit for bit for the same reason.
     pub(crate) fn same_shape(&self, other: &Self) -> bool {
         self.window == other.window
+            && self.c.to_bits() == other.c.to_bits()
             && self.clusters.len() == other.clusters.len()
-            && self
-                .clusters
-                .iter()
-                .zip(&other.clusters)
-                .all(|(a, b)| a.values.len() == b.values.len())
+            && self.clusters.iter().zip(&other.clusters).all(|(a, b)| {
+                a.values.len() == b.values.len()
+                    && a.values
+                        .iter()
+                        .zip(&b.values)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+            })
     }
 }
 

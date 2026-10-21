@@ -27,9 +27,10 @@ $ lr=$(atune ask --study s.atj lr 'loguniform(1e-4,1e-1)')
 $ atune tell --study s.atj "$score"
 ```
 
-A trial's exit status maps to its state (0 → complete with the last stdout
-line as the objective; the sentinel `42`, changeable with `--prune-exit-code` →
-pruned; other nonzero → failed). `--seed`,
+A trial’s exit status maps to its state (0 → complete with the objective parsed
+from the last non-empty stdout line, either a bare number or a JSON object with
+a `value` or `values` field; the sentinel `42`, changeable with
+`--prune-exit-code`, → pruned; other nonzero → failed). `--seed`,
 `--sampler {random|tpe|qmc|grid}`, `--retry`, `--timeout` and `--maximize` wire
 the core policies through, and `--seeds`/`--test-seeds`/`--aggregate`/`--pairing`
 wire the multi-seed protocol. A `--param` range may end in the growth grammar —

@@ -116,11 +116,19 @@ impl Belief {
     #[must_use]
     pub fn fit(controller: &Controller) -> Option<Self> {
         let (inputs, targets) = training_data(controller);
-        if inputs.len() < MIN_POINTS {
+        Self::from_training_data(&inputs, &targets)
+    }
+
+    /// Fits GP-EI's collected training pairs without accessing a controller.
+    /// Returns `None` for fewer than [`MIN_POINTS`], mismatched lengths, or
+    /// a failed fit. Inputs must be unit-square points.
+    #[must_use]
+    pub fn from_training_data(inputs: &[Vec<f64>], targets: &[f64]) -> Option<Self> {
+        if inputs.len() < MIN_POINTS || inputs.len() != targets.len() {
             return None;
         }
         let best = targets.iter().copied().fold(f64::INFINITY, f64::min);
-        Gp::fit(&inputs, &targets).ok().map(|gp| Self { gp, best })
+        Gp::fit(inputs, targets).ok().map(|gp| Self { gp, best })
     }
 
     /// How many trials the model was fitted to.
@@ -169,7 +177,8 @@ impl Belief {
 }
 
 /// GP-EI's training pairs for the controller's study (see [`Belief::fit`]).
-fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
+#[must_use]
+pub fn training_data(controller: &Controller) -> (Vec<Vec<f64>>, Vec<f64>) {
     let mut inputs = Vec::new();
     let mut targets = Vec::new();
     let Some(snapshot) = controller.snapshot() else {

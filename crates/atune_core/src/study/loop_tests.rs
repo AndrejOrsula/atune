@@ -38,11 +38,14 @@ mod checkpoints;
 mod determinism;
 mod entry_points;
 mod fan;
+mod growth;
 mod lineage;
 mod priority;
 mod pruning;
 mod resume;
 mod retry;
+#[cfg(feature = "system")]
+mod state_free;
 mod telemetry;
 mod template_queue;
 
@@ -390,11 +393,55 @@ const FAULT_SAMPLE_RELATIVE: u8 = 5;
 
 /// Implements the unchanged lifecycle operations for test storage proxies,
 /// while allowing reservation and claim fault hooks to stay explicit.
+///
+/// The long form also takes observation, renewal, finalization-acquire,
+/// fenced-mutation and both terminal-commit hooks.
 macro_rules! lifecycle_proxy {
     (
         $ty:ty,
         reserve |$reserve_self:ident, $reserve_request:ident| $reserve_body:block,
         claim |$claim_self:ident, $claim_request:ident| $claim_body:block $(,)?
+    ) => {
+        lifecycle_proxy!(
+            $ty,
+            reserve | $reserve_self,
+            $reserve_request | $reserve_body,
+            claim | $claim_self,
+            $claim_request | $claim_body,
+            observe | this,
+            trial | { TrialLifecycleStorage::observe(&this.inner, trial) },
+            renew | this,
+            request | { TrialLifecycleStorage::renew(&this.inner, request) },
+            terminal_owned | this,
+            owner,
+            request,
+            intent | {
+                TrialLifecycleStorage::terminal_with_intent_owned(
+                    &this.inner,
+                    owner,
+                    request,
+                    intent,
+                )
+            },
+            acquire | this,
+            request | { TrialLifecycleStorage::acquire_finalization(&this.inner, request) },
+            fenced | this,
+            request | { TrialLifecycleStorage::fenced_mutate(&this.inner, request) },
+            terminal | this,
+            request,
+            intent | { TrialLifecycleStorage::terminal_with_intent(&this.inner, request, intent) },
+        );
+    };
+    (
+        $ty:ty,
+        reserve |$reserve_self:ident, $reserve_request:ident| $reserve_body:block,
+        claim |$claim_self:ident, $claim_request:ident| $claim_body:block,
+        observe |$observe_self:ident, $observe_trial:ident| $observe_body:block,
+        renew |$renew_self:ident, $renew_request:ident| $renew_body:block,
+        terminal_owned |$terminal_self:ident, $terminal_owner:ident, $terminal_request:ident, $terminal_intent:ident| $terminal_body:block,
+        acquire |$acquire_self:ident, $acquire_request:ident| $acquire_body:block,
+        fenced |$fenced_self:ident, $fenced_request:ident| $fenced_body:block,
+        terminal |$free_self:ident, $free_request:ident, $free_intent:ident| $free_body:block $(,)?
     ) => {
         impl TrialLifecycleStorage for $ty {
             fn reserve_and_create_if_budget(
@@ -409,8 +456,9 @@ macro_rules! lifecycle_proxy {
                 TrialLifecycleStorage::abandon(&self.inner, request)
             }
 
-            fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
-                TrialLifecycleStorage::observe(&self.inner, trial)
+            fn observe(&self, $observe_trial: TrialId) -> Result<LeaseObservation> {
+                let $observe_self = self;
+                $observe_body
             }
 
             fn observe_finalization(
@@ -422,9 +470,10 @@ macro_rules! lifecycle_proxy {
 
             fn acquire_finalization(
                 &self,
-                request: crate::storage::FinalizationAcquireRequest,
+                $acquire_request: crate::storage::FinalizationAcquireRequest,
             ) -> Result<crate::storage::FinalizationToken> {
-                TrialLifecycleStorage::acquire_finalization(&self.inner, request)
+                let $acquire_self = self;
+                $acquire_body
             }
 
             fn renew_finalization(
@@ -443,16 +492,18 @@ macro_rules! lifecycle_proxy {
                 $claim_body
             }
 
-            fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
-                TrialLifecycleStorage::renew(&self.inner, request)
+            fn renew(&self, $renew_request: RenewRequest) -> Result<LeaseObservation> {
+                let $renew_self = self;
+                $renew_body
             }
 
             fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
                 TrialLifecycleStorage::fail_stale(&self.inner, request)
             }
 
-            fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
-                TrialLifecycleStorage::fenced_mutate(&self.inner, request)
+            fn fenced_mutate(&self, $fenced_request: FencedMutationRequest) -> Result<()> {
+                let $fenced_self = self;
+                $fenced_body
             }
 
             fn terminal(&self, request: TerminalRequest) -> Result<()> {
@@ -461,24 +512,21 @@ macro_rules! lifecycle_proxy {
 
             fn terminal_with_intent(
                 &self,
-                request: TerminalRequest,
-                intent: crate::storage::FinalizationIntent,
+                $free_request: TerminalRequest,
+                $free_intent: crate::storage::FinalizationIntent,
             ) -> Result<crate::storage::OutboxKey> {
-                TrialLifecycleStorage::terminal_with_intent(&self.inner, request, intent)
+                let $free_self = self;
+                $free_body
             }
 
             fn terminal_with_intent_owned(
                 &self,
-                owner: crate::storage::FinalizationToken,
-                request: TerminalRequest,
-                intent: crate::storage::FinalizationIntent,
+                $terminal_owner: crate::storage::FinalizationToken,
+                $terminal_request: TerminalRequest,
+                $terminal_intent: crate::storage::FinalizationIntent,
             ) -> Result<crate::storage::OutboxKey> {
-                TrialLifecycleStorage::terminal_with_intent_owned(
-                    &self.inner,
-                    owner,
-                    request,
-                    intent,
-                )
+                let $terminal_self = self;
+                $terminal_body
             }
 
             fn advance_outbox(
@@ -931,5 +979,352 @@ lifecycle_proxy!(
             this.write_params.fetch_add(1, Ordering::SeqCst);
         }
         TrialLifecycleStorage::claim(&this.inner, request)
+    },
+);
+
+/// [`MemStorage`] whose lease renewal, claim and terminal commit are steered by
+/// a shared [`LeaseHooks`].
+#[cfg(feature = "system")]
+#[derive(Debug)]
+struct HookedStorage {
+    /// The real backend.
+    inner: MemStorage,
+    /// What to inject and what was observed.
+    hooks: Arc<LeaseHooks>,
+}
+
+#[cfg(feature = "system")]
+impl HookedStorage {
+    /// A backend driven by `hooks`.
+    fn new(hooks: &Arc<LeaseHooks>) -> Self {
+        Self {
+            inner: MemStorage::new(),
+            hooks: Arc::clone(hooks),
+        }
+    }
+}
+
+/// Injections and observations shared by a [`HookedStorage`] and its test.
+#[cfg(feature = "system")]
+#[derive(Debug, Default)]
+struct LeaseHooks {
+    /// Transient (not `LeaseLost`) renewal errors still to inject.
+    renew_failures: AtomicUsize,
+    /// Claims still to refuse with a backend fault, before reaching storage.
+    claim_failures: AtomicUsize,
+    /// Lease observations still to refuse with a backend fault.
+    observe_failures: AtomicUsize,
+    /// Every study snapshot read.
+    snapshots: AtomicUsize,
+    /// Study snapshot reads still to refuse with a backend fault.
+    snapshot_failures: AtomicUsize,
+    /// `atune.lineage` record reads still to refuse with a backend fault.
+    lineage_read_failures: AtomicUsize,
+    /// After the next successful claim, the claiming thread's next
+    /// `trial_lifecycle()` answers `None` exactly once, so its lease startup
+    /// fails after a durable claim.
+    hide_lifecycle_after_claim: AtomicBool,
+    /// Whether an owned terminal commit waits for the trial renewer to settle.
+    probe_terminal: AtomicBool,
+    /// Errors the next study finalization acquisitions return, in order,
+    /// before reaching storage; an empty script passes every call through.
+    acquire_script: Mutex<std::collections::VecDeque<Error>>,
+    /// Fenced mutations still to commit and then report as failed, as a
+    /// lost response would.
+    fenced_lost_responses: AtomicUsize,
+    /// Every state-free (`terminal_with_intent`) terminal commit attempt.
+    state_free_terminals: AtomicUsize,
+    /// Renewal progress, guarded for [`LeaseHooks::wait_until`].
+    progress: Mutex<LeaseProgress>,
+    /// Signalled on every change of `progress`.
+    changed: std::sync::Condvar,
+}
+
+/// What the renewer did, as seen by [`HookedStorage`].
+#[cfg(feature = "system")]
+#[derive(Debug, Default, Clone, Copy)]
+struct LeaseProgress {
+    /// Every `renew` call.
+    renewals: usize,
+    /// `renew` calls that began after an owned terminal commit began.
+    renewals_after_terminal: usize,
+    /// Whether an owned terminal commit began.
+    terminal_started: bool,
+    /// Whether a thread that called `renew` has exited.
+    renewer_exited: bool,
+}
+
+#[cfg(feature = "system")]
+thread_local! {
+    /// Installed on a renewer thread by its first `renew`; dropped (and so
+    /// reporting the exit) when that thread ends, before its join returns.
+    static RENEWER_EXIT: std::cell::RefCell<Option<RenewerExit>> =
+        const { std::cell::RefCell::new(None) };
+    /// Armed on the claiming thread by `hide_lifecycle_after_claim`.
+    static HIDE_LIFECYCLE_ONCE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Consumes one pending injection from `counter`; `true` when one was left.
+#[cfg(feature = "system")]
+fn take_one(counter: &AtomicUsize) -> bool {
+    // A checked decrement, spelled as a compare-exchange loop because
+    // `fetch_update` is deprecated and its replacement, `try_update`, is
+    // newer than the 1.92 MSRV.
+    let mut left = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = left.checked_sub(1) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(left, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => left = actual,
+        }
+    }
+}
+
+/// Makes this thread's next `trial_lifecycle()` on a [`HookedStorage`] answer
+/// `None`, exactly once.
+#[cfg(feature = "system")]
+fn hide_lifecycle_once_on_this_thread() {
+    HIDE_LIFECYCLE_ONCE.with(|hide| hide.set(true));
+}
+
+/// Reports a renewer thread's exit to its [`LeaseHooks`].
+#[cfg(feature = "system")]
+#[derive(Debug)]
+struct RenewerExit(Arc<LeaseHooks>);
+
+#[cfg(feature = "system")]
+impl Drop for RenewerExit {
+    fn drop(&mut self) {
+        self.0.update(|progress| progress.renewer_exited = true);
+    }
+}
+
+#[cfg(feature = "system")]
+impl LeaseHooks {
+    /// Diagnostic bound for a hung test, never a pass condition.
+    const DIAGNOSTIC: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn update(&self, change: impl FnOnce(&mut LeaseProgress)) {
+        let mut progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut progress);
+        self.changed.notify_all();
+    }
+
+    /// The current progress.
+    fn progress(&self) -> LeaseProgress {
+        *self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Blocks until `done` holds, panicking only after a diagnostic timeout.
+    fn wait_until(&self, what: &str, done: impl Fn(&LeaseProgress) -> bool) -> LeaseProgress {
+        let progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (progress, timeout) = self
+            .changed
+            .wait_timeout_while(progress, Self::DIAGNOSTIC, |progress| !done(progress))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !timeout.timed_out(),
+            "diagnostic timeout waiting for {what}"
+        );
+        *progress
+    }
+
+    /// Records one renewal; `true` when it must fail transiently.
+    fn on_renew(self: &Arc<Self>) -> bool {
+        RENEWER_EXIT.with(|exit| {
+            exit.borrow_mut()
+                .get_or_insert_with(|| RenewerExit(Arc::clone(self)));
+        });
+        self.update(|progress| {
+            progress.renewals += 1;
+            if progress.terminal_started {
+                progress.renewals_after_terminal += 1;
+            }
+        });
+        take_one(&self.renew_failures)
+    }
+}
+
+#[cfg(feature = "system")]
+impl Storage for HookedStorage {
+    fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+        self.inner.create_study(cfg)
+    }
+
+    fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+        self.inner.study_config(study)
+    }
+
+    fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord> {
+        self.inner.create_trial(study, template)
+    }
+
+    fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+        self.inner.try_transition(trial, from, to)
+    }
+
+    fn write_params(
+        &self,
+        trial: TrialId,
+        batch: &[(String, Distribution, ParamValue)],
+    ) -> Result<()> {
+        self.inner.write_params(trial, batch)
+    }
+
+    fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+        self.inner.report(trial, step, values)
+    }
+
+    fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+        self.inner.set_values(trial, values)
+    }
+
+    fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+        self.inner.set_error(trial, message)
+    }
+
+    fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+        self.inner.heartbeat(trial, now_millis)
+    }
+
+    fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+        self.inner.put_state(scope, blob)
+    }
+
+    fn get_state(&self, scope: Scope) -> Result<Option<StateBlob>> {
+        if let Scope::Named(_, name) = &scope
+            && name
+                .strip_prefix(crate::study::lineage::LINEAGE_BLOB_KIND)
+                .is_some_and(|rest| rest.starts_with('.'))
+            && take_one(&self.hooks.lineage_read_failures)
+        {
+            return Err(Error::Storage("injected: lineage read".into()));
+        }
+        self.inner.get_state(scope)
+    }
+
+    fn read_snapshot(
+        &self,
+        request: &crate::storage::SnapshotRequest,
+    ) -> Result<crate::storage::StorageSnapshot> {
+        self.hooks.snapshots.fetch_add(1, Ordering::SeqCst);
+        if take_one(&self.hooks.snapshot_failures) {
+            return Err(Error::Storage("injected snapshot failure".into()));
+        }
+        self.inner.read_snapshot(request)
+    }
+
+    fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+        if HIDE_LIFECYCLE_ONCE.with(|hide| hide.replace(false)) {
+            return None;
+        }
+        Some(self)
+    }
+
+    fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
+        self.inner.sync(study, cursor)
+    }
+
+    fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+        self.inner.get_trial(trial)
+    }
+}
+
+#[cfg(feature = "system")]
+lifecycle_proxy!(
+    HookedStorage,
+    reserve | this,
+    request | { TrialLifecycleStorage::reserve_and_create_if_budget(&this.inner, request) },
+    claim | this,
+    request | {
+        if take_one(&this.hooks.claim_failures) {
+            return Err(Error::Storage("injected claim failure".into()));
+        }
+        let token = TrialLifecycleStorage::claim(&this.inner, request)?;
+        if this
+            .hooks
+            .hide_lifecycle_after_claim
+            .swap(false, Ordering::SeqCst)
+        {
+            hide_lifecycle_once_on_this_thread();
+        }
+        Ok(token)
+    },
+    observe | this,
+    trial | {
+        if take_one(&this.hooks.observe_failures) {
+            return Err(Error::Storage("injected observe failure".into()));
+        }
+        TrialLifecycleStorage::observe(&this.inner, trial)
+    },
+    renew | this,
+    request | {
+        if this.hooks.on_renew() {
+            return Err(Error::Storage("injected transient renewal failure".into()));
+        }
+        TrialLifecycleStorage::renew(&this.inner, request)
+    },
+    terminal_owned | this,
+    owner,
+    request,
+    intent | {
+        let probe = this.hooks.probe_terminal.load(Ordering::SeqCst);
+        if probe {
+            this.hooks
+                .update(|progress| progress.terminal_started = true);
+        }
+        let committed =
+            TrialLifecycleStorage::terminal_with_intent_owned(&this.inner, owner, request, intent);
+        if probe {
+            // A live renewer ticks again within its interval; a joined one
+            // has already reported its exit. Either way this returns.
+            this.hooks
+                .wait_until("the trial renewer to tick or exit", |progress| {
+                    progress.renewer_exited || progress.renewals_after_terminal > 0
+                });
+        }
+        committed
+    },
+    acquire | this,
+    request | {
+        let scripted = this
+            .hooks
+            .acquire_script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        match scripted {
+            Some(error) => Err(error),
+            None => TrialLifecycleStorage::acquire_finalization(&this.inner, request),
+        }
+    },
+    fenced | this,
+    request | {
+        let committed = TrialLifecycleStorage::fenced_mutate(&this.inner, request);
+        if committed.is_ok() && take_one(&this.hooks.fenced_lost_responses) {
+            return Err(Error::Storage(
+                "injected: fenced mutation response lost".into(),
+            ));
+        }
+        committed
+    },
+    terminal | this,
+    request,
+    intent | {
+        this.hooks
+            .state_free_terminals
+            .fetch_add(1, Ordering::SeqCst);
+        TrialLifecycleStorage::terminal_with_intent(&this.inner, request, intent)
     },
 );

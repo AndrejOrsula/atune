@@ -416,8 +416,79 @@ fn estimate_env(ctx: &TrialCtx<'_>) -> Result<Vec<(&'static str, String)>> {
 /// executor is built; [`SpacedeckExecutor::cli_path`] overrides it.
 pub const ENV_SPACEDECK_CLI: &str = "SPACEDECK_CLI";
 
-fn set_spacedeck_child_identity(
+/// Builds a trial child's environment on `command`: the inherited and fixed
+/// variables, the framework's handshake, and the exported parameters.
+///
+/// The one builder behind [`Subprocess`] (whose `fixed` and `param_prefix` are
+/// its configured [`env`](Subprocess::env) entries and
+/// [`export_params`](Subprocess::export_params) prefix) and
+/// [`SpacedeckExecutor`] (no fixed variables, every parameter exported under
+/// [`DEFAULT_PARAM_PREFIX`]). Returns the names of the variables set after the
+/// fixed ones — the handshake, then the exported parameters — for an executor
+/// that must forward each one explicitly, as spacedeck's `--env` does.
+fn set_child_env(
     command: &mut Command,
+    study: StudyId,
+    ctx: &TrialCtx<'_>,
+    fixed: &[(OsString, OsString)],
+    param_prefix: Option<&str>,
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    apply_fixed_env(command, fixed);
+    let mut keys: Vec<String> = set_trial_identity(command, study, ctx)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Some(prefix) = param_prefix {
+        for (name, value) in params {
+            let key = format!("{prefix}{name}");
+            command.env(&key, value);
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// Clears the inherited exported-parameter namespace and applies the fixed
+/// variables, dropping — with a warning naming it — any fixed key inside that
+/// namespace.
+///
+/// The exported-parameter namespace belongs to this invocation, not to the
+/// ambient process: every inherited reserved key is removed first, which also
+/// makes export-disabled children independent of stale names. A fixed key in
+/// the namespace would otherwise impersonate a sampled parameter the search
+/// never chose, so it is not applied either.
+fn apply_fixed_env(command: &mut Command, fixed: &[(OsString, OsString)]) {
+    for (key, _) in std::env::vars_os() {
+        if is_reserved_param_env_key(&key) {
+            command.env_remove(key);
+        }
+    }
+    for (key, value) in fixed {
+        if is_reserved_param_env_key(key) {
+            tracing::warn!(
+                target: "atune_core::exec",
+                key = %key.to_string_lossy(),
+                event = "reserved_env_dropped",
+                "dropped a fixed environment variable in the reserved exported-parameter \
+                 namespace; export sampled parameters with `export_params` instead"
+            );
+        } else {
+            command.env(key, value);
+        }
+    }
+}
+
+/// Sets the framework's handshake variables on `command` and returns their
+/// names, in the order set.
+///
+/// Never inherits an ambient operation identity: every handshake variable is
+/// removed first. A live context then writes a complete fresh handoff; a
+/// held-out replay intentionally leaves mutation authority
+/// ([`ENV_TRIAL`], [`ENV_TRIAL_WORKER`], [`ENV_TRIAL_EPOCH`]) absent.
+fn set_trial_identity(
+    command: &mut Command,
+    study: StudyId,
     ctx: &TrialCtx<'_>,
 ) -> Result<Vec<&'static str>> {
     for key in [
@@ -435,7 +506,7 @@ fn set_spacedeck_child_identity(
     {
         command.env_remove(key);
     }
-    command.env(ENV_STUDY, ctx.study_id().get().to_string());
+    command.env(ENV_STUDY, study.get().to_string());
     let mut keys = vec![ENV_STUDY];
     if let Some(token) = ctx.owner_token_if_live()? {
         command
@@ -444,14 +515,26 @@ fn set_spacedeck_child_identity(
             .env(ENV_TRIAL_EPOCH, token.epoch().to_string());
         keys.extend([ENV_TRIAL, ENV_TRIAL_WORKER, ENV_TRIAL_EPOCH]);
     }
-    command
-        .env(ENV_TRIAL_NUMBER, ctx.meta().number.get().to_string())
-        .env(ENV_SEED, ctx.replicate_seed().to_string());
+    command.env(ENV_TRIAL_NUMBER, ctx.meta().number.get().to_string());
+    // The child's seed is the *replicate* seed: under a multi-seed protocol it
+    // is replicate `j`'s common-random-numbers seed (so trial i and trial i+1
+    // evaluate replicate j identically), and outside a fan it is exactly
+    // `seed(Stream::Objective)` — so a single-seed study is byte-for-byte
+    // unchanged.
+    command.env(ENV_SEED, ctx.replicate_seed().to_string());
     keys.extend([ENV_TRIAL_NUMBER, ENV_SEED]);
+    // A forked or resumed trial hands the child its checkpoint reference to
+    // restore from (`docs/extending/objective-and-executor.md`) — a reference,
+    // never bytes. Ordinary trials have none, so the variable is simply absent
+    // for them.
     if let Some(reference) = ctx.parent_checkpoint() {
         command.env(ENV_CHECKPOINT, reference);
         keys.push(ENV_CHECKPOINT);
     }
+    // A restart child also learns how to restart (a fresh one has no
+    // checkpoint above), and a held-out estimand evaluation learns which
+    // estimand it computes (and, for a recipe replay, the recipe); every other
+    // child sees none of these.
     for (key, value) in restart_env(ctx).into_iter().chain(estimate_env(ctx)?) {
         command.env(key, value);
         keys.push(key);
@@ -647,7 +730,10 @@ impl Subprocess {
     /// `CUDA_VISIBLE_DEVICES`, `PYTHONPATH`, a dataset path. These are applied
     /// on top of the inherited environment and *before* the framework's
     /// `ATUNE_*` variables and any [exported parameters](Self::export_params),
-    /// so a fixed variable never shadows the handshake.
+    /// so a fixed variable never shadows the handshake. A key in the reserved
+    /// exported-parameter namespace ([`DEFAULT_PARAM_PREFIX`]) is not applied:
+    /// it would pass for a sampled parameter the search never chose, so each
+    /// child drops it and logs a warning naming it.
     #[must_use]
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.extra_env.push((key.into(), value.into()));
@@ -996,77 +1082,18 @@ impl Subprocess {
         // where the child alone is killed, matching the previous behaviour.
         process::isolate_process_group(&mut command);
 
-        // The exported-parameter namespace belongs to this invocation, not to
-        // the ambient process. Remove every inherited reserved key first; an
-        // extra environment entry in the same namespace is discarded below.
-        // This also makes export-disabled children independent of stale names.
-        for (key, _) in std::env::vars_os() {
-            if is_reserved_param_env_key(&key) {
-                command.env_remove(key);
-            }
-        }
-        // Fixed environment first, so the framework's handshake below wins on
-        // the (namespaced, unlikely) chance of a collision.
-        for (key, value) in &self.extra_env {
-            if !is_reserved_param_env_key(key) {
-                command.env(key, value);
-            }
-        }
-        // Never inherit an ambient operation identity. A live context writes a
-        // complete fresh handoff below; a held-out replay intentionally leaves
-        // mutation authority absent.
-        for key in [
-            ENV_STUDY,
-            ENV_TRIAL,
-            ENV_TRIAL_WORKER,
-            ENV_TRIAL_EPOCH,
-            ENV_TRIAL_NUMBER,
-            ENV_SEED,
-            ENV_CHECKPOINT,
-        ]
-        .into_iter()
-        .chain(RESTART_ENV_KEYS)
-        .chain(ESTIMATE_ENV_KEYS)
-        {
-            command.env_remove(key);
-        }
+        // Fixed environment first, so the framework's handshake and exports
+        // win on the (namespaced, unlikely) chance of a collision; a fixed key
+        // inside the reserved parameter namespace is dropped with a warning.
         let study = study_id.unwrap_or_else(|| ctx.study_id());
-        command.env(ENV_STUDY, study.get().to_string());
-        if let Some(token) = ctx.owner_token_if_live()? {
-            command.env(ENV_TRIAL, token.trial_id().get().to_string());
-            command.env(ENV_TRIAL_WORKER, token.worker().get().to_string());
-            command.env(ENV_TRIAL_EPOCH, token.epoch().to_string());
-        }
-        command.env(ENV_TRIAL_NUMBER, ctx.meta().number.get().to_string());
-        // The child's seed is the *replicate* seed: under a multi-seed protocol
-        // it is replicate `j`'s common-random-numbers seed (so trial i and
-        // trial i+1 evaluate replicate j identically), and outside a fan it is
-        // exactly `seed(Stream::Objective)` — so a single-seed study is
-        // byte-for-byte unchanged.
-        command.env(ENV_SEED, ctx.replicate_seed().to_string());
-        // A forked or resumed trial hands the child its checkpoint reference to
-        // restore from (`docs/extending/objective-and-executor.md`) — a reference, never bytes. Ordinary trials have
-        // none, so the variable is simply absent for them.
-        if let Some(reference) = ctx.parent_checkpoint() {
-            command.env(ENV_CHECKPOINT, reference);
-        }
-        // A restart child also learns how to restart (a fresh one has no
-        // checkpoint above); every other child sees none of these.
-        for (key, value) in restart_env(ctx) {
-            command.env(key, value);
-        }
-        // A held-out estimand evaluation learns which estimand it computes
-        // (and, for a recipe replay, the recipe); every other child sees none
-        // of these.
-        for (key, value) in estimate_env(ctx)? {
-            command.env(key, value);
-        }
-
-        if let Some(prefix) = &self.param_prefix {
-            for (name, value) in rendered {
-                command.env(format!("{prefix}{name}"), value);
-            }
-        }
+        set_child_env(
+            &mut command,
+            study,
+            ctx,
+            &self.extra_env,
+            self.param_prefix.as_deref(),
+            rendered,
+        )?;
         if let Some(dir) = &self.working_dir {
             command.current_dir(dir);
         }
@@ -1674,6 +1701,134 @@ mod tests {
         while !dir.join("owner-release").exists() {
             sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Fields of one captured `atune_core::exec` event.
+    #[derive(Debug, Default)]
+    struct ExecEventFields {
+        key: String,
+        event: String,
+    }
+
+    impl tracing::field::Visit for ExecEventFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "key" {
+                self.key = format!("{value:?}");
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "event" {
+                value.clone_into(&mut self.event);
+            }
+        }
+    }
+
+    /// A scoped subscriber recording every `atune_core::exec` event's level,
+    /// `key`, and `event` fields.
+    struct ExecEvents {
+        events: std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>,
+    }
+
+    impl tracing::Subscriber for ExecEvents {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "atune_core::exec"
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = ExecEventFields::default();
+            event.record(&mut fields);
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((*event.metadata().level(), fields.key, fields.event));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Raises the process-global `tracing` gates once so a scoped subscriber
+    /// is consulted at all; see `study::handle`'s `open_the_global_gates`
+    /// for the measured reason.
+    fn open_the_global_gates() {
+        struct Permissive;
+        impl tracing::Subscriber for Permissive {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // Err means another test set one first, which is just as good.
+            let _ = tracing::subscriber::set_global_default(Permissive);
+        });
+    }
+
+    /// A fixed variable inside the reserved parameter namespace is
+    /// dropped with a warning naming it, not silently; every other fixed
+    /// variable is applied, without a warning.
+    #[test]
+    fn a_reserved_fixed_variable_is_dropped_with_a_warning_naming_it() {
+        use std::ffi::{OsStr, OsString};
+        use std::sync::{Arc, Mutex};
+
+        open_the_global_gates();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let fixed = [
+            (OsString::from("ATUNE_PARAM_lr"), OsString::from("0.9")),
+            (OsString::from("KEEP_ME"), OsString::from("1")),
+        ];
+        let mut command = std::process::Command::new("never-spawned");
+        tracing::subscriber::with_default(
+            ExecEvents {
+                events: Arc::clone(&events),
+            },
+            || super::apply_fixed_env(&mut command, &fixed),
+        );
+
+        let set = |key: &str| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new(key))
+                .and_then(|(_, value)| value.map(OsStr::to_owned))
+        };
+        assert_eq!(set("KEEP_ME"), Some(OsString::from("1")));
+        assert_eq!(
+            set("ATUNE_PARAM_lr"),
+            None,
+            "the reserved key must not be set"
+        );
+        assert_eq!(
+            events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [(
+                tracing::Level::WARN,
+                "ATUNE_PARAM_lr".to_owned(),
+                "reserved_env_dropped".to_owned()
+            )],
+            "exactly one warning, naming the dropped key"
+        );
     }
 
     #[test]

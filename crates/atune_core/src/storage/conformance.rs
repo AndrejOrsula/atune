@@ -651,6 +651,11 @@ mod tests {
             check_sync_limited_pages_fold_to_one_full_sync,
             "check_sync_limited_pages_fold_to_one_full_sync",
         );
+        must_reject(
+            Defect::ClaimsMoreOnAFullPage,
+            check_sync_limited_pages_fold_to_one_full_sync,
+            "check_sync_limited_pages_fold_to_one_full_sync",
+        );
     }
 
     /// The reference backend must, of course, still pass everything.
@@ -699,6 +704,9 @@ enum Defect {
     /// Truncates a bounded sync to the page but returns the *head* cursor, so
     /// every delta it left out is silently skipped.
     LosesDeltasWhenPaging,
+    /// Marks an exactly full page as truncated, so the caller always comes
+    /// back for an empty page that the bound never cut off.
+    ClaimsMoreOnAFullPage,
 }
 
 /// A [`MemStorage`](crate::storage::MemStorage) with exactly one invariant
@@ -869,7 +877,19 @@ impl Storage for BrokenStorage {
                 more,
             });
         }
-        self.inner.sync_limited(study, cursor, max_trials)
+        let mut page = self.inner.sync_limited(study, cursor, max_trials)?;
+        if self.defect == Defect::ClaimsMoreOnAFullPage
+            && max_trials != 0
+            && page.deltas.len() == max_trials
+            && !page.more
+        {
+            page.more = true;
+            page.cursor = page
+                .deltas
+                .last()
+                .map_or(cursor, |delta| Cursor::new(delta.seq));
+        }
+        Ok(page)
     }
 
     fn get_trial(&self, trial: TrialId) -> Result<crate::trial::FrozenTrial> {

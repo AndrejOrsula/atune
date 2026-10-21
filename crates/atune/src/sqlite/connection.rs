@@ -106,7 +106,36 @@ fn probe_mode(read: rusqlite::Result<String>) -> Result<ModeProbe> {
 /// completing the conversion is a success, not a race lost; and a `busy_timeout`
 /// of `0` performs exactly one attempt, which is the documented "make contention
 /// an immediate error".
+///
+/// `budget` bounds the whole negotiation, not each statement. The busy handler
+/// still governs the journal-mode statements, so before each one it is cut to
+/// what is left of the budget; otherwise every statement that met the lock
+/// could wait out a fresh full budget. The configured wait is restored for the
+/// statements that follow.
 pub(super) fn select_wal(
+    conn: &Connection,
+    path: Option<&Path>,
+    budget: std::time::Duration,
+) -> Result<()> {
+    let negotiated = negotiate_wal(conn, path, budget);
+    let restored = conn
+        .busy_timeout(budget)
+        .map_err(|err| sql("restoring the busy timeout", &err));
+    negotiated.and(restored)
+}
+
+/// Caps the busy handler for the next statement at what is left of `budget`.
+fn wait_at_most(
+    conn: &Connection,
+    budget: std::time::Duration,
+    start: std::time::Instant,
+) -> Result<()> {
+    conn.busy_timeout(budget.saturating_sub(start.elapsed()))
+        .map_err(|err| sql("setting the busy timeout", &err))
+}
+
+/// The retry loop of [`select_wal`], run under budget-capped busy waits.
+fn negotiate_wal(
     conn: &Connection,
     path: Option<&Path>,
     budget: std::time::Duration,
@@ -118,11 +147,13 @@ pub(super) fn select_wal(
     loop {
         // Already there? Then nothing needs a lock. This is both the reopen
         // fast path and the "somebody else converted it while we waited" exit.
+        wait_at_most(conn, budget, start)?;
         match probe_mode(journal_mode_of(conn))? {
             ModeProbe::Settled => return Ok(()),
             ModeProbe::Pending => {}
             ModeProbe::Busy(err) => last = Some(err),
         }
+        wait_at_most(conn, budget, start)?;
         match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         }) {
@@ -155,6 +186,7 @@ pub(super) fn select_wal(
 
     // One last look: the winner may have finished inside the final sleep. A
     // fault other than contention is reported as itself, not as a lock.
+    wait_at_most(conn, budget, start)?;
     match probe_mode(journal_mode_of(conn))? {
         ModeProbe::Settled => return Ok(()),
         ModeProbe::Pending => {}
@@ -199,8 +231,11 @@ pub(super) fn sqlite_backing_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{ModeProbe, probe_mode};
+    use super::{ModeProbe, probe_mode, select_wal};
+    use crate::test_support::TempDir;
     use atune_core::error::Error;
+    use rusqlite::Connection;
+    use std::time::{Duration, Instant};
 
     fn failure(code: std::ffi::c_int) -> rusqlite::Error {
         rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
@@ -234,5 +269,57 @@ mod tests {
         };
         assert!(message.contains("reading the journal mode"), "{message}");
         assert!(!message.contains("locked"), "{message}");
+    }
+
+    /// A second connection holds an exclusive rollback-journal lock for the
+    /// whole negotiation. Every journal-mode statement then meets the lock, so
+    /// the budget alone decides when the open gives up.
+    #[test]
+    fn wal_negotiation_under_a_held_lock_stays_within_its_budget() {
+        const BUDGET: Duration = Duration::from_millis(600);
+        let dir = TempDir::new("sqlite-wal-budget");
+        let path = dir.join("held.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE t(a);
+                 BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+
+        let contender = Connection::open(&path).unwrap();
+        contender.busy_timeout(BUDGET).unwrap();
+        let start = Instant::now();
+        let outcome = select_wal(&contender, Some(&path), BUDGET);
+        let elapsed = start.elapsed();
+
+        let Err(Error::Storage(message)) = outcome else {
+            panic!("a held exclusive lock must keep the file out of WAL: {outcome:?}");
+        };
+        assert!(
+            message.contains("still locked by another handle"),
+            "{message}"
+        );
+        assert!(
+            elapsed >= BUDGET,
+            "the negotiation must retry for its whole budget, gave up after {elapsed:?}"
+        );
+        // Loose on purpose: a loaded host may run late, but before the fix
+        // each statement could wait out a fresh full budget (three or more).
+        assert!(
+            elapsed < BUDGET * 2,
+            "the negotiation must not exceed its {BUDGET:?} budget, took {elapsed:?}"
+        );
+        let restored: i64 = contender
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            u128::try_from(restored).unwrap(),
+            BUDGET.as_millis(),
+            "later statements get the configured wait back"
+        );
+
+        holder.execute_batch("COMMIT;").unwrap();
+        select_wal(&contender, Some(&path), BUDGET).expect("the released file converts");
     }
 }

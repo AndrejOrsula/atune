@@ -41,11 +41,10 @@ use faer::{Mat, Side};
 /// The largest number of jitter escalations [`Cholesky::factor`] tries before
 /// giving up.
 ///
-/// Each step multiplies the jitter by `10`, so eight steps span eight orders of
-/// magnitude above the seed jitter — far past the point where any covariance a
-/// GP builds over the unit hypercube becomes positive definite. Beyond it the
-/// matrix is pathological and the caller falls back to a model-free draw rather
-/// than trusting a wildly-regularized posterior.
+/// With a zero initial jitter, the eight attempts test zero, then the seed
+/// jitter through `10^6` times the seed — six orders of magnitude above the
+/// seed. Beyond it the matrix is pathological and the caller falls back to a
+/// model-free draw rather than trusting a wildly-regularized posterior.
 const MAX_JITTER_TRIES: u32 = 8;
 
 /// The jitter seeded on the first escalation, relative to the mean diagonal.

@@ -136,8 +136,11 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
                 "FrozenTrial",
                 "LedgerEntry",
                 "LineageNode",
+                "Mabc",
                 "MaxTrialsCallback",
+                "OnlineTuner",
                 "Paused",
+                "PbtLite",
                 "Pruned",
                 "ReevalEntry",
                 "ReevalReport",
@@ -192,5 +195,44 @@ optimize_doc_starts = atune.Study.optimize.__doc__.startswith("Optimizes")
             optimize_doc_starts,
             "pyo3 must keep setting __doc__ from ///"
         );
+    });
+}
+
+/// The online tuners' half of the registry: their signatures and the
+/// docstring that records what is deliberately left unbound.
+#[test]
+fn the_live_module_carries_the_online_tuner_signatures() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"online_registries",
+            c"
+import atune
+
+online_signature = atune.OnlineTuner.__text_signature__
+mabc_signature = atune.Mabc.__text_signature__
+pbt_lite_signature = atune.PbtLite.__text_signature__
+online_doc = atune.OnlineTuner.__doc__
+",
+        );
+        let text = |name: &str| -> String { module.getattr(name).unwrap().extract().unwrap() };
+        let online_signature = text("online_signature");
+        let mabc_signature = text("mabc_signature");
+        let pbt_lite_signature = text("pbt_lite_signature");
+        let online_doc = text("online_doc");
+        assert!(
+            online_signature.starts_with("(clusters, *, direction=\"maximize\", seed=0"),
+            "{online_signature}"
+        );
+        assert!(
+            mabc_signature.starts_with("(window=..., exploration=...)"),
+            "{mabc_signature}"
+        );
+        assert!(
+            pbt_lite_signature.starts_with("(period, down=..., up=...)"),
+            "{pbt_lite_signature}"
+        );
+        assert!(online_doc.contains("round_rng") && online_doc.contains("intentionally not bound"));
     });
 }

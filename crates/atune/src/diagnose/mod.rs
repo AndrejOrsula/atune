@@ -26,6 +26,11 @@
 //! a tool whose first output on a 3-trial study is a page of confident advice
 //! would teach users to ignore it.
 //!
+//! Above it, a rule that still could not be evaluated is listed in
+//! [`Diagnosis::unchecked`] with its reason — the two sampler rules without a
+//! configured sampler, [`Rule::Inert`] below its own trial floor — so an empty
+//! [`Diagnosis::findings`] is an all-clear only when `unchecked` is empty too.
+//!
 //! # Policy-aware diagnosis
 //!
 //! `GrowthStopped` needs a policy to identify the brake (and, for a rolled-back
@@ -178,11 +183,25 @@ pub struct Finding {
     pub rule: Rule,
 }
 
+/// A rule a diagnosis did not evaluate, and why — so its silence is not read
+/// as an all-clear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unchecked {
+    /// The rule, spelled as [`Rule`]'s `kind` tag: `"SamplerMismatch"`,
+    /// `"BudgetStarved"` or `"Inert"`.
+    pub kind: &'static str,
+    /// Why it was not evaluated, as a sentence fragment a renderer can print
+    /// after the kind.
+    pub reason: String,
+}
+
 /// The result of reading one study.
 ///
 /// Serializes to a stable JSON contract: a
 /// nightly CI sweep can fail on a non-empty `findings`, or on
-/// `insufficient_data`, without a renderer in the loop.
+/// `insufficient_data`, without a renderer in the loop. `unchecked` is
+/// omitted when every rule ran, so a fully evaluated diagnosis serializes
+/// exactly as before the field existed.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Diagnosis {
     /// How many trials had completed when this diagnosis was computed.
@@ -196,6 +215,11 @@ pub struct Diagnosis {
     /// rule, not by parameter). Empty either because there is not enough data
     /// yet ([`Diagnosis::insufficient_data`]) or because nothing fired.
     pub findings: Vec<Finding>,
+    /// The rules that were not evaluated although the study cleared
+    /// [`MIN_TRIALS_TO_DIAGNOSE`], in rule order. Always empty with
+    /// [`Diagnosis::insufficient_data`], which already says no rule ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<Unchecked>,
 }
 
 impl Diagnosis {
@@ -263,12 +287,15 @@ impl Diagnosis {
                 completed,
                 insufficient_data: true,
                 findings: Vec::new(),
+                unchecked: Vec::new(),
             };
         }
+        let (findings, unchecked) = rules::run(view, sampler, policy);
         Self {
             completed,
             insufficient_data: false,
-            findings: rules::run(view, sampler, policy),
+            findings,
+            unchecked,
         }
     }
 }

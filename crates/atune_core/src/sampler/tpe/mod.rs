@@ -660,6 +660,44 @@ impl Tpe {
         }
     }
 
+    /// Splits a group's observations into the good and bad sets.
+    ///
+    /// The split size is computed from the **completed** observations only,
+    /// and an imputed pending row (the constant liar) ranks after every
+    /// completed one, so a pending row never enters the good set — Optuna's
+    /// rule, which counts `n_below` over non-running trials and appends running
+    /// ones to the above set. Single-objective rows rank by violation, then
+    /// objective (every violation is zero unless constraints are on, which
+    /// leaves the plain objective order); the opt-in MOTPE split ranks by
+    /// nondomination instead.
+    fn split_good_bad<T: Borrow<Obs>>(&self, mut group_obs: Vec<T>) -> Result<(Vec<T>, Vec<T>)> {
+        let n_ranked = group_obs
+            .iter()
+            .filter(|obs| !Borrow::<Obs>::borrow(*obs).pending)
+            .count();
+        let n_good = if self.linear_split {
+            linear_split_point(n_ranked)
+        } else {
+            split_point(n_ranked, self.gamma)
+        };
+        if self.hssp
+            && group_obs
+                .first()
+                .is_some_and(|obs| obs.borrow().losses.len() > 1)
+        {
+            return split_multi_objective(group_obs, n_good);
+        }
+        group_obs.sort_by(|a, b| {
+            let (a, b) = (a.borrow(), b.borrow());
+            a.pending
+                .cmp(&b.pending)
+                .then(a.violation.total_cmp(&b.violation))
+                .then(a.loss.total_cmp(&b.loss))
+        });
+        let bad = group_obs.split_off(n_good);
+        Ok((group_obs, bad))
+    }
+
     /// Models one group of parameters jointly and returns their values.
     ///
     /// Assumes every observation in `group_obs` carries all of `params` and
@@ -668,45 +706,10 @@ impl Tpe {
     fn model_group<T: Borrow<Obs>>(
         &self,
         params: &[Param<'_>],
-        mut group_obs: Vec<T>,
+        group_obs: Vec<T>,
         meta: &TrialMeta,
     ) -> Result<Vec<(String, ParamValue)>> {
-        // Split by violation, then objective: the best `n_good` are "good",
-        // the rest "bad". Every violation is zero unless constraints are on,
-        // which leaves the plain objective order.
-        let n_ranked = if self.hssp
-            && group_obs
-                .first()
-                .is_some_and(|obs| obs.borrow().losses.len() > 1)
-        {
-            group_obs
-                .iter()
-                .filter(|obs| !Borrow::<Obs>::borrow(*obs).pending)
-                .count()
-        } else {
-            group_obs.len()
-        };
-        let n_good = if self.linear_split {
-            linear_split_point(n_ranked)
-        } else {
-            split_point(n_ranked, self.gamma)
-        };
-        let (good, bad) = if self.hssp
-            && group_obs
-                .first()
-                .is_some_and(|obs| obs.borrow().losses.len() > 1)
-        {
-            split_multi_objective(group_obs, n_good)?
-        } else {
-            group_obs.sort_by(|a, b| {
-                let (a, b) = (a.borrow(), b.borrow());
-                a.violation
-                    .total_cmp(&b.violation)
-                    .then(a.loss.total_cmp(&b.loss))
-            });
-            let bad = group_obs.split_off(n_good);
-            (group_obs, bad)
-        };
+        let (good, bad) = self.split_good_bad(group_obs)?;
 
         // With Optuna bandwidths off, the numeric bandwidth floor shrinks as
         // the study accumulates evidence: broad early estimates, sharp late

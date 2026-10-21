@@ -252,10 +252,11 @@
 //! DEHB found the hard way are closed here by construction:
 //!
 //! 1. **No non-finite float ever enters the blob.** `serde_json` writes a
-//!    non-finite `f64` as `null`, which restores as garbage — and the generic
-//!    `StateBlob` guard is still open. A non-finite objective is refused before
-//!    it can reach the arithmetic, and `CmaesState::sanitize` runs after every
-//!    mutation, so the covariance, both paths and `σ` are finite by invariant.
+//!    non-finite `f64` as `null`, which restores as garbage, and the generic
+//!  `StateBlob::encode` guard refuses such a state outright, failing
+//!    the snapshot. A non-finite objective is refused before it can reach the
+//!    arithmetic, and `CmaesState::sanitize` runs after every mutation, so the
+//!    covariance, both paths and `σ` are finite by invariant.
 //! 2. **A restore validates its shape.** The blob carries the driven parameter
 //!    **names** in schema order, the dimension, `λ` and `μ`;
 //!    [`restore_state`](Sampler::restore_state) rejects a structurally
@@ -1212,9 +1213,10 @@ impl Sampler for Cmaes {
     /// - the loss is **finite**. `NaN` is the diverged run and `±∞` the standard
     ///   report of a blown-up configuration; either would propagate through the
     ///   weighted recombination into the mean, the paths and the covariance, and
-    ///   from there into a JSON state blob that writes it as `null`. Refusing it
-    ///   here is what makes the module's "nothing non-finite reaches the blob"
-    ///   true at the source rather than only at the sanitizer.
+    ///   from there into the JSON state blob, which then refuses to encode
+    ///   it. Refusing it here is what makes the module's "nothing
+    ///   non-finite reaches the blob" true at the source rather than only at the
+    ///   sanitizer.
     /// - the trial **evaluated the driven coordinates that were bred**. The study
     ///   loop samples every trial, including one created from a
     ///   [`TrialTemplate`](atune_core::trial::TrialTemplate) (enqueued, retried
@@ -1937,6 +1939,9 @@ impl CmaesState {
             && self.pending.is_empty()
             && self.settings.is_default()
             && self.margin_scale.is_empty()
+            // `initialise` rebuilds every field above but keeps the reset
+            // counter, so a forged count would survive the first sample.
+            && self.resets == 0
     }
 
     /// Validates a decoded blob before it is adopted.
@@ -1970,8 +1975,9 @@ impl CmaesState {
             if !self.is_blank() {
                 return fail(
                     "an uninitialised state must be blank (no dimension, no population, no \
-                     mean, no covariance, no basis, no scales, no paths and nothing in \
-                     flight), but this one carries a distribution it claims not to have",
+                     mean, no covariance, no basis, no scales, no paths, no covariance resets \
+                     and nothing in flight), but this one carries a distribution it claims \
+                     not to have",
                 );
             }
             return Ok(());

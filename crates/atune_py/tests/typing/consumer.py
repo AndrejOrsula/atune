@@ -37,7 +37,7 @@ from atune.schedulers import (
 )
 
 import atune
-from atune import Study
+from atune import Mabc, OnlineTuner, PbtLite, Study
 
 samplers: tuple[Sampler, ...] = (
     CmaEs(),
@@ -122,6 +122,30 @@ ipbt_restarts: int = ipbt.restarts
 ipbt_clock: float = ipbt.clock
 ipbt_snapshot: bytes = ipbt.snapshot()
 ipbt.restore(ipbt_snapshot)
+
+online_clusters: dict[str, list[float]] = {"learning_rate": [0.01, 0.02, 0.04]}
+online_policy: Mabc = Mabc()
+pbt_lite_policy: PbtLite = PbtLite(3, down=0.7, up=1.3)
+mabc_tuner: OnlineTuner = OnlineTuner(online_clusters, policy=online_policy)
+first_suggestion: dict[str, float] = mabc_tuner.suggest()
+mabc_tuner.observe(0.25)
+online = OnlineTuner(
+    online_clusters,
+    direction=atune.StudyDirection.MAXIMIZE,
+    seed=7,
+    policy=pbt_lite_policy,
+    flush_every=2,
+)
+suggested: dict[str, float] = online.suggest()
+online.observe(0.5)
+online_rounds: int = online.rounds
+online_clusters_count: int = online.clusters
+online_direction: atune.StudyDirection = online.direction
+online_boundary: bool = online.is_flush_boundary
+online_snapshot: bytes = online.snapshot()
+restored_online = OnlineTuner(online_clusters, policy=pbt_lite_policy)
+restored_online.restore(online_snapshot)
+restored_suggestion: dict[str, float] = restored_online.suggest()
 
 
 def decide_ipbt(controller: Ipbt) -> list[dict[str, Any]]:

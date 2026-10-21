@@ -44,10 +44,10 @@ atune_cli = { path = "../atune_cli" }
 atune_python = { package = "atune_py", path = "../atune_py" }
 # Same instance as `atune_py`'s, for the same reason the clap requirement below
 # is `atune_cli`'s verbatim: `Python::attach` hands back pyo3 types built by the
-# other crate, so a mismatched major would be a type error. `extension-module`
-# is deliberately NOT enabled — it suppresses linking `libpython`, which this
-# binary needs in order to *run* an interpreter rather than be loaded by one.
-pyo3 = { version = "0.29", features = ["abi3-py310"] }
+# other crate, so a mismatched major would be a type error. Maturin uses the
+# build environment variable for extension linking; this embedded interpreter
+# intentionally keeps linking libpython.
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
 # This crate's own command line (`generate-all --mode …`). The version
 # requirement is `atune_cli`'s verbatim, deliberately: `CommandFactory` hands
 # back a `clap::Command`, so the two crates must resolve to the SAME `clap`, and

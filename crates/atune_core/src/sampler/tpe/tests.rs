@@ -1663,6 +1663,71 @@ fn motpe_splits_a_partial_front_with_hssp() {
     assert!((reference[1] - 3.3).abs() < 1e-12);
 }
 
+/// **A pending row never enters the good set.** The constant liar imputes a
+/// running trial at the worst observed loss and violation, which ties it with
+/// the worst completed rows; counting those pending rows into the split size
+/// made the good set larger than the completed rows could fill, so a tied
+/// pending row was ranked into it. The split now counts completed rows only
+/// and ranks every pending row after them — even one whose imputed loss
+/// compares lower (`-0.0` against `+0.0`).
+#[test]
+fn tied_pending_rows_never_enter_the_good_set() {
+    let make = |number: u64, loss: f64, violation: f64, pending: bool| Obs {
+        number,
+        loss,
+        losses: Vec::new(),
+        violation,
+        coords: BTreeMap::new(),
+        pending,
+        moved: false,
+    };
+    let numbers = |rows: &[Obs]| rows.iter().map(|obs| obs.number).collect::<Vec<_>>();
+
+    // One completed row and nineteen pending rows tied with it.
+    let mut tied = vec![make(0, 1.0, 0.0, false)];
+    tied.extend((1..20).map(|number| make(number, 1.0, 0.0, true)));
+    // Two completed rows and three pending rows tied on violation and loss,
+    // one of them with the negative zero the liar can carry.
+    let constrained = vec![
+        make(0, 0.0, 2.0, false),
+        make(1, 0.0, 2.0, false),
+        make(2, -0.0, 2.0, true),
+        make(3, 0.0, 2.0, true),
+        make(4, 0.0, 2.0, true),
+    ];
+    let settings = [
+        Tpe::new(),
+        Tpe::new().with_linear_split(false).with_gamma(1.0),
+        legacy().with_gamma(1.0),
+    ];
+    for tpe in settings {
+        for rows in [&tied, &constrained] {
+            let completed = rows.iter().filter(|obs| !obs.pending).count();
+            let (good, bad) = tpe.split_good_bad(rows.clone()).unwrap();
+            assert!(
+                good.iter().all(|obs| !obs.pending),
+                "a pending row entered the good set: {:?}",
+                numbers(&good)
+            );
+            assert_eq!(good.len() + bad.len(), rows.len());
+            let expected = if tpe.linear_split {
+                linear_split_point(completed)
+            } else {
+                split_point(completed, tpe.gamma)
+            };
+            assert_eq!(good.len(), expected, "n_good counts completed rows only");
+            assert!(
+                bad.iter()
+                    .rev()
+                    .take(rows.len() - completed)
+                    .all(|obs| obs.pending),
+                "pending rows rank after every completed row: {:?}",
+                numbers(&bad)
+            );
+        }
+    }
+}
+
 /// A seeded two-objective view with a fully co-occurring float parameter.
 fn motpe_view(dist: &Distribution, space: &SpaceSchema) -> StudyView {
     let mut view = StudyView::new(

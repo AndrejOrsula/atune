@@ -425,7 +425,7 @@ impl TrialCtx<'_> {
             return Err(Error::Incompatible {
                 param: name.to_owned(),
                 reason: format!(
-                    "parameter `{name}` is declared open by this study's space policy, so its                      range lives in the policy and not at the call site. Replace the closed                      `suggest` with `suggest_open_*` and pass the same seed the policy was                      declared with"
+                    "parameter `{name}` is declared open by this study's space policy, so its range lives in the policy and not at the call site. Replace the closed `suggest` with `suggest_open_*` and pass the same seed the policy was declared with"
                 ),
             });
         }

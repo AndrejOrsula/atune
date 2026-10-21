@@ -66,6 +66,9 @@
 //!    search has already reached at each cost" surrogate the acquisition improves
 //!    against.
 //!
+//! The cost-blind ablation ([`Carbs::with_cost_aware`] set to `false`) reads
+//! neither cost model, so it fits only the performance GP.
+//!
 //! The performance and cost GPs use the configured hyperparameter source
 //! ([`HyperFit`], default the deterministic closed-form median heuristic); the 1-D
 //! baseline always uses the closed-form heuristic (it is cheap and needs no
@@ -103,7 +106,7 @@
 //! # Determinism
 //!
 //! CARBS is **stateless-by-recomputation**, like [`GpEi`](crate::gp::GpEi): it
-//! keeps no hidden mutable state, refits all three GPs from the [`StudyView`]'s
+//! keeps no hidden mutable state, refits its GPs from the [`StudyView`]'s
 //! completed trials on every decision, and [`state`](Sampler::state) returns
 //! `None`. It is **history-dependent** (what it samples depends on which trials
 //! have completed), so it does **not** get the trial-number-indexed promise of
@@ -257,19 +260,26 @@ struct Training {
     points: Vec<[f64; 2]>,
 }
 
-/// The three fitted GPs plus the acquisition origins, owned so
+/// The fitted GPs plus the acquisition origins, owned so
 /// [`acquisition::Surrogates`] can borrow them.
 struct Fitted {
     /// The performance GP over oriented performance.
     perf_gp: Gp,
-    /// The cost GP over `log(cost)`.
-    cost_gp: Gp,
-    /// The 1-D per-cost baseline GP, or `None` in the cost-blind ablation.
-    baseline_gp: Option<Gp>,
+    /// The cost model (the cost GP and the per-cost baseline), or `None` in
+    /// the cost-blind ablation, which reads neither and so fits neither.
+    cost_model: Option<CostFit>,
     /// The unit-space origins the Gaussian ball search fans out from.
     origins: Vec<Vec<f64>>,
     /// The best oriented performance observed (the cost-blind incumbent).
     global_best_oriented: f64,
+}
+
+/// The cost-aware GPs, owned; borrowed as an [`acquisition::CostModel`].
+struct CostFit {
+    /// The cost GP over `log(cost)`.
+    cost_gp: Gp,
+    /// The 1-D per-cost baseline GP.
+    baseline_gp: Gp,
 }
 
 /// The knobs a caller may set before the search starts.
@@ -544,16 +554,19 @@ impl Carbs {
         }
     }
 
-    /// Fits the three GPs and assembles the acquisition origins.
+    /// Fits the GPs the configured search reads and assembles the acquisition
+    /// origins: the performance GP always, the cost GP and the per-cost
+    /// baseline only when cost-aware. The cost-blind ablation never reads the
+    /// cost model, so it never fits it — a fit failure of a model nobody uses
+    /// must not force the space-filling fallback.
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] if any GP covariance cannot be made positive definite —
-    /// the caller then falls back to the space-filling draw rather than failing the
-    /// trial.
+    /// [`Error::Sampler`] if a fitted GP's covariance cannot be made positive
+    /// definite — the caller then falls back to the space-filling draw rather
+    /// than failing the trial.
     fn fit_models(&self, training: &Training, layout: &Layout, seed: u64) -> Result<Fitted> {
         let perf_gp = self.fit(&training.inputs, &training.oriented_perf, seed, PERF_STREAM)?;
-        let cost_gp = self.fit(&training.inputs, &training.log_cost, seed, COST_STREAM)?;
         let global_best_oriented = training
             .oriented_perf
             .iter()
@@ -561,6 +574,7 @@ impl Carbs {
             .fold(f64::NEG_INFINITY, f64::max);
 
         if self.config.cost_aware {
+            let cost_gp = self.fit(&training.inputs, &training.log_cost, seed, COST_STREAM)?;
             let directions = [layout.perf_dir, Direction::Minimize];
             let points: Vec<Point<'_>> = training
                 .points
@@ -593,8 +607,10 @@ impl Carbs {
             }
             Ok(Fitted {
                 perf_gp,
-                cost_gp,
-                baseline_gp: Some(baseline_gp),
+                cost_model: Some(CostFit {
+                    cost_gp,
+                    baseline_gp,
+                }),
                 origins,
                 global_best_oriented,
             })
@@ -605,8 +621,7 @@ impl Carbs {
             }
             Ok(Fitted {
                 perf_gp,
-                cost_gp,
-                baseline_gp: None,
+                cost_model: None,
                 origins,
                 global_best_oriented,
             })
@@ -779,8 +794,13 @@ impl Sampler for Carbs {
 
         let surrogates = acquisition::Surrogates {
             perf_gp: &fitted.perf_gp,
-            cost_gp: &fitted.cost_gp,
-            baseline_gp: fitted.baseline_gp.as_ref(),
+            cost: fitted
+                .cost_model
+                .as_ref()
+                .map(|model| acquisition::CostModel {
+                    cost_gp: &model.cost_gp,
+                    baseline_gp: &model.baseline_gp,
+                }),
             global_best_oriented: fitted.global_best_oriented,
             exploration_bias: self.config.exploration_bias,
         };

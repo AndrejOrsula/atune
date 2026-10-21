@@ -715,6 +715,10 @@ pub trait TrialLifecycleStorage: Send + Sync {
 
     /// Atomically renews a held study-wide finalization claim.
     ///
+    /// Must return in bounded time, as [`renew`](Self::renew) must: the
+    /// study joins the claim's renewer before it releases the claim, so a
+    /// call that blocks stalls that release.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Unsupported`] by default or [`Error::LeaseLost`] for a
@@ -751,6 +755,12 @@ pub trait TrialLifecycleStorage: Send + Sync {
     fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken>;
 
     /// Renews a running owner and returns the new observation.
+    ///
+    /// Must return in bounded time. The study renews from a background
+    /// worker and joins it before the trial's fenced terminal commit, so a
+    /// call that blocks on a stalled backend blocks that commit as well.
+    /// Bound backend I/O with timeouts and report an expiry as an error other
+    /// than [`Error::LeaseLost`]: it is retried within the lease grace window.
     ///
     /// # Errors
     ///

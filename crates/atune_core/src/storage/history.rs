@@ -233,13 +233,7 @@ fn finish_empty_outbox(
     owner: FinalizationToken,
     key: OutboxKey,
 ) -> Result<()> {
-    for phase in [
-        OutboxPhase::Initial,
-        OutboxPhase::Sampler,
-        OutboxPhase::Scheduler,
-        OutboxPhase::Resume,
-        OutboxPhase::Effects,
-    ] {
+    for phase in OutboxPhase::BEFORE_DONE {
         lifecycle.advance_outbox_owned(
             owner,
             OutboxAdvanceRequest::new(key, phase),

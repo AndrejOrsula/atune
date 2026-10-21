@@ -110,6 +110,26 @@ fn heuristic_lengthscale(thetas: &[Vec<f64>]) -> f64 {
     }
 }
 
+/// Refuses training rows of unequal width.
+///
+/// The TV kernel compares two `θ` coordinate by coordinate and is only
+/// meaningful between rows of one width (see [`TvKernel::eval`]); a ragged row
+/// would silently be compared on the shorter prefix. Every row must match the
+/// first row's width, which is then the width every query must have.
+fn ensure_rectangular(thetas: &[Vec<f64>]) -> Result<()> {
+    let Some(width) = thetas.first().map(Vec::len) else {
+        return Ok(());
+    };
+    match thetas.iter().position(|theta| theta.len() != width) {
+        None => Ok(()),
+        Some(row) => Err(Error::Sampler(format!(
+            "pb2 tv-gp theta rows disagree in width: row 0 has {width} coordinate(s), row {row} \
+             has {}",
+            thetas.get(row).map_or(0, Vec::len)
+        ))),
+    }
+}
+
 /// A fitted time-varying Gaussian process over augmented `(t, θ)` inputs.
 ///
 /// Construct with [`TvGp::with_hyperparameters`] (explicit hyperparameters, no
@@ -144,7 +164,8 @@ impl TvGp {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] when the inputs are empty, disagree in length, or the
+    /// [`Error::Sampler`] when the inputs are empty, disagree in length, carry
+    /// `θ` rows of unequal width (checked before any kernel work), or the
     /// covariance cannot be made positive definite even after the jitter
     /// escalation.
     pub fn with_hyperparameters(
@@ -175,12 +196,14 @@ impl TvGp {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] when the inputs are empty, disagree in length, or the
+    /// [`Error::Sampler`] when the inputs are empty, disagree in length, carry
+    /// `θ` rows of unequal width (checked before any kernel work), or the
     /// covariance is non-PD for **every** grid `ε` even after jitter.
     pub fn fit(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
         if targets.is_empty() {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
+        ensure_rectangular(thetas)?;
         let (mean, std, standardized) = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(thetas);
         let epsilon = Self::select_epsilon(times, thetas, &standardized, lengthscale);
@@ -206,12 +229,14 @@ impl TvGp {
     ///
     /// # Errors
     ///
-    /// [`Error::Sampler`] when the inputs are empty, disagree in length, or the
+    /// [`Error::Sampler`] when the inputs are empty, disagree in length, carry
+    /// `θ` rows of unequal width (checked before any kernel work), or the
     /// covariance is non-PD for every grid point even after jitter.
     pub fn fit_noisy(times: &[f64], thetas: &[Vec<f64>], targets: &[f64]) -> Result<Self> {
         if targets.is_empty() {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
+        ensure_rectangular(thetas)?;
         let (mean, std, standardized) = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(thetas);
         let mut best = (0.0, NOISE_VARIANCE, f64::NEG_INFINITY);
@@ -288,6 +313,7 @@ impl TvGp {
                 "pb2 tv-gp times, thetas and targets disagree in length".into(),
             ));
         }
+        ensure_rectangular(&thetas)?;
         if std_targets.iter().any(|target| !target.is_finite())
             || !target_mean.is_finite()
             || !target_std.is_finite()
@@ -370,8 +396,20 @@ impl TvGp {
 
     /// The posterior mean and variance in **standardized** space — the space the
     /// UCB acquisition works in.
+    ///
+    /// `theta` must have the training rows' width (the constructors refuse
+    /// ragged rows, so there is exactly one). A query of any other width has no
+    /// posterior: both moments are `NaN` in every build, so it can never pass
+    /// for a prediction.
     #[must_use]
     pub fn posterior_standardized(&self, t: f64, theta: &[f64]) -> (f64, f64) {
+        if self
+            .thetas
+            .first()
+            .is_some_and(|row| row.len() != theta.len())
+        {
+            return (f64::NAN, f64::NAN);
+        }
         let cross: Vec<f64> = self
             .times
             .iter()
@@ -775,6 +813,54 @@ mod tests {
 
         TvGp::with_hyperparameters(&[0.0], &[vec![0.5]], &[1.0, 2.0], 0.1, 0.4, 1.0, 1e-6)
             .expect_err("length mismatch is refused");
+    }
+
+    /// **Ragged `θ` rows are refused before any kernel work.** Every
+    /// constructor (and the pending padding) checks each row against the first
+    /// row's width; the kernel used to walk the shorter prefix of a mismatched
+    /// pair and fit a silently wrong distance. Rectangular inputs fit exactly
+    /// as before.
+    #[test]
+    fn ragged_theta_rows_are_refused() {
+        let times = [0.0, 0.5, 1.0];
+        let ragged = [vec![0.1, 0.2], vec![0.3], vec![0.5, 0.6]];
+        let targets = [0.2, 0.5, 0.9];
+        let refusals = [
+            TvGp::fit(&times, &ragged, &targets).unwrap_err(),
+            TvGp::fit_noisy(&times, &ragged, &targets).unwrap_err(),
+            TvGp::with_hyperparameters(&times, &ragged, &targets, 0.1, 0.4, 1.0, 1e-6).unwrap_err(),
+        ];
+        for error in refusals {
+            let message = error.to_string();
+            assert!(
+                matches!(error, atune_core::Error::Sampler(_))
+                    && message.contains("row 0 has 2 coordinate(s), row 1 has 1"),
+                "{message}"
+            );
+        }
+
+        // The same data, rectangular, fits through every constructor (the
+        // oracle goldens above pin that a well-formed fit is unchanged).
+        let rectangular = [vec![0.1, 0.2], vec![0.3, 0.4], vec![0.5, 0.6]];
+        let fitted = TvGp::fit(&times, &rectangular, &targets).unwrap();
+        let (mean, variance) = fitted.posterior(0.5, &[0.3, 0.4]);
+        assert!(mean.is_finite() && variance.is_finite());
+        TvGp::fit_noisy(&times, &rectangular, &targets).unwrap();
+        TvGp::with_hyperparameters(&times, &rectangular, &targets, 0.1, 0.4, 1.0, 1e-6).unwrap();
+
+        // A pending row of the wrong width cannot pad the variance model: the
+        // caller falls back to the pending-free variance.
+        assert!(fitted.with_pending(0.5, &[vec![0.3]]).is_none());
+        assert!(fitted.with_pending(0.5, &[vec![0.3, 0.4]]).is_some());
+
+        // A query of another width has no posterior in any build: the kernel
+        // would otherwise compare the shared prefix and return a plausible
+        // but meaningless prediction.
+        for query in [&[0.3][..], &[0.3, 0.4, 0.5][..]] {
+            let (mean, variance) = fitted.posterior(0.5, query);
+            assert!(mean.is_nan() && variance.is_nan(), "{query:?}");
+            assert!(fitted.ucb(&fitted, 0.5, query, 2.0).is_nan(), "{query:?}");
+        }
     }
 
     /// PB2 shares `Gp`'s standardization but keeps its own error prefix, and the

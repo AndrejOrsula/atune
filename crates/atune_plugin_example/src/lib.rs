@@ -40,12 +40,12 @@
 //! # The sampler
 //!
 //! [`Antithetic`] is uniform random search with its draws mirrored in pairs. Trial
-//! `2k` draws a unit coordinate `u` for each parameter; trial `2k + 1` draws
-//! `1 - u` for the same parameter. The pair straddles the middle of the support by
-//! construction, so a run of `2n` trials cannot spend all of its budget on one
-//! side of a range the way `2n` independent uniform draws sometimes do — the
-//! classic variance-reduction trick, and one that fits the seam exactly because
-//! the framework hands a sampler the trial *number* and a seed derived from it.
+//! `2k` draws a unit coordinate `u` for each parameter; trial `2k + 1` uses
+//! `1 - u`. Under a serial run, each completed pair covers both sides of the
+//! unit interval. If the predecessor has not recorded its parameter, the odd
+//! trial falls back to its own uniform draw. This is a classic variance-reduction
+//! trick that fits the seam because the framework hands a sampler the trial
+//! number and a seed derived from it.
 //!
 //! One property comes out of the trait's own contract rather than from this
 //! implementation being careful: **per-name derivation**, so a value survives
@@ -344,19 +344,22 @@ mod tests {
 
     #[test]
     fn the_sampler_is_deterministic_across_studies() -> Result<()> {
-        // The promise the trait asks a stateless sampler to make, checked rather
-        // than claimed: same seed, same space, same draws — in a second study
-        // built from scratch.
+        // The promise the trait asks of a history-dependent sampler run on one
+        // worker, checked rather than claimed: same seed, same space, same
+        // draws — in a second study built from scratch.
         let once = run(Arc::new(Antithetic::new()))?;
         let twice = run(Arc::new(Antithetic::new()))?;
-        assert_eq!(once, twice, "a stateless sampler repeats exactly");
+        assert_eq!(
+            once, twice,
+            "a single-worker history-dependent sampler repeats exactly"
+        );
         Ok(())
     }
 
     #[test]
     fn nothing_is_persisted() -> Result<()> {
-        // A stateless sampler that returned a blob here would be asking the
-        // framework to restore it, and `restore_state` would then have to undo
+        // A sampler with nothing of its own to persist that returned a blob here
+        // would be asking the framework to restore it, and `restore_state` would then have to undo
         // whatever the trial number already decided.
         assert!(Antithetic::new().state()?.is_none());
         Ok(())

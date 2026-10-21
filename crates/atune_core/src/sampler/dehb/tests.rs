@@ -419,8 +419,8 @@ fn selection_accepts_equals_and_refuses_every_non_finite_loss() {
         "…even against an empty slot"
     );
     // ±inf is the standard report of a diverged/infeasible configuration, and it
-    // cannot survive the JSON state blob (it round-trips as `null`, i.e. as
-    // "never evaluated"). It is refused rather than stored.
+    // cannot be persisted in the JSON state blob (`StateBlob::encode` refuses a
+    // non-finite float). It is refused rather than stored.
     assert!(
         !should_replace(Some(1.0), f64::INFINITY),
         "an infinite loss loses"
@@ -548,6 +548,207 @@ fn later_cycles_breed_instead_of_promoting() {
     assert!(
         bred_outside_population > 0,
         "after the first cycle, higher budgets must breed novel configs, not just copy"
+    );
+}
+
+// ---- in-flight promotions ------------------------------------------------
+
+/// Drives bracket 0 of a `[1, 3, 9]` ladder to its promoting rung with exactly
+/// one bottom survivor evaluated: trials 0..9 are asked at the bottom fidelity,
+/// only trial 0 is told back, and trial 9 — the promoting rung's first job — is
+/// asked and left in flight. Returns the survivor trial 9 promoted and the
+/// assignment it was given.
+fn one_promotion_in_flight(
+    dehb: &Dehb,
+    v: &StudyView,
+    space: &SpaceSchema,
+) -> (Vec<f64>, Assignment) {
+    let first = dehb.sample_relative(v, &meta(0, 7), space).unwrap();
+    tell(dehb, v, 0, first, 1.0);
+    for n in 1..9_u64 {
+        let _ = dehb.sample_relative(v, &meta(n, 7), space).unwrap();
+    }
+    let promoted = dehb.sample_relative(v, &meta(9, 7), space).unwrap();
+    let state = dehb.state.lock().unwrap();
+    let evaluated: Vec<Vec<f64>> = state
+        .evaluated_sorted(0)
+        .into_iter()
+        .map(|(_, vector)| vector.to_vec())
+        .collect();
+    assert_eq!(
+        evaluated.len(),
+        1,
+        "exactly one bottom survivor is evaluated"
+    );
+    let job = &state.trial_jobs[&9];
+    assert_eq!(job.fidelity, 1, "trial 9 is the promoting rung's first job");
+    assert_eq!(job.vector, evaluated[0], "…and it promotes that survivor");
+    (job.vector.clone(), promoted)
+}
+
+/// The vector trial `n`'s pending job carries.
+fn job_vector(dehb: &Dehb, n: u64) -> Vec<f64> {
+    dehb.state.lock().unwrap().trial_jobs[&n].vector.clone()
+}
+
+/// **An in-flight promotion is never issued twice.** Two asks at a promoting
+/// rung before either reports: the promotion queue runs dry after the first and
+/// refills from the bottom, whose only survivor is the one the first ask took.
+/// Checking only the rung's population (which the first promotion has not
+/// entered yet) handed the same vector out again, so the rung evaluated one
+/// configuration twice.
+#[test]
+fn two_asks_at_a_promoting_rung_never_issue_the_same_vector() {
+    let space = bowl_space();
+    let dehb = Dehb::new(1, 9).unwrap();
+    let v = view(Some(space.clone()));
+    let (survivor, _) = one_promotion_in_flight(&dehb, &v, &space);
+
+    let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
+    assert_eq!(
+        dehb.target_fidelity(10),
+        Some(3),
+        "trial 10 asks the same rung"
+    );
+    assert_ne!(
+        job_vector(&dehb, 10),
+        survivor,
+        "the in-flight promotion must not be issued a second time"
+    );
+}
+
+/// **The reservation lives exactly as long as the job.** Once the promoted
+/// trial finishes without its configuration entering the rung — failed, pruned
+/// without a value, diverged, or a template whose evaluated point was not the
+/// bred one — the survivor is free to be promoted again; once it does enter the
+/// rung, the population itself keeps it out.
+#[test]
+fn a_promotion_reservation_is_released_when_its_trial_finishes() {
+    /// A named way to finish the promoted trial, given its assignment.
+    type Finish = (&'static str, fn(Assignment) -> FrozenTrial);
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let finishes: [Finish; 4] = [
+        ("failed", |params| {
+            let mut trial = finished(9, params, 0.0);
+            trial.state = TrialState::Failed;
+            trial.values = None;
+            trial
+        }),
+        ("pruned", |params| {
+            let mut trial = finished(9, params, 0.0);
+            trial.state = TrialState::Pruned;
+            trial.values = None;
+            trial
+        }),
+        ("diverged", |params| finished(9, params, f64::NAN)),
+        ("template", |_| finished(9, Assignment::new(), 0.0)),
+    ];
+    for (what, finish) in finishes {
+        let dehb = Dehb::new(1, 9).unwrap();
+        let (survivor, promoted) = one_promotion_in_flight(&dehb, &v, &space);
+        let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
+        assert_ne!(job_vector(&dehb, 10), survivor, "{what}: still reserved");
+
+        dehb.after_trial(&v, &finish(promoted)).unwrap();
+        assert!(
+            dehb.target_fidelity(9).is_none(),
+            "{what}: the finished trial's job is consumed"
+        );
+        let _ = dehb.sample_relative(&v, &meta(11, 7), &space).unwrap();
+        assert_eq!(
+            job_vector(&dehb, 11),
+            survivor,
+            "{what}: the released survivor is promotable again"
+        );
+    }
+
+    // A promotion that wins its slot is held by the rung, which keeps it out.
+    let dehb = Dehb::new(1, 9).unwrap();
+    let (survivor, promoted) = one_promotion_in_flight(&dehb, &v, &space);
+    let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
+    tell(&dehb, &v, 9, promoted, 0.5);
+    assert!(
+        dehb.state.lock().unwrap().subpops[1]
+            .vectors
+            .contains(&survivor),
+        "the completed promotion entered the rung"
+    );
+    let _ = dehb.sample_relative(&v, &meta(11, 7), &space).unwrap();
+    assert_ne!(job_vector(&dehb, 11), survivor, "held, so not re-issued");
+}
+
+/// **An abandoned reservation releases its promotion.** The study loop fails
+/// a reservation whose claim broke after sampling without calling
+/// `after_trial`, so the sampler only learns of it from the view: the next ask
+/// drops the job of a trial the view reports failed — and only that one; a
+/// trial still running keeps its reservation.
+#[test]
+fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let with_trial_9 = |state: TrialState| {
+        let mut view = view(Some(space.clone()));
+        let mut trial =
+            FrozenTrial::new(TrialId::new(109), TrialNumber::new(9), StudyId::new(1), 0);
+        trial.state = state;
+        view.upsert(trial);
+        view
+    };
+
+    let running = Dehb::new(1, 9).unwrap();
+    let (survivor, _) = one_promotion_in_flight(&running, &v, &space);
+    let _ = running
+        .sample_relative(&with_trial_9(TrialState::Running), &meta(10, 7), &space)
+        .unwrap();
+    assert_eq!(
+        running.target_fidelity(9),
+        Some(3),
+        "a running trial keeps its job"
+    );
+    assert_ne!(job_vector(&running, 10), survivor);
+
+    let abandoned = Dehb::new(1, 9).unwrap();
+    let (survivor, _) = one_promotion_in_flight(&abandoned, &v, &space);
+    let _ = abandoned
+        .sample_relative(&with_trial_9(TrialState::Failed), &meta(10, 7), &space)
+        .unwrap();
+    assert!(
+        abandoned.target_fidelity(9).is_none(),
+        "the abandoned trial's job is released"
+    );
+    assert_eq!(
+        job_vector(&abandoned, 10),
+        survivor,
+        "…and so is the promotion it reserved"
+    );
+}
+
+/// **The reservation survives a restore.** It is derived from the persisted
+/// pending-job map, so a sampler restored between the two asks refuses the
+/// in-flight promotion exactly as the uninterrupted one does.
+#[test]
+fn a_restore_between_two_asks_keeps_the_promotion_reserved() {
+    let space = bowl_space();
+    let v = view(Some(space.clone()));
+    let dehb = Dehb::new(1, 9).unwrap();
+    let (survivor, _) = one_promotion_in_flight(&dehb, &v, &space);
+    let blob = dehb.state().unwrap().unwrap();
+
+    let resumed = Dehb::new(1, 9).unwrap();
+    resumed.restore_state(&blob).unwrap();
+    let _ = resumed.sample_relative(&v, &meta(10, 7), &space).unwrap();
+    assert_ne!(
+        job_vector(&resumed, 10),
+        survivor,
+        "the restored sampler must not re-issue the in-flight promotion"
+    );
+
+    let _ = dehb.sample_relative(&v, &meta(10, 7), &space).unwrap();
+    assert_eq!(
+        *dehb.state.lock().unwrap(),
+        *resumed.state.lock().unwrap(),
+        "the restored sampler continues identically"
     );
 }
 
@@ -969,11 +1170,11 @@ fn restoring_a_state_from_another_ladder_is_an_error_not_a_panic() {
 /// round-trips through JSON unchanged.
 ///
 /// `±∞` is the standard report of a diverged or infeasible configuration (a
-/// blown-up RL run reports exactly that). Stored as `Some(inf)` it would be
-/// written to the blob as JSON `null` and read back as `None`: an *evaluated*
-/// individual would silently become an unevaluated one, and the resumed run would
-/// breed differently from the run it claims to continue. The assertion is on the
-/// **decoded state**, not on a substring of the JSON.
+/// blown-up RL run reports exactly that). Stored as `Some(inf)` it would make
+/// every later state snapshot fail, since `StateBlob::encode` refuses a
+/// non-finite float rather than write the JSON `null` that would read back
+/// as `None` and silently turn an *evaluated* individual into an unevaluated one.
+/// The assertion is on the **decoded state**, not on a substring of the JSON.
 #[test]
 fn an_infinite_loss_is_refused_and_the_state_round_trips() {
     let space = bowl_space();

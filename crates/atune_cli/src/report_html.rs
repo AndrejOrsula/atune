@@ -457,12 +457,22 @@ fn push_findings(out: &mut String, summary: &StudySummary) {
         return;
     }
     if diagnosis.findings.is_empty() {
+        if diagnosis.unchecked.is_empty() {
+            let _ = writeln!(
+                out,
+                "<p class=\"empty\">{} completed trial(s) checked: nothing looks like it is \
+                 costing you budget.</p>",
+                diagnosis.completed,
+            );
+            return;
+        }
         let _ = writeln!(
             out,
-            "<p class=\"empty\">{} completed trial(s) checked: nothing looks like it is \
-             costing you budget.</p>",
+            "<p class=\"empty\">{} completed trial(s) checked: nothing the checks that ran \
+             found is costing you budget.</p>",
             diagnosis.completed,
         );
+        push_unchecked(out, &diagnosis.unchecked);
         return;
     }
     out.push_str("<div class=\"tablewrap\"><table>\n<thead><tr><th>parameter</th><th>finding</th><th>fix</th></tr></thead>\n<tbody>\n");
@@ -482,6 +492,25 @@ fn push_findings(out: &mut String, summary: &StudySummary) {
         );
     }
     out.push_str("</tbody>\n</table></div>\n");
+    push_unchecked(out, &diagnosis.unchecked);
+}
+
+/// The rules the diagnosis did not run, then the caption routing to the
+/// sampler-aware CLI — after the findings table, or after a qualified
+/// all-clear note.
+fn push_unchecked(out: &mut String, unchecked: &[atune::diagnose::Unchecked]) {
+    if !unchecked.is_empty() {
+        out.push_str("<p class=\"caption\">Not checked:</p>\n<ul>\n");
+        for check in unchecked {
+            let _ = writeln!(
+                out,
+                "<li><code>{}</code>: {}</li>",
+                esc(check.kind),
+                esc(&check.reason)
+            );
+        }
+        out.push_str("</ul>\n");
+    }
     out.push_str(
         "<p class=\"caption\">Advice from <code>atune doctor</code>, computed without a \
          configured sampler; run <code>atune doctor --sampler …</code> for the two \
@@ -1124,9 +1153,19 @@ mod tests {
             view.upsert(trial(number, TrialState::Complete, Some(objective), lr));
         }
         let html = render_html(&StudySummary::from_view(&config, &view));
+        // Sixteen trials leave `Inert` (32) and the sampler rules unrun, so
+        // the note is qualified and names them rather than claiming all-clear.
         assert!(
-            html.contains("nothing looks like it is costing you budget"),
-            "expected the all-clear note"
+            html.contains("nothing the checks that ran found is costing you budget"),
+            "expected the qualified all-clear note:\n{html}"
+        );
+        assert!(
+            !html.contains("nothing looks like it is costing you budget"),
+            "no unqualified all-clear"
+        );
+        assert!(
+            html.contains("<li><code>Inert</code>: needs at least 32 completed trials"),
+            "the skipped rule is named"
         );
 
         // Three trials: the too-few note.

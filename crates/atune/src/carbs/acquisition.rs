@@ -81,24 +81,31 @@ pub fn expected_improvement(mu: f64, sigma: f64, best_mu: f64, bias: f64) -> f64
 
 /// The fitted surrogates the acquisition scores a candidate against.
 ///
-/// `baseline_gp` is `Some` for cost-aware CARBS (the per-cost Pareto baseline
-/// `log-cost → oriented performance`) and `None` for the **cost-blind ablation**,
-/// where every candidate is scored against the single `global_best_oriented`
-/// incumbent instead — the regression-bite that proves the win is the
-/// cost-awareness and not the GP.
-#[derive(Debug)]
+/// `cost` is `Some` for cost-aware CARBS (the cost GP and the per-cost Pareto
+/// baseline `log-cost → oriented performance` it feeds) and `None` for the
+/// **cost-blind ablation**, where every candidate is scored against the single
+/// `global_best_oriented` incumbent instead — the regression-bite that proves
+/// the win is the cost-awareness and not the GP.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Surrogates<'a> {
     /// The performance GP over oriented performance (higher is better).
     pub perf_gp: &'a Gp,
-    /// The cost GP over `log(cost)`, used to predict a candidate's cost.
-    pub cost_gp: &'a Gp,
-    /// The 1-D per-cost baseline GP (`log-cost → oriented performance`), or
-    /// `None` in the cost-blind ablation.
-    pub baseline_gp: Option<&'a Gp>,
+    /// The cost model, or `None` in the cost-blind ablation.
+    pub cost: Option<CostModel<'a>>,
     /// The best oriented performance observed — the cost-blind incumbent.
     pub global_best_oriented: f64,
     /// The exploration bias `ξ`.
     pub exploration_bias: f64,
+}
+
+/// The cost-aware half of the [`Surrogates`]: the two GPs only a cost-aware
+/// search reads, and so the two only a cost-aware search fits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CostModel<'a> {
+    /// The cost GP over `log(cost)`, used to predict a candidate's cost.
+    pub cost_gp: &'a Gp,
+    /// The 1-D per-cost baseline GP (`log-cost → oriented performance`).
+    pub baseline_gp: &'a Gp,
 }
 
 impl Surrogates<'_> {
@@ -106,10 +113,13 @@ impl Surrogates<'_> {
     /// per-cost baseline at the candidate's *predicted* log-cost (cost-aware), or
     /// the global incumbent (cost-blind).
     fn best_mu(&self, theta: &[f64]) -> f64 {
-        match self.baseline_gp {
-            Some(baseline) => {
-                let predicted_log_cost = self.cost_gp.posterior(theta).0;
-                baseline.posterior(&[predicted_log_cost]).0
+        match self.cost {
+            Some(CostModel {
+                cost_gp,
+                baseline_gp,
+            }) => {
+                let predicted_log_cost = cost_gp.posterior(theta).0;
+                baseline_gp.posterior(&[predicted_log_cost]).0
             }
             None => self.global_best_oriented,
         }
@@ -201,7 +211,7 @@ pub(crate) fn select_candidate(
 )]
 #[allow(clippy::float_cmp, reason = "a unit test compares exact constants")]
 mod tests {
-    use super::Surrogates;
+    use super::{CostModel, Surrogates};
     use crate::gp::Gp;
 
     /// THE `best_mu` CHAIN GOLDEN. Pins the one line that makes
@@ -246,8 +256,10 @@ mod tests {
         // the field.
         let surrogates = Surrogates {
             perf_gp: &baseline_gp,
-            cost_gp: &cost_gp,
-            baseline_gp: Some(&baseline_gp),
+            cost: Some(CostModel {
+                cost_gp: &cost_gp,
+                baseline_gp: &baseline_gp,
+            }),
             global_best_oriented: 0.0,
             exploration_bias: 0.0,
         };
@@ -257,10 +269,10 @@ mod tests {
             "best_mu {best_mu:.18e}"
         );
 
-        // Cost-blind: the baseline is dropped and `best_mu` is the global incumbent
-        // verbatim, no GP composition.
+        // Cost-blind: the cost model is absent and `best_mu` is the global
+        // incumbent verbatim, no GP composition.
         let blind = Surrogates {
-            baseline_gp: None,
+            cost: None,
             global_best_oriented: 1.234,
             ..surrogates
         };

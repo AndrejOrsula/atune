@@ -81,6 +81,13 @@
 //! inside a `macro_rules!` would evade the count; that is a reviewable edit of a
 //! different and more visible kind.
 
+//! The source tree also has a suppression ratchet: the counts of `#[expect]`
+//! attributes, wherever they sit (on items, statements, expressions, fields or
+//! parameters), and of `#[expect(clippy::too_many_lines)]` among them, overall
+//! and outside tests, cannot exceed their recorded ceilings. Those ceilings
+//! only go down; when a count drops, lower the corresponding constant.
+
+mod ratchet;
 mod unsafe_inventory;
 
 use crate::error::{Error, Result};
@@ -293,6 +300,12 @@ pub fn run() -> core::result::Result<(), Vec<Error>> {
     match inventory(&root.join(MIRROR_SRC)) {
         Ok(found) => failures.extend(compare_operations(&found)),
         Err(error) => failures.push(error),
+    }
+
+    match ratchet::check_tree(&root.join("crates")) {
+        Ok(Some(note)) => println!("{note}"),
+        Ok(None) => {}
+        Err(errors) => failures.extend(errors),
     }
 
     if failures.is_empty() {

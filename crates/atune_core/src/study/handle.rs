@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex};
 
 mod builder;
 mod fan;
+mod fidelity;
 mod fork;
 mod growth;
 mod lease;
@@ -58,6 +59,7 @@ mod retry;
 mod terminal;
 
 pub use builder::StudyBuilder;
+use fidelity::CachedView;
 use growth::GrowthCache;
 
 /// How many consecutive lost races a worker tolerates before giving up.
@@ -330,7 +332,7 @@ pub struct Study {
     /// protocol, not one the resuming caller happened to pass.
     protocol: SeedProtocol,
     /// The incrementally maintained snapshot; one sync per decision point.
-    view: Mutex<StudyView>,
+    view: Mutex<CachedView>,
     /// The growth state: the on-demand per-parameter policy reads, memoised,
     /// and the replayed growth cache — a sibling of [`view`](Study::view)
     /// under the same one-lock-per-decision-point discipline.
@@ -348,10 +350,6 @@ pub struct Study {
     /// anew, and it never claims a fresh `max_trials`
     /// slot (the trial already exists and was counted).
     resume_queue: Mutex<VecDeque<TrialId>>,
-    /// Each reporting trial's fidelity charge base — the fork step in its
-    /// `atune.lineage` record, `0` without one — read once per trial, since the
-    /// record is written with the claim and never changes.
-    fork_bases: Mutex<BTreeMap<TrialId, u64>>,
     /// This handle's local budget gate; durable storage is authoritative.
     reserved: AtomicU64,
     /// The operation each trial this handle currently drives was started under.
@@ -556,6 +554,24 @@ impl Study {
         FinalizationLease::start(local, Arc::clone(&self.storage), token)
     }
 
+    /// The one admission decision every terminal entry point makes.
+    ///
+    /// `Some` owns local and durable finalization for the full callback and
+    /// outbox pipeline. `None` means admission met backpressure — another
+    /// worker of this handle is inside a sampler/scheduler call or drains
+    /// finalization, or another handle holds the study's durable claim — and
+    /// waiting could deadlock a callback that re-enters this handle. The
+    /// caller then commits its terminal state without seam effects, fenced by
+    /// the trial owner token, and leaves callbacks and outbox effects to the
+    /// active drainer or a later recovery.
+    pub(super) fn admit_or_state_free(&self) -> Result<Option<FinalizationLease<'_>>> {
+        match self.enter_finalization() {
+            Ok(admission) => Ok(Some(admission)),
+            Err(Error::Backpressure(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Starts recovery admission after proving any held durable claim stayed
     /// unchanged for the local recovery grace period.
     pub(super) fn enter_finalization_for_recovery(&self) -> Result<FinalizationLease<'_>> {
@@ -717,12 +733,12 @@ impl Study {
     /// [`Error::Storage`] on a backend fault or a poisoned internal lock.
     pub fn view(&self) -> Result<StudyView> {
         let mut guard = self.lock_view()?;
-        let (mut deltas, cursor) = self.storage.sync(self.id, guard.cursor())?;
+        let (mut deltas, cursor) = self.storage.sync(self.id, guard.view.cursor())?;
         if self.sampler.reads_constraints() {
             attach_finished_constraints(self.storage.as_ref(), self.id, &mut deltas)?;
         }
         guard.apply(deltas, cursor)?;
-        Ok(guard.clone())
+        Ok(guard.view.clone())
     }
 
     /// A canonical hydrated observation of the study.
@@ -1031,7 +1047,7 @@ impl Study {
     }
 
     /// Locks the view, reporting poisoning as a storage fault.
-    fn lock_view(&self) -> Result<std::sync::MutexGuard<'_, StudyView>> {
+    fn lock_view(&self) -> Result<std::sync::MutexGuard<'_, CachedView>> {
         self.view
             .lock()
             .map_err(|_| Error::Storage("the study view lock is poisoned".into()))
@@ -1125,28 +1141,32 @@ impl core::error::Error for ObjectivePanic {}
 
 impl Study {
     /// The fidelity this study has consumed, in its declared
-    /// [`ResourceUnit`](crate::study::ResourceUnit), with each trial's charge
-    /// base read from its `atune.lineage` record ([`fidelity_used`]).
-    fn fidelity_used(&self, view: &StudyView) -> Result<u64> {
-        let mut bases = self
-            .fork_bases
-            .lock()
-            .map_err(|_| Error::Storage("the fork-base cache lock is poisoned".into()))?;
-        for trial in view.all() {
-            if trial.intermediates.is_empty() || bases.contains_key(&trial.id) {
-                continue;
-            }
-            let origin = LINEAGE_STATE.read::<crate::study::ForkOrigin>(
-                self.storage.as_ref(),
-                self.id,
-                trial.id,
-            )?;
-            bases.insert(trial.id, charge_base(origin.as_ref()));
-        }
-        Ok(fidelity_used(view, |trial| {
-            bases.get(&trial).copied().unwrap_or(0)
-        }))
+    /// [`ResourceUnit`](crate::study::ResourceUnit): the view's tally, which
+    /// charges the trials synced since the last call and reads each reporting
+    /// trial's `atune.lineage` record once.
+    ///
+    /// The tally is exact for the locked view. Another sync since ask's
+    /// clone can only increase it: bases are fixed, highest steps only grow,
+    /// and trials are never removed. A newer tally can stop asking earlier
+    /// but can never undercharge the snapshot used by the budget check.
+    fn fidelity_used(&self) -> Result<u64> {
+        self.lock_view()?
+            .fidelity_used(|trial| read_fork_base(self.storage.as_ref(), self.id, trial))
     }
+
+    /// `trial`'s fidelity charge base ([`charge_base`]), read from its
+    /// `atune.lineage` record. The record is written once, at the claim, so
+    /// the base is cached.
+    fn fork_base(&self, trial: TrialId) -> Result<u64> {
+        self.lock_view()?.fork_base(trial, |trial| {
+            read_fork_base(self.storage.as_ref(), self.id, trial)
+        })
+    }
+}
+
+fn read_fork_base(storage: &dyn Storage, study: StudyId, trial: TrialId) -> Result<u64> {
+    let origin = LINEAGE_STATE.read::<crate::study::ForkOrigin>(storage, study, trial)?;
+    Ok(charge_base(origin.as_ref()))
 }
 
 /// The fidelity a study has consumed, in its declared
@@ -1162,6 +1182,7 @@ impl Study {
 /// budget must never wrap. The [resource ledger](crate::study::ResourceLedger)
 /// charges each trial through the same [`trained`] rule, so its total is this
 /// sum.
+#[cfg(test)]
 pub(in crate::study) fn fidelity_used(view: &StudyView, base_of: impl Fn(TrialId) -> u64) -> u64 {
     view.all()
         .map(|trial| trained(trial, base_of(trial.id)))

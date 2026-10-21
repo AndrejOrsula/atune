@@ -1,6 +1,6 @@
 //! Keeping the session's cached presentation state in step with the run: the
 //! observation the chart reads, the function heatmap (sampled cell by cell
-//! for a learner), and the model map computed a slice per frame.
+//! for a learner), and the worker model map or its sliced inline fallback.
 
 use atune_gui::StudyObservation;
 
@@ -12,6 +12,7 @@ use super::{
 use crate::belief::Belief;
 use crate::controller::TrialOutcome;
 use crate::heatmap::{self, Field, Ramp, Sampling};
+use crate::model_job::{self, ModelRaster, ModelReply, ModelRequest};
 
 impl Session {
     pub(super) fn refresh_observation(&mut self) {
@@ -140,6 +141,16 @@ impl Session {
             .filter(|record| record.outcome == TrialOutcome::Complete)
             .count();
         let want: ModelKey = (self.controller.generation(), completed, map);
+        if self.model_service.is_some() {
+            self.refresh_worker_model(ctx, want);
+            if self.model_service.is_some() {
+                // Arrival wakes egui. Waiting for a worker needs no frame loop.
+                return false;
+            }
+        }
+        if map == crate::belief::ModelMap::Off {
+            return false;
+        }
         let state = &mut self.model;
         // A new run or map makes the old picture wrong, not just stale.
         if state
@@ -158,7 +169,7 @@ impl Session {
         }
         if state.shown != Some(want) && state.job.is_none() {
             if let Some(belief) = Belief::fit(&self.controller) {
-                let size = if belief.points() > 128 { 48 } else { 64 };
+                let size = model_job::size(belief.points());
                 state.job = Some((
                     want,
                     ModelJob {
@@ -189,16 +200,135 @@ impl Session {
                     return false;
                 };
                 let function_range = self.function_map.as_ref().map(|f| f.range);
-                state.picture = Some(picture(
+                let raster = ModelRaster {
+                    points: job.belief.points(),
+                    size: job.size,
+                    values: job.values,
+                };
+                let mut painted = picture(
                     ctx,
                     &self.controller.config().problem,
                     map,
-                    job,
+                    raster,
                     function_range,
-                ));
+                );
+                painted.belief = Some(job.belief);
+                state.picture = Some(painted);
                 state.shown = Some(key);
             }
         }
         state.job.is_some() || state.shown != Some(want)
+    }
+
+    /// Failure drops the worker and its belief-free picture. The next inline
+    /// refresh trains the current state through the original sliced path.
+    fn model_fallback(&mut self) {
+        self.model_service = None;
+        self.model = super::ModelState::default();
+    }
+
+    fn refresh_worker_model(&mut self, ctx: &egui::Context, want: ModelKey) {
+        let Some(service) = &mut self.model_service else {
+            return;
+        };
+        let Ok(replies) = service.poll() else {
+            self.model_fallback();
+            return;
+        };
+        let state = &mut self.model;
+        if state
+            .shown
+            .is_some_and(|key| key.0 != want.0 || key.2 != want.2)
+        {
+            state.shown = None;
+            state.picture = None;
+            state.hover.answer = None;
+        }
+        for reply in replies {
+            match reply {
+                ModelReply::Fit { key, raster } => {
+                    if state.in_flight != Some(key) {
+                        continue;
+                    }
+                    state.in_flight = None;
+                    if key != want {
+                        continue;
+                    }
+                    state.picture = raster.map(|raster| {
+                        picture(
+                            ctx,
+                            &self.controller.config().problem,
+                            key.2,
+                            raster,
+                            self.function_map.as_ref().map(|f| f.range),
+                        )
+                    });
+                    state.shown = Some(key);
+                    state.hover.answer = None;
+                }
+                ModelReply::Hover {
+                    key,
+                    unit,
+                    prediction,
+                } => {
+                    if state.hover.pending != Some((key, unit)) {
+                        continue;
+                    }
+                    state.hover.pending = None;
+                    if state.shown == Some(key) {
+                        state.hover.answer = prediction.map(|prediction| (key, unit, prediction));
+                    }
+                }
+            }
+        }
+        if want.2 == crate::belief::ModelMap::Off {
+            state.shown = Some(want);
+            state.picture = None;
+            return;
+        }
+        if state.shown != Some(want) && state.in_flight.is_none() {
+            let (inputs, targets) = crate::belief::training_data(&self.controller);
+            if inputs.len() < crate::belief::MIN_POINTS {
+                state.shown = Some(want);
+                state.picture = None;
+            } else if service
+                .request(ModelRequest::Fit {
+                    key: want,
+                    inputs,
+                    targets,
+                })
+                .is_ok()
+            {
+                state.in_flight = Some(want);
+            } else {
+                self.model_fallback();
+            }
+        }
+    }
+
+    pub(super) fn model_prediction(&mut self, unit: [f64; 2]) -> Option<(f64, f64)> {
+        let state = &mut self.model;
+        let key = state.shown?;
+        let picture = state.picture.as_ref()?;
+        if let Some(belief) = &picture.belief {
+            return Some(model_job::hover(belief, unit));
+        }
+        if let Some((shown, at, prediction)) = state.hover.answer
+            && shown == key
+            && at.map(f64::to_bits) == unit.map(f64::to_bits)
+        {
+            return Some(prediction);
+        }
+        if state.hover.pending.is_none()
+            && state.in_flight.is_none()
+            && let Some(service) = &mut self.model_service
+        {
+            if service.request(ModelRequest::Hover { key, unit }).is_ok() {
+                state.hover.pending = Some((key, unit));
+            } else {
+                self.model_fallback();
+            }
+        }
+        None
     }
 }

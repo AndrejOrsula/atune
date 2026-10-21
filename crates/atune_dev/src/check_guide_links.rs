@@ -23,9 +23,11 @@
 //!    [`REPOSITORY_DOCS_PREFIXES`] — both of GitHub's, the file form and the
 //!    directory form. The sweep stays swept: a doc comment written next year cannot
 //!    quietly reintroduce a repository link, which is how the first 131 accumulated.
-//! 2. **Every site-absolute citation names `latest`, and a page that exists.** A
-//!    `…/latest/<section>/<page>/` URL is parsed back to `docs/<section>/<page>.md`
-//!    and the file is required. This is the check nothing else in the tree can make.
+//! 2. **Every site-absolute citation names `latest`, and a page and anchor that
+//!    exist.** A `…/latest/<section>/<page>/` URL is parsed back to
+//!    `docs/<section>/<page>.md`; its fragment is checked against the heading
+//!    anchors the site renders for that page. This is the check nothing else in
+//!    the tree can make.
 //!
 //!    The scan keys on the site *root*, so it finds a citation naming **any**
 //!    version segment and then requires the segment to be
@@ -301,7 +303,7 @@ fn check_repository_form(relative: &str, line: usize, text: &str) -> Vec<Error> 
     failures
 }
 
-/// Check 2: the page a site-absolute citation names exists.
+/// Check 2: the page and optional anchor a site-absolute citation names exist.
 fn check_page_exists(root: &Path, relative: &str, line: usize, citation: &str) -> Option<Error> {
     if has_unsafe_page_path(citation) {
         return Some(unclassifiable(format!(
@@ -310,16 +312,106 @@ fn check_page_exists(root: &Path, relative: &str, line: usize, citation: &str) -
         )));
     }
     let page = page_source(citation);
-    if root.join(&page).is_file() {
-        return None;
+    let page_path = root.join(&page);
+    let Ok(text) = std::fs::read_to_string(&page_path) else {
+        return Some(unclassifiable(format!(
+            "{relative}:{line} cites `{SITE_PAGE_PREFIX}{citation}`, and `{page}` does not exist or cannot be read"
+        )));
+    };
+    if let Some((_, anchor)) = citation.split_once('#')
+        && !heading_ids(&text).contains(anchor)
+    {
+        return Some(unclassifiable(format!(
+            "{relative}:{line} cites `{SITE_PAGE_PREFIX}{citation}`, but `{page}` has no heading with the anchor `{anchor}`"
+        )));
     }
-    Some(unclassifiable(format!(
-        "{relative}:{line} cites `{SITE_PAGE_PREFIX}{citation}`, and `{page}` does not exist. \
-         Nothing else in this tree can see that: rustdoc does not resolve a URL, \
-         `mkdocs build --strict` never reads a doc comment, and `check-api-links` checks the \
-         API map rather than prose. Either the page was renamed — cite the new one — or the \
-         citation was guessed"
-    )))
+    None
+}
+
+/// The heading anchors `MkDocs`' toc extension renders: each heading's slug.
+///
+/// The site does not enable `attr_list`, so a `{#id}` suffix is heading text,
+/// slugged with the rest of the heading, not an explicit id.
+fn heading_ids(text: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut fence: Option<(char, usize)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+        let marker_len = marker.map_or(0, |ch| trimmed.chars().take_while(|at| *at == ch).count());
+        if let Some((fence_char, fence_len)) = fence {
+            if marker == Some(fence_char) && marker_len >= fence_len {
+                fence = None;
+            }
+            continue;
+        }
+        if marker_len >= 3 {
+            fence = Some((marker.unwrap_or('`'), marker_len));
+            continue;
+        }
+        let heading = trimmed
+            .trim_start_matches('#')
+            .strip_prefix(' ')
+            .filter(|_| trimmed.starts_with('#'));
+        let setext = index > 0
+            && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'))
+            && !trimmed.is_empty();
+        let (content, is_heading) = if let Some(content) = heading {
+            (content.trim_end_matches('#').trim(), true)
+        } else if setext {
+            (lines[index - 1].trim(), true)
+        } else {
+            ("", false)
+        };
+        if !is_heading {
+            continue;
+        }
+        let plain = strip_heading_markup(content);
+        let mut slug = String::new();
+        let mut separator = false;
+        for ch in plain.chars().flat_map(char::to_lowercase) {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                if separator && !slug.is_empty() {
+                    slug.push('-');
+                }
+                separator = false;
+                slug.push(ch);
+            } else if ch.is_whitespace() || ch == '-' || !ch.is_ascii() {
+                separator = true;
+            }
+        }
+        if !slug.is_empty() {
+            let count = counts.entry(slug.clone()).or_default();
+            if *count > 0 {
+                slug.push('_');
+                slug.push_str(&count.to_string());
+            }
+            *count += 1;
+            ids.insert(slug);
+        }
+    }
+    ids
+}
+
+/// Removes Markdown link destinations and inline formatting before slugging.
+fn strip_heading_markup(content: &str) -> String {
+    let mut plain = String::new();
+    let mut in_link_target = false;
+    let mut in_html_tag = false;
+    for ch in content.chars() {
+        match ch {
+            '(' if plain.ends_with(']') => in_link_target = true,
+            ')' if in_link_target => in_link_target = false,
+            '<' => in_html_tag = true,
+            '>' if in_html_tag => in_html_tag = false,
+            _ if in_link_target || in_html_tag => {}
+            '*' | '_' | '`' | '~' | '[' | ']' | '!' => {}
+            _ => plain.push(ch),
+        }
+    }
+    plain
 }
 
 /// Whether a citation can escape the guide tree when mapped back to a source page.
@@ -479,9 +571,8 @@ fn wrong_version(relative: &str, line: usize, segment: &str, citation: &str) -> 
 /// The `docs/` source file a site URL's path came from.
 ///
 /// `concepts/storage/` is published from `docs/concepts/storage.md`; the version
-/// root is published from `docs/index.md`. Any `#anchor` is dropped — whether an
-/// anchor exists is `mkdocs build --strict`'s question, and it can only ask it about
-/// the relative links rule (4) emits.
+/// root is published from `docs/index.md`. The fragment is preserved by the
+/// caller and checked against this page's heading anchors.
 fn page_source(citation: &str) -> String {
     let path = citation
         .split('#')
@@ -596,7 +687,7 @@ fn unclassifiable(detail: String) -> Error {
 mod tests {
     use super::{
         NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT, check_page_exists,
-        check_repository_form, page_source, run, site_citations,
+        check_repository_form, heading_ids, page_source, run, site_citations,
     };
     use crate::generated_doc::repo_root;
     use crate::markdown;
@@ -840,6 +931,77 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("docs/concepts/gone.md"), "{message}");
         assert!(message.contains("crates/atune/src/lib.rs:7"), "{message}");
+    }
+
+    #[test]
+    fn a_cited_heading_anchor_is_checked_on_the_cited_markdown_page() {
+        let fixture = crate::test_support::TempDir::new("guide-link-anchors");
+        let page = fixture.path().join("docs/reference/example.md");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(
+            &page,
+            "# Example Page\n\n## Stable title {#stable-anchor}\n",
+        )
+        .unwrap();
+
+        assert!(
+            check_page_exists(
+                fixture.path(),
+                "crates/atune_dev/src/check_guide_links.rs",
+                17,
+                "reference/example/#example-page"
+            )
+            .is_none()
+        );
+        assert!(
+            check_page_exists(
+                fixture.path(),
+                "crates/atune_dev/src/check_guide_links.rs",
+                18,
+                "reference/example/#stable-title-stable-anchor"
+            )
+            .is_none()
+        );
+        // Without `attr_list`, `{#stable-anchor}` renders as heading text, so
+        // the site has no `#stable-anchor` fragment.
+        assert!(
+            check_page_exists(
+                fixture.path(),
+                "crates/atune_dev/src/check_guide_links.rs",
+                18,
+                "reference/example/#stable-anchor"
+            )
+            .is_some()
+        );
+
+        let error = check_page_exists(
+            fixture.path(),
+            "crates/atune_dev/src/check_guide_links.rs",
+            19,
+            "reference/example/#missing-anchor",
+        )
+        .unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("crates/atune_dev/src/check_guide_links.rs:19"),
+            "{message}"
+        );
+        assert!(
+            message.contains("reference/example/#missing-anchor"),
+            "{message}"
+        );
+        assert!(message.contains("missing-anchor"), "{message}");
+    }
+
+    #[test]
+    fn toc_ids_follow_the_configured_ascii_slug_and_duplicate_rules() {
+        assert_eq!(
+            heading_ids("# First heading\n# First heading\n# A {#custom-id}\n"),
+            ["a-custom-id", "first-heading", "first-heading_1"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
     }
 
     #[test]

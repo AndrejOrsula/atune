@@ -24,6 +24,7 @@
 
 use crate::error::Result;
 use crate::generated_doc::GeneratedDoc;
+use crate::markdown::{one_line, paragraphs};
 use clap::{Arg, Command, CommandFactory};
 use std::fmt::Write as _;
 
@@ -236,22 +237,4 @@ fn spelling(arg: &Arg) -> String {
         (Some(short), Some(_)) => format!("-{short}, {arg}"),
         _ => arg.to_string(),
     }
-}
-
-/// Splits help text into paragraphs, each collapsed onto one line.
-///
-/// clap keeps a doc comment's blank lines (they separate paragraphs) and its
-/// wrapped lines (they do not). Markdown agrees about the first and disagrees
-/// about the second, so the wrapping is undone here — a soft line break inside a
-/// list item would end the item.
-fn paragraphs(text: &str) -> Vec<String> {
-    text.split("\n\n")
-        .map(one_line)
-        .filter(|block| !block.is_empty())
-        .collect()
-}
-
-/// Collapses one paragraph's soft wrapping into a single line.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -715,6 +715,10 @@ mod oniro_facade {
             #[cfg(feature = "sqlite")]
             { pinned!(@kind $($check)*); }
         };
+        (@gate pb2 $($check:tt)*) => {
+            #[cfg(feature = "pb2")]
+            { pinned!(@kind $($check)*); }
+        };
         (@kind type [$($path:tt)+]) => { let _ = ::core::marker::PhantomData::<$($path)+>; };
         (@kind trait [$($path:tt)+]) => {
             let _: ::core::option::Option<&dyn $($path)+> = ::core::option::Option::None;
@@ -1102,6 +1106,48 @@ mod oniro_facade {
         system const atune::exec::ENV_EVALUATE;
         system const atune::exec::ENV_RECIPE;
         system const atune::exec::PRUNE_EXIT_CODE;
+
+        // Added 2026-10-19 (additive): what `oniro_tuning` already calls
+        // outside the lines above — direct schema construction, the
+        // ask/tell entry, trial attributes, opaque state, and the in-run
+        // population behind `pb2`. Appended so v1's earlier lines stay a
+        // byte-identical prefix of the fixture.
+        base fn atune::space::SpaceSchema::new as fn(
+            Vec<atune::space::ParamSpec>,
+        ) -> atune::Result<atune::space::SpaceSchema>;
+        base fn atune::space::ParamSpec::new as fn(
+            &'static str,
+            atune::space::Distribution,
+        ) -> atune::Result<atune::space::ParamSpec>;
+        base fn atune::space::Distribution::float_log;
+        base fn atune::space::Distribution::int;
+        base fn atune::study::Study::ask;
+        base fn atune::objective::TrialCtx::set_user_attr as fn(
+            &mut atune::objective::TrialCtx<'static>,
+            &'static str,
+            serde_json::Value,
+        ) -> atune::Result<()>;
+        base type atune::storage::StateBlob;
+        pb2 type atune::scheduler::Pb2;
+        pb2 fn atune::scheduler::Pb2::new;
+        pb2 type atune::pb2::InRunPopulation;
+        pb2 fn atune::pb2::InRunPopulation::builder;
+        pb2 fn atune::pb2::InRunPopulation::members;
+        pb2 fn atune::pb2::InRunPopulation::params;
+        pb2 fn atune::pb2::InRunPopulation::lineage;
+        pb2 fn atune::pb2::InRunPopulation::best;
+        pb2 fn atune::pb2::InRunPopulation::report;
+        pb2 fn atune::pb2::InRunPopulation::decide;
+        pb2 fn atune::pb2::InRunPopulation::snapshot;
+        pb2 fn atune::pb2::InRunPopulation::restore;
+        pb2 type atune::pb2::InRunPopulationBuilder;
+        pb2 fn atune::pb2::InRunPopulationBuilder::seed;
+        pb2 fn atune::pb2::InRunPopulationBuilder::explore;
+        pb2 fn atune::pb2::InRunPopulationBuilder::build;
+        pb2 type atune::pb2::Explore;
+        pb2 variant atune::pb2::Explore::Perturb;
+        pb2 variant atune::pb2::Explore::Pb2;
+        pb2 type atune::pb2::Exploit;
     }
 
     /// The fixture's first lines: the contract, its version and the format.
@@ -1429,4 +1475,81 @@ fn the_oniro_facade_v1_later_additions_are_usable() {
         .fan_sync_steps([10])
         .create(StudyConfig::new("narrow"));
     assert!(matches!(narrow, Err(atune::Error::Conflict(_))));
+}
+
+/// Oniro's in-run population path (`oniro_tuning::population`) through the
+/// facade only: build with a seed and an explore rule, report every member,
+/// decide, destructure each exploit exhaustively, and round-trip the snapshot
+/// through `serde_json::Value`, which is how Oniro's checkpoint stores it. The
+/// exhaustive `Exploit` pattern pins the struct's field set, which the
+/// fixture's one-line-per-path format cannot express.
+#[cfg(feature = "pb2")]
+#[test]
+fn the_in_run_population_round_trips_through_the_facade_as_oniro_uses_it() {
+    use atune::pb2::{Exploit, Explore, InRunPopulation};
+    use atune::space::ParamSpec;
+    use atune::storage::StateBlob;
+
+    let schema = SpaceSchema::new([
+        ParamSpec::new("lr", Distribution::float_log(1e-5, 1e-1).unwrap()).unwrap(),
+        ParamSpec::new("batch", Distribution::int(16, 256).unwrap()).unwrap(),
+    ])
+    .unwrap();
+    let build = |explore| {
+        InRunPopulation::builder(schema.clone(), 4)
+            .seed(7)
+            .explore(explore)
+            .build()
+            .unwrap()
+    };
+    for explore in [Explore::Perturb, Explore::Pb2] {
+        let mut population = build(explore);
+        assert_eq!(population.members(), 4);
+        let mut exploits = Vec::new();
+        for round in 1..=8_u32 {
+            for member in 0..population.members() {
+                let fitness = f64::from(round) * (member as f64 + 1.0);
+                population
+                    .report(member, f64::from(round), fitness, true)
+                    .unwrap();
+            }
+            exploits.extend(population.decide().unwrap());
+        }
+        assert!(
+            !exploits.is_empty(),
+            "{explore:?}: a spread of fitness over eight rounds must exploit"
+        );
+        for Exploit {
+            recipient,
+            donor,
+            params,
+        } in &exploits
+        {
+            assert_ne!(
+                recipient, donor,
+                "{explore:?}: a member never copies itself"
+            );
+            for name in ["lr", "batch"] {
+                assert!(
+                    params.get(name).is_some(),
+                    "{explore:?}: an exploit assigns every axis, {name} included"
+                );
+            }
+        }
+
+        let value = serde_json::to_value(population.snapshot().unwrap()).unwrap();
+        let blob: StateBlob = serde_json::from_value(value).unwrap();
+        let mut restored = build(explore);
+        restored.restore(&blob).unwrap();
+        assert_eq!(restored.best(), population.best(), "{explore:?}");
+        for member in 0..population.members() {
+            assert_eq!(restored.params(member), population.params(member));
+            assert_eq!(restored.lineage(member), population.lineage(member));
+        }
+        assert_eq!(
+            restored.decide().unwrap(),
+            population.decide().unwrap(),
+            "{explore:?}: a restored population decides exactly as the original"
+        );
+    }
 }

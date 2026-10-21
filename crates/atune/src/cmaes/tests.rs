@@ -1981,6 +1981,31 @@ fn a_corrupt_blob_is_rejected_field_by_field() {
     legacy().restore_state(&blob).unwrap_err();
 }
 
+/// An uninitialised blob must be blank in every field, the covariance reset
+/// counter included: the first sample's `initialise` rebuilds the distribution
+/// but keeps `resets`, so a "blank" blob with a forged count would surface it
+/// through `covariance_resets` as recoveries that never happened.
+#[test]
+fn a_blank_blob_with_a_forged_reset_count_is_refused() {
+    let blank = super::CmaesState::default();
+    let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &blank).unwrap();
+    let fresh = legacy();
+    fresh.restore_state(&blob).unwrap();
+    assert_eq!(fresh.covariance_resets(), 0);
+
+    let forged = super::CmaesState {
+        resets: 7,
+        ..super::CmaesState::default()
+    };
+    let blob = StateBlob::encode(STATE_KIND, STATE_VERSION, &forged).unwrap();
+    let err = legacy().restore_state(&blob).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("uninitialised state must be blank"),
+        "{err}"
+    );
+}
+
 // ---- the state round-trip ------------------------------------------------
 
 /// A restored sampler draws the identical next offspring, bit for bit.

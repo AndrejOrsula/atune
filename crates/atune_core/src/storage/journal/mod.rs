@@ -173,7 +173,7 @@ use crate::storage::{
     FinalizationObservation, FinalizationToken, FinalizedStateRequest, ImportBatch,
     ImportBatchResult, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey, OutboxKey,
     OutboxPhase, ReplacementOutcome, Scope, StateBlob, Storage, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary, apply_import_batch,
+    StudyLoadOutcome, StudySummary, SyncPage, apply_import_batch,
 };
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
@@ -1094,6 +1094,13 @@ impl Storage for JournalStorage {
 
     fn sync(&self, study: StudyId, cursor: Cursor) -> Result<(Vec<TrialDelta>, Cursor)> {
         self.read(|state| state.sync(study, cursor))
+    }
+
+    /// Stops reading after the page and one look-ahead entry instead of
+    /// materializing the whole post-cursor feed and truncating it, so paging a
+    /// dense study costs each page, not the remainder.
+    fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
+        self.read(|state| state.sync_limited(study, cursor, max_trials))
     }
 
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {

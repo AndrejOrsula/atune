@@ -39,18 +39,15 @@ atune_facade = { package = "atune", path = "../atune", version = "0.1.0", featur
     "pb2",
 ] }
 # abi3-py310: one wheel for GIL-enabled CPython ≥ 3.10; free-threaded
-# builds such as `cp314t` are not shipped. `extension-module` is
-# **deliberately not** enabled here — it suppresses linking `libpython`, which
-# the embedded-Python test harness (the crate's normal gate) needs. The wheel
-# build turns it on through `pyproject.toml`. `auto-initialize` is **never**
-# enabled anywhere: pyo3 emits a hard `compile_error!` when both it and
-# `extension-module` are on, and the workspace gate's `clippy --all-features`
-# turns `extension-module` on. Tests initialize the interpreter by hand with
-# `pyo3::Python::initialize` instead.
-pyo3 = { version = "0.29", features = ["abi3-py310"] }
-# Paired with pyo3 0.29; retained for stable dependency resolution.
+# builds such as `cp314t` are not shipped. Maturin sets
+# `PYO3_BUILD_EXTENSION_MODULE` for wheel builds; the environment switch does
+# not leak into Cargo feature unification, so embedded-Python tests keep linking
+# libpython. `auto-initialize` stays off; tests initialize the interpreter by
+# hand with `pyo3::Python::initialize` instead.
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+# Paired with pyo3 0.30; `Study::trials_dataframe` exports `numpy.ndarray`
 # columns. Only dataframe export loads Python NumPy (the optional dataframe extra).
-numpy = "0.29"
+numpy = "0.30"
 serde_json = { workspace = true }
 # The evidence channel for drop-time finalization failures. A Python `Trial`
 # can be released on any thread, at any time, by the interpreter — so the last
@@ -65,10 +62,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [features]
-# Off by default so the embedded tests link libpython; the wheel enables it via
-# `[tool.maturin] features`.
 default = []
-extension-module = ["pyo3/extension-module"]
 
 # This crate uses `deny` instead of `forbid` for pyo3 macros and its safety-documented ownership bridge.
 [lints.rust]

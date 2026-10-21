@@ -22,7 +22,10 @@ portfolio's demo kit v1: its script and tokens, its scheme order (dark by
 default whatever the system prefers, then a choice saved by the header's
 toggle, a `#light`/`#dark` fragment over that, and an embedding page's scheme,
 followed live, over all), the toggle hidden when embedded, the links back to
-the portfolio, and the status wording. Every browser run must
+the portfolio, and the status wording. Every model map comes from the model
+worker, and a second copy of the site with the worker's loader withheld
+(`/0.1.1/demo/`) must fall back to the in-frame model, finish the map, and
+hover the same exact reading as the worker. Every browser run must
 list the host's trials exactly as the page's table formats them.
 Bit-exactness is per platform for samplers that use transcendental functions
 (`docs/concepts/determinism.md`), so only the unscheduled Random digests
@@ -67,6 +70,11 @@ from cdp_capture import (  # noqa: E402
 )
 
 VERSION_PATH = "/0.1.0/demo/"
+# The same build with the model worker's loader withheld, so the page's
+# `WorkerService` fails to start and the showcase falls back to the in-frame
+# model path.
+NO_WORKER_PATH = "/0.1.1/demo/"
+WORKER_LOADER = "atune_showcase_model_loader.js"
 # Trial, x, y, value, best so far, outcome, trial seed.
 TABLE_COLUMNS = 7
 # The browser runs, as `function/sampler/scheduler`: every sampler alone on
@@ -780,11 +788,14 @@ def key(
         )
 
 
-def plot_point(page: DevTools, u: float, v: float) -> tuple[float, float]:
-    """Viewport coordinates of the unit-square point (u, v) of the heatmap.
+def plot_point(
+    page: DevTools, u: float, v: float, attribute: str = "plot"
+) -> tuple[float, float]:
+    """Viewport coordinates of the unit-square point (u, v) of a map.
 
     The page publishes where the last frame painted the heatmap's square in
-    `data-plot`, in canvas points, which are CSS pixels at this device scale.
+    `data-plot` (the model map's in `data-model-plot`), in canvas points, which
+    are CSS pixels at this device scale.
     """
 
     rect = page.evaluate(
@@ -794,10 +805,10 @@ def plot_point(page: DevTools, u: float, v: float) -> tuple[float, float]:
     )
     check(isinstance(rect, dict), f"no canvas rect: {rect!r}")
     frames(page)
-    square = plot(page, "plot")
+    square = plot(page, attribute)
     check(
         square is not None and square[2] >= 200 and abs(square[2] - square[3]) < 0.5,
-        f"no square heatmap plot: {square}",
+        f"no square {attribute} map: {square}",
     )
     left, top, side, _ = square
     return rect["left"] + left + side * u, rect["top"] + top + side * (1 - v)
@@ -1369,6 +1380,12 @@ def scenario_models(browser: Browser, out: Path, timeout: float) -> dict:
                 timeout,
                 f"the {model} map",
             )
+            check(
+                page.evaluate(
+                    "document.getElementById('atune-showcase').dataset.modelSource === 'worker'"
+                ),
+                f"the {model} map did not use the model worker",
+            )
             results[model] = capture(
                 page, out, f"models-himmelblau-gp-{model}-{chart}", (1280, 800)
             )
@@ -1376,6 +1393,73 @@ def scenario_models(browser: Browser, out: Path, timeout: float) -> dict:
     finally:
         page.disconnect()
     return results
+
+
+def model_run(
+    browser: Browser, path: str, source: str, out: Path, name: str, timeout: float
+) -> dict[str, object]:
+    """One finished GP-EI run's model map and an exact hover reading.
+
+    `source` is where the page must compute the model (`worker` or `inline`);
+    the reading is `data-model-hover`, the mean and standard deviation the
+    tooltip drew, in Rust's round-trip `{:?}` form.
+    """
+
+    page = browser.page(f"{path}?function=himmelblau&sampler=gp&pace=max")
+    try:
+        ready(page, timeout)
+        loader = page.evaluate(
+            f"fetch({json.dumps(WORKER_LOADER)}, {{cache: 'no-store'}}).then(r => r.status)"
+        )
+        click(page, "atune-toggle")
+        run_to_done(page, timeout)
+        wait_for(
+            page,
+            "Number(document.getElementById('atune-showcase').dataset.modelPoints) === 100",
+            timeout,
+            f"the {source} model map",
+        )
+        check(
+            dataset(page)["modelSource"] == source,
+            f"{name}: the model came from {dataset(page)['modelSource']!r}, not {source!r}",
+        )
+        x, y = plot_point(page, 0.3, 0.6, "modelPlot")
+        mouse(page, "mouseMoved", x, y, False)
+        reading = wait_for(
+            page,
+            "document.getElementById('atune-showcase').dataset.modelHover",
+            timeout,
+            f"the {source} hover reading",
+        )
+        result = capture(page, out, name, (1280, 800))
+        errors = state(page)["errors"]
+        check(errors == 0, f"{name}: {errors} console errors")
+    finally:
+        page.disconnect()
+    return {"loader": loader, "reading": reading, **result}
+
+
+def scenario_model_fallback(browser: Browser, out: Path, timeout: float) -> dict:
+    """Without its worker, the page computes the model inline,
+    finishes the map and answers hovers with the worker's exact readings."""
+
+    worker = model_run(
+        browser, VERSION_PATH, "worker", out, "model-worker-hover", timeout
+    )
+    inline = model_run(
+        browser, NO_WORKER_PATH, "inline", out, "model-inline-hover", timeout
+    )
+    check(worker["loader"] == 200, f"the worker loader answered {worker['loader']}")
+    check(
+        inline["loader"] == 404,
+        f"the withheld worker loader answered {inline['loader']}",
+    )
+    check(
+        inline["reading"] == worker["reading"],
+        f"inline reading {inline['reading']!r} differs from the worker's "
+        f"{worker['reading']!r}",
+    )
+    return {"worker": worker, "inline": inline}
 
 
 def renderer(page: DevTools) -> dict[str, object]:
@@ -1878,6 +1962,13 @@ def main() -> int:
         (root / "0.1.0" / "demo").symlink_to(
             args.site.resolve(), target_is_directory=True
         )
+        no_worker = root / NO_WORKER_PATH.strip("/")
+        no_worker.mkdir(parents=True)
+        for entry in args.site.resolve().iterdir():
+            if entry.name != WORKER_LOADER:
+                (no_worker / entry.name).symlink_to(
+                    entry, target_is_directory=entry.is_dir()
+                )
         (root / "embed.html").write_text(EMBED_PAGE)
         server, http_port = serve(root)
         cdp_port = free_port()
@@ -1916,6 +2007,9 @@ def main() -> int:
                 browser, str(runs[DEFAULT_RUN]["digest"]), args.timeout
             )
             report["models"] = scenario_models(browser, args.out, args.timeout)
+            report["model_fallback"] = scenario_model_fallback(
+                browser, args.out, args.timeout
+            )
             report["result"] = "passed"
         except Failure as error:
             report["result"] = f"failed: {error}"

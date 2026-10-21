@@ -30,13 +30,12 @@ use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{
     AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor, FailStaleRequest,
     FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
-    FinalizationToken, FinalizedStateRequest, ImportBatch, ImportBatchResult, ImportStudy,
-    ImportTrial, LeaseObservation, OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey,
-    OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest,
-    ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope, SnapshotConsistency,
-    SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
-    StudyLoadOutcome, StudySummary, SyncPage, TerminalRequest, TrialLifecycleStorage,
-    TrialOwnerToken,
+    FinalizationToken, FinalizedStateRequest, ImportBatch, ImportBatchResult, LeaseObservation,
+    OutboxAdvanceRequest, OutboxEffectCompletion, OutboxEffectKey, OutboxKey, OutboxPage,
+    OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest, ReplacementOutcome,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, SnapshotConsistency, SnapshotRequest,
+    StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome,
+    StudySummary, SyncPage, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 use atune_core::study::StudyConfig;
 use atune_core::telemetry::{Metric, OperationId, Outcome, record};
@@ -970,40 +969,6 @@ impl RemoteStorage {
         }
     }
 
-    /// Checks one staged chunk against a deliberately smaller working budget
-    /// than the transport frame cap. A single source item larger than this
-    /// budget fails before any chunk request is sent.
-    fn check_import_chunk_size(
-        session: AtomicImportToken,
-        studies: &[ImportStudy],
-        trials: &[ImportTrial],
-    ) -> Result<()> {
-        let request = Request::AtomicImport {
-            request: AtomicImportRequestEnvelope::AtomicImportV1(AtomicImportV1Request::Chunk {
-                session,
-                studies: studies.to_owned(),
-                trials: trials.to_owned(),
-            }),
-        };
-        let size = encoded_len(&RequestEnvelopeRef {
-            seq: 1,
-            request_id: REQUEST_ID_FIRST,
-            request: &request,
-        })
-        .map_err(|error| {
-            Error::Storage(format!(
-                "remote: atomic-import chunk sizing failed: {error}"
-            ))
-        })?;
-        if size > crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES {
-            return Err(Error::ResourceLimit {
-                resource: "atomic import chunk bytes".to_owned(),
-                limit: crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES,
-            });
-        }
-        Ok(())
-    }
-
     /// Abandons a staged session on deterministic client-side staging failure.
     /// A transport failure may have left the session on the server, but abort
     /// is best effort and expiry still releases its bounded staging budget.
@@ -1680,32 +1645,21 @@ impl AtomicImportStorage for RemoteStorage {
             return Err(unexpected("atomic_import.begin"));
         };
 
-        for study in &batch.studies {
-            let studies = vec![study.clone()];
-            if let Err(error) = Self::check_import_chunk_size(session, &studies, &[]) {
+        // Plan every chunk before sending one, so a single source item larger
+        // than the budget fails before any chunk request is sent.
+        let chunks = match plan_import_chunks(
+            session,
+            batch,
+            crate::remote::wire::DEFAULT_IMPORT_CHUNK_BYTES,
+        ) {
+            Ok(chunks) => chunks,
+            Err(error) => {
                 self.abort_import_session(session);
                 return Err(error);
             }
-            if let Err(error) = self.atomic_import_call(AtomicImportV1Request::Chunk {
-                session,
-                studies,
-                trials: Vec::new(),
-            }) {
-                self.abort_import_session(session);
-                return Err(error);
-            }
-        }
-        for trial in &batch.trials {
-            let trials = vec![trial.clone()];
-            if let Err(error) = Self::check_import_chunk_size(session, &[], &trials) {
-                self.abort_import_session(session);
-                return Err(error);
-            }
-            if let Err(error) = self.atomic_import_call(AtomicImportV1Request::Chunk {
-                session,
-                studies: Vec::new(),
-                trials,
-            }) {
+        };
+        for chunk in &chunks {
+            if let Err(error) = self.atomic_import_call(chunk.request(session, batch)) {
                 self.abort_import_session(session);
                 return Err(error);
             }
@@ -1716,6 +1670,160 @@ impl AtomicImportStorage for RemoteStorage {
             _ => Err(unknown_atomic_import_commit("atomic_import.commit")),
         }
     }
+}
+
+/// One planned atomic-import staging chunk: a contiguous source-order range of
+/// the batch's studies and one of its trials, plus the exact encoded size of
+/// the chunk request that carries them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportChunkPlan {
+    studies: std::ops::Range<usize>,
+    trials: std::ops::Range<usize>,
+    bytes: usize,
+}
+
+impl ImportChunkPlan {
+    fn is_empty(&self) -> bool {
+        self.studies.is_empty() && self.trials.is_empty()
+    }
+
+    /// The wire request for this chunk. The ranges come from
+    /// [`plan_import_chunks`] over the same batch, so both slices exist.
+    fn request(&self, session: AtomicImportToken, batch: &ImportBatch) -> AtomicImportV1Request {
+        AtomicImportV1Request::Chunk {
+            session,
+            studies: batch
+                .studies
+                .get(self.studies.clone())
+                .unwrap_or_default()
+                .to_vec(),
+            trials: batch
+                .trials
+                .get(self.trials.clone())
+                .unwrap_or_default()
+                .to_vec(),
+        }
+    }
+}
+
+/// Which source-order list of an [`ImportBatch`] an item belongs to.
+#[derive(Debug, Clone, Copy)]
+enum ImportLane {
+    Studies,
+    Trials,
+}
+
+/// The encoded size of one chunk request, measured as the frame encodes it
+/// with the widest sequence and request identities, so a chunk planned to fit
+/// still fits whichever identities the connection later stamps on it.
+fn import_chunk_request_len(request: AtomicImportV1Request) -> Result<usize> {
+    let request = Request::AtomicImport {
+        request: AtomicImportRequestEnvelope::AtomicImportV1(request),
+    };
+    encoded_len(&RequestEnvelopeRef {
+        seq: u64::MAX,
+        request_id: u64::MAX,
+        request: &request,
+    })
+    .map_err(|error| import_chunk_sizing_error(&error))
+}
+
+fn import_chunk_sizing_error(error: &std::io::Error) -> Error {
+    Error::Storage(format!(
+        "remote: atomic-import chunk sizing failed: {error}"
+    ))
+}
+
+/// Packs a batch's source-order studies, then its trials, into as few chunk
+/// requests as a `budget` of encoded bytes allows.
+///
+/// The working budget is deliberately smaller than the transport frame cap.
+/// Each item is encoded once: a compact JSON array grows by the item plus one
+/// comma after its first element, so a chunk's size is the empty chunk
+/// request plus its items and separators, exactly. A chunk may end with
+/// studies and continue with trials; the server appends each list in order,
+/// so the staged batch equals the source batch. A single item that cannot fit
+/// even alone is a [`Error::ResourceLimit`] before any chunk is sent.
+fn plan_import_chunks(
+    session: AtomicImportToken,
+    batch: &ImportBatch,
+    budget: usize,
+) -> Result<Vec<ImportChunkPlan>> {
+    let empty = import_chunk_request_len(AtomicImportV1Request::Chunk {
+        session,
+        studies: Vec::new(),
+        trials: Vec::new(),
+    })?;
+    let mut plans = Vec::new();
+    let mut current = ImportChunkPlan {
+        studies: 0..0,
+        trials: 0..0,
+        bytes: empty,
+    };
+    let items = batch
+        .studies
+        .iter()
+        .enumerate()
+        .map(|(index, study)| (ImportLane::Studies, index, encoded_len(study)))
+        .chain(
+            batch
+                .trials
+                .iter()
+                .enumerate()
+                .map(|(index, trial)| (ImportLane::Trials, index, encoded_len(trial))),
+        );
+    for (lane, index, item) in items {
+        let item = item.map_err(|error| import_chunk_sizing_error(&error))?;
+        if let Some(next) = pack_import_item(&mut current, lane, index, item, empty, budget)? {
+            plans.push(std::mem::replace(&mut current, next));
+        }
+    }
+    if !current.is_empty() {
+        plans.push(current);
+    }
+    Ok(plans)
+}
+
+/// Adds one item to `current` if the chunk stays within `budget`; otherwise
+/// returns the chunk the item starts. An empty `current` never needs a new
+/// chunk, so no empty chunk is ever planned.
+fn pack_import_item(
+    current: &mut ImportChunkPlan,
+    lane: ImportLane,
+    index: usize,
+    item: usize,
+    empty: usize,
+    budget: usize,
+) -> Result<Option<ImportChunkPlan>> {
+    let range = match lane {
+        ImportLane::Studies => &mut current.studies,
+        ImportLane::Trials => &mut current.trials,
+    };
+    let grown = current
+        .bytes
+        .saturating_add(usize::from(!std::ops::Range::is_empty(range)))
+        .saturating_add(item);
+    if grown <= budget {
+        range.end = index + 1;
+        current.bytes = grown;
+        return Ok(None);
+    }
+    let alone = empty.saturating_add(item);
+    if alone > budget {
+        return Err(Error::ResourceLimit {
+            resource: "atomic import chunk bytes".to_owned(),
+            limit: budget,
+        });
+    }
+    let (studies, trials) = match lane {
+        ImportLane::Studies => (index..index + 1, current.trials.end..current.trials.end),
+        ImportLane::Trials => (current.studies.end..current.studies.end, index..index + 1),
+    };
+    Ok(Some(ImportChunkPlan {
+        studies,
+        trials,
+        bytes: alone,
+    }))
 }
 
 #[cfg(test)]
@@ -2119,14 +2227,16 @@ impl TrialLifecycleStorage for RemoteStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, RemoteStorage};
+    use super::{Connection, RemoteStorage, import_chunk_request_len, plan_import_chunks};
     use crate::remote::wire::{
         ATOMIC_IMPORT_UNKNOWN_PREFIX, AtomicImportRequestEnvelope, AtomicImportResponseEnvelope,
         AtomicImportToken, AtomicImportV1Request, AtomicImportV1Response, ClientRole,
-        MAX_FRAME_BYTES, Payload, REQUEST_ID_FIRST, Request, RequestEnvelope, ResponseEnvelopeRef,
-        WireResult, read_frame, write_frame,
+        DEFAULT_IMPORT_CHUNK_BYTES, MAX_FRAME_BYTES, Payload, REQUEST_ID_FIRST, Request,
+        RequestEnvelope, ResponseEnvelopeRef, WireResult, encoded_len, read_frame, write_frame,
     };
     use atune_core::error::Error;
+    use atune_core::storage::{ImportBatch, ImportOutcome, ImportStudy, ImportTrial};
+    use atune_core::study::StudyConfig;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::BufReader;
     use std::net::{TcpListener, TcpStream};
@@ -2208,5 +2318,117 @@ mod tests {
         }
         assert!(!remote.conn.lock().unwrap().poisoned);
         peer.join().unwrap();
+    }
+
+    fn packing_batch() -> ImportBatch {
+        let study = |name: &str| ImportStudy {
+            config: StudyConfig::new(name),
+            user_attrs: BTreeMap::new(),
+        };
+        let trial = |index: u8| ImportTrial {
+            study: usize::from(index % 3),
+            params: Vec::new(),
+            intermediates: vec![(0, vec![f64::from(index)])],
+            user_attrs: BTreeMap::from([(
+                "payload".to_owned(),
+                serde_json::Value::String("x".repeat(64 * (1 + usize::from(index)))),
+            )]),
+            constraints: None,
+            outcome: ImportOutcome::Complete(vec![f64::from(index) / 8.0]),
+        };
+        ImportBatch {
+            studies: vec![study("pack-a"), study("pack-b"), study("pack-c")],
+            trials: (0..7).map(trial).collect(),
+        }
+    }
+
+    #[test]
+    fn packed_import_chunks_are_exact_ordered_and_within_budget() {
+        let session = AtomicImportToken::new(3, 41);
+        let batch = packing_batch();
+        let items = batch.studies.len() + batch.trials.len();
+
+        let whole = plan_import_chunks(session, &batch, DEFAULT_IMPORT_CHUNK_BYTES).unwrap();
+        assert_eq!(
+            whole.len(),
+            1,
+            "a small batch fits one default-budget chunk"
+        );
+
+        let budget = whole[0].bytes / 3;
+        let plans = plan_import_chunks(session, &batch, budget).unwrap();
+        assert!(
+            plans.len() > 1 && plans.len() < items,
+            "packing must need several chunks yet fewer than one per item: {}",
+            plans.len()
+        );
+        assert!(
+            plans
+                .iter()
+                .any(|plan| !plan.studies.is_empty() && !plan.trials.is_empty()),
+            "a chunk may end the studies and start the trials: {plans:?}"
+        );
+        let (mut studies, mut trials) = (Vec::new(), Vec::new());
+        for (index, plan) in plans.iter().enumerate() {
+            let request = plan.request(session, &batch);
+            assert_eq!(
+                import_chunk_request_len(request.clone()).unwrap(),
+                plan.bytes,
+                "chunk {index}'s planned size is its exact encoded size"
+            );
+            assert!(plan.bytes <= budget, "chunk {index} exceeds the budget");
+            if let Some(next) = plans.get(index + 1) {
+                // Greedy packing: the next chunk's first item did not fit here.
+                let (same_lane_open, first_next) = if next.studies.is_empty() {
+                    (
+                        !plan.trials.is_empty(),
+                        encoded_len(&batch.trials[next.trials.start]).unwrap(),
+                    )
+                } else {
+                    (
+                        !plan.studies.is_empty(),
+                        encoded_len(&batch.studies[next.studies.start]).unwrap(),
+                    )
+                };
+                assert!(
+                    plan.bytes + usize::from(same_lane_open) + first_next > budget,
+                    "chunk {index} closed while the next item still fit"
+                );
+            }
+            let AtomicImportV1Request::Chunk {
+                studies: chunk_studies,
+                trials: chunk_trials,
+                ..
+            } = request
+            else {
+                panic!("a plan always builds a chunk request");
+            };
+            assert!(!chunk_studies.is_empty() || !chunk_trials.is_empty());
+            studies.extend(chunk_studies);
+            trials.extend(chunk_trials);
+        }
+        assert_eq!(
+            ImportBatch { studies, trials },
+            batch,
+            "the chunks concatenate to the source batch in order"
+        );
+
+        assert!(matches!(
+            plan_import_chunks(session, &batch, whole[0].bytes / 50),
+            Err(Error::ResourceLimit { resource, .. }) if resource == "atomic import chunk bytes"
+        ));
+        assert_eq!(
+            plan_import_chunks(
+                session,
+                &ImportBatch {
+                    studies: Vec::new(),
+                    trials: Vec::new(),
+                },
+                budget
+            )
+            .unwrap(),
+            Vec::new(),
+            "an empty batch stages no chunk"
+        );
     }
 }

@@ -17,12 +17,14 @@ use crate::auto_sampler::{MIN_MODEL_TRIALS, SamplerChoice, auto_sampler_choice};
 use crate::importance::param_importances;
 
 use super::{
-    Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, in_band, realised_space, trial_count,
+    Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked, in_band, realised_space,
+    trial_count,
 };
 
 /// Runs the diagnosis rules and returns every applicable finding, in a fixed
-/// (rule group, then parameter name) order. `GrowthStopped` is included only
-/// when the supplied policy and replay identify a braked side.
+/// (rule group, then parameter name) order, plus the rules that could not be
+/// evaluated. `GrowthStopped` is included only when the supplied policy and
+/// replay identify a braked side.
 ///
 /// `boundary_pressure` and `scale_mismatch` run before `interior` on purpose:
 /// `interior` is suppressed for any parameter either of them already named
@@ -35,7 +37,7 @@ pub(super) fn run(
     view: &StudyView,
     sampler: Option<SamplerChoice>,
     policy: &SpacePolicy,
-) -> Vec<Finding> {
+) -> (Vec<Finding>, Vec<Unchecked>) {
     let space = realised_space(view);
     let top = top_set(view);
     // The growth rule replayed over this study: which sides moved,
@@ -55,13 +57,27 @@ pub(super) fn run(
     let narrowing = interior(&space, &top, &flagged);
 
     let mut findings = boundary;
+    let mut unchecked = Vec::new();
     findings.extend(scale);
     findings.extend(narrowing);
-    findings.extend(inert(view, &space, &top));
+    let (inert, inert_unchecked) = inert(view, &space, &top);
+    findings.extend(inert);
+    unchecked.extend(inert_unchecked);
     findings.extend(sampler_mismatch(view, &space, sampler, policy));
     findings.extend(budget_starved(view, &space, sampler));
+    if sampler.is_none() {
+        // `BudgetStarved` falls back to the generic model floor, which never
+        // exceeds `MIN_TRIALS_TO_DIAGNOSE`, so without a sampler neither rule
+        // can fire on a diagnosed study.
+        for kind in ["SamplerMismatch", "BudgetStarved"] {
+            unchecked.push(Unchecked {
+                kind,
+                reason: "needs the study's configured sampler, which was not given".to_owned(),
+            });
+        }
+    }
     findings.extend(growth_stopped(&space, policy, &replay));
-    findings
+    (findings, unchecked)
 }
 
 // --------------------------------------------------------------- projection
@@ -804,20 +820,46 @@ fn flip_scale(dist: &Distribution, to_log: bool) -> Option<Distribution> {
 /// place a single-choice categorical — `is_single_valued` but not
 /// `is_pinned` — actually matters, on top of the pinned-numeric case every
 /// value-level rule must exclude.
-fn inert(view: &StudyView, space: &SpaceSchema, top: &[&FrozenTrial]) -> Vec<Finding> {
+///
+/// The second value says why the rule was not evaluated, if it was not: too
+/// few completed trials, or an objective whose importances could not be
+/// computed (no parameter can then be inert on every objective).
+fn inert(
+    view: &StudyView,
+    space: &SpaceSchema,
+    top: &[&FrozenTrial],
+) -> (Vec<Finding>, Option<Unchecked>) {
     let completed = trial_count(view.completed().count());
     if completed < MIN_TRIALS_FOR_INERT {
-        return Vec::new();
+        let reason =
+            format!("needs at least {MIN_TRIALS_FOR_INERT} completed trials ({completed} so far)");
+        return (
+            Vec::new(),
+            Some(Unchecked {
+                kind: "Inert",
+                reason,
+            }),
+        );
     }
     let directions = view.directions();
+    let mut failed = Vec::new();
     let per_objective: Vec<BTreeMap<String, f64>> = (0..directions.len())
         .map(|objective| {
-            param_importances(view, objective)
-                .unwrap_or_default()
-                .into_iter()
-                .collect()
+            if let Ok(importances) = param_importances(view, objective) {
+                importances.into_iter().collect()
+            } else {
+                failed.push(objective.to_string());
+                BTreeMap::new()
+            }
         })
         .collect();
+    let unchecked = (!failed.is_empty()).then(|| Unchecked {
+        kind: "Inert",
+        reason: format!(
+            "parameter importance could not be computed for objective {}",
+            failed.join(", ")
+        ),
+    });
 
     let mut findings = Vec::new();
     for spec in variable_params(space) {
@@ -838,7 +880,7 @@ fn inert(view: &StudyView, space: &SpaceSchema, top: &[&FrozenTrial]) -> Vec<Fin
             findings.push(inert_finding(name, dist, worst, top));
         }
     }
-    findings
+    (findings, unchecked)
 }
 
 fn inert_finding(

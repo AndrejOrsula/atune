@@ -16,7 +16,7 @@ reinforcement learning. Start with `create_study`; the samplers live in
 `atune.samplers` and the pruning/scheduling policies in `atune.schedulers`.
 """
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
 from typing import Any, TypeAlias, TypeVar
 
@@ -305,8 +305,65 @@ class LineageNode:
         unfinished).
         """
 
+class Mabc:
+    """The clustered sliding-window UCB policy for `OnlineTuner`."""
+
+    def __init__(self, window: int = ..., exploration: float = ...) -> None: ...
+
+class OnlineTuner:
+    """Storage-free, deterministic tuning of clustered numeric choices.
+
+    `clusters` maps names to candidate float values; its insertion order is the
+    cluster order returned by `suggest`. `policy` accepts `Mabc` or `PbtLite`.
+    Use `suggest()` and then `observe(round_return)` once per round. The callback-
+    driven `drive_round` and RNG-object `round_rng` methods have no Python
+    counterpart and are intentionally not bound.
+    """
+
+    def __init__(self, clusters: Mapping[str, Sequence[float]], *, direction: str | StudyDirection = "maximize", seed: int = 0, policy: Mabc | PbtLite | None = None, flush_every: int | None = None) -> None: ...
+
+    @property
+    def clusters(self) -> int:
+        """The number of clusters this tuner manages."""
+
+    @property
+    def direction(self) -> StudyDirection:
+        """The optimization direction, as a `StudyDirection` member."""
+
+    @property
+    def is_flush_boundary(self) -> bool:
+        """`True` when the round just observed lands on a flush-interval boundary,
+        the cue to `snapshot()` the tuner. Always `False` without `flush_every`.
+        """
+
+    def observe(self, round_return: float) -> None:
+        """Credits a round's return to the values from the latest `suggest()`."""
+
+    def restore(self, snapshot: bytes) -> None:
+        """Restores a snapshot into a tuner with the same clusters and policy.
+
+        The snapshot's direction, seed, flush interval and progress replace
+        this tuner's own. Invalid, foreign or mismatched bytes raise
+        `AtuneError` and leave the tuner unchanged.
+        """
+
+    @property
+    def rounds(self) -> int:
+        """The number of rounds observed so far."""
+
+    def snapshot(self) -> bytes:
+        """Compact UTF-8 JSON bytes of the Rust `StateBlob`, including kind/version."""
+
+    def suggest(self) -> dict[str, float]:
+        """Returns an owned dictionary of the next round's values in cluster order."""
+
 class Paused(AtuneError):
     """Raised when a scheduler pauses the running trial; the trial is resumable, not finished."""
+
+class PbtLite:
+    """The deterministic scalar-perturbation policy for `OnlineTuner`."""
+
+    def __init__(self, period: int, down: float = ..., up: float = ...) -> None: ...
 
 class Pruned(AtuneError):
     """Raised when a scheduler prunes the running trial. See [Prune and schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)."""

@@ -140,6 +140,10 @@
 //!   `atune_core` for the same reason `cmaes` is: it pulls `faer`, so keeping it in
 //!   the facade is what lets `atune_core` stay tiny and `wasm32`-green in every
 //!   feature combination.
+//! - **`pb2`** — the Population-Based Bandit scheduler; implies `gp`.
+//! - **`carbs`** — the CARBS cost-aware Bayesian-optimization sampler; implies `gp`.
+//! - **`diagnose`** — the advisory `atune doctor` engine; implies `importance`.
+//! - **`optuna-rdb`** — Optuna RDB-SQLite export; implies `optuna-compat` and `sqlite`.
 //!
 //! The following name is reserved and currently a no-op until an adapter exists
 //! `async`.
@@ -586,13 +590,13 @@ pub mod checkpoint {
 pub mod study {
     pub use atune_core::study::{
         Budget, Cursor, Direction, ESTIMATE_BLOB_KIND, ESTIMATE_BLOB_VERSION, EstimateRecord,
-        EstimateSource, Evaluation, EvaluationStage, FinalReport, ForkOrigin, LINEAGE_BLOB_KIND,
-        LINEAGE_BLOB_VERSION, LedgerEntry, LedgerEvaluation, LineageEntry, RECIPE_SCHEMA,
-        RECIPE_VERSION, Recipe, RecipeEvent, RecipeSegment, ReevalEntry, ResourceLedger,
-        ResourceUnit, Restart, RetryPolicy, RetryRecord, StopHandle, Study, StudyBuilder,
-        StudyCatalog, StudyConfig, StudyCreateOutcome, StudyEvent, StudyLoadOutcome, StudyLocator,
-        StudyObserver, StudyReader, StudySnapshot, StudySummary, StudyView, TracingObserver,
-        TrialEstimates, fork_lineage,
+        EstimateSource, Evaluation, EvaluationStage, FinalReport, ForkOrigin, IncumbentPoint,
+        LINEAGE_BLOB_KIND, LINEAGE_BLOB_VERSION, LedgerEntry, LedgerEvaluation, LineageEntry,
+        RECIPE_SCHEMA, RECIPE_VERSION, Recipe, RecipeEvent, RecipeSegment, ReevalEntry,
+        ResourceLedger, ResourceUnit, Restart, RetryPolicy, RetryRecord, StopHandle, Study,
+        StudyBuilder, StudyCatalog, StudyConfig, StudyCreateOutcome, StudyEvent, StudyLoadOutcome,
+        StudyLocator, StudyObserver, StudyReader, StudySnapshot, StudySummary, StudyView,
+        TracingObserver, TrialEstimates, fork_lineage,
     };
 }
 

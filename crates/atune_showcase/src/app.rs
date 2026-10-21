@@ -9,8 +9,9 @@
 //!
 //! The canvas holds up to three panels: the function's heatmap with the
 //! trials, the model map of [`crate::belief`], and a chart. The model map is
-//! computed a few rows per frame within a time slice, so a large fit never
-//! stalls the page.
+//! fitted, sampled and read by a dedicated browser worker when available.
+//! Native sessions, tests and the browser fallback fit synchronously and
+//! sample a few rows per frame within a time slice.
 //!
 //! For `CartPole` the heatmap is itself expensive, one training run per
 //! cell, so it is sampled a few cells per frame the same way and kept for the
@@ -33,9 +34,12 @@ use crate::chart::ChartKind;
 use crate::controller::{Controller, Status};
 use crate::heatmap::{Sampling, Shaded};
 use crate::landscape::{BrushKind, BrushSize, Landscape};
+use crate::model_job::{ModelKey, ModelService};
 use crate::problem::Problem;
 
 mod canvas;
+#[cfg(test)]
+mod model_tests;
 mod paint;
 mod refresh;
 
@@ -208,7 +212,8 @@ struct FunctionMap {
 
 /// A finished model map and the model it shows.
 struct ModelPicture {
-    belief: Belief,
+    belief: Option<Belief>,
+    points: usize,
     texture: TextureHandle,
     contours: Vec<[[f64; 2]; 2]>,
     marker: Option<[f64; 2]>,
@@ -239,9 +244,15 @@ struct ModelJob {
     values: Vec<f64>,
 }
 
-/// Which run state a model map describes: generation, completed trials, and
-/// map.
-type ModelKey = (u64, usize, ModelMap);
+/// At most one hover query is in flight; its answer is exact for this key
+/// and unit position only. Pointer changes coalesce until the next frame.
+#[derive(Default)]
+struct ModelHover {
+    pending: Option<(ModelKey, [f64; 2])>,
+    answer: Option<(ModelKey, [f64; 2], (f64, f64))>,
+    /// The mean and standard deviation the tooltip last drew.
+    reading: Option<(f64, f64)>,
+}
 
 /// The model map: the picture shown (or `None` while too few trials have
 /// completed), the run state it describes, and the job that will replace it.
@@ -250,6 +261,8 @@ struct ModelState {
     shown: Option<ModelKey>,
     picture: Option<ModelPicture>,
     job: Option<(ModelKey, ModelJob)>,
+    in_flight: Option<ModelKey>,
+    hover: ModelHover,
 }
 
 /// The controller plus everything a frame needs to present it.
@@ -274,6 +287,7 @@ pub struct Session {
     landscape: Option<LandscapeJob>,
     landscape_seconds: Option<f64>,
     model: ModelState,
+    model_service: Option<Box<dyn ModelService>>,
     replay: Option<Replay>,
     painted: Painted,
 }
@@ -321,6 +335,7 @@ impl Session {
             landscape: None,
             landscape_seconds: None,
             model: ModelState::default(),
+            model_service: None,
             replay: None,
             painted: Painted::default(),
         }
@@ -359,7 +374,31 @@ impl Session {
     pub fn model_points(&self) -> Option<usize> {
         let (generation, _, map) = self.model.shown?;
         (generation == self.controller.generation() && map == self.view.map && map != ModelMap::Off)
-            .then(|| self.model.picture.as_ref().map_or(0, |p| p.belief.points()))
+            .then(|| self.model.picture.as_ref().map_or(0, |p| p.points))
+    }
+
+    /// Injects the browser's optional off-thread model executor.
+    pub fn set_model_service(&mut self, service: Box<dyn ModelService>) {
+        self.model = ModelState::default();
+        self.model_service = Some(service);
+    }
+
+    /// Where the model fit, raster samples and hover readings are computed.
+    #[must_use]
+    pub fn model_source(&self) -> &'static str {
+        if self.model_service.is_some() {
+            "worker"
+        } else {
+            "inline"
+        }
+    }
+
+    /// The model's mean and standard deviation in the hover reading the model
+    /// panel last drew: `None` while the pointer is elsewhere or the exact
+    /// answer is still pending.
+    #[must_use]
+    pub const fn model_reading(&self) -> Option<(f64, f64)> {
+        self.model.hover.reading
     }
 
     /// Records why a custom function was refused, for the page to show.
@@ -443,8 +482,9 @@ impl Session {
         }
     }
 
-    /// Paints every panel into the remaining space of `ui`, computing the
-    /// whole model map (and a learner's whole heatmap) at once. Returns
+    /// Paints every panel into the remaining space of `ui`, computing an
+    /// inline model map (and a learner's whole heatmap) at once. A model
+    /// service, when injected, still runs asynchronously. Returns
     /// whether the canvas wants another frame (an animation, or a map in
     /// progress).
     pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
@@ -453,7 +493,8 @@ impl Session {
 
     /// [`Self::show`], sampling a learner's heatmap only while `clock`
     /// (seconds) stays within [`LANDSCAPE_SLICE`] of the frame's start and
-    /// computing the model map only within [`MODEL_SLICE`] after that.
+    /// sampling inline model rows within [`MODEL_SLICE`] after that. An
+    /// injected service computes the fit and samples off-thread instead.
     pub fn show_timed(&mut self, ui: &mut egui::Ui, clock: &dyn Fn() -> f64) -> bool {
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
@@ -462,7 +503,7 @@ impl Session {
         let palette = palette(ui.visuals().dark_mode);
         self.refresh_observation();
         let mut busy = self.refresh_function_map(ui.ctx(), clock, palette);
-        if panels.model.is_some() {
+        if panels.model.is_some() || self.model_service.is_some() {
             busy |= self.refresh_model(ui.ctx(), clock);
         }
         let function_plot = map_plot(panels.function);
@@ -470,6 +511,7 @@ impl Session {
             busy |= self.show_function(ui, panels.function, plot, palette);
         }
         let model_plot = panels.model.and_then(map_plot);
+        self.model.hover.reading = None;
         if let (Some(area), Some(plot)) = (panels.model, model_plot) {
             self.show_model(ui, area, plot, palette);
         }

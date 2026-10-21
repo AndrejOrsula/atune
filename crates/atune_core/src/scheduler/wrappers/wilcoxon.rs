@@ -154,14 +154,20 @@ pub fn wilcoxon_signed_rank(differences: &[f64]) -> WilcoxonReport {
 ///
 /// With fewer than `min_pairs` differences it returns `false` (never enough
 /// evidence to prune).
-#[must_use]
+///
+/// # Errors
+///
+/// [`Error::InvalidSpace`] if `alpha` is not in the open interval `(0, 1)`
+/// (`NaN` included): at `alpha <= 0` no `p`-value could fall below it, and at
+/// `alpha >= 1` almost every one would.
 pub fn wilcoxon_worse(
     candidate: &[f64],
     incumbent: &[f64],
     direction: Direction,
     alpha: f64,
     min_pairs: usize,
-) -> bool {
+) -> Result<bool> {
+    validate_alpha(alpha)?;
     let differences: Vec<f64> = candidate
         .iter()
         .zip(incumbent)
@@ -169,10 +175,22 @@ pub fn wilcoxon_worse(
         .collect();
     let report = wilcoxon_signed_rank(&differences);
     if report.pairs < min_pairs {
-        return false;
+        return Ok(false);
     }
     let positive_is_worse = matches!(direction, Direction::Minimize);
-    report.one_sided_p(positive_is_worse) < alpha
+    Ok(report.one_sided_p(positive_is_worse) < alpha)
+}
+
+/// Checks a significance level against the open interval `(0, 1)`; `NaN` fails
+/// both comparisons and is refused with the rest.
+fn validate_alpha(alpha: f64) -> Result<()> {
+    if alpha > 0.0 && alpha < 1.0 {
+        Ok(())
+    } else {
+        Err(Error::InvalidSpace(format!(
+            "Wilcoxon alpha must be in the open interval (0, 1), got {alpha}"
+        )))
+    }
 }
 
 /// The count `n` as an `f64`; a sample count is tiny, far inside the exact range.
@@ -302,10 +320,16 @@ impl WilcoxonPruner {
     }
 
     /// Sets the significance level (smaller = more conservative, prunes less).
-    #[must_use]
-    pub fn with_alpha(mut self, alpha: f64) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSpace`] if `alpha` is not in the open interval `(0, 1)`
+    /// (`NaN` included). The level is checked here, once, so a pruner that
+    /// exists always holds a usable one.
+    pub fn with_alpha(mut self, alpha: f64) -> Result<Self> {
+        validate_alpha(alpha)?;
         self.alpha = alpha;
-        self
+        Ok(self)
     }
 
     /// Sets the minimum number of paired reports before a prune may fire.
@@ -351,12 +375,6 @@ impl Scheduler for WilcoxonPruner {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
-        if !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha) {
-            return Err(Error::InvalidSpace(format!(
-                "Wilcoxon alpha must be finite and in [0, 1], got {}",
-                self.alpha
-            )));
-        }
         let Some(&value) = values.get(self.obj) else {
             return Ok(Decision::Continue);
         };
@@ -380,13 +398,15 @@ impl Scheduler for WilcoxonPruner {
             }
         }
 
+        // `alpha` was validated by `with_alpha` (or is the default), so this
+        // cannot fail; the `?` keeps that a contract rather than an unwrap.
         if wilcoxon_worse(
             &candidate_samples,
             &incumbent_samples,
             *direction,
             self.alpha,
             self.min_pairs,
-        ) {
+        )? {
             Ok(Decision::Prune)
         } else {
             Ok(Decision::Continue)

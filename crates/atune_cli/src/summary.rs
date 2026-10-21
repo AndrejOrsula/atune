@@ -11,7 +11,7 @@
 
 use core::fmt::Write as _;
 
-use atune::pareto::{Point, constrained_dominates, is_feasible};
+use atune::pareto::is_feasible;
 use atune::space::{GrowthReason, GrowthReplay, Side, SpacePolicy};
 use atune::storage::{OutboxRecord, SnapshotConsistency};
 #[cfg(test)]
@@ -96,7 +96,14 @@ pub(crate) struct StudySummary {
     /// The per-state trial counts.
     pub(crate) counts: StateCounts,
     /// The best-value-so-far curve, as `(trial number, best value)` in trial
-    /// order — the optimization history. Empty for a multi-objective study.
+    /// order — the optimization history. It is
+    /// [`StudyView::incumbent_curve`](atune::study::StudyView::incumbent_curve),
+    /// the one curve `atune report`, `atune top` and the GUI draw: it
+    /// walks the visible trials
+    /// [`StudyView::best`](atune::study::StudyView::best) ranks, so while every
+    /// value is finite its last incumbent is the trial `best` names. `best` can
+    /// also name an infinite value (an imported `-inf`, say) that the curve
+    /// cannot plot and omits. The curve is empty for a multi-objective study.
     pub(crate) history: Vec<(u64, f64)>,
     /// The parameter names, in declaration order when a space is declared, else
     /// the sorted union of every trial's parameter names.
@@ -171,7 +178,11 @@ impl StudySummary {
         trials.sort_by_key(|trial| trial.number.get());
 
         let counts = StateCounts::tally(trials.iter());
-        let history = best_so_far_curve(&trials, config.directions());
+        let history = view
+            .incumbent_curve()
+            .into_iter()
+            .map(|point| (point.number.get(), point.best))
+            .collect();
         let param_order = param_order(config, &trials);
 
         Self {
@@ -294,24 +305,6 @@ pub(crate) fn constrained_fixture() -> StudySummary {
     StudySummary::from_view(&config, &view)
 }
 
-/// The best-value-so-far curve: for each visible trial in number order that has
-/// a finite objective value, the incumbent best up to and including it.
-///
-/// Only meaningful for a single-objective study; a multi-objective one yields an
-/// empty curve (there is no total order to take a running best in).
-///
-/// **Visible** is
-/// [`StudyView::visible`](atune::study::StudyView::visible)'s sense of the word
-/// — `Complete` and `Pruned`, never `Failed` — and the filter that enforces it
-/// is [`FrozenTrial::objective_value`], which answers `None` for every other
-/// state however the trial's `values` field was left. This loop therefore needs
-/// no state test of its own, and must not grow one: the population that counts
-/// is `atune_core`'s to define, and it is the same one
-/// [`StudyView::best`](atune::study::StudyView::best) ranks over, so the curve's
-/// last incumbent is the trial [`StudySummary::best`] names. The same
-/// feasibility-first relation is applied at every prefix: an attractive
-/// infeasible or undeclared trial cannot pull the curve below a feasible
-/// incumbent once constraints are present.
 /// Replays the growth rule and renders one line per decision — `atune top`'s
 /// movement record. The replay is the same
 /// [`GrowthReplay`] the ask path runs, so the viewer can never disagree with
@@ -467,48 +460,6 @@ pub(crate) fn emit_observer_status(consistency: SnapshotConsistency, pending: &[
     }
 }
 
-fn best_so_far_curve(trials: &[FrozenTrial], directions: &[Direction]) -> Vec<(u64, f64)> {
-    let [direction] = directions else {
-        return Vec::new();
-    };
-    let mut curve = Vec::new();
-    let mut best: Option<&FrozenTrial> = None;
-    for trial in trials {
-        let Some(values) = trial.objective_value() else {
-            continue;
-        };
-        // Skip any non-finite objective (a diverged trial can be `Complete`
-        // with `±inf`, not only `NaN`): it cannot be plotted and would poison
-        // the chart's min/max. Matches `top`'s finiteness guard.
-        if values.len() != 1 || !values[0].is_finite() {
-            continue;
-        }
-        let candidate = Point::new(values, trial.constraints.as_slice());
-        let better = best.is_none_or(|incumbent| {
-            let Some(incumbent_values) = incumbent.objective_value() else {
-                return false;
-            };
-            constrained_dominates(
-                candidate,
-                Point::new(incumbent_values, incumbent.constraints.as_slice()),
-                std::slice::from_ref(direction),
-            )
-        });
-        // `constrained_dominates` is strict. A tie keeps the lower-numbered
-        // incumbent, which is the same deterministic ordering as `StudyView`.
-        if better {
-            best = Some(trial);
-        }
-        if let Some(incumbent) = best
-            && let Some(value) = incumbent.single_objective_value()
-            && value.is_finite()
-        {
-            curve.push((trial.number.get(), value));
-        }
-    }
-    curve
-}
-
 /// The parameter names to show, in a stable order: the declared space's
 /// declaration order when there is one, else the sorted union of every trial's
 /// parameter names (so a define-by-run study still lists them deterministically).
@@ -601,6 +552,88 @@ mod tests {
             Some(best),
             "the incumbent the curve ends at is the best trial the report names"
         );
+    }
+
+    /// `report` and `top` draw the core's one curve: a trial whose value
+    /// count differs from the study's adds no point, and a multi-objective
+    /// study has no curve even for a one-value trial.
+    #[test]
+    fn the_history_curve_skips_values_of_the_wrong_arity() {
+        let mut wide = trial(1, TrialState::Complete, 0.0);
+        wide.values = Some(vec![-10.0, 0.0]);
+        let summary = summarize([
+            trial(0, TrialState::Complete, 5.0),
+            wide,
+            trial(2, TrialState::Complete, 4.0),
+        ]);
+        assert_eq!(summary.history, vec![(0, 5.0), (2, 4.0)]);
+
+        let config = StudyConfig::new("pair")
+            .with_directions([Direction::Minimize, Direction::Minimize])
+            .unwrap();
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Minimize], None);
+        view.upsert(trial(0, TrialState::Complete, 1.0));
+        assert!(
+            StudySummary::from_view(&config, &view).history.is_empty(),
+            "a multi-objective study has no history curve"
+        );
+    }
+
+    /// `best` refuses only `NaN`, so an imported `-inf` can be the best trial;
+    /// the curve cannot plot it, so the report names a best its chart omits.
+    #[test]
+    fn an_infinite_best_is_named_but_not_plotted() {
+        let summary = summarize([
+            trial(0, TrialState::Complete, 1.0),
+            trial(1, TrialState::Complete, f64::NEG_INFINITY),
+            trial(2, TrialState::Complete, 0.5),
+        ]);
+        assert_eq!(
+            summary.best.as_ref().map(|trial| trial.number.get()),
+            Some(1)
+        );
+        assert_eq!(summary.history, vec![(0, 1.0), (2, 0.5)]);
+    }
+
+    /// The same case from an import: Python's `json` writes `-inf` as the bare
+    /// token `-Infinity`, the importer admits it, and the observer path that
+    /// `atune report` and `atune top` read ranks it best and leaves it off the
+    /// curve.
+    #[test]
+    fn an_imported_infinite_best_is_named_but_not_plotted() {
+        use atune::optuna_compat;
+        use atune::storage::{MemStorage, Storage};
+        use std::sync::Arc;
+
+        const TRIAL: &str = r#"{"op_code":4,"worker_id":"w","study_id":0,"datetime_start":"2026-10-21T00:00:00.000000","state":1,"value":VALUE,"values":null,"datetime_complete":"2026-10-21T00:00:00.000000","distributions":{},"params":{},"user_attrs":{},"system_attrs":{},"intermediate_values":{}}"#;
+        let mut journal = String::from(
+            r#"{"op_code":0,"worker_id":"w","study_name":"imported_inf","directions":[1]}"#,
+        );
+        for value in ["1.0", "-Infinity", "0.5"] {
+            journal.push('\n');
+            journal.push_str(&TRIAL.replace("VALUE", value));
+        }
+        journal.push('\n');
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let report = optuna_compat::import_journal(journal.as_bytes(), storage.as_ref()).unwrap();
+        assert_eq!(report.trials, 3);
+
+        let reader = StudyReader::new(storage, STUDY).unwrap();
+        let snapshot = reader.snapshot();
+        let best = snapshot.view().best().expect("a best trial");
+        assert_eq!(best.number.get(), 1);
+        assert!(
+            best.single_objective_value()
+                .is_some_and(|value| value.is_infinite() && value.is_sign_negative()),
+            "the imported best is -inf: {:?}",
+            best.values
+        );
+        let summary = StudySummary::from_reader(&reader).unwrap();
+        assert_eq!(
+            summary.best.as_ref().map(|trial| trial.number.get()),
+            Some(1)
+        );
+        assert_eq!(summary.history, vec![(0, 1.0), (2, 0.5)]);
     }
 
     #[test]

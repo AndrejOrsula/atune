@@ -22,10 +22,10 @@ use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::pareto::crowding_distance;
 use crate::sampler::Sampler;
-use crate::sampler::genetic::{evaluated_the_bred_config, gene_kinds};
+use crate::sampler::genetic::{FitnessCache, evaluated_the_bred_config, gene_kinds};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
-use crate::study::Direction::{Maximize, Minimize};
+use crate::study::Direction::{self, Maximize, Minimize};
 use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use rand::{RngExt, SeedableRng};
@@ -44,7 +44,7 @@ fn unit_square() -> SpaceSchema {
     .unwrap()
 }
 
-fn view(space: &SpaceSchema, directions: Vec<crate::study::Direction>) -> StudyView {
+fn view(space: &SpaceSchema, directions: Vec<Direction>) -> StudyView {
     StudyView::new(STUDY, directions, Some(space.clone()))
 }
 
@@ -623,7 +623,13 @@ fn breeding_one_child_is_the_hand_worked_composition() {
 
     // ---- the production path ------------------------------------------------
     let mut rng = ChaCha8Rng::seed_from_u64(20_260_722);
-    let child = state.breed(&params, &space, &directions, &mut rng);
+    let child = state.breed(
+        &params,
+        &space,
+        &directions,
+        &FitnessCache::default(),
+        &mut rng,
+    );
 
     assert_eq!(child.len(), 2);
     for (gene, (got, want)) in child.iter().zip(&expected).enumerate() {
@@ -1365,9 +1371,39 @@ fn a_restored_sampler_continues_identically() {
     assert_eq!(resumed.elite_values(), reference.elite_values());
 }
 
-/// `restore_state` refuses a blob it cannot honestly adopt, with a typed error.
+/// A finite state encodes byte-identically to plain `serde_json` (the
+/// non-finite refusal in `StateBlob::encode` changes no finite blob). The text is
+/// pinned from the encoder as it was before that refusal existed.
 #[test]
-fn restore_validates_the_blob_shape() {
+fn a_finite_state_encodes_byte_identically() {
+    let space = unit_square();
+    let view = view(&space, vec![Minimize, Minimize]);
+    let sampler = Nsga2::with_population_size(4).unwrap();
+    for number in 0..2_u64 {
+        let assignment = sampler
+            .sample_relative(&view, &meta(number), &space)
+            .unwrap();
+        let x = assignment.get("x").and_then(ParamValue::as_f64).unwrap();
+        sampler
+            .after_trial(&view, &completed(number, &assignment, vec![x, 1.0 - x]))
+            .unwrap();
+    }
+    // One more in flight, so the pending map is part of the payload.
+    let _ = sampler.sample_relative(&view, &meta(2), &space).unwrap();
+    let blob = sampler.state().unwrap().unwrap();
+    assert_eq!(
+        blob.data,
+        serde_json::to_value(&*sampler.state.lock().unwrap()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&blob.data).unwrap(),
+        r#"{"dim":2,"elite":[],"generation":0,"n_objectives":2,"offspring":[{"genes":[0.799712466853452,0.7301790630903278],"values":[0.799712466853452,0.200287533146548]},{"genes":[0.8349476510315728,0.1190519359936073],"values":[0.8349476510315728,0.16505234896842724]}],"pending":{"2":[0.7111007719291881,0.9352655510029497]},"population_size":4}"#
+    );
+}
+
+/// The state of a population-4 sampler after four completed trials, with an
+/// elite to corrupt.
+fn four_trial_state() -> StateBlob {
     let space = unit_square();
     let view = view(&space, vec![Minimize, Minimize]);
     let sampler = Nsga2::with_population_size(4).unwrap();
@@ -1379,7 +1415,13 @@ fn restore_validates_the_blob_shape() {
             .after_trial(&view, &completed(number, &assignment, vec![0.5, 0.5]))
             .unwrap();
     }
-    let good = sampler.state().unwrap().unwrap();
+    sampler.state().unwrap().unwrap()
+}
+
+/// `restore_state` refuses a blob it cannot honestly adopt, with a typed error.
+#[test]
+fn restore_validates_the_blob_shape() {
+    let good = four_trial_state();
 
     // A blob from another producer, or another version.
     let foreign = StateBlob::new("dehb", 2, good.data.clone());
@@ -1407,8 +1449,8 @@ fn restore_validates_the_blob_shape() {
         "got {err:?}"
     );
 
-    // Hand-corrupted shapes: a short genome, an out-of-range gene, a non-finite
-    // objective, too many elite, an over-long objective vector.
+    // Hand-corrupted shapes: a short genome, an out-of-range gene, too many
+    // elite, an over-long objective vector.
     let corrupt = |mutate: &dyn Fn(&mut Nsga2State)| {
         let mut state: Nsga2State = good.decode().unwrap();
         mutate(&mut state);
@@ -1427,23 +1469,11 @@ fn restore_validates_the_blob_shape() {
         corrupt(&|state| state.elite[0].genes[0] = 1.5),
         Error::Sampler(_)
     ));
-    // A non-finite gene cannot even survive the JSON round trip: `serde_json`
-    // writes it as `null` and the decode refuses the element. The trap is
-    // therefore caught one layer earlier — as an `Error::Storage` from the blob
-    // rather than an `Error::Sampler` from `validate` — but it *is* caught, and
-    // the sampler never admits one in the first place.
-    let non_finite = corrupt(&|state| state.elite[0].genes[0] = f64::NAN);
-    assert!(
-        matches!(non_finite, Error::Storage(_)),
-        "a null-round-tripped gene must be refused, got {non_finite:?}"
-    );
+    // A non-finite gene or objective is refused one layer earlier, by the blob:
+    // see `a_non_finite_state_is_refused_by_encode_and_by_restore`.
     assert!(matches!(
         corrupt(&|state| state.elite[0].values.push(0.0)),
         Error::Sampler(_)
-    ));
-    assert!(matches!(
-        corrupt(&|state| state.elite[0].values[0] = f64::INFINITY),
-        Error::Storage(_)
     ));
     assert!(matches!(
         corrupt(&|state| {
@@ -1469,6 +1499,40 @@ fn restore_validates_the_blob_shape() {
         .unwrap()
         .restore_state(&good)
         .unwrap();
+}
+
+/// A non-finite gene or objective never reaches a blob: `StateBlob::encode`
+/// refuses it by pointer rather than writing the `null` `serde_json`
+/// would. A blob that holds such a `null` anyway, hand-edited or from an older
+/// encoder, is still refused by the decode — one layer before `validate`, as an
+/// `Error::Storage` rather than an `Error::Sampler`.
+#[test]
+fn a_non_finite_state_is_refused_by_encode_and_by_restore() {
+    let good = four_trial_state();
+    for (pointer, in_genes) in [("/elite/0/genes/0", true), ("/elite/0/values/0", false)] {
+        let mut state: Nsga2State = good.decode().unwrap();
+        if in_genes {
+            state.elite[0].genes[0] = f64::NAN;
+        } else {
+            state.elite[0].values[0] = f64::INFINITY;
+        }
+        let refused = StateBlob::encode("nsga2", 1, &state).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Storage(message)
+                if message.contains(&format!("non-finite float at {pointer};"))),
+            "a non-finite float must be refused at {pointer}, got {refused:?}"
+        );
+        let mut nulled = good.clone();
+        *nulled.data.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
+        let non_finite = Nsga2::with_population_size(4)
+            .unwrap()
+            .restore_state(&nulled)
+            .unwrap_err();
+        assert!(
+            matches!(non_finite, Error::Storage(_)),
+            "a null at {pointer} must be refused, got {non_finite:?}"
+        );
+    }
 }
 
 /// The pending-job map is bounded, so a caller that asks without telling cannot
@@ -1515,4 +1579,155 @@ fn reseed_is_a_documented_no_op() {
     sampler.reseed(999);
     let after = sampler.sample_relative(&view, &meta(0), &space).unwrap();
     assert_eq!(before, after);
+}
+
+/// The breeding ranking is computed once per elite and reused by every child
+/// bred from it: an unchanged elite (or an equal copy, as a restore produces)
+/// hits, while a change to the directions, an objective, a constraint, the
+/// member order, the membership or a closed generation recomputes. Every child
+/// and the RNG position after it equal what an empty cache breeds, bit for bit.
+#[test]
+fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_changed_one() {
+    let member = |g0: f64, g1: f64, f0: f64, f1: f64| Individual {
+        genes: vec![g0, g1],
+        values: vec![f0, f1],
+        constraints: Vec::new(),
+    };
+    let mut state = Nsga2State {
+        population_size: 4,
+        dim: 2,
+        n_objectives: 2,
+        generation: 1,
+        elite: vec![
+            member(0.10, 0.90, 0.0, 10.0),
+            member(0.30, 0.70, 5.0, 5.0),
+            member(0.50, 0.50, 10.0, 0.0),
+            member(0.70, 0.30, 8.0, 8.0),
+        ],
+        offspring: Vec::new(),
+        pending: std::collections::BTreeMap::new(),
+    };
+    let space = unit_square();
+    let params = super::Params::defaults();
+    let cache = FitnessCache::default();
+    let mut seed = 0_u64;
+    let mut breed_both = |state: &Nsga2State, directions: &[Direction]| {
+        for _ in 0..3 {
+            seed += 1;
+            let mut cached_rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut fresh_rng = ChaCha8Rng::seed_from_u64(seed);
+            let cached = state.breed(&params, &space, directions, &cache, &mut cached_rng);
+            let fresh = state.breed(
+                &params,
+                &space,
+                directions,
+                &FitnessCache::default(),
+                &mut fresh_rng,
+            );
+            let bits = |child: &[f64]| child.iter().map(|gene| gene.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&cached), bits(&fresh), "seed {seed}");
+            assert_eq!(cached_rng.random::<u64>(), fresh_rng.random::<u64>());
+        }
+        cache.computed()
+    };
+    let minimize = [Minimize, Minimize];
+
+    assert_eq!(breed_both(&state, &minimize), 1);
+    assert_eq!(breed_both(&state.clone(), &minimize), 1);
+    assert_eq!(breed_both(&state, &[Minimize, Maximize]), 2);
+    assert_eq!(breed_both(&state, &minimize), 3);
+    state.elite[1].values[0] = 4.0;
+    assert_eq!(breed_both(&state, &minimize), 4);
+    state.elite[1].constraints = vec![1.0];
+    assert_eq!(breed_both(&state, &minimize), 5);
+    state.elite.swap(0, 3);
+    assert_eq!(breed_both(&state, &minimize), 6);
+    state.elite.pop();
+    assert_eq!(breed_both(&state, &minimize), 7);
+    state.offspring = vec![
+        member(0.20, 0.20, 1.0, 1.0),
+        member(0.40, 0.60, 2.0, 9.0),
+        member(0.60, 0.40, 9.0, 2.0),
+    ];
+    state.survive(&minimize);
+    assert_eq!(state.generation, 2);
+    assert_eq!(breed_both(&state, &minimize), 8);
+    assert_eq!(breed_both(&state, &minimize), 8);
+}
+
+/// **An abandoned reservation releases its job.** The study loop fails a
+/// reservation whose claim broke after sampling without calling
+/// `after_trial`, so the sampler learns of it only from the view: the next ask
+/// drops the job of a trial the view reports failed, and only that one; a
+/// trial still running keeps its job.
+#[test]
+fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
+    let space = unit_square();
+    let empty = view(&space, vec![Minimize, Minimize]);
+    let with_trial_0 = |state: TrialState| {
+        let mut view = view(&space, vec![Minimize, Minimize]);
+        let mut trial = FrozenTrial::new(TrialId::new(100), TrialNumber::new(0), STUDY, 0);
+        trial.state = state;
+        view.upsert(trial);
+        view
+    };
+
+    let running = Nsga2::with_population_size(2).unwrap();
+    running.sample_relative(&empty, &meta(0), &space).unwrap();
+    running
+        .sample_relative(&with_trial_0(TrialState::Running), &meta(1), &space)
+        .unwrap();
+    assert_eq!(
+        pending_jobs(&running),
+        [0, 1],
+        "a running trial keeps its job"
+    );
+
+    let abandoned = Nsga2::with_population_size(2).unwrap();
+    abandoned.sample_relative(&empty, &meta(0), &space).unwrap();
+    abandoned
+        .sample_relative(&with_trial_0(TrialState::Failed), &meta(1), &space)
+        .unwrap();
+    assert_eq!(
+        pending_jobs(&abandoned),
+        [1],
+        "the abandoned trial's job is released"
+    );
+}
+
+/// Abandoned reservations cannot fill the bounded pending-job map: once the
+/// view reports them failed, their jobs no longer count against
+/// `MAX_PENDING_JOBS`, so the next ask is served instead of refused with
+/// backpressure for the rest of the study.
+#[test]
+fn abandoned_reservations_cannot_exhaust_the_pending_job_map() {
+    let space = unit_square();
+    let sampler = Nsga2::with_population_size(2).unwrap();
+    let cap = u64::try_from(super::MAX_PENDING_JOBS).unwrap();
+    let mut failed = view(&space, vec![Minimize, Minimize]);
+    {
+        let mut state = sampler.state.lock().unwrap();
+        state.dim = space.len();
+        for number in 0..cap {
+            state.record_job(number, vec![0.5; space.len()]).unwrap();
+            let mut trial = FrozenTrial::new(
+                TrialId::new(100 + number),
+                TrialNumber::new(number),
+                STUDY,
+                0,
+            );
+            trial.state = TrialState::Failed;
+            failed.upsert(trial);
+        }
+    }
+    sampler
+        .sample_relative(&failed, &meta(cap), &space)
+        .expect("failed trials' jobs no longer hold the cap");
+    assert_eq!(pending_jobs(&sampler), [cap]);
+}
+
+/// The trial numbers of the jobs `sampler`'s persisted state holds in flight.
+fn pending_jobs(sampler: &Nsga2) -> Vec<u64> {
+    let state: Nsga2State = sampler.state().unwrap().unwrap().decode().unwrap();
+    state.pending.keys().copied().collect()
 }

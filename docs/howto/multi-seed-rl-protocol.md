@@ -68,6 +68,15 @@ reports, such as a `Subprocess` objective, runs each replicate to completion in
 its first segment, exactly as without sync steps. The sync steps belong to the handle and are not
 stored, so a resumed study must pass them again, to `load_study` in Python.
 
+The fidelity budget charges a fan for every replicate's own steps. For a forked
+fan, with or without sync steps, that is each replicate's highest step minus
+the checkpoint step it started from, so the inherited prefix is excluded once
+per replicate, matching the resource ledger's per-trial charge. A paused fan
+that resumes is charged for its runs before the pause too, but until it resumes
+it is charged only its highest aggregate step, as if it had one replicate. When
+a fork's parent replicates checkpointed at different steps, a resumed child
+counts each replicate from the fork step, not from where that replicate began.
+
 ## Re-evaluate on validation seeds
 
 Tuning-set performance is optimistic by construction — you selected on it.

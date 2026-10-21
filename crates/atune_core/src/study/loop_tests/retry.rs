@@ -235,3 +235,97 @@ fn a_panicking_objective_fails_only_its_trial() {
     let error = failed.error.clone().unwrap_or_default();
     assert!(error.contains("objective exploded"), "{error}");
 }
+
+/// Pauses trial 1 on its report and resumes it when trial 2 ends.
+#[derive(Debug, Default)]
+struct PauseRetryChild {
+    child: Mutex<Option<TrialId>>,
+}
+
+impl Scheduler for PauseRetryChild {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        if trial.number.get() != 1 {
+            return Ok(Decision::Continue);
+        }
+        *self.child.lock().unwrap() = Some(trial.id);
+        Ok(Decision::Pause)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        if trial.number.get() != 2 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .child
+            .lock()
+            .unwrap()
+            .map(Command::ResumeTrial)
+            .into_iter()
+            .collect())
+    }
+}
+
+/// A retry child that pauses and is resumed keeps its retry attempt, so its
+/// second failure respects the policy bound instead of restarting the count.
+#[test]
+fn a_resumed_retry_child_keeps_its_attempt() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(4))
+        .retry_policy(RetryPolicy::times(1))
+        .scheduler(Arc::new(PauseRetryChild::default()))
+        .create(StudyConfig::new("resumed-retry-child").with_seed(53))
+        .unwrap();
+
+    let child_runs = AtomicUsize::new(0);
+    let resumed_attempt = Mutex::new(None);
+    study
+        .optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
+            match ctx.meta().number.get() {
+                0 => Err(Error::objective(std::io::Error::other("first failure"))),
+                1 if child_runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    // The retry child: its report pauses it.
+                    ctx.report(0, &[0.5])?;
+                    Ok(0.5.into())
+                }
+                1 => {
+                    *resumed_attempt.lock().unwrap() = Some(ctx.attempt());
+                    Err(Error::objective(std::io::Error::other("second failure")))
+                }
+                _ => Ok(1.0.into()),
+            }
+        })
+        .unwrap();
+
+    assert_eq!(child_runs.load(Ordering::SeqCst), 2, "paused, then resumed");
+    assert_eq!(
+        *resumed_attempt.lock().unwrap(),
+        Some(1),
+        "the resumed child carries its persisted retry attempt"
+    );
+    let view = study.view().unwrap();
+    let ids: Vec<TrialId> = view.all().map(|trial| trial.id).collect();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(study.retry_record(ids[1]).unwrap().unwrap().attempt, 1);
+    assert_eq!(
+        study.retry_record(ids[3]).unwrap(),
+        None,
+        "the spent retry budget creates no further retry"
+    );
+    let states: Vec<TrialState> = view.all().map(|trial| trial.state).collect();
+    assert_eq!(
+        states,
+        vec![
+            TrialState::Failed,
+            TrialState::Failed,
+            TrialState::Complete,
+            TrialState::Complete
+        ]
+    );
+}

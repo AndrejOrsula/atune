@@ -3019,3 +3019,375 @@ fn active_poison_preserves_primary_error_and_pending_outboxes() {
         "poison leaves durable callback work pending for a fresh seam runtime"
     );
 }
+
+/// A seam call held from outside `optimize` makes both workers'
+/// terminals state-free, the first worker report forks, and the workers'
+/// final asks release the holder only once both are past their trials.
+///
+/// Nothing inside the run can drain the deferred outbox, so only the
+/// recovery that follows the workers' join materializes the fork child.
+#[cfg(feature = "system")]
+struct DeferredForkScheduler {
+    /// Objective runs so far, shared with the objective.
+    runs: Arc<AtomicUsize>,
+    /// The parent of the single fork, once requested.
+    parent: Mutex<Option<TrialId>>,
+    holder_entered: std::sync::mpsc::SyncSender<()>,
+    holder_release: std::sync::mpsc::SyncSender<()>,
+    holder_release_result: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// Signalled by the holder thread once its report, and so its seam
+    /// call, has returned.
+    holder_left: Mutex<std::sync::mpsc::Receiver<()>>,
+    holder_timed_out: AtomicBool,
+    final_asks: AtomicUsize,
+    final_ask_gate: BoundedGate,
+}
+
+#[cfg(feature = "system")]
+impl DeferredForkScheduler {
+    fn new(
+        runs: Arc<AtomicUsize>,
+        holder_left: std::sync::mpsc::Receiver<()>,
+    ) -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (holder_entered, holder_entered_result) = std::sync::mpsc::sync_channel(1);
+        let (holder_release, holder_release_result) = std::sync::mpsc::sync_channel(1);
+        (
+            Self {
+                runs,
+                parent: Mutex::new(None),
+                holder_entered,
+                holder_release,
+                holder_release_result: Mutex::new(holder_release_result),
+                holder_left: Mutex::new(holder_left),
+                holder_timed_out: AtomicBool::new(false),
+                final_asks: AtomicUsize::new(0),
+                final_ask_gate: BoundedGate::new(2),
+            },
+            holder_entered_result,
+        )
+    }
+}
+
+#[cfg(feature = "system")]
+impl Scheduler for DeferredForkScheduler {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        if step == 0 {
+            // The holder: an ordinary seam call that stays in flight while
+            // both workers tell.
+            let _ = self.holder_entered.send(());
+            let released = self
+                .holder_release_result
+                .lock()
+                .expect("holder release lock")
+                .recv_timeout(CALLBACK_HOLD_TIMEOUT);
+            if released.is_err() {
+                self.holder_timed_out.store(true, Ordering::SeqCst);
+            }
+            return Ok(Decision::Continue);
+        }
+        let mut parent = self.parent.lock().expect("fork parent lock");
+        if parent.is_some() {
+            return Ok(Decision::Continue);
+        }
+        *parent = Some(trial.id);
+        Ok(Decision::Fork {
+            parent: trial.id,
+            mutation: Assignment::new(),
+        })
+    }
+
+    fn resume_candidates(&self, _study: &StudyView) -> Result<Vec<Command>> {
+        // Once both fresh objectives have started, the next two calls are
+        // the workers' asks after their terminals. Later asks find the gate
+        // spent and pass straight through.
+        if self.runs.load(Ordering::SeqCst) < 2 {
+            return Ok(Vec::new());
+        }
+        let arrival = self.final_asks.fetch_add(1, Ordering::SeqCst);
+        if arrival < 2 {
+            self.final_ask_gate.arrive();
+        }
+        if arrival == 1 {
+            // Both workers are past their post-trial points. Release the
+            // holder and wait until its seam call has left, so the recovery
+            // after the join never meets it.
+            let _ = self.holder_release.send(());
+            let left = self
+                .holder_left
+                .lock()
+                .expect("holder left lock")
+                .recv_timeout(CALLBACK_HOLD_TIMEOUT);
+            if left.is_err() {
+                self.holder_timed_out.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        Ok(None)
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn deferred_fork_is_asked_before_parallel_optimize_returns() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (holder_left, holder_left_result) = std::sync::mpsc::sync_channel(1);
+    let (scheduler, holder_entered) =
+        DeferredForkScheduler::new(Arc::clone(&runs), holder_left_result);
+    let scheduler = Arc::new(scheduler);
+    let storage = Arc::new(MemStorage::new());
+    // Two units of fidelity: once both fresh trials report step 1, every
+    // later ask refuses fresh work, while an outbox-created child stays
+    // claimable because its record budget is already spent.
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+            .budget(Budget::unbounded().with_fidelity_units(2))
+            .parallelism(2)
+            .worker(WorkerId::new(609))
+            .create(StudyConfig::new("deferred-fork-optimize"))
+            .expect("create deferred-fork study"),
+    ));
+
+    let mut held = owner
+        .ask()
+        .expect("ask the holder trial")
+        .expect("holder trial available");
+    let held_id = held.meta().id;
+    let holder = thread::spawn(move || {
+        // Step 0 charges no fidelity.
+        let report = held.report(0, &[0.0]);
+        let _ = holder_left.send(());
+        (held, report)
+    });
+    holder_entered
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("the holder enters its scheduler seam call");
+
+    let reported = BoundedGate::new(2);
+    let optimized = owner.optimize(|ctx| {
+        if runs.fetch_add(1, Ordering::SeqCst) < 2 {
+            ctx.report(1, &[1.0])?;
+            // Both fresh reports are durable before either terminal, so
+            // each worker's next ask already sees the fidelity budget spent.
+            reported.arrive();
+        }
+        Ok(Outcome::from(1.0))
+    });
+    let (held, held_report) = holder.join().expect("holder thread");
+    held_report.expect("the held report returns once released");
+    assert!(!reported.timed_out(), "both fresh trials reported together");
+    assert!(
+        !scheduler.final_ask_gate.timed_out(),
+        "both workers reached their final asks while the holder was in flight"
+    );
+    assert!(
+        !scheduler.holder_timed_out.load(Ordering::SeqCst),
+        "the holder was released by the workers' final asks"
+    );
+    optimized.expect("optimize succeeds");
+
+    let parent = scheduler
+        .parent
+        .lock()
+        .expect("fork parent lock")
+        .expect("one worker trial forked");
+    let view = owner.view().expect("read final state");
+    let child = view
+        .all()
+        .find(|trial| trial.parent == Some(parent))
+        .expect("recovery materialized the fork child");
+    let evaluated = runs.load(Ordering::SeqCst);
+    assert!(
+        child.state.is_finished(),
+        "fork child {} is {:?} after optimize returned: it was queued but never asked \
+         ({evaluated} objective runs)",
+        child.id,
+        child.state
+    );
+    assert_eq!(
+        evaluated, 3,
+        "two fresh trials and the fork child are evaluated"
+    );
+    assert!(
+        view.all()
+            .filter(|trial| trial.id != held_id)
+            .all(|trial| trial.state.is_finished()),
+        "optimize leaves no worker or child trial unfinished"
+    );
+    owner
+        .tell(held, Outcome::from(0.0))
+        .expect("close the holder trial");
+}
+
+/// [`DeferredForkScheduler`]'s seam choreography with a resume in place of
+/// the fork: the first worker trial to report step 1 pauses, and the other
+/// worker trial's end, finalized only by the recovery after the workers
+/// join, resumes it.
+#[cfg(feature = "system")]
+struct DeferredResumeScheduler {
+    inner: DeferredForkScheduler,
+    paused: Mutex<Option<TrialId>>,
+    resumed: AtomicBool,
+}
+
+#[cfg(feature = "system")]
+impl Scheduler for DeferredResumeScheduler {
+    fn on_report(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        step: u64,
+        values: &[f64],
+    ) -> Result<Decision> {
+        if step == 0 {
+            return self.inner.on_report(study, trial, step, values);
+        }
+        let mut paused = self.paused.lock().expect("paused trial lock");
+        if paused.is_some() {
+            return Ok(Decision::Continue);
+        }
+        *paused = Some(trial.id);
+        Ok(Decision::Pause)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        let paused = *self.paused.lock().expect("paused trial lock");
+        match paused {
+            Some(target) if target != trial.id && !self.resumed.swap(true, Ordering::SeqCst) => {
+                Ok(vec![Command::ResumeTrial(target)])
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn resume_candidates(&self, study: &StudyView) -> Result<Vec<Command>> {
+        self.inner.resume_candidates(study)
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        Ok(None)
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// On resume, recovery after the join can queue a resume of a paused
+/// trial, and `optimize` asks it before returning rather than leaving the
+/// trial `Paused`.
+#[cfg(feature = "system")]
+#[test]
+fn deferred_resume_is_asked_before_parallel_optimize_returns() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (holder_left, holder_left_result) = std::sync::mpsc::sync_channel(1);
+    let (inner, holder_entered) = DeferredForkScheduler::new(Arc::clone(&runs), holder_left_result);
+    let scheduler = Arc::new(DeferredResumeScheduler {
+        inner,
+        paused: Mutex::new(None),
+        resumed: AtomicBool::new(false),
+    });
+    let storage = Arc::new(MemStorage::new());
+    // As in the fork case, two units of fidelity: once both fresh trials
+    // report step 1, every later ask refuses fresh work, while a queued
+    // resume still outranks the spent budget.
+    let owner: &'static Study = Box::leak(Box::new(
+        Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+            .budget(Budget::unbounded().with_fidelity_units(2))
+            .parallelism(2)
+            .worker(WorkerId::new(610))
+            .create(StudyConfig::new("deferred-resume-optimize"))
+            .expect("create deferred-resume study"),
+    ));
+
+    let mut held = owner
+        .ask()
+        .expect("ask the holder trial")
+        .expect("holder trial available");
+    let held_id = held.meta().id;
+    let holder = thread::spawn(move || {
+        // Step 0 charges no fidelity.
+        let report = held.report(0, &[0.0]);
+        let _ = holder_left.send(());
+        (held, report)
+    });
+    holder_entered
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("the holder enters its scheduler seam call");
+
+    let reported = BoundedGate::new(2);
+    let optimized = owner.optimize(|ctx| {
+        if runs.fetch_add(1, Ordering::SeqCst) < 2 {
+            let report = ctx.report(1, &[1.0]);
+            // Both fresh reports are durable before either trial leaves its
+            // objective, one of them paused.
+            reported.arrive();
+            report?;
+        }
+        Ok(Outcome::from(1.0))
+    });
+    let (held, held_report) = holder.join().expect("holder thread");
+    held_report.expect("the held report returns once released");
+    assert!(!reported.timed_out(), "both fresh trials reported together");
+    assert!(
+        !scheduler.inner.final_ask_gate.timed_out(),
+        "both workers reached their final asks while the holder was in flight"
+    );
+    assert!(
+        !scheduler.inner.holder_timed_out.load(Ordering::SeqCst),
+        "the holder was released by the workers' final asks"
+    );
+    optimized.expect("optimize succeeds");
+
+    let paused = scheduler
+        .paused
+        .lock()
+        .expect("paused trial lock")
+        .expect("one worker trial paused");
+    assert!(
+        scheduler.resumed.load(Ordering::SeqCst),
+        "recovery finalized the other trial's end, which resumed the paused one"
+    );
+    let view = owner.view().expect("read final state");
+    let resumed = view
+        .all()
+        .find(|trial| trial.id == paused)
+        .expect("the paused trial is recorded");
+    let evaluated = runs.load(Ordering::SeqCst);
+    assert!(
+        resumed.state.is_finished(),
+        "trial {} is {:?} after optimize returned: its resume was queued but never asked \
+         ({evaluated} objective runs)",
+        resumed.id,
+        resumed.state
+    );
+    assert_eq!(
+        evaluated, 3,
+        "two fresh trials and the resumed one are evaluated"
+    );
+    assert!(
+        view.all()
+            .filter(|trial| trial.id != held_id)
+            .all(|trial| trial.state.is_finished()),
+        "optimize leaves no worker trial unfinished"
+    );
+    owner
+        .tell(held, Outcome::from(0.0))
+        .expect("close the holder trial");
+}

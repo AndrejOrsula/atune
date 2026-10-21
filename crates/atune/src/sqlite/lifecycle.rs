@@ -184,27 +184,55 @@ pub(super) fn validate_finalization_write<C: Deref<Target = Connection>>(
     validate_guarded_access(claim.as_ref(), study, owner, kind)
 }
 
-/// Loads the study-wide distributions required by parameter validation.
+/// Loads the recorded study-wide distributions of the parameters one
+/// lifecycle step writes.
+///
+/// The planner reads these facts only to validate a parameter batch (a
+/// claim's initial parameters or a fenced `WriteParams`), and only for the
+/// names in that batch. Loading exactly those names, through one prepared
+/// point lookup per step, makes the cost proportional to the batch rather than
+/// a rescan of every parameter the study ever recorded; a step that writes no
+/// parameters reads none. A recorded distribution never changes once written
+/// (`INSERT OR IGNORE`), so the facts the planner sees are unchanged.
 pub(super) fn lifecycle_seen<C: Deref<Target = Connection>>(
     tx: &C,
     study: StudyId,
+    params: &[ParamWrite],
 ) -> Result<BTreeMap<String, Distribution>> {
+    let mut seen = BTreeMap::new();
+    if params.is_empty() {
+        return Ok(seen);
+    }
     let mut statement = tx
-        .prepare("SELECT name, dist FROM study_param WHERE study = ?1 ORDER BY name ASC")
+        .prepare("SELECT dist FROM study_param WHERE study = ?1 AND name = ?2")
         .map_err(|err| sql("preparing lifecycle distributions", &err))?;
-    let rows = statement
-        .query_map([to_i64(study.get())], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|err| sql("reading lifecycle distributions", &err))?;
-    rows.map(|row| {
-        let (name, raw) = row.map_err(|err| sql("reading a lifecycle distribution", &err))?;
-        Ok((
-            name.clone(),
-            from_json(&format!("the recorded distribution of `{name}`"), &raw)?,
-        ))
-    })
-    .collect()
+    for (name, _, _) in params {
+        if seen.contains_key(name) {
+            continue;
+        }
+        let raw: Option<String> = statement
+            .query_row(rusqlite::params![to_i64(study.get()), name], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|err| sql("reading a lifecycle distribution", &err))?;
+        if let Some(raw) = raw {
+            seen.insert(
+                name.clone(),
+                from_json(&format!("the recorded distribution of `{name}`"), &raw)?,
+            );
+        }
+    }
+    Ok(seen)
+}
+
+/// The parameters a fenced mutation writes, which are the only names its
+/// planning reads distributions for.
+pub(super) fn fenced_params(mutation: &FencedMutation) -> &[ParamWrite] {
+    match mutation {
+        FencedMutation::WriteParams(batch) => batch,
+        _ => &[],
+    }
 }
 
 /// Returns the next storage-global trial id used by lifecycle planning.
@@ -642,7 +670,7 @@ pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
         | FencedMutation::Pause => Vec::new(),
     };
     let states = lifecycle_states(tx, scopes)?;
-    let seen = lifecycle_seen(tx, current.study)?;
+    let seen = lifecycle_seen(tx, current.study, fenced_params(&request.mutation))?;
     let (planned_pause, planned_constraint_arity) = {
         let facts = lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
         let plan = plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
@@ -806,7 +834,7 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
         scopes.push(Scope::Scheduler(current.study));
     }
     let states = lifecycle_states(tx, scopes)?;
-    let seen = lifecycle_seen(tx, current.study)?;
+    let seen = lifecycle_seen(tx, current.study, &[])?;
     {
         let facts = lifecycle_facts(
             tx,
@@ -968,7 +996,7 @@ pub(super) fn advance_outbox_tx<C: Deref<Target = Connection>>(
     }
     let states = lifecycle_states(tx, scopes)?;
     let targets = lifecycle_effect_targets(tx, &request.effects)?;
-    let seen = lifecycle_seen(tx, trial.study)?;
+    let seen = lifecycle_seen(tx, trial.study, &[])?;
     let (phase, changed) = {
         let facts = lifecycle_facts(
             tx,
@@ -1032,7 +1060,7 @@ pub(super) fn claim_tx<C: Deref<Target = Connection>>(
     } else {
         BTreeMap::new()
     };
-    let seen = lifecycle_seen(tx, current.study)?;
+    let seen = lifecycle_seen(tx, current.study, &request.params)?;
     let (next_epoch, next_heartbeat_seq) = {
         let facts = lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
         let plan = plan_lifecycle(&facts, LifecycleRequest::Claim(request))?;

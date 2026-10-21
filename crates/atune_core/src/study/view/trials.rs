@@ -29,6 +29,8 @@ struct Node {
     len: usize,
     /// Exact Running/Paused count; updates and rotations refresh it.
     pending: usize,
+    /// Exact Complete/Pruned/Failed count; updates and rotations refresh it.
+    finished: usize,
     own: Intersection,
     common: Intersection,
     scalar_block: OnceLock<Arc<Vec<ScalarEntry>>>,
@@ -123,6 +125,10 @@ fn len(link: &Link) -> usize {
     link.as_ref().map_or(0, |node| node.len)
 }
 
+fn finished(link: &Link) -> usize {
+    link.as_ref().map_or(0, |node| node.finished)
+}
+
 fn intersect(first: &Intersection, next: &Intersection) -> Intersection {
     match (first, next) {
         (None, other) | (other, None) => other.clone(),
@@ -146,6 +152,7 @@ impl Node {
         let own = matches!(trial.state, TrialState::Complete | TrialState::Pruned)
             .then(|| Arc::new(trial.distributions.clone()));
         let pending = usize::from(is_pending(&trial));
+        let finished = usize::from(trial.is_finished());
         Self {
             key,
             trial: Arc::new(trial),
@@ -154,6 +161,7 @@ impl Node {
             height: 1,
             len: 1,
             pending,
+            finished,
             scalar_block: OnceLock::new(),
             common: own.clone(),
             own,
@@ -169,6 +177,8 @@ impl Node {
         self.pending = usize::from(is_pending(&self.trial))
             + self.left.as_ref().map_or(0, |node| node.pending)
             + self.right.as_ref().map_or(0, |node| node.pending);
+        self.finished =
+            usize::from(self.trial.is_finished()) + finished(&self.left) + finished(&self.right);
         let left = self.left.as_ref().and_then(|node| node.common.clone());
         let right = self.right.as_ref().and_then(|node| node.common.clone());
         self.common = intersect(&intersect(&left, &self.own), &right);
@@ -287,6 +297,45 @@ impl Trials {
             }
         }
         None
+    }
+
+    /// How many finished records have a key at or below `key`, from the cached
+    /// subtree counts in `O(log n)`.
+    pub(super) fn finished_through(&self, key: TrialNumber) -> usize {
+        let mut count = 0;
+        let mut node = self.root.as_deref();
+        while let Some(current) = node {
+            if current.key <= key {
+                count += finished(&current.left) + usize::from(current.trial.is_finished());
+                node = current.right.as_deref();
+            } else {
+                node = current.left.as_deref();
+            }
+        }
+        count
+    }
+
+    /// The records with a key above `key`, in key order; reaching the first
+    /// costs `O(log n)`.
+    pub(super) fn values_after(&self, key: TrialNumber) -> impl Iterator<Item = &FrozenTrial> {
+        // The ancestors the descent left from are exactly the keys above `key`
+        // still to visit, smallest on top: the in-order stack at that point.
+        let mut stack = Vec::new();
+        let mut node = self.root.as_deref();
+        while let Some(current) = node {
+            if current.key > key {
+                stack.push(current);
+                node = current.left.as_deref();
+            } else {
+                node = current.right.as_deref();
+            }
+        }
+        Iter {
+            stack,
+            next: None,
+            pending_only: false,
+        }
+        .map(|(_, trial)| trial)
     }
 
     pub(super) fn common(&self) -> Option<&BTreeMap<String, Distribution>> {
@@ -457,6 +506,10 @@ mod tests {
                 + node.left.as_ref().map_or(0, |node| node.pending)
                 + node.right.as_ref().map_or(0, |node| node.pending)
         );
+        assert_eq!(
+            node.finished,
+            usize::from(node.trial.is_finished()) + finished(&node.left) + finished(&node.right)
+        );
         (node.height, node.len)
     }
 
@@ -477,6 +530,39 @@ mod tests {
             trials.scalar_float_history("x").collect::<Vec<_>>(),
             expected
         );
+    }
+
+    /// The finished-count and after-key queries agree with the reference map
+    /// around `raw` and at the extremes.
+    fn assert_range_queries(
+        trials: &Trials,
+        reference: &BTreeMap<TrialNumber, FrozenTrial>,
+        raw: u64,
+    ) {
+        for probe in [
+            0,
+            raw.saturating_sub(1),
+            raw,
+            raw.saturating_add(1),
+            u64::MAX / 2,
+            u64::MAX,
+        ] {
+            let probe = TrialNumber::new(probe);
+            assert_eq!(
+                trials.finished_through(probe),
+                reference
+                    .range(..=probe)
+                    .filter(|(_, trial)| trial.is_finished())
+                    .count()
+            );
+            assert_eq!(
+                trials.values_after(probe).collect::<Vec<_>>(),
+                reference
+                    .range((std::ops::Bound::Excluded(probe), std::ops::Bound::Unbounded))
+                    .map(|(_, trial)| trial)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -529,6 +615,7 @@ mod tests {
                 assert_scalar_rows(&trials, &reference);
                 assert_scalar_rows(&snapshot, &old);
                 verify(&trials.root);
+                assert_range_queries(&trials, &reference, raw);
                 assert_eq!(
                     trials.pending_values().collect::<Vec<_>>(),
                     reference

@@ -395,28 +395,29 @@ fi
 if ! grep -Eiq "clang[[:space:]]+version[[:space:]]+${expected_llvm_major}([.]|[[:space:]]|$)" "$logs_root/cxx.version"; then
     die "C++ compiler is not LLVM/Clang ${expected_llvm_major}: $cxx_path"
 fi
-if ! run_bounded env "${compiler_env_args[@]}" "$cc_path" -dumpmachine >"$logs_root/compiler.machine" 2>&1; then
-    cat "$logs_root/compiler.machine" >&2
-    die "cannot query compiler target"
-fi
-cc_machine=$(<"$logs_root/compiler.machine")
-[[ -n "$cc_machine" ]] || die "compiler target query was empty"
-if ! run_bounded env "${compiler_env_args[@]}" "$cc_path" -print-resource-dir \
-    >"$logs_root/compiler.resource-dir" 2>&1; then
-    cat "$logs_root/compiler.resource-dir" >&2
-    die "cannot query Clang resource directory"
-fi
-resource_dir=$(<"$logs_root/compiler.resource-dir")
-[[ -n "$resource_dir" ]] || die "Clang resource directory query was empty"
-for runtime_basename in libclang_rt.asan.so libclang_rt.asan-x86_64.so; do
-    runtime_query_log="$logs_root/compiler-${runtime_basename}.path"
-    if ! run_bounded env "${compiler_env_args[@]}" "$cc_path" \
-        -print-file-name="$runtime_basename" >"$runtime_query_log" 2>&1; then
-        cat "$runtime_query_log" >&2
-        die "cannot query Clang ASan runtime"
+# A query's value is its stdout alone. Clang can print a diagnostic on every
+# invocation (with GCC 11 and 12 both installed, `-Wgcc-install-dir-libstdcxx`),
+# and merged into the value it made every path query miss; stderr is kept
+# beside each value for the record.
+query_compiler() {
+    local description=$1 log=$2
+    shift 2
+    if ! run_bounded env "${compiler_env_args[@]}" "$cc_path" "$@" >"$log" 2>"$log.err"; then
+        cat "$log" "$log.err" >&2
+        die "cannot query $description"
     fi
-    runtime_name=$(<"$runtime_query_log")
-    [[ -n "$runtime_name" ]] || die "Clang ASan runtime query was empty"
+    query_value=$(<"$log")
+    [[ -n "$query_value" ]] || die "$description query was empty"
+    [[ "$query_value" != *$'\n'* ]] || die "$description query was not one line"
+}
+query_compiler "compiler target" "$logs_root/compiler.machine" -dumpmachine
+cc_machine=$query_value
+query_compiler "Clang resource directory" "$logs_root/compiler.resource-dir" -print-resource-dir
+resource_dir=$query_value
+for runtime_basename in libclang_rt.asan.so libclang_rt.asan-x86_64.so; do
+    query_compiler "Clang ASan runtime" "$logs_root/compiler-${runtime_basename}.path" \
+        -print-file-name="$runtime_basename"
+    runtime_name=$query_value
     if [[ "$runtime_name" == /* ]]; then
         asan_runtime=$runtime_name
     else

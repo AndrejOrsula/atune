@@ -34,7 +34,7 @@ use core::fmt::Write as _;
 use std::io;
 
 use atune::auto_sampler::SamplerChoice;
-use atune::diagnose::{self, Diagnosis, Finding};
+use atune::diagnose::{self, Diagnosis, Finding, Unchecked};
 
 use crate::cli::{DoctorArgs, OutputFormat, SamplerChoiceKind};
 use crate::common::{self, CliResult};
@@ -108,10 +108,20 @@ fn text_report(diagnosis: &Diagnosis) -> String {
         );
     }
     if diagnosis.findings.is_empty() {
-        return format!(
-            "{} completed trial(s) checked: nothing looks like it is costing you budget\n",
+        if diagnosis.unchecked.is_empty() {
+            return format!(
+                "{} completed trial(s) checked: nothing looks like it is costing you budget\n",
+                diagnosis.completed,
+            );
+        }
+        // Not an all-clear: say what did not run.
+        let mut out = format!(
+            "{} completed trial(s) checked: nothing the checks that ran found is costing you \
+             budget\n",
             diagnosis.completed,
         );
+        out.push_str(&unchecked_block(&diagnosis.unchecked));
+        return out;
     }
     let mut out = format!(
         "{} completed trial(s), {} finding(s) that likely cost you budget:\n\n",
@@ -122,11 +132,31 @@ fn text_report(diagnosis: &Diagnosis) -> String {
         out.push_str(&finding_block(finding));
         out.push('\n');
     }
+    if !diagnosis.unchecked.is_empty() {
+        out.push_str(&unchecked_block(&diagnosis.unchecked));
+        return out;
+    }
     // Each block above already ends in a blank line; drop the last one so
     // the report ends on a single trailing newline, like every other
     // renderer in this crate.
     if out.ends_with('\n') {
         out.pop();
+    }
+    out
+}
+
+/// The rules that did not run, one `  - <kind>: <reason>` line each under a
+/// `Not checked:` heading, so an empty findings list never reads as an
+/// all-clear it is not.
+fn unchecked_block(unchecked: &[Unchecked]) -> String {
+    let mut out = String::from("Not checked:\n");
+    for check in unchecked {
+        let _ = writeln!(
+            out,
+            "  - {}: {}",
+            check.kind,
+            common::escape_plain_text(&check.reason)
+        );
     }
     out
 }
@@ -169,7 +199,7 @@ mod tests {
     //! hand-built because the renderer's contract is over the *shape*, and a
     //! computed one would re-test the rules instead of the rendering.
 
-    use atune::diagnose::{Diagnosis, Finding, Fix, Rule};
+    use atune::diagnose::{Diagnosis, Finding, Fix, Rule, Unchecked};
     use atune::space::Side;
 
     use super::text_report;
@@ -216,6 +246,7 @@ mod tests {
             completed: 24,
             insufficient_data: false,
             findings: vec![boundary_finding(), study_level_finding()],
+            unchecked: vec![],
         };
         let expected = "\
 24 completed trial(s), 2 finding(s) that likely cost you budget:
@@ -237,6 +268,7 @@ mod tests {
             completed: 20,
             insufficient_data: false,
             findings: vec![],
+            unchecked: vec![],
         };
         assert_eq!(
             text_report(&clean),
@@ -246,6 +278,7 @@ mod tests {
             completed: 3,
             insufficient_data: true,
             findings: vec![],
+            unchecked: vec![],
         };
         assert_eq!(
             text_report(&too_few),
@@ -262,6 +295,7 @@ mod tests {
             completed: 24,
             insufficient_data: false,
             findings: vec![boundary_finding()],
+            unchecked: vec![],
         };
         let expected = r#"{
   "completed": 24,
@@ -283,5 +317,63 @@ mod tests {
   ]
 }"#;
         assert_eq!(serde_json::to_string_pretty(&diagnosis).unwrap(), expected);
+    }
+
+    fn sampler_unchecked() -> Vec<Unchecked> {
+        ["SamplerMismatch", "BudgetStarved"]
+            .into_iter()
+            .map(|kind| Unchecked {
+                kind,
+                reason: "needs the study's configured sampler, which was not given".to_owned(),
+            })
+            .collect()
+    }
+
+    /// A clean diagnosis with a skipped rule is not an all-clear: the
+    /// headline is qualified and the skipped rules are named, with and
+    /// without findings, and the JSON carries them under `unchecked`.
+    #[test]
+    fn skipped_rules_are_named_instead_of_an_all_clear() {
+        let mut unchecked = vec![Unchecked {
+            kind: "Inert",
+            reason: "needs at least 32 completed trials (20 so far)".to_owned(),
+        }];
+        unchecked.extend(sampler_unchecked());
+        let clean = Diagnosis {
+            completed: 20,
+            insufficient_data: false,
+            findings: vec![],
+            unchecked: unchecked.clone(),
+        };
+        assert_eq!(
+            text_report(&clean),
+            "\
+20 completed trial(s) checked: nothing the checks that ran found is costing you budget
+Not checked:
+  - Inert: needs at least 32 completed trials (20 so far)
+  - SamplerMismatch: needs the study's configured sampler, which was not given
+  - BudgetStarved: needs the study's configured sampler, which was not given
+"
+        );
+
+        let found = Diagnosis {
+            completed: 24,
+            insufficient_data: false,
+            findings: vec![boundary_finding()],
+            unchecked: sampler_unchecked(),
+        };
+        let text = text_report(&found);
+        assert!(
+            text.ends_with(
+                "  Try:  x=uniform(0, 200)\n\nNot checked:\n  - SamplerMismatch: needs the \
+                 study's configured sampler, which was not given\n  - BudgetStarved: needs the \
+                 study's configured sampler, which was not given\n"
+            ),
+            "{text}"
+        );
+
+        let json: serde_json::Value = serde_json::to_value(&clean).unwrap();
+        assert_eq!(json["unchecked"][0]["kind"], "Inert");
+        assert_eq!(json["unchecked"].as_array().map(Vec::len), Some(3));
     }
 }

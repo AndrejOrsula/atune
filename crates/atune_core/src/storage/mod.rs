@@ -29,6 +29,7 @@
 pub mod conformance;
 pub mod failover;
 pub mod finalization;
+mod finite;
 mod history;
 mod import_batch;
 #[cfg(feature = "system")]
@@ -200,14 +201,48 @@ impl StateBlob {
 
     /// Serializes `value` into a blob.
     ///
+    /// A finite value encodes exactly as [`serde_json::to_value`] does. A
+    /// non-finite `f32` or `f64` anywhere in `value`'s serialization is
+    /// refused: JSON has no spelling for it, `serde_json` would write `null`,
+    /// and [`decode`](StateBlob::decode) would then reject the blob. State that
+    /// must keep a `NaN` or `±inf` encodes that field as a string itself, as
+    /// the crate's `SafeF64` does for replicate results.
+    ///
+    /// ```
+    /// use atune_core::error::Error;
+    /// use atune_core::storage::StateBlob;
+    ///
+    /// let refused = StateBlob::encode("curve", 1, &vec![(1_u64, 0.5), (2, f64::NAN)]);
+    /// assert!(matches!(
+    ///     refused,
+    ///     Err(Error::Storage(message)) if message.contains("non-finite float at /1/1")
+    /// ));
+    /// ```
+    ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the value cannot be
-    /// serialized.
+    /// [`Error::Storage`] if the value holds a non-finite float, naming the
+    /// first one's location as an RFC 6901 JSON Pointer (`(root)` for the value
+    /// itself), or if the value cannot otherwise be serialized. The check walks
+    /// `value`'s serialization once before the encoding walks it again, so a
+    /// `Serialize` implementation must emit the same floats on every call, as
+    /// every derived one does.
     pub fn encode<T>(kind: impl Into<String>, version: u32, value: &T) -> Result<Self>
     where
         T: Serialize + ?Sized,
     {
+        let kind = kind.into();
+        if let Some(pointer) = finite::first_non_finite(value) {
+            let at = if pointer.is_empty() {
+                "(root)"
+            } else {
+                pointer.as_str()
+            };
+            return Err(Error::Storage(format!(
+                "state serialization ({kind}, v{version}): non-finite float at {at}; persist it \
+                 through SafeF64"
+            )));
+        }
         let data = serde_json::to_value(value)
             .map_err(|err| Error::Storage(format!("state serialization: {err}")))?;
         Ok(Self::new(kind, version, data))
@@ -1286,6 +1321,12 @@ pub trait Storage: Send + Sync {
     ///   unbounded [`sync`](Storage::sync) returns: the cursor of a truncated
     ///   page covers its last delta and no more, so the next page resumes at
     ///   the first delta left out.
+    /// - A page never splits deltas that share one sequence number, which only
+    ///   a journal restored from an older snapshot holds: a cursor cannot point
+    ///   inside such a tie, so splitting it would lose the rest. A tie that
+    ///   would straddle the bound ends the page before it, and a tie that
+    ///   alone exceeds the bound is returned whole, the one case in which a
+    ///   page holds more than `max_trials` deltas.
     ///
     /// # Errors
     ///
@@ -1300,7 +1341,27 @@ pub trait Storage: Send + Sync {
                 more: false,
             });
         }
-        deltas.truncate(max_trials);
+        // Never split a same-sequence tie at the bound: end the page before
+        // it, or, when the tie fills the page alone, keep all of it.
+        let mut end = max_trials;
+        let last = deltas[end - 1].seq;
+        if deltas[end].seq == last {
+            end = match deltas[..end].iter().rposition(|delta| delta.seq != last) {
+                Some(before) => before + 1,
+                None => deltas
+                    .iter()
+                    .position(|delta| delta.seq != last)
+                    .unwrap_or(deltas.len()),
+            };
+        }
+        if end == deltas.len() {
+            return Ok(SyncPage {
+                deltas,
+                cursor: next,
+                more: false,
+            });
+        }
+        deltas.truncate(end);
         // Cover exactly the deltas handed out: the caller's next page must
         // start at the first one left behind.
         let page = deltas.last().map_or(cursor, |delta| Cursor::new(delta.seq));
@@ -1329,9 +1390,11 @@ pub trait Storage: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{Cursor, Scope, SnapshotRequest, StateBlob, Storage};
+    use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::trial::{FrozenTrial, TrialDelta};
     use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
 
     /// The trait must stay object-safe: the study holds `Arc<dyn Storage>`.
     #[expect(dead_code, reason = "compile-time assertion only")]
@@ -1421,5 +1484,60 @@ mod tests {
         let blob = StateBlob::new("tpe", 1, serde_json::json!({"unexpected": true}));
         blob.decode::<Rungs>()
             .expect_err("mismatched state payload cannot decode as Rungs");
+    }
+
+    /// a non-finite float is refused with its JSON Pointer instead of
+    /// being written as a `null` that [`StateBlob::decode`] would reject.
+    #[test]
+    fn encoding_refuses_a_non_finite_float_naming_its_pointer() {
+        #[derive(Debug, Serialize)]
+        struct Curves {
+            curves: BTreeMap<String, Vec<(u64, f64)>>,
+        }
+        let curves = Curves {
+            curves: BTreeMap::from([
+                ("a/b".to_owned(), vec![(1, 0.5)]),
+                ("c".to_owned(), vec![(1, 0.5), (2, f64::NEG_INFINITY)]),
+            ]),
+        };
+        let refusal = |result: Result<StateBlob>| match result {
+            Err(Error::Storage(message)) => message,
+            other => panic!("expected a storage refusal, got {other:?}"),
+        };
+        assert_eq!(
+            refusal(StateBlob::encode("curves", 3, &curves)),
+            "state serialization (curves, v3): non-finite float at /curves/c/1/1; persist it \
+             through SafeF64"
+        );
+        assert_eq!(
+            refusal(StateBlob::encode("scalar", 1, &f32::NAN)),
+            "state serialization (scalar, v1): non-finite float at (root); persist it through \
+             SafeF64"
+        );
+        // Serialization errors other than a non-finite float keep their text.
+        let refused_key = BTreeMap::from([(vec![1_u8], 0.0)]);
+        assert_eq!(
+            refusal(StateBlob::encode("keys", 1, &refused_key)),
+            "state serialization: key must be a string"
+        );
+    }
+
+    /// a finite value encodes exactly as `serde_json::to_value` does, so no
+    /// stored blob changes.
+    #[test]
+    fn encoding_a_finite_value_is_byte_identical_to_serde_json() {
+        let value = (
+            Rungs {
+                rungs: vec![1, 3, 9],
+            },
+            vec![0.1 + 0.2, -0.0, f64::MAX, f64::MIN_POSITIVE, 1e-300],
+            BTreeMap::from([("x~/y".to_owned(), Some(2.5_f32))]),
+        );
+        let blob = StateBlob::encode("mixed", 1, &value).unwrap();
+        assert_eq!(blob.data, serde_json::to_value(&value).unwrap());
+        assert_eq!(
+            serde_json::to_string(&blob.data).unwrap(),
+            r#"[{"rungs":[1,3,9]},[0.30000000000000004,-0.0,1.7976931348623157e+308,2.2250738585072014e-308,1e-300],{"x~/y":2.5}]"#
+        );
     }
 }

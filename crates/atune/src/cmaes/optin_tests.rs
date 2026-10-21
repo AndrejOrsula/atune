@@ -1043,6 +1043,28 @@ fn margin_correction_uses_original_middle_probability() {
     assert!((got.scale - want.scale).abs() < 1e-12);
 }
 
+/// With both tails at or above `alpha/2` the reference's correction moves no
+/// probability (its excess term is zero), so it is an identity whatever the
+/// middle probability is. Here the middle is below `alpha/2`: the cell is
+/// returned unchanged rather than through an approximate `Φ`/`Φ⁻¹` round trip.
+#[test]
+fn interior_with_satisfied_tails_is_exact_noop() {
+    let (mean, base_sd, scale, alpha) = (0.3, 2.0, 1.0, 0.05);
+    let limits = (0.25, 0.35);
+    let low = norm_cdf((limits.0 - mean) / (base_sd * scale));
+    let up = norm_cdf((mean - limits.1) / (base_sd * scale));
+    assert!(low >= alpha / 2.0 && up >= alpha / 2.0 && low.max(up) <= 0.5);
+    assert!(
+        1.0 - low - up < alpha / 2.0,
+        "the middle must be below the floor"
+    );
+    let got = margin::correct(mean, base_sd, scale, alpha, limits);
+    assert_eq!(
+        (got.mean.to_bits(), got.scale.to_bits()),
+        (mean.to_bits(), scale.to_bits())
+    );
+}
+
 /// Under margin, integer and stepped axes are driven and categoricals and
 /// booleans are not; without it a discrete-only space is refused and with it
 /// accepted.

@@ -26,6 +26,7 @@ use crate::landscape::BrushKind;
 
 mod dom;
 mod events;
+mod model;
 mod query;
 mod text;
 
@@ -83,6 +84,9 @@ async fn run() -> Result<(), String> {
     }
     let session = Rc::new(RefCell::new(session));
     let egui_ctx: Shared<Option<egui::Context>> = Rc::new(RefCell::new(None));
+    if let Some(worker) = model::WorkerService::new(Rc::clone(&egui_ctx)) {
+        session.borrow_mut().set_model_service(Box::new(worker));
+    }
 
     dom.borrow_mut().sync(&session.borrow());
     wire_controls(&document, &dom, &session, &egui_ctx)?;

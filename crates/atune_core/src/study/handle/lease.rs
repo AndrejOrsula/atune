@@ -20,8 +20,12 @@ impl Study {
     ///
     /// 1. check the budget — deadline against the injected clock, fidelity
     ///    against the synced view, trial count against a local reservation;
-    /// 2. **one** storage sync, folded into the handle's view through its
-    ///    cursor;
+    /// 2. one storage sync folded into the handle's view through its cursor,
+    ///    with reads beside it only for the features in use: a full snapshot
+    ///    when the study has a target, each newly reporting trial's
+    ///    `atune.lineage` record once under a fidelity budget, and constraint
+    ///    state for newly synced completed and pruned trials when the sampler
+    ///    reads constraints;
     /// 3. create the trial (storage assigns the contiguous, race-safe number);
     /// 4. derive `sampler_seed = seed_for(study_seed, number, Stream::Sampler)`;
     /// 5. infer the relative space and sample it jointly;
@@ -87,15 +91,17 @@ impl Study {
         if self.budget.deadline_millis.is_some_and(|at| now >= at) {
             return Ok(None);
         }
-        // ---- 1a‴. an opt-in target value, met by a feasible best -----------
-        if self.target_reached()? {
-            return Ok(None);
-        }
         // Keep finalization from starting between a durable reservation and
         // the sampler seam. Callback-spawned workers are rejected here while
         // ordinary optimize workers wait through non-callback bookkeeping;
         // this retry is therefore still before any objective has run.
         let _seam_scope = self.enter_seam_scope()?;
+        // ---- 1a‴. an opt-in target value, met by a feasible best -----------
+        // After admission, so an ask refused with backpressure (and retried by
+        // the loop) costs no snapshot read.
+        if self.target_reached()? {
+            return Ok(None);
+        }
         // ---- 1a′. a paused trial already queued to resume outranks new work -
         // A resume wakes an *existing* trial from its checkpoint, so it neither
         // claims a fresh `max_trials` slot nor is blocked by a spent one: the
@@ -140,9 +146,9 @@ impl Study {
             return Ok(Some(ctx));
         }
 
-        // ---- 1b. fidelity, from the snapshot just taken --------------------
+        // ---- 1b. fidelity, from the maintained tally -----------------------
         if let Some(limit) = self.budget.max_fidelity_units
-            && self.fidelity_used(&view)? >= limit
+            && self.fidelity_used()? >= limit
         {
             return Ok(None);
         }
@@ -506,8 +512,15 @@ impl Study {
             match LeaseGuard::start(&self.storage, Arc::clone(&self.clock), token, operation) {
                 Ok(lease) => lease,
                 Err(error) => {
-                    let cleanup =
-                        self.finalize_owned(token, TerminalOutcome::Failed(error.to_string()));
+                    // This thread still holds the ask's seam scope, so a
+                    // finalization admission could never be granted here.
+                    let cleanup = self.fail_unstarted_state_free(
+                        lifecycle,
+                        token,
+                        meta.number,
+                        &error,
+                        operation,
+                    );
                     return Err(match cleanup {
                         Ok(()) => error,
                         Err(cleanup) => combine_errors(
@@ -736,14 +749,28 @@ impl Study {
             // the claim so the backend — which may be another process — sees
             // the same id the events on this side will carry.
             let operation = OperationId::next();
-            let lifecycle = self.lifecycle()?;
+            // Every error below that leaves the trial `Paused` hands the
+            // popped target back first, so this handle never drops a resume.
+            let lifecycle = match self.lifecycle() {
+                Ok(lifecycle) => lifecycle,
+                Err(error) => {
+                    self.lock_resume_queue()?.push_front(target);
+                    return Err(error);
+                }
+            };
             let claim = ClaimRequest::new(ClaimTarget::paused(target), self.worker, now)
                 .with_operation(operation);
             let token = match lifecycle.claim(claim) {
                 Ok(token) => token,
                 Err(Error::LeaseLost) => continue,
                 Err(error) => {
-                    let observation = lifecycle.observe(target)?;
+                    let observation = match lifecycle.observe(target) {
+                        Ok(observation) => observation,
+                        Err(observe) => {
+                            self.lock_resume_queue()?.push_front(target);
+                            return Err(observe);
+                        }
+                    };
                     if observation.state() == TrialState::Running
                         && observation.owner() == Some(self.worker)
                         && observation.epoch() > 0
@@ -827,11 +854,21 @@ impl Study {
                 );
                 match terminal {
                     Ok(()) => Err(pause_error),
-                    Err(terminal_error) => Err(combine_errors(
-                        "resume pause rollback and terminal fallback failed",
-                        &pause_error,
-                        &terminal_error,
-                    )),
+                    Err(terminal_error) => {
+                        // Neither write is known to have landed, so keep the
+                        // wake rather than drop it: nothing in the runtime
+                        // re-queues a `Paused` trial. If the pause landed but
+                        // its response was lost, the next `ask` resumes the
+                        // trial; if it is still `Running` (or terminal), that
+                        // `ask` skips it as no longer `Paused`, and an orphaned
+                        // `Running` row is left to stale-lease fail-over.
+                        self.lock_resume_queue()?.push_front(target);
+                        Err(combine_errors(
+                            "resume pause rollback and terminal fallback failed",
+                            &pause_error,
+                            &terminal_error,
+                        ))
+                    }
                 }
             }
         }
@@ -854,6 +891,10 @@ impl Study {
         let target = record.id;
         let view = self.view()?;
         let meta = record.meta(self.config.seed());
+        // A resumed retry child keeps its persisted attempt, so the retry
+        // policy's bound counts every failure of the lineage, not only those
+        // after the latest wake.
+        let attempt = self.retry_record(target)?.map_or(0, |retry| retry.attempt);
         let (latest, replicate_parents) = self.checkpoint_origin(target)?;
         let (checkpoint, checkpoint_step) = match latest {
             Some((step, reference)) => (Some(reference), Some(step)),
@@ -883,7 +924,7 @@ impl Study {
                 fixed: record.params,
                 resolved: Assignment::new(),
                 policy_memo: BTreeMap::new(),
-                attempt: 0,
+                attempt,
                 pruned: false,
                 paused: false,
                 forks: Vec::new(),

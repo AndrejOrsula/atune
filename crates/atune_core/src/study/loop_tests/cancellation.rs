@@ -103,3 +103,131 @@ fn wrong_worker_cannot_replay_same_epoch_finalization() {
     );
     assert_eq!(study.trial_count().unwrap(), 1);
 }
+
+// ------------------------------------------------------------ lease renewal
+
+/// A study whose single trial runs on `storage`, with a frozen clock.
+#[cfg(feature = "system")]
+fn hooked_study(storage: &Arc<HookedStorage>, name: &str) -> Study {
+    Study::builder()
+        .storage(Arc::<HookedStorage>::clone(storage))
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(1))
+        .create(StudyConfig::new(name))
+        .unwrap()
+}
+
+/// A transient, non-`LeaseLost` renewal error in the middle of an objective
+/// is retried rather than treated as loss, so the finished objective still
+/// commits. Only `LeaseLost` or an expired grace window loses a lease.
+#[cfg(feature = "system")]
+#[test]
+fn a_transient_renewal_error_mid_objective_keeps_the_lease() {
+    let hooks = Arc::new(LeaseHooks::default());
+    hooks.renew_failures.store(2, Ordering::SeqCst);
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let study = hooked_study(&storage, "transient-renewal");
+
+    let mut ctx = study.ask().unwrap().unwrap();
+    // Both injected failures and one later renewal happen while the trial is
+    // live. Under a loss-on-any-error rule the renewer exits after the first.
+    let progress = hooks.wait_until("the renewer to retry or stop", |progress| {
+        progress.renewals > 2 || progress.renewer_exited
+    });
+    assert!(
+        !progress.renewer_exited,
+        "a transient renewal error stopped lease renewal"
+    );
+    ctx.report(1, &[0.5]).unwrap();
+    study
+        .tell(ctx, 1.0.into())
+        .expect("a transient renewal error must not discard a finished objective");
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    assert_eq!(trial.state, TrialState::Complete);
+}
+
+/// The lease renewer is stopped and joined before the fenced terminal commit,
+/// so no heartbeat runs against a trial that already left `Running`.
+#[cfg(feature = "system")]
+#[test]
+fn the_trial_renewer_is_joined_before_the_terminal_commit() {
+    let hooks = Arc::new(LeaseHooks::default());
+    hooks.probe_terminal.store(true, Ordering::SeqCst);
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let study = hooked_study(&storage, "renewer-before-terminal");
+
+    let ctx = study.ask().unwrap().unwrap();
+    // One renewal installs the exit probe on the renewer thread.
+    hooks.wait_until("a first renewal", |progress| progress.renewals > 0);
+    study.tell(ctx, 1.0.into()).unwrap();
+
+    let progress = hooks.progress();
+    assert!(progress.terminal_started, "the owned terminal path ran");
+    assert_eq!(
+        progress.renewals_after_terminal, 0,
+        "a lease renewal ran after the terminal commit began"
+    );
+}
+
+// ------------------------------------------------------------ worker panics
+
+/// A sampler that panics on every ask: a library fault outside the objective.
+#[cfg(feature = "system")]
+#[derive(Debug)]
+struct PanickingSampler;
+
+#[cfg(feature = "system")]
+impl Sampler for PanickingSampler {
+    fn infer_relative_space(&self, _study: &StudyView) -> Result<SpaceSchema> {
+        panic!("injected sampler panic outside the objective")
+    }
+
+    fn sample_relative(
+        &self,
+        _study: &StudyView,
+        _trial: &TrialMeta,
+        _space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        Ok(Assignment::new())
+    }
+
+    fn sample_independent(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        Random::new().draw(trial.sampler_seed, name, dist)
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
+
+/// A panic escaping a parallel worker outside the objective sets the shared
+/// stop flag at that worker's own boundary, so its siblings stop after their
+/// current trial instead of when the in-order joins reach it.
+#[cfg(feature = "system")]
+#[test]
+fn a_worker_panic_outside_the_objective_sets_the_stop_flag() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .sampler(Arc::new(PanickingSampler))
+        .create(StudyConfig::new("worker-panic"))
+        .unwrap();
+    let objective = |_ctx: &mut TrialCtx<'_>| -> Result<Outcome> { Ok(1.0.into()) };
+    let stop = AtomicBool::new(false);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        study.run_guarded_worker(&objective, &stop)
+    }));
+
+    assert!(
+        matches!(&outcome, Ok(Err(Error::Storage(message))) if message.contains("panicked")),
+        "the worker boundary turns the panic into a typed error: {outcome:?}"
+    );
+    assert!(
+        stop.load(Ordering::SeqCst),
+        "the panicking worker raised the stop flag itself"
+    );
+}

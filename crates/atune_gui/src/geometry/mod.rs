@@ -22,6 +22,27 @@ pub(crate) mod parallel;
 pub(crate) mod pareto;
 pub(crate) mod slice;
 
+/// Encodes a typed value to the scalar its axis is normalized over.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "parameter magnitudes shown in a GUI are far within f64's exact-integer range"
+)]
+pub(super) fn encode(value: &atune_core::space::ParamValue) -> f64 {
+    use atune_core::space::ParamValue;
+    match value {
+        ParamValue::F64(x) => *x,
+        ParamValue::I64(x) => *x as f64,
+        ParamValue::Cat(i) => f64::from(*i),
+        ParamValue::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 /// A point in the normalized `[0, 1]²` plot box, with **y pointing up** (`0` is
 /// the bottom, `1` is the top). The app flips y when it maps onto a screen rect.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -82,13 +82,15 @@ fn the_fidelity_budget_counts_reported_steps() {
 /// deployments needs one — the budget stops a search, it does not meter a paid
 /// resource — so the cooperative contract stands, and what it owes the caller
 /// instead is a
-/// *number*: with `P` handles running concurrently and a per-trial charge of at
-/// most `F`, admission stops the moment the durable total reaches the limit, so
-/// the total can exceed the limit by at most the work already in flight,
+/// *number*: with at most `P` trials in flight at once (across handles and
+/// each handle's parallel workers) and a per-trial charge of at most `F`,
+/// admission stops the moment the durable total reaches the limit, so the
+/// total can exceed the limit by at most the work already in flight,
 /// `(P - 1) * F`, plus the charge of the trial that crossed it.
 ///
-/// Single-handle here because that is where the bound is exact and checkable:
-/// `P = 1` means the only overshoot is the crossing trial's own charge.
+/// One sequential handle here because that is where the bound is exact and
+/// checkable: `P = 1` means the only overshoot is the crossing trial's own
+/// charge.
 #[test]
 fn the_cooperative_fidelity_budget_overshoots_by_at_most_the_crossing_trial() {
     const LIMIT: u64 = 25;
@@ -136,17 +138,27 @@ fn the_cooperative_fidelity_budget_overshoots_by_at_most_the_crossing_trial() {
 #[cfg(feature = "system")]
 #[test]
 fn a_no_report_trial_renews_its_lease_independently() {
-    let storage = Arc::new(MemStorage::new());
+    let hooks = Arc::new(LeaseHooks::default());
+    let storage = Arc::new(HookedStorage::new(&hooks));
     let clock = Arc::new(ManualClock::new(0));
     let study = Study::builder()
-        .storage(Arc::<MemStorage>::clone(&storage))
+        .storage(Arc::<HookedStorage>::clone(&storage))
         .clock(Arc::<ManualClock>::clone(&clock))
         .budget(Budget::trials(1))
         .create(StudyConfig::new("independent-lease"))
         .unwrap();
     let ctx = study.ask().unwrap().unwrap();
     clock.set(77);
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    // No report or other call renews the lease, so every `renew` comes from
+    // the trial's own renewer, one call at a time. The call after `seen` may
+    // have read the clock before the change; the one after that was built
+    // once that call began, so it reads 77; and the third begins only after
+    // the second has committed. Waiting on the hook's signal (the timeout is
+    // a diagnostic, never a pass condition) replaces any sleep.
+    let seen = hooks.progress().renewals;
+    hooks.wait_until("three renewals after the clock change", |progress| {
+        progress.renewals >= seen + 3
+    });
     let observation = storage
         .trial_lifecycle()
         .unwrap()
@@ -155,6 +167,44 @@ fn a_no_report_trial_renews_its_lease_independently() {
     assert!(observation.heartbeat_seq() > 1);
     assert_eq!(observation.heartbeat_millis(), Some(77));
     study.tell(ctx, 1.0.into()).unwrap();
+}
+
+/// Under a fidelity budget a lineage record that cannot be read fails the
+/// budget check, and only that: the view still syncs, a load (with the
+/// finalization recovery it runs) still succeeds, and asking resumes once the
+/// record reads again.
+#[cfg(feature = "system")]
+#[test]
+fn a_failed_lineage_read_fails_only_the_budget_check() {
+    let hooks = Arc::new(LeaseHooks::default());
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let builder = || {
+        Study::builder()
+            .storage(Arc::<HookedStorage>::clone(&storage))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::default().with_fidelity_units(12))
+    };
+    let study = builder()
+        .create(StudyConfig::new("lineage-read-fault"))
+        .unwrap();
+    let mut first = study.ask().unwrap().unwrap();
+    first.report(4, &[1.0]).unwrap();
+    study.tell(first, 1.0.into()).unwrap();
+
+    hooks
+        .lineage_read_failures
+        .store(usize::MAX, Ordering::SeqCst);
+    let loaded = builder().load(study.id()).unwrap();
+    assert_eq!(loaded.view().unwrap().len(), 1);
+    let error = loaded.ask().unwrap_err();
+    assert!(
+        error.to_string().contains("injected: lineage read"),
+        "{error}"
+    );
+
+    hooks.lineage_read_failures.store(0, Ordering::SeqCst);
+    let second = loaded.ask().unwrap().unwrap();
+    loaded.tell(second, 1.0.into()).unwrap();
 }
 
 /// An exhausted grid stops the loop normally — it is how a grid search ends,
@@ -183,10 +233,24 @@ fn space_exhaustion_is_a_normal_stop() {
 
     let view = study.view().unwrap();
     assert_eq!(view.completed().count(), 4, "every grid point, once");
-    let points: Vec<Assignment> = view.completed().map(|t| t.params.clone()).collect();
-    for pair in points.windows(2) {
-        assert_ne!(pair[0], pair[1]);
-    }
+    // Compare against the whole grid: an adjacent-pairs check would pass a
+    // repeated point such as A, B, A, B.
+    let mut points: Vec<(u32, bool)> = view
+        .completed()
+        .map(|trial| {
+            assert_eq!(trial.params.len(), 2, "a grid point: {:?}", trial.params);
+            match (trial.params.get("opt"), trial.params.get("amp")) {
+                (Some(ParamValue::Cat(opt)), Some(ParamValue::Bool(amp))) => (*opt, *amp),
+                other => panic!("not a grid point: {other:?}"),
+            }
+        })
+        .collect();
+    points.sort_unstable();
+    assert_eq!(
+        points,
+        [(0, false), (0, true), (1, false), (1, true)],
+        "every grid point exactly once"
+    );
     // The durably created record that discovered exhaustion is failed with the
     // reason recorded, and is invisible to samplers and pending repulsion.
     let abandoned = view

@@ -7,9 +7,10 @@
 //! [`StudyView`]. Both paths use sampler `None` — a viewer has no
 //! `--sampler` flag and a study records no sampler, so the two
 //! sampler-dependent findings are omitted exactly as `atune doctor` without
-//! `--sampler` omits them. The closing caption says where to get them. The
-//! three states mirror the doctor and the report: findings, all-clear, or
-//! too-few-trials.
+//! `--sampler` omits them. The rules that did not run are listed under
+//! *Not checked*, and the closing caption says where to get the sampler ones.
+//! The three states mirror the doctor and the report: findings, all-clear
+//! (qualified whenever a rule did not run), or too-few-trials.
 //!
 //! The lines are **precomputed once** into [`StudyData`](crate::data::StudyData)
 //! rather than per frame, for the same reason the importances are: the
@@ -21,8 +22,8 @@ use atune_core::study::StudySnapshot;
 use atune_core::study::StudyView;
 
 /// Renders the diagnosis of `view` as display lines — one finding per
-/// stanza (message, fix, optional paste-ready `try:`), or the single
-/// all-clear / too-few line.
+/// stanza (message, fix, optional paste-ready `try:`) or the all-clear line,
+/// then the rules that did not run; or the single too-few line.
 pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
     finding_lines_for(&Diagnosis::compute(view, None))
 }
@@ -41,13 +42,20 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
             diagnosis.completed, MIN_TRIALS_TO_DIAGNOSE,
         )];
     }
-    if diagnosis.findings.is_empty() {
+    if diagnosis.findings.is_empty() && diagnosis.unchecked.is_empty() {
         return vec![format!(
             "{} completed trial(s) checked: nothing looks like it is costing you budget.",
             diagnosis.completed,
         )];
     }
     let mut lines = Vec::new();
+    if diagnosis.findings.is_empty() {
+        lines.push(format!(
+            "{} completed trial(s) checked: nothing the checks that ran found is costing you \
+             budget.",
+            diagnosis.completed,
+        ));
+    }
     for finding in &diagnosis.findings {
         if !lines.is_empty() {
             lines.push(String::new());
@@ -57,6 +65,13 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
         lines.push(format!("  fix: {}", finding.fix.description));
         if let Some(param_line) = &finding.fix.param_line {
             lines.push(format!("  try: {param_line}"));
+        }
+    }
+    if !diagnosis.unchecked.is_empty() {
+        lines.push(String::new());
+        lines.push("Not checked:".to_owned());
+        for check in &diagnosis.unchecked {
+            lines.push(format!("  {}: {}", check.kind, check.reason));
         }
     }
     lines.push(String::new());
@@ -114,6 +129,37 @@ mod tests {
             text.contains("atune doctor"),
             "the caption routes to the CLI:\n{text}"
         );
+    }
+
+    /// A clean study whose sampler and inert rules did not run is not an
+    /// all-clear: the headline is qualified and the skipped rules are named.
+    #[test]
+    fn a_clean_study_names_the_checks_that_did_not_run() {
+        let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        // The best four spread across the range; the rest sit mid-range.
+        let spread = [10.0, 35.0, 60.0, 85.0];
+        for n in 0..16_u32 {
+            let x = spread.get(n as usize).copied().unwrap_or(50.0);
+            view.upsert(trial(u64::from(n), x, f64::from(n)));
+        }
+        let lines = finding_lines(&view);
+        let text = lines.join("\n");
+        assert!(
+            lines[0].contains("nothing the checks that ran found"),
+            "a qualified headline:\n{text}"
+        );
+        assert!(
+            !text.contains("nothing looks like it is costing you budget"),
+            "no unqualified all-clear:\n{text}"
+        );
+        for expected in [
+            "Not checked:",
+            "  Inert: needs at least 32 completed trials (16 so far)",
+            "  SamplerMismatch: needs the study's configured sampler",
+            "  BudgetStarved: needs the study's configured sampler",
+        ] {
+            assert!(text.contains(expected), "missing `{expected}`:\n{text}");
+        }
     }
 
     /// Below the doctor floor the view says so instead of guessing.

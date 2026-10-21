@@ -109,3 +109,140 @@ fn ask_reports_a_spent_budget_as_none() {
     study.tell(ctx, 1.0.into()).unwrap();
     assert!(study.ask().unwrap().is_none());
 }
+
+/// Pauses trial 0 on its report and, when any other trial ends, asks for the
+/// paused trial to resume.
+#[cfg(feature = "system")]
+#[derive(Debug, Default)]
+struct PauseThenResumeOnEnd {
+    paused: Mutex<Option<TrialId>>,
+}
+
+#[cfg(feature = "system")]
+impl Scheduler for PauseThenResumeOnEnd {
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        _step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        if trial.number.get() != 0 {
+            return Ok(Decision::Continue);
+        }
+        *self.paused.lock().unwrap() = Some(trial.id);
+        Ok(Decision::Pause)
+    }
+
+    fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        let paused = *self.paused.lock().unwrap();
+        Ok(paused
+            .filter(|paused| *paused != trial.id)
+            .map(Command::ResumeTrial)
+            .into_iter()
+            .collect())
+    }
+}
+
+/// A queued resume survives an `ask` that fails before its claim lands —
+/// a missing lifecycle capability, or a refused claim whose observation
+/// also fails — so the next `ask` still wakes the paused trial.
+#[cfg(feature = "system")]
+#[test]
+fn a_failed_resume_attempt_keeps_the_trial_queued() {
+    let hooks = Arc::new(LeaseHooks::default());
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let study = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(PauseThenResumeOnEnd::default()))
+        .create(StudyConfig::new("resume-survives-errors"))
+        .unwrap();
+
+    let mut first = study.ask().unwrap().unwrap();
+    let paused = first.meta().id;
+    assert!(matches!(first.report(0, &[1.0]), Err(Error::TrialPaused)));
+    assert!(first.is_paused());
+    study.tell_paused(first).unwrap();
+    // Its terminal callback queues the paused trial's resume.
+    let other = study.ask().unwrap().unwrap();
+    study.tell(other, 1.0.into()).unwrap();
+
+    hide_lifecycle_once_on_this_thread();
+    let missing = study.ask().map(|ctx| ctx.map(|ctx| ctx.meta().id));
+    assert!(
+        matches!(&missing, Err(Error::Unsupported(_))),
+        "the resume met a missing lifecycle capability: {missing:?}"
+    );
+    hooks.claim_failures.store(1, Ordering::SeqCst);
+    hooks.observe_failures.store(1, Ordering::SeqCst);
+    let unobserved = study.ask().map(|ctx| ctx.map(|ctx| ctx.meta().id));
+    assert!(
+        matches!(&unobserved, Err(Error::Storage(message)) if message.contains("observe")),
+        "the resume's claim and observation both failed: {unobserved:?}"
+    );
+
+    let resumed = study
+        .ask()
+        .unwrap()
+        .expect("a trial is available after the failed attempts");
+    assert_eq!(
+        resumed.meta().id,
+        paused,
+        "the paused trial is still queued"
+    );
+    study.tell(resumed, 0.5.into()).unwrap();
+}
+
+/// A resume whose lease startup fails after its durable claim rolls back to
+/// `Paused`; when that pause commits but its response is lost, the terminal
+/// fallback is refused too. The trial is `Paused` again, so the wake must
+/// survive both failures for the next `ask` to resume it.
+#[cfg(feature = "system")]
+#[test]
+fn a_resume_whose_rollbacks_both_fail_stays_queued() {
+    let hooks = Arc::new(LeaseHooks::default());
+    let storage = Arc::new(HookedStorage::new(&hooks));
+    let study = Study::builder()
+        .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+        .clock(Arc::new(ManualClock::new(0)))
+        .scheduler(Arc::new(PauseThenResumeOnEnd::default()))
+        .create(StudyConfig::new("resume-survives-rollback-failure"))
+        .unwrap();
+
+    let mut first = study.ask().unwrap().unwrap();
+    let paused = first.meta().id;
+    assert!(matches!(first.report(0, &[1.0]), Err(Error::TrialPaused)));
+    study.tell_paused(first).unwrap();
+    // Its terminal callback queues the paused trial's resume.
+    let other = study.ask().unwrap().unwrap();
+    study.tell(other, 1.0.into()).unwrap();
+
+    hooks
+        .hide_lifecycle_after_claim
+        .store(true, Ordering::SeqCst);
+    hooks.fenced_lost_responses.store(1, Ordering::SeqCst);
+    let failed = study.ask().map(|ctx| ctx.map(|ctx| ctx.meta().id));
+    assert!(
+        matches!(&failed, Err(Error::Storage(message))
+            if message.contains("resume pause rollback and terminal fallback failed")),
+        "both rollback writes reported failure: {failed:?}"
+    );
+    assert_eq!(hooks.fenced_lost_responses.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        storage.get_trial(paused).unwrap().state,
+        TrialState::Paused,
+        "the lost-response pause landed"
+    );
+
+    let resumed = study
+        .ask()
+        .unwrap()
+        .expect("a trial is available after the failed resume");
+    assert_eq!(
+        resumed.meta().id,
+        paused,
+        "the paused trial is still queued"
+    );
+    study.tell(resumed, 0.5.into()).unwrap();
+}

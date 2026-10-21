@@ -23,7 +23,7 @@
 )]
 
 use super::rules::variable_params;
-use super::{Diagnosis, Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule};
+use super::{Diagnosis, Finding, Fix, INERT_THRESHOLD, MIN_TRIALS_FOR_INERT, Rule, Unchecked};
 use crate::auto_sampler::{SamplerChoice, auto_sampler_choice};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::space::{Distribution, ParamSpec, ParamValue, Side, SpaceSchema};
@@ -121,6 +121,7 @@ fn insufficient_data_below_the_trial_floor() {
     assert_eq!(diagnosis.completed, 5);
     assert!(diagnosis.insufficient_data);
     assert_eq!(diagnosis.findings, [] as [Finding; 0]);
+    assert_eq!(diagnosis.unchecked, [] as [Unchecked; 0]);
 }
 
 // -------------------------------------------------------------- empty study
@@ -165,6 +166,42 @@ fn empty_diagnosis_when_nothing_is_wrong() {
         "expected no findings, got {:#?}",
         diagnosis.findings
     );
+    assert_eq!(
+        diagnosis.unchecked,
+        [] as [Unchecked; 0],
+        "every rule ran, so this is a real all-clear"
+    );
+
+    // Without the sampler, the same study's silence is not an all-clear for
+    // the two sampler rules, and the diagnosis says so.
+    let blind = Diagnosis::compute(&view, None);
+    assert!(blind.findings.is_empty(), "{:#?}", blind.findings);
+    let kinds: Vec<&str> = blind.unchecked.iter().map(|check| check.kind).collect();
+    assert_eq!(kinds, ["SamplerMismatch", "BudgetStarved"]);
+}
+
+/// Below `Inert`'s own trial floor the rule did not run, and the diagnosis
+/// names it with the count it needs, ahead of the sampler rules.
+#[test]
+fn inert_below_its_floor_is_reported_unchecked() {
+    let dist = Distribution::float(-10.0, 10.0).unwrap();
+    let trials: Vec<FrozenTrial> = (0_u64..16)
+        .map(|i| {
+            let x = -10.0 + f64::from(u32::try_from(i).unwrap()) * (20.0 / 15.0);
+            complete(i, vec![x * x], &[("x", ParamValue::F64(x), dist.clone())])
+        })
+        .collect();
+    let view = view_of(vec![Direction::Minimize], trials);
+    let diagnosis = Diagnosis::compute(&view, None);
+    assert!(!diagnosis.insufficient_data);
+    assert_eq!(
+        diagnosis.unchecked.first(),
+        Some(&Unchecked {
+            kind: "Inert",
+            reason: format!("needs at least {MIN_TRIALS_FOR_INERT} completed trials (16 so far)"),
+        })
+    );
+    assert_eq!(diagnosis.unchecked.len(), 3);
 }
 
 // ------------------------------------------------------------ variable_params
@@ -482,6 +519,23 @@ fn interior_requires_at_least_half_the_top_set_to_have_recorded_the_parameter() 
     assert!(
         diagnosis.findings.is_empty(),
         "a parameter 1 of 8 top-set trials recorded must not earn any finding, got {:#?}",
+        diagnosis.findings
+    );
+}
+
+#[test]
+fn one_member_top_set_does_not_trigger_interior() {
+    let dist = Distribution::float(0.0, 100.0).unwrap();
+    let trial = complete(0, vec![1.0], &[("x", ParamValue::F64(50.0), dist)]);
+    let view = view_of(vec![Direction::Minimize], vec![trial]);
+    let diagnosis = Diagnosis::compute(&view, Some(SamplerChoice::Random));
+    assert!(
+        find(&diagnosis, "x", |rule| matches!(
+            rule,
+            Rule::Interior { .. }
+        ))
+        .is_none(),
+        "one observation must not establish a concentrated top set: {:#?}",
         diagnosis.findings
     );
 }

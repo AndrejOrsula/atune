@@ -174,6 +174,12 @@ pub trait Sampler: Send + Sync {
     /// History-dependent samplers update their model here. The default does
     /// nothing, which is correct for every stateless sampler.
     ///
+    /// This runs inside the study's finalization. It must not block on a
+    /// [`Study::optimize`](crate::study::Study::optimize) of the same study
+    /// (for example by joining the thread running it): that loop's `ask` is
+    /// refused with backpressure until this returns, and it retries rather
+    /// than fails, so neither ever finishes.
+    ///
     /// # Errors
     ///
     /// [`Error::Sampler`] on failure. A failure

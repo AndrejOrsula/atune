@@ -14,6 +14,17 @@ Control and completion evidence contain an immutable artifact SHA and an
 explicit independent-review assertion. This checker validates their shape
 and binds the supplied hashes to the capture, but it does not read those
 external artifacts or replace the required human-independent review.
+
+The control mode (``--control-log``) accepts a leak report without a
+baseline when a control process from the same job reproduces it: the
+installed-wheel lifecycle probe's own file, run on the same sanitizer
+interpreter with ``--atune-free-control``, which imports NumPy through the
+probe's call chain, holds the NumPy capsule references rust-numpy holds, and
+never imports atune. Every probe leak stack must appear in the control's
+report with the same kind and the same full normalized frames, and with no
+more bytes or objects. No totals are subtracted, nothing matches by library
+or function name, and a stack with an unresolved frame or a frame in atune's
+package never passes.
 """
 
 from __future__ import annotations
@@ -31,6 +42,12 @@ REPORT_SCHEMA = "atune-python-safety-report/v1"
 IDENTITY_SCHEMA = "atune-python-safety-identity/v2"
 BASELINE_SCHEMA = "atune-python-safety-baseline/v1"
 COMPLETION_SCHEMA = "atune-python-safety-completion/v1"
+LIFECYCLE_SCHEMA = 1
+LIFECYCLE_PROBE = "atune.python.lifecycle"
+# Mirrors RUST_NUMPY_PINNED_CAPSULES in crates/atune_py/tests/safety/lifecycle.py:
+# rust-numpy 0.30's `get_numpy_api` keeps one reference to each NumPy C-API
+# capsule it uses and never releases it.
+RUST_NUMPY_PINNED_REFERENCES = ("numpy._core.multiarray._ARRAY_API",)
 
 REQUIRED_IDENTITY_KEYS = (
     "source_archive",
@@ -108,9 +125,14 @@ def _meaningful_frame_body(body: str) -> bool:
 
 def _contains_unresolved_placeholder(body: str) -> bool:
     lowered = body.casefold()
+    # A hyphen joins the word to a name, as in the target triple of LLVM's
+    # runtime directory (`lib/x86_64-unknown-linux-gnu/libclang_rt.asan.so`),
+    # so it does not make a placeholder.
     return bool(
         "??" in lowered
-        or re.search(r"(?<!\w)(?:unknown|unresolved)(?:[_\s-]+module)?(?!\w)", lowered)
+        or re.search(
+            r"(?<![\w-])(?:unknown|unresolved)(?:[_\s-]+module)?(?![\w-])", lowered
+        )
         or re.search(r"[<(]\s*not[_\s-]+found\s*[>)]", lowered)
     )
 
@@ -964,6 +986,238 @@ def classify_report(
     return result
 
 
+def _evidence_field(evidence: dict[str, Any], key: str, label: str) -> Any:
+    if key not in evidence:
+        raise SafetyError(f"evidence_invalid: {label}.{key} is required")
+    return evidence[key]
+
+
+def _evidence_object(evidence: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    value = _evidence_field(evidence, key, label)
+    if not isinstance(value, dict):
+        raise SafetyError(f"evidence_invalid: {label}.{key} must be an object")
+    return value
+
+
+def _validate_lifecycle_evidence(
+    evidence: object, label: str, mode: str
+) -> dict[str, Any]:
+    if not isinstance(evidence, dict):
+        raise SafetyError(f"evidence_invalid: {label} must be an object")
+    expected = (
+        ("schema", LIFECYCLE_SCHEMA),
+        ("probe", LIFECYCLE_PROBE),
+        ("mode", mode),
+    )
+    for key, value in expected:
+        actual = _evidence_field(evidence, key, label)
+        if type(actual) is not type(value) or actual != value:
+            raise SafetyError(
+                f"evidence_invalid: {label}.{key} must be {value!r}, got {actual!r}"
+            )
+    if _evidence_field(evidence, "passed", label) is not True:
+        raise SafetyError(f"evidence_invalid: {label}.passed must be true")
+    allocator = _evidence_object(evidence, "allocator", label)
+    if allocator.get("requested") != "sanitizer":
+        raise SafetyError(
+            f"evidence_invalid: {label}.allocator.requested must be 'sanitizer'"
+        )
+    if allocator.get("asan_runtime_loaded") is not True:
+        raise SafetyError(
+            f"evidence_invalid: {label}.allocator.asan_runtime_loaded must be true"
+        )
+    config = _evidence_object(evidence, "config", label)
+    if config.get("memory_observer") != "none":
+        raise SafetyError(
+            f"evidence_invalid: {label}.config.memory_observer must be 'none'"
+        )
+    numpy = _evidence_object(evidence, "numpy", label)
+    if numpy.get("installed") is not True:
+        raise SafetyError(f"evidence_invalid: {label}.numpy.installed must be true")
+    _evidence_object(evidence, "interpreter", label)
+    _evidence_object(evidence, "package", label)
+    return evidence
+
+
+def validate_control_evidence(
+    probe_evidence: object, control_evidence: object
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check that two lifecycle reports are a probe and its atune-free control."""
+
+    probe = _validate_lifecycle_evidence(probe_evidence, "probe", "normal")
+    control = _validate_lifecycle_evidence(
+        control_evidence, "control", "atune-free-control"
+    )
+    if probe.get("acceptance_scope") != "ownership_only":
+        raise SafetyError(
+            "evidence_invalid: probe.acceptance_scope must be 'ownership_only'"
+        )
+    package = probe["package"]
+    if package.get("installed") is not True:
+        raise SafetyError("evidence_invalid: probe.package.installed must be true")
+    _require_non_empty_string(
+        package.get("origin"), "probe.package.origin", "evidence_invalid"
+    )
+    if control["package"].get("installed") is not False:
+        raise SafetyError("evidence_invalid: control.package.installed must be false")
+    atune_modules = _evidence_field(control, "atune_modules", "control")
+    if not isinstance(atune_modules, list) or atune_modules:
+        raise SafetyError(
+            "evidence_invalid: control.atune_modules must be an empty list, "
+            f"got {atune_modules!r}"
+        )
+    pinned = _evidence_field(control, "pinned_references", "control")
+    if pinned != list(RUST_NUMPY_PINNED_REFERENCES):
+        raise SafetyError(
+            "evidence_invalid: control.pinned_references must be "
+            f"{list(RUST_NUMPY_PINNED_REFERENCES)!r}, got {pinned!r}"
+        )
+    for key in ("interpreter", "numpy", "allocator", "config"):
+        if _canonical_json(control[key]) != _canonical_json(probe[key]):
+            raise SafetyError(
+                f"evidence_invalid: control.{key} differs from probe.{key}"
+            )
+    return probe, control
+
+
+def _control_result(
+    identity: dict[str, Any], process_status: int, control_status: int
+) -> dict[str, Any]:
+    result = _empty_result(identity, process_status)
+    result["control_status"] = control_status
+    result["control_summary"] = None
+    result["reproduced_stacks"] = 0
+    return result
+
+
+def _grouped_findings(
+    findings: list[dict[str, Any]],
+) -> dict[tuple[str, tuple[str, ...]], dict[str, int]]:
+    grouped: dict[tuple[str, tuple[str, ...]], dict[str, int]] = {}
+    for finding in findings:
+        totals = grouped.setdefault(_finding_key(finding), {"bytes": 0, "objects": 0})
+        totals["bytes"] += finding["bytes"]
+        totals["objects"] += finding["objects"]
+    return grouped
+
+
+def classify_against_control(
+    log: str,
+    process_status: int,
+    probe_evidence: object,
+    control_log: str,
+    control_status: int,
+    control_evidence: object,
+) -> dict[str, Any]:
+    """Classify one probe log against its same-job atune-free control.
+
+    A clean status-zero probe is accepted. A leak report must keep status
+    one, and each of its exact stacks must appear in the control's report
+    with no more bytes or objects.
+    """
+
+    for name, status in (
+        ("process_status", process_status),
+        ("control_status", control_status),
+    ):
+        if not isinstance(status, int) or isinstance(status, bool):
+            result = _control_result({}, -1, -1)
+            result["classification"] = "invalid_input"
+            result["errors"] = [f"{name}_invalid: {name} must be an integer"]
+            return result
+    try:
+        probe, _ = validate_control_evidence(probe_evidence, control_evidence)
+    except SafetyError as error:
+        result = _control_result({}, process_status, control_status)
+        result["classification"] = "invalid_input"
+        result["errors"] = [str(error)]
+        return result
+
+    identity = {key: probe[key] for key in ("interpreter", "numpy", "package")}
+    result = _control_result(identity, process_status, control_status)
+    try:
+        parsed = parse_report(log)
+    except SafetyError as error:
+        result["classification"] = "invalid_input"
+        result["errors"].append(str(error))
+        return result
+    try:
+        control = parse_report(control_log)
+    except SafetyError as error:
+        result["classification"] = "invalid_input"
+        result["errors"].append(f"control: {error}")
+        return result
+    result["findings"] = parsed["findings"]
+    result["summary"] = parsed["summary"]
+    result["control_summary"] = control["summary"]
+
+    expected_control_status = 0 if control["kind"] == "clean" else 1
+    if control_status != expected_control_status:
+        result["errors"].append(
+            f"control_exit_status: a {control['kind']} control report requires "
+            f"status {expected_control_status}, got {control_status}"
+        )
+    if parsed["kind"] == "clean":
+        if process_status != 0:
+            result["errors"].append(
+                "process_exit_status: clean process exited with status "
+                f"{process_status}"
+            )
+        if result["errors"]:
+            return result
+        result["classification"] = "clean"
+        result["accepted"] = True
+        return result
+    if process_status != 1:
+        result["errors"].append(
+            "process_exit_status: leak report requires unsuppressed status 1, "
+            f"got {process_status}"
+        )
+        return result
+
+    atune_directory = str(Path(probe["package"]["origin"]).parent) + "/"
+    for finding in parsed["findings"]:
+        signature = finding["signature"]
+        if any(_contains_unresolved_placeholder(frame) for frame in signature):
+            result["errors"].append(
+                f"unresolved_frame: {finding['kind']} stack {list(signature)!r} "
+                "cannot be attributed"
+            )
+        if any(atune_directory in frame for frame in signature):
+            result["errors"].append(
+                f"atune_frame: {finding['kind']} stack {list(signature)!r} is in "
+                "atune's package"
+            )
+    # Like the baseline mode, each exact stack is bounded on its own; the
+    # control's records bound the probe's, and no totals are subtracted.
+    reproduced = _grouped_findings(control["findings"])
+    grouped = _grouped_findings(parsed["findings"])
+    for key, totals in grouped.items():
+        bound = reproduced.get(key)
+        if bound is None:
+            result["errors"].append(
+                "unreproduced_stack: the atune-free control has no "
+                f"{key[0]} stack {list(key[1])!r}"
+            )
+            continue
+        if totals["objects"] > bound["objects"]:
+            result["errors"].append(
+                f"count_increase: {key[0]} stack has {totals['objects']} objects, "
+                f"the atune-free control has {bound['objects']}"
+            )
+        if totals["bytes"] > bound["bytes"]:
+            result["errors"].append(
+                f"bytes_increase: {key[0]} stack has {totals['bytes']} bytes, "
+                f"the atune-free control has {bound['bytes']}"
+            )
+    if result["errors"]:
+        return result
+    result["classification"] = "control_reproduced"
+    result["accepted"] = True
+    result["reproduced_stacks"] = len(grouped)
+    return result
+
+
 def _read_bytes(path: str, stream: BinaryIO) -> bytes:
     if path == "-":
         return stream.read()
@@ -993,6 +1247,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline")
     parser.add_argument("--completion")
     parser.add_argument("--stdout")
+    parser.add_argument("--probe-evidence", dest="probe_evidence")
+    parser.add_argument("--control-log", dest="control_log")
+    parser.add_argument("--control-exit-status", dest="control_exit_status")
+    parser.add_argument("--control-evidence", dest="control_evidence")
     return parser
 
 
@@ -1012,11 +1270,80 @@ def _cli_error(message: str) -> int:
     return 1
 
 
+def _control_main(args: argparse.Namespace) -> int:
+    missing = [
+        name
+        for name, value in (
+            ("--log", args.log),
+            ("--exit-status", args.exit_status),
+            ("--probe-evidence", args.probe_evidence),
+            ("--control-exit-status", args.control_exit_status),
+            ("--control-evidence", args.control_evidence),
+        )
+        if value is None
+    ]
+    if missing:
+        return _cli_error("arguments_missing: " + ", ".join(missing))
+    if any(
+        value is not None
+        for value in (args.identity, args.baseline, args.completion, args.stdout)
+    ):
+        return _cli_error(
+            "arguments_invalid: --control-log cannot be combined with "
+            "--identity, --baseline, --completion or --stdout"
+        )
+    paths = (args.log, args.probe_evidence, args.control_log, args.control_evidence)
+    if "-" in paths:
+        return _cli_error("arguments_invalid: control mode reads files, not stdin")
+    statuses: list[int] = []
+    for name, value in (
+        ("process_status", args.exit_status),
+        ("control_status", args.control_exit_status),
+    ):
+        try:
+            statuses.append(int(value))
+        except (TypeError, ValueError):
+            return _cli_error(f"{name}_invalid: expected an integer")
+    try:
+        log = _decode_log(_read_bytes(args.log, sys.stdin.buffer), args.log)
+        control_log = _decode_log(
+            _read_bytes(args.control_log, sys.stdin.buffer), args.control_log
+        )
+        probe_evidence = load_json(Path(args.probe_evidence))
+        control_evidence = load_json(Path(args.control_evidence))
+    except SafetyError as error:
+        return _cli_error(str(error))
+    result = classify_against_control(
+        log,
+        process_status=statuses[0],
+        probe_evidence=probe_evidence,
+        control_log=control_log,
+        control_status=statuses[1],
+        control_evidence=control_evidence,
+    )
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["accepted"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
     except SafetyError as error:
         return _cli_error(str(error))
+    if args.control_log is not None:
+        return _control_main(args)
+    if any(
+        value is not None
+        for value in (
+            args.probe_evidence,
+            args.control_exit_status,
+            args.control_evidence,
+        )
+    ):
+        return _cli_error(
+            "arguments_invalid: --probe-evidence, --control-exit-status and "
+            "--control-evidence need --control-log"
+        )
     missing = [
         name
         for name, value in (

@@ -347,7 +347,12 @@ pub(super) fn callable_block(
     member: &Member,
     indent: usize,
 ) -> Result<String> {
-    let MemberKind::Callable { params, is_method } = &member.kind else {
+    let MemberKind::Callable {
+        params,
+        is_method,
+        is_class_method,
+    } = &member.kind
+    else {
         return Err(unclassifiable(format!("`{dotted}` is not a callable")));
     };
     let types = table
@@ -357,7 +362,7 @@ pub(super) fn callable_block(
 
     let mut rendered: Vec<String> = Vec::with_capacity(params.len() + 1);
     if *is_method {
-        rendered.push("self".to_owned());
+        rendered.push(if *is_class_method { "cls" } else { "self" }.to_owned());
     }
     let mut star_written = false;
     for param in params {
@@ -389,6 +394,9 @@ pub(super) fn callable_block(
 
     let pad = " ".repeat(indent);
     let mut out = String::new();
+    if *is_class_method {
+        let _ = writeln!(out, "{pad}@classmethod");
+    }
     let signature = format!(
         "{pad}def {}({}) -> {}:",
         member.name,

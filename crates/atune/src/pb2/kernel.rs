@@ -109,12 +109,22 @@ impl TvKernel {
 
     /// The covariance between augmented points `(t, theta)` and `(t2, theta2)`.
     ///
-    /// `temporal(|t − t2|, ε) · matern52(‖theta − theta2‖, ℓ, σ_f²)`; a length
-    /// mismatch between `theta` and `theta2` is handled by
-    /// [`euclidean_distance`] (walks the shorter
-    /// prefix — the well-formed caller never passes one).
+    /// `temporal(|t − t2|, ε) · matern52(‖theta − theta2‖, ℓ, σ_f²)`.
+    ///
+    /// **Precondition:** `theta` and `theta2` have the same length. The
+    /// distance is only defined between equal-width points, so this stays
+    /// infallible and leaves the check to its callers — [`TvGp`](super::TvGp)'s
+    /// constructors refuse ragged training rows before any kernel work. The
+    /// precondition is asserted in debug builds; a release build that is handed
+    /// a mismatch compares the shorter common prefix
+    /// ([`euclidean_distance`]'s behaviour), which is wrong but never a panic.
     #[must_use]
     pub fn eval(&self, t: f64, theta: &[f64], t2: f64, theta2: &[f64]) -> f64 {
+        debug_assert_eq!(
+            theta.len(),
+            theta2.len(),
+            "the TV kernel compares points of equal width"
+        );
         let spatial = matern52(
             euclidean_distance(theta, theta2),
             self.lengthscale,

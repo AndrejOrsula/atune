@@ -16,7 +16,7 @@ dependency of shipped packages.
 | `cargo dev run-examples` | Every example under `examples/rust/` runs | the workspace |
 | `cargo dev check-api-links` | API-map Rust paths resolve in rustdoc; facade pages are claimed; Python and CLI anchors exist | a fresh `cargo doc` and built `site/` |
 | `cargo dev check-guide-links` | Each prose citation of the guide names an existing `docs/**/*.md` page | nothing |
-| `cargo dev check-lints` | `atune_py`'s lint table mirrors the workspace table and its `unsafe` matches the recorded inventory | nothing |
+| `cargo dev check-lints` | `atune_py`'s lint table mirrors the workspace table, its `unsafe` matches the recorded inventory, and source suppression counts stay at or below ceilings that only go down | nothing |
 
 Command flags and failure behavior are documented by the command definitions in
 [`src/main.rs`](src/main.rs); `cargo dev <command> --help` prints them.

@@ -46,6 +46,7 @@ page going quietly stale.
 | Look up a flag, a default or an output format | [CLI reference](../reference/cli.md) — the binary itself exits `2` on a usage error, `3` when `atune doctor` has findings, and `1` on any other |
 | Write a search space that is more than two float ranges | [Search spaces](../concepts/search-spaces.md), and the [DSL reference](../reference/space-dsl.md) for the grammar |
 | Add trials to yesterday's study, or spread them over machines | [Resume and scale](resume-and-scale.md) |
+| Run each trial on a host a spacedeck fleet manages | [Run trials through spacedeck](spacedeck-executor.md) |
 | Stop a hopeless trial early instead of running it to the end | [Prune and schedule](prune-and-schedule.md) |
 | Read the study once the run is over | [Inspect a study](inspect-a-study.md) |
 | Ask whether your ranges themselves cost you budget | [Read a doctor report](read-a-doctor-report.md) |

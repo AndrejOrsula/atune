@@ -35,10 +35,13 @@ use crate::study::Direction;
 /// pruning that makes WFG fast in practice.
 ///
 /// Exact hypervolume is `#P`-hard in the number of objectives, and WFG's worst
-/// case is exponential in it. It is practical for the population sizes a
-/// sampler works with (tens to a few hundred points in 4–6 objectives); it is
-/// not a tool for scoring ten thousand points in ten objectives. That is why
-/// this is a separate entry point rather than a change to [`hypervolume`].
+/// case is exponential in it. Its recursive slicing also makes runtime grow
+/// with the number of points; pruning often reduces the rows passed to later
+/// recursive calls, but does not make point count irrelevant. It is practical
+/// for the population sizes a sampler works with (tens to a few hundred points
+/// in 4–6 objectives); it is not a tool for scoring ten thousand points in ten
+/// objectives. That is why this is a separate entry point rather than a change
+/// to [`hypervolume`].
 ///
 /// Near the exponent limits, volume arithmetic uses scaled exponents with
 /// `f64` precision. A final result that overflows `f64` is reported as `+∞`;

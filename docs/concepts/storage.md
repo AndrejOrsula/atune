@@ -165,7 +165,10 @@ intent when requeue is enabled. A renewal racing that commit leaves either the
 live owner intact or exactly one complete stale failure. A sweeper that holds an
 exclusive lock every worker of the study also takes may declare it
 (`FailoverPolicy::with_exclusive_owner`): no other live owner can exist, so one
-observation suffices and the grace period is skipped.
+observation suffices and the grace period is skipped. A worker treats its own
+lease as lost only when renewal reports `LeaseLost` or keeps failing for 30 s
+after the last success; a transient renewal error is retried, and the fenced
+terminal write decides who owns the trial.
 
 Built-in backends read a `StudySnapshot` from one backend read epoch; remote
 storage may page that immutable result. A custom backend using the default

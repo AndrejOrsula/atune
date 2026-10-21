@@ -14,6 +14,7 @@ use super::niching::{
 use super::{DEFAULT_DIVIDING_PARAMETER, Individual, MAX_REFERENCE_POINTS, Nsga3, Nsga3State};
 use crate::error::Error;
 use crate::id::{StudyId, TrialId, TrialNumber};
+use crate::sampler::genetic::FitnessCache;
 use crate::sampler::nsga2::{DEFAULT_POPULATION_SIZE, MAX_POPULATION_SIZE};
 use crate::sampler::{Random, Sampler};
 use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
@@ -21,7 +22,7 @@ use crate::storage::StateBlob;
 use crate::study::Direction::{self, Maximize, Minimize};
 use crate::study::StudyView;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
-use rand::SeedableRng;
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -673,4 +674,143 @@ fn restore_validates_the_blob() {
     sampler.restore_state(&blob).unwrap();
     assert_eq!(*sampler.state.lock().unwrap(), good);
     sampler.reseed(1);
+}
+
+/// NSGA-III's rank-only breeding ranking is cached like NSGA-II's: reused while
+/// the elite is unchanged, recomputed once a generation closes, and every child
+/// equals what an empty cache breeds, bit for bit.
+#[test]
+fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_closed_generation() {
+    let member = |gene: f64, x: f64, y: f64| Individual {
+        genes: vec![gene],
+        values: vec![x, y],
+        constraints: vec![],
+    };
+    let mut state = Nsga3State {
+        population_size: 4,
+        dim: 1,
+        n_objectives: 2,
+        survival_seed: Some(5),
+        elite: vec![
+            member(0.1, 0.0, 1.0),
+            member(0.3, 0.4, 0.4),
+            member(0.5, 1.0, 0.0),
+            member(0.7, 0.8, 0.9),
+        ],
+        ..Nsga3State::default()
+    };
+    let space = unit_space(1);
+    let params = super::Params::defaults();
+    let directions = [Minimize, Minimize];
+    let cache = FitnessCache::default();
+    let mut seed = 0_u64;
+    let mut breed_both = |state: &Nsga3State| {
+        for _ in 0..3 {
+            seed += 1;
+            let mut cached_rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut fresh_rng = ChaCha8Rng::seed_from_u64(seed);
+            let cached = state.breed(&params, &space, &directions, &cache, &mut cached_rng);
+            let fresh = state.breed(
+                &params,
+                &space,
+                &directions,
+                &FitnessCache::default(),
+                &mut fresh_rng,
+            );
+            let bits = |child: &[f64]| child.iter().map(|gene| gene.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&cached), bits(&fresh), "seed {seed}");
+            assert_eq!(cached_rng.random::<u64>(), fresh_rng.random::<u64>());
+        }
+        cache.computed()
+    };
+
+    assert_eq!(breed_both(&state), 1);
+    assert_eq!(breed_both(&state), 1);
+    state.offspring = vec![
+        member(0.2, 0.1, 0.1),
+        member(0.4, 0.2, 0.9),
+        member(0.6, 0.9, 0.2),
+        member(0.8, 0.5, 0.5),
+    ];
+    state.survive(&directions, &das_dennis(2, 3));
+    assert_eq!(state.generation, 1);
+    assert_eq!(breed_both(&state), 2);
+    assert_eq!(breed_both(&state), 2);
+}
+
+/// **An abandoned reservation releases its job.** The study loop fails a
+/// reservation whose claim broke after sampling without calling
+/// `after_trial`, so the sampler learns of it only from the view: the next ask
+/// drops the job of a trial the view reports failed, and only that one; a
+/// trial still running keeps its job.
+#[test]
+fn a_job_the_view_reports_failed_is_released_at_the_next_ask() {
+    let space = unit_space(2);
+    let empty = view(&space, vec![Minimize, Minimize]);
+    let with_trial_0 = |state: TrialState| {
+        let mut view = view(&space, vec![Minimize, Minimize]);
+        let mut trial = FrozenTrial::new(TrialId::new(100), TrialNumber::new(0), STUDY, 0);
+        trial.state = state;
+        view.upsert(trial);
+        view
+    };
+
+    let running = Nsga3::with_population_size(4).unwrap();
+    running.sample_relative(&empty, &meta(0), &space).unwrap();
+    running
+        .sample_relative(&with_trial_0(TrialState::Running), &meta(1), &space)
+        .unwrap();
+    assert_eq!(
+        pending_jobs(&running),
+        [0, 1],
+        "a running trial keeps its job"
+    );
+
+    let abandoned = Nsga3::with_population_size(4).unwrap();
+    abandoned.sample_relative(&empty, &meta(0), &space).unwrap();
+    abandoned
+        .sample_relative(&with_trial_0(TrialState::Failed), &meta(1), &space)
+        .unwrap();
+    assert_eq!(
+        pending_jobs(&abandoned),
+        [1],
+        "the abandoned trial's job is released"
+    );
+}
+
+/// Abandoned reservations cannot fill the bounded pending-job map: once the
+/// view reports them failed, their jobs no longer count against
+/// `MAX_PENDING_JOBS`, so the next ask is served instead of refused with
+/// backpressure for the rest of the study.
+#[test]
+fn abandoned_reservations_cannot_exhaust_the_pending_job_map() {
+    let space = unit_space(2);
+    let sampler = Nsga3::with_population_size(4).unwrap();
+    let cap = u64::try_from(super::MAX_PENDING_JOBS).unwrap();
+    let mut failed = view(&space, vec![Minimize, Minimize]);
+    {
+        let mut state = sampler.state.lock().unwrap();
+        state.dim = space.len();
+        for number in 0..cap {
+            state.record_job(number, vec![0.5; space.len()]).unwrap();
+            let mut trial = FrozenTrial::new(
+                TrialId::new(100 + number),
+                TrialNumber::new(number),
+                STUDY,
+                0,
+            );
+            trial.state = TrialState::Failed;
+            failed.upsert(trial);
+        }
+    }
+    sampler
+        .sample_relative(&failed, &meta(cap), &space)
+        .expect("failed trials' jobs no longer hold the cap");
+    assert_eq!(pending_jobs(&sampler), [cap]);
+}
+
+/// The trial numbers of the jobs `sampler`'s persisted state holds in flight.
+fn pending_jobs(sampler: &Nsga3) -> Vec<u64> {
+    let state: Nsga3State = sampler.state().unwrap().unwrap().decode().unwrap();
+    state.pending.keys().copied().collect()
 }

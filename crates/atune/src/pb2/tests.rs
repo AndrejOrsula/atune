@@ -59,12 +59,18 @@ fn reporter(number: u64) -> TrialMeta {
 /// `(t, θ) → y` improvement rows and the GP path activates. Values at step 2 span
 /// `10..50` so the field is well-ordered.
 fn lineage_population(direction: Direction) -> StudyView {
+    lineage_population_at(direction, 1)
+}
+
+/// [`lineage_population`] with the roots at `root_step` and the children at
+/// `root_step + 1`.
+fn lineage_population_at(direction: Direction, root_step: u64) -> StudyView {
     let mut v = view(direction);
-    // Roots at step 1.
+    // Roots at `root_step`.
     for (n, lr) in [(0_u64, 0.05), (1, 0.10), (2, 0.20)] {
-        v.upsert(member(n, 1, 5.0, lr, None));
+        v.upsert(member(n, root_step, 5.0, lr, None));
     }
-    // Children at step 2, each forked from a root, distinct lr and value.
+    // Children one step later, each forked from a root, distinct lr and value.
     for (n, (value, lr, parent)) in [
         (10.0, 0.04, 0_u64),
         (20.0, 0.08, 1),
@@ -74,7 +80,7 @@ fn lineage_population(direction: Direction) -> StudyView {
     .into_iter()
     .enumerate()
     {
-        v.upsert(member(3 + n as u64, 2, value, lr, Some(parent)));
+        v.upsert(member(3 + n as u64, root_step + 1, value, lr, Some(parent)));
     }
     v
 }
@@ -168,6 +174,43 @@ fn a_terminal_report_is_recorded_but_never_forks() {
         .with_horizon(0)
         .on_report(&v, &reporter(9), 2, &[99.0])
         .unwrap_err();
+}
+
+/// A report *past* the horizon never forks either: the terminal check is
+/// `step >= horizon`, not an equality that only the horizon step itself meets.
+/// At step 4 the same field forks without a horizon and under one past it
+/// (`6`), and continues under every horizon at or before it.
+#[test]
+fn a_report_past_the_horizon_never_forks() {
+    let v = lineage_population_at(Direction::Minimize, 3);
+    let unbounded = Pb2::new(2)
+        .unwrap()
+        .on_report(&v, &reporter(9), 4, &[99.0])
+        .unwrap();
+    assert!(
+        matches!(unbounded, Decision::Fork { .. }),
+        "the step-4 underperformer must fork without a horizon, got {unbounded:?}"
+    );
+    for horizon in [1, 2, 3, 4] {
+        assert_eq!(
+            Pb2::new(2)
+                .unwrap()
+                .with_horizon(horizon)
+                .on_report(&v, &reporter(9), 4, &[99.0])
+                .unwrap(),
+            Decision::Continue,
+            "a step-4 report under horizon {horizon} is terminal"
+        );
+    }
+    assert_eq!(
+        Pb2::new(2)
+            .unwrap()
+            .with_horizon(6)
+            .on_report(&v, &reporter(9), 4, &[99.0])
+            .unwrap(),
+        unbounded,
+        "an interior step-4 report decides as if there were no horizon"
+    );
 }
 
 /// A fully tied population never exploits under the strict default; the
@@ -875,6 +918,37 @@ fn segments_read_every_interval_including_roots_and_fork_anchors() {
     assert_eq!(capped.len(), super::MAX_SEGMENT_OBSERVATIONS);
     assert_eq!(capped[0].time, 300.0, "the newest rows are kept");
     assert_eq!(capped.last().unwrap().time, 45.0);
+}
+
+/// Parents keep training after a fork, so a parent's latest report can come
+/// at or after its child's first. Each child's improvement is measured from
+/// its parent's value at the fork (the parent's latest report before the
+/// child's first, on the absolute step axis), never dropped or anchored to a
+/// post-fork report; a child whose parent stopped at the fork keeps its row.
+#[test]
+fn lineage_observation_uses_parent_value_at_fork_when_parent_keeps_running() {
+    let mut v = view(Direction::Maximize);
+    // Parent 0 forks children 1 and 4 at step 2 and keeps running to step 6.
+    v.upsert(trajectory(0, &[(2, 1.0), (6, 9.0)], 0.1, None));
+    v.upsert(trajectory(1, &[(4, 5.0)], 0.2, Some(0)));
+    // Parent 2 stops at its fork step 2; its child 3 reports at step 4.
+    v.upsert(trajectory(2, &[(2, 2.0)], 0.3, None));
+    v.upsert(trajectory(3, &[(4, 8.0)], 0.4, Some(2)));
+    // Child 4 reports past its parent's last report.
+    v.upsert(trajectory(4, &[(4, 3.0), (8, 7.0)], 0.5, Some(0)));
+    let axes = super::tunable_axes(
+        v.all().next().unwrap(),
+        &std::collections::BTreeSet::default(),
+    );
+    let rows = super::collect_observations(&v, &axes, 0, Direction::Maximize);
+    let got: Vec<(f64, f64, f64)> = rows.iter().map(|o| (o.time, o.y, o.start)).collect();
+    // Child 1: (5 - 1) / (4 - 2) from the parent's step-2 value. Child 3:
+    // (8 - 2) / (4 - 2), as before. Child 4: (7 - 1) / (8 - 2).
+    assert_eq!(got, vec![(4.0, 2.0, 1.0), (4.0, 3.0, 2.0), (8.0, 1.0, 1.0)]);
+
+    let minimized = super::collect_observations(&v, &axes, 0, Direction::Minimize);
+    let got: Vec<(f64, f64)> = minimized.iter().map(|o| (o.y, o.start)).collect();
+    assert_eq!(got, vec![(-2.0, -1.0), (-3.0, -2.0), (-1.0, -1.0)]);
 }
 
 #[test]

@@ -73,10 +73,21 @@ order that fails fastest.
 | 14 | The site builds with no warning | `uv run --with-requirements docs/requirements.txt mkdocs build --strict` |
 | 15 | The `docs.rs` build succeeds | `CARGO_TARGET_DIR=target/docsrs RUSTDOCFLAGS='--cfg docsrs' cargo +nightly doc -p <crate> --all-features --no-deps`, once per published crate (`atune_core`, `atune_derive`, `atune`, `atune_cli`) — **one invocation each, not one over four**: docs.rs builds crates alone, and a unified build is strictly weaker than the thing this gate predicts |
 
+The Rust workflow also runs these checks, which are not numbered local gates:
+
+- `cargo test --locked -p atune_core --doc --no-default-features`
+- `cargo clippy --locked -p atune_core --all-targets --no-default-features -- -D warnings`
+- `cargo check --locked -p atune --all-targets --no-default-features`
+
+Python lock freshness is checked in CI by
+`python3 docs/_build/check_requirements_lock.py` (`docs.yml`) and
+`python3 .github/release/check_python_locks.py` (`release-staging.yml`).
+
 Also run `cargo check --workspace --all-targets --all-features` as the
-workspace-wide all-feature compilation check. Do not run
-`cargo test --workspace --all-features`: `atune_py/extension-module` makes the
-test binary un-linkable; Clippy and this check cover all-feature compilation.
+workspace-wide all-feature compilation check. PyO3's deprecated
+`extension-module` feature is not forwarded through Cargo: maturin sets
+`PYO3_BUILD_EXTENSION_MODULE` only for wheel builds, leaving Rust test binaries
+able to link libpython.
 
 Four traps in that list, each of which has cost this project a bug:
 
@@ -139,13 +150,52 @@ toolchain; restructure the code when the fix is not portable.
 
 ### Command environment
 
-Three command-use traps apply across local runs:
+A local gate predicts CI only when it runs on CI's toolchain with CI's code
+generation. CI runs every gate on Rust 1.92.0 (the `MSRV` variable in
+`.github/workflows/rust.yml`) with no compiler wrapper and no extra
+`rustflags`. The repository deliberately carries no `rust-toolchain.toml`,
+so a local command inherits whatever the host's rustup default and
+`~/.cargo/config.toml` say, and a newer default toolchain disagrees with CI on
+lints. Pin both per session before running the gates:
+
+```sh
+export RUSTUP_TOOLCHAIN=1.92.0     # or prefix each command: cargo +1.92.0 ...
+export RUSTFLAGS=                  # set but empty: host-wide rustflags no longer apply
+export CARGO_BUILD_RUSTC_WRAPPER=  # no sccache or other compiler wrapper
+unset RUSTC_WRAPPER LD_PRELOAD
+export CARGO_TARGET_DIR=target
+```
+
+An empty `RUSTFLAGS` replaces every `build.rustflags` and
+`target.<triple>.rustflags` entry in Cargo's configuration, which is what
+drops a host's `-Ctarget-cpu=native`: code built for the local CPU is not what
+CI or a wheel user runs. A link-only flag can stay, for example
+`RUSTFLAGS=-Clink-arg=-fuse-ld=mold`; code-generation flags (`-Ctarget-cpu`,
+`-Ctarget-feature`, `-Copt-level`) cannot. Newer toolchains are covered by
+the Clippy rule above: stable, 1.98.0, and the 1.92 MSRV.
+
+On a shared or hybrid-core host, also bound parallelism.
+`available_parallelism()` counts SMT siblings and efficiency cores, so the
+defaults oversubscribe a 32-thread desktop part with eight performance cores
+as soon as two sessions build at once:
+
+```sh
+export CARGO_BUILD_JOBS=8   # 8 to 16 on a 32-thread host; fewer under load
+export RUST_TEST_THREADS=8
+```
+
+Three more command-use traps apply across local runs:
 
 - If an ambient `LD_PRELOAD` interferes with a command, run it with
-  `env -u LD_PRELOAD`.
+  `env -u LD_PRELOAD`; the block above already does.
 - Give concurrent Cargo sweeps separate `CARGO_TARGET_DIR` values.
 - Read the test summary for filtered or ignored runs and confirm the expected
   cases actually ran; zero matching tests can still exit successfully.
+
+Wall-clock bounds in tests flake on a loaded host. A timing failure that does
+not reproduce on an idle host is a test defect to report with its panic text,
+not a gate to rerun until it passes; prefer deterministic proofs (marker files,
+events, injected clocks) over elapsed-time assertions in new tests.
 
 ### CI and hooks
 
@@ -170,6 +220,15 @@ the 20-test `atune_core` `snapshot` integration target with
 workspace, OS-backed Journal, `faer`, or PyO3 coverage; the ordinary backend
 suite, targeted sanitizer, and free-threaded-runtime evidence own those
 surfaces. Nothing in this table silently depends on the optional hooks.
+The Cargo hooks build, lint, and test the whole workspace, so a commit that
+touches Rust takes as long as gates 2–4 and 8 together, tens of minutes on a
+loaded host. `pre-commit` stashes unstaged changes while it runs: leave
+tracked files alone until it finishes, and after a failure check what it left
+staged before committing again.
+Format Markdown outside `docs/` with the hook's own pinned `mdformat`
+(`pre-commit run mdformat --files <file>`): newer `mdformat` releases escape
+brackets differently, so a file a newer release accepts can still fail the
+hook. `mdformat` never reflows paragraphs; wrap lines by hand.
 
 Hook revisions in `.pre-commit-config.yaml` are frozen to full upstream commit
 IDs, with the approved release label in a comment. To refresh one, resolve the

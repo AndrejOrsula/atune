@@ -229,7 +229,9 @@ pub(crate) fn patient(patience: u32, scheduler: &Scheduler) -> Scheduler {
 ///
 /// Prunes a trial significantly worse than the incumbent under a paired
 /// signed-rank test at level `alpha`, once at least `min_pairs` reports have
-/// been paired.
+/// been paired. `alpha` must lie strictly between `0` and `1`; anything else
+/// (the endpoints, out-of-range values and `NaN`) surfaces the core error when
+/// the scheduler is built.
 ///
 /// **Neither keyword is Optuna's, and deliberately so.** Optuna's
 /// `WilcoxonPruner(p_threshold=, n_startup_steps=)` names a *significance
@@ -245,13 +247,14 @@ pub(crate) fn wilcoxon(
     // Deliberately not `n_startup_steps`: see the note above — a pair count is
     // not a step count.
     min_pairs: usize,
-) -> Scheduler {
+) -> PyResult<Scheduler> {
     let pruner = atune_facade::scheduler::WilcoxonPruner::new()
         .with_alpha(alpha)
+        .map_err(err_to_py)?
         .with_min_pairs(min_pairs);
-    Scheduler {
+    Ok(Scheduler {
         inner: Arc::new(pruner),
-    }
+    })
 }
 
 /// Population-based training (`atune.schedulers.Pbt`).

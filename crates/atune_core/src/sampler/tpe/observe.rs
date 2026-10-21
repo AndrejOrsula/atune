@@ -24,10 +24,11 @@ impl Tpe {
     ///
     /// Completed and pruned trials contribute their objective; running and
     /// paused trials contribute the **worst observed objective** (the constant
-    /// liar) when it is enabled. A trial that recorded none of `params`, or
-    /// whose objective is not finite, is skipped. With constraints on, each
-    /// observation carries its total violation and pending ones the worst
-    /// observed; otherwise every violation is zero.
+    /// liar) when it is enabled. Trials with no finite objective are skipped.
+    /// Trials with no recorded values for `params` may still contribute to the
+    /// constant-liar maxima. With constraints on, each observation carries its
+    /// total violation and pending ones the worst observed; otherwise every
+    /// violation is zero.
     pub(super) fn gather(
         &self,
         study: &StudyView,
@@ -219,12 +220,14 @@ impl Tpe {
         }
 
         let n = observations.len();
+        // The split size counts completed rows only, exactly as the general
+        // path's `split_good_bad` does; pending rows rank after them.
         let n_good = if self.linear_split {
-            linear_split_point(n)
+            linear_split_point(completed)
         } else {
-            split_point(n, self.gamma)
+            split_point(completed, self.gamma)
         };
-        let (good, bad) = scalar_draws(observations, n_good);
+        let (good, bad) = scalar_draws(observations, completed, n_good);
         let bandwidth = if self.optuna_bandwidth {
             Bandwidth::Optuna
         } else {
@@ -265,7 +268,15 @@ type ScalarObs = (u64, f64, f64, Draw);
 type WeightedDraws = Vec<(Draw, f64)>;
 
 /// Selects the exact stable-rank good set, then restores chronological order.
-fn scalar_draws(observations: Vec<ScalarObs>, n_good: usize) -> (WeightedDraws, WeightedDraws) {
+///
+/// The first `completed` observations are the completed rows and the rest
+/// the constant liar's pending ones (the order [`Tpe::gather_single`] builds);
+/// a pending row ranks after every completed one, as in the general path.
+fn scalar_draws(
+    observations: Vec<ScalarObs>,
+    completed: usize,
+    n_good: usize,
+) -> (WeightedDraws, WeightedDraws) {
     // Select only membership: the original index breaks equal-rank ties
     // exactly like the stable objective sort. Estimators consume both
     // sets in trial-number order. Equal-number rows (possible through serde)
@@ -274,9 +285,9 @@ fn scalar_draws(observations: Vec<ScalarObs>, n_good: usize) -> (WeightedDraws, 
     let mut order: Vec<usize> = (0..n).collect();
     if n_good < n {
         order.select_nth_unstable_by(n_good, |&a, &b| {
-            observations[a]
-                .1
-                .total_cmp(&observations[b].1)
+            (a >= completed)
+                .cmp(&(b >= completed))
+                .then(observations[a].1.total_cmp(&observations[b].1))
                 .then(observations[a].2.total_cmp(&observations[b].2))
                 .then(a.cmp(&b))
         });

@@ -18,7 +18,7 @@ use crate::storage::{
 };
 use crate::study::StudyConfig;
 use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -70,6 +70,65 @@ struct LifecycleEntry {
     heartbeat_seq: u64,
 }
 
+#[cfg(test)]
+std::thread_local! { static OUTBOX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Returns and resets how many outbox records this thread's study-scoped
+/// lookups have visited.
+#[cfg(test)]
+fn take_outbox_visits() -> usize {
+    OUTBOX_VISITS.replace(0)
+}
+
+/// The finalization outbox, with each study's keys indexed beside it.
+///
+/// Records are keyed backend-wide by [`OutboxKey`], which names a trial but
+/// not its study, so "this study's outbox" would otherwise scan every study's
+/// records. [`insert`](Self::insert) is the only way in and nothing is ever
+/// removed, so the index cannot drift from the records; it is cloned with
+/// them, which keeps an atomic import's shadow copy consistent too. Callers
+/// of [`get_mut`](Self::get_mut) must not change a record's `key`.
+#[derive(Debug, Default, Clone)]
+struct Outboxes {
+    records: BTreeMap<OutboxKey, OutboxRecord>,
+    by_study: BTreeMap<StudyId, BTreeSet<OutboxKey>>,
+}
+
+impl Outboxes {
+    fn get(&self, key: &OutboxKey) -> Option<&OutboxRecord> {
+        self.records.get(key)
+    }
+
+    fn get_mut(&mut self, key: &OutboxKey) -> Option<&mut OutboxRecord> {
+        self.records.get_mut(key)
+    }
+
+    /// Stores `record` under its own key, replacing any earlier revision, and
+    /// indexes it under `study`, the owning trial's study.
+    fn insert(&mut self, study: StudyId, record: OutboxRecord) {
+        self.by_study.entry(study).or_default().insert(record.key);
+        self.records.insert(record.key, record);
+    }
+
+    /// Every record, in key order.
+    fn values(&self) -> impl Iterator<Item = &OutboxRecord> {
+        self.records.values()
+    }
+
+    /// `study`'s records, in key order, without visiting another study's.
+    fn of_study(&self, study: StudyId) -> impl Iterator<Item = (&OutboxKey, &OutboxRecord)> {
+        self.by_study
+            .get(&study)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.records.get_key_value(key))
+            .inspect(|_| {
+                #[cfg(test)]
+                OUTBOX_VISITS.set(OUTBOX_VISITS.get() + 1);
+            })
+    }
+}
+
 /// The whole backend's state, guarded by one lock.
 #[derive(Debug, Default, Clone)]
 struct Inner {
@@ -77,7 +136,7 @@ struct Inner {
     trials: BTreeMap<TrialId, TrialEntry>,
     lifecycle: BTreeMap<TrialId, LifecycleEntry>,
     states: BTreeMap<Scope, StateBlob>,
-    outboxes: BTreeMap<OutboxKey, OutboxRecord>,
+    outboxes: Outboxes,
     replacement_effects: BTreeMap<OutboxEffectKey, TrialReservation>,
     next_study: u64,
     next_trial: u64,
@@ -661,11 +720,11 @@ impl Storage for MemStorage {
 
         let mut outboxes = Vec::new();
         if request.includes_outbox() {
-            for record in guard.outboxes.values() {
+            for (key, record) in guard.outboxes.of_study(request.study()) {
                 let trial = guard
                     .trials
-                    .get(&record.key.trial_id())
-                    .ok_or_else(|| no_trial(record.key.trial_id()))?;
+                    .get(&key.trial_id())
+                    .ok_or_else(|| no_trial(key.trial_id()))?;
                 if trial.study == request.study() {
                     outboxes.push(record.clone());
                 }
@@ -1402,5 +1461,318 @@ mod tests {
         let study = storage.create_study(StudyConfig::new("s")).unwrap();
         let clone = Arc::clone(&storage);
         assert_eq!(clone.study_config(study).unwrap().name(), "s");
+    }
+
+    /// The lifecycle write paths: clock stamps, the per-study `seen` gate, and
+    /// the study-keyed outbox index.
+    mod lifecycle_paths {
+        use super::super::{MemStorage, take_outbox_visits};
+        use crate::clock::ManualClock;
+        use crate::error::Error;
+        use crate::id::{StudyId, TrialId, WorkerId};
+        use crate::space::{Distribution, ParamValue};
+        use crate::storage::lifecycle::ParamWrite;
+        use crate::storage::{
+            AbandonRequest, AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor,
+            FailStaleRequest, FencedMutation, FencedMutationRequest, ImportBatch, ImportOutcome,
+            ImportStudy, ImportTrial, OutboxKey, OutboxPageRequest, ReservationOutcome,
+            ReserveAndCreateRequest, SnapshotRequest, Storage, TerminalOutcome, TerminalRequest,
+            TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+        };
+        use crate::study::StudyConfig;
+        use crate::trial::TrialState;
+        use std::sync::Arc;
+
+        fn reserve(storage: &MemStorage, study: StudyId) -> TrialReservation {
+            match storage
+                .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+                .unwrap()
+            {
+                ReservationOutcome::Created(reservation) => reservation,
+                ReservationOutcome::Exhausted => panic!("an unbounded study is never exhausted"),
+            }
+        }
+
+        fn claim(
+            storage: &MemStorage,
+            reservation: TrialReservation,
+            worker: u64,
+            params: Vec<ParamWrite>,
+        ) -> TrialOwnerToken {
+            storage
+                .claim(
+                    ClaimRequest::new(
+                        ClaimTarget::Reservation(reservation),
+                        WorkerId::new(worker),
+                        1,
+                    )
+                    .with_params(params),
+                )
+                .unwrap()
+        }
+
+        /// Reserves, claims and completes one trial, leaving one outbox.
+        fn finish(storage: &MemStorage, study: StudyId) -> TrialId {
+            let reservation = reserve(storage, study);
+            let token = claim(storage, reservation, 1, Vec::new());
+            storage
+                .terminal(TerminalRequest::new(
+                    token,
+                    TerminalOutcome::Complete(vec![0.5]),
+                ))
+                .unwrap();
+            reservation.trial_id()
+        }
+
+        fn float_x() -> ParamWrite {
+            (
+                "x".to_owned(),
+                Distribution::float(0.0, 1.0).unwrap(),
+                ParamValue::F64(0.5),
+            )
+        }
+
+        fn int_x() -> ParamWrite {
+            (
+                "x".to_owned(),
+                Distribution::int(0, 9).unwrap(),
+                ParamValue::I64(3),
+            )
+        }
+
+        /// The keys a full scan attributes to `study`, in key order.
+        fn scanned_keys(storage: &MemStorage, study: StudyId) -> Vec<OutboxKey> {
+            let guard = storage.read().unwrap();
+            guard
+                .outboxes
+                .values()
+                .filter(|record| guard.trials[&record.key.trial_id()].study == study)
+                .map(|record| record.key)
+                .collect()
+        }
+
+        /// Asserts the study index lists exactly what a full scan finds.
+        fn assert_index_matches_a_scan(storage: &MemStorage) {
+            let studies: Vec<StudyId> = storage.read().unwrap().studies.keys().copied().collect();
+            for study in studies {
+                let indexed: Vec<OutboxKey> = storage
+                    .read()
+                    .unwrap()
+                    .outboxes
+                    .of_study(study)
+                    .map(|(key, _)| *key)
+                    .collect();
+                assert_eq!(indexed, scanned_keys(storage, study), "{study}");
+            }
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one scripted multi-study lifecycle, asserted end to end"
+        )]
+        fn lifecycle_stamps_and_the_param_gate_are_unchanged_across_studies() {
+            let clock = Arc::new(ManualClock::new(1_000));
+            let storage = MemStorage::with_clock(Arc::<ManualClock>::clone(&clock));
+            let a = storage.create_study(StudyConfig::new("a")).unwrap();
+            let b = storage.create_study(StudyConfig::new("b")).unwrap();
+
+            // The claim fixes `x` as a float in `a`; `b` keeps its own record
+            // of first distributions and may make `x` an integer.
+            let in_a = reserve(&storage, a);
+            let token_a = claim(&storage, in_a, 1, vec![float_x()]);
+            let in_b = reserve(&storage, b);
+            let token_b = claim(&storage, in_b, 2, Vec::new());
+            storage
+                .fenced_mutate(FencedMutationRequest::new(
+                    token_b,
+                    FencedMutation::WriteParams(vec![int_x()]),
+                ))
+                .unwrap();
+
+            // Inside one study the gate still refuses, and the refusal writes
+            // nothing: not the trial, not the study's feed.
+            let before = storage.sync(a, Cursor::BEGIN).unwrap();
+            assert!(matches!(
+                storage.fenced_mutate(FencedMutationRequest::new(
+                    token_a,
+                    FencedMutation::WriteParams(vec![int_x()]),
+                )),
+                Err(Error::Incompatible { .. })
+            ));
+            assert_eq!(storage.sync(a, Cursor::BEGIN).unwrap(), before);
+            let y = (
+                "y".to_owned(),
+                Distribution::float(0.0, 1.0).unwrap(),
+                ParamValue::F64(0.25),
+            );
+            storage
+                .fenced_mutate(FencedMutationRequest::new(
+                    token_a,
+                    FencedMutation::WriteParams(vec![y]),
+                ))
+                .unwrap();
+            {
+                let guard = storage.read().unwrap();
+                let seen_a: Vec<&str> = guard.studies[&a].seen.keys().map(String::as_str).collect();
+                assert_eq!(seen_a, ["x", "y"]);
+                assert!(matches!(
+                    guard.studies[&a].seen["x"],
+                    Distribution::Float { .. }
+                ));
+                assert!(matches!(
+                    guard.studies[&b].seen["x"],
+                    Distribution::Int { .. }
+                ));
+            }
+
+            // Every finishing write stamps the clock as of its call.
+            clock.advance(10);
+            storage
+                .terminal(TerminalRequest::new(
+                    token_a,
+                    TerminalOutcome::Complete(vec![0.5]),
+                ))
+                .unwrap();
+            clock.advance(10);
+            let spare = reserve(&storage, b);
+            assert!(
+                storage
+                    .abandon(AbandonRequest::new(spare, "unused"))
+                    .unwrap()
+            );
+            clock.advance(10);
+            let observation = storage.observe(in_b.trial_id()).unwrap();
+            assert!(
+                storage
+                    .fail_stale(FailStaleRequest::new(observation, 100, 1, "stale"))
+                    .unwrap()
+            );
+
+            let done = storage.get_trial(in_a.trial_id()).unwrap();
+            assert_eq!(
+                (done.state, done.values.as_deref(), done.finished_at_millis),
+                (TrialState::Complete, Some(&[0.5][..]), Some(1_010))
+            );
+            assert_eq!(done.params.len(), 2);
+            let abandoned = storage.get_trial(spare.trial_id()).unwrap();
+            assert_eq!(
+                (
+                    abandoned.state,
+                    abandoned.error.as_deref(),
+                    abandoned.created_at_millis,
+                    abandoned.finished_at_millis
+                ),
+                (TrialState::Failed, Some("unused"), 1_020, Some(1_020))
+            );
+            let stale = storage.get_trial(in_b.trial_id()).unwrap();
+            assert_eq!(
+                (
+                    stale.state,
+                    stale.error.as_deref(),
+                    stale.finished_at_millis
+                ),
+                (TrialState::Failed, Some("stale"), Some(1_030))
+            );
+
+            // Both outbox-writing finishes landed under their own study.
+            let outbox_of = |study| {
+                storage
+                    .read_snapshot(&SnapshotRequest::new(study).with_outbox())
+                    .unwrap()
+                    .outboxes()
+                    .iter()
+                    .map(|record| record.key.trial_id())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(outbox_of(a), [in_a.trial_id()]);
+            assert_eq!(outbox_of(b), [in_b.trial_id()]);
+            assert_index_matches_a_scan(&storage);
+        }
+
+        #[test]
+        fn a_study_outbox_lookup_visits_only_that_study() {
+            let storage = MemStorage::new();
+            let busy = storage.create_study(StudyConfig::new("busy")).unwrap();
+            let quiet = storage.create_study(StudyConfig::new("quiet")).unwrap();
+            // Interleave the studies so their keys alternate in backend order.
+            let mut expected = Vec::new();
+            for round in 0..40 {
+                finish(&storage, busy);
+                if round % 20 == 0 {
+                    expected.push(finish(&storage, quiet));
+                }
+            }
+            assert_eq!(storage.list_outbox().unwrap().len(), 42);
+            assert_index_matches_a_scan(&storage);
+
+            take_outbox_visits();
+            let snapshot = storage
+                .read_snapshot(&SnapshotRequest::new(quiet).with_outbox())
+                .unwrap();
+            let listed: Vec<TrialId> = snapshot
+                .outboxes()
+                .iter()
+                .map(|record| record.key.trial_id())
+                .collect();
+            assert_eq!(listed, expected);
+            assert_eq!(
+                take_outbox_visits(),
+                2,
+                "a snapshot of one study must not walk another study's outbox"
+            );
+
+            let page = storage
+                .list_outbox_page(OutboxPageRequest::defaults(quiet))
+                .unwrap();
+            let paged: Vec<TrialId> = page
+                .items
+                .iter()
+                .map(|item| item.record.key.trial_id())
+                .collect();
+            assert_eq!(paged, expected);
+            assert!(!page.more);
+            assert_eq!(
+                take_outbox_visits(),
+                2,
+                "an outbox page of one study must not walk another study's outbox"
+            );
+        }
+
+        #[test]
+        fn the_outbox_index_survives_an_atomic_import() {
+            let storage = MemStorage::new();
+            let local = storage.create_study(StudyConfig::new("local")).unwrap();
+            finish(&storage, local);
+            let trial = |outcome| ImportTrial {
+                study: 0,
+                params: Vec::new(),
+                intermediates: Vec::new(),
+                user_attrs: crate::attrs::UserAttrs::default(),
+                constraints: None,
+                outcome,
+            };
+            let batch = ImportBatch {
+                studies: vec![ImportStudy {
+                    config: StudyConfig::new("imported"),
+                    user_attrs: crate::attrs::UserAttrs::default(),
+                }],
+                trials: vec![
+                    trial(ImportOutcome::Complete(vec![0.5])),
+                    trial(ImportOutcome::Failed("boom".into())),
+                    trial(ImportOutcome::Pruned),
+                ],
+            };
+            let result = storage.import_batch(&batch).unwrap();
+            let imported = result.study_ids[0];
+            assert_index_matches_a_scan(&storage);
+            take_outbox_visits();
+            let snapshot = storage
+                .read_snapshot(&SnapshotRequest::new(imported).with_outbox())
+                .unwrap();
+            assert_eq!(snapshot.outboxes().len(), 3);
+            assert_eq!(take_outbox_visits(), 3);
+            assert_eq!(scanned_keys(&storage, local).len(), 1);
+        }
     }
 }

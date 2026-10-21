@@ -24,7 +24,7 @@
 # Candidate imports. The generator emits only names used by each module, in this
 # order, so strict checkers do not report package-only imports in sibling stubs.
 imports = [
-  "from collections.abc import Callable, Iterable, Sequence",
+  "from collections.abc import Callable, Iterable, Mapping, Sequence",
   "from enum import Enum",
   "from typing import Any, TypeAlias, TypeVar",
   "",
@@ -78,6 +78,44 @@ params = { direction = "str | Sequence[str] | None", directions = "str | Sequenc
 [symbols."atune.load_study"]
 returns = "Study"
 params = { storage = "str", name = "str | None", study_name = "str | None", sampler = "samplers.Sampler | None", scheduler = "schedulers.Scheduler | None", pruner = "schedulers.Scheduler | None", fan_sync_steps = "Sequence[int] | None", target_value = "float | None" }
+
+[symbols."atune.Mabc.__init__"]
+returns = "None"
+params = { window = "int", exploration = "float" }
+
+[symbols."atune.PbtLite.__init__"]
+returns = "None"
+params = { period = "int", down = "float", up = "float" }
+
+[symbols."atune.OnlineTuner.__init__"]
+returns = "None"
+params = { clusters = "Mapping[str, Sequence[float]]", direction = "str | StudyDirection", seed = "int", policy = "Mabc | PbtLite | None", flush_every = "int | None" }
+
+[symbols."atune.OnlineTuner.suggest"]
+returns = "dict[str, float]"
+
+[symbols."atune.OnlineTuner.observe"]
+returns = "None"
+params = { round_return = "float" }
+
+[symbols."atune.OnlineTuner.rounds"]
+returns = "int"
+
+[symbols."atune.OnlineTuner.clusters"]
+returns = "int"
+
+[symbols."atune.OnlineTuner.direction"]
+returns = "StudyDirection"
+
+[symbols."atune.OnlineTuner.is_flush_boundary"]
+returns = "bool"
+
+[symbols."atune.OnlineTuner.snapshot"]
+returns = "bytes"
+
+[symbols."atune.OnlineTuner.restore"]
+returns = "None"
+params = { snapshot = "bytes" }
 
 # --- atune.Study -----------------------------------------------------------
 

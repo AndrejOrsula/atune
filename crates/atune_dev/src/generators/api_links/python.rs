@@ -64,7 +64,16 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
                 super::pystub::MemberKind::Class { members, .. } => {
                     for nested in members {
                         let nested_path = format!("{dotted}.{}", nested.name);
-                        symbols.insert(nested_path.clone(), format!("{PYTHON_PAGE}#{nested_path}"));
+                        // `pystub` synthesizes `__init__` from a `#[new]`
+                        // signature, but the live class has no `__init__` of
+                        // its own, so `mkdocstrings` documents the constructor
+                        // on the class heading and mints no member anchor.
+                        let anchor = if nested.name == "__init__" {
+                            &dotted
+                        } else {
+                            &nested_path
+                        };
+                        symbols.insert(nested_path.clone(), format!("{PYTHON_PAGE}#{anchor}"));
                     }
                 }
                 // Recorded, not resolved here: the target may live on a surface

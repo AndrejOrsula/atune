@@ -366,13 +366,7 @@ fn classify(error: Error) -> Result<ImportTrialOutcome> {
 /// Import has no callbacks or external effects. Advance its empty outbox to
 /// `Done`, preserving the existing importer cleanup/recovery semantics.
 fn finish_empty_outbox(lifecycle: &dyn TrialLifecycleStorage, key: OutboxKey) -> Result<()> {
-    for phase in [
-        OutboxPhase::Initial,
-        OutboxPhase::Sampler,
-        OutboxPhase::Scheduler,
-        OutboxPhase::Resume,
-        OutboxPhase::Effects,
-    ] {
+    for phase in OutboxPhase::BEFORE_DONE {
         lifecycle.advance_outbox(OutboxAdvanceRequest::new(key, phase))?;
     }
     Ok(())

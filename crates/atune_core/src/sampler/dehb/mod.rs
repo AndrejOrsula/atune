@@ -122,9 +122,9 @@
 //! honestly](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/). The
 //! populations hold only unit coordinates in `[0, 1]` and their fitness as
 //! `Option<f64>` — and a non-finite loss is refused at selection — so nothing
-//! non-finite ever reaches the JSON state blob (the `StateBlob`-`null` trap,
-//! where a `Some(±∞)` would come back as `None` and silently
-//! turn an evaluated individual into an unevaluated one); the journal's float-exactness
+//! non-finite ever reaches the JSON state blob, which refuses one rather
+//! than write the `null` that would bring a `Some(±∞)` back as `None` and
+//! silently turn an evaluated individual into an unevaluated one; the journal's float-exactness
 //! path round-trips the coordinates bit for bit, which a reopen test proves.
 //!
 //! The blob also carries the **ladder identity** `(min_fidelity, max_fidelity,
@@ -169,6 +169,7 @@
 pub mod de;
 
 use crate::error::{Error, Result};
+use crate::id::TrialNumber;
 use crate::sampler::genetic::evaluated_the_bred_config;
 use crate::sampler::{Random, Sampler, SamplerState};
 use crate::scheduler::{DEFAULT_REDUCTION_FACTOR, RungLadder};
@@ -176,7 +177,7 @@ use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use crate::storage::StateBlob;
 use crate::study::{Direction, StudyView};
-use crate::trial::{FrozenTrial, TrialMeta};
+use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use de::{BoundaryFix, crossover_bin, mutation_rand1, random_unit_vector, sample_distinct};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -491,7 +492,7 @@ impl Sampler for Dehb {
     /// an out-of-bounds panic).
     fn sample_relative(
         &self,
-        _study: &StudyView,
+        study: &StudyView,
         trial: &TrialMeta,
         space: &SpaceSchema,
     ) -> Result<Assignment> {
@@ -504,6 +505,7 @@ impl Sampler for Dehb {
         let vector = {
             let mut state = self.lock_state()?;
             self.ensure_initialised(&mut state, dim, trial.sampler_seed);
+            state.release_failed_jobs(study);
             // A space whose dimension differs from what the populations were
             // sized for (a define-by-run study that drifted its parameter count)
             // cannot ride the fixed-dimension DE engine: fall back to the uniform
@@ -683,12 +685,12 @@ fn normalize_loss(value: f64, direction: Direction) -> f64 {
 /// An unevaluated slot (`None`) always yields to a finite loss; a **non-finite**
 /// loss never replaces anything. `NaN` is the diverged run; `±∞` is the standard
 /// report of a blown-up or infeasible configuration — and it is refused for a
-/// second, load-bearing reason: [`StateBlob`] is JSON, and `serde_json` writes a
-/// non-finite `f64` as `null`, so a stored `Some(±∞)` would come back from a
-/// reopen as `None`. The individual would silently change meaning from
-/// "evaluated, infinitely bad" to "never evaluated", and the resumed run would
-/// breed differently from the one it claims to continue. Refusing it here is
-/// what makes the module's "nothing non-finite ever reaches the blob" true.
+/// second, load-bearing reason: [`StateBlob`] is JSON, which has no spelling for
+/// a non-finite `f64`, so [`StateBlob::encode`] refuses a stored `Some(±∞)` and
+/// the sampler state could no longer be persisted (`serde_json` alone would
+/// write `null`, and the individual would come back from a reopen as "never
+/// evaluated"). Refusing it here is what makes the module's "nothing non-finite
+/// ever reaches the blob" true.
 fn should_replace(current: Option<f64>, loss: f64) -> bool {
     if !loss.is_finite() {
         return false;
@@ -844,10 +846,17 @@ struct DehbState {
     /// time, so consecutive promotions into the same rung are **distinct** even
     /// before any of them has reported back. Without it every promotion in a
     /// rung would hand out the same single best lower-fidelity config, and the
-    /// rung would evaluate one point `n` times.
+    /// rung would evaluate one point `n` times. A refill also skips every
+    /// vector an in-flight job of that rung carries (see
+    /// [`trial_jobs`](DehbState::trial_jobs)), so a promotion that has left the
+    /// queue is not re-issued before its trial reports.
     promotion_queue: Vec<Vec<Vec<f64>>>,
     /// The still-in-flight jobs, `trial number → job`, so
     /// [`after_trial`](Sampler::after_trial) can select against the right slot.
+    ///
+    /// Also the record of which promotions are in flight: a job's fidelity and
+    /// vector reserve that configuration at that rung until the job leaves the
+    /// map.
     trial_jobs: BTreeMap<u64, Job>,
 }
 
@@ -872,7 +881,7 @@ struct SubPop {
     vectors: Vec<Vec<f64>>,
     /// Each individual's fitness (a loss, smaller better); `None` = unevaluated.
     /// `Option<f64>` rather than a `f64::INFINITY` sentinel keeps the JSON state
-    /// blob free of the non-finite values that would round-trip as `null`.
+    /// blob free of the non-finite values [`StateBlob::encode`] refuses.
     fitness: Vec<Option<f64>>,
 }
 
@@ -1082,23 +1091,27 @@ impl DehbState {
     /// fidelity `i`, refilling the queue when it runs dry.
     ///
     /// A refill takes the best `num_configs` evaluated individuals of the lower
-    /// fidelity that the higher one does not already hold — "not already held"
-    /// keeps the higher population diverse and avoids re-evaluating a point it
-    /// has already seen (the reference's diversity rule). `None` when there is
-    /// nothing to promote (nothing evaluated below yet, or everything below is
-    /// already up here), and the caller then breeds by DE instead.
+    /// fidelity that are not already **reserved** at fidelity `i` (see
+    /// [`is_reserved_at`](Self::is_reserved_at)): held by its population, still
+    /// queued, or in flight there. "Not already held" keeps the higher
+    /// population diverse and avoids re-evaluating a point it has already seen
+    /// (the reference's diversity rule); "not in flight" keeps a promotion that
+    /// has left the queue but not yet reported from being handed out a second
+    /// time when the queue refills before its trial finishes. `None` when there
+    /// is nothing to promote (nothing evaluated below yet, or everything below
+    /// is already reserved up here), and the caller then breeds by DE instead.
     fn take_promotion(&mut self, lower: usize, i: usize, num_configs: usize) -> Option<Vec<f64>> {
         if self.promotion_queue.get(i).is_some_and(Vec::is_empty) {
             // Clone out of the immutable borrow before touching the queue.
-            let fresh: Vec<Vec<f64>> = match self.subpops.get(i) {
-                Some(higher) => self
-                    .evaluated_sorted(lower)
+            let fresh: Vec<Vec<f64>> = if self.subpops.get(i).is_some() {
+                self.evaluated_sorted(lower)
                     .into_iter()
+                    .filter(|(_, vector)| !self.is_reserved_at(i, vector))
                     .map(|(_, vector)| vector.to_vec())
-                    .filter(|vector| !higher.vectors.iter().any(|held| held == vector))
                     .take(num_configs.max(1))
-                    .collect(),
-                None => Vec::new(),
+                    .collect()
+            } else {
+                Vec::new()
             };
             if let Some(queue) = self.promotion_queue.get_mut(i) {
                 *queue = fresh;
@@ -1109,6 +1122,54 @@ impl DehbState {
             return None;
         }
         Some(queue.remove(0))
+    }
+
+    /// Whether `vector` is already spoken for at fidelity `i`: held by its
+    /// subpopulation, waiting in its promotion queue, or the configuration of a
+    /// still-in-flight job that targets it.
+    ///
+    /// The in-flight part needs no state of its own: [`trial_jobs`] already
+    /// persists every pending job's fidelity and vector, so the reservation is
+    /// released exactly when the job leaves the map — at
+    /// [`after_trial`](Sampler::after_trial) for a completed, pruned or failed
+    /// trial, or at the next ask for a trial the view reports failed without
+    /// ever being told back ([`release_failed_jobs`](Self::release_failed_jobs))
+    /// — and a snapshot carries it across a restore.
+    ///
+    /// [`trial_jobs`]: DehbState::trial_jobs
+    fn is_reserved_at(&self, i: usize, vector: &[f64]) -> bool {
+        let held = self
+            .subpops
+            .get(i)
+            .is_some_and(|sub| sub.vectors.iter().any(|held| held == vector));
+        let queued = self
+            .promotion_queue
+            .get(i)
+            .is_some_and(|queue| queue.iter().any(|queued| queued == vector));
+        let in_flight = self
+            .trial_jobs
+            .values()
+            .any(|job| job.fidelity == i && job.vector == vector);
+        held || queued || in_flight
+    }
+
+    /// Drops the pending job of every trial `study` already reports
+    /// [`Failed`](TrialState::Failed).
+    ///
+    /// A failed trial's job is normally consumed by
+    /// [`after_trial`](Sampler::after_trial). A reservation the study loop
+    /// abandons after sampling (its claim failed) is marked failed in storage
+    /// without that callback, so its job would otherwise stay in the map — and
+    /// in every later state blob — for the life of the study, and a promotion
+    /// it held would stay reserved. A failed trial can never be selected on, so
+    /// dropping its job early changes no selection: a later `after_trial` for it
+    /// finds no job and returns, exactly as it would after consuming one.
+    fn release_failed_jobs(&mut self, study: &StudyView) {
+        self.trial_jobs.retain(|&number, _| {
+            study
+                .get(TrialNumber::new(number))
+                .is_none_or(|trial| trial.state != TrialState::Failed)
+        });
     }
 
     /// Steps the cursor: config → rung → bracket iteration.

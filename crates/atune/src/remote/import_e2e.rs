@@ -45,7 +45,7 @@ fn trial(study: usize, outcome: ImportOutcome) -> ImportTrial {
     }
 }
 
-fn multi_chunk_batch() -> ImportBatch {
+fn small_multi_study_batch() -> ImportBatch {
     ImportBatch {
         studies: vec![study("remote-import-a"), study("remote-import-b")],
         trials: vec![
@@ -54,6 +54,28 @@ fn multi_chunk_batch() -> ImportBatch {
             trial(1, ImportOutcome::Complete(vec![0.75])),
         ],
     }
+}
+
+/// A multi-study batch whose trials carry 1 MiB attributes, so the 4 MiB
+/// chunk budget packs several items per chunk and still needs two chunks.
+fn budget_spanning_batch() -> ImportBatch {
+    let mut batch = ImportBatch {
+        studies: vec![study("packed-a"), study("packed-b"), study("packed-c")],
+        trials: Vec::new(),
+    };
+    for (index, value) in [0.5, 0.25, 0.75, 0.125, 0.875, 0.375]
+        .into_iter()
+        .enumerate()
+    {
+        let mut trial = trial(index % 3, ImportOutcome::Complete(vec![value]));
+        trial.intermediates = vec![(0, vec![value * 2.0])];
+        trial.user_attrs.insert(
+            "payload".to_owned(),
+            serde_json::Value::String(format!("{index}").repeat(1024 * 1024)),
+        );
+        batch.trials.push(trial);
+    }
+    batch
 }
 
 #[derive(Debug)]
@@ -202,13 +224,13 @@ fn imported_trials(storage: &MemStorage, id: StudyId) -> Vec<FrozenTrial> {
 }
 
 #[test]
-fn remote_batch_publishes_multiple_wire_chunks_once_in_source_order() {
+fn remote_batch_publishes_packed_chunks_once_in_source_order() {
     let backend = Arc::new(MemStorage::new());
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
     let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
-    let batch = multi_chunk_batch();
+    let batch = small_multi_study_batch();
 
     let result = remote
         .atomic_import()
@@ -218,7 +240,7 @@ fn remote_batch_publishes_multiple_wire_chunks_once_in_source_order() {
     drop(remote);
     let counts = proxy.finish();
 
-    assert_eq!(counts.chunks, batch.studies.len() + batch.trials.len());
+    assert_eq!(counts.chunks, 1, "the small batch packs into one chunk");
     assert_eq!(counts.commits, 1);
     assert_eq!(result.outcomes, vec![ImportTrialOutcome::Committed; 3]);
     let catalog = backend.study_catalog().expect("memory catalog exists");
@@ -247,6 +269,63 @@ fn remote_batch_publishes_multiple_wire_chunks_once_in_source_order() {
             .map(FrozenTrial::single_objective_value)
             .collect::<Vec<_>>(),
         [Some(0.75)]
+    );
+    drop(server);
+}
+
+#[test]
+fn packed_chunks_round_trip_a_budget_spanning_batch_like_a_direct_import() {
+    let batch = budget_spanning_batch();
+    let backend = Arc::new(MemStorage::new());
+    let server =
+        EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
+    let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
+    let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
+    let result = remote
+        .atomic_import()
+        .expect("capability negotiated")
+        .import_batch(&batch)
+        .expect("whole batch commits");
+    drop(remote);
+    let counts = proxy.finish();
+
+    // Six 1 MiB trials exceed one 4 MiB chunk: packing needs exactly two
+    // chunk requests where the old one-item-per-chunk form sent nine.
+    assert_eq!(counts.chunks, 2);
+    assert_eq!(counts.commits, 1);
+
+    let direct = MemStorage::new();
+    let expected = direct
+        .atomic_import()
+        .expect("memory import capability")
+        .import_batch(&batch)
+        .expect("the same batch imports directly");
+    assert_eq!(
+        result, expected,
+        "the remote result matches a direct import"
+    );
+    let summaries = |storage: &MemStorage| {
+        storage
+            .study_catalog()
+            .expect("memory catalog exists")
+            .list_studies()
+            .expect("study list reads")
+    };
+    assert_eq!(summaries(&backend), summaries(&direct));
+    for id in &result.study_ids {
+        assert_eq!(
+            imported_trials(&backend, *id),
+            imported_trials(&direct, *id),
+            "study {id} holds the same trials as a direct import"
+        );
+    }
+    assert_eq!(
+        result
+            .study_ids
+            .iter()
+            .map(|id| imported_trials(&backend, *id).len())
+            .sum::<usize>(),
+        batch.trials.len()
     );
     drop(server);
 }
@@ -499,7 +578,7 @@ fn dropped_commit_ack_is_ambiguous_and_client_does_not_resubmit() {
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
     let proxy = FrameProxy::spawn(server.addr(), true).expect("commit-ack proxy starts");
     let remote = RemoteStorage::connect(proxy.addr).expect("remote connects through proxy");
-    let batch = multi_chunk_batch();
+    let batch = small_multi_study_batch();
 
     let error = remote
         .atomic_import()
@@ -516,7 +595,7 @@ fn dropped_commit_ack_is_ambiguous_and_client_does_not_resubmit() {
     drop(remote);
     let counts = proxy.finish();
 
-    assert_eq!(counts.chunks, batch.studies.len() + batch.trials.len());
+    assert_eq!(counts.chunks, 1, "the small batch packs into one chunk");
     assert_eq!(counts.commits, 1, "ambiguous commit is never retried");
     let catalog = backend.study_catalog().expect("memory catalog exists");
     let summaries = catalog.list_studies().expect("committed catalog reads");

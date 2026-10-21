@@ -237,8 +237,10 @@ impl Error {
 
     /// Returns `true` if retrying the operation may succeed.
     ///
-    /// Lost races are always retryable; nothing else is decided here (a
-    /// retry policy for failed *trials* is a study-level concern).
+    /// Lost races and stale lease observations can be transient. This is a retry
+    /// hint, not a guarantee that replaying an arbitrary operation is safe.
+    /// `Study::optimize` uses it when `ask` fails before the objective runs;
+    /// failed-trial retries are a study-level concern.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         matches!(self, Self::LostRace | Self::LeaseLost)

@@ -23,7 +23,9 @@ def objective(trial: atune.Trial) -> float:
     return x * x
 
 study.optimize(objective, n_trials=100, n_jobs=8)
-print(study.best_trial.value, study.best_trial.params)
+best = study.best_trial  # None until a trial completes
+if best is not None:
+    print(best.value, best.params)
 ```
 
 ## Security boundary
@@ -39,10 +41,11 @@ limits.
 
 - **The live objective path**: `create_study`, `Study.optimize`/`ask`/`tell`,
   the `Trial` suggest API with `report`/`should_stop`/checkpoints, `best_trial`,
-  `FrozenTrial`, and the `Pruned`/`Paused`/`AtuneError` exceptions. The GIL is
-  released around the Rust ask/tell bookkeeping and re-taken only for each
-  objective call, so `n_jobs` gives real parallel bookkeeping with objectives
-  serialized on the GIL.
+  `FrozenTrial`, and the `Pruned`/`Paused`/`AtuneError` exceptions. On
+  GIL-enabled CPython, the GIL is released around Rust ask/tell bookkeeping and
+  re-taken only for each objective call, so `n_jobs` gives real parallel
+  bookkeeping while Python objective calls serialize on the GIL. On
+  free-threaded CPython, that serialization disappears.
 - **Run-loop behavior**: `n_trials=None` runs until something else stops the
   study; `timeout` means start no new trial after the deadline, while any
   in-flight trial finishes. `max_resource=` (keyword-only) stops starting
@@ -56,13 +59,15 @@ limits.
   absent.
 - **Samplers** (`atune.samplers`): `Random`, `Grid` (exhaustive over a
   `search_space` dict), `Tpe`, `Qmc`, `Dehb`, `Nsga2` (multi-objective),
-  `CmaEs`, `GpEi`, `Carbs`, and the `Auto` selection factory. `Auto` takes
+  `Nsga3` (many-objective, with reference-point niching), `CmaEs`, `GpEi`,
+  `Carbs`, and the `Auto` selection factory. `Auto` takes
   explicit distribution descriptions, a trial budget, and directions; it
   selects once using the facade's rule ladder. `Carbs` needs two objectives,
   performance and an explicitly returned positive minimize cost.
-  Every sampler is seedless — determinism is the
+  Every sampler except a scrambled `Qmc` is seedless — determinism is the
   study seed passed to `create_study(seed=...)`, from which every per-trial
-  sampler seed is derived. (`Random` and `Tpe` keep Optuna's `seed=` keyword in
+  sampler seed is derived. `Qmc(scramble=True)` needs its own `seed=`, because
+  a sampler does not see the study seed. (`Random` and `Tpe` keep Optuna's `seed=` keyword in
   their signatures and **raise** if you pass it, naming
   `create_study(seed=...)` — a keyword that was accepted and ignored made those
   scripts quietly mean something else.)
@@ -82,6 +87,14 @@ limits.
   installing parameters. `snapshot()` returns UTF-8 JSON bytes of the complete
   Rust `StateBlob`; `restore(bytes)` requires matching space, seed and settings.
   GP decisions release the GIL; these controllers invoke no Python callbacks.
+- **Online tuning**: `OnlineTuner(clusters, *, direction="maximize", seed=0, policy=None, flush_every=None)` returns an owned dict from each `suggest()`;
+  call `observe(round_return)` once per round. `Mabc` supplies clustered UCB and
+  `PbtLite` deterministic scalar perturbation. Snapshots use the same compact
+  `StateBlob` bytes as Rust; `restore(bytes)` restores in place into a tuner
+  with the same clusters and policy, and the snapshot's direction, seed and
+  flush interval replace its own. Callback-driven `drive_round` and RNG-object
+  `round_rng` are not exposed because Python has no counterpart to those Rust
+  types.
 - **Declared spaces**: `create_study(search_space={name: description, ...})`
   records a fixed space using the same dicts `FrozenTrial.distributions` returns.
   NSGA-II, GP-EI, CARBS, CMA-ES, and DEHB need this to run their joint models or

@@ -123,6 +123,16 @@ impl OutboxPhase {
     pub const fn is_done(self) -> bool {
         matches!(self, Self::Done)
     }
+
+    /// Every phase before [`Done`](Self::Done), in order: the advances that
+    /// take an outbox with no callbacks or effects to `Done`.
+    pub(crate) const BEFORE_DONE: [Self; 5] = [
+        Self::Initial,
+        Self::Sampler,
+        Self::Scheduler,
+        Self::Resume,
+        Self::Effects,
+    ];
 }
 
 /// Alias using the finalization terminology used by lifecycle callers.

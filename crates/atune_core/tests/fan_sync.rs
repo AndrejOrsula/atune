@@ -65,6 +65,11 @@ struct Trace {
 /// A resumable objective: it continues from its replicate's checkpoint,
 /// records one before each report, and reports every 5 steps to 30.
 fn resumable(trace: &Trace, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+    resumable_until(trace, ctx, FINAL_STEP)
+}
+
+/// [`resumable`], reporting up to `last` instead.
+fn resumable_until(trace: &Trace, ctx: &mut TrialCtx<'_>, last: u64) -> Result<Outcome> {
     let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
     let trial = ctx.meta().number.get();
     let replicate = ctx.replicate_index().unwrap();
@@ -78,7 +83,7 @@ fn resumable(trace: &Trace, ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     #[expect(clippy::cast_precision_loss, reason = "a small deterministic jitter")]
     let jitter = (ctx.replicate_seed() % 100) as f64 / 1_000.0;
     let mut step = start;
-    while step < FINAL_STEP {
+    while step < last {
         step += 5;
         ctx.record_checkpoint(step, format!("t{trial}/r{replicate}/s{step}"))?;
         trace.reports.lock().unwrap().push((trial, replicate, step));
@@ -358,6 +363,113 @@ fn a_fork_at_a_sync_step_resumes_each_child_replicate_from_its_parent_replicate(
         })
         .collect();
     assert_eq!(starts, expected);
+}
+
+/// The fidelity budget's charge for `trial`.
+fn trained(study: &Study, trial: TrialId) -> u64 {
+    study
+        .resource_ledger()
+        .unwrap()
+        .trials
+        .iter()
+        .find(|entry| entry.trial == trial)
+        .unwrap()
+        .trained
+}
+
+/// A sequential fan paused after its first run is charged, once it resumes,
+/// for every replicate's steps in both runs, not only those after the pause.
+#[test]
+fn a_resumed_sequential_fan_is_charged_for_both_runs() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(2))
+        .scheduler(Arc::new(PauseTrialZero::default()))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .create(StudyConfig::new("fan-sync").with_seed(7))
+        .unwrap();
+    let trace = Trace::default();
+    // A first run stops at step 10, and a resumed one goes on to the end.
+    study
+        .optimize(|ctx| {
+            let last = ctx.parent_step().map_or(10, |_| FINAL_STEP);
+            resumable_until(&trace, ctx, last)
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let paused = view.all().next().unwrap().clone();
+    assert_eq!(paused.state, TrialState::Complete);
+    assert_eq!(trained(&study, paused.id), 3 * FINAL_STEP);
+    let other = view.all().nth(1).unwrap().id;
+    assert_eq!(trained(&study, other), 3 * 10);
+}
+
+/// Forks trial 0 from itself at its first sync-step aggregate, once.
+#[derive(Default)]
+struct ForkSelfAtSync {
+    forked: Mutex<bool>,
+}
+
+impl Scheduler for ForkSelfAtSync {
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
+    }
+
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        step: u64,
+        _values: &[f64],
+    ) -> Result<Decision> {
+        let mut forked = self.forked.lock().unwrap();
+        if trial.number.get() == 0 && step == 10 && !*forked {
+            *forked = true;
+            return Ok(Decision::Fork {
+                parent: trial.id,
+                mutation: Assignment::new(),
+            });
+        }
+        Ok(Decision::Continue)
+    }
+}
+
+/// A synced fan forked at a sync step is charged only for what its
+/// replicates trained past the fork step.
+#[test]
+fn a_synced_fork_is_charged_only_past_the_fork_step() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(2))
+        .scheduler(Arc::new(ForkSelfAtSync::default()))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .fan_sync_steps([10, 20])
+        .create(StudyConfig::new("fan-sync").with_seed(7))
+        .unwrap();
+    let trace = Trace::default();
+    // The parent stops at the fork step, so its child starts from there.
+    study
+        .optimize(|ctx| {
+            let last = if ctx.meta().number.get() == 0 {
+                10
+            } else {
+                FINAL_STEP
+            };
+            resumable_until(&trace, ctx, last)
+        })
+        .unwrap();
+
+    let view = study.view().unwrap();
+    let parent = view.all().next().unwrap().clone();
+    let child = view
+        .all()
+        .find(|trial| trial.parent == Some(parent.id))
+        .expect("the fork created a child")
+        .clone();
+    assert_eq!(child.state, TrialState::Complete);
+    assert_eq!(trained(&study, parent.id), 3 * 10);
+    assert_eq!(trained(&study, child.id), 3 * (FINAL_STEP - 10));
 }
 
 /// Inside a fan, replicates keep separate checkpoint references.

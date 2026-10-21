@@ -34,6 +34,10 @@ LOCK_SPECS = (
         Path(".github/release/python-runtime-requirements.txt"),
     ),
     (
+        Path(".github/release/python-auditwheel-requirements.in"),
+        Path(".github/release/python-auditwheel-requirements.txt"),
+    ),
+    (
         Path(".github/release/python-docs-build-requirements.in"),
         Path(".github/release/python-docs-build-requirements.txt"),
     ),

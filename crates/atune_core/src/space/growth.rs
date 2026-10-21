@@ -47,6 +47,7 @@ pub use measurement::{Band, Side, band, pressure, top_set};
 pub use policy::{GrowthReason, LimitBound, Open, Sides, SpacePolicy, Spread};
 
 use crate::error::{Error, Result};
+use crate::id::TrialNumber;
 use crate::pareto::{Point, constraint_front_indices, quality_cmp};
 use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::study::{Direction, StudyView};
@@ -101,6 +102,12 @@ struct SideState {
     band: Option<(f64, f64)>,
     /// Veto bookkeeping for [`band`](SideState::band): per configuration,
     /// whether **every** terminal trial of it failed (the veto counts configurations, not trials).
+    ///
+    /// Deliberately unbounded until the next expansion clears it: the veto is
+    /// an exact majority over every distinct configuration in the band, and no
+    /// cap or eviction can keep that majority exact (an evicted configuration
+    /// could be the one that tips it). The ledger grows with the distinct
+    /// terminal configurations in one band, not with the trial count.
     configs: BTreeMap<ConfigKey, bool>,
 }
 
@@ -220,10 +227,12 @@ pub struct GrowthReplay {
     /// watermark. `None` before the first; keeping the maximum itself avoids
     /// an otherwise unavoidable overflow for trial `u64::MAX`.
     watermark: Option<u64>,
-    /// Exactly which finished numbers were consumed — what makes a gap
-    /// *detectable*: a finished number below the watermark that is absent
-    /// here arrived late and triggers a replay reset.
-    consumed: BTreeSet<u64>,
+    /// How many finished trials were consumed, all numbered at or below the
+    /// watermark — what makes a gap *detectable*: the view holding more
+    /// finished trials through the watermark means one arrived late (a sparse
+    /// prefix) and triggers a replay reset. Finished states are terminal, so a consumed
+    /// trial stays counted, and a replaced terminal record keeps its one slot.
+    consumed: usize,
     /// Every decision taken, in order; consumers drain from an offset.
     decisions: Vec<GrowthDecision>,
 }
@@ -257,7 +266,7 @@ impl GrowthReplay {
             seen_names: BTreeSet::new(),
             completed: 0,
             watermark: None,
-            consumed: BTreeSet::new(),
+            consumed: 0,
             decisions: Vec::new(),
         }
     }
@@ -306,31 +315,31 @@ impl GrowthReplay {
     /// watermark — a filled gap, a resumed `Paused` trial — resets the
     /// replay to the seed and re-consumes everything: rare
     /// by construction, and what makes `warm == cold` unconditional.
+    ///
+    /// Incremental: the gap test compares the view's finished count through
+    /// the watermark with the consumed count in `O(log n)`, and only
+    /// the trials numbered above the watermark are visited, so an advance
+    /// costs the new and still-running trials above the watermark rather than
+    /// a rescan of the whole view.
     pub fn advance(&mut self, view: &StudyView) {
         if self.direction.is_none() || self.params.is_empty() {
             return;
         }
-        let mut finished: Vec<&FrozenTrial> = view
-            .all()
-            .filter(|trial| trial.state.is_finished())
-            .collect();
-        finished.sort_by_key(|trial| trial.number);
-
-        if let Some(watermark) = self.watermark {
-            let gap_filled = finished.iter().any(|trial| {
-                trial.number.get() <= watermark && !self.consumed.contains(&trial.number.get())
-            });
-            if gap_filled {
-                let fresh = Self::new_from(self);
-                *self = fresh;
-            }
+        if let Some(watermark) = self.watermark
+            && view.finished_through(TrialNumber::new(watermark)) != self.consumed
+        {
+            let fresh = Self::new_from(self);
+            *self = fresh;
         }
+        match self.watermark {
+            Some(watermark) => self.consume_all(view.after(TrialNumber::new(watermark)), view),
+            None => self.consume_all(view.all(), view),
+        }
+    }
 
-        for trial in finished {
-            let number = trial.number.get();
-            if self.consumed.contains(&number) {
-                continue;
-            }
+    /// Consumes the finished trials of `trials`, which are in number order.
+    fn consume_all<'a>(&mut self, trials: impl Iterator<Item = &'a FrozenTrial>, view: &StudyView) {
+        for trial in trials.filter(|trial| trial.state.is_finished()) {
             self.consume(trial, view);
         }
     }
@@ -359,7 +368,7 @@ impl GrowthReplay {
             seen_names: BTreeSet::new(),
             completed: 0,
             watermark: None,
-            consumed: BTreeSet::new(),
+            consumed: 0,
             decisions: Vec::new(),
         };
         fresh.decisions.reserve(other.decisions.len());
@@ -373,7 +382,7 @@ impl GrowthReplay {
             self.watermark
                 .map_or(number, |watermark| watermark.max(number)),
         );
-        self.consumed.insert(number);
+        self.consumed += 1;
         for name in trial.params.iter().map(|(name, _)| name) {
             self.seen_names.insert(name.to_owned());
         }
@@ -1493,10 +1502,95 @@ mod tests {
         view.upsert(terminal(2, 2.0, 50.0));
         warm.advance(&view);
         assert_eq!(warm.completed, 3);
+        assert_eq!(warm.consumed, 3);
+
+        // An unfinished trial below the watermark is not a gap; its finish is.
+        let mut late = terminal(3, 4.0, 50.0);
+        late.state = TrialState::Running;
+        view.upsert(late.clone());
+        warm.advance(&view);
+        assert_eq!((warm.completed, warm.consumed), (3, 3));
+        late.state = TrialState::Complete;
+        view.upsert(late);
+        warm.advance(&view);
+        assert_eq!((warm.completed, warm.consumed), (4, 4));
 
         let mut cold = GrowthReplay::new(&policy, view.directions());
         cold.advance(&view);
         assert_eq!(warm, cold, "a rebuilt warm replay equals a cold replay");
+    }
+
+    /// Advancing after every state change, with finishes out of number order,
+    /// unfinished (`Waiting`, `Running`, `Paused`) trials below the watermark,
+    /// replaced terminal records and late gap fills, lands on exactly the state
+    /// a cold replay of the same view reaches at every step.
+    #[test]
+    fn incremental_replay_equals_a_cold_rebuild_after_interleaved_finishes_and_gap_fills() {
+        let policy = SpacePolicy::new()
+            .insert("x", Open::linear(0.0..=100.0).up())
+            .unwrap();
+        let value_of = |number: u64| match number {
+            0..=5 => 99.5,
+            30..=34 => 150.0,
+            _ => 50.0,
+        };
+        let mut view = view(vec![Direction::Minimize]);
+        for number in 0..40 {
+            let mut trial = FrozenTrial::new(
+                TrialId::new(1000 + number),
+                TrialNumber::new(number),
+                STUDY,
+                0,
+            );
+            trial.state = if number == 12 {
+                TrialState::Waiting
+            } else {
+                TrialState::Running
+            };
+            trial.params.insert("x", ParamValue::F64(value_of(number)));
+            view.upsert(trial);
+        }
+        let mut warm = GrowthReplay::new(&policy, view.directions());
+        let mut check = |view: &StudyView| {
+            warm.advance(view);
+            let mut cold = GrowthReplay::new(&policy, view.directions());
+            cold.advance(view);
+            assert_eq!(warm, cold);
+            warm.decisions().len()
+        };
+        check(&view);
+        let finish = |number: u64| {
+            if (30..=34).contains(&number) {
+                failed(number, "x", ParamValue::F64(value_of(number)))
+            } else {
+                #[expect(clippy::cast_precision_loss, reason = "tiny test numbers")]
+                done(
+                    number,
+                    number as f64,
+                    "x",
+                    ParamValue::F64(value_of(number)),
+                )
+            }
+        };
+        for step in 0..40_u64 {
+            let number = (step * 17) % 40;
+            if number == 12 {
+                continue;
+            }
+            if step == 5 {
+                let mut paused = view.get(TrialNumber::new(3)).unwrap().clone();
+                paused.state = TrialState::Paused;
+                view.upsert(paused);
+                check(&view);
+            }
+            view.upsert(finish(number));
+            check(&view);
+            view.upsert(finish(number));
+            check(&view);
+        }
+        view.upsert(finish(12));
+        let decisions = check(&view);
+        assert!(decisions > 0, "the pressed bound grew at least once");
     }
 
     #[test]
@@ -1572,6 +1666,16 @@ mod tests {
             }),
             "the bound returned to the band's inner edge"
         );
+
+        // Advanced one finish at a time, the replay lands on the same state.
+        let (_, mut incremental) = pressed_view();
+        let mut warm = GrowthReplay::new(&policy, incremental.directions());
+        warm.advance(&incremental);
+        for trial in grown.all().filter(|trial| trial.number.get() >= 16) {
+            incremental.upsert(trial.clone());
+            warm.advance(&incremental);
+        }
+        assert_eq!(warm, replay);
     }
 
     #[test]

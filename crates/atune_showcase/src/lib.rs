@@ -31,6 +31,9 @@ pub mod controller;
 pub mod formula;
 pub mod heatmap;
 pub mod landscape;
+pub mod model_job;
+#[cfg(target_arch = "wasm32")]
+pub mod model_worker;
 pub mod problem;
 pub mod training;
 #[cfg(target_arch = "wasm32")]

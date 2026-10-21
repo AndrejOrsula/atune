@@ -11,6 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 # A documentation-site demo, not a library API.
 publish = false
+default-run = "atune_showcase"
 
 [lib]
 crate-type = ["rlib"]
@@ -20,6 +21,10 @@ crate-type = ["rlib"]
 [[bin]]
 name = "atune_showcase"
 path = "src/main.rs"
+
+[[bin]]
+name = "atune_showcase_model"
+path = "src/model_main.rs"
 
 [dependencies]
 # The study loop, spaces, and the built-in Random and TPE samplers. The
@@ -52,6 +57,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "console",
     "Document",
+    "DedicatedWorkerGlobalScope",
     "DomTokenList",
     "Clipboard",
     "Element",
@@ -68,11 +74,16 @@ web-sys = { version = "0.3", features = [
     "KeyboardEvent",
     "Location",
     "MediaQueryList",
+    "MessageEvent",
     "Navigator",
     "Node",
     "UrlSearchParams",
     "VisibilityState",
     "Window",
+    "Worker",
+    "WorkerGlobalScope",
+    "WorkerOptions",
+    "WorkerType",
 ] }
 console_error_panic_hook = "0.1"
 

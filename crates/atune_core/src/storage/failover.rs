@@ -582,16 +582,10 @@ fn validate_recovery_record(
 /// historical mutation, so policy code must not mistake an older `Running`
 /// snapshot for the trial's current state.
 fn latest_snapshots(deltas: Vec<TrialDelta>) -> Vec<FrozenTrial> {
-    let mut latest = BTreeMap::<TrialId, (u64, FrozenTrial)>::new();
-    for delta in deltas {
-        let replace = latest
-            .get(&delta.trial.id)
-            .is_none_or(|(sequence, _)| delta.seq > *sequence);
-        if replace {
-            latest.insert(delta.trial.id, (delta.seq, delta.trial));
-        }
-    }
-    latest.into_values().map(|(_, snapshot)| snapshot).collect()
+    newest_per_trial(deltas)
+        .into_values()
+        .map(|delta| delta.trial)
+        .collect()
 }
 
 /// Keeps terminal sequence anchors from the same complete sync that selected
@@ -599,19 +593,33 @@ fn latest_snapshots(deltas: Vec<TrialDelta>) -> Vec<FrozenTrial> {
 /// must point at that trial's immutable terminal sequence, not merely at a
 /// numerically advancing position invented by a page adapter.
 fn latest_terminal_sequences(deltas: &[TrialDelta]) -> BTreeMap<TrialId, u64> {
-    let mut latest = BTreeMap::<TrialId, (u64, TrialState)>::new();
+    newest_per_trial(deltas)
+        .into_iter()
+        .filter_map(|(trial, delta)| {
+            delta
+                .trial
+                .state
+                .is_finished()
+                .then_some((trial, delta.seq))
+        })
+        .collect()
+}
+
+/// The delta with the highest sequence number for each trial.
+fn newest_per_trial<D: core::borrow::Borrow<TrialDelta>>(
+    deltas: impl IntoIterator<Item = D>,
+) -> BTreeMap<TrialId, D> {
+    let mut latest = BTreeMap::<TrialId, D>::new();
     for delta in deltas {
-        let replace = latest
-            .get(&delta.trial.id)
-            .is_none_or(|(sequence, _)| delta.seq > *sequence);
-        if replace {
-            latest.insert(delta.trial.id, (delta.seq, delta.trial.state));
+        let (trial, seq) = (delta.borrow().trial.id, delta.borrow().seq);
+        if latest
+            .get(&trial)
+            .is_none_or(|kept| seq > kept.borrow().seq)
+        {
+            latest.insert(trial, delta);
         }
     }
     latest
-        .into_iter()
-        .filter_map(|(trial, (sequence, state))| state.is_finished().then_some((trial, sequence)))
-        .collect()
 }
 
 #[cfg(test)]

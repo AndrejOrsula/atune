@@ -52,7 +52,10 @@ struct ResultJson {
 /// Returns a human-readable message (not an [`Error`](crate::error::Error), so
 /// the caller can wrap it with the exit context it alone has) when stdout is
 /// empty, when the last line is neither a number nor a `value`/`values` object,
-/// or when a `values` array is empty.
+/// when a `values` array is empty, or when a line that opens a JSON object
+/// (`{`) does not parse as one — that message carries the JSON error, because
+/// the numeric reading it would otherwise fall back to cannot succeed and
+/// would only hide what is wrong with the object.
 pub(crate) fn parse_objective(stdout: &[u8]) -> Result<Vec<f64>, String> {
     let text = String::from_utf8_lossy(stdout);
     let Some(line) = text.lines().map(str::trim).rev().find(|l| !l.is_empty()) else {
@@ -65,20 +68,31 @@ pub(crate) fn parse_objective(stdout: &[u8]) -> Result<Vec<f64>, String> {
 
     // A JSON object wins if it parses and carries the expected field, so that a
     // child which prints structured output is never misread as a bare number.
-    if let Ok(parsed) = serde_json::from_str::<ResultJson>(line) {
-        if let Some(values) = parsed.values {
-            if values.is_empty() {
-                return Err(format!("the `values` array was empty in `{line}`"));
+    match serde_json::from_str::<ResultJson>(line) {
+        Ok(parsed) => {
+            if let Some(values) = parsed.values {
+                if values.is_empty() {
+                    return Err(format!("the `values` array was empty in `{line}`"));
+                }
+                return Ok(values);
             }
-            return Ok(values);
+            if let Some(value) = parsed.value {
+                return Ok(vec![value]);
+            }
+            return Err(format!(
+                "the JSON object on the last line of stdout has neither a `value` nor a \
+                 `values` field: `{line}`"
+            ));
         }
-        if let Some(value) = parsed.value {
-            return Ok(vec![value]);
+        // No number starts with `{`, so the fallback below could only report
+        // "not a number" for what is plainly a broken result object.
+        Err(error) if line.starts_with('{') => {
+            return Err(format!(
+                "the last line of stdout opens a JSON object but is not a valid result \
+                 object ({error}): `{line}`"
+            ));
         }
-        return Err(format!(
-            "the JSON object on the last line of stdout has neither a `value` nor a \
-             `values` field: `{line}`"
-        ));
+        Err(_) => {}
     }
 
     match line.parse::<f64>() {
@@ -158,6 +172,29 @@ mod tests {
         assert_eq!(parse_checkpoint(b"0.5"), None);
         assert_eq!(parse_checkpoint(br#"{"value": 0.5}"#), None);
         assert_eq!(parse_checkpoint(b""), None);
+    }
+
+    /// A line that opens a JSON object reports the JSON error, not the
+    /// numeric fallback's "not a number"; a bare number still parses.
+    #[test]
+    fn a_malformed_json_object_reports_the_json_error() {
+        for (line, detail) in [
+            (&br#"{"value": 0.5"#[..], "EOF while parsing"),
+            (&br#"{"value": "fast"}"#[..], "invalid type: string"),
+            (&br#"{"values": [1.0, 2.0,]}"#[..], "trailing comma"),
+        ] {
+            let error = parse_objective(line).expect_err("a malformed object must be rejected");
+            assert!(
+                error.contains("opens a JSON object") && error.contains(detail),
+                "{error}"
+            );
+            assert!(
+                !error.contains("numeric objective"),
+                "the numeric fallback must not mask the JSON error: {error}"
+            );
+        }
+        assert_eq!(parse_objective(b"0.5\n").unwrap(), vec![0.5]);
+        assert_eq!(parse_objective(b"  -2  ").unwrap(), vec![-2.0]);
     }
 
     #[test]

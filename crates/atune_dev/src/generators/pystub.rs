@@ -619,10 +619,12 @@ pub(super) enum MemberKind {
     // `api_links` generator matches on `Class` and ignores the rest.
     /// A function or method, with its parsed `__text_signature__`.
     Callable {
-        /// The parameters, `self` excluded.
+        /// The parameters, excluding the instance or class receiver.
         params: Vec<Param>,
-        /// Whether the first parameter was `$self`.
+        /// Whether the callable binds an instance receiver.
         is_method: bool,
+        /// Whether the callable binds a class receiver.
+        is_class_method: bool,
     },
     /// A getter (`#[getter]` or `#[pyo3(get)]`).
     Property,
@@ -892,6 +894,7 @@ fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
                 kind: MemberKind::Callable {
                     params,
                     is_method: true,
+                    is_class_method: false,
                 },
             });
             continue;
@@ -1012,12 +1015,16 @@ fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
             ))
         })?
     };
-    let (params, is_method) = parse_signature(&signature, dotted)?;
-    Ok(MemberKind::Callable { params, is_method })
+    let (params, is_method, is_class_method) = parse_signature(&signature, dotted)?;
+    Ok(MemberKind::Callable {
+        params,
+        is_method,
+        is_class_method,
+    })
 }
 
-/// Parses `($self, name, low, *, log=False)` into parameters.
-fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Param>, bool)> {
+/// Parses instance and class method signatures into parameters and receiver kind.
+fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Param>, bool, bool)> {
     let inner = signature
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))
@@ -1029,19 +1036,21 @@ fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Param>, bool)> 
 
     let mut params = Vec::new();
     let mut is_method = false;
+    let mut is_class_method = false;
     let mut keyword_only = false;
     for (index, token) in split_top_level(inner).into_iter().enumerate() {
         let token = token.trim();
         if token.is_empty() {
             continue;
         }
-        if token == "$self" {
+        if token == "$self" || token == "$cls" {
             if index != 0 {
                 return Err(unclassifiable(format!(
-                    "`{dotted}`'s __text_signature__ has `$self` in position {index}: {signature}"
+                    "`{dotted}`'s __text_signature__ has `{token}` in position {index}: {signature}"
                 )));
             }
             is_method = true;
+            is_class_method = token == "$cls";
             continue;
         }
         if token == "/" {
@@ -1067,17 +1076,21 @@ fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Param>, bool)> 
             keyword_only,
         });
     }
-    Ok((params, is_method))
+    Ok((params, is_method, is_class_method))
 }
 
-/// Accepts a default only if it is a plain Python literal.
+/// Accepts a default only if it is a plain Python literal or the stub placeholder.
 ///
-/// pyo3 renders the tokens of `#[pyo3(signature = …)]` verbatim, so a default
-/// that is an expression — or a `Default::default()` rendered as `<object at
-/// 0x…>` — would put an address in a committed file and break determinism. Such
-/// a default is an error, not something to paper over with `...`.
+/// `...` is accepted when `PyO3` renders an opaque Rust-expression default; the
+/// committed stub can then use Python's standard placeholder without copying a
+/// Rust constant. Other non-literals (including an address-bearing object repr)
+/// fail closed because they would make generated output unreproducible.
 fn literal(default: &str, dotted: &str) -> Result<String> {
-    let plain = matches!(default, "None" | "True" | "False")
+    // `...` is PyO3's rendering for a Rust-expression default. In a stub it is
+    // the standard placeholder for an opaque runtime default, so constants
+    // sourced from the core can remain authoritative without copying their
+    // values into the binding or the stub generator input.
+    let plain = matches!(default, "None" | "True" | "False" | "...")
         || (default.starts_with('(') && default.ends_with(')') && {
             let entries = split_top_level(&default[1..default.len() - 1]);
             entries.iter().enumerate().all(|(index, entry)| {
@@ -1422,9 +1435,10 @@ mod tests {
 
     #[test]
     fn a_method_signature_drops_self_and_keeps_the_keyword_marker() {
-        let (params, is_method) =
+        let (params, is_method, is_class_method) =
             parse_signature("($self, name, low, high, *, log=False, step=None)", "probe").unwrap();
         assert!(is_method);
+        assert!(!is_class_method);
         let rendered: Vec<String> = params
             .iter()
             .map(|param| match &param.default {
@@ -1444,17 +1458,31 @@ mod tests {
 
     #[test]
     fn a_function_signature_has_no_self() {
-        let (params, is_method) = parse_signature("(*, seed=None, gamma=0.25)", "probe").unwrap();
+        let (params, is_method, is_class_method) =
+            parse_signature("(*, seed=None, gamma=0.25)", "probe").unwrap();
         assert!(!is_method);
+        assert!(!is_class_method);
         assert_eq!(params.len(), 2);
         assert!(params.iter().all(|param| param.keyword_only));
     }
 
     #[test]
     fn an_empty_signature_yields_no_parameters() {
-        let (params, is_method) = parse_signature("()", "probe").unwrap();
+        let (params, is_method, is_class_method) = parse_signature("()", "probe").unwrap();
         assert!(!is_method);
+        assert!(!is_class_method);
         assert!(params.is_empty());
+    }
+
+    #[test]
+    fn a_classmethod_signature_drops_cls_and_keeps_the_receiver_kind() {
+        let (params, is_method, is_class_method) =
+            parse_signature("($cls, snapshot, *, seed=0)", "probe").unwrap();
+        assert!(is_method);
+        assert!(is_class_method);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].name, "snapshot");
+        assert!(params[1].keyword_only);
     }
 
     #[test]
@@ -1480,6 +1508,11 @@ mod tests {
             .expect_err("call expression is not a literal");
         literal("(,)", "callback").expect_err("malformed tuple is refused");
         literal("('complete',,)", "callback").expect_err("malformed tuple is refused");
+    }
+
+    #[test]
+    fn an_opaque_runtime_default_uses_the_stub_placeholder() {
+        assert_eq!(literal("...", "online tuner").unwrap(), "...");
     }
 
     #[test]

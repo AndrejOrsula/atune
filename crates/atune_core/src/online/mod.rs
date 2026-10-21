@@ -446,9 +446,13 @@ impl OnlineTuner {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] if the state cannot be
-    /// serialized — which for JSON means a non-finite windowed sum, i.e. a
-    /// non-finite return was observed.
+    /// [`Error::Storage`] if the state holds a non-finite float, naming its
+    /// location as a JSON Pointer. That is the case while a non-finite return,
+    /// or a reward sum that overflowed, is still part of the state: in a
+    /// [`Mabc`] arm's windowed sum (`/engine/Mabc/clusters/…/win_sum`) until its
+    /// round leaves the window, or in a [`PbtLite`] period's sum or mean
+    /// (`/engine/PbtLite/period_sum`, `/engine/PbtLite/prev_mean`) until the
+    /// next period closes. Once it has aged out, a snapshot succeeds again.
     pub fn snapshot(&self) -> Result<StateBlob> {
         let state = OnlineState {
             direction: self.direction,
@@ -464,8 +468,9 @@ impl OnlineTuner {
     /// Restores tuner state from a [`snapshot`](OnlineTuner::snapshot) blob.
     ///
     /// The snapshot must describe the *same shape* — same cluster names, same
-    /// policy, same arm counts and window — as this tuner, or the restore is
-    /// refused rather than silently loading mismatched state.
+    /// policy, same window or period and, for [`Mabc`], the same candidate
+    /// values — as this tuner, or the restore is refused rather than silently
+    /// loading mismatched state. A refused restore leaves the tuner unchanged.
     ///
     /// # Errors
     ///
@@ -482,7 +487,8 @@ impl OnlineTuner {
         }
         if !self.engine.same_shape(&state.engine) {
             return Err(Error::Storage(
-                "online snapshot: policy or arm shape does not match this tuner".into(),
+                "online snapshot: policy, window or candidate values do not match this tuner"
+                    .into(),
             ));
         }
         self.direction = state.direction;

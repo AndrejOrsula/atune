@@ -297,6 +297,22 @@ def test_lifecycle_asan_map_parser_deduplicates_real_runtimes() -> None:
     assert runtime_loaded([*paths, "/usr/lib/libasan.so.8"]) is False
 
 
+def test_lifecycle_asan_map_parser_accepts_the_per_target_runtime_name() -> None:
+    namespace = runpy.run_path(str(PROBE), run_name="lifecycle_fixture")
+    parse_maps = namespace["_asan_runtime_paths_from_maps"]
+    runtime = "/opt/llvm/lib/clang/22/lib/x86_64-unknown-linux-gnu/libclang_rt.asan.so"
+    maps = "\n".join(
+        (
+            f"7f00-7f01 r-xp 0000 00:00 1 {runtime}",
+            "7f02-7f03 r-xp 0000 00:00 2 "
+            "/opt/llvm/lib/clang/22/lib/x86_64-unknown-linux-gnu/"
+            "libclang_rt.asan_cxx.so",
+        )
+    )
+
+    assert parse_maps(maps) == [runtime]
+
+
 def test_lifecycle_rejects_unproven_none_observer(tmp_path: Path) -> None:
     _, result = _run_probe(
         tmp_path,
@@ -489,3 +505,69 @@ def test_lifecycle_ci_bound_accepts_64_measured_cycles(tmp_path: Path) -> None:
 
     assert result["passed"] is True
     assert len(result["cycle_metrics"]) == 64
+
+
+def test_lifecycle_atune_free_control_imports_numpy_without_atune(
+    tmp_path: Path,
+) -> None:
+    completed, result = _run_probe(tmp_path, "--atune-free-control")
+
+    assert result["mode"] == "atune-free-control"
+    assert result["control"]["kind"] == "atune_free_numpy_import"
+    assert result["passed"] is True
+    assert result["failures"] == []
+    assert result["atune_modules"] == []
+    assert result["pinned_references"] == ["numpy._core.multiarray._ARRAY_API"]
+    assert result["package"]["installed"] is False
+    assert result["numpy"]["installed"] is True
+    assert result["warmup_metrics"] == []
+    assert result["cycle_metrics"] == []
+    assert "atune-free control passed" in completed.stdout
+
+
+def test_lifecycle_probe_accepts_an_explicit_no_atune_free_control(
+    tmp_path: Path,
+) -> None:
+    completed, result = _run_probe(tmp_path, "--no-atune-free-control")
+
+    assert result["mode"] == "normal"
+    assert result["passed"] is True
+    assert result["package"]["installed"] is True
+    assert "pinned_references" not in result
+    assert "lifecycle probe passed" in completed.stdout
+
+
+def test_lifecycle_atune_free_control_excludes_negative_controls(
+    tmp_path: Path,
+) -> None:
+    evidence = tmp_path / "invalid-control.json"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PYTHONHOME", "PYTHONPATH", "LD_PRELOAD"}
+    }
+    env["PYTHONNOUSERSITE"] = "1"
+    completed = subprocess.run(
+        [
+            _test_python(),
+            "-s",
+            str(PROBE),
+            "--atune-free-control",
+            "--negative-control",
+            "--cycles",
+            "2",
+            "--warmup",
+            "1",
+            "--output",
+            str(evidence),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert completed.returncode == 2
+    assert not evidence.exists()
+    assert "not allowed with argument" in completed.stderr

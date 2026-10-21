@@ -23,6 +23,8 @@ use crate::storage::{LeaseObservation, RenewRequest};
 use crate::study::StudyView;
 use crate::study::finalization::FinalizationRuntime;
 #[cfg(feature = "system")]
+use crate::study::renewer::{Renewal, Renewer};
+#[cfg(feature = "system")]
 use crate::telemetry::duration_micros;
 use crate::telemetry::{ActiveTrialLeaseGauge, OperationId, active_trial_lease_gauge};
 #[cfg(feature = "system")]
@@ -33,12 +35,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use core::sync::atomic::AtomicBool;
-#[cfg(feature = "system")]
-use core::sync::atomic::Ordering;
-#[cfg(feature = "system")]
-use std::sync::mpsc;
-#[cfg(feature = "system")]
-use std::thread::JoinHandle;
 #[cfg(feature = "system")]
 use std::time::{Duration, Instant};
 
@@ -55,6 +51,17 @@ use std::time::{Duration, Instant};
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(all(feature = "system", test))]
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long renewals may keep failing, since the last successful renewal (or
+/// the lease start), before the local guard treats the lease as lost.
+///
+/// Only an explicit [`Error::LeaseLost`] stops renewal sooner. A transient
+/// backend error is retried on the normal cadence: the fenced terminal commit
+/// is what decides ownership, so a finished objective is never discarded just
+/// because one heartbeat write failed. The window only bounds how long a
+/// worker that cannot reach its backend keeps running user code.
+#[cfg(feature = "system")]
+const LEASE_LOSS_GRACE: Duration = Duration::from_secs(30);
 
 /// Maximum time a live seam call waits while user callback code owns the
 /// finalization coordinator. The bounded escape preserves ordinary parallel
@@ -76,11 +83,7 @@ pub(crate) struct LeaseGuard {
     token: TrialOwnerToken,
     active: Arc<ActiveTrialLeaseOwner>,
     #[cfg(feature = "system")]
-    lost: Arc<AtomicBool>,
-    #[cfg(feature = "system")]
-    stop: Option<mpsc::SyncSender<()>>,
-    #[cfg(feature = "system")]
-    renewer: Option<JoinHandle<()>>,
+    renewer: Renewer,
 }
 
 /// RAII registration for one live renewal owner.
@@ -119,16 +122,17 @@ impl Drop for ActiveTrialLeaseOwner {
 ///
 /// The storage call is supplied by the caller so the production renewer and
 /// deterministic tests share exactly the same outcome classification and
-/// metric emission. `true` means the worker should keep renewing; every error
-/// marks the lease lost and stops the worker.
+/// metric emission. Only [`Error::LeaseLost`] (and a panicking renewal, which
+/// leaves nothing keeping the lease fresh) is [`Renewal::Lost`]; any other
+/// error is [`Renewal::Failed`] and retried under the
+/// [loss rule](crate::study::renewer#the-loss-rule).
 #[cfg(feature = "system")]
 fn renew_once<F>(
     token: TrialOwnerToken,
     clock: &dyn Clock,
     operation: OperationId,
-    thread_lost: &AtomicBool,
     renew: F,
-) -> bool
+) -> Renewal
 where
     F: FnOnce(RenewRequest) -> Result<LeaseObservation>,
 {
@@ -153,9 +157,8 @@ where
         operation,
     );
     match renewed {
-        Ok(Ok(_)) => true,
-        Ok(Err(error)) => {
-            thread_lost.store(true, Ordering::SeqCst);
+        Ok(Ok(_)) => Renewal::Renewed,
+        Ok(Err(error @ Error::LeaseLost)) => {
             tracing::warn!(
                 target: "atune_core::study",
                 trial_id = token.trial_id().get(),
@@ -163,12 +166,23 @@ where
                 lease_epoch = token.epoch(),
                 error = %error,
                 event = "trial_lease_renewal_failed",
-                "trial lease renewal stopped"
+                "trial lease renewal stopped: the lease is no longer owned"
             );
-            false
+            Renewal::Lost
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "atune_core::study",
+                trial_id = token.trial_id().get(),
+                worker_id = token.worker().get(),
+                lease_epoch = token.epoch(),
+                error = %error,
+                event = "trial_lease_renewal_failed",
+                "trial lease renewal failed; retrying"
+            );
+            Renewal::Failed
         }
         Err(_) => {
-            thread_lost.store(true, Ordering::SeqCst);
             tracing::warn!(
                 target: "atune_core::study",
                 trial_id = token.trial_id().get(),
@@ -177,7 +191,7 @@ where
                 event = "trial_lease_renewal_panicked",
                 "trial lease renewal stopped after a callback panic"
             );
-            false
+            Renewal::Lost
         }
     }
 }
@@ -261,52 +275,23 @@ impl LeaseGuard {
         F: Fn(RenewRequest) -> Result<LeaseObservation> + Send + 'static,
     {
         let active = ActiveTrialLeaseOwner::new(gauge);
-        let lost = Arc::new(AtomicBool::new(false));
-        let thread_lost = Arc::clone(&lost);
         let thread_active = Arc::clone(&active);
-        let (stop, wake) = mpsc::sync_channel(1);
-        let renewer = std::thread::Builder::new()
-            .name(format!("atune-trial-lease-{}", token.trial_id().get()))
-            .spawn(move || {
-                let worker_result = catch_unwind(AssertUnwindSafe(|| {
-                    loop {
-                        match wake.recv_timeout(LEASE_RENEW_INTERVAL) {
-                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                let continues = renew_once(
-                                    token,
-                                    clock.as_ref(),
-                                    operation,
-                                    &thread_lost,
-                                    &renew,
-                                );
-                                if !continues {
-                                    thread_active.release();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }));
-                if worker_result.is_err() {
-                    thread_lost.store(true, Ordering::SeqCst);
-                    thread_active.release();
-                }
-            })
-            .map_err(|error| {
-                Error::Storage(format!("could not start trial lease renewal: {error}"))
-            })?;
+        let renewer = Renewer::spawn(
+            format!("atune-trial-lease-{}", token.trial_id().get()),
+            LEASE_RENEW_INTERVAL,
+            LEASE_LOSS_GRACE,
+            move || renew_once(token, clock.as_ref(), operation, &renew),
+            move || thread_active.release(),
+        )
+        .map_err(|error| Error::Storage(format!("could not start trial lease renewal: {error}")))?;
         // The owner was registered before the worker started. The returned
         // guard and worker share that RAII owner, so stop/loss/drop releases
         // the gauge exactly once.
-        let guard = Self {
+        Ok(Self {
             token,
             active,
-            lost,
-            stop: Some(stop),
-            renewer: Some(renewer),
-        };
-        Ok(guard)
+            renewer,
+        })
     }
 
     /// The owner/epoch capability guarded by this renewal worker.
@@ -324,7 +309,7 @@ impl LeaseGuard {
     )]
     pub(crate) fn check(&self) -> Result<()> {
         #[cfg(feature = "system")]
-        if self.lost.load(Ordering::SeqCst) {
+        if self.renewer.is_lost() {
             return Err(Error::LeaseLost);
         }
         #[cfg(not(feature = "system"))]
@@ -333,18 +318,14 @@ impl LeaseGuard {
     }
 
     /// Stops and joins independent renewal.
+    ///
+    /// No renewal runs after this returns, so a caller stops the guard before
+    /// its fenced terminal commit: a heartbeat racing the commit would only
+    /// fail against the no-longer-`Running` trial. [`check`](Self::check)
+    /// keeps answering from the last renewal outcome after a stop.
     pub(crate) fn stop(&mut self) {
         #[cfg(feature = "system")]
-        {
-            if let Some(stop) = self.stop.take() {
-                let _ = stop.try_send(());
-            }
-            if let Some(renewer) = self.renewer.take()
-                && renewer.join().is_err()
-            {
-                self.lost.store(true, Ordering::SeqCst);
-            }
-        }
+        self.renewer.stop();
         #[cfg(not(feature = "system"))]
         let _ = &mut self.token;
         self.active.release();
@@ -515,13 +496,14 @@ impl TrialRuntime<'_> {
     ///
     /// A live objective may overlap another worker's non-callback finalization
     /// bookkeeping. Retry admission there instead of turning a transient
-    /// overlap into an objective failure. While user callback code is running,
-    /// retain that retry behavior for the bounded callback wait: a short
-    /// callback releases the coordinator and the objective proceeds, while a
-    /// long callback or one synchronously joining this worker gets backpressure
-    /// instead of deadlocking the study forever. Callback-spawned workers are
-    /// rejected earlier by [`Study::ask`](crate::study::Study::ask) for the
-    /// same reason.
+    /// overlap into an objective failure; an observer running on some other
+    /// thread does not shorten that wait. While the finalizer itself runs user
+    /// callback code, retain the retry only for the bounded callback wait: a
+    /// short callback releases the coordinator and the objective proceeds,
+    /// while a long callback or one synchronously joining this worker gets
+    /// backpressure instead of deadlocking the study forever. Callback-spawned
+    /// workers are rejected earlier by [`Study::ask`](crate::study::Study::ask)
+    /// for the same reason.
     #[cfg(feature = "system")]
     pub(crate) fn seam_call<T>(&self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut callback_deadline = None;
@@ -535,7 +517,7 @@ impl TrialRuntime<'_> {
                     if self.finalization.finalization_active_on_current_thread()? {
                         return Err(error);
                     }
-                    if self.finalization.callback_active()? {
+                    if self.finalization.finalizer_in_callback()? {
                         let deadline = callback_deadline
                             .get_or_insert_with(|| Instant::now() + CALLBACK_SEAM_WAIT);
                         if Instant::now() >= *deadline {
@@ -608,7 +590,8 @@ impl TrialRuntime<'_> {
         )
     }
 
-    /// Stops independent renewal after a committed pause or terminal outcome.
+    /// Stops independent renewal just before a fenced pause or terminal
+    /// commit, so no heartbeat runs after the trial leaves `Running`.
     pub(crate) fn stop_lease(&mut self) {
         if let Some(lease) = self.lease.as_mut() {
             lease.stop();
@@ -715,13 +698,13 @@ mod tests {
     #[cfg(feature = "system")]
     use crate::storage::{LeaseObservation, MemStorage, Storage, TrialOwnerToken};
     #[cfg(feature = "system")]
+    use crate::study::renewer::{Renewal, Renewer};
+    #[cfg(feature = "system")]
     use crate::telemetry::{ActiveTrialLeaseGauge, METRICS_TARGET, OperationId};
     #[cfg(feature = "system")]
     use crate::trial::TrialState;
     #[cfg(feature = "system")]
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    #[cfg(feature = "system")]
-    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(feature = "system")]
     use std::sync::{Arc, Mutex};
     #[cfg(feature = "system")]
@@ -913,48 +896,40 @@ mod tests {
             RenewalCase::Failure,
             RenewalCase::Panic,
         ] {
-            let (label, expected, continues) = match case {
-                RenewalCase::Success => ("success", "ok", true),
-                RenewalCase::Lost => ("lost", "lost", false),
-                RenewalCase::Failure => ("failure", "failed", false),
-                RenewalCase::Panic => ("panic", "failed", false),
+            // Only an explicit LeaseLost (or a broken, panicking renewal)
+            // stops renewal; a transient error is retried.
+            let (label, expected, decision) = match case {
+                RenewalCase::Success => ("success", "ok", Renewal::Renewed),
+                RenewalCase::Lost => ("lost", "lost", Renewal::Lost),
+                RenewalCase::Failure => ("failure", "failed", Renewal::Failed),
+                RenewalCase::Panic => ("panic", "failed", Renewal::Lost),
             };
             let events = capture_metrics(|| {
-                let lost = AtomicBool::new(false);
                 let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(0));
                 let operation = OperationId::new(101);
                 let renewed = match case {
                     RenewalCase::Success => {
-                        renew_once(token, clock.as_ref(), operation, &lost, |request| {
+                        renew_once(token, clock.as_ref(), operation, |request| {
                             assert_eq!(request.operation, operation);
                             Ok(observation)
                         })
                     }
-                    RenewalCase::Lost => {
-                        renew_once(token, clock.as_ref(), operation, &lost, |request| {
-                            assert_eq!(request.operation, operation);
-                            Err(Error::LeaseLost)
-                        })
-                    }
+                    RenewalCase::Lost => renew_once(token, clock.as_ref(), operation, |request| {
+                        assert_eq!(request.operation, operation);
+                        Err(Error::LeaseLost)
+                    }),
                     RenewalCase::Failure => {
-                        renew_once(token, clock.as_ref(), operation, &lost, |request| {
+                        renew_once(token, clock.as_ref(), operation, |request| {
                             assert_eq!(request.operation, operation);
                             Err(Error::Storage("injected renewal failure".into()))
                         })
                     }
-                    RenewalCase::Panic => {
-                        renew_once(token, clock.as_ref(), operation, &lost, |request| {
-                            assert_eq!(request.operation, operation);
-                            panic!("injected renewal callback panic")
-                        })
-                    }
+                    RenewalCase::Panic => renew_once(token, clock.as_ref(), operation, |request| {
+                        assert_eq!(request.operation, operation);
+                        panic!("injected renewal callback panic")
+                    }),
                 };
-                assert_eq!(renewed, continues, "{label}: continue decision");
-                assert_eq!(
-                    lost.load(Ordering::SeqCst),
-                    !continues,
-                    "{label}: lost flag"
-                );
+                assert_eq!(renewed, decision, "{label}: renewal decision");
             });
 
             let renewal: Vec<&CapturedMetric> = events
@@ -1081,20 +1056,16 @@ mod tests {
         let token = TrialOwnerToken::from_parts(TrialId::new(15), WorkerId::new(11), 1);
         let gauge = Box::leak(Box::new(ActiveTrialLeaseGauge::new()));
         let active = ActiveTrialLeaseOwner::new(gauge);
-        let lost = Arc::new(AtomicBool::new(false));
-        let (stop, _wake) = std::sync::mpsc::sync_channel(1);
         let renewer = std::thread::spawn(|| panic!("injected renewal join failure"));
         let mut guard = LeaseGuard {
             token,
             active,
-            lost: Arc::clone(&lost),
-            stop: Some(stop),
-            renewer: Some(renewer),
+            renewer: Renewer::from_worker(renewer),
         };
 
         guard.stop();
         assert!(
-            lost.load(Ordering::SeqCst),
+            matches!(guard.check(), Err(Error::LeaseLost)),
             "join failure marks the lease lost"
         );
         assert_eq!(gauge.current(), 0, "join failure releases the gauge once");

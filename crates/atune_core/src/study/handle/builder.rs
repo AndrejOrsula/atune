@@ -1,7 +1,7 @@
 //! The study builder: seam injection, defaults, and `create`/`load`.
 
 use super::{
-    Arc, AtomicU64, BTreeMap, Budget, Clock, Error, FanReportMode, FinalizationRuntime,
+    Arc, AtomicU64, BTreeMap, Budget, CachedView, Clock, Error, FanReportMode, FinalizationRuntime,
     GrowthCache, Mutex, NopScheduler, OperationId, Queued, Random, Result, RetryPolicy, Sampler,
     Scheduler, ScriptedSchedulerCapability, SeedProtocol, SpacePolicy, Storage, Study, StudyConfig,
     StudyEvent, StudyId, StudyObserver, StudyView, VecDeque, WorkerId, attach_finished_constraints,
@@ -593,6 +593,7 @@ impl StudyBuilder {
         existing_trials: u64,
     ) -> Study {
         let storage = self.backend();
+        let view = CachedView::new(view, self.budget.max_fidelity_units.is_some());
         Study {
             id,
             storage,
@@ -618,7 +619,6 @@ impl StudyBuilder {
             ),
             replacements: Mutex::new(VecDeque::new()),
             resume_queue: Mutex::new(VecDeque::new()),
-            fork_bases: Mutex::new(BTreeMap::new()),
             reserved: AtomicU64::new(existing_trials),
             operations: Mutex::new(BTreeMap::new()),
             growth: Mutex::new(GrowthCache::default()),

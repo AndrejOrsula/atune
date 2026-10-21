@@ -5,19 +5,24 @@
 //! genomes through the sampler-state seam, and each needs the same handful of
 //! pieces: the uniform initial genome, the bred-configuration admission guard,
 //! the persisted [`Individual`] with its restore validation, and (for the two
-//! NSGA variants) the knob sanitizers and the tournament-crossover-mutation
-//! breeding step. One copy lives here so the samplers cannot drift apart; each
-//! sampler keeps its own algorithm (ranking, survival, DE) and its own error
-//! wording, which is passed in.
+//! NSGA variants) the knob sanitizers, the tournament-crossover-mutation
+//! breeding step and the release of abandoned pending jobs. One copy lives
+//! here so the samplers cannot drift apart; each sampler keeps its own
+//! algorithm (ranking, survival, DE) and its own error wording, which is
+//! passed in.
 
 use crate::error::{Error, Result};
+use crate::id::TrialNumber;
 use crate::pareto::Point;
 use crate::sampler::nsga2::variation::{GeneKind, binary_tournament, crossover, mutate};
 use crate::space::{Assignment, Distribution, SpaceSchema};
+use crate::study::{Direction, StudyView};
+use crate::trial::TrialState;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 
 /// A fresh uniform-random unit vector in `[0, 1]^d`, drawing exactly one `f64`
 /// per dimension.
@@ -58,6 +63,27 @@ pub(super) fn evaluated_the_bred_config(
             .from_unit(*coordinate)
             .is_ok_and(|bred| bred == *recorded)
     })
+}
+
+/// Drops the pending job of every trial `study` already reports
+/// [`Failed`](TrialState::Failed).
+///
+/// A failed trial's job is normally consumed by
+/// [`after_trial`](crate::sampler::Sampler::after_trial). A reservation the
+/// study loop abandons after sampling (its claim failed) is marked failed in
+/// storage without that callback, so its job would otherwise stay in the map,
+/// and in every later state blob, for the life of the study; enough of them
+/// fill the bounded map and every later ask is refused with backpressure. A
+/// failed trial is never admitted, so dropping its job early changes no
+/// selection: a later `after_trial` for it finds no job and returns, exactly as
+/// it would after consuming one. [`Dehb`](crate::sampler::Dehb) applies the
+/// same rule to its own job map.
+pub(super) fn release_failed_jobs(pending: &mut BTreeMap<u64, Vec<f64>>, study: &StudyView) {
+    pending.retain(|&number, _| {
+        study
+            .get(TrialNumber::new(number))
+            .is_none_or(|trial| trial.state != TrialState::Failed)
+    });
 }
 
 /// Clamps a distribution index to something a spread factor can be computed
@@ -113,33 +139,133 @@ pub(super) struct Operators {
     pub(super) mutation_rate: Option<f64>,
 }
 
+/// The tournament's `(rank, crowding)` vectors for the last elite they were
+/// computed from, kept in memory so the children of one generation share one
+/// ranking instead of each re-sorting the same elite.
+///
+/// It is never persisted: it lives beside the sampler state, not in it, because
+/// a crowding distance is `∞` at every front boundary and an infinity is what
+/// [`StateBlob::encode`](crate::storage::StateBlob::encode) refuses. It is keyed
+/// by the elite's objective and constraint bits, in order, and by the study
+/// directions, so any change to the elite (a closed generation, a restored blob,
+/// another worker's state) misses and recomputes. A hit returns exactly what the
+/// recomputation would, because the fitness function draws no randomness and
+/// reads nothing else.
+#[derive(Debug, Default)]
+pub(super) struct FitnessCache(Mutex<Fitness>);
+
+/// The cached vectors and the inputs they were computed from.
+#[derive(Debug, Default)]
+struct Fitness {
+    /// [`fitness_key`] of the elite and directions `ranks` and `crowding` were
+    /// computed for; empty before the first computation, which no key matches.
+    key: Vec<u64>,
+    /// The tournament ranks, indexed like the elite.
+    ranks: Vec<usize>,
+    /// The tournament crowding distances, indexed like the elite.
+    crowding: Vec<f64>,
+    /// How many times the vectors were computed, for the cache tests.
+    #[cfg(test)]
+    computed: usize,
+}
+
+impl FitnessCache {
+    /// Locks the cache. A poisoned lock is recovered with the cache emptied: a
+    /// panic inside the fitness function happens before any field is written,
+    /// but nothing a poisoned guard holds is trusted.
+    fn lock(&self) -> MutexGuard<'_, Fitness> {
+        self.0.lock().unwrap_or_else(|poisoned| {
+            let mut fitness = poisoned.into_inner();
+            *fitness = Fitness::default();
+            self.0.clear_poison();
+            fitness
+        })
+    }
+
+    /// How many times the vectors were computed.
+    #[cfg(test)]
+    pub(super) fn computed(&self) -> usize {
+        self.lock().computed
+    }
+}
+
+impl Fitness {
+    /// Recomputes the vectors with `fitness` unless they were computed for this
+    /// exact elite and these directions.
+    fn refresh(
+        &mut self,
+        elite: &[Individual],
+        directions: &[Direction],
+        fitness: impl FnOnce(&[Point<'_>], &[Direction]) -> (Vec<usize>, Vec<f64>),
+    ) {
+        if self.key.iter().copied().eq(fitness_key(elite, directions)) {
+            return;
+        }
+        let points: Vec<Point<'_>> = elite
+            .iter()
+            .map(|individual| Point::new(&individual.values, &individual.constraints))
+            .collect();
+        let (ranks, crowding) = fitness(&points, directions);
+        self.key = fitness_key(elite, directions).collect();
+        self.ranks = ranks;
+        self.crowding = crowding;
+        #[cfg(test)]
+        {
+            self.computed += 1;
+        }
+    }
+}
+
+/// Every input the fitness vectors depend on, as bits: the elite's length, each
+/// member's objective and constraint counts and bits in elite order, then one
+/// bit per direction. Each variable-length part carries its length, so two
+/// different inputs never share a key.
+fn fitness_key<'a>(
+    elite: &'a [Individual],
+    directions: &'a [Direction],
+) -> impl Iterator<Item = u64> + 'a {
+    let members = elite.iter().flat_map(|individual| {
+        core::iter::once(individual.values.len() as u64)
+            .chain(individual.values.iter().map(|value| value.to_bits()))
+            .chain(core::iter::once(individual.constraints.len() as u64))
+            .chain(individual.constraints.iter().map(|value| value.to_bits()))
+    });
+    core::iter::once(elite.len() as u64).chain(members).chain(
+        directions
+            .iter()
+            .map(|direction| u64::from(matches!(direction, Direction::Maximize))),
+    )
+}
+
 /// Breeds one NSGA child from `elite`: a fresh uniform point while the elite is
 /// empty, otherwise two binary-tournament parents crossed and mutated.
 ///
-/// `fitness` turns the elite's points into the tournament's `(rank, crowding)`
-/// vectors, indexed like `elite`; it draws no randomness, so the RNG stream is
-/// the documented one — `d` draws for an initial individual; for a bred one, two
-/// `random_range` per parent (four in all), then `d` crossover draws, then `2d`
-/// mutation draws.
+/// `fitness` turns the elite's points and `directions` into the tournament's
+/// `(rank, crowding)` vectors, indexed like `elite`. It runs only when `cache`
+/// holds no vectors for this elite and these directions. It draws no
+/// randomness, so the RNG stream is the documented one — `d` draws for an
+/// initial individual; for a bred one, two `random_range` per parent (four in
+/// all), then `d` crossover draws, then `2d` mutation draws.
 pub(super) fn breed(
     elite: &[Individual],
     space: &SpaceSchema,
     operators: Operators,
+    directions: &[Direction],
+    cache: &FitnessCache,
     rng: &mut ChaCha8Rng,
-    fitness: impl FnOnce(&[Point<'_>]) -> (Vec<usize>, Vec<f64>),
+    fitness: impl FnOnce(&[Point<'_>], &[Direction]) -> (Vec<usize>, Vec<f64>),
 ) -> Vec<f64> {
     let dim = space.len();
     if elite.is_empty() {
         return random_unit_vector(rng, dim);
     }
-    let points: Vec<Point<'_>> = elite
-        .iter()
-        .map(|individual| Point::new(&individual.values, &individual.constraints))
-        .collect();
-    let (ranks, crowding) = fitness(&points);
-
-    let first = binary_tournament(&ranks, &crowding, rng);
-    let second = binary_tournament(&ranks, &crowding, rng);
+    let (first, second) = {
+        let mut cached = cache.lock();
+        cached.refresh(elite, directions, fitness);
+        let first = binary_tournament(&cached.ranks, &cached.crowding, rng);
+        let second = binary_tournament(&cached.ranks, &cached.crowding, rng);
+        (first, second)
+    };
     let kinds = gene_kinds(space);
     let rate = operators.mutation_rate.unwrap_or_else(|| default_rate(dim));
     let parent_a = first
@@ -168,8 +294,8 @@ pub(super) fn breed(
 /// One member of an NSGA population: its genome and what it scored.
 ///
 /// Only **evaluated** individuals are ever stored, so there is no `Option`
-/// fitness to mean "not yet run" — and therefore no way for a non-finite value
-/// to round-trip through JSON as `null` and silently change meaning.
+/// fitness to mean "not yet run" — and, as admission refuses non-finite
+/// objectives and constraints, no non-finite value for the state blob to refuse.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Individual {
     /// The genome: one unit coordinate in `[0, 1]` per declared parameter.

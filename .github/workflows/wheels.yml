@@ -7,9 +7,10 @@ name: Wheels
 #
 # The primary artifact is a single **abi3-py310** wheel per platform: one
 # wheel covers GIL-enabled CPython >= 3.10 because `pyo3`'s `abi3-py310` feature
-# links only the stable ABI. The manifest keeps `extension-module` off by
-# default (so the gate can link libpython for the embedded tests); maturin turns
-# it on through `[tool.maturin] features` in `crates/atune_py/pyproject.toml`.
+# links only the stable ABI. The manifest does not use PyO3's deprecated
+# `extension-module` feature, so the gate's embedded tests link libpython;
+# maturin sets `PYO3_BUILD_EXTENSION_MODULE` for the wheel build instead
+# (`crates/atune_py/pyproject.toml`).
 #
 # Free-threaded CPython is intentionally absent. The abi3-py310 wheel is the
 # supported release artifact; a version-specific free-threaded build needs a
@@ -148,6 +149,17 @@ jobs:
               raise SystemExit(f"WHEEL tags do not match filename: {tags} != {sorted(expected_tags)}")
           print(f"validated {wheel.name}: {sorted(expected_tags)}")
           PY
+
+      - name: install pinned auditwheel
+        if: matrix.platform.os == 'linux'
+        run: >-
+          python -m pip install --disable-pip-version-check --require-hashes
+          --only-binary=:all:
+          -r .github/release/python-auditwheel-requirements.txt
+
+      - name: inspect Linux wheel dependencies
+        if: matrix.platform.os == 'linux'
+        run: auditwheel show dist/*.whl
 
       # Test the artifact a user receives, in a fresh environment, before it
       # enters the release artifact set. The committed hash lock supplies the

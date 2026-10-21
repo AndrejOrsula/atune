@@ -84,11 +84,92 @@ impl Study {
     /// Finalizes a trial whose owner token was durably handed to an external
     /// scripted worker. This is the cross-process companion to ask/tell; it
     /// runs the same atomic outbox and callback pipeline as [`tell`](Self::tell).
+    ///
+    /// When another operation holds this handle's seams (or another handle
+    /// holds the study's finalization claim), the terminal state commits
+    /// without seam effects and its callbacks are left to the active drainer
+    /// or a later [`recover_finalizations`](Self::recover_finalizations).
     #[doc(hidden)]
     pub fn finalize_owned(&self, token: TrialOwnerToken, outcome: TerminalOutcome) -> Result<()> {
-        let admission = self.enter_finalization()?;
+        let Some(admission) = self.admit_or_state_free()? else {
+            return self.finalize_owned_state_free(token, outcome);
+        };
         let result = self.finalize_owned_inner(token, outcome, &admission);
         self.complete_finalization_owned(admission, result)
+    }
+
+    /// Reads the trial an external owner token names, refusing a foreign one.
+    fn external_trial(&self, token: TrialOwnerToken) -> Result<FrozenTrial> {
+        let trial = self.storage.get_trial(token.trial_id())?;
+        if trial.study != self.id {
+            return Err(Error::Conflict(format!(
+                "trial {} belongs to study {}, not {}",
+                trial.id, trial.study, self.id
+            )));
+        }
+        Ok(trial)
+    }
+
+    /// Whether `key` already has a terminal record, which makes this call an
+    /// idempotent retry; a record that disagrees with the retry is refused.
+    fn terminal_already_recorded(
+        lifecycle: &dyn TrialLifecycleStorage,
+        key: OutboxKey,
+        trial: TrialId,
+        outcome: &TerminalOutcome,
+    ) -> Result<bool> {
+        let Some(record) = lifecycle.get_outbox(key)? else {
+            return Ok(false);
+        };
+        if record.key != key {
+            return Err(Error::Conflict(format!(
+                "terminal retry for {trial} disagrees with its owner token"
+            )));
+        }
+        if record.terminal != *outcome {
+            return Err(Error::Conflict(format!(
+                "terminal retry for {trial} disagrees with its durable outcome"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// [`finalize_owned`](Self::finalize_owned) without finalization
+    /// admission: the terminal state commits fenced by the owner token alone,
+    /// with no sampler/scheduler state, and the outbox is handed to the
+    /// active drainer. An existing record makes this an idempotent retry.
+    fn finalize_owned_state_free(
+        &self,
+        token: TrialOwnerToken,
+        outcome: TerminalOutcome,
+    ) -> Result<()> {
+        let trial = self.external_trial(token)?;
+        let operation = self.trial_operation(trial.id);
+        let lifecycle = self.lifecycle()?;
+        let key = OutboxKey::from_token(token);
+        if !Self::terminal_already_recorded(lifecycle, key, trial.id, &outcome)? {
+            let state = terminal_state(&outcome);
+            if let Err(error) = lifecycle.terminal_with_intent(
+                TerminalRequest::new(token, outcome).with_operation(operation),
+                FinalizationIntent::new(),
+            ) {
+                if matches!(error, Error::LeaseLost) {
+                    return Err(error);
+                }
+                return self.terminalize_failed_state_free_after_error(
+                    token,
+                    trial.id,
+                    trial.number,
+                    error,
+                    FinalizationIntent::new(),
+                    "external terminalization failed",
+                    operation,
+                    lifecycle,
+                );
+            }
+            return self.finish_state_free_terminal(token, trial.id, trial.number, state);
+        }
+        self.hand_off_state_free_outbox()
     }
 
     fn finalize_owned_inner(
@@ -97,13 +178,7 @@ impl Study {
         outcome: TerminalOutcome,
         admission: &FinalizationLease<'_>,
     ) -> Result<()> {
-        let trial = self.storage.get_trial(token.trial_id())?;
-        if trial.study != self.id {
-            return Err(Error::Conflict(format!(
-                "trial {} belongs to study {}, not {}",
-                trial.id, trial.study, self.id
-            )));
-        }
+        let trial = self.external_trial(token)?;
         // Capture the worker operation before any terminal path consumes the
         // per-trial map. External finalization commonly has NONE, because the
         // operation may belong to another process; a live map entry is carried
@@ -112,19 +187,8 @@ impl Study {
         let key = OutboxKey::from_token(token);
         let terminal_state = terminal_state(&outcome);
         let lifecycle = self.lifecycle()?;
-        let committed_now = if let Some(record) = lifecycle.get_outbox(key)? {
-            if record.key != key {
-                return Err(Error::Conflict(format!(
-                    "terminal retry for {} disagrees with its owner token",
-                    trial.id
-                )));
-            }
-            if record.terminal != outcome {
-                return Err(Error::Conflict(format!(
-                    "terminal retry for {} disagrees with its durable outcome",
-                    trial.id
-                )));
-            }
+        let committed_now = if Self::terminal_already_recorded(lifecycle, key, trial.id, &outcome)?
+        {
             false
         } else {
             let mut intent = FinalizationIntent::new();
@@ -206,6 +270,10 @@ impl Study {
     ///
     /// # Errors
     ///
+    /// When another worker of this handle is inside a sampler or scheduler
+    /// call, the pause commits without that snapshot: the seams are not
+    /// touched, and the next owned finalization persists their current state.
+    ///
     /// [`Error::Storage`] on a backend fault; anything a stateful sampler's or
     /// scheduler's [`state`](crate::sampler::Sampler::state) reports while its
     /// blob is persisted.
@@ -216,9 +284,51 @@ impl Study {
     /// Recoverable non-consuming form of [`tell_paused`](Self::tell_paused).
     #[doc(hidden)]
     pub fn tell_paused_recoverable(&self, ctx: &mut TrialCtx<'_>) -> Result<()> {
-        let admission = self.enter_finalization()?;
+        let Some(admission) = self.admit_or_state_free()? else {
+            return self.tell_paused_state_free(ctx);
+        };
         let result = self.tell_paused_recoverable_owned(ctx, &admission);
         self.complete_finalization_owned(admission, result)
+    }
+
+    /// Pauses without finalization admission: the `Running -> Paused`
+    /// transition commits fenced by the owner token alone and no seam state
+    /// is captured, so no sampler or scheduler call runs here.
+    fn tell_paused_state_free(&self, ctx: &mut TrialCtx<'_>) -> Result<()> {
+        let meta = *ctx.meta();
+        let trial = meta.id;
+        let lifecycle = self.lifecycle()?;
+        let token = ctx.owner_token()?;
+        let retry = self.retry_for_attempt(ctx);
+        let operation = self.trial_operation(trial);
+        // Join the renewer before the fenced pause commit (see the owned path).
+        ctx.stop_lease();
+        if let Err(error) = ctx.fenced_mutate(FencedMutation::Pause) {
+            if matches!(error, Error::LeaseLost) {
+                return Err(error);
+            }
+            let intent = self.fallback_finalization_intent(ctx, retry);
+            return self.terminalize_failed_state_free_after_error(
+                token,
+                trial,
+                meta.number,
+                error,
+                intent,
+                "pause commit failed",
+                operation,
+                lifecycle,
+            );
+        }
+        self.emit(StudyEvent::TrialStateChanged {
+            study: self.id,
+            trial,
+            number: meta.number,
+            worker: token.worker(),
+            from: TrialState::Running,
+            to: TrialState::Paused,
+            operation: self.end_trial_operation(trial),
+        });
+        Ok(())
     }
 
     fn tell_paused_recoverable_owned(
@@ -266,6 +376,9 @@ impl Study {
                 );
             }
         };
+        // Join the renewer before the fenced pause commit: once the trial is
+        // `Paused` a racing heartbeat could only fail.
+        ctx.stop_lease();
         if let Err(error) = ctx.fenced_mutate_owned(
             admission.token(),
             FencedMutation::PauseWithState {
@@ -274,7 +387,6 @@ impl Study {
             },
         ) {
             if matches!(error, Error::LeaseLost) {
-                ctx.stop_lease();
                 return Err(error);
             }
             let intent = self.fallback_finalization_intent(ctx, retry);
@@ -404,18 +516,14 @@ impl Study {
         // outbox request in this live drain.
         let operation = self.trial_operation(meta.id);
         let lifecycle = self.lifecycle()?;
-        let admission = match self.enter_finalization() {
-            Ok(admission) => admission,
-            Err(Error::Backpressure(_)) => {
-                // A same-handle finalizer cannot be joined from a callback:
-                // doing so would wait on the very callback that is trying to
-                // re-enter the handle. Commit only the state-free terminal
-                // intent and let the active drainer rescan it. A durable
-                // owner on another handle follows the same path, but the
-                // recovery attempt below reports typed backpressure.
-                return self.terminal_ctx_state_free(ctx, &outcome, retry, operation, lifecycle);
-            }
-            Err(error) => return Err(error),
+        let Some(admission) = self.admit_or_state_free()? else {
+            // A same-handle finalizer cannot be joined from a callback:
+            // doing so would wait on the very callback that is trying to
+            // re-enter the handle. Commit only the state-free terminal
+            // intent and let the active drainer rescan it. A durable
+            // owner on another handle follows the same path, but the
+            // recovery attempt below reports typed backpressure.
+            return self.terminal_ctx_state_free(ctx, &outcome, retry, operation, lifecycle);
         };
         let result =
             self.terminal_ctx_owned(ctx, outcome, retry, token, operation, lifecycle, &admission);
@@ -440,19 +548,7 @@ impl Study {
         let meta = *ctx.meta();
         let key = OutboxKey::from_token(token);
         let terminal_state = terminal_state(&outcome);
-        let committed_now = if let Some(record) = lifecycle.get_outbox(key)? {
-            if record.key != key {
-                return Err(Error::Conflict(format!(
-                    "terminal retry for {} disagrees with its owner token",
-                    meta.id
-                )));
-            }
-            if record.terminal != outcome {
-                return Err(Error::Conflict(format!(
-                    "terminal retry for {} disagrees with its durable outcome",
-                    meta.id
-                )));
-            }
+        let committed_now = if Self::terminal_already_recorded(lifecycle, key, meta.id, &outcome)? {
             false
         } else {
             let intent = match self.prepare_finalization_intent(ctx, retry, admission) {
@@ -473,13 +569,15 @@ impl Study {
                     );
                 }
             };
+            // Join the renewer before the fenced commit: a heartbeat racing
+            // it would only fail against the no-longer-`Running` trial.
+            ctx.stop_lease();
             if let Err(error) = lifecycle.terminal_with_intent_owned(
                 admission.token(),
                 TerminalRequest::new(token, outcome).with_operation(operation),
                 intent,
             ) {
                 if matches!(error, Error::LeaseLost) {
-                    ctx.stop_lease();
                     return Err(error);
                 }
                 let fallback_retry = retry.or_else(|| self.retry_for_attempt(ctx));
@@ -520,6 +618,11 @@ impl Study {
     /// If contention came from another handle or process, this method attempts
     /// a normal recovery so the caller gets a typed backpressure error instead
     /// of silently claiming that the outbox was drained.
+    ///
+    /// Like the owned path it is idempotent: a retry whose terminal record
+    /// already exists (an earlier attempt committed, then its handoff failed)
+    /// skips the commit and its event and only repeats the handoff; a record
+    /// that disagrees with the retry is refused.
     fn terminal_ctx_state_free(
         &self,
         ctx: &mut TrialCtx<'_>,
@@ -530,6 +633,11 @@ impl Study {
     ) -> Result<()> {
         let meta = *ctx.meta();
         let token = ctx.owner_token()?;
+        let key = OutboxKey::from_token(token);
+        if Self::terminal_already_recorded(lifecycle, key, meta.id, outcome)? {
+            ctx.stop_lease();
+            return self.hand_off_state_free_outbox();
+        }
         let intent = match self.prepare_state_free_intent(ctx, retry) {
             Ok(intent) => intent,
             Err(error) => {
@@ -537,7 +645,6 @@ impl Study {
                 let fallback = self.fallback_finalization_intent(ctx, fallback_retry);
                 ctx.stop_lease();
                 return self.terminalize_failed_state_free_after_error(
-                    ctx,
                     token,
                     meta.id,
                     meta.number,
@@ -549,19 +656,18 @@ impl Study {
                 );
             }
         };
+        // Join the renewer before the fenced commit (see `terminal_ctx_owned`).
+        ctx.stop_lease();
         if let Err(error) = lifecycle.terminal_with_intent(
             TerminalRequest::new(token, outcome.clone()).with_operation(operation),
             intent,
         ) {
             if matches!(error, Error::LeaseLost) {
-                ctx.stop_lease();
                 return Err(error);
             }
             let fallback_retry = retry.or_else(|| self.retry_for_attempt(ctx));
             let fallback = self.fallback_finalization_intent(ctx, fallback_retry);
-            ctx.stop_lease();
             return self.terminalize_failed_state_free_after_error(
-                ctx,
                 token,
                 meta.id,
                 meta.number,
@@ -572,7 +678,7 @@ impl Study {
                 lifecycle,
             );
         }
-        self.finish_state_free_terminal(ctx, meta.id, meta.number, terminal_state(outcome))
+        self.finish_state_free_terminal(token, meta.id, meta.number, terminal_state(outcome))
     }
 
     /// Commits a failed terminal outcome after state-free preparation or commit
@@ -584,7 +690,6 @@ impl Study {
     )]
     fn terminalize_failed_state_free_after_error(
         &self,
-        ctx: &mut TrialCtx<'_>,
         token: TrialOwnerToken,
         trial: TrialId,
         number: TrialNumber,
@@ -600,7 +705,7 @@ impl Study {
             intent,
         ) {
             Ok(_) => {
-                match self.finish_state_free_terminal(ctx, trial, number, TrialState::Failed) {
+                match self.finish_state_free_terminal(token, trial, number, TrialState::Failed) {
                     Ok(()) => Err(primary),
                     Err(cleanup) => Err(combine_errors(
                         "failed lifecycle recovery cleanup",
@@ -619,32 +724,73 @@ impl Study {
 
     /// Publishes a state-free terminal event and either hands its outbox to an
     /// active drainer or acquires admission for a local recovery pass.
+    ///
+    /// A live context's lease is stopped by the caller before its commit.
     fn finish_state_free_terminal(
         &self,
-        ctx: &mut TrialCtx<'_>,
+        token: TrialOwnerToken,
         trial: TrialId,
         number: TrialNumber,
         state: TrialState,
     ) -> Result<()> {
-        ctx.stop_lease();
         self.emit(StudyEvent::TrialStateChanged {
             study: self.id,
             trial,
             number,
-            worker: self.worker,
+            worker: token.worker(),
             from: TrialState::Running,
             to: state,
             operation: self.end_trial_operation(trial),
         });
+        self.hand_off_state_free_outbox()
+    }
 
+    /// Commits `Failed` for a trial whose startup failed after its durable
+    /// claim, from inside the claiming `ask`.
+    ///
+    /// That `ask` still holds its own seam scope, so finalization admission
+    /// can never succeed here: the failure commits state-free, fenced by the
+    /// owner token, and its callbacks wait for the active drainer or a later
+    /// recovery. No `Waiting -> Running` event was published for the trial,
+    /// so the event carries the ask's operation directly.
+    pub(super) fn fail_unstarted_state_free(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        token: TrialOwnerToken,
+        number: TrialNumber,
+        cause: &Error,
+        operation: OperationId,
+    ) -> Result<()> {
+        let trial = token.trial_id();
+        lifecycle.terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed(cause.to_string()))
+                .with_operation(operation),
+            FinalizationIntent::new(),
+        )?;
+        self.emit(StudyEvent::TrialStateChanged {
+            study: self.id,
+            trial,
+            number,
+            worker: token.worker(),
+            from: TrialState::Running,
+            to: TrialState::Failed,
+            operation,
+        });
+        self.hand_off_state_free_outbox()
+    }
+
+    /// Hands a state-free commit's outbox to the active drainer, or drains it
+    /// here when local and durable admission are free.
+    fn hand_off_state_free_outbox(&self) -> Result<()> {
         if self.request_finalization_rescan()? {
             return Ok(());
         }
         // Another worker may still be inside an ordinary sampler/scheduler
         // callback. The state-free terminal commit is safe, but finalization
         // admission must wait for that callback to leave. The enclosing
-        // optimization loop performs one recovery pass after all workers
-        // join; a manual caller can invoke `recover_finalizations` explicitly.
+        // optimization loop recovers after all workers join and runs them
+        // again for any child that recovery creates; a manual caller can
+        // invoke `recover_finalizations` explicitly.
         if self.seam_calls_in_flight()? {
             return Ok(());
         }

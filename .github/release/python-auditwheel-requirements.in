@@ -1,0 +1,2 @@
+# Linux wheel inspection: `auditwheel show` in `wheels.yml`.
+auditwheel==6.8.2

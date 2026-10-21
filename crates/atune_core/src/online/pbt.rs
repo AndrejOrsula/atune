@@ -123,10 +123,23 @@ impl PbtEngine {
         out.push((self.clusters.as_ptr().addr(), self.clusters.capacity()));
     }
 
-    /// `true` if `other` describes the same number of clusters/period — the shape
-    /// a snapshot must match to be restorable into this engine.
+    /// `true` if `other` describes the same period, explore factors and
+    /// clusters with the same bounds — the policy a snapshot must match to be
+    /// restorable into this engine.
+    ///
+    /// The factors and bounds are compared bit for bit: a restore adopts the
+    /// snapshot's engine whole, so a mismatch would silently retune the policy
+    /// or move a knob outside the range this tuner was built with.
     pub(crate) fn same_shape(&self, other: &Self) -> bool {
-        self.period == other.period && self.clusters.len() == other.clusters.len()
+        self.period == other.period
+            && self.up.to_bits() == other.up.to_bits()
+            && self.down.to_bits() == other.down.to_bits()
+            && self.clusters.len() == other.clusters.len()
+            && self
+                .clusters
+                .iter()
+                .zip(&other.clusters)
+                .all(|(a, b)| a.lo.to_bits() == b.lo.to_bits() && a.hi.to_bits() == b.hi.to_bits())
     }
 }
 

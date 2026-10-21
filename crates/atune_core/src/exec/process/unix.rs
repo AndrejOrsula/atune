@@ -1,12 +1,11 @@
 //! Unix process primitives: process groups, non-reaping waits, and
 //! cancellable pipe readers.
 
-use super::Reader;
+use super::{Reader, retry_interrupted};
+use rustix::fd::AsFd;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::thread;
 
 /// The endpoint that wakes a reader blocked on a descendant-held pipe.
 pub(super) type ReaderCancel = UnixStream;
@@ -23,16 +22,44 @@ pub(super) fn cancel_reader(reader: &Reader) {
     let _ = (&reader.cancel).write_all(&[1]);
 }
 
+/// Starts a cancellable reader for a captured pipe that must be present.
+///
+/// The reader waits in `poll` on both the pipe and a private socket whose
+/// other end [`cancel_reader`] writes to, so it can always be woken and joined.
 pub(super) fn required_reader<R>(pipe: Option<R>, cap: usize, stream: &str) -> io::Result<Reader>
 where
-    R: Read + Send + 'static + rustix::fd::AsFd,
+    R: Read + AsFd + Send + 'static,
 {
-    spawn_reader(pipe, cap)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("wait_capped requires a piped child {stream} stream"),
-        )
-    })
+    let pipe = super::required_pipe(pipe, stream)?;
+    let (cancel, signal) = UnixStream::pair()?;
+    Reader::spawn(
+        pipe,
+        cap,
+        move |pipe: &R| wait_readable(pipe, &signal),
+        cancel,
+    )
+}
+
+/// Blocks until `pipe` is readable (`true`) or `cancel` has been written to
+/// (`false`).
+///
+/// A cancellation wins over pending pipe data, so a reader asked to stop
+/// stops. `poll` is retried on `EINTR`; see
+/// [`retry_interrupted`](super::retry_interrupted).
+fn wait_readable(pipe: &impl AsFd, cancel: &UnixStream) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+    loop {
+        let mut fds = [PollFd::new(pipe, events), PollFd::new(cancel, events)];
+        retry_interrupted(|| poll(&mut fds, None).map_err(io::Error::from))?;
+        if fds[1].revents().intersects(events) {
+            return Ok(false);
+        }
+        if fds[0].revents().intersects(events) {
+            return Ok(true);
+        }
+    }
 }
 
 /// `SIGKILL`s the child's process group in owning mode; see
@@ -92,7 +119,10 @@ pub(super) fn has_exited(child: &mut Child) -> io::Result<bool> {
         return Ok(child.try_wait()?.is_some());
     };
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    Ok(waitid(WaitId::Pid(pid), options)?.is_some())
+    // A signal handled while the call runs is not an answer; ask again. See
+    // `retry_interrupted`.
+    let status = retry_interrupted(|| waitid(WaitId::Pid(pid), options).map_err(io::Error::from))?;
+    Ok(status.is_some())
 }
 
 /// Blocks until `child` exits, **without reaping it**. See [`has_exited`].
@@ -108,91 +138,37 @@ pub(super) fn await_exit(child: &mut Child) -> io::Result<()> {
         return Ok(());
     };
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-    waitid(WaitId::Pid(pid), options)?;
-    Ok(())
-}
-
-/// Spawns a thread that drains `pipe` into a shared capped buffer.
-pub(super) fn spawn_reader<R>(pipe: Option<R>, cap: usize) -> io::Result<Option<Reader>>
-where
-    R: Read + Send + 'static + rustix::fd::AsFd,
-{
-    let Some(mut reader) = pipe else {
-        return Ok(None);
-    };
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let thread_buffer = Arc::clone(&buffer);
-    let (cancel, signal) = UnixStream::pair()?;
-    let (tx, done) = mpsc::channel();
-    let thread_error: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
-    let error = Arc::clone(&thread_error);
-    let handle = thread::Builder::new().spawn(move || {
-        if let Err(error_kind) = read_capped_cancellable(&mut reader, &signal, cap, &thread_buffer)
-        {
-            *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error_kind);
-        }
-        // Signal end-of-file. The receiver may already be gone because the
-        // drain grace elapsed and cancellation was requested; that is fine.
-        let _ = tx.send(());
-    })?;
-    Ok(Some(Reader {
-        buffer,
-        done,
-        error: thread_error,
-        cancel,
-        handle: Some(handle),
-    }))
-}
-
-/// Reads a child pipe while also waiting for a cancellation signal.
-fn read_capped_cancellable<R>(
-    reader: &mut R,
-    cancel: &UnixStream,
-    cap: usize,
-    buffer: &Mutex<Vec<u8>>,
-) -> Result<(), io::ErrorKind>
-where
-    R: Read + rustix::fd::AsFd,
-{
-    use rustix::event::{PollFd, PollFlags, poll};
-
-    let events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
-    let mut chunk = [0_u8; 8_192];
-    loop {
-        let mut fds = [PollFd::new(&*reader, events), PollFd::new(cancel, events)];
-        if poll(&mut fds, None).is_err() {
-            return Err(io::ErrorKind::Other);
-        }
-
-        if fds[1].revents().intersects(events) {
-            break;
-        }
-        if !fds[0].revents().intersects(events) {
-            continue;
-        }
-
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.extend_from_slice(&chunk[..n]);
-                if cap > 0 && guard.len() > cap {
-                    let excess = guard.len() - cap;
-                    guard.drain(..excess);
-                }
-            }
-            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            // Propagate a read error so the owning wait can kill and reap the
-            // process before returning the failure.
-            Err(error) => return Err(error.kind()),
-        }
-    }
+    // Restarted by the kernel only under `SA_RESTART`, which a handler need
+    // not have set; see `retry_interrupted`.
+    retry_interrupted(|| waitid(WaitId::Pid(pid), options).map_err(io::Error::from))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    /// The `poll` and `waitid` call sites convert rustix's `Errno` before
+    /// retrying; `EINTR` must arrive as `Interrupted` for the retry to fire.
+    #[test]
+    fn an_eintr_from_rustix_is_retried() {
+        use rustix::io::Errno;
+        use std::io;
+
+        let mut calls = 0_u32;
+        let answer = super::retry_interrupted(|| {
+            calls += 1;
+            if calls <= 2 {
+                Err(io::Error::from(Errno::INTR))
+            } else {
+                Ok("answered")
+            }
+        })
+        .expect("EINTR is retried");
+        assert_eq!((answer, calls), ("answered", 3));
+
+        let error = super::retry_interrupted(|| -> io::Result<()> { Err(Errno::CHILD.into()) })
+            .expect_err("ECHILD is a real failure");
+        assert_eq!(error.raw_os_error(), Some(Errno::CHILD.raw_os_error()));
+    }
 
     /// The waits that precede a process-group kill must leave the child
     /// **unreaped**, so its pid — which is also its group id — cannot be handed

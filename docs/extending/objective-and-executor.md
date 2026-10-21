@@ -109,12 +109,15 @@ The contract the child honours has two halves:
 
 | Half | Contract |
 |---|---|
-| **Output** | The objective is the **last non-empty line** of standard output: a bare number, or JSON with a `value` or `values` field. The same line may carry a checkpoint reference and a step. |
+| **Output** | The objective is the **last non-empty line** of standard output: a bare number, or JSON with a `value` or `values` field. A line beginning with `{` is parsed as JSON; malformed JSON returns an error instead of being treated as a number. The same line may carry a checkpoint reference and a step. |
 | **Exit status** | `0` completes the trial with the parsed value; `42` (configurable) prunes it; anything else, or a fatal signal, fails it with stderr kept in the record. A `0` exit whose output carries no readable objective is a clean failure — a program that succeeded and printed garbage is a bug in the program, recorded as a failed trial, never a crash in the tuner. |
 
 Each child receives its trial id, trial number and objective seed in the
 environment. `ATUNE_STUDY` is set when the executor's study-driving `run` method
 launches it; an executor used as a plain `Objective` has no study id to pass.
+Keys in the reserved exported-parameter namespace are removed from the
+inherited environment, and an extra variable in that namespace is dropped with
+a `reserved_env_dropped` tracing warning.
 Forked or resumed trials also receive a checkpoint reference. Optionally every
 sampled parameter is exported for programs that read their configuration from
 the environment. Variable names are on the
@@ -145,6 +148,7 @@ genuinely cannot be called by atune.
 | If you want to | Go to |
 |---|---|
 | Tune a program from the shell instead | [Tune any program](../howto/tune-any-program.md) |
+| Run each trial on a remote host through spacedeck | [Run trials through spacedeck](../howto/spacedeck-executor.md) |
 | Report intermediates and have them acted on | [Prune and schedule](../howto/prune-and-schedule.md) |
 | Write a resumable objective for a population | [Population-based training](../howto/population-based-training.md) |
 | Understand what a trial is, and its states | [Studies and trials](../concepts/study-and-trial.md) |

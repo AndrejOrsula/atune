@@ -9,7 +9,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{Carbs, expected_improvement, log_cost};
+use super::{Carbs, collect_training, expected_improvement, log_cost};
 use crate::gp::{Gp, log_ei};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::{Qmc, Sampler};
@@ -266,9 +266,11 @@ fn the_cost_index_is_configurable() {
 
 // ============================================================ behaviour
 
-/// Determinism: the same seed and the same completed history produce a
-/// bit-identical suggested assignment, and a fresh sampler instance reproduces it
-/// (stateless-by-recomputation).
+/// The trained path: above the warmup floor the suggestion comes from the
+/// model, not the space-filling fallback, and it searches where the history's
+/// cost-performance frontier lies; the same seed and the same completed history
+/// then produce a bit-identical suggested assignment, and a fresh sampler
+/// instance reproduces it (stateless-by-recomputation).
 #[test]
 fn same_seed_and_history_reproduce_the_assignment() {
     let space = two_float_space();
@@ -282,6 +284,24 @@ fn same_seed_and_history_reproduce_the_assignment() {
         .sample_relative(&view, &meta(12), &space)
         .unwrap();
 
+    // Behaviour: twelve trials clear the max(5, 2·2) floor, so the GP
+    // acquisition answers, not the QMC draw a degenerate fit falls back to.
+    let qmc = Qmc::new()
+        .with_schema_order(false)
+        .sample_relative(&view, &meta(12), &space)
+        .unwrap();
+    assert_ne!(first, qmc, "the trained path must not be the fallback draw");
+    // The frontier of the bowl `x0² − 5r` against `exp(3r)` is the four trials
+    // nearest its floor (`x0 ∈ {−4/3, −2/3, 0, 2/3}`); the Gaussian-ball search
+    // fans out from them, not from the steep walls at `|x0| ≥ 2`.
+    let Some(ParamValue::F64(x0)) = first.get("x0") else {
+        panic!("x0 is not bound to a float");
+    };
+    assert!(
+        x0.abs() < 2.0,
+        "the trained suggestion x0 = {x0} left the frontier for the bowl's walls"
+    );
+
     // Compare the chosen params' exact f64 bits.
     for name in ["x0", "r"] {
         let (Some(ParamValue::F64(a)), Some(ParamValue::F64(b))) =
@@ -290,6 +310,27 @@ fn same_seed_and_history_reproduce_the_assignment() {
             panic!("missing {name}");
         };
         assert_eq!(a.to_bits(), b.to_bits(), "{name} is not bit-reproducible");
+    }
+}
+
+/// The cost-blind ablation scores against the global incumbent and reads no
+/// cost model, so it fits none: a failed fit of the unused cost GP can no
+/// longer force the fallback draw. The cost-aware search still fits both.
+#[test]
+fn a_cost_blind_search_never_fits_the_cost_model() {
+    let space = two_float_space();
+    let view = view_with_history(&space, vec![Direction::Minimize, Direction::Minimize], 12);
+    let driven = Carbs::driven_axes(&space).unwrap();
+    for cost_aware in [true, false] {
+        let carbs = Carbs::new().with_cost_aware(cost_aware);
+        let layout = carbs.layout(&view).unwrap();
+        let training = collect_training(&view, &driven, &layout);
+        let fitted = carbs.fit_models(&training, &layout, SEED).unwrap();
+        assert_eq!(
+            fitted.cost_model.is_some(),
+            cost_aware,
+            "cost_aware = {cost_aware}: the cost model is fitted exactly when it is read"
+        );
     }
 }
 

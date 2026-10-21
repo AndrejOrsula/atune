@@ -134,9 +134,12 @@ pub fn population_view(study: &StudyView, reports: &[PopulationReport]) -> Resul
                 report.trial.id
             )));
         }
+        // By number first, the view's index; the id scan only runs when that
+        // misses, so a mismatched identity keeps its exact error.
         let Some(existing) = view
-            .all()
-            .find(|trial| trial.id == report.trial.id)
+            .get(report.trial.number)
+            .filter(|trial| trial.id == report.trial.id)
+            .or_else(|| view.all().find(|trial| trial.id == report.trial.id))
             .cloned()
         else {
             return Err(Error::NotFound(format!(
@@ -473,6 +476,12 @@ pub trait Scheduler: Send + Sync {
     /// to wake a paused trial (by returning
     /// [`Command::ResumeTrial`]). The default does nothing.
     ///
+    /// This runs inside the study's finalization. It must not block on a
+    /// [`Study::optimize`](crate::study::Study::optimize) of the same study
+    /// (for example by joining the thread running it): that loop's `ask` is
+    /// refused with backpressure until this returns, and it retries rather
+    /// than fails, so neither ever finishes.
+    ///
     /// # What is visible for a fanned trial
     ///
     /// For a study running a multi-seed [`SeedProtocol`](crate::seed_protocol),
@@ -603,6 +612,42 @@ mod tests {
         ) -> Result<Decision> {
             Ok(Decision::Continue)
         }
+    }
+
+    #[test]
+    fn population_view_finds_members_by_number_and_keeps_identity_errors() {
+        use crate::id::TrialNumber;
+        use crate::trial::{FrozenTrial, TrialState};
+        let study = StudyId::new(0);
+        let mut view = StudyView::new(study, vec![crate::study::Direction::Minimize], None);
+        for n in 0..3_u64 {
+            let mut trial = FrozenTrial::new(TrialId::new(10 + n), TrialNumber::new(n), study, 0);
+            trial.state = TrialState::Running;
+            view.upsert(trial);
+        }
+        let report = |id, number| {
+            PopulationReport::new(
+                TrialMeta::new(TrialId::new(id), TrialNumber::new(number), 0),
+                4,
+                vec![0.5],
+            )
+        };
+
+        let merged = super::population_view(&view, &[report(11, 1)]).unwrap();
+        assert_eq!(
+            merged.get(TrialNumber::new(1)).unwrap().intermediates,
+            vec![(4, vec![0.5])]
+        );
+        // A known id under another member's number is an identity conflict.
+        assert!(matches!(
+            super::population_view(&view, &[report(11, 2)]),
+            Err(Error::Conflict(message)) if message.contains("identity does not match")
+        ));
+        // An unknown id is absent, even when its number names a member.
+        assert!(matches!(
+            super::population_view(&view, &[report(99, 1)]),
+            Err(Error::NotFound(message)) if message.contains("absent from the study view")
+        ));
     }
 
     #[test]

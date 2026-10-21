@@ -371,6 +371,25 @@ fn snapshot_restore_round_trips_and_continues_identically() {
 }
 
 #[test]
+fn restore_compares_candidate_values_bit_for_bit() {
+    // A restore adopts the snapshot's values, so even a signed zero names
+    // another candidate.
+    let signed = |zero: f64| {
+        OnlineTuner::builder()
+            .cluster("lr", &[zero, 1e-3])
+            .policy(Mabc::ucb(8))
+            .build()
+            .unwrap()
+    };
+    signed(-0.0)
+        .restore(&signed(0.0).snapshot().unwrap())
+        .expect_err("a signed-zero candidate mismatch is refused");
+    signed(-0.0)
+        .restore(&signed(-0.0).snapshot().unwrap())
+        .expect("the same signed zero restores");
+}
+
+#[test]
 fn restore_refuses_a_mismatched_shape() {
     let mut tuner = OnlineTuner::builder()
         .cluster("lr", &[1e-4, 3e-4, 1e-3])
@@ -409,8 +428,222 @@ fn restore_refuses_a_mismatched_shape() {
         );
     }
 
+    // Same names, policy, window and arm count, but other candidate values:
+    // adopting the blob would silently swap the arms' values.
+    let mut moved = OnlineTuner::builder()
+        .cluster("lr", &[1e-4, 3e-4, 2e-3])
+        .policy(Mabc::ucb(8))
+        .build()
+        .unwrap();
+    for reward in [0.5, 0.25] {
+        let _ = moved.suggest();
+        moved.observe(reward);
+    }
+    let (engine, rounds, state) = (
+        moved.engine.clone(),
+        moved.rounds(),
+        moved.snapshot().unwrap(),
+    );
+    let error = moved
+        .restore(&blob)
+        .expect_err("candidate value mismatch is refused");
+    assert!(
+        matches!(
+            &error,
+            crate::error::Error::Storage(message) if message.contains("candidate values")
+        ),
+        "{error}"
+    );
+    assert_eq!(moved.engine, engine, "a refused restore keeps the engine");
+    assert_eq!(moved.rounds(), rounds, "a refused restore keeps the rounds");
+    assert_eq!(
+        moved.snapshot().unwrap(),
+        state,
+        "and the whole tuner state"
+    );
+
+    // A restore adopts the snapshot's engine whole, so the policy settings
+    // must match too: the Mabc exploration constant, and PBT-lite's factors and
+    // per-cluster bounds.
+    let mut explorer = OnlineTuner::builder()
+        .cluster("lr", &[1e-4, 3e-4, 1e-3])
+        .policy(Mabc::ucb(8).exploration(0.5))
+        .build()
+        .unwrap();
+    explorer
+        .restore(&blob)
+        .expect_err("an exploration constant mismatch is refused");
+    let pbt_tuner = |values: &[f64], policy: PbtLite| {
+        OnlineTuner::builder()
+            .cluster("lr", values)
+            .policy(policy)
+            .build()
+            .unwrap()
+    };
+    let pbt_blob = pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4))
+        .snapshot()
+        .unwrap();
+    pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4).factors(0.5, 2.0))
+        .restore(&pbt_blob)
+        .expect_err("a factor mismatch is refused");
+    pbt_tuner(&[1e-5, 3e-4, 1e-3], PbtLite::new(4))
+        .restore(&pbt_blob)
+        .expect_err("a bound mismatch is refused");
+    pbt_tuner(&[1e-4, 3e-4, 1e-3], PbtLite::new(4))
+        .restore(&pbt_blob)
+        .expect("the same PBT-lite policy restores");
+
     // Same shape restores fine (idempotent), leaving the tuner usable.
     tuner.restore(&blob).unwrap();
+}
+
+/// A finite snapshot encodes byte-identically to plain `serde_json` (the
+/// non-finite refusal changes no finite blob). The text is pinned from the
+/// encoder as it was before that refusal existed.
+#[test]
+fn a_finite_snapshot_encodes_byte_identically() {
+    let mut tuner = OnlineTuner::builder()
+        .cluster("lr", &[1e-4, 3e-4])
+        .policy(Mabc::ucb(2))
+        .seed(7)
+        .flush_every(3)
+        .build()
+        .unwrap();
+    for reward in [0.5, -0.25, 0.1 + 0.2] {
+        let _ = tuner.suggest();
+        tuner.observe(reward);
+    }
+    let blob = tuner.snapshot().unwrap();
+    let state = super::OnlineState {
+        direction: tuner.direction,
+        rounds: tuner.rounds,
+        seed: tuner.seed,
+        flush_interval: tuner.flush_interval,
+        names: tuner.names.clone(),
+        engine: tuner.engine.clone(),
+    };
+    assert_eq!(blob.data, serde_json::to_value(&state).unwrap());
+    assert_eq!(
+        serde_json::to_string(&blob.data).unwrap(),
+        r#"{"direction":"Maximize","engine":{"Mabc":{"c":1.4142135623730951,"clusters":[{"active":0,"arms":[{"win_count":1,"win_sum":0.30000000000000004},{"win_count":1,"win_sum":-0.25}],"ring":[[0,0.30000000000000004],[1,-0.25]],"ring_head":1,"ring_len":2,"values":[0.0001,0.0003]}],"window":2}},"flush_interval":3,"names":["lr"],"rounds":3,"seed":7}"#
+    );
+}
+
+/// A non-finite return is refused at snapshot time with the JSON Pointer of the
+/// first non-finite float, instead of writing a `null` that
+/// [`restore`](OnlineTuner::restore) would reject. Once the return has left the
+/// window the snapshot is finite again and round-trips.
+#[test]
+fn snapshot_refuses_a_non_finite_return_naming_its_pointer() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("lr", &[1e-4, 3e-4])
+            .policy(Mabc::ucb(2))
+            .build()
+            .unwrap()
+    };
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut tuner = build();
+        let _ = tuner.suggest();
+        tuner.observe(invalid);
+        let error = tuner
+            .snapshot()
+            .expect_err("a non-finite windowed sum is refused");
+        assert!(
+            matches!(
+                &error,
+                crate::error::Error::Storage(message) if message
+                    == "state serialization (atune.online, v1): non-finite float at \
+                        /engine/Mabc/clusters/0/arms/0/win_sum; persist it through SafeF64"
+            ),
+            "{invalid}: {error}"
+        );
+
+        // Two finite rounds push the invalid return out of the two-round window.
+        for reward in [0.5, 0.25] {
+            let _ = tuner.suggest();
+            tuner.observe(reward);
+        }
+        let blob = tuner.snapshot().expect("the invalid return has aged out");
+        let mut restored = build();
+        restored.restore(&blob).unwrap();
+        assert_eq!(restored.engine, tuner.engine, "{invalid}: exact round-trip");
+        assert_eq!(restored.rounds(), 3);
+    }
+
+    // PbtLite carries it in the open period's running sum until the period
+    // closes.
+    let mut pbt = OnlineTuner::builder()
+        .cluster("lr", &[1e-3, 1e-4, 1e-2])
+        .policy(PbtLite::new(2))
+        .build()
+        .unwrap();
+    let _ = pbt.suggest();
+    pbt.observe(f64::NAN);
+    let error = pbt
+        .snapshot()
+        .expect_err("a non-finite period sum is refused");
+    assert!(
+        matches!(
+            &error,
+            crate::error::Error::Storage(message)
+                if message.ends_with("non-finite float at /engine/PbtLite/period_sum; persist it through SafeF64")
+        ),
+        "{error}"
+    );
+}
+
+/// The `PbtLite` engine round-trips as well: a tuner restored mid-period
+/// continues bit-identically.
+#[test]
+fn pbt_lite_snapshot_restore_round_trips_and_continues_identically() {
+    let build = || {
+        OnlineTuner::builder()
+            .cluster("lr", &[1e-3, 1e-4, 1e-2])
+            .cluster("clip", &[0.2, 0.1, 0.4])
+            .policy(PbtLite::new(3))
+            .direction(Direction::Minimize)
+            .build()
+            .unwrap()
+    };
+    let bits = |tuner: &mut OnlineTuner| -> Vec<u64> {
+        tuner
+            .suggest()
+            .iter()
+            .map(|(_, value)| value.to_bits())
+            .collect()
+    };
+    let rewards: Vec<f64> = (0..20).map(|r| f64::from((r * 5) % 7) / 3.0).collect();
+    let mut reference = build();
+    let mut snapshot = None;
+    let mut reference_tail = Vec::new();
+    for (round, &reward) in rewards.iter().enumerate() {
+        if round == 7 {
+            // Mid-period: one of the period's three returns is in.
+            snapshot = Some(reference.snapshot().unwrap());
+        }
+        let values = bits(&mut reference);
+        if round >= 7 {
+            reference_tail.push(values);
+        }
+        reference.observe(reward);
+    }
+
+    let mut restored = build();
+    restored
+        .restore(&snapshot.expect("a snapshot was taken"))
+        .unwrap();
+    assert_eq!(restored.rounds(), 7);
+    let mut restored_tail = Vec::new();
+    for &reward in &rewards[7..] {
+        restored_tail.push(bits(&mut restored));
+        restored.observe(reward);
+    }
+    assert_eq!(restored_tail, reference_tail, "the restored run continues");
+    assert_eq!(
+        restored.engine, reference.engine,
+        "and ends in the same state"
+    );
 }
 
 // ---------------------------------------------------------------------------

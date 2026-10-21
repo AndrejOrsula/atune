@@ -207,6 +207,7 @@ nav:
   - How-to:
       - howto/tune-any-program.md
       - howto/resume-and-scale.md
+      - howto/spacedeck-executor.md
       - howto/prune-and-schedule.md
       - howto/multi-seed-rl-protocol.md
       - howto/population-based-training.md

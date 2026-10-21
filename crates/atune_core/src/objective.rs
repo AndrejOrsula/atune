@@ -288,7 +288,7 @@ impl<'a> TrialCtx<'a> {
         spec.prepare_write(self.run.storage, self.run.study, self.meta.id, value)
     }
 
-    /// Stops independent lease renewal after pause or terminal commit.
+    /// Stops independent lease renewal ahead of a pause or terminal commit.
     pub(crate) fn stop_lease(&mut self) {
         self.run.stop_lease();
     }
@@ -300,12 +300,39 @@ impl<'a> TrialCtx<'a> {
             step,
             values: values.to_vec(),
         })?;
+        let decision = self.scheduler_decision(step, values);
+        self.apply_scheduler_decision(decision)
+    }
+
+    /// Asks the scheduler about one report; any failure is *no decision*.
+    ///
+    /// A scheduler error is no decision by contract
+    /// ([`Scheduler::on_report`](crate::scheduler::Scheduler::on_report)).
+    /// Backpressure means the scheduler never saw the report: the finalizer
+    /// held this handle's seams inside a user callback for longer than the
+    /// bounded wait. The trial continues either way, but a dropped report is
+    /// warned about, because a prune or pause it would have produced is lost.
+    fn scheduler_decision(&self, step: u64, values: &[f64]) -> Decision {
         let scheduler = self.run.scheduler;
-        let decision = self
+        match self
             .run
             .seam_call(|| scheduler.on_report(&self.run.view, &self.meta, step, values))
-            .unwrap_or(Decision::Continue);
-        self.apply_scheduler_decision(decision)
+        {
+            Ok(decision) => decision,
+            Err(Error::Backpressure(reason)) => {
+                tracing::warn!(
+                    target: "atune_core::study",
+                    trial_id = self.meta.id.get(),
+                    step,
+                    reason = %reason,
+                    event = "scheduler_report_dropped",
+                    "the scheduler did not see this report: seam admission met \
+                     backpressure, so the trial continues without its decision"
+                );
+                Decision::Continue
+            }
+            Err(_) => Decision::Continue,
+        }
     }
 
     /// Records the effect of one scheduler decision on this live context.
@@ -748,8 +775,8 @@ impl<'a> TrialCtx<'a> {
     ///
     /// [`Error::OutOfRange`] if any value is **non-finite**: a `NaN` constraint
     /// is a constraint that could not be evaluated, and a `±∞` one cannot
-    /// survive the JSON state blob (it round-trips as `null`), so both are
-    /// refused at the source rather than silently changing meaning later.
+    /// be stored in the JSON state blob (which refuses it), so both are
+    /// refused at the source rather than failing the write later.
     /// [`Error::Storage`] if the values cannot be written.
     ///
     /// ```
@@ -952,12 +979,7 @@ impl<'a> TrialCtx<'a> {
         // A scheduler that cannot reach a decision does not stop the trial:
         // "the study loop treats an error as *no decision*, not as a trial
         // failure" (`Scheduler::on_report`).
-        let scheduler = self.run.scheduler;
-        let decision = self
-            .run
-            .seam_call(|| scheduler.on_report(&self.run.view, &self.meta, step, values))
-            .unwrap_or(Decision::Continue);
-
+        let decision = self.scheduler_decision(step, values);
         self.apply_scheduler_decision(decision)
     }
 

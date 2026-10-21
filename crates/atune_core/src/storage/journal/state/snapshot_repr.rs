@@ -195,6 +195,11 @@ impl JournalState {
             )));
         }
 
+        // Every trial a study lists that belongs to that study. A trial is
+        // admitted here only once its owner is checked, so membership is
+        // membership in the owning study's list, without rescanning that list
+        // per trial entry below.
+        let mut listed_by_owner = BTreeSet::new();
         for study in &repr.studies {
             let mut listed = BTreeSet::new();
             for (number, trial_id) in study.trials.iter().enumerate() {
@@ -218,16 +223,17 @@ impl JournalState {
                         study.id, trial_id
                     )));
                 }
+                listed_by_owner.insert(*trial_id);
             }
         }
         for entry in &repr.trials {
-            let study = studies.get(&entry.study).copied().ok_or_else(|| {
-                corrupt(&format!(
+            if !studies.contains_key(&entry.study) {
+                return Err(corrupt(&format!(
                     "snapshot trial {} belongs to unknown study {}",
                     entry.id, entry.study
-                ))
-            })?;
-            if !study.trials.contains(&entry.id) {
+                )));
+            }
+            if !listed_by_owner.contains(&entry.id) {
                 return Err(corrupt(&format!(
                     "snapshot trial {} is not listed by owning study {}",
                     entry.id, entry.study
@@ -235,7 +241,14 @@ impl JournalState {
             }
         }
 
+        // Restore collects these into a map, where a later duplicate would
+        // silently replace an earlier one; the writer can only ever have
+        // persisted one blob per scope.
+        let mut scopes = BTreeSet::new();
         for (scope, blob) in &repr.states {
+            if !scopes.insert(scope) {
+                return Err(corrupt(&format!("snapshot repeats state scope {scope:?}")));
+            }
             match scope {
                 Scope::Study(study)
                 | Scope::Sampler(study)

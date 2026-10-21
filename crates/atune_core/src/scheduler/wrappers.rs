@@ -63,7 +63,7 @@ pub use wilcoxon::{
 mod tests {
     use super::wilcoxon::normal_cdf;
     use super::{Patient, WilcoxonPruner, wilcoxon_signed_rank, wilcoxon_worse};
-    use crate::error::Result;
+    use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::{
         AshaPruner, Command, Decision, FanReportMode, FreezeThaw, NopScheduler, Scheduler,
@@ -157,37 +157,42 @@ mod tests {
         // test): worse for minimize, better for maximize.
         let incumbent = [0.0; 8];
         let candidate = [0.5, 0.7, -0.2, 0.9, 0.3, -0.1, 0.4, 0.8];
-        assert!(wilcoxon_worse(
-            &candidate,
-            &incumbent,
-            Direction::Minimize,
-            0.05,
-            5
-        ));
-        assert!(!wilcoxon_worse(
-            &candidate,
-            &incumbent,
-            Direction::Maximize,
-            0.05,
-            5
-        ));
+        assert!(wilcoxon_worse(&candidate, &incumbent, Direction::Minimize, 0.05, 5).unwrap());
+        assert!(!wilcoxon_worse(&candidate, &incumbent, Direction::Maximize, 0.05, 5).unwrap());
 
         // Identical samples: no difference, never worse.
-        assert!(!wilcoxon_worse(
-            &candidate,
-            &candidate,
-            Direction::Minimize,
-            0.05,
-            5
-        ));
+        assert!(!wilcoxon_worse(&candidate, &candidate, Direction::Minimize, 0.05, 5).unwrap());
         // Too few pairs: not enough evidence.
-        assert!(!wilcoxon_worse(
-            &[1.0, 2.0],
-            &[0.0, 0.0],
-            Direction::Minimize,
-            0.05,
-            5
-        ));
+        assert!(!wilcoxon_worse(&[1.0, 2.0], &[0.0, 0.0], Direction::Minimize, 0.05, 5).unwrap());
+    }
+
+    /// The free function holds the same `0 < alpha < 1` contract as the
+    /// pruner: a level outside the open interval (or `NaN`) is an error, even
+    /// when there are too few pairs to test, rather than "never worse" (`NaN`)
+    /// or "always worse" (`alpha > 1`).
+    #[test]
+    fn wilcoxon_worse_rejects_an_alpha_outside_the_open_unit_interval() {
+        let incumbent = [0.0; 8];
+        let candidate = [0.5, 0.7, -0.2, 0.9, 0.3, -0.1, 0.4, 0.8];
+        for alpha in [
+            0.0,
+            1.0,
+            -0.1,
+            1.1,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            for pairs in [&candidate[..], &candidate[..2]] {
+                let Err(Error::InvalidSpace(message)) =
+                    wilcoxon_worse(pairs, &incumbent, Direction::Minimize, alpha, 5)
+                else {
+                    panic!("alpha {alpha:?} must be rejected");
+                };
+                assert!(message.contains("alpha"), "{message}");
+            }
+        }
+        assert!(wilcoxon_worse(&candidate, &incumbent, Direction::Minimize, 0.5, 5).unwrap());
     }
 
     // ---- the WilcoxonPruner scheduler --------------------------------------
@@ -318,26 +323,34 @@ mod tests {
         assert!(pruner.state().unwrap().is_none());
     }
 
+    /// The significance level is validated when the pruner is built: the open
+    /// interval `(0, 1)` is accepted, its endpoints, anything outside it and
+    /// `NaN` are refused, so a constructed pruner can never hold an alpha that
+    /// would fail (or silently misbehave) at report time.
     #[test]
-    fn wilcoxon_pruner_rejects_invalid_alpha_at_report_boundary() {
-        let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
-        for alpha in [-0.1, 1.1, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
-            let pruner = WilcoxonPruner::new().with_alpha(alpha);
-            assert!(
-                matches!(
-                    pruner.on_report(&view, &meta(0), 1, &[0.5]),
-                    Err(crate::error::Error::InvalidSpace(_))
-                ),
-                "alpha {alpha:?} must be rejected"
-            );
+    fn wilcoxon_pruner_rejects_invalid_alpha_at_construction() {
+        for alpha in [
+            0.0,
+            1.0,
+            -0.1,
+            1.1,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            let Err(Error::InvalidSpace(message)) = WilcoxonPruner::new().with_alpha(alpha) else {
+                panic!("alpha {alpha:?} must be rejected");
+            };
+            assert!(message.contains("alpha"), "{message}");
         }
 
-        for alpha in [0.0, 1.0] {
-            let pruner = WilcoxonPruner::new().with_alpha(alpha);
+        let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
+        for alpha in [0.05, 0.5] {
+            let pruner = WilcoxonPruner::new().with_alpha(alpha).unwrap();
             assert_eq!(
                 pruner.on_report(&view, &meta(0), 1, &[0.5]).unwrap(),
                 Decision::Continue,
-                "alpha {alpha} is a valid boundary"
+                "alpha {alpha} is accepted"
             );
         }
     }
@@ -562,7 +575,7 @@ mod tests {
         let view = StudyView::new(STUDY, vec![Direction::Minimize, Direction::Maximize], None);
         assert!(matches!(
             patient.on_report(&view, &meta(0), 0, &[1.0, 2.0]),
-            Err(crate::error::Error::OutOfRange { param, .. }) if param == "objective"
+            Err(Error::OutOfRange { param, .. }) if param == "objective"
         ));
     }
 

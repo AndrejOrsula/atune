@@ -65,7 +65,7 @@ fn apply_param_batch(
 }
 
 fn apply_fenced_mutation(
-    inner: &mut Inner,
+    states: &mut BTreeMap<Scope, StateBlob>,
     study_id: StudyId,
     updated: &mut FrozenTrial,
     seen: &mut BTreeMap<String, Distribution>,
@@ -94,12 +94,12 @@ fn apply_fenced_mutation(
             false
         }
         FencedMutation::PutState { scope, blob } => {
-            inner.states.insert(scope, blob);
+            states.insert(scope, blob);
             false
         }
         FencedMutation::PutConstraints { scope, blob, arity } => {
             *constraint_arity = Some(arity);
-            inner.states.insert(scope, blob);
+            states.insert(scope, blob);
             false
         }
         FencedMutation::Pause => {
@@ -111,10 +111,10 @@ fn apply_fenced_mutation(
             scheduler_state,
         } => {
             if let Some(state) = sampler_state {
-                inner.states.insert(Scope::Sampler(study_id), state);
+                states.insert(Scope::Sampler(study_id), state);
             }
             if let Some(state) = scheduler_state {
-                inner.states.insert(Scope::Scheduler(study_id), state);
+                states.insert(Scope::Scheduler(study_id), state);
             }
             updated.state = TrialState::Paused;
             true
@@ -396,39 +396,42 @@ fn apply_fenced_mutation_with_owner(
     else {
         return Err(Error::Storage("fenced planner returned wrong plan".into()));
     };
-    let current = inner
+    let next_seq = inner.next_seq_for(trial_id)?;
+    let mut updated = inner
         .trials
         .get(&trial_id)
-        .ok_or_else(|| no_trial(trial_id))?;
-    let study = inner
-        .studies
-        .get(&study_id)
+        .ok_or_else(|| no_trial(trial_id))?
+        .trial
+        .clone();
+    // The study's `seen` map is extended in place rather than cloned and
+    // written back on every call. Only a parameter write extends it, and
+    // nothing after one can fail: the lookup below applies only to a pause,
+    // and the commit's lookups have already succeeded above.
+    let Inner {
+        studies,
+        states,
+        lifecycle,
+        ..
+    } = &mut *inner;
+    let study = studies
+        .get_mut(&study_id)
         .ok_or_else(|| no_study(study_id))?;
-    let next_seq = inner.next_seq_for(trial_id)?;
-    let mut updated = current.trial.clone();
-    let mut seen = study.seen.clone();
     let mut constraint_arity = planned_constraint_arity;
     let applied_pause = apply_fenced_mutation(
-        inner,
+        states,
         study_id,
         &mut updated,
-        &mut seen,
+        &mut study.seen,
         &mut constraint_arity,
         request.mutation,
     );
     debug_assert_eq!(pause, applied_pause);
     if applied_pause {
-        inner
-            .lifecycle
+        lifecycle
             .get_mut(&trial_id)
             .ok_or_else(|| unsupported("pause"))?
             .owner = None;
     }
-    let study = inner
-        .studies
-        .get_mut(&study_id)
-        .ok_or_else(|| no_study(study_id))?;
-    study.seen = seen;
     study.constraint_arity = constraint_arity;
     inner.commit_trial_at(trial_id, updated, next_seq)
 }
@@ -439,6 +442,9 @@ fn terminal_with_intent_and_owner(
     intent: FinalizationIntent,
     finalization_owner: Option<FinalizationToken>,
 ) -> Result<OutboxKey> {
+    // Read the clock before locking, as every other stamping write does, so
+    // a slow clock never stretches the critical section.
+    let now = storage.clock.now_millis();
     let mut guard = storage.write()?;
     let inner = &mut *guard;
     let trial_id = request.token.trial_id();
@@ -509,7 +515,7 @@ fn terminal_with_intent_and_owner(
             updated.state = TrialState::Failed;
         }
     }
-    updated.finished_at_millis = Some(storage.clock.now_millis());
+    updated.finished_at_millis = Some(now);
     if let Some(state) = &intent.sampler_state {
         inner.states.insert(Scope::Sampler(study_id), state.clone());
     }
@@ -525,7 +531,7 @@ fn terminal_with_intent_and_owner(
         .owner = None;
     inner.commit_trial_at(trial_id, updated, next_seq)?;
     inner.outboxes.insert(
-        key,
+        study_id,
         OutboxRecord {
             key,
             terminal: request.outcome,
@@ -626,7 +632,7 @@ fn advance_outbox_with_owner(
         }
     }
     record.phase = phase;
-    inner.outboxes.insert(record.key, record);
+    inner.outboxes.insert(trial_study, record);
     Ok(phase)
 }
 
@@ -642,6 +648,7 @@ impl TrialLifecycleStorage for MemStorage {
     }
 
     fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+        let now = self.clock.now_millis();
         let mut guard = self.write()?;
         let inner = &mut *guard;
         let trial_id = request.reservation.trial_id();
@@ -658,7 +665,7 @@ impl TrialLifecycleStorage for MemStorage {
         let mut updated = current.trial.clone();
         updated.error = Some(request.reason);
         updated.state = TrialState::Failed;
-        updated.finished_at_millis = Some(self.clock.now_millis());
+        updated.finished_at_millis = Some(now);
         inner.commit_trial_at(trial_id, updated, next_seq)?;
         Ok(true)
     }
@@ -745,38 +752,37 @@ impl TrialLifecycleStorage for MemStorage {
         else {
             return Err(Error::Storage("claim planner returned wrong plan".into()));
         };
-        let current = inner
-            .trials
-            .get(&trial_id)
-            .ok_or_else(|| no_trial(trial_id))?;
-        let study_id = current.study;
-        let study = inner
-            .studies
-            .get(&study_id)
-            .ok_or_else(|| no_study(study_id))?;
         let next_seq = inner.next_seq_for(trial_id)?;
-
+        // Every lookup that can fail runs before the first write, and the
+        // study's `seen` map is extended in place rather than cloned and
+        // written back on every claim.
+        let Inner {
+            trials,
+            studies,
+            states,
+            lifecycle,
+            ..
+        } = &mut *inner;
+        let current = trials.get(&trial_id).ok_or_else(|| no_trial(trial_id))?;
+        let study_id = current.study;
         let mut updated = current.trial.clone();
-        let mut seen = study.seen.clone();
-        apply_param_batch(&mut updated, &mut seen, &request.params);
+        let study = studies
+            .get_mut(&study_id)
+            .ok_or_else(|| no_study(study_id))?;
+        let life = lifecycle
+            .get_mut(&trial_id)
+            .ok_or_else(|| unsupported("claim"))?;
+
+        apply_param_batch(&mut updated, &mut study.seen, &request.params);
         updated.state = TrialState::Running;
         updated.worker = Some(request.worker);
         updated.heartbeat_millis = Some(request.heartbeat_millis);
         if let Some((scope, blob)) = request.state {
-            inner.states.insert(scope, blob);
+            states.insert(scope, blob);
         }
-        inner
-            .studies
-            .get_mut(&study_id)
-            .ok_or_else(|| no_study(study_id))?
-            .seen = seen;
-        let lifecycle = inner
-            .lifecycle
-            .get_mut(&trial_id)
-            .ok_or_else(|| unsupported("claim"))?;
-        lifecycle.owner = Some(request.worker);
-        lifecycle.epoch = epoch;
-        lifecycle.heartbeat_seq = heartbeat_seq;
+        life.owner = Some(request.worker);
+        life.epoch = epoch;
+        life.heartbeat_seq = heartbeat_seq;
         inner.commit_trial_at(trial_id, updated, next_seq)?;
 
         Ok(TrialOwnerToken::new(trial_id, request.worker, epoch))
@@ -823,6 +829,7 @@ impl TrialLifecycleStorage for MemStorage {
     }
 
     fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+        let now = self.clock.now_millis();
         let mut guard = self.write()?;
         let inner = &mut *guard;
         let trial_id = request.observation.trial_id();
@@ -873,7 +880,7 @@ impl TrialLifecycleStorage for MemStorage {
             updated.error = Some(reason.clone());
             updated.state = TrialState::Failed;
         }
-        updated.finished_at_millis = Some(self.clock.now_millis());
+        updated.finished_at_millis = Some(now);
         if let Some(state) = &request.intent.sampler_state {
             inner.states.insert(Scope::Sampler(study_id), state.clone());
         }
@@ -889,7 +896,7 @@ impl TrialLifecycleStorage for MemStorage {
             .owner = None;
         inner.commit_trial_at(trial_id, updated, next_seq)?;
         inner.outboxes.insert(
-            key,
+            study_id,
             OutboxRecord {
                 key,
                 terminal,
@@ -1001,7 +1008,8 @@ impl TrialLifecycleStorage for MemStorage {
             study.seq
         };
 
-        let candidates = inner.outboxes.iter().filter_map(|(key, record)| {
+        let records = inner.outboxes.of_study(study_id);
+        let candidates = records.filter_map(|(key, record)| {
             let trial = inner.trials.get(&key.trial_id())?;
             if trial.study != study_id || trial.seq > horizon {
                 // An unrelated corrupt record cannot make another study's

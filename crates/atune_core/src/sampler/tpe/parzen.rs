@@ -367,8 +367,14 @@ impl CategoricalParzen {
     pub(crate) fn build(observations: &[(u32, f64)], categories: u32, prior_weight: f64) -> Self {
         let k = (categories as usize).max(1);
         // Start every category at the uniform share of the prior mass.
-        // `categories` is a `u32`, so the conversion is lossless.
-        let prior_each = prior_weight.max(0.0) / f64::from(categories.max(1));
+        // `categories` is a `u32`, so the conversion is lossless. A positive
+        // but tiny prior weight (a subnormal one, say) can underflow that share
+        // to zero — or leave it subnormal — and an unobserved category would
+        // then log to `-inf`. Floor the share at the smallest normal `f64`,
+        // which keeps every log finite; any share already at or above it (every
+        // ordinary prior) is used unchanged, bit for bit.
+        let prior_each =
+            (prior_weight.max(0.0) / f64::from(categories.max(1))).max(f64::MIN_POSITIVE);
         let mut counts = vec![prior_each; k];
         for &(index, weight) in observations {
             if let Some(slot) = counts.get_mut(index as usize) {
@@ -380,8 +386,7 @@ impl CategoricalParzen {
         let log_probabilities = counts.iter().map(|&count| count.ln() - ln_total).collect();
         let inv = if total > 0.0 { 1.0 / total } else { 1.0 };
         for slot in &mut counts {
-            // Never exactly zero: `prior_each` is positive whenever
-            // `prior_weight` is, which the caller guarantees.
+            // Never exactly zero: `prior_each` is floored positive above.
             *slot = (*slot * inv).max(DENSITY_FLOOR);
         }
         Self {
@@ -439,6 +444,40 @@ mod tests {
     fn rng(seed: u64) -> ChaCha8Rng {
         use rand::SeedableRng;
         ChaCha8Rng::seed_from_u64(seed)
+    }
+
+    /// A subnormal positive prior weight underflows the per-category prior
+    /// share; the floor keeps every category's log probability finite (it
+    /// used to be `-inf` for an unobserved category, and `NaN` scores
+    /// followed), while an ordinary prior is untouched.
+    #[test]
+    fn a_subnormal_prior_weight_keeps_log_probabilities_finite() {
+        let observations = [(0_u32, 1.0), (0, 0.5)];
+        for prior_weight in [f64::from_bits(1), 1e-310, f64::MIN_POSITIVE] {
+            let parzen = CategoricalParzen::build(&observations, 3, prior_weight);
+            for (index, &log_p) in parzen.log_probabilities.iter().enumerate() {
+                assert!(
+                    log_p.is_finite() && log_p > f64::MIN,
+                    "prior {prior_weight:e}: category {index} logs to {log_p}"
+                );
+            }
+            for index in 0..3 {
+                assert!(parzen.log_density_log_space(index).is_finite());
+                assert!(parzen.log_density(index).is_finite());
+            }
+        }
+        // An ordinary prior keeps the unfloored counts bit for bit.
+        let parzen = CategoricalParzen::build(&observations, 3, 1.0);
+        let prior_each = 1.0 / 3.0;
+        let counts = [prior_each + 1.0 + 0.5, prior_each, prior_each];
+        let total: f64 = counts.iter().sum();
+        for (index, count) in counts.iter().enumerate() {
+            assert_eq!(
+                parzen.log_probabilities[index].to_bits(),
+                (count.ln() - total.ln()).to_bits(),
+                "category {index}"
+            );
+        }
     }
 
     /// Samples from a numeric estimator must land in `[0, 1]`, always.

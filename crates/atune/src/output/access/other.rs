@@ -1,3 +1,11 @@
+//! Access handling for targets that are neither Unix nor Windows.
+//!
+//! The standard library exposes only the portable read-only bit here, so this
+//! fallback cannot make a staged file owner-only or retain native access
+//! metadata: `establish_private` merely clears the read-only bit and verifies
+//! it, `capture` records nothing beyond the portable permissions the caller
+//! already keeps, and `apply` leaves the platform's default access in place.
+
 use std::fs::{self, Metadata, Permissions};
 use std::path::Path;
 

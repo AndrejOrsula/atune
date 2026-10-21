@@ -179,9 +179,10 @@ pub(super) fn param_from_columns(
 
 /// Serializes a value into the JSON a text column stores.
 ///
-/// JSON is used for exactly three things — the study configuration, a
-/// parameter's `Distribution`, and a `StateBlob`'s payload — all of which are
-/// nested `serde` documents with no useful SQL shape. It is bit-exact for
+/// JSON holds the nested `serde` documents that have no useful SQL shape: the
+/// study configuration and user attributes, a parameter's `Distribution`, a
+/// `StateBlob`'s payload, and a finalization outbox's terminal outcome, intent
+/// and completed effects. It is bit-exact for
 /// floats: `serde_json` writes shortest-round-tripping text and the workspace
 /// turns its `float_roundtrip` parser feature on (the journal 1-ULP bug).
 pub(super) fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<String> {

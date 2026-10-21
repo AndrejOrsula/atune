@@ -11,11 +11,12 @@
 
 use atune_core::clock::ManualClock;
 use atune_core::sampler::Grid;
+use atune_core::scheduler::{Decision, Scheduler};
 use atune_core::seed_protocol::{Aggregate, Pairing, ReplicateFan, SeedProtocol};
 use atune_core::space::{Distribution, ParamSpec, Scale, SpaceSchema};
 use atune_core::storage::{MemStorage, Storage};
-use atune_core::study::{Budget, Direction, FinalReport, Study, StudyConfig};
-use atune_core::trial::{FrozenTrial, TrialState};
+use atune_core::study::{Budget, Direction, FinalReport, Study, StudyConfig, StudyView};
+use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -777,6 +778,65 @@ fn the_fidelity_budget_counts_a_whole_fan() {
         "a failing k=3 fan still charges the 10 steps its first replicate ran, \
          so the 25-unit cap stops after 3, not the full 50-trial budget"
     );
+}
+
+struct ForkAtParentStep;
+
+impl Scheduler for ForkAtParentStep {
+    fn fan_report_mode(&self) -> atune_core::scheduler::FanReportMode {
+        atune_core::scheduler::FanReportMode::AlignedAggregate
+    }
+
+    fn on_report(
+        &self,
+        _study: &StudyView,
+        trial: &TrialMeta,
+        step: u64,
+        _values: &[f64],
+    ) -> atune_core::Result<Decision> {
+        if trial.number.get() == 0 && step == 10 {
+            return Ok(Decision::Fork {
+                parent: trial.id,
+                mutation: atune_core::space::Assignment::new(),
+            });
+        }
+        Ok(Decision::Continue)
+    }
+}
+
+#[test]
+fn a_forked_two_replicate_fan_charges_each_replicate_from_its_parent_step() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::trials(2))
+        .scheduler(Arc::new(ForkAtParentStep))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(2))
+        .create(StudyConfig::new("fan-fork-ledger").with_seed(7))
+        .unwrap();
+    study
+        .optimize(|ctx| {
+            let (start, count) = ctx.parent_step().map_or((0, 10), |step| (step, 2));
+            for progress in 1..=count {
+                let step = start + progress;
+                ctx.record_checkpoint(step, format!("step-{step}"))?;
+                ctx.report(step, &[1.0])?;
+            }
+            Ok(1.0.into())
+        })
+        .unwrap();
+    let view = study.view().unwrap();
+    let child = view
+        .all()
+        .find(|trial| trial.parent.is_some())
+        .expect("fork child")
+        .id;
+    let ledger = study.resource_ledger().unwrap();
+    let entry = ledger
+        .trials
+        .iter()
+        .find(|entry| entry.trial == child)
+        .unwrap();
+    assert_eq!(entry.trained, 4);
 }
 
 /// **A complete stored test set is reused; anything less is rerun.**

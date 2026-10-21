@@ -292,7 +292,7 @@ fn write_study_user_attrs(
 
 /// Every trial and its child rows (params, values, intermediates, user attrs).
 ///
-/// The five statements are prepared once and reused across trials; they borrow
+/// The six statements are prepared once and reused across trials; they borrow
 /// `tx` immutably and are dropped when this function returns, before the commit.
 /// The child-row ids are 1-based running counters across the whole study.
 fn write_trials(

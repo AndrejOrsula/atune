@@ -17,9 +17,8 @@ dataframe = ["numpy>=1.21"]
 optuna = ["optuna>=5,<6"]
 
 [tool.maturin]
-# The wheel build turns the extension-module feature on (it is off by default so
-# the crate's embedded-Python Rust tests can link libpython); see Cargo.toml.
-features = ["extension-module"]
+# Maturin sets PyO3's `PYO3_BUILD_EXTENSION_MODULE` for wheel builds; keeping
+# this out of Cargo features lets embedded-Python Rust tests link libpython.
 # Mixed Rust/Python layout: the package shim and generated sibling stubs live
 # under `python/atune`, while the native extension is `atune/atune` with the
 # platform's native-extension suffix.

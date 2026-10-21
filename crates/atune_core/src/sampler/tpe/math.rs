@@ -31,10 +31,11 @@ use core::f64::consts::{LN_2, PI, SQRT_2};
 
 /// The Gauss error function, via Abramowitz–Stegun 7.1.26.
 ///
-/// A [`f64`]-total odd function: `erf(-x) == -erf(x)`, `erf(0) == 0`,
-/// `erf(±∞) == ±1`. The maximum absolute error of the rational-times-exponential
-/// form below is `1.5e-7`, which is far finer than any density ratio TPE acts
-/// on.
+/// Odd for every nonzero input, `erf(-x) == -erf(x)`, with `erf(±∞) == ±1`.
+/// The rounded A&S coefficients sum to `0.999_999_999`, so `erf(0)` is about
+/// `1e-9` rather than `0`. The maximum absolute error of the
+/// rational-times-exponential form below is `1.5e-7`, which is far finer than
+/// any density ratio TPE acts on.
 #[must_use]
 pub(crate) fn erf(x: f64) -> f64 {
     // Constants of A&S 7.1.26.
@@ -62,7 +63,7 @@ pub(crate) fn erf(x: f64) -> f64 {
 /// The standard-normal cumulative distribution `Φ(x)`.
 ///
 /// Expressed through [`erf`] as `0.5·(1 + erf(x/√2))`. Monotone, with
-/// `Φ(-∞) = 0`, `Φ(0) = 0.5`, `Φ(∞) = 1`.
+/// `Φ(-∞) = 0`, `Φ(∞) = 1` and `Φ(0)` within `1e-9` of `0.5`.
 #[must_use]
 pub(crate) fn norm_cdf(x: f64) -> f64 {
     0.5 * (1.0 + erf(x / SQRT_2))

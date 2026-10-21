@@ -36,6 +36,20 @@ value, outcome and per-trial seed. Every setting has
 a query key, and the page's share link carries them all. It states facts about
 each run and never ranks the samplers.
 
+The model map's GP fit, raster sampling and exact hover predictions run in a
+dedicated Web Worker. The canvas posts GP-EI's training pairs and shades the
+returned samples with the same colors, contours and marker as the inline
+path. Only one map and one hover query can be in flight; replies carry the
+generation, completed trial count and map, so outdated results are discarded.
+Hover readings show `model: …` until the exact pointer position's answer
+arrives. The map uses 64 × 64 cells through 128 fitted points and 48 × 48
+thereafter. Native sessions, tests and browsers where the worker fails keep
+the synchronous fit and row-sliced sampling path. The page exposes the active
+path as `data-model-source` (`worker` or `inline`) beside `data-model-points`,
+and the reading the hover tooltip last drew as `data-model-hover` (mean and
+standard deviation in Rust's round-trip `{:?}` form, empty while none or
+pending).
+
 The page shares the portfolio's look through its demo kit v1
 (<https://andrejorsula.github.io/demo-kit/v1/>): `demo-kit/` holds
 byte-identical copies of the kit's `theme.js` and `tokens.css`, which Trunk
@@ -56,7 +70,8 @@ training run whose loss falls from the function's ceiling to exactly `f(x, y)`
 with seeded noise (`training`), so pruners can stop it, PBT and PB2 can fork it
 from a checkpoint, and Freeze-thaw can pause and resume it. Every step is
 integer hashing and basic float arithmetic, so the curves replay identically in
-the browser.
+the browser. Cost-aware CARBS uses two minimized objectives; ASHA continues
+those multi-objective trials through all nine steps and does not prune them.
 
 ## CartPole
 
@@ -67,8 +82,10 @@ epochs. Zero is a lower bound: it requires all evaluation episodes to balance
 for all 500 steps from the first epoch. The implementation details and
 determinism constraints live in [`cartpole.rs`](src/cartpole.rs).
 
-The `atune_showcase` binary is the only browser entry point (`data-bin` in
-`index.html`). Natively it runs all 486 problem, sampler and scheduler
+The `atune_showcase` binary is the page entry point (`data-bin` in
+`index.html`); `atune_showcase_model` is its dedicated browser worker, with a
+harmless informational entry point natively. The default binary remains
+`atune_showcase`. Natively it runs all 486 problem, sampler and scheduler
 combinations (CartPole, the four functions, and the custom function with its
 default formula) to completion, in about 75 s for a release build on a busy
 32-thread host, and prints
@@ -90,7 +107,14 @@ $ cd crates/atune_showcase && trunk serve
 
 serves the live demo at `http://127.0.0.1:8081/`. Trunk builds with the
 workspace's `wasm-release` profile (`opt-level = "z"`, LTO) and runs
-`wasm-opt -Oz`. The published `/demo/` tree also carries the fixture gallery in
+`wasm-opt -Oz`. Trunk also builds the worker link (`data-type="worker"`,
+`data-loader-shim`), emitting `atune_showcase_model_loader.js`,
+`atune_showcase_model.js` and `atune_showcase_model_bg.wasm` beside the page.
+Serve these files from the same origin; the worker URL is relative to the
+page, including under versioned paths with `--public-url ./`. The shell waits
+for the worker's readiness message before sending jobs. Construction,
+protocol and worker errors select the inline fallback without a console error.
+The published `/demo/` tree also carries the fixture gallery in
 its `gallery/` child; build it the way CI does:
 
 ```console
@@ -119,7 +143,9 @@ per training run); Pause, Resume, Reset and every setting's effect on the run;
 the custom
 formula's typing, links and brush; the share link and query fallbacks; legacy
 gallery forwarding and the portfolio embed; keyboard reach and the 320 px and
-390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, and the status wording). The scenario functions are
+390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, and the status wording); and the model worker, including
+a copy of the site without the worker's loader whose in-frame fallback must
+finish the map and hover the worker's exact reading. The scenario functions are
 the authority. Chrome may pick a host GPU despite the requested SwiftShader
 flags, so `report.json` records each run's WebGL2 renderer.
 

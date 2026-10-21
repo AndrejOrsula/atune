@@ -3506,3 +3506,355 @@ fn journal_sync_visits_only_changed_trials() {
     assert!(next.get() > cursor.get());
     assert_eq!(super::state::take_sync_visits(), 0);
 }
+
+/// A replayed state holding one study with `trials` freshly created trials,
+/// trial `i` at sequence `i + 1`.
+fn journal_state_with_trials(trials: u64) -> (super::state::JournalState, StudyId) {
+    let mut state = super::state::JournalState::default();
+    let study = StudyId::new(0);
+    state
+        .apply(
+            &Op::CreateStudy {
+                study,
+                config: StudyConfig::new("paged-sync"),
+            },
+            0,
+            WorkerId::new(0),
+        )
+        .unwrap();
+    for id in 0..trials {
+        state
+            .apply(
+                &Op::CreateTrial {
+                    study,
+                    trial: TrialId::new(id),
+                    number: TrialNumber::new(id),
+                    template: None,
+                },
+                0,
+                WorkerId::new(0),
+            )
+            .unwrap();
+    }
+    (state, study)
+}
+
+/// Pages from `from` in `page_size` steps until a page reports no `more`,
+/// checking the invariants every page shares, and returns every page.
+fn walk_sync_pages(
+    from: Cursor,
+    page_size: usize,
+    sync_limited: impl Fn(Cursor, usize) -> crate::storage::SyncPage,
+) -> Vec<crate::storage::SyncPage> {
+    let mut cursor = from;
+    let mut pages = Vec::new();
+    loop {
+        let page = sync_limited(cursor, page_size);
+        assert!(page.cursor >= cursor, "the page cursor is monotone");
+        assert!(
+            page.deltas.iter().all(|delta| delta.seq > cursor.get()),
+            "a page is strictly after its cursor: {page:?}"
+        );
+        assert!(
+            !page.more || !page.deltas.is_empty(),
+            "a truncated page hands out work"
+        );
+        assert!(pages.len() < 1_000, "paging terminates");
+        cursor = page.cursor;
+        let more = page.more;
+        pages.push(page);
+        if !more {
+            return pages;
+        }
+    }
+}
+
+/// The deltas of `pages`, folded in order.
+fn folded(pages: &[crate::storage::SyncPage]) -> Vec<crate::trial::TrialDelta> {
+    pages
+        .iter()
+        .flat_map(|page| page.deltas.iter().cloned())
+        .collect()
+}
+
+#[test]
+fn journal_sync_limited_pages_fold_to_one_full_sync() {
+    const TRIALS: usize = 6;
+    let dir = temp_dir("sync-limited-fold");
+    let storage = JournalStorage::open(dir.join("study.jsonl")).unwrap();
+    let study = storage.create_study(StudyConfig::new("paged")).unwrap();
+    let other = storage.create_study(StudyConfig::new("other")).unwrap();
+    let trials: Vec<_> = (0..TRIALS)
+        .map(|_| storage.create_trial(study, None).unwrap().id)
+        .collect();
+    storage.create_trial(other, None).unwrap();
+    // Touch trials out of number order, one of them twice, so the feed's
+    // sequence order differs from creation order and coalescing is exercised.
+    for (at_millis, index) in (100..).zip([3_usize, 0, 5, 3, 1]) {
+        storage.heartbeat(trials[index], at_millis).unwrap();
+    }
+    let (full, head) = storage.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(full.len(), TRIALS);
+
+    let unbounded = storage.sync_limited(study, Cursor::BEGIN, 0).unwrap();
+    assert!(!unbounded.more, "max_trials == 0 never claims more");
+    assert_eq!(unbounded.cursor, head);
+    assert_eq!(unbounded.deltas, full, "max_trials == 0 is exactly sync");
+
+    let page_of = |cursor, size| storage.sync_limited(study, cursor, size).unwrap();
+    for page_size in [1, 2, 4, TRIALS, TRIALS + 1] {
+        let pages = walk_sync_pages(Cursor::BEGIN, page_size, page_of);
+        assert_eq!(folded(&pages), full, "page_size={page_size}");
+        assert_eq!(pages.last().unwrap().cursor, head, "page_size={page_size}");
+        assert!(
+            pages.iter().all(|page| page.deltas.len() <= page_size),
+            "page_size={page_size}: {pages:?}"
+        );
+        assert_eq!(
+            pages.len(),
+            TRIALS.div_ceil(page_size),
+            "page_size={page_size}: an exactly full last page is not followed by an empty one"
+        );
+    }
+
+    // Paging after a nonzero cursor is the filtered tail of the full feed.
+    let mid = Cursor::new(full[1].seq);
+    let tail: Vec<_> = full[2..].to_vec();
+    for page_size in [1, 3, tail.len()] {
+        let pages = walk_sync_pages(mid, page_size, page_of);
+        assert_eq!(folded(&pages), tail, "page_size={page_size}");
+        assert_eq!(pages.last().unwrap().cursor, head);
+        assert_eq!(pages.len(), tail.len().div_ceil(page_size));
+    }
+
+    // At the head and from the future: empty, complete, never backwards.
+    let at_head = storage.sync_limited(study, head, 1).unwrap();
+    assert!(at_head.deltas.is_empty() && !at_head.more && at_head.cursor == head);
+    let future = Cursor::new(u64::MAX);
+    let ahead = storage.sync_limited(study, future, 1).unwrap();
+    assert!(ahead.deltas.is_empty() && !ahead.more && ahead.cursor == future);
+    assert!(matches!(
+        storage.sync_limited(StudyId::new(99), Cursor::BEGIN, 1),
+        Err(crate::error::Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn journal_sync_limited_marks_more_only_when_truncated() {
+    const TRIALS: usize = 4;
+    let dir = temp_dir("sync-limited-boundary");
+    let storage = JournalStorage::open(dir.join("study.jsonl")).unwrap();
+    let study = storage.create_study(StudyConfig::new("boundary")).unwrap();
+    for _ in 0..TRIALS {
+        storage.create_trial(study, None).unwrap();
+    }
+    let (full, head) = storage.sync(study, Cursor::BEGIN).unwrap();
+
+    // Exactly full: the page is the whole remainder, so it is not truncated
+    // and lands on the head like a full sync.
+    let exact = storage.sync_limited(study, Cursor::BEGIN, TRIALS).unwrap();
+    assert!(!exact.more);
+    assert_eq!(exact.cursor, head);
+    assert_eq!(exact.deltas, full);
+
+    // One short: truncated, and the cursor covers the last delta and no more.
+    let short = storage
+        .sync_limited(study, Cursor::BEGIN, TRIALS - 1)
+        .unwrap();
+    assert!(short.more);
+    assert_eq!(short.deltas, full[..TRIALS - 1]);
+    assert_eq!(short.cursor, Cursor::new(full[TRIALS - 2].seq));
+    assert!(short.cursor < head);
+
+    // The exactly full last page after a nonzero cursor.
+    let last = storage.sync_limited(study, short.cursor, 1).unwrap();
+    assert!(!last.more);
+    assert_eq!(last.cursor, head);
+    assert_eq!(last.deltas, full[TRIALS - 1..]);
+
+    // The handle pages too, rather than reading the whole feed and trimming.
+    super::state::take_sync_visits();
+    let first = storage.sync_limited(study, Cursor::BEGIN, 1).unwrap();
+    assert_eq!(first.deltas, full[..1]);
+    assert_eq!(
+        super::state::take_sync_visits(),
+        2,
+        "one delta and one look-ahead entry"
+    );
+}
+
+#[test]
+fn journal_sync_limited_visits_one_page_and_one_look_ahead() {
+    let (state, study) = journal_state_with_trials(10_000);
+    let (full, head) = state.sync(study, Cursor::BEGIN).unwrap();
+    super::state::take_sync_visits();
+
+    let first = state.sync_limited(study, Cursor::BEGIN, 10).unwrap();
+    assert_eq!(first.deltas, full[..10]);
+    assert!(first.more);
+    assert_eq!(
+        super::state::take_sync_visits(),
+        11,
+        "a page reads itself and one look-ahead entry, never the remaining history"
+    );
+
+    let second = state.sync_limited(study, first.cursor, 10).unwrap();
+    assert_eq!(second.deltas, full[10..20]);
+    assert_eq!(super::state::take_sync_visits(), 11);
+
+    // An exactly full last page finds no look-ahead entry to read.
+    let tail = Cursor::new(full[full.len() - 11].seq);
+    let last = state.sync_limited(study, tail, 10).unwrap();
+    assert_eq!(last.deltas, full[full.len() - 10..]);
+    assert!(!last.more);
+    assert_eq!(last.cursor, head);
+    assert_eq!(super::state::take_sync_visits(), 10);
+
+    // Unbounded is the full walk, exactly as `sync`.
+    let all = state.sync_limited(study, Cursor::BEGIN, 0).unwrap();
+    assert_eq!(all.deltas.len(), full.len());
+    assert_eq!(super::state::take_sync_visits(), full.len());
+}
+
+#[test]
+fn journal_sync_limited_never_splits_a_legacy_sequence_tie() {
+    // Older snapshots can leave two trials at one sequence. A cursor cannot
+    // point inside such a tie, so a page that split it would lose the rest.
+    let (state, study) = journal_state_with_trials(4);
+    let mut repr = serde_json::to_value(state.to_repr()).unwrap();
+    repr["trials"][2]["seq"] = repr["trials"][1]["seq"].clone();
+    let tied = super::state::JournalState::from_repr_with_limits(
+        serde_json::from_value(repr).unwrap(),
+        super::admission::JournalLimits::default(),
+    )
+    .unwrap();
+    let (full, head) = tied.sync(study, Cursor::BEGIN).unwrap();
+    assert_eq!(full.len(), 4);
+    assert_eq!(full[1].seq, full[2].seq, "the fixture carries a tie");
+
+    let page_of = |cursor, size| tied.sync_limited(study, cursor, size).unwrap();
+    for page_size in 1..=5 {
+        let pages = walk_sync_pages(Cursor::BEGIN, page_size, page_of);
+        assert_eq!(folded(&pages), full, "page_size={page_size}");
+        assert_eq!(pages.last().unwrap().cursor, head);
+    }
+
+    // A page that would end inside the tie stops before it instead...
+    let before = tied.sync_limited(study, Cursor::BEGIN, 2).unwrap();
+    assert_eq!(before.deltas, full[..1]);
+    assert!(before.more);
+    assert_eq!(before.cursor, Cursor::new(full[0].seq));
+    // ...unless the tie alone fills the page, which then carries all of it.
+    let whole = tied
+        .sync_limited(study, Cursor::new(full[0].seq), 1)
+        .unwrap();
+    assert_eq!(whole.deltas, full[1..3]);
+    assert!(whole.more);
+    assert_eq!(whole.cursor, Cursor::new(full[2].seq));
+}
+
+/// A snapshot holding the same state scope twice, with different blobs.
+fn snapshot_with_a_duplicate_scope(tag: &str) -> (PathBuf, TempDir, Scope) {
+    let dir = temp_dir(tag);
+    let path = dir.join("study.jsonl");
+    let snapshot_path = dir.join("study.jsonl.snapshot");
+    let scope = {
+        let storage =
+            JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None))
+                .unwrap();
+        let study = storage.create_study(StudyConfig::new("scopes")).unwrap();
+        let scope = Scope::Study(study);
+        storage
+            .put_state(
+                scope.clone(),
+                StateBlob::new("first", 1, serde_json::json!({"v": 1})),
+            )
+            .unwrap();
+        storage
+            .put_state(
+                Scope::Named(study, "other".into()),
+                StateBlob::new("second", 1, serde_json::json!({"v": 2})),
+            )
+            .unwrap();
+        storage.snapshot().unwrap();
+        scope
+    };
+    rewrite_snapshot(&snapshot_path, |snapshot| {
+        let states = snapshot["state"]["states"].as_array_mut().unwrap();
+        assert_eq!(states.len(), 2);
+        // The first entry's scope again, carrying the second entry's blob: a
+        // map built from this list would keep whichever came last.
+        let forged = serde_json::json!([states[0][0].clone(), states[1][1].clone()]);
+        states.push(forged);
+    });
+    (path, dir, scope)
+}
+
+#[test]
+fn a_snapshot_repeating_a_state_scope_is_refused_as_corrupt() {
+    let (path, _dir, scope) = snapshot_with_a_duplicate_scope("snap-duplicate-scope");
+    let name = format!("{scope:?}");
+    for opened in [
+        JournalStorage::open(&path).map(drop),
+        JournalStorage::open_read_only(&path).map(drop),
+    ] {
+        match opened {
+            Err(crate::error::Error::Storage(message)) => {
+                assert!(
+                    message.contains("repeats state scope") && message.contains(&name),
+                    "{message}"
+                );
+            }
+            other => panic!("a duplicate scope must be refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_with_unique_scopes_still_round_trips() {
+    let dir = temp_dir("snap-unique-scopes");
+    let path = dir.join("study.jsonl");
+    let storage =
+        JournalStorage::with_options(&path, JournalOptions::new().snapshot_every(None)).unwrap();
+    let study = storage.create_study(StudyConfig::new("scopes")).unwrap();
+    let trial = storage.create_trial(study, None).unwrap().id;
+    let blobs = [
+        (
+            Scope::Study(study),
+            StateBlob::new("study", 1, serde_json::json!({"v": 1})),
+        ),
+        (
+            Scope::Sampler(study),
+            StateBlob::new("sampler", 1, serde_json::json!({"v": 2})),
+        ),
+        (
+            Scope::Named(study, "a".into()),
+            StateBlob::new("a", 1, serde_json::json!({"v": 3})),
+        ),
+        (
+            Scope::Trial(trial),
+            StateBlob::new("trial", 1, serde_json::json!({"v": 4})),
+        ),
+    ];
+    for (scope, blob) in &blobs {
+        storage.put_state(scope.clone(), blob.clone()).unwrap();
+    }
+    storage.snapshot().unwrap();
+    let repr = storage.inner.lock().unwrap().state.to_repr();
+    drop(storage);
+
+    let restored = super::state::JournalState::from_repr_with_limits(
+        repr.clone(),
+        super::admission::JournalLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(restored.to_repr()).unwrap(),
+        serde_json::to_value(&repr).unwrap(),
+        "a valid snapshot restores to the image it was taken from"
+    );
+    let resumed = JournalStorage::open(&path).unwrap();
+    for (scope, blob) in blobs {
+        assert_eq!(resumed.get_state(scope).unwrap(), Some(blob));
+    }
+}

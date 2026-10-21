@@ -48,7 +48,19 @@ def _archive(tmp_path: Path, *, include_symlink: bool = False) -> tuple[Path, st
     return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
 
-def _toolchain(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+# Clang 22 prints this on every invocation on a runner with GCC 11 and GCC 12
+# installed but libstdc++ headers for 11 only.
+GCC_INSTALL_WARNING = (
+    "clang: warning: future releases of the clang compiler will prefer GCC "
+    "installations containing libstdc++ include directories; "
+    "'/usr/lib/gcc/x86_64-linux-gnu/11' would be chosen over "
+    "'/usr/lib/gcc/x86_64-linux-gnu/12' [-Wgcc-install-dir-libstdcxx]"
+)
+
+
+def _toolchain(
+    tmp_path: Path, *, stderr_warning: bool = False
+) -> tuple[Path, Path, dict[str, str]]:
     tools = tmp_path / "fake tools"
     tools.mkdir()
     resource = tmp_path / "llvm resource"
@@ -59,7 +71,8 @@ def _toolchain(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
         tools / "clang",
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        'case "${1:-}" in\n'
+        + (f"printf '%s\\n' \"{GCC_INSTALL_WARNING}\" >&2\n" if stderr_warning else "")
+        + 'case "${1:-}" in\n'
         "  --version) printf 'clang version 22.1.8 (seam test)\\n' ;;\n"
         "  -dumpmachine) printf 'x86_64-unknown-linux-gnu\\n' ;;\n"
         "  -print-resource-dir) printf '%s\\n' \"$FAKE_RESOURCE_DIR\" ;;\n"
@@ -377,6 +390,65 @@ def test_builder_runs_isolated_fake_build_and_retains_identity_metadata(
     assert "-shared-libasan" in Path(build_env["FAKE_CONFIGURE_LDFLAGS"]).read_text(
         encoding="utf-8"
     )
+
+
+def test_builder_keeps_compiler_warnings_out_of_queried_values(
+    tmp_path: Path,
+) -> None:
+    archive, archive_sha256 = _archive(tmp_path)
+    compiler, cxx, compiler_env = _toolchain(tmp_path, stderr_warning=True)
+    _, configure_marker, build_env = _build_tools(tmp_path)
+    result = _run(
+        tmp_path,
+        archive,
+        archive_sha256,
+        compiler,
+        cxx,
+        {**compiler_env, **build_env},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = tmp_path / "runtime output"
+    metadata = dict(
+        line.split("=", 1)
+        for line in (output / "metadata.txt").read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert metadata["status"] == "success"
+    assert metadata["asan_runtime"] == compiler_env["FAKE_ASAN_RUNTIME"]
+    logs = output / "logs"
+    assert (logs / "compiler.resource-dir").read_text(encoding="utf-8") == compiler_env[
+        "FAKE_RESOURCE_DIR"
+    ] + "\n"
+    assert "-Wgcc-install-dir-libstdcxx" in (
+        logs / "compiler.resource-dir.err"
+    ).read_text(encoding="utf-8")
+    assert configure_marker.is_file()
+
+
+def test_builder_rejects_a_multiline_compiler_query(tmp_path: Path) -> None:
+    archive, archive_sha256 = _archive(tmp_path)
+    compiler, cxx, compiler_env = _toolchain(tmp_path)
+    compiler.write_text(
+        compiler.read_text(encoding="utf-8").replace(
+            "  -print-resource-dir) printf '%s\\n' \"$FAKE_RESOURCE_DIR\" ;;",
+            "  -print-resource-dir) printf '%s\\n' extra \"$FAKE_RESOURCE_DIR\" ;;",
+        ),
+        encoding="utf-8",
+    )
+    _, configure_marker, build_env = _build_tools(tmp_path)
+    result = _run(
+        tmp_path,
+        archive,
+        archive_sha256,
+        compiler,
+        cxx,
+        {**compiler_env, **build_env},
+    )
+
+    assert result.returncode != 0
+    assert "Clang resource directory query was not one line" in result.stderr
+    assert not configure_marker.exists()
 
 
 def test_builder_rejects_missing_shared_asan_linkage(tmp_path: Path) -> None:

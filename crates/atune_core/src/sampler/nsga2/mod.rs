@@ -78,9 +78,8 @@
 //! [`Error::Sampler`] rather than adopting a population shaped for a different
 //! search (the trap DEHB and CMA-ES each paid for). Nothing non-finite ever
 //! reaches the blob: a child whose objectives or constraints are not all finite
-//! is **not admitted** to the population, because `serde_json` writes a
-//! non-finite `f64` as `null` and it would come back meaning something else
-//! entirely.
+//! is **not admitted** to the population, because JSON has no spelling for a
+//! non-finite `f64` and the state blob refuses one.
 //!
 //! # Determinism
 //!
@@ -110,7 +109,9 @@ pub mod variation;
 
 use crate::error::{Error, Result};
 use crate::pareto::{Point, crowding_distance, fast_non_dominated_sort};
-use crate::sampler::genetic::{self, Individual, Operators, RestoredPopulation, sane_eta};
+use crate::sampler::genetic::{
+    self, FitnessCache, Individual, Operators, RestoredPopulation, sane_eta,
+};
 use crate::sampler::{Random, Sampler, SamplerState};
 use crate::seed::{rng_from_seed, seed_for_name};
 use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
@@ -199,6 +200,8 @@ pub struct Nsga2 {
     params: Params,
     /// The evolving population, behind interior mutability so `&self` suffices.
     state: Mutex<Nsga2State>,
+    /// The elite's tournament ranking, shared by the children of a generation.
+    fitness: FitnessCache,
 }
 
 /// The NSGA-II operator knobs.
@@ -385,6 +388,7 @@ impl Nsga2 {
                 population_size: params.population_size,
                 ..Nsga2State::default()
             }),
+            fitness: FitnessCache::default(),
         }
     }
 
@@ -442,6 +446,7 @@ impl Sampler for Nsga2 {
 
         let genes = {
             let mut state = self.lock_state()?;
+            genetic::release_failed_jobs(&mut state.pending, study);
             if state.dim == 0 {
                 state.dim = dim;
             }
@@ -459,7 +464,13 @@ impl Sampler for Nsga2 {
                 return Ok(assignment);
             }
             let mut rng = rng_from_seed(seed_for_name(trial.sampler_seed, STATE_KIND));
-            let genes = state.breed(&self.params, space, study.directions(), &mut rng);
+            let genes = state.breed(
+                &self.params,
+                space,
+                study.directions(),
+                &self.fitness,
+                &mut rng,
+            );
             state.record_job(trial.number.get(), genes.clone())?;
             genes
         };
@@ -653,12 +664,12 @@ impl Nsga2State {
         params: &Params,
         space: &SpaceSchema,
         directions: &[Direction],
+        fitness: &FitnessCache,
         rng: &mut ChaCha8Rng,
     ) -> Vec<f64> {
-        // Rank and crowding are recomputed here rather than cached on the
-        // population: a crowding distance is `∞` at every front boundary, and an
-        // infinity in the persisted blob is exactly the `null` round-trip trap
-        // this module refuses to walk into.
+        // Rank and crowding are cached beside the population, never on it: a
+        // crowding distance is `∞` at every front boundary, and an infinity in
+        // the persisted state is what `StateBlob::encode` refuses.
         //
         // Crowding is computed **per front**, never over the pooled population:
         // the crowded-comparison operator only consults it between individuals
@@ -666,9 +677,15 @@ impl Nsga2State {
         // front's own extremes. Measuring it globally would hand the infinities
         // to the population's extremes instead and rank every other front's
         // boundary as ordinary interior.
-        genetic::breed(&self.elite, space, params.operators(), rng, |points| {
-            rank_and_crowd(points, directions)
-        })
+        genetic::breed(
+            &self.elite,
+            space,
+            params.operators(),
+            directions,
+            fitness,
+            rng,
+            rank_and_crowd,
+        )
     }
 
     /// Records an in-flight job, refusing the work once the map is at

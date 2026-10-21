@@ -83,10 +83,7 @@ pub fn open_storage(spec: &str) -> crate::Result<Arc<dyn Storage>> {
     // `Path::extension` (rather than a raw suffix match) means the comparison is
     // against the true extension, and it is what the clippy pedantic lint asks
     // for over `str::ends_with`.
-    let ext = Path::new(spec)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase);
+    let ext = file_extension(spec);
 
     match ext.as_deref() {
         Some("atj") => open_journal(spec),
@@ -130,15 +127,20 @@ pub fn open_storage_read_only(spec: &str) -> crate::Result<Arc<dyn Storage>> {
         return Err(error);
     }
 
-    let ext = Path::new(spec)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase);
+    let ext = file_extension(spec);
     match ext.as_deref() {
         Some("atj") => open_journal_read_only(spec),
         Some("db" | "sqlite" | "sqlite3") => open_sqlite_read_only(spec),
         _ => Err(unknown_spec(spec)),
     }
+}
+
+/// Returns the path extension normalized for backend dispatch.
+fn file_extension(spec: &str) -> Option<String> {
+    Path::new(spec)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase)
 }
 
 /// The `*.atj` arm, when `system` is available: create-or-open, exactly the

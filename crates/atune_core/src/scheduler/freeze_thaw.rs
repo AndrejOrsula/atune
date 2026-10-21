@@ -361,10 +361,7 @@ impl FreezeThaw {
         reason = "resource steps are small integers, far inside f64's exact-integer range"
     )]
     fn rising_asymptote(&self, curve: &[(u64, f64)], direction: Direction) -> Option<(f64, f64)> {
-        let sign = match direction {
-            Direction::Maximize => 1.0,
-            Direction::Minimize => -1.0,
-        };
+        let sign = rising_sign(direction);
         let points: Vec<(f64, f64)> = curve
             .iter()
             .filter(|&&(step, value)| step >= 1 && value.is_finite())
@@ -480,15 +477,20 @@ impl FreezeThaw {
 /// The best *completed* trial's value in the rising frame — the bar the resume
 /// acquisition must clear to be worth a slot.
 fn incumbent_rising_value(view: &StudyView, direction: Direction) -> Option<f64> {
-    let sign = match direction {
-        Direction::Maximize => 1.0,
-        Direction::Minimize => -1.0,
-    };
+    let sign = rising_sign(direction);
     view.completed()
         .filter_map(FrozenTrial::single_objective_value)
         .filter(|value| value.is_finite())
         .map(|value| sign * value)
         .reduce(f64::max)
+}
+
+/// Maps an objective into the frame where larger values are always better.
+const fn rising_sign(direction: Direction) -> f64 {
+    match direction {
+        Direction::Maximize => 1.0,
+        Direction::Minimize => -1.0,
+    }
 }
 
 impl Scheduler for FreezeThaw {
@@ -1127,6 +1129,25 @@ mod tests {
 
         // A never-reported scheduler persists nothing.
         assert!(FreezeThaw::new(1).unwrap().state().unwrap().is_none());
+    }
+
+    /// Finite curves encode byte-identically to plain `serde_json` (the
+    /// non-finite refusal changes no finite blob). The text is pinned from the
+    /// encoder as it was before that refusal existed.
+    #[test]
+    fn the_curve_store_encodes_byte_identically() {
+        let ft = FreezeThaw::new(1).unwrap();
+        let v = view(Direction::Maximize);
+        let reporter = meta(9, 9);
+        for (step, value) in [(1, 0.5), (2, 0.1 + 0.2), (4, -1e-300)] {
+            ft.on_report(&v, &reporter, step, &[value]).unwrap();
+        }
+        let blob = ft.state().unwrap().expect("a reported study has state");
+        assert_eq!(blob.data, serde_json::to_value(&*ft.lock()).unwrap());
+        assert_eq!(
+            serde_json::to_string(&blob.data).unwrap(),
+            r#"{"curves":{"9":[[1,0.5],[2,0.30000000000000004],[4,-1e-300]]}}"#
+        );
     }
 
     #[test]

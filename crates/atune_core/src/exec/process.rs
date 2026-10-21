@@ -1,11 +1,13 @@
 //! Waiting for, terminating, and draining a child process.
 //!
 //! [`wait_capped`] and the helpers in this file are the platform-neutral half:
-//! the bounded wait, the cleanup guard, and the bounded reader join. The
-//! process-group, non-reaping-wait, and cancellable-reader primitives they rely
-//! on differ by platform and live in the `imp` module selected below.
+//! the bounded wait, the cleanup guard, the reader thread with its bounded tail
+//! buffer, and the bounded reader join. The process-group, non-reaping-wait,
+//! and reader-cancellation primitives they rely on differ by platform and live
+//! in the `imp` module selected below.
 
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
@@ -20,6 +22,9 @@ mod imp;
 
 /// How often a timed wait polls the child for exit.
 const POLL_INTERVAL_MS: u64 = 5;
+
+/// How many bytes one reader `read` asks for.
+const READ_CHUNK_BYTES: usize = 8_192;
 
 /// How long the post-exit/post-kill pipe drain may wait before cancellation.
 ///
@@ -114,9 +119,12 @@ pub(super) fn wait_capped(
                 // The deadline passed. Kill the whole process group — a bare
                 // `child.kill()` would leave a grandchild running and holding
                 // the pipe open — then reap the direct child. A kill error means
-                // the child already exited, which is fine.
+                // the child already exited, which is fine. The reap disarms the
+                // cleanup at once: from here on the pid, which is also the group
+                // id, may name another process, so a failed reader join below
+                // must not send the guard's group kill to it.
                 kill_group(cleanup.child(), own_process_group);
-                cleanup.child().wait()?;
+                cleanup.reap()?;
                 true
             }
         }
@@ -136,28 +144,30 @@ pub(super) fn wait_capped(
         // `stdout` is drained but not reported: a killed child's partial stdout
         // is not a valid objective.
         drop(stdout);
-        let result = Wait::TimedOut { stderr };
-        cleanup.disarm();
-        Ok(result)
+        Ok(Wait::TimedOut { stderr })
     } else {
         // This is the reap. The waits above deliberately leave the child a
         // zombie so the group kill cannot land on a recycled pid, so the status
         // is collected here, once the group is gone; the child has already
         // exited, so it does not block.
-        let status = cleanup.child().wait()?;
-        let result = Wait::Exited {
+        let status = cleanup.reap()?;
+        Ok(Wait::Exited {
             status,
             stdout,
             stderr,
-        };
-        cleanup.disarm();
-        Ok(result)
+        })
     }
 }
 
 /// Owns cleanup while [`wait_capped`] performs fallible setup, waiting, and
 /// output joining.  Any error path kills the owned process/group and reaps the
 /// direct child before the error escapes.
+///
+/// The guard is disarmed only by [`reap`](Self::reap), the one way
+/// [`wait_capped`] collects the child's status: once a child is reaped its pid
+/// — and in owning mode its process-group id — is free for the kernel to hand
+/// to another process, so a guard still armed after a reap would `SIGKILL`
+/// whatever now owns that number.
 struct ChildCleanup<'a> {
     child: &'a mut Child,
     own_process_group: bool,
@@ -177,8 +187,14 @@ impl<'a> ChildCleanup<'a> {
         self.child
     }
 
-    fn disarm(&mut self) {
+    /// Reaps the direct child and disarms the guard in the same step.
+    ///
+    /// A failed wait leaves the guard armed: the child's state is then
+    /// unknown, and the drop's kill-and-reap is the only remaining cleanup.
+    fn reap(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait()?;
         self.armed = false;
+        Ok(status)
     }
 }
 
@@ -252,6 +268,123 @@ fn wait_deadline(child: &mut Child, dur: Duration) -> io::Result<bool> {
     }
 }
 
+/// Calls `op` again for as long as it fails with [`io::ErrorKind::Interrupted`].
+///
+/// A signal whose handler runs while a thread is blocked in a system call
+/// makes that call fail with `EINTR`. That is not a failure of the pipe or the
+/// child being waited on, only of the wait, so the wait is simply repeated.
+/// `poll` in particular is never restarted by the kernel after a handler,
+/// whatever `SA_RESTART` says (signal(7)), so a worker process that handles any
+/// signal at all reaches this path. Every other error is returned unchanged.
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// The last `cap` bytes a stream produced, or every byte when `cap` is `0`.
+///
+/// A ring buffer, so keeping the tail costs O(chunk) amortized per append:
+/// each byte enters and leaves at most once. Trimming the front of a `Vec`
+/// instead moves every retained byte on every chunk, O(output x cap) for a
+/// chatty child. The ring also never reserves more than `cap` bytes, so a
+/// bounded capture stays within its bound in memory as well as in content.
+#[derive(Debug)]
+struct TailBuffer {
+    /// The retained bytes, oldest first.
+    bytes: VecDeque<u8>,
+    /// The retained-byte bound; `0` retains everything.
+    cap: usize,
+}
+
+impl TailBuffer {
+    /// An empty buffer retaining at most `cap` bytes (`0`: unbounded).
+    const fn new(cap: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            cap,
+        }
+    }
+
+    /// Appends `chunk`, dropping the oldest bytes beyond the bound.
+    fn push(&mut self, chunk: &[u8]) {
+        if self.cap == 0 {
+            self.bytes.extend(chunk);
+            return;
+        }
+        // Only the chunk's own last `cap` bytes can survive it.
+        let chunk = &chunk[chunk.len().saturating_sub(self.cap)..];
+        let overflow = self
+            .bytes
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(self.cap);
+        self.bytes.drain(..overflow);
+        let needed = self.bytes.len() + chunk.len();
+        if needed > self.bytes.capacity() {
+            // Geometric growth keeps appends amortized O(chunk); the clamp
+            // keeps the allocation itself within the bound (`needed <= cap`).
+            let target = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .min(self.cap)
+                .max(needed);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend(chunk);
+    }
+
+    /// Moves the retained bytes out, oldest first, leaving the buffer empty.
+    fn take(&mut self) -> Vec<u8> {
+        Vec::from(std::mem::take(&mut self.bytes))
+    }
+}
+
+/// Drains `pipe` into `tail` until end-of-file, a stop from `ready`, or an
+/// error.
+///
+/// `ready` blocks until the pipe can be read (`true`) or the reader has been
+/// cancelled (`false`); on a platform that cannot cancel a reader it returns
+/// `true` at once and the `read` itself blocks. Each chunk is appended under
+/// the buffer's lock, so the caller can take a coherent snapshot at any
+/// moment.
+fn drain_pipe<R: Read>(
+    pipe: &mut R,
+    tail: &Mutex<TailBuffer>,
+    mut ready: impl FnMut(&R) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut chunk = [0_u8; READ_CHUNK_BYTES];
+    while ready(pipe)? {
+        match retry_interrupted(|| pipe.read(&mut chunk)) {
+            Ok(0) => break,
+            Ok(n) => tail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(&chunk[..n]),
+            // Nothing to read after all; wait for readiness again.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            // Propagate a read error so the owning wait can kill and reap the
+            // process before returning the failure.
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The pipe a captured stream must have, or the setup error naming it.
+fn required_pipe<R>(pipe: Option<R>, stream: &str) -> io::Result<R> {
+    pipe.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("wait_capped requires a piped child {stream} stream"),
+        )
+    })
+}
+
 /// A reader thread draining one child pipe into a **shared**, capped buffer.
 ///
 /// The buffer is shared so that if cancellation is requested while a drain is
@@ -261,16 +394,56 @@ fn wait_deadline(child: &mut Child, dur: Duration) -> io::Result<bool> {
 /// descendant-owned pipe.
 struct Reader {
     /// The bytes captured so far; the thread appends, the caller reads.
-    buffer: Arc<Mutex<Vec<u8>>>,
+    buffer: Arc<Mutex<TailBuffer>>,
     /// Fires (sends `()`, or disconnects) exactly when the thread reaches EOF.
     done: mpsc::Receiver<()>,
     /// The first pipe error observed by the reader thread, if any.
-    error: Arc<Mutex<Option<io::ErrorKind>>>,
+    error: Arc<Mutex<Option<io::Error>>>,
     /// Unix endpoint used to wake a reader that outlives its drain grace.
     #[cfg(unix)]
     cancel: imp::ReaderCancel,
     /// The thread handle; always joined before the process result is returned.
     handle: Option<JoinHandle<()>>,
+}
+
+impl Reader {
+    /// Starts a thread draining `pipe` into a buffer retaining its last `cap`
+    /// bytes; `ready` is the platform's wait for readability (see
+    /// [`drain_pipe`]) and, on Unix, `cancel` the endpoint that wakes it.
+    fn spawn<R>(
+        mut pipe: R,
+        cap: usize,
+        ready: impl FnMut(&R) -> io::Result<bool> + Send + 'static,
+        #[cfg(unix)] cancel: imp::ReaderCancel,
+    ) -> io::Result<Self>
+    where
+        R: Read + Send + 'static,
+    {
+        let buffer = Arc::new(Mutex::new(TailBuffer::new(cap)));
+        let error = Arc::new(Mutex::new(None));
+        let (tx, done) = mpsc::channel();
+        let handle = thread::Builder::new().spawn({
+            let buffer = Arc::clone(&buffer);
+            let error = Arc::clone(&error);
+            move || {
+                if let Err(failure) = drain_pipe(&mut pipe, &buffer, ready) {
+                    *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(failure);
+                }
+                // Signal end-of-file. The receiver may already be gone because
+                // the drain grace elapsed and cancellation was requested; that
+                // is fine.
+                let _ = tx.send(());
+            }
+        })?;
+        Ok(Self {
+            buffer,
+            done,
+            error,
+            #[cfg(unix)]
+            cancel,
+            handle: Some(handle),
+        })
+    }
 }
 
 impl Drop for Reader {
@@ -300,16 +473,213 @@ fn join_reader_bounded(mut reader: Reader, deadline: Instant) -> io::Result<Vec<
     if let Some(handle) = reader.handle.take() {
         let _ = handle.join();
     }
-    let error = *reader.error.lock().unwrap_or_else(PoisonError::into_inner);
+    let error = reader
+        .error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(error) = error {
-        return Err(io::Error::from(error));
+        return Err(error);
     }
-    let guard = reader.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(guard.clone())
+    // The thread is joined, so nothing appends any more; move the bytes out
+    // rather than copying them.
+    let tail = reader
+        .buffer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    Ok(tail)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{TailBuffer, drain_pipe, retry_interrupted};
+    use std::collections::VecDeque;
+    use std::io::{self, Read};
+    use std::sync::Mutex;
+
+    /// A pipe stand-in that hands out one scripted result per `read`, then
+    /// end-of-file.
+    struct Scripted {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Scripted {
+        fn new(steps: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+            }
+        }
+    }
+
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Ok(0),
+                Some(Ok(bytes)) => {
+                    assert!(bytes.len() <= buf.len(), "script chunks fit one read");
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(error)) => Err(error),
+            }
+        }
+    }
+
+    fn interrupted() -> io::Error {
+        io::Error::from(io::ErrorKind::Interrupted)
+    }
+
+    /// Bytes with no repeating period short enough to hide an off-by-one in
+    /// which tail was kept.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| u8::try_from(i % 251).expect("below 251"))
+            .collect()
+    }
+
+    /// The helper behind every `poll` and `waitid`: an interrupted call is
+    /// repeated until it answers, and any other error escapes at once.
+    #[test]
+    fn retry_interrupted_repeats_only_interrupted_calls() {
+        let mut calls = 0_u32;
+        let answer = retry_interrupted(|| {
+            calls += 1;
+            if calls <= 3 {
+                Err(interrupted())
+            } else {
+                Ok(calls)
+            }
+        })
+        .expect("three interruptions, then an answer");
+        assert_eq!((answer, calls), (4, 4));
+
+        let mut calls = 0_u32;
+        let error = retry_interrupted(|| -> io::Result<()> {
+            calls += 1;
+            if calls == 1 {
+                Err(interrupted())
+            } else {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        })
+        .expect_err("a real failure must propagate");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(calls, 2, "a real failure is not retried");
+    }
+
+    /// Chunked input longer than the cap leaves exactly its last `cap`
+    /// bytes, whatever the chunking, including chunks longer than the cap.
+    #[test]
+    fn the_tail_buffer_keeps_exactly_the_last_cap_bytes() {
+        let input = pattern(10_000);
+        for cap in [1, 7, 64, 4_096, 9_999, 10_000, 25_000] {
+            for chunk_len in [1, 3, 64, 1_000, 8_192, 10_000] {
+                let mut tail = TailBuffer::new(cap);
+                for chunk in input.chunks(chunk_len) {
+                    tail.push(chunk);
+                    assert!(tail.bytes.len() <= cap, "cap {cap}, chunk {chunk_len}");
+                }
+                tail.push(b"");
+                assert_eq!(
+                    tail.take(),
+                    input[input.len().saturating_sub(cap)..],
+                    "cap {cap}, chunk {chunk_len}"
+                );
+                assert!(tail.take().is_empty(), "taking leaves the buffer empty");
+            }
+        }
+
+        // `0` is the documented "retain everything" sentinel.
+        let mut everything = TailBuffer::new(0);
+        for chunk in input.chunks(333) {
+            everything.push(chunk);
+        }
+        assert_eq!(everything.take(), input);
+    }
+
+    /// The reader loop both platforms share: interruptions and spurious
+    /// would-block reads are retried, and the exact tail survives.
+    #[test]
+    fn the_shared_reader_survives_interruptions_and_keeps_the_tail() {
+        let input = pattern(20_000);
+        let mut steps = Vec::new();
+        for (index, chunk) in input.chunks(777).enumerate() {
+            if index % 3 == 0 {
+                steps.push(Err(interrupted()));
+            }
+            if index % 5 == 0 {
+                steps.push(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+            }
+            steps.push(Ok(chunk.to_vec()));
+        }
+        let cap = 5_000;
+        let tail = Mutex::new(TailBuffer::new(cap));
+        drain_pipe(&mut Scripted::new(steps), &tail, |_| Ok(true))
+            .expect("interruptions are not failures");
+        assert_eq!(
+            tail.lock().unwrap().take(),
+            input[input.len() - cap..],
+            "the exact last `cap` bytes"
+        );
+    }
+
+    /// A cancellation stops the loop with what was captured; a real read or
+    /// readiness error is reported rather than swallowed.
+    #[test]
+    fn the_shared_reader_stops_on_cancel_and_reports_real_errors() {
+        let tail = Mutex::new(TailBuffer::new(0));
+        let mut readiness = [true, true, false].into_iter();
+        drain_pipe(
+            &mut Scripted::new([Ok(b"ab".to_vec()), Ok(b"cd".to_vec()), Ok(b"ef".to_vec())]),
+            &tail,
+            |_| Ok(readiness.next().unwrap_or(false)),
+        )
+        .expect("a cancellation is not an error");
+        assert_eq!(tail.lock().unwrap().take(), b"abcd");
+
+        let error = drain_pipe(
+            &mut Scripted::new([
+                Ok(b"ab".to_vec()),
+                Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+            ]),
+            &tail,
+            |_| Ok(true),
+        )
+        .expect_err("a read failure must propagate");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+        let error = drain_pipe(&mut Scripted::new([]), &tail, |_| {
+            Err(io::Error::from(io::ErrorKind::InvalidData))
+        })
+        .expect_err("a readiness failure must propagate");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Collecting the child's status disarms its cleanup in the same
+    /// step, so no later failure can send the guard's group kill to a pid the
+    /// kernel may already have handed to another process.
+    #[cfg(unix)]
+    #[test]
+    fn reaping_the_child_disarms_its_cleanup() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("`true` is on every Unix");
+        let mut cleanup = super::ChildCleanup::new(&mut child, true);
+        assert!(cleanup.armed, "a fresh guard owns the child");
+        let status = cleanup.reap().expect("reap the exited child");
+        assert!(status.success(), "`true` exits zero");
+        assert!(
+            !cleanup.armed,
+            "a reaped child's pid may name another process; its guard must not signal it"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wait_capped_setup_error_kills_and_reaps_child() {
@@ -324,7 +694,7 @@ mod tests {
         let Err(error) = super::wait_capped(&mut child, Some(Duration::ZERO), 16, true) else {
             panic!("missing captured pipes must be a setup error");
         };
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(
             child
                 .try_wait()

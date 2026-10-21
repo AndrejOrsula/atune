@@ -1310,6 +1310,37 @@ mod tests {
     }
 
     #[test]
+    fn two_objective_carbs_with_asha_reports_every_training_step() {
+        let config = RunConfig::demo(
+            Problem::Rastrigin,
+            SamplerChoice::Carbs,
+            SchedulerChoice::Asha,
+        )
+        .with_seed(42)
+        .with_budget(4);
+        let run = check_run(&config);
+        let trials: Vec<_> = run.study.view().unwrap().all().cloned().collect();
+        assert_eq!(trials.len(), 4);
+        for trial in trials {
+            assert_eq!(trial.state, TrialState::Complete);
+            assert_eq!(
+                trial
+                    .intermediates
+                    .iter()
+                    .map(|(step, _)| *step)
+                    .collect::<Vec<_>>(),
+                (1..=9).collect::<Vec<_>>()
+            );
+            assert!(
+                trial
+                    .intermediates
+                    .iter()
+                    .all(|(_, values)| values.len() == 2)
+            );
+        }
+    }
+
+    #[test]
     fn a_fork_continues_for_a_full_segment_and_names_its_parent() {
         let run = check_run(&RunConfig::demo(
             Problem::Rastrigin,

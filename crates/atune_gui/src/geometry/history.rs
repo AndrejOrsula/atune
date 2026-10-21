@@ -2,15 +2,13 @@
 //!
 //! The visible trials' objective values plotted against trial number, with the
 //! **incumbent** (best-so-far) curve overlaid — the standard convergence chart.
-//! Data comes straight from [`StudyView::visible`] and the study's
-//! [`Direction`], using the same feasibility-first relation as
-//! [`StudyView::best`]; the running count the app shows beside it is
-//! [`StudyView::running`].
+//! Data comes straight from [`StudyView::incumbent_curve`], the curve
+//! `atune report` and `atune top` draw too, which uses the same
+//! feasibility-first relation as [`StudyView::best`]; the running count the app
+//! shows beside it is [`StudyView::running`].
 
 use super::{P, index_fraction, norm};
-use atune_core::pareto::{Point, constrained_dominates};
-use atune_core::study::{Direction, StudyView};
-use atune_core::trial::FrozenTrial;
+use atune_core::study::StudyView;
 
 /// One completed trial on the history chart.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,11 +22,13 @@ pub(crate) struct HistoryPoint {
     pub best: f64,
 }
 
-/// The *visible* trials of objective `0`, in trial-number order, each carrying
-/// the running incumbent.
+/// The study's best-so-far curve, [`StudyView::incumbent_curve`], as chart
+/// points: the *visible* trials in trial-number order, each carrying the
+/// running incumbent.
 ///
-/// A trial without a finite single-objective value is skipped (multi-objective
-/// studies have no single history curve — use the Pareto view instead).
+/// A multi-objective study has no single history curve (use the Pareto view
+/// instead), and a trial without a finite value of the study's arity adds no
+/// point.
 ///
 /// # Why `visible` and not `completed`
 ///
@@ -40,55 +40,21 @@ pub(crate) struct HistoryPoint {
 /// best *visible* one, so a study whose best trial was pruned showed a number
 /// and a chart that disagreed, on screen, at the same time.
 ///
-/// `visible` is `atune_core`'s definition of "the trials that count" and the one
-/// `atune report` and `atune top` also draw their curve over. A viewer's job is
-/// to ask that question, not to answer it again. [`pareto`](super::pareto) had
-/// already reached the same conclusion for the same reason — an overlay has to
-/// be backed by the population it is ranked out of — and this view is the copy
-/// that missed it.
+/// `visible` is `atune_core`'s definition of "the trials that count", and
+/// `atune_core` now draws the curve over it once, for this view, `atune report`
+/// and `atune top` alike. A viewer's job is to ask that question, not to answer
+/// it again. [`pareto`](super::pareto) had already reached the same conclusion
+/// for the same reason — an overlay has to be backed by the population it is
+/// ranked out of.
 pub(crate) fn history(view: &StudyView) -> Vec<HistoryPoint> {
-    let direction = view
-        .directions()
-        .first()
-        .copied()
-        .unwrap_or(Direction::Minimize);
-    let mut out = Vec::new();
-    let mut best: Option<&FrozenTrial> = None;
-    let directions = std::slice::from_ref(&direction);
-    for trial in view.visible() {
-        let Some(values) = trial.objective_value() else {
-            continue;
-        };
-        if values.len() != 1 || !values[0].is_finite() {
-            continue;
-        }
-        let candidate = Point::new(values, trial.constraints.as_slice());
-        let better = best.is_none_or(|incumbent| {
-            let Some(incumbent_values) = incumbent.objective_value() else {
-                return false;
-            };
-            constrained_dominates(
-                candidate,
-                Point::new(incumbent_values, incumbent.constraints.as_slice()),
-                directions,
-            )
-        });
-        if better {
-            best = Some(trial);
-        }
-        let Some(best_trial) = best else {
-            continue;
-        };
-        let Some(best_value) = best_trial.single_objective_value() else {
-            continue;
-        };
-        out.push(HistoryPoint {
-            number: trial.number.get(),
-            value: values[0],
-            best: best_value,
-        });
-    }
-    out
+    view.incumbent_curve()
+        .into_iter()
+        .map(|point| HistoryPoint {
+            number: point.number.get(),
+            value: point.value,
+            best: point.best,
+        })
+        .collect()
 }
 
 /// The screen-independent geometry of the history chart.
@@ -193,6 +159,22 @@ mod tests {
         assert!(
             history(&view).is_empty(),
             "no single-objective value to plot"
+        );
+    }
+
+    #[test]
+    fn a_one_value_trial_of_a_multi_objective_study_is_not_plotted() {
+        // The curve is core's: it no longer plots such a trial against
+        // the first direction.
+        let mut view = StudyView::new(
+            StudyId::new(0),
+            vec![Direction::Minimize, Direction::Maximize],
+            None,
+        );
+        view.upsert(completed(0, 1.0));
+        assert!(
+            history(&view).is_empty(),
+            "a multi-objective study has no history curve"
         );
     }
 

@@ -1016,7 +1016,7 @@ impl Session {
     /// Encodes an assignment into a kurobako parameter vector, in domain order.
     #[expect(
         clippy::cast_precision_loss,
-        reason = "integer/categorical parameters are far below 2^53; kurobako's own domain uses the same f64 encoding"
+        reason = "translate_variable refuses integer bounds beyond ±2^53, so every in-support integer converts to f64 exactly (kurobako's own domain uses the same f64 encoding)"
     )]
     fn encode(&self, assignment: &Assignment) -> Vec<f64> {
         self.encodings
@@ -1068,6 +1068,30 @@ fn translate(domain: &Domain) -> Result<(SpaceSchema, Vec<(String, Encoding)>), 
     Ok((schema, encodings))
 }
 
+/// The largest integer magnitude up to which every integer survives kurobako's
+/// `f64` parameter vector exactly: `2^53`.
+const MAX_EXACT_INT: u64 = 1 << 53;
+
+/// The inclusive atune bounds of kurobako's half-open discrete range
+/// `[low, high)`: `(low, high - 1)`, saturating so a pathological `i64::MIN`
+/// cannot wrap.
+///
+/// # Errors
+///
+/// A human-readable message if either inclusive bound lies beyond `±2^53`,
+/// where neighbouring integers share one `f64` and so would reach the wire as
+/// the same parameter value.
+fn exact_int_bounds(name: &str, low: i64, high: i64) -> Result<(i64, i64), String> {
+    let upper = high.saturating_sub(1);
+    if low.unsigned_abs() > MAX_EXACT_INT || upper.unsigned_abs() > MAX_EXACT_INT {
+        return Err(format!(
+            "variable `{name}`: the discrete range [{low}, {high}) reaches beyond ±2^53, where \
+             kurobako's f64 parameter vector cannot tell neighbouring integers apart"
+        ));
+    }
+    Ok((low, upper))
+}
+
 /// Translates one variable's range and distribution.
 fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), String> {
     use KurobakoDistribution::{LogUniform, Uniform};
@@ -1079,14 +1103,15 @@ fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), S
         (Range::Continuous { low, high }, LogUniform) => {
             Distribution::float_log(*low, *high).map(|d| (d, Encoding::Float))
         }
-        // kurobako's discrete range is half-open `[low, high)`, so the inclusive
-        // atune bound is `high - 1` (saturating so a pathological i64::MIN
-        // cannot wrap).
+        // kurobako's discrete range is half-open `[low, high)`; see
+        // `exact_int_bounds` for the inclusive bounds and the ±2^53 limit.
         (Range::Discrete { low, high }, Uniform) => {
-            Distribution::int(*low, high.saturating_sub(1)).map(|d| (d, Encoding::Int))
+            let (low, high) = exact_int_bounds(name, *low, *high)?;
+            Distribution::int(low, high).map(|d| (d, Encoding::Int))
         }
         (Range::Discrete { low, high }, LogUniform) => {
-            Distribution::int_log(*low, high.saturating_sub(1)).map(|d| (d, Encoding::Int))
+            let (low, high) = exact_int_bounds(name, *low, *high)?;
+            Distribution::int_log(low, high).map(|d| (d, Encoding::Int))
         }
         (Range::Categorical { choices }, _) => {
             Distribution::cat_labels(choices.clone()).map(|d| (d, Encoding::Cat))
@@ -1100,8 +1125,8 @@ fn translate_variable(variable: &Variable) -> Result<(Distribution, Encoding), S
 mod tests {
     use super::{
         Adapter, Capability, DEFAULT_BUDGET_TRIALS, Domain, EvaluatedTrial, KurobakoDistribution,
-        NextTrial, NullableF64Vec, ProblemSpec, Range, SolverArgs, SolverMessage, Steps, Variable,
-        translate,
+        NextTrial, NullableF64Vec, ProblemSpec, Range, Session, SolverArgs, SolverMessage, Steps,
+        Variable, translate,
     };
     use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
     use atune::auto_sampler::{DEFAULT_GP_COST_BUDGET, gp_ask_cost};
@@ -1257,6 +1282,71 @@ mod tests {
                 .map(|(n, _)| n.as_str())
                 .collect::<Vec<_>>(),
             ["cont", "logc", "disc", "logd", "cat"]
+        );
+    }
+
+    /// kurobako exchanges parameters as `f64`, which holds every integer only
+    /// up to `2^53` in magnitude. A discrete range reaching exactly `±2^53`
+    /// translates, and its extreme integers encode to distinct, exact floats;
+    /// a range one integer beyond is refused at translation instead of letting
+    /// two neighbours collide on the wire.
+    #[test]
+    fn integer_bounds_beyond_two_to_the_53_are_refused() {
+        use KurobakoDistribution::{LogUniform, Uniform};
+        use atune_core::space::{Assignment, Distribution, ParamValue};
+        const EDGE: i64 = 1 << 53;
+        let discrete = |low: i64, high: i64, distribution| {
+            Domain(vec![var("n", Range::Discrete { low, high }, distribution)])
+        };
+
+        // The half-open [-2^53, 2^53 + 1) is the inclusive int(-2^53, 2^53).
+        let (schema, _) = translate(&discrete(-EDGE, EDGE + 1, Uniform)).unwrap();
+        assert_eq!(
+            schema.distribution("n"),
+            Some(&Distribution::int(-EDGE, EDGE).unwrap())
+        );
+        translate(&discrete(1, EDGE + 1, LogUniform)).unwrap();
+
+        for (low, high, distribution) in [
+            (-EDGE - 1, 0, Uniform),
+            (0, EDGE + 2, Uniform),
+            (i64::MIN, i64::MAX, Uniform),
+            (EDGE + 1, EDGE + 5, Uniform),
+            (1, EDGE + 2, LogUniform),
+        ] {
+            let err = translate(&discrete(low, high, distribution))
+                .expect_err("a bound beyond ±2^53 must be refused");
+            assert!(err.contains("±2^53") && err.contains("`n`"), "{err}");
+        }
+
+        let problem = ProblemSpec {
+            params_domain: discrete(-EDGE, EDGE + 1, Uniform),
+            steps: Steps::Max(1),
+        };
+        let session = Session::new(
+            &SamplerConfig::new(SamplerKind::Tpe),
+            &Budget::trials(DEFAULT_BUDGET_TRIALS),
+            0,
+            &problem,
+        )
+        .unwrap();
+        let encoded: Vec<f64> = [-EDGE, -EDGE + 1, EDGE - 1, EDGE]
+            .into_iter()
+            .flat_map(|n| {
+                let mut assignment = Assignment::new();
+                assignment.insert("n", ParamValue::I64(n));
+                session.encode(&assignment)
+            })
+            .collect();
+        assert_eq!(
+            encoded,
+            [
+                -9_007_199_254_740_992.0,
+                -9_007_199_254_740_991.0,
+                9_007_199_254_740_991.0,
+                9_007_199_254_740_992.0,
+            ],
+            "the extreme integers must encode exactly and distinctly"
         );
     }
 

@@ -170,7 +170,7 @@ impl Session {
 
     /// The model panel: the model map, its markers, the completed trials,
     /// and a hover reading of the prediction against the function.
-    pub(super) fn show_model(&self, ui: &egui::Ui, area: Rect, plot: Rect, palette: Colors) {
+    pub(super) fn show_model(&mut self, ui: &egui::Ui, area: Rect, plot: Rect, palette: Colors) {
         let painter = ui.painter_at(area);
         let problem = self.controller.config().problem.clone();
         let map = self.view.map;
@@ -187,7 +187,7 @@ impl Session {
                 };
                 format!(
                     "{whose} · {} trials · {}",
-                    picture.belief.points(),
+                    picture.points,
                     learner_text(&problem, map.reading())
                 )
             }
@@ -223,28 +223,39 @@ impl Session {
         }
         let response = ui.interact(plot, ui.id().with("atune-model-map"), Sense::hover());
         let reading = response.hover_pos().and_then(|pointer| {
-            let picture = self.model.picture.as_ref()?;
+            self.model.picture.as_ref()?;
             if let Some(record) = nearest(records, &problem, plot, pointer) {
-                let mut lines = trial_lines(&problem, record);
+                let lines = trial_lines(&problem, record);
                 let unit = heatmap::unit_point(&problem, &record.params)?;
-                let (mean, sd) = picture.belief.predict(unit);
-                lines.push(format!("model: {} ± {}", compact(mean), compact(sd)));
-                return Some(lines);
+                let at = lines.len();
+                return Some((lines, unit, at));
             }
             let point = pointer_params(&problem, plot, pointer)?;
             let unit = heatmap::unit_point(&problem, &point)?;
-            let (mean, sd) = picture.belief.predict(unit);
-            Some(vec![
-                point_line(&problem, point),
-                format!("model: {} ± {}", compact(mean), compact(sd)),
-                format!(
-                    "{} = {}",
-                    value_name(&problem),
-                    compact(problem.evaluate(&point))
-                ),
-            ])
+            Some((
+                vec![
+                    point_line(&problem, point),
+                    format!(
+                        "{} = {}",
+                        value_name(&problem),
+                        compact(problem.evaluate(&point))
+                    ),
+                ],
+                unit,
+                1,
+            ))
         });
-        if let Some(lines) = reading {
+        if let Some((mut lines, unit, at)) = reading {
+            let prediction = self.model_prediction(unit);
+            self.model.hover.reading = prediction;
+            let line = prediction.map_or_else(
+                || "model: …".to_owned(),
+                |(mean, sd)| format!("model: {} ± {}", compact(mean), compact(sd)),
+            );
+            if self.model.picture.is_none() {
+                ui.ctx().request_repaint();
+            }
+            lines.insert(at, line);
             response.on_hover_ui_at_pointer(|ui| tooltip(ui, &lines));
         }
     }

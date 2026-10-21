@@ -15,6 +15,11 @@ all-features = true
 # Considered when running `cargo deny check advisories`
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
+# The default unsound scope is `workspace`, which reported "advisories ok"
+# while a transitive dependency (`lru` through `ratatui-core`,
+# RUSTSEC-2026-0253) carried an unsound advisory. `all` fails the check on an
+# unsound advisory anywhere in the graph.
+unsound = "all"
 ignore = [
     # `paste` is a build-time proc-macro that expands identifiers and emits no
     # runtime code, reached only through `faer` → `gemm` → `paste`. The advisory

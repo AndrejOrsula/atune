@@ -102,6 +102,9 @@ struct PageSessionState {
     ttl: Duration,
     incarnation: u64,
     next_sequence: u64,
+    /// Full scans of `order`, which is what makes per-token removal linear.
+    #[cfg(test)]
+    order_scans: usize,
 }
 
 /// A borrowed page session. Its drop is the release point for retained-byte
@@ -153,6 +156,8 @@ impl PageSessionCache {
                 ttl,
                 incarnation,
                 next_sequence: 1,
+                #[cfg(test)]
+                order_scans: 0,
             }),
             self_ref: Weak::clone(self_ref),
         })
@@ -230,17 +235,31 @@ impl PageSessionCache {
     }
 
     fn expire_locked(state: &mut PageSessionState) {
-        let now = Instant::now();
+        Self::expire_at(state, Instant::now());
+    }
+
+    /// Removes every session idle for at least the TTL as of `now` with one
+    /// pass over the map and one over the admission order, so a burst of
+    /// expiries is linear rather than one order scan per expired token. Each
+    /// removed session follows the same release rule as [`Self::remove_locked`].
+    fn expire_at(state: &mut PageSessionState, now: Instant) {
         let ttl = state.ttl;
-        let expired: Vec<PageToken> = state
+        let expired: Vec<Arc<PageSession>> = state
             .sessions
-            .iter()
-            .filter_map(|(token, session)| {
-                (now.saturating_duration_since(session.touched) >= ttl).then_some(*token)
-            })
+            .extract_if(|_, record| now.saturating_duration_since(record.touched) >= ttl)
+            .map(|(_, record)| record.session)
             .collect();
-        for token in expired {
-            Self::remove_locked(state, token);
+        if expired.is_empty() {
+            return;
+        }
+        let sessions = &state.sessions;
+        state.order.retain(|token| sessions.contains_key(token));
+        #[cfg(test)]
+        {
+            state.order_scans += 1;
+        }
+        for session in &expired {
+            Self::mark_removed_locked(state, session);
         }
     }
 
@@ -251,14 +270,24 @@ impl PageSessionCache {
 
     fn remove_locked(state: &mut PageSessionState, token: PageToken) -> Option<Arc<PageSession>> {
         state.order.retain(|candidate| candidate != &token);
+        #[cfg(test)]
+        {
+            state.order_scans += 1;
+        }
         let session = state.sessions.remove(&token).map(|record| record.session);
         if let Some(session) = &session {
-            session.removed.store(true, Ordering::SeqCst);
-            if session.borrowers.load(Ordering::SeqCst) == 0 {
-                Self::release_accounting_locked(state, session);
-            }
+            Self::mark_removed_locked(state, session);
         }
         session
+    }
+
+    /// Marks a session logically removed. Its byte charge is released now if
+    /// nobody borrows it, otherwise by its final borrower's drop.
+    fn mark_removed_locked(state: &mut PageSessionState, session: &PageSession) {
+        session.removed.store(true, Ordering::SeqCst);
+        if session.borrowers.load(Ordering::SeqCst) == 0 {
+            Self::release_accounting_locked(state, session);
+        }
     }
 
     pub(super) fn borrow(&self, token: PageToken) -> Result<PageSessionBorrow> {
@@ -350,5 +379,82 @@ impl PageSession {
         if let Some(cache) = self.cache.upgrade() {
             cache.release_accounting(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PageSessionCache, PageSessionData};
+    use crate::remote::wire::PageLimit;
+    use atune_core::error::Error;
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::trial::FrozenTrial;
+    use std::sync::PoisonError;
+    use std::time::{Duration, Instant};
+
+    fn trial_data(id: u64) -> PageSessionData {
+        PageSessionData::Trial {
+            trial: FrozenTrial::new(TrialId::new(id), TrialNumber::new(id), StudyId::new(1), 0),
+            limit: PageLimit::default(),
+        }
+    }
+
+    #[test]
+    fn mass_expiry_is_one_order_scan_and_keeps_live_sessions_with_exact_bytes() {
+        const SESSIONS: u64 = 128;
+        let ttl = Duration::from_mins(1);
+        let cache = PageSessionCache::with_limits(9, 128, usize::MAX, ttl);
+        let charge = |id: u64| 16 + usize::try_from(id).expect("small test id");
+        let tokens: Vec<_> = (0..SESSIONS)
+            .map(|id| {
+                cache
+                    .insert(trial_data(id), charge(id))
+                    .expect("the session fits")
+            })
+            .collect();
+        // An expired session that is mid-encode keeps its charge until its
+        // final borrower drops, exactly as a single removal does.
+        let lease = cache.borrow(tokens[0]).expect("a fresh session borrows");
+
+        let later = Instant::now()
+            .checked_add(ttl * 2)
+            .expect("two TTLs from now is a representable instant");
+        let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut live_bytes = 0_usize;
+        for (id, token) in (0..SESSIONS).zip(&tokens).skip(1).step_by(2) {
+            state
+                .sessions
+                .get_mut(token)
+                .expect("admitted session")
+                .touched = later;
+            live_bytes += charge(id);
+        }
+        let scans_before = state.order_scans;
+        PageSessionCache::expire_at(&mut state, later);
+
+        assert_eq!(
+            state.order_scans - scans_before,
+            1,
+            "64 expiries must cost one admission-order scan, not one per token"
+        );
+        assert_eq!(state.sessions.len(), tokens.len() / 2);
+        let live_in_order: Vec<_> = tokens.iter().copied().skip(1).step_by(2).collect();
+        assert_eq!(
+            state.order.iter().copied().collect::<Vec<_>>(),
+            live_in_order,
+            "the admission order keeps exactly the live tokens, in order"
+        );
+        assert_eq!(state.bytes, live_bytes + charge(0));
+        drop(state);
+
+        drop(lease);
+        assert_eq!(cache.bytes(), live_bytes, "the last borrower releases");
+        cache
+            .borrow(tokens[1])
+            .expect("a live session stays borrowable");
+        assert!(matches!(
+            cache.borrow(tokens[2]),
+            Err(Error::Storage(message)) if message.contains("expired or was evicted")
+        ));
     }
 }

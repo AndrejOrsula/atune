@@ -5,6 +5,17 @@
 //! objects owned by one [`Study`](super::Study): a callback may run arbitrary
 //! user code, so the coordinator is held only while admitting or releasing an
 //! operation and never while invoking a seam.
+//!
+//! # Callbacks must not wait on the same study's `optimize`
+//!
+//! While the finalizer runs user callback code (sampler `after_trial`,
+//! scheduler `on_trial_end`, observer delivery), every other seam admission
+//! on the handle yields typed backpressure instead of waiting, so a callback
+//! may join a worker that touches the handle without deadlocking. The
+//! converse is not safe: a callback that blocks on an `optimize` of the same
+//! study (joining its thread, or waiting for it to finish) livelocks. That
+//! loop's `ask` is refused for as long as the callback runs and is retried
+//! with backoff, never failed, so neither side ever returns.
 
 use crate::error::{Error, Result};
 use crate::id::StudyId;
@@ -18,12 +29,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 #[cfg(feature = "system")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "system")]
-use std::sync::mpsc::{self, SyncSender};
+use super::renewer::{Renewal, Renewer};
 use std::thread;
-#[cfg(feature = "system")]
-use std::thread::JoinHandle;
 #[cfg(feature = "system")]
 use std::time::{Duration, Instant};
 
@@ -131,6 +138,26 @@ struct State {
     poisoned: bool,
 }
 
+impl State {
+    /// Whether the active finalizer is itself executing user callback code.
+    ///
+    /// Only then can waiting for it deadlock: user code may be joining, or
+    /// waiting on, the very worker that waits for admission. Outside its
+    /// callbacks the finalizer runs bounded internal bookkeeping and always
+    /// releases, whatever other threads' observers are doing.
+    fn finalizer_in_callback(&self) -> bool {
+        self.finalization_thread
+            .is_some_and(|finalizer| self.callback_threads.contains(&finalizer))
+    }
+
+    /// Whether a seam admission from `current` that met an active finalizer
+    /// must return typed backpressure instead of waiting: the caller is the
+    /// finalizer itself, or the finalizer is inside user callback code.
+    fn seam_wait_must_yield(&self, current: thread::ThreadId) -> bool {
+        self.finalization_thread == Some(current) || self.finalizer_in_callback()
+    }
+}
+
 /// Per-study logical coordinator.
 #[derive(Debug, Default)]
 pub(crate) struct FinalizationRuntime {
@@ -194,23 +221,22 @@ impl FinalizationRuntime {
         Ok(SeamCall { runtime: self })
     }
 
-    /// Admits a seam call, waiting only during non-callback finalization work
-    /// owned by another thread. Reentry from the finalizer's callback remains
-    /// nonblocking and returns typed backpressure; waiting there would deadlock
-    /// a callback that must release finalization or is joining its worker.
+    /// Admits a seam call, waiting only while the finalizer, on another
+    /// thread, runs its non-callback bookkeeping. Reentry from the finalizer
+    /// itself, and any call while the finalizer is inside user callback code,
+    /// returns typed backpressure instead: waiting there would deadlock a
+    /// callback that must release finalization or is joining its worker. An
+    /// observer running on some *other* thread does not stop the wait — the
+    /// finalizer does not depend on it.
     pub(crate) fn enter_seam_wait(&self) -> Result<SeamCall<'_>> {
+        let current = thread::current().id();
         loop {
             match self.enter_seam() {
                 Ok(call) => return Ok(call),
                 Err(error @ Error::Backpressure(_)) => {
-                    let current = thread::current().id();
-                    let (active, owned_by_current, callback_active) = {
+                    let (active, must_yield) = {
                         let state = self.lock()?;
-                        (
-                            state.finalization,
-                            state.finalization_thread == Some(current),
-                            !state.callback_threads.is_empty(),
-                        )
+                        (state.finalization, state.seam_wait_must_yield(current))
                     };
                     if !active {
                         // The finalizer released the coordinator between the
@@ -219,7 +245,7 @@ impl FinalizationRuntime {
                         // Backpressure error to an ordinary worker.
                         continue;
                     }
-                    if owned_by_current || callback_active {
+                    if must_yield {
                         return Err(error);
                     }
                     thread::yield_now();
@@ -287,15 +313,15 @@ impl FinalizationRuntime {
         Ok(self.lock()?.seam_calls != 0)
     }
 
-    /// Whether a finalization callback is currently executing user code.
+    /// Whether the active finalizer is executing user callback code.
     ///
     /// A live context may have completed `Study::ask` before finalization
-    /// started, then reach a seam while another worker's callback is running.
+    /// started, then reach a seam while the finalizer's callback is running.
     /// Such a call must report typed backpressure instead of waiting forever:
     /// the callback may be synchronously joining that worker.
     #[cfg(feature = "system")]
-    pub(crate) fn callback_active(&self) -> Result<bool> {
-        Ok(!self.lock()?.callback_threads.is_empty())
+    pub(crate) fn finalizer_in_callback(&self) -> Result<bool> {
+        Ok(self.lock()?.finalizer_in_callback())
     }
 
     /// Whether the current thread is executing a finalization callback.
@@ -498,11 +524,39 @@ pub(crate) struct FinalizationLease<'a> {
     token: FinalizationToken,
     durable_released: bool,
     #[cfg(feature = "system")]
-    lost: Arc<AtomicBool>,
-    #[cfg(feature = "system")]
-    stop: Option<SyncSender<()>>,
-    #[cfg(feature = "system")]
-    renewer: Option<JoinHandle<()>>,
+    renewer: Renewer,
+}
+
+/// Runs one durable finalization-claim renewal.
+///
+/// Only [`Error::LeaseLost`] (a fence mismatch: another handle reclaimed the
+/// study) or a panicking renewal is [`Renewal::Lost`]; any other error is
+/// retried under the [loss rule](super::renewer#the-loss-rule), whose window
+/// for this claim is the recovery grace another handle must wait out before it
+/// may reclaim.
+#[cfg(feature = "system")]
+fn renew_finalization_once(storage: &dyn Storage, token: FinalizationToken) -> Renewal {
+    let renewed = catch_unwind(AssertUnwindSafe(|| {
+        let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
+            Error::Unsupported("finalization renewal requires TrialLifecycleStorage".into())
+        })?;
+        lifecycle.renew_finalization(token).map(|_| ())
+    }));
+    match renewed {
+        Ok(Ok(())) => Renewal::Renewed,
+        Ok(Err(Error::LeaseLost)) | Err(_) => Renewal::Lost,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "atune_core::study",
+                study_id = token.study().get(),
+                fence = token.fence(),
+                error = %error,
+                event = "study_finalization_renewal_failed",
+                "finalization claim renewal failed; retrying"
+            );
+            Renewal::Failed
+        }
+    }
 }
 
 impl<'a> FinalizationLease<'a> {
@@ -521,40 +575,14 @@ impl<'a> FinalizationLease<'a> {
     ) -> Result<Self> {
         #[cfg(feature = "system")]
         {
-            let lost = Arc::new(AtomicBool::new(false));
-            let thread_lost = Arc::clone(&lost);
             let thread_storage = Arc::clone(&storage);
-            let (stop, wake) = mpsc::sync_channel(1);
-            let renewer = match thread::Builder::new()
-                .name(format!("atune-finalization-{}", token.study().get()))
-                .spawn(move || {
-                    let result = catch_unwind(AssertUnwindSafe(|| loop {
-                        match wake.recv_timeout(FINALIZATION_RENEW_INTERVAL) {
-                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                let renewed = catch_unwind(AssertUnwindSafe(|| {
-                                    let lifecycle = thread_storage
-                                        .trial_lifecycle()
-                                        .ok_or_else(|| {
-                                            Error::Unsupported(
-                                                "finalization renewal requires TrialLifecycleStorage"
-                                                    .into(),
-                                            )
-                                        })?;
-                                    lifecycle.renew_finalization(token).map(|_| ())
-                                }));
-                                if !matches!(renewed, Ok(Ok(()))) {
-                                    thread_lost.store(true, Ordering::SeqCst);
-                                    break;
-                                }
-                            }
-                        }
-                    }));
-                    if result.is_err() {
-                        thread_lost.store(true, Ordering::SeqCst);
-                    }
-                })
-            {
+            let renewer = match Renewer::spawn(
+                format!("atune-finalization-{}", token.study().get()),
+                FINALIZATION_RENEW_INTERVAL,
+                RECOVERY_FINALIZATION_GRACE,
+                move || renew_finalization_once(thread_storage.as_ref(), token),
+                || {},
+            ) {
                 Ok(renewer) => renewer,
                 Err(error) => {
                     if let Some(lifecycle) = storage.trial_lifecycle() {
@@ -570,9 +598,7 @@ impl<'a> FinalizationLease<'a> {
                 storage,
                 token,
                 durable_released: false,
-                lost,
-                stop: Some(stop),
-                renewer: Some(renewer),
+                renewer,
             })
         }
 
@@ -604,7 +630,7 @@ impl<'a> FinalizationLease<'a> {
     )]
     pub(crate) fn check(&self) -> Result<()> {
         #[cfg(feature = "system")]
-        if self.lost.load(Ordering::SeqCst) {
+        if self.renewer.is_lost() {
             return Err(Error::LeaseLost);
         }
         Ok(())
@@ -652,7 +678,7 @@ impl<'a> FinalizationLease<'a> {
         }
 
         #[cfg(feature = "system")]
-        self.stop_renewer();
+        self.renewer.stop();
         if !self.durable_released {
             if let Some(lifecycle) = self.storage.trial_lifecycle() {
                 lifecycle.release_finalization(self.token)?;
@@ -665,18 +691,6 @@ impl<'a> FinalizationLease<'a> {
         state.rescan_requested = false;
         self.local.active = false;
         Ok(false)
-    }
-
-    #[cfg(feature = "system")]
-    fn stop_renewer(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.try_send(());
-        }
-        if let Some(renewer) = self.renewer.take()
-            && renewer.join().is_err()
-        {
-            self.lost.store(true, Ordering::SeqCst);
-        }
     }
 }
 
@@ -691,7 +705,7 @@ impl<'a> Deref for FinalizationLease<'a> {
 impl Drop for FinalizationLease<'_> {
     fn drop(&mut self) {
         #[cfg(feature = "system")]
-        self.stop_renewer();
+        self.renewer.stop();
         if self.durable_released {
             return;
         }
@@ -713,7 +727,7 @@ impl Drop for FinalizationLease<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FinalizationRuntime, acquire_finalization_for_recovery};
+    use super::{FinalizationRuntime, State, acquire_finalization_for_recovery};
     use crate::error::{Error, Result};
     use crate::id::{StudyId, TrialId};
     use crate::storage::{
@@ -1034,6 +1048,38 @@ mod tests {
             nested.enter_finalization().map(|_| ())
         });
         assert!(matches!(result, Err(Error::Backpressure(_))));
+    }
+
+    /// A seam admission that meets an active finalizer waits for it while
+    /// it runs its own bookkeeping, even if an observer runs on some other
+    /// thread, and yields only when the caller is the finalizer or the
+    /// finalizer itself is inside user callback code.
+    #[test]
+    fn seam_waits_yield_only_to_the_finalizer_or_its_callbacks() {
+        let spawned_id = || thread::spawn(|| thread::current().id()).join().unwrap();
+        let (finalizer, observer, worker) = (spawned_id(), spawned_id(), spawned_id());
+        let busy_elsewhere = State {
+            finalization: true,
+            finalization_thread: Some(finalizer),
+            callback_threads: vec![observer],
+            ..State::default()
+        };
+        assert!(
+            !busy_elsewhere.seam_wait_must_yield(worker),
+            "an observer on another thread does not cut the wait short"
+        );
+        assert!(
+            busy_elsewhere.seam_wait_must_yield(finalizer),
+            "the finalizer never waits on itself"
+        );
+        let finalizer_in_user_code = State {
+            callback_threads: vec![observer, finalizer],
+            ..busy_elsewhere
+        };
+        assert!(
+            finalizer_in_user_code.seam_wait_must_yield(worker),
+            "a finalizer in user code may be joining the waiting worker"
+        );
     }
 
     #[test]

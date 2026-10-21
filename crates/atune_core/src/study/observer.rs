@@ -139,8 +139,17 @@ pub enum StudyEvent {
 ///
 /// Implementations must return quickly and should not panic. Delivery is
 /// synchronous with the operation that emits it. Parallel operations and
-/// separate handles may invoke an observer concurrently. Panics are caught
-/// when unwinding is available and never become study errors.
+/// separate handles may invoke an observer concurrently. When panics unwind,
+/// observer panics are caught, logged through `tracing`, and do not become study
+/// errors; the observer stays registered and receives later events, so a
+/// deterministic panic is logged once per event. With `panic = "abort"`, a
+/// panic aborts the process.
+///
+/// Events can be delivered from inside the study's finalization, so an
+/// observer must not block on a [`Study::optimize`](crate::study::Study::optimize)
+/// of the same study (for example by joining the thread running it): that
+/// loop's `ask` is refused with backpressure until delivery returns, and it
+/// retries rather than fails, so neither ever finishes.
 pub trait StudyObserver: Send + Sync {
     /// Handles one committed lifecycle event.
     fn on_event(&self, event: &StudyEvent);

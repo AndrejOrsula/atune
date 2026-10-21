@@ -6,8 +6,8 @@
 //! values map linearly over their observed range; categoricals and booleans map
 //! by index.
 
+use super::encode;
 use super::{P, norm};
-use atune_core::space::ParamValue;
 use atune_core::study::StudyView;
 
 /// One point on a slice plot.
@@ -59,26 +59,6 @@ pub(crate) fn slice_geometry(points: &[SlicePoint]) -> SliceGeometry {
         markers,
         x_range: (x_lo, x_hi),
         y_range: (y_lo, y_hi),
-    }
-}
-
-/// Encodes a typed value to a scalar (categoricals/booleans by index).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "parameter magnitudes shown in a GUI are far within f64's exact-integer range"
-)]
-fn encode(value: &ParamValue) -> f64 {
-    match value {
-        ParamValue::F64(x) => *x,
-        ParamValue::I64(x) => *x as f64,
-        ParamValue::Cat(i) => f64::from(*i),
-        ParamValue::Bool(b) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
     }
 }
 

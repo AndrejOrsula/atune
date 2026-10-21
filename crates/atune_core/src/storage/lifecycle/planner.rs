@@ -737,6 +737,12 @@ pub fn plan_lifecycle(
             );
             let scope = crate::storage::replacement_scope(facts.trial.study, trial);
             validate_scope_state(facts, &scope, &metadata)?;
+            // `record.phase` is deliberately not checked. Fail-over
+            // writes a callback-free outbox and creates its replacement from
+            // `Initial` (`storage/failover.rs`), while the live driver executes
+            // effects only from its `Effects` arm (`study/handle/terminal.rs`).
+            // Requiring `Effects` here would make fail-over depend on
+            // `advance_outbox`, a capability a backend may leave unsupported.
             Ok(LifecyclePlan::CreateReplacement {
                 trial,
                 number,

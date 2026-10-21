@@ -92,23 +92,31 @@ impl Study {
         let number = ctx.meta().number.get();
         let expected = self.config.directions().len();
         let k = self.protocol.effective_tune_seeds();
+        let base = match self.fork_base(trial) {
+            Ok(base) => base,
+            Err(error) => {
+                let message = format!("could not read the fan's fidelity charge base: {error}");
+                return self.fail(ctx, &message, trial, attempt);
+            }
+        };
 
-        // Env-steps consumed across the replicates run so far. Every replicate
-        // adds its highest reported step the moment its capture is taken, so
-        // this is correct on *every* exit path — success, and the fail/prune
-        // early-returns that a fan can take mid-way (a diverged RL replicate is
-        // normal).
-        let mut consumed: u64 = 0;
+        // Where each replicate run so far started and the highest step it
+        // reported, taken the moment its capture is, so the charge is correct
+        // on *every* exit path — success, and the fail/prune early-returns
+        // that a fan can take mid-way (a diverged RL replicate is normal).
+        let mut runs = Vec::with_capacity(k);
+        let consumed = |runs: &[(u64, u64)]| fan_fidelity(base, runs.iter().copied());
         let mut replicates = Vec::with_capacity(k);
         for replicate in 0..k {
             let index = u32::try_from(replicate).unwrap_or(u32::MAX);
             let seed = self.protocol.tune_seed(self.config.seed(), number, index);
             ctx.begin_replicate(index, seed, None, None);
+            let start = ctx.parent_step().unwrap_or(0);
             let result = evaluate(objective, &mut ctx);
             let captured = ctx.take_replicate_capture();
             let recorded = ctx.take_replicate_constraints();
-            consumed =
-                consumed.saturating_add(captured.iter().map(|(step, _)| *step).max().unwrap_or(0));
+            let highest = captured.iter().map(|(step, _)| *step).max().unwrap_or(0);
+            runs.push((start, highest));
             match result {
                 Ok(outcome) if outcome.len() == expected => {
                     replicates.push(ReplicateResult {
@@ -125,7 +133,7 @@ impl Study {
                          (replicate {index})",
                         outcome.len()
                     );
-                    Self::charge_fan_fidelity(&ctx, consumed, expected);
+                    Self::charge_fan_fidelity(&ctx, consumed(&runs), expected);
                     return self.fail(ctx, &message, trial, attempt);
                 }
                 // A replicate that signals a prune cuts the whole fan short.
@@ -133,7 +141,7 @@ impl Study {
                 // accounting reads the step, while `FrozenTrial` deliberately
                 // does not treat an empty report as an objective value.
                 Err(err) if err.is_pruned() => {
-                    if let Err(error) = Self::charge_pruned_fan_fidelity(&ctx, consumed) {
+                    if let Err(error) = Self::charge_pruned_fan_fidelity(&ctx, consumed(&runs)) {
                         let message = format!("could not persist pruned fan fidelity: {error}");
                         return self.fail(ctx, &message, trial, attempt);
                     }
@@ -141,13 +149,13 @@ impl Study {
                 }
                 Err(err) => {
                     let message = format!("replicate {index}: {err}");
-                    Self::charge_fan_fidelity(&ctx, consumed, expected);
+                    Self::charge_fan_fidelity(&ctx, consumed(&runs), expected);
                     return self.fail(ctx, &message, trial, attempt);
                 }
             }
         }
 
-        self.conclude_fan(ctx, &replicates, consumed, None, None)
+        self.conclude_fan(ctx, &replicates, consumed(&runs), None, None)
     }
 
     /// Runs a multi-seed fan in segments that end at each
@@ -171,6 +179,13 @@ impl Study {
         let number = ctx.meta().number.get();
         let expected = self.config.directions().len();
         let k = self.protocol.effective_tune_seeds();
+        let base = match self.fork_base(trial) {
+            Ok(base) => base,
+            Err(error) => {
+                let message = format!("could not read the fan's fidelity charge base: {error}");
+                return self.fail(ctx, &message, trial, attempt);
+            }
+        };
 
         let mut lanes: Vec<SyncLane> = (0..k)
             .map(|replicate| {
@@ -182,9 +197,12 @@ impl Study {
             })
             .collect();
         let consumed = |lanes: &[SyncLane]| {
-            lanes
-                .iter()
-                .fold(0_u64, |total, lane| total.saturating_add(lane.consumed))
+            fan_fidelity(
+                base,
+                lanes
+                    .iter()
+                    .filter_map(|lane| lane.start.map(|start| (start, lane.consumed))),
+            )
         };
         let mut reported_through = None;
         let mut last_aligned = None;
@@ -521,6 +539,28 @@ impl Study {
     }
 }
 
+/// The step a fan's fidelity marker is written at, `0` when its replicates
+/// trained nothing.
+///
+/// The ledger charges a trial its highest reported step less its charge base
+/// `base`, the lineage fork step ([`charge_base`](crate::study::ledger::charge_base)),
+/// so the marker is `base` plus every replicate's work: each `(start, highest)`
+/// run counts from where it started, or from `base` when it resumed past it,
+/// so a resumed fan is charged for its runs before the pause too. A forked
+/// replicate that started below `base`, because its parent's replicates
+/// checkpointed at different steps, is charged exactly on its first run and
+/// that gap too little after a resume, which no longer knows where it began.
+fn fan_fidelity(base: u64, runs: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let work = runs.into_iter().fold(0_u64, |work, (start, highest)| {
+        work.saturating_add(highest.max(start).saturating_sub(start.min(base)))
+    });
+    if work == 0 {
+        0
+    } else {
+        base.saturating_add(work)
+    }
+}
+
 /// One replicate's state across the segments of a rung-synchronous fan.
 struct SyncLane {
     /// The replicate's index in the fan.
@@ -539,6 +579,8 @@ struct SyncLane {
     values: Option<Vec<f64>>,
     /// The highest step the replicate reported.
     consumed: u64,
+    /// Where the replicate's first segment started, once it has run.
+    start: Option<u64>,
 }
 
 /// A replicate segment that ends the whole fan.
@@ -560,6 +602,7 @@ impl SyncLane {
             resume: None,
             values: None,
             consumed: 0,
+            start: None,
         }
     }
 
@@ -575,6 +618,9 @@ impl SyncLane {
         expected: usize,
     ) -> Option<LaneExit> {
         ctx.begin_replicate(self.index, self.seed, self.resume.clone(), boundary);
+        if self.start.is_none() {
+            self.start = Some(ctx.parent_step().unwrap_or(0));
+        }
         let result = evaluate(objective, ctx);
         let captured = ctx.take_replicate_capture();
         let recorded = ctx.take_replicate_constraints();

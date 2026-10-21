@@ -31,14 +31,11 @@ say the best value at any given instant is the same — only that the same
 configurations get evaluated, so for a deterministic objective the best value
 at the *end* is.
 
-This is a test, not an aspiration. The library's determinism test builds the
-same 64-trial study at one, four and eight workers, collects the whole
-trial-number-to-parameters map from each, and asserts three things: that the
-numbers are contiguous and zero-based, that the parallel map equals the
-sequential one, and that repeating the four- and eight-worker runs reproduces it
-again — the worker count is not an input. A neighbouring test changes the seed
-by one and requires the result to differ, so the assertion cannot pass
-vacuously.
+This is a test, not an aspiration. The library compares assignment maps indexed
+by trial number for 32-trial studies at one and four workers and confirms the
+study explored more than one point. A separate eight-trial test compares two
+runs with the same seed. A define-by-run widening test compares 16-trial runs
+at one, four, four again, and eight workers.
 
 ## How a seed becomes a draw
 

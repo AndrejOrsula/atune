@@ -20,10 +20,11 @@ use super::{
 use crate::error::{Error, Result};
 use crate::seed::{Stream, rng_from_seed, seed_for};
 use crate::space::{Assignment, Distribution, ParamValue};
-use crate::study::StudyView;
+use crate::study::{Direction, StudyView};
 use crate::trial::{FrozenTrial, TrialMeta};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// The default **exploit** quantile: the bottom 20% of the population exploit
@@ -645,6 +646,20 @@ impl Pbt {
         self.top_fraction
     }
 
+    /// The value a report is ranked by, after validating the configuration and
+    /// the selected objective; `None` when the report carries no value for it.
+    fn ranked_value(&self, study: &StudyView, values: &[f64]) -> Result<Option<f64>> {
+        self.validate()?;
+        if self.obj >= study.directions().len() {
+            return Err(Error::InvalidSpace(format!(
+                "PBT objective index {} is outside the study's {} objective(s)",
+                self.obj,
+                study.directions().len()
+            )));
+        }
+        Ok(values.get(self.obj).copied())
+    }
+
     /// The exploit-and-explore decision for `value` reported at `step` by
     /// `reporter`.
     ///
@@ -654,12 +669,17 @@ impl Pbt {
     /// case it returns a [`Fork`](Decision::Fork) of that top performer with the
     /// explore mutation applied (a [`Restart`](Decision::Restart) when one is
     /// configured).
-    fn decide(
+    ///
+    /// `cache` holds the population at `step`. A single report passes an empty
+    /// cell; a batch shares one cell across its reports, which all use one step
+    /// and one view, so the population is gathered once per batch.
+    fn decide<'v>(
         &self,
-        view: &StudyView,
+        view: &'v StudyView,
         reporter: &TrialMeta,
         step: u64,
         value: f64,
+        cache: &OnceCell<Population<'v>>,
     ) -> Result<Decision> {
         let [direction] = view.directions() else {
             // Successive-halving-style single-objective ranking; a multi-objective
@@ -686,10 +706,16 @@ impl Pbt {
         // (created after the ask-time sync); it is excluded explicitly anyway —
         // so it can never rank against or exploit *itself* — and ranked in
         // separately below.
-        let members: Vec<(&FrozenTrial, f64)> = view
-            .all()
-            .filter(|trial| trial.id != reporter.id && occupies_population(trial.state))
-            .filter_map(|trial| value_at_step(trial, step, self.obj).map(|v| (trial, v)))
+        let population = cache.get_or_init(|| Population::gather(view, step, self.obj));
+        let reporter_at = population
+            .occupants
+            .iter()
+            .position(|(trial, _)| trial.id == reporter.id);
+        let members: Vec<(&FrozenTrial, f64)> = population
+            .occupants
+            .iter()
+            .filter(|(trial, _)| trial.id != reporter.id)
+            .copied()
             .collect();
 
         let n = members.len() + 1; // + the reporter
@@ -739,18 +765,24 @@ impl Pbt {
 
         // The top set: the best `n_top` members (fewer than `n_top` peers are
         // strictly better), excluding diverged ones — a NaN top performer has no
-        // meaningful checkpoint to copy.
-        let top: Vec<&FrozenTrial> = members
+        // meaningful checkpoint to copy. A member's peers are the occupants
+        // without the reporter, so its count is the population's count less
+        // one when the excluded reporter is among those better than it.
+        let better = population.better(direction);
+        let reporter_value = reporter_at.map(|at| population.occupants[at].1);
+        let top: Vec<&FrozenTrial> = population
+            .occupants
             .iter()
-            .filter(|(_, v)| !v.is_nan())
-            .filter(|(_, v)| {
-                members
-                    .iter()
-                    .filter(|(_, other)| direction.is_better(*other, *v))
-                    .count()
-                    < n_top
+            .zip(better)
+            .enumerate()
+            .filter(|&(at, _)| Some(at) != reporter_at)
+            .filter(|(_, ((_, v), _))| !v.is_nan())
+            .filter(|(_, ((_, v), above))| {
+                let reporter_above =
+                    reporter_value.is_some_and(|reporter| direction.is_better(reporter, *v));
+                **above - usize::from(reporter_above) < n_top
             })
-            .map(|(trial, _)| *trial)
+            .map(|(_, ((trial, _), _))| *trial)
             .collect();
         if top.is_empty() {
             // No top performer to exploit (e.g. everyone else diverged) — clean,
@@ -794,14 +826,20 @@ impl Scheduler for Pbt {
         reports: &[PopulationReport],
     ) -> Result<Vec<PopulationDecision>> {
         let view = population_view(study, reports)?;
+        // `population_view` checked that every report uses one step, so one
+        // population serves the whole batch; each report only excludes itself.
+        let cache = OnceCell::new();
         reports
             .iter()
             .map(|report| {
-                self.on_report(&view, &report.trial, report.step, &report.values)
-                    .map(|decision| PopulationDecision {
-                        trial: report.trial.id,
-                        decision,
-                    })
+                let decision = match self.ranked_value(&view, &report.values)? {
+                    Some(value) => self.decide(&view, &report.trial, report.step, value, &cache)?,
+                    None => Decision::Continue,
+                };
+                Ok(PopulationDecision {
+                    trial: report.trial.id,
+                    decision,
+                })
             })
             .collect()
     }
@@ -820,18 +858,10 @@ impl Scheduler for Pbt {
         step: u64,
         values: &[f64],
     ) -> Result<Decision> {
-        self.validate()?;
-        if self.obj >= study.directions().len() {
-            return Err(Error::InvalidSpace(format!(
-                "PBT objective index {} is outside the study's {} objective(s)",
-                self.obj,
-                study.directions().len()
-            )));
-        }
-        let Some(&value) = values.get(self.obj) else {
+        let Some(value) = self.ranked_value(study, values)? else {
             return Ok(Decision::Continue);
         };
-        self.decide(study, trial, step, value)
+        self.decide(study, trial, step, value, &OnceCell::new())
     }
 
     /// `None`: PBT's genealogy lives in storage (parent links + checkpoints), so
@@ -839,6 +869,47 @@ impl Scheduler for Pbt {
     /// nothing — see [the type docs](Pbt#determinism).
     fn state(&self) -> Result<Option<SchedulerState>> {
         Ok(None)
+    }
+}
+
+/// The population at one decision step: every occupant with a value at that
+/// step, in view order, with each occupant's count of strictly better
+/// occupants computed on first use.
+#[derive(Debug)]
+struct Population<'v> {
+    /// The occupants and their values at the step.
+    occupants: Vec<(&'v FrozenTrial, f64)>,
+    /// Per occupant, how many occupants are strictly better.
+    better: OnceCell<Vec<usize>>,
+}
+
+impl<'v> Population<'v> {
+    /// The occupants of `view` with a value for objective `obj` at `step`.
+    fn gather(view: &'v StudyView, step: u64, obj: usize) -> Self {
+        Self {
+            occupants: view
+                .all()
+                .filter(|trial| occupies_population(trial.state))
+                .filter_map(|trial| value_at_step(trial, step, obj).map(|v| (trial, v)))
+                .collect(),
+            better: OnceCell::new(),
+        }
+    }
+
+    /// Per occupant, the number of occupants strictly better than it under
+    /// `direction`, which is fixed per study, so the first call settles it.
+    fn better(&self, direction: Direction) -> &[usize] {
+        self.better.get_or_init(|| {
+            self.occupants
+                .iter()
+                .map(|(_, v)| {
+                    self.occupants
+                        .iter()
+                        .filter(|(_, other)| direction.is_better(*other, *v))
+                        .count()
+                })
+                .collect()
+        })
     }
 }
 
@@ -1701,6 +1772,51 @@ mod tests {
             pbt.on_population_report(&min_study, &min_reports).unwrap(),
             pbt.on_population_report(&max_study, &max_reports).unwrap()
         );
+    }
+
+    /// A batch gathers its population once; every decision still equals the
+    /// one a lone report gets from the merged view, with ties, a diverged
+    /// member and completed occupants, under both tie breaks.
+    #[test]
+    fn batched_decisions_equal_the_per_report_path() {
+        for ties in [TieBreak::Strict, TieBreak::Seeded] {
+            let pbt = Pbt::new(10).unwrap().with_tie_break(ties);
+            let mut study = view(Direction::Minimize);
+            for (n, value) in [15.0, 30.0, 30.0, 60.0].into_iter().enumerate() {
+                study.upsert(member(20 + n as u64, 10, value, 0.5));
+            }
+            let reports: Vec<PopulationReport> = [10.0, 30.0, 30.0, 45.0, f64::NAN, 99.0, 99.0]
+                .into_iter()
+                .enumerate()
+                .map(|(n, value)| {
+                    let mut trial = member(n as u64, 10, value, 0.1 * (n as f64 + 1.0));
+                    trial.state = TrialState::Running;
+                    trial.intermediates.clear();
+                    let meta = trial.meta(42);
+                    study.upsert(trial);
+                    PopulationReport::new(meta, 10, vec![value])
+                })
+                .collect();
+            let merged = super::population_view(&study, &reports).unwrap();
+            let batched = pbt.on_population_report(&study, &reports).unwrap();
+            assert_eq!(batched.len(), reports.len());
+            for (report, decided) in reports.iter().zip(&batched) {
+                assert_eq!(decided.trial, report.trial.id);
+                assert_eq!(
+                    decided.decision,
+                    pbt.on_report(&merged, &report.trial, 10, &report.values)
+                        .unwrap(),
+                    "{ties:?}, trial {}",
+                    report.trial.number
+                );
+            }
+            assert!(
+                batched
+                    .iter()
+                    .any(|decided| matches!(decided.decision, Decision::Fork { .. })),
+                "{ties:?}: the batch forks its underperformers"
+            );
+        }
     }
 
     /// The checked-in population-report fixture is this scheduler's own output: the batch

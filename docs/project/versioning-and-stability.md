@@ -65,10 +65,13 @@ every pinned path, one per line with the feature it needs. It covers the study
 builder and handle, the objective and reporting context, the multi-seed
 protocol, search spaces and the DSL parsers, the TPE, Random, and DEHB samplers
 with the ASHA and PBT schedulers, storage (the journal under `system`, SQLite
-under `sqlite`), and the subprocess executor and its constants (`system`).
+under `sqlite`, and the opaque `StateBlob`), the subprocess executor and its
+constants (`system`), the ask entry and trial attributes, and the PB2 scheduler
+with the in-run population (`pb2`).
 
-Within version 1 the contract only grows: a new pinned item, or a signature
-that accepts more than it did, is an ordinary change. Removing, renaming or
+Within version 1 the contract only grows: a new pinned item, other than a
+variant of one of the exhaustive enums below, or a signature that accepts more
+than it did, is an ordinary change. Removing, renaming or
 moving a pinned item, or changing it so that a call that compiled before no
 longer does, is a breaking change to the contract. It ships as version 2 *next
 to* version 1, with the old path kept, deprecated, until Oniro has migrated.
@@ -81,8 +84,11 @@ The contract is narrower than it may look:
 - Only the listed module paths are pinned. The crate-root and prelude aliases
   (`atune::Study`, `atune::Tpe`, `use atune::prelude::*`) are conveniences and
   may move.
-- Pinned enums can grow variants within version 1; match on them with a
-  wildcard arm.
+- The pinned enums without `#[non_exhaustive]` (`Direction`, `TrialState`,
+  `Distribution`, `ParamValue`, `Aggregate`, `Pairing`, `RestartMode`,
+  `StudyLoadOutcome` and `pb2::Explore`) gain no variant and no
+  `#[non_exhaustive]` within version 1 of the Oniro facade contract, since Oniro may match them exhaustively.
+  A variant arrives only with version 2 of the Oniro facade contract.
 - The numbers a study produces are not pinned across versions: determinism stays
   a within-version promise, and the journal keeps its own format version.
 - The environment-variable names the executor sets (`ATUNE_PARAM_<name>`,

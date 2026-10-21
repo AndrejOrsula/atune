@@ -81,8 +81,15 @@ report:
 
 ```console
 $ atune doctor --study clean.atj --sampler tpe
-20 completed trial(s) checked: nothing looks like it is costing you budget
+20 completed trial(s) checked: nothing the checks that ran found is costing you budget
+Not checked:
+  - Inert: needs at least 32 completed trials (20 so far)
 ```
+
+A quiet report is an all-clear only when every check ran. A check that could
+not run is listed under *Not checked* with its reason, here the inert-parameter
+check, which waits for 32 completed trials. Once every check has run, the
+report reads `nothing looks like it is costing you budget` and stops there.
 
 ## Reading it by script
 
@@ -110,7 +117,9 @@ Each finding is `{parameter, message, fix, rule}`, and every measurement a
 rule based its finding on lives inside `rule`, tagged by `kind` — for a
 boundary finding that is `.rule.side` (`"Low"`/`"High"`) and `.rule.pressure`
 (`0.0`–`1.0`), exactly as the `jq` above reads `kind` — so a script can act on
-the number rather than parsing the sentence. The Rust types
+the number rather than parsing the sentence. A check that did not run appears
+in an `unchecked` array as `{kind, reason}`, with `kind` spelled like
+`.rule.kind`. The array is omitted when every check ran. The Rust types
 [`Finding`, `Fix` and `Rule`](../api/rust.md) are the shape's definition.
 
 ## Naming the sampler
@@ -119,8 +128,9 @@ Sampler mismatch and budget starved only mean anything relative to the sampler
 the study is actually using, and a journal file never records that: a sampler
 is something your process chooses at runtime, not data the study carries. Pass
 `--sampler` when you know it (`--sampler tpe`, `--sampler grid`, and so on);
-leave it unset and those sampler-dependent findings are silently skipped rather
-than guessed, while the other applicable findings are unaffected.
+leave it unset and those two checks are skipped rather than guessed, and the
+report lists them under *Not checked* (`unchecked` in JSON), while the other
+applicable findings are unaffected.
 
 ## No declared space required
 
@@ -140,10 +150,16 @@ $ atune doctor --study imported.atj
   x's upper bound (uniform(0, 100)) is crowded: 100% of the top 6 trial(s) sit in the outer band, including the best trial
   Fix:  widen x's upper bound and re-run — the suggested range roughly doubles the span on that side
   Try:  x=uniform(0, 200)
+
+Not checked:
+  - Inert: needs at least 32 completed trials (24 so far)
+  - SamplerMismatch: needs the study's configured sampler, which was not given
+  - BudgetStarved: needs the study's configured sampler, which was not given
 ```
 
-An imported study records no sampler, so sampler-mismatch and budget-starved
-findings do not appear; the boundary finding is unaffected.
+An imported study records no sampler, so the sampler-mismatch and
+budget-starved checks cannot run: they are listed under *Not checked* rather
+than reported as findings, and the boundary finding is unaffected.
 
 ## What doctor does not do
 

@@ -40,7 +40,7 @@ The same study as a runnable file, with its output printed, is
 
 - **Studies** — ask/tell, a thread-parallel `optimize` loop, budgets, bounded
   retries, and resume from durable storage.
-- **Nine samplers** (TPE, CMA-ES, GP-EI, DEHB, NSGA-II, CARBS, and more, with
+- **Ten samplers** (TPE, CMA-ES, GP-EI, DEHB, NSGA-II, CARBS, and more, with
   `auto_sampler` to pick one), **nine schedulers** that prune, pause, resume,
   and fork, and **four storage backends** passing one conformance suite; the
   catalog below lists each with its feature.

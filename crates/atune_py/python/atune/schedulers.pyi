@@ -131,7 +131,9 @@ def Wilcoxon(*, alpha: float = 0.05, min_pairs: int = 5) -> Scheduler:
 
     Prunes a trial significantly worse than the incumbent under a paired
     signed-rank test at level `alpha`, once at least `min_pairs` reports have
-    been paired.
+    been paired. `alpha` must lie strictly between `0` and `1`; anything else
+    (the endpoints, out-of-range values and `NaN`) surfaces the core error when
+    the scheduler is built.
 
     **Neither keyword is Optuna's, and deliberately so.** Optuna's
     `WilcoxonPruner(p_threshold=, n_startup_steps=)` names a *significance

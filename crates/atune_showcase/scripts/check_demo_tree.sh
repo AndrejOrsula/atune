@@ -21,4 +21,8 @@ check_bundle() {
 }
 
 check_bundle "$root" atune_showcase
+for payload in atune_showcase_model.js atune_showcase_model_bg.wasm atune_showcase_model_loader.js; do
+    test -s "$root/$payload" || { echo "missing nonempty worker payload $root/$payload" >&2; exit 1; }
+done
+printf '%s: model worker JS, WASM and loader present\n' "$root"
 check_bundle "$root/gallery" atune_gui_gallery

@@ -10,7 +10,7 @@
 
 """Sampler factories.
 
-Each returns an opaque `Sampler` handle for `atune.create_study(sampler=...)`. Every core sampler is seedless: determinism comes from `create_study(seed=...)`, from which each per-trial sampler seed is derived.
+Each returns an opaque `Sampler` handle for `atune.create_study(sampler=...)`. Every sampler except a scrambled `Qmc` is seedless: determinism comes from `create_study(seed=...)`, from which each per-trial sampler seed is derived. `Qmc(scramble=True)` needs its own `seed`, because a sampler does not see the study seed.
 """
 
 from collections.abc import Sequence

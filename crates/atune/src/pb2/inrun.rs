@@ -538,7 +538,18 @@ impl InRunPopulation {
             let anchor_ok = member
                 .anchor
                 .is_none_or(|(progress, fitness)| finite(progress) && finite(fitness));
+            let anchor_consistent = member.anchor.is_none_or(|(progress, fitness)| {
+                member.progress == Some(progress)
+                    && member
+                        .fitness
+                        .is_none_or(|current| current.to_bits() == fitness.to_bits())
+            }) && member.fitness.is_none_or(|fitness| {
+                member
+                    .anchor
+                    .is_some_and(|(_, anchored)| anchored.to_bits() == fitness.to_bits())
+            });
             if !anchor_ok
+                || !anchor_consistent
                 || !member.progress.is_none_or(finite)
                 || !member.fitness.is_none_or(finite)
             {
@@ -1603,6 +1614,38 @@ mod tests {
             .unwrap();
         perturb.restore(&blob).unwrap_err();
         q.restore(&blob).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_anchor_inconsistent_with_member_state() {
+        let mut source = InRunPopulation::builder(space(), 4)
+            .seed(9)
+            .build()
+            .unwrap();
+        drive(&mut source, 2);
+        let blob = source.snapshot().unwrap();
+        let mut state: super::Snapshot = blob.decode().unwrap();
+        let member = state
+            .members
+            .iter_mut()
+            .find(|member| member.anchor.is_some())
+            .expect("a driven member has an anchor");
+        let (progress, fitness) = member.anchor.unwrap();
+        member.anchor = Some((progress + 1.0, fitness));
+        let corrupt = atune_core::storage::StateBlob::encode(
+            super::INRUN_BLOB_KIND,
+            super::INRUN_BLOB_VERSION,
+            &state,
+        )
+        .unwrap();
+        let mut restored = InRunPopulation::builder(space(), 4)
+            .seed(9)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            restored.restore(&corrupt),
+            Err(atune_core::error::Error::Storage(_))
+        ));
     }
 
     /// Every PB2 proposal stays inside the trust region around its donor,

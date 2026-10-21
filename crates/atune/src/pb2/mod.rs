@@ -38,7 +38,9 @@
 //! - `θ` = `c`'s scalar hyperparameters in the `[0, 1]^d` unit hypercube;
 //! - `t` = `c`'s report step (the training time), normalized to the observed span;
 //! - `y` = `(oriented(v_c) − oriented(v_p)) / (t_c − t_p)` — the improvement rate,
-//!   oriented so *higher is better* for either [`Direction`].
+//!   oriented so *higher is better* for either [`Direction`], from `c`'s latest
+//!   report `(t_c, v_c)` and `p`'s report at the fork `(t_p, v_p)` (its latest
+//!   report before `c`'s first: `p` may keep training after the fork).
 //!
 //! Roots (no parent) contribute no observation, exactly as PB2 drops the first,
 //! `NaN`, `diff` of each trial. At an exploit, PB2 fits the [`TvGp`] to
@@ -561,7 +563,7 @@ impl Pb2 {
 
     /// Reads one improvement observation per interval of every population
     /// trial — consecutive reports at interval multiples, roots included —
-    /// instead of one per forked child against its parent's latest report
+    /// instead of one per forked child against its parent's report at the fork
     /// (default: off). A child's first segment starts at its parent's report
     /// one interval before the child's first boundary report: schedulers do
     /// not see the fork step, so this is approximate when the copied
@@ -1415,8 +1417,9 @@ fn theta_of(trial: &FrozenTrial, axes: &[(String, Distribution)]) -> Option<Vec<
 
 /// Reads the population's `(t, θ) → y` improvement observations along every
 /// lineage: for a trial `c` with parent `p` (both occupants with a value), the
-/// oriented per-unit-time improvement over its parent, at `c`'s report time, with
-/// `c`'s `θ`. Roots contribute nothing (PB2 drops the first `NaN` diff).
+/// oriented per-unit-time improvement over `p`'s value at the fork
+/// ([`fork_anchor`]), at `c`'s report time, with `c`'s `θ`. Roots contribute
+/// nothing (PB2 drops the first `NaN` diff).
 fn collect_observations(
     view: &StudyView,
     axes: &[(String, Distribution)],
@@ -1436,12 +1439,13 @@ fn collect_observations(
             continue;
         };
         let (Some((t_c, v_c)), Some((t_p, v_p))) =
-            (last_report(child, obj), last_report(parent, obj))
+            (last_report(child, obj), fork_anchor(parent, child, obj))
         else {
             continue;
         };
         // Steps are finite integers, so `dt` is never NaN; a non-positive `dt`
-        // (a root or an out-of-order pair) contributes no improvement row.
+        // (a child reporting off its parent's step axis) contributes no
+        // improvement row.
         let dt = step_as_f64(t_c) - step_as_f64(t_p);
         if dt <= 0.0 || !v_c.is_finite() || !v_p.is_finite() {
             continue;
@@ -1461,6 +1465,34 @@ fn collect_observations(
         });
     }
     observations
+}
+
+/// The parent report a forked `child`'s improvement is measured from: the
+/// parent's `(step, value)` at the fork, for objective `obj`.
+///
+/// Schedulers do not see the fork step, but a child continues its parent's
+/// absolute step axis — it first reports at the fork step plus its own
+/// progress, past the fork
+/// ([`TrialCtx::parent_step`](atune_core::objective::TrialCtx::parent_step))
+/// — while the parent may keep training and reporting after the fork. So the
+/// anchor is the parent's latest report strictly before the child's first:
+/// the parent's last report when that comes first (a parent that stopped at
+/// the fork, read exactly as before), otherwise its latest earlier one. That
+/// is the fork-time report unless the parent also reported between the fork
+/// and the child's first report. A parent with no report before the child's
+/// first falls back to its last report; `None` if that has no `obj` value.
+fn fork_anchor(parent: &FrozenTrial, child: &FrozenTrial, obj: usize) -> Option<(u64, f64)> {
+    let last = last_report(parent, obj)?;
+    match child.intermediates.first() {
+        Some(&(first, _)) if last.0 >= first => parent
+            .intermediates
+            .iter()
+            .rev()
+            .filter(|(step, _)| *step < first)
+            .find_map(|(step, values)| values.get(obj).map(|v| (*step, *v)))
+            .or(Some(last)),
+        _ => Some(last),
+    }
 }
 
 /// [`Pb2::with_segments`]'s observations: for every population trial, one row

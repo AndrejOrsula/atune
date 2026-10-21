@@ -8,7 +8,7 @@
 //! (categoricals by choice index, booleans as `0/1`) and normalized over the
 //! observed range.
 
-use atune_core::space::ParamValue;
+use super::encode;
 use atune_core::study::StudyView;
 
 /// One vertical axis: a parameter (or the trailing objective), with the value
@@ -127,27 +127,6 @@ fn objective(trial: &atune_core::trial::FrozenTrial, obj: usize) -> Option<f64> 
         .and_then(|v| v.get(obj))
         .copied()
         .filter(|v| v.is_finite())
-}
-
-/// Encodes a typed value to the scalar its axis is normalized over
-/// (categoricals by choice index, booleans as `0/1`).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "parameter magnitudes shown in a GUI are far within f64's exact-integer range"
-)]
-fn encode(value: &ParamValue) -> f64 {
-    match value {
-        ParamValue::F64(x) => *x,
-        ParamValue::I64(x) => *x as f64,
-        ParamValue::Cat(i) => f64::from(*i),
-        ParamValue::Bool(b) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
-    }
 }
 
 #[cfg(test)]

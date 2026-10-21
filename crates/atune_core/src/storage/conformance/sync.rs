@@ -425,6 +425,46 @@ fn fold_paged_sync(
     }
 }
 
+/// The `more` boundary: a page exactly as large as what is left was not cut
+/// short, so it must not send the caller after a page that does not exist —
+/// neither from the start nor for the last page after a nonzero cursor.
+fn check_exactly_full_pages_are_complete(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    full: &[crate::trial::TrialDelta],
+    head: Cursor,
+) {
+    let exact = expect_ok(
+        check,
+        "sync_limited(exact) must succeed",
+        storage.sync_limited(study, Cursor::BEGIN, full.len()),
+    );
+    expect_true(
+        check,
+        "an exactly full page is not marked as truncated",
+        !exact.more && exact.cursor == head && exact.deltas.len() == full.len(),
+        &format!("more={}, {} -> {:?}", exact.more, head, exact.cursor),
+    );
+    let [.., before_last, last_delta] = full else {
+        return;
+    };
+    let last = expect_ok(
+        check,
+        "sync_limited(last) must succeed",
+        storage.sync_limited(study, Cursor::new(before_last.seq), 1),
+    );
+    expect_true(
+        check,
+        "an exactly full last page is not marked as truncated",
+        !last.more
+            && last.cursor == head
+            && last.deltas.len() == 1
+            && last.deltas[0].seq == last_delta.seq,
+        &format!("{last:?}"),
+    );
+}
+
 /// A bounded sync pages the same feed: fold the pages and you get exactly what
 /// one unbounded [`Storage::sync`] returns, with an honest `more` flag.
 ///
@@ -488,6 +528,7 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
         !roomy.more && roomy.cursor == head && roomy.deltas.len() == TRIALS,
         &format!("more={}, {} -> {:?}", roomy.more, head, roomy.cursor),
     );
+    check_exactly_full_pages_are_complete(CHECK, storage.as_ref(), study, &full, head);
 
     // Page it a few sizes at a time and fold.
     for page_size in [1_usize, 2, TRIALS] {

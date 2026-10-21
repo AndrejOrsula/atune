@@ -4,7 +4,7 @@ use crate::remote::wire::{AtomicImportToken, encoded_len};
 use atune_core::error::{Error, Result};
 use atune_core::storage::{ImportBatch, ImportStudy, ImportTrial};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ struct ImportSessionRecord {
 #[derive(Debug)]
 struct ImportSessionState {
     sessions: HashMap<AtomicImportToken, ImportSessionRecord>,
-    order: VecDeque<AtomicImportToken>,
+    /// The sum of every live record's `bytes`, kept exact by each removal.
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -61,7 +61,6 @@ impl ImportSessionCache {
         Arc::new(Self {
             state: Mutex::new(ImportSessionState {
                 sessions: HashMap::new(),
-                order: VecDeque::new(),
                 bytes: 0,
                 max_entries: max_entries.max(1),
                 max_bytes: max_bytes.max(1),
@@ -114,7 +113,6 @@ impl ImportSessionCache {
                 touched: Instant::now(),
             },
         );
-        state.order.push_back(token);
         Ok(token)
     }
 
@@ -235,7 +233,6 @@ impl ImportSessionCache {
                 "remote atomic-import staging session expired or was abandoned".to_owned(),
             )
         })?;
-        state.order.retain(|candidate| candidate != &token);
         state.bytes = state.bytes.saturating_sub(record.bytes);
         Ok(record.batch)
     }
@@ -254,7 +251,6 @@ impl ImportSessionCache {
             ));
         }
         if let Some(record) = state.sessions.remove(&token) {
-            state.order.retain(|candidate| candidate != &token);
             state.bytes = state.bytes.saturating_sub(record.bytes);
         }
         Ok(())
@@ -263,17 +259,7 @@ impl ImportSessionCache {
     pub(super) fn abort_owner(&self, owner: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         Self::expire_locked(&mut state);
-        let owned_tokens: Vec<AtomicImportToken> = state
-            .sessions
-            .iter()
-            .filter_map(|(token, record)| (record.owner == owner).then_some(*token))
-            .collect();
-        for token in owned_tokens {
-            if let Some(record) = state.sessions.remove(&token) {
-                state.bytes = state.bytes.saturating_sub(record.bytes);
-            }
-            state.order.retain(|candidate| candidate != &token);
-        }
+        Self::remove_where(&mut state, |record| record.owner == owner);
     }
 
     fn check_token(state: &ImportSessionState, token: AtomicImportToken) -> Result<()> {
@@ -286,21 +272,33 @@ impl ImportSessionCache {
     }
 
     fn expire_locked(state: &mut ImportSessionState) {
-        let now = Instant::now();
+        Self::expire_at(state, Instant::now());
+    }
+
+    /// Removes every session idle for at least the TTL as of `now`.
+    fn expire_at(state: &mut ImportSessionState, now: Instant) {
         let ttl = state.ttl;
-        let expired: Vec<AtomicImportToken> = state
-            .sessions
-            .iter()
-            .filter_map(|(token, record)| {
-                (now.saturating_duration_since(record.touched) >= ttl).then_some(*token)
-            })
-            .collect();
-        for token in expired {
-            if let Some(record) = state.sessions.remove(&token) {
-                state.bytes = state.bytes.saturating_sub(record.bytes);
+        Self::remove_where(state, |record| {
+            now.saturating_duration_since(record.touched) >= ttl
+        });
+    }
+
+    /// Removes every matching session in one pass over the map and releases
+    /// exactly their retained bytes. A burst of expiries or one owner's many
+    /// sessions therefore costs one scan, not one scan per removed token.
+    fn remove_where(
+        state: &mut ImportSessionState,
+        mut remove: impl FnMut(&ImportSessionRecord) -> bool,
+    ) {
+        let mut released = 0_usize;
+        state.sessions.retain(|_, record| {
+            let removed = remove(record);
+            if removed {
+                released = released.saturating_add(record.bytes);
             }
-            state.order.retain(|candidate| candidate != &token);
-        }
+            !removed
+        });
+        state.bytes = state.bytes.saturating_sub(released);
     }
 }
 
@@ -313,5 +311,110 @@ pub(super) struct ImportOwnerGuard<'a> {
 impl Drop for ImportOwnerGuard<'_> {
     fn drop(&mut self) {
         self.cache.abort_owner(self.owner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImportSessionCache;
+    use atune_core::error::Error;
+    use atune_core::storage::ImportStudy;
+    use atune_core::study::StudyConfig;
+    use std::collections::BTreeMap;
+    use std::sync::PoisonError;
+    use std::time::{Duration, Instant};
+
+    fn study(name: &str) -> ImportStudy {
+        ImportStudy {
+            config: StudyConfig::new(name),
+            user_attrs: BTreeMap::new(),
+        }
+    }
+
+    fn staged(cache: &ImportSessionCache, owner: u64, name: &str) -> super::AtomicImportToken {
+        let token = cache
+            .begin_for_owner(owner, 1, 0)
+            .expect("the session fits");
+        cache
+            .append_for_owner(owner, token, vec![study(name)], Vec::new())
+            .expect("the chunk fits");
+        token
+    }
+
+    #[test]
+    fn mass_expiry_removes_every_expired_session_and_keeps_exact_bytes() {
+        const SESSIONS: usize = 64;
+        let ttl = Duration::from_mins(1);
+        let cache = ImportSessionCache::with_limits(7, SESSIONS, usize::MAX, ttl);
+        let tokens: Vec<_> = (0..SESSIONS)
+            .map(|index| staged(&cache, 1, &format!("study-{index}")))
+            .collect();
+
+        let later = Instant::now()
+            .checked_add(ttl * 2)
+            .expect("two TTLs from now is a representable instant");
+        let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Odd sessions were touched at `later`; at `later` the even half has
+        // been idle for two TTLs and expires in the same pass.
+        let mut live_bytes = 0_usize;
+        for token in tokens.iter().skip(1).step_by(2) {
+            let record = state.sessions.get_mut(token).expect("staged session");
+            record.touched = later;
+            live_bytes += record.bytes;
+        }
+        assert!(live_bytes > 0 && state.bytes > live_bytes);
+        ImportSessionCache::expire_at(&mut state, later);
+
+        assert_eq!(state.sessions.len(), SESSIONS / 2);
+        assert_eq!(state.bytes, live_bytes, "only live bytes stay accounted");
+        assert_eq!(
+            state.bytes,
+            state
+                .sessions
+                .values()
+                .map(|record| record.bytes)
+                .sum::<usize>()
+        );
+        for (index, token) in tokens.iter().enumerate() {
+            assert_eq!(
+                state.sessions.contains_key(token),
+                index % 2 == 1,
+                "session {index}"
+            );
+        }
+        drop(state);
+
+        let batch = cache
+            .take_for_owner(1, tokens[1])
+            .expect("a live session still commits");
+        assert_eq!(batch.studies, vec![study("study-1")]);
+        assert!(matches!(
+            cache.take_for_owner(1, tokens[0]),
+            Err(Error::Storage(message)) if message.contains("expired")
+        ));
+    }
+
+    #[test]
+    fn owner_abort_removes_all_its_sessions_and_keeps_exact_bytes() {
+        let cache = ImportSessionCache::with_limits(7, 16, usize::MAX, Duration::from_mins(1));
+        for index in 0..6 {
+            staged(&cache, 1 + index % 2, &format!("owned-{index}"));
+        }
+        let kept = {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .sessions
+                .values()
+                .filter(|record| record.owner == 2)
+                .map(|record| record.bytes)
+                .sum::<usize>()
+        };
+
+        cache.abort_owner(1);
+
+        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.sessions.len(), 3);
+        assert!(state.sessions.values().all(|record| record.owner == 2));
+        assert_eq!(state.bytes, kept);
     }
 }

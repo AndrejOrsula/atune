@@ -33,7 +33,9 @@
 //! | [`id`] | identifiers, including the determinism-critical [`TrialNumber`](id::TrialNumber) |
 //! | [`seed`] | the stable seed-derivation function and the pinned RNG |
 //! | [`seed_protocol`] | the RL multi-seed protocol: fans, paired CRN seeds, aggregation |
-//! | [`clock`] | injected time; no `std::time` anywhere else |
+//! | [`clock`] | injected time for timestamps and deadlines; elsewhere `std::time` only times waits and durations |
+//! | [`checkpoint`] | checkpoint references and their trial state |
+//! | [`attrs`] | user-owned JSON metadata attached to studies and trials |
 //! | [`space`] | values, distributions, the single transform layer, schemas |
 //! | [`pareto`] | multi-objective comparison: dominance, fronts, crowding, constraints, hypervolume |
 //! | [`trial`] | trial state machine, snapshots, deltas |

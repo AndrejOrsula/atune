@@ -2,13 +2,13 @@
 
 use atune_facade::pb2::{self, Action, Best, Explore};
 use atune_facade::space::Assignment;
-use atune_facade::storage::StateBlob;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::convert::{assignment_dict, direction_from_str};
 use crate::errors::{AtuneError, err_to_py};
 use crate::history::{parameter_from_py, space_from_py};
+use crate::state_blob;
 
 /// Schedules members sharing one training run, without storage or callbacks.
 ///
@@ -161,14 +161,14 @@ impl InRunPopulation {
     /// Compact UTF-8 JSON bytes of the Rust `StateBlob`, including kind/version.
     /// Save host learners alongside it, after applying returned exploits.
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        snapshot_bytes(py, &self.inner.snapshot().map_err(err_to_py)?)
+        state_blob::encode(py, &self.inner.snapshot().map_err(err_to_py)?, "population")
     }
 
     /// Restore into matching space, seed, member count and builder settings.
     /// Invalid or foreign bytes raise `AtuneError` and leave state unchanged.
     fn restore(&mut self, snapshot: &Bound<'_, PyBytes>) -> PyResult<()> {
         self.inner
-            .restore(&decode_snapshot(snapshot)?)
+            .restore(&state_blob::decode(snapshot, "population")?)
             .map_err(err_to_py)
     }
 }
@@ -360,30 +360,18 @@ impl Ipbt {
     /// Snapshot before `decide()` or after applying all actions. Save host
     /// learners and archives separately; pending actions are not retained.
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        snapshot_bytes(py, &self.inner.snapshot().map_err(err_to_py)?)
+        state_blob::encode(py, &self.inner.snapshot().map_err(err_to_py)?, "population")
     }
 
     /// Restore matching space, seed and settings; invalid/foreign bytes raise
     /// `AtuneError` and leave controller state unchanged.
     fn restore(&mut self, snapshot: &Bound<'_, PyBytes>) -> PyResult<()> {
         self.inner
-            .restore(&decode_snapshot(snapshot)?)
+            .restore(&state_blob::decode(snapshot, "population")?)
             .map_err(err_to_py)
     }
 }
 
 fn unknown(kind: &str, index: usize) -> PyErr {
     AtuneError::new_err(format!("unknown population {kind} {index}"))
-}
-
-fn snapshot_bytes<'py>(py: Python<'py>, blob: &StateBlob) -> PyResult<Bound<'py, PyBytes>> {
-    let bytes = serde_json::to_vec(blob)
-        .map_err(|error| AtuneError::new_err(format!("population snapshot: {error}")))?;
-    Ok(PyBytes::new(py, &bytes))
-}
-
-fn decode_snapshot(snapshot: &Bound<'_, PyBytes>) -> PyResult<StateBlob> {
-    serde_json::from_slice(snapshot.as_bytes()).map_err(|error| {
-        AtuneError::new_err(format!("population snapshot: invalid StateBlob: {error}"))
-    })
 }

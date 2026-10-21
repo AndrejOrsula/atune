@@ -59,6 +59,16 @@ rustix = { workspace = true, optional = true, features = ["event", "std"] }
 # dependency graph.
 proptest.workspace = true
 
+# Tests only: `tests/exec_signals.rs` installs a `SIGUSR1` handler through the
+# safe `signal_hook::flag::register` (no `unsafe` in the test, which the
+# workspace forbids) and signals its own threads while a subprocess trial runs,
+# proving the executor's `poll`/`waitid` waits survive `EINTR`. The default
+# `SIGUSR1` action terminates the process, so a handler is required. Unix-only,
+# like the signals; the locked version is the one `crossterm` already pulls, and
+# the default `iterator`/`channel` features are not needed.
+[target.'cfg(unix)'.dev-dependencies]
+signal-hook = { version = "0.3.18", default-features = false }
+
 [lints]
 workspace = true
 

@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialNumber};
-use crate::pareto::{Point, pareto_front_indices, quality_cmp};
+use crate::pareto::{Point, constrained_dominates, pareto_front_indices, quality_cmp};
 use crate::space::SpaceSchema;
 use crate::storage::Cursor;
 use crate::study::Direction;
@@ -10,6 +10,18 @@ use crate::trial::{FrozenTrial, TrialDelta, TrialState};
 use serde::{Deserialize, Serialize};
 mod trials;
 use trials::Trials;
+
+/// One trial on a single-objective study's best-so-far (incumbent) curve
+/// ([`StudyView::incumbent_curve`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IncumbentPoint {
+    /// The trial's number.
+    pub number: TrialNumber,
+    /// The trial's own objective value.
+    pub value: f64,
+    /// The incumbent's objective value once this trial is counted.
+    pub best: f64,
+}
 
 /// A consistent, incrementally maintained view of a study.
 ///
@@ -100,6 +112,18 @@ impl StudyView {
     #[must_use]
     pub fn get(&self, number: TrialNumber) -> Option<&FrozenTrial> {
         self.trials.get(number)
+    }
+
+    /// How many finished trials are numbered at or below `number`, in
+    /// `O(log n)`: what lets the growth replay notice a late finish below its
+    /// watermark without rescanning the view.
+    pub(crate) fn finished_through(&self, number: TrialNumber) -> usize {
+        self.trials.finished_through(number)
+    }
+
+    /// The trials numbered above `number`, ordered by trial number.
+    pub(crate) fn after(&self, number: TrialNumber) -> impl Iterator<Item = &FrozenTrial> {
+        self.trials.values_after(number)
     }
 
     /// The trials a **sampler** may learn from: `Complete` and `Pruned`.
@@ -199,6 +223,56 @@ impl StudyView {
             }
         }
         best.map(|(trial, _)| trial)
+    }
+
+    /// The best-so-far (incumbent) curve of a **single-objective** study: one
+    /// point per counted trial, in trial-number order, carrying the trial's
+    /// own value and the incumbent's value after it.
+    ///
+    /// The one semantics `atune report`, `atune top` and the GUI history view
+    /// draw. Like [`best`](StudyView::best), it is empty for a
+    /// multi-objective study: no total order means no single curve. It walks
+    /// [`visible`](StudyView::visible) trials, so a pruned trial competes on its
+    /// last intermediate value, and it counts a trial only when its objective
+    /// vector has the study's arity and its value is finite; a value count that
+    /// differs from the study's, or a non-finite value that a chart cannot
+    /// plot, adds no point. [`best`](StudyView::best) refuses only `NaN`, so an
+    /// infinite value can be the best trial and still be absent from the
+    /// curve. The incumbent is feasibility-first
+    /// ([`constrained_dominates`](crate::pareto::constrained_dominates), strict,
+    /// so a tie keeps the lower trial number). On a view synced from storage
+    /// the constraints are absent unless the caller attached them, as
+    /// [`best`](StudyView::best) documents.
+    #[must_use]
+    pub fn incumbent_curve(&self) -> Vec<IncumbentPoint> {
+        let [direction] = self.directions.as_slice() else {
+            return Vec::new();
+        };
+        let directions = core::slice::from_ref(direction);
+        let mut curve = Vec::new();
+        let mut best: Option<(Point<'_>, f64)> = None;
+        for trial in self.visible() {
+            let Some(values @ [value]) = trial.objective_value() else {
+                continue;
+            };
+            if !value.is_finite() {
+                continue;
+            }
+            let candidate = Point::new(values, trial.constraints.as_slice());
+            if best.is_none_or(|(incumbent, _)| {
+                constrained_dominates(candidate, incumbent, directions)
+            }) {
+                best = Some((candidate, *value));
+            }
+            if let Some((_, incumbent)) = best {
+                curve.push(IncumbentPoint {
+                    number: trial.number,
+                    value: *value,
+                    best: incumbent,
+                });
+            }
+        }
+        curve
     }
 
     /// The **Pareto front**: the non-dominated set of trials a sampler may learn
@@ -564,6 +638,92 @@ mod tests {
         trial.values = Some(vec![1.0, 2.0]);
         view.upsert(trial);
         assert_eq!(view.best(), None);
+    }
+
+    /// The best-so-far curve walks `visible` in trial-number order, so
+    /// it ends at the trial `best` names, a pruned one included.
+    #[test]
+    fn incumbent_curve_walks_visible_trials_and_ends_at_best() {
+        let view = populated();
+        let curve: Vec<(u64, f64, f64)> = view
+            .incumbent_curve()
+            .iter()
+            .map(|point| (point.number.get(), point.value, point.best))
+            .collect();
+        assert_eq!(curve, [(0, 1.5, 1.5), (1, 0.5, 0.5), (4, 0.25, 0.25)]);
+        assert_eq!(
+            view.best().and_then(FrozenTrial::single_objective_value),
+            curve.last().map(|&(_, _, best)| best)
+        );
+
+        let mut maximizing = empty_view(vec![Direction::Maximize]);
+        for (number, value) in [(0, 1.0), (1, 3.0), (2, 2.0)] {
+            maximizing.upsert(trial(number, TrialState::Complete, Some(value)));
+        }
+        let best: Vec<f64> = maximizing
+            .incumbent_curve()
+            .iter()
+            .map(|point| point.best)
+            .collect();
+        assert_eq!(best, [1.0, 3.0, 3.0]);
+    }
+
+    /// A value count that differs from the study's, or a value a chart cannot
+    /// plot, adds no point and cannot become the incumbent.
+    #[test]
+    fn incumbent_curve_skips_the_wrong_arity_and_non_finite_values() {
+        let mut view = empty_view(vec![Direction::Minimize]);
+        view.upsert(trial(0, TrialState::Complete, Some(3.0)));
+        let mut wide = trial(1, TrialState::Complete, None);
+        wide.values = Some(vec![-10.0, 0.0]);
+        view.upsert(wide);
+        let mut empty = trial(2, TrialState::Complete, None);
+        empty.values = Some(Vec::new());
+        view.upsert(empty);
+        view.upsert(trial(3, TrialState::Complete, Some(f64::NEG_INFINITY)));
+        view.upsert(trial(4, TrialState::Complete, Some(f64::NAN)));
+        view.upsert(trial(5, TrialState::Complete, Some(2.0)));
+        let curve: Vec<(u64, f64)> = view
+            .incumbent_curve()
+            .iter()
+            .map(|point| (point.number.get(), point.best))
+            .collect();
+        assert_eq!(curve, [(0, 3.0), (5, 2.0)]);
+    }
+
+    /// The incumbent is feasibility-first: an attractive infeasible or
+    /// undeclared value cannot displace a feasible one.
+    #[test]
+    fn incumbent_curve_ranks_feasibility_first() {
+        let mut view = empty_view(vec![Direction::Minimize]);
+        let mut infeasible = trial(0, TrialState::Complete, Some(0.0));
+        infeasible.constraints = vec![5.0];
+        view.upsert(infeasible);
+        let mut feasible = trial(1, TrialState::Complete, Some(10.0));
+        feasible.constraints = vec![-1.0];
+        view.upsert(feasible);
+        view.upsert(trial(2, TrialState::Complete, Some(-100.0)));
+        let best: Vec<f64> = view
+            .incumbent_curve()
+            .iter()
+            .map(|point| point.best)
+            .collect();
+        assert_eq!(best, [0.0, 10.0, 10.0]);
+    }
+
+    /// A multi-objective study has no curve, even for a trial that reports a
+    /// single value.
+    #[test]
+    fn incumbent_curve_is_empty_for_multi_objective_studies() {
+        let mut view = empty_view(vec![Direction::Minimize, Direction::Maximize]);
+        view.upsert(trial(0, TrialState::Complete, Some(1.0)));
+        let mut pair = trial(1, TrialState::Complete, None);
+        pair.values = Some(vec![1.0, 2.0]);
+        view.upsert(pair);
+        assert!(
+            view.incumbent_curve().is_empty(),
+            "no total order, so no single curve"
+        );
     }
 
     /// The multi-objective answer `best` refuses to give: a front, in

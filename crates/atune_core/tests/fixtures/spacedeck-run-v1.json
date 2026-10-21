@@ -1,0 +1,95 @@
+{
+  "contract": "spacedeck/v1: representative `spacedeck --json run` output consumed by SpacedeckExecutor",
+  "cases": [
+    {
+      "name": "ok",
+      "argv": [
+        "spacedeck",
+        "--json",
+        "run",
+        "--on",
+        "worker-1",
+        "--env",
+        "ATUNE_PARAM_lr",
+        "--",
+        "sh",
+        "-c",
+        "echo \"lr=$ATUNE_PARAM_lr\" >&2; echo 0.5"
+      ],
+      "env": {
+        "ATUNE_PARAM_lr": "0.001"
+      },
+      "exit": 0,
+      "stdout": "{\"schema\":\"spacedeck/v1\",\"ok\":true,\"command\":\"run\",\"results\":[{\"host\":\"worker-1\",\"status\":\"ok\",\"exit\":0,\"stdout\":\"0.5\\n\",\"stderr\":\"lr=0.001\\n\",\"duration_ms\":305}],\"summary\":{\"total\":1,\"ok\":1,\"failed\":0,\"unreachable\":0}}\n",
+      "trial": "Complete"
+    },
+    {
+      "name": "prune",
+      "argv": [
+        "spacedeck",
+        "--json",
+        "run",
+        "--on",
+        "worker-1",
+        "--",
+        "sh",
+        "-c",
+        "exit 42"
+      ],
+      "exit": 3,
+      "stdout": "{\"schema\":\"spacedeck/v1\",\"ok\":false,\"command\":\"run\",\"results\":[{\"host\":\"worker-1\",\"status\":\"failed\",\"exit\":42,\"duration_ms\":292}],\"summary\":{\"total\":1,\"ok\":0,\"failed\":1,\"unreachable\":0}}\n",
+      "trial": "Pruned"
+    },
+    {
+      "name": "failed",
+      "argv": [
+        "spacedeck",
+        "--json",
+        "run",
+        "--on",
+        "worker-1",
+        "--",
+        "sh",
+        "-c",
+        "echo boom >&2; exit 3"
+      ],
+      "exit": 3,
+      "stdout": "{\"schema\":\"spacedeck/v1\",\"ok\":false,\"command\":\"run\",\"results\":[{\"host\":\"worker-1\",\"status\":\"failed\",\"exit\":3,\"stderr\":\"boom\\n\",\"duration_ms\":329}],\"summary\":{\"total\":1,\"ok\":0,\"failed\":1,\"unreachable\":0}}\n",
+      "trial": "Failed"
+    },
+    {
+      "name": "timeout",
+      "argv": [
+        "spacedeck",
+        "--json",
+        "run",
+        "--on",
+        "worker-1",
+        "--timeout",
+        "500ms",
+        "--",
+        "sh",
+        "-c",
+        "sleep 5"
+      ],
+      "exit": 3,
+      "stdout": "{\"schema\":\"spacedeck/v1\",\"ok\":false,\"command\":\"run\",\"results\":[{\"host\":\"worker-1\",\"status\":\"unreachable\",\"duration_ms\":1560,\"error\":\"command on worker-1 exceeded its 500 ms timeout; the remote process group was killed\",\"retryable\":false}],\"summary\":{\"total\":1,\"ok\":0,\"failed\":0,\"unreachable\":1}}\n",
+      "trial": "Failed"
+    },
+    {
+      "name": "unknown-host",
+      "argv": [
+        "spacedeck",
+        "--json",
+        "run",
+        "--on",
+        "nosuchhost",
+        "--",
+        "true"
+      ],
+      "exit": 2,
+      "stdout": "{\"code\":\"unknown_host\",\"command\":\"run\",\"error\":\"host \\\"nosuchhost\\\" is not in the inventory; to allow it, add a [hosts.\\\"nosuchhost\\\"] block to the inventory (`spacedeck config init` proposes them from ~/.ssh/config); or pass --unsafe-any-host to override\",\"host\":\"nosuchhost\",\"ok\":false,\"schema\":\"spacedeck/v1\"}\n",
+      "trial": "Failed"
+    }
+  ]
+}

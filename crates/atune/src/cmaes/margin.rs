@@ -195,10 +195,11 @@ pub(super) fn correct(
     }
     let mid = 1.0 - low - up;
     let floor = alpha / 2.0;
-    if low >= floor && up >= floor && mid >= floor {
-        // Already satisfied: the solve below would reproduce the current
-        // `(m_j, A_j)` in exact arithmetic, so it is skipped rather than run
-        // through the approximate `Φ`/`Φ⁻¹` round trip.
+    if low >= floor && up >= floor {
+        // Both tails already meet the floor, so the excess below is zero and
+        // the solve would reproduce the current `(m_j, A_j)` in exact
+        // arithmetic, whatever `mid` is: CMAwM floors only the tails. It is
+        // skipped rather than run through the approximate `Φ`/`Φ⁻¹` round trip.
         return unchanged;
     }
     // CMAwM floors only the two tails. Its correction uses the original

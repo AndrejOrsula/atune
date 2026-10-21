@@ -1,8 +1,7 @@
 //! Time, injected rather than read.
 //!
-//! Nothing in `atune_core` calls `std::time` directly. Every timestamp — trial
-//! creation, completion, heartbeats, walltime budgets — comes from a [`Clock`]
-//! handed in by the caller. Two reasons, both load-bearing:
+//! Study timestamps come from an injected [`Clock`]. Two reasons, both
+//! load-bearing:
 //!
 //! - **wasm.** `wasm32-unknown-unknown` has no wall clock;
 //!   `SystemTime::now()` panics there. Keeping time behind a trait is what

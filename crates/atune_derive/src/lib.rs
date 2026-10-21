@@ -21,8 +21,10 @@
 //!
 //! # The attribute grammar
 //!
-//! Every field carries exactly one `#[space(...)]` attribute (a field with no
-//! attribute is a compile error, so nothing is silently dropped). The forms:
+//! Every field carries at least one `#[space(...)]` attribute (a field with no
+//! attribute is a compile error, so nothing is silently dropped). Its options
+//! may be split across several attributes, but an option given twice is an
+//! error. The forms:
 //!
 //! | Attribute | Field types | Lowers to |
 //! |---|---|---|

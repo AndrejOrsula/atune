@@ -96,13 +96,45 @@ pub(crate) fn band_envelope(curves: &[SeedCurve]) -> Vec<BandStat> {
     steps.sort_by(f64::total_cmp);
     steps.dedup();
 
+    // One cursor per seed over its points in ascending step order, advanced as
+    // the union grid ascends, so each seed is walked once rather than rescanned
+    // per step. The stable sort keeps equal steps in report order, so the point
+    // just before the cursor is the carry-forward value: the latest report at
+    // the greatest step at or before the current one. A NaN step is never at or
+    // before any step, so it is dropped here and never queried below.
+    let sorted: Vec<Vec<(f64, f64)>> = curves
+        .iter()
+        .map(|curve| {
+            let mut points: Vec<(f64, f64)> = curve
+                .points
+                .iter()
+                .copied()
+                .filter(|(s, _)| !s.is_nan())
+                .collect();
+            points.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            points
+        })
+        .collect();
+    let mut cursors = vec![0_usize; sorted.len()];
+    let mut values: Vec<f64> = Vec::with_capacity(sorted.len());
+
     steps
         .into_iter()
         .filter_map(|step| {
-            let values: Vec<f64> = curves
-                .iter()
-                .filter_map(|c| value_at_or_before(c, step))
-                .collect();
+            if step.is_nan() {
+                return None;
+            }
+            // The seeds' current values in curve order: the same values, summed
+            // in the same order, as a per-step rescan, so every float is too.
+            values.clear();
+            for (points, cursor) in sorted.iter().zip(&mut cursors) {
+                while points.get(*cursor).is_some_and(|(s, _)| *s <= step) {
+                    *cursor += 1;
+                }
+                if let Some((_, value)) = cursor.checked_sub(1).and_then(|last| points.get(last)) {
+                    values.push(*value);
+                }
+            }
             if values.is_empty() {
                 return None;
             }
@@ -112,17 +144,6 @@ pub(crate) fn band_envelope(curves: &[SeedCurve]) -> Vec<BandStat> {
             Some(BandStat { step, lo, hi, mean })
         })
         .collect()
-}
-
-/// A seed curve's most-recent value at or before `step` (carry-forward), or `None`
-/// if the seed has not yet reported by `step`.
-fn value_at_or_before(curve: &SeedCurve, step: f64) -> Option<f64> {
-    curve
-        .points
-        .iter()
-        .filter(|(s, _)| *s <= step)
-        .max_by(|(a, _), (b, _)| a.total_cmp(b))
-        .map(|(_, v)| *v)
 }
 
 /// The screen-independent geometry of the band view.
@@ -197,7 +218,7 @@ fn as_f64_len(len: usize) -> f64 {
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::{band_envelope, bands_geometry, seed_curves};
+    use super::{BandStat, SeedCurve, as_f64_len, band_envelope, bands_geometry, seed_curves};
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::seed_protocol::ReplicateResult;
@@ -286,10 +307,7 @@ mod tests {
             .expect("the demo bundles a multi-seed fan for the band view");
         let curves = seed_curves(with_fan, 0);
         assert!(curves.len() >= 2, "several seeds to draw a band across");
-        assert_ne!(
-            band_envelope(&curves),
-            [] as [crate::geometry::bands::BandStat; 0]
-        );
+        assert_ne!(band_envelope(&curves), [] as [BandStat; 0]);
     }
 
     #[test]
@@ -304,5 +322,106 @@ mod tests {
             seed_curves(&t, 0).is_empty(),
             "a scalar band must not accept a multi-objective replicate"
         );
+    }
+
+    /// The per-step rescan the cursor walk replaced, kept as the reference.
+    fn rescanned_envelope(curves: &[SeedCurve]) -> Vec<BandStat> {
+        fn value_at_or_before(curve: &SeedCurve, step: f64) -> Option<f64> {
+            curve
+                .points
+                .iter()
+                .filter(|(s, _)| *s <= step)
+                .max_by(|(a, _), (b, _)| a.total_cmp(b))
+                .map(|(_, v)| *v)
+        }
+        let mut steps: Vec<f64> = curves
+            .iter()
+            .flat_map(|c| c.points.iter().map(|(s, _)| *s))
+            .collect();
+        steps.sort_by(f64::total_cmp);
+        steps.dedup();
+        steps
+            .into_iter()
+            .filter_map(|step| {
+                let values: Vec<f64> = curves
+                    .iter()
+                    .filter_map(|c| value_at_or_before(c, step))
+                    .collect();
+                if values.is_empty() {
+                    return None;
+                }
+                let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mean = values.iter().sum::<f64>() / as_f64_len(values.len());
+                Some(BandStat { step, lo, hi, mean })
+            })
+            .collect()
+    }
+
+    fn bits(envelope: &[BandStat]) -> Vec<[u64; 4]> {
+        envelope
+            .iter()
+            .map(|b| {
+                [
+                    b.step.to_bits(),
+                    b.lo.to_bits(),
+                    b.hi.to_bits(),
+                    b.mean.to_bits(),
+                ]
+            })
+            .collect()
+    }
+
+    /// The cursor walk is bit-identical to the per-step rescan on staggered
+    /// starts, duplicate and unsorted steps, signed zeros, a NaN step and
+    /// values whose sum depends on the summation order.
+    #[test]
+    fn the_cursor_envelope_equals_the_rescan_bit_for_bit() {
+        let curve = |seed: u64, points: &[(f64, f64)]| SeedCurve {
+            seed,
+            points: points.to_vec(),
+        };
+        let cases: Vec<Vec<SeedCurve>> = vec![
+            vec![],
+            vec![curve(0, &[])],
+            // Staggered starts: seed 1 starts at 3, seed 2 at 6.
+            vec![
+                curve(0, &[(1.0, 0.1), (2.0, 0.7), (4.0, 0.3), (8.0, 0.2)]),
+                curve(1, &[(3.0, 1e16), (5.0, 1.0), (8.0, -1e16)]),
+                curve(2, &[(6.0, 0.3), (7.0, 0.6)]),
+            ],
+            // Duplicate steps keep the latest report at that step.
+            vec![
+                curve(0, &[(1.0, 0.5), (1.0, 0.9), (2.0, 0.4), (2.0, 0.1)]),
+                curve(1, &[(2.0, 0.2), (2.0, 0.3), (3.0, 0.8)]),
+            ],
+            // Out of order, with a duplicate reported before an earlier step.
+            vec![
+                curve(0, &[(3.0, 0.3), (1.0, 0.1), (3.0, 0.33), (2.0, 0.2)]),
+                curve(1, &[(2.0, 1.0), (0.0, 2.0)]),
+            ],
+            // Signed zeros compare equal but order apart.
+            vec![
+                curve(0, &[(0.0, 0.5), (-0.0, 0.25), (1.0, 0.75)]),
+                curve(1, &[(-0.0, 1.5), (0.0, 1.25)]),
+            ],
+            // A NaN step is never at or before anything.
+            vec![
+                curve(0, &[(f64::NAN, 9.0), (1.0, 0.5), (2.0, 0.6)]),
+                curve(1, &[(-f64::NAN, 7.0), (2.0, 0.1)]),
+            ],
+        ];
+        for (index, curves) in cases.iter().enumerate() {
+            assert_eq!(
+                bits(&band_envelope(curves)),
+                bits(&rescanned_envelope(curves)),
+                "case {index}"
+            );
+        }
+        // The staggered case omits the late seeds before their first points.
+        let staggered = band_envelope(&cases[2]);
+        assert_eq!(staggered[0].lo, 0.1);
+        assert_eq!(staggered[0].hi, 0.1);
+        assert_eq!(staggered.len(), 8);
     }
 }

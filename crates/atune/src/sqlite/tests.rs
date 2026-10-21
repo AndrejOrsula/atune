@@ -2178,6 +2178,100 @@ fn lifecycle_metadata_and_ownership_survive_reopen() {
     drop(reopened);
 }
 
+/// A lifecycle step reads the recorded distributions of the names it writes
+/// and nothing else. An undecodable record for a name no step writes would
+/// fail any step that still rescanned the study's whole parameter table.
+#[test]
+fn lifecycle_steps_read_only_the_distributions_they_write() {
+    use atune_core::space::Distribution;
+    let storage = SqliteStorage::in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("lifecycle-seen"))
+        .unwrap();
+    let unit = Distribution::new_float(0.0, 1.0, false, None).unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let write = |name: &str, dist: &Distribution, value: ParamValue| {
+        vec![(name.to_owned(), dist.clone(), value)]
+    };
+    let first = lifecycle
+        .claim(
+            ClaimRequest::new(
+                ClaimTarget::Reservation(sqlite_reservation(&storage, study, 8)),
+                WorkerId::new(7),
+                10,
+            )
+            .with_params(write("x", &unit, ParamValue::F64(0.25))),
+        )
+        .unwrap();
+    storage
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO study_param(study, name, dist) VALUES (?1, 'unrelated', 'not json')",
+            [to_i64(study.get())],
+        )
+        .unwrap();
+
+    let fenced =
+        |token, mutation| lifecycle.fenced_mutate(FencedMutationRequest::new(token, mutation));
+    fenced(
+        first,
+        FencedMutation::Report {
+            step: 1,
+            values: vec![0.5],
+        },
+    )
+    .unwrap();
+    fenced(
+        first,
+        FencedMutation::WriteParams(write("y", &unit, ParamValue::F64(0.75))),
+    )
+    .unwrap();
+    // Validation is unchanged: a recorded name still rejects an incompatible
+    // write, through a fenced write and through a claim.
+    let rejected = fenced(
+        first,
+        FencedMutation::WriteParams(write("x", &Distribution::Bool, ParamValue::Bool(true))),
+    );
+    assert!(
+        matches!(&rejected, Err(Error::Incompatible { param, .. }) if param == "x"),
+        "{rejected:?}"
+    );
+    lifecycle
+        .terminal(TerminalRequest::new(
+            first,
+            TerminalOutcome::Complete(vec![0.5]),
+        ))
+        .unwrap();
+
+    let reservation = sqlite_reservation(&storage, study, 8);
+    let claim = |params| {
+        lifecycle.claim(
+            ClaimRequest::new(ClaimTarget::Reservation(reservation), WorkerId::new(7), 20)
+                .with_params(params),
+        )
+    };
+    let rejected = claim(write("y", &Distribution::Bool, ParamValue::Bool(false)));
+    assert!(
+        matches!(&rejected, Err(Error::Incompatible { param, .. }) if param == "y"),
+        "{rejected:?}"
+    );
+    let second = claim(write("x", &unit, ParamValue::F64(0.5))).unwrap();
+    // A step that does write the undecodable name still reports it.
+    let corrupt = fenced(
+        second,
+        FencedMutation::WriteParams(write("unrelated", &unit, ParamValue::F64(0.5))),
+    );
+    assert!(
+        matches!(&corrupt, Err(Error::Storage(message)) if message.contains("unrelated")),
+        "{corrupt:?}"
+    );
+
+    let trial = storage.get_trial(first.trial_id()).unwrap();
+    assert_eq!(trial.values, Some(vec![0.5]));
+    assert_eq!(trial.params.get("y"), Some(&ParamValue::F64(0.75)));
+}
+
 #[test]
 fn lifecycle_constraints_persist_arity_and_blob_across_reopen() {
     let (_dir, path) = lifecycle_temp_path("constraints");

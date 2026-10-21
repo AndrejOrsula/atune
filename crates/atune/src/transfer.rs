@@ -27,6 +27,33 @@
 //! its backend error is returned, so a retry cannot mistake an in-flight
 //! destination record for committed history.
 //!
+//! # The transfer lease
+//!
+//! A transfer claims each reconstructed trial as worker `0`
+//! (`WorkerId::new(0)`) with a zero heartbeat and never renews the lease: the
+//! claim lives only for the few lifecycle calls that rebuild one trial, and no
+//! objective runs under it. Worker `0` is also the default worker identity of
+//! the study builder and the journal and `SQLite` options. Sharing the number
+//! grants nothing: every fenced write must present the claim's owner token
+//! (trial, worker *and* epoch), which only the transfer holds.
+//!
+//! A process that dies between the claim and the terminal write therefore
+//! leaves one `Running` destination trial owned by worker `0` whose heartbeat
+//! never advances. Only stale fail-over repairs it:
+//! [`fail_over_stale`](atune_core::storage::fail_over_stale) recovers it like
+//! any abandoned lease. A [`FailoverPolicy`](atune_core::storage::FailoverPolicy)
+//! sees the same unchanged lease on two sweeps at least its grace apart (or on
+//! the first sweep under
+//! [exclusive ownership](atune_core::storage::FailoverPolicy::with_exclusive_owner))
+//! and moves the trial to `Failed`, so it never becomes warm history. With
+//! [requeue](atune_core::storage::FailoverPolicy::with_requeue) on, its
+//! configuration comes back as a `Waiting` trial that the study **evaluates**,
+//! like any requeued configuration; leave requeue off where the destination
+//! should hold only history. Conversely, a sweeper whose grace is
+//! shorter than one trial's reconstruction can fail a live transfer claim; the
+//! transfer's next fenced write is then rejected and the transfer aborts with
+//! an error rather than committing the trial.
+//!
 //! # What is carried, and what is skipped
 //!
 //! - **Only `Complete` trials.** The source is
@@ -106,10 +133,89 @@ impl TransferReport {
 /// Compatibility alias for code that names the result after seeding.
 pub type SeedReport = TransferReport;
 
-/// The worker identity used by a transfer's short-lived lifecycle lease.
+/// A warm-start transfer that stopped on an error, with the exact counters it
+/// had reached.
+///
+/// [`seed_study_detailed`] returns this for every error, so the counters
+/// incremented before the failing trial (including the attempt that hit an
+/// [`Error::LostRace`]) reach the caller beside the unchanged typed error.
+/// Retry decisions stay with the error: [`is_retryable`](Self::is_retryable)
+/// answers exactly as [`Error::is_retryable`] does.
+///
+/// Converting into [`Error`] gives the error [`seed_study_with_report`]
+/// returns: a failure before any source trial was inspected and
+/// [`Error::LostRace`] stay as they are, and any other error becomes an
+/// [`Error::Storage`] message that spells out the counters.
+#[derive(Debug)]
+pub struct TransferError {
+    /// The error that stopped the transfer, unchanged.
+    pub error: Error,
+    /// The counters when the transfer stopped. `failed` is zero exactly when
+    /// the error came before any source trial was inspected.
+    pub report: TransferReport,
+}
+
+impl TransferError {
+    /// Whether retrying the transfer can succeed, as [`Error::is_retryable`].
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        self.error.is_retryable()
+    }
+
+    /// An error raised before any source trial was inspected.
+    fn unstarted(error: Error) -> Self {
+        Self {
+            error,
+            report: TransferReport::default(),
+        }
+    }
+}
+
+impl std::fmt::Display for TransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let report = self.report;
+        write!(
+            f,
+            "warm-start transfer aborted with {}; report parsed={} attempted={} committed={} incompatible={} failed={}",
+            self.error,
+            report.parsed,
+            report.attempted,
+            report.committed,
+            report.incompatible,
+            report.failed,
+        )
+    }
+}
+
+impl std::error::Error for TransferError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<TransferError> for Error {
+    fn from(aborted: TransferError) -> Self {
+        if aborted.report.failed == 0 || matches!(aborted.error, Self::LostRace) {
+            // A failure before the first trial carries no counters, and the
+            // typed race signal stays retryable; it is still an error, never
+            // a skip.
+            return aborted.error;
+        }
+        Self::Storage(aborted.to_string())
+    }
+}
+
+/// The worker identity of a transfer's short-lived lifecycle lease.
+///
+/// Worker `0` is shared with other default identities; the claim's owner token
+/// (trial, worker and epoch) is what fences the lease. A crash mid-trial
+/// leaves a `Running` trial under this worker that only stale fail-over
+/// recovers (see the [module docs](self#the-transfer-lease)).
 const TRANSFER_WORKER: WorkerId = WorkerId::new(0);
 /// Transfers do not evaluate a trial, so their initial heartbeat is the
-/// deterministic zero timestamp accepted by every backend.
+/// deterministic zero timestamp accepted by every backend, and they never
+/// renew it: a stale-owner sweep proves staleness by two unchanged
+/// observations, never by this timestamp.
 const TRANSFER_HEARTBEAT_MILLIS: u64 = 0;
 
 #[derive(Debug)]
@@ -175,29 +281,65 @@ pub fn seed_study(
 ///
 /// Returns the same source, lifecycle-capability, incompatibility and backend
 /// errors as [`seed_study`]. Non-incompatible destination failures abort after
-/// cleanup; their exact counters are included in the returned storage error.
+/// cleanup; their exact counters are included in the returned storage error,
+/// except [`Error::LostRace`], which is returned bare so it stays retryable.
+/// [`seed_study_detailed`] returns the counters beside every error, the race
+/// included.
 pub fn seed_study_with_report(
     prior: &dyn Storage,
     prior_study: StudyId,
     into: &dyn Storage,
     into_study: StudyId,
 ) -> Result<TransferReport> {
+    seed_study_detailed(prior, prior_study, into, into_study).map_err(Error::from)
+}
+
+/// Seeds a study and returns its counters on success **and** on error.
+///
+/// The same transfer as [`seed_study_with_report`]; only the error differs. A
+/// [`TransferError`] keeps the stopping error exactly as the source or
+/// destination raised it, typed and unwrapped, beside the counters reached
+/// before it. A destination [`Error::LostRace`] therefore arrives with the
+/// attempt that lost it already counted in `attempted` and `failed`, and the
+/// trials committed before it in `committed`.
+///
+/// # Errors
+///
+/// A [`TransferError`] carrying any error [`seed_study_with_report`] can
+/// return, before its counters are folded into a storage message.
+pub fn seed_study_detailed(
+    prior: &dyn Storage,
+    prior_study: StudyId,
+    into: &dyn Storage,
+    into_study: StudyId,
+) -> core::result::Result<TransferReport, TransferError> {
     // Build a read view of the prior study, exactly as `StudyBuilder::load`
     // does: config for the directions/space, then a full sync from the start.
-    let prior_cfg = prior.study_config(prior_study)?;
+    let prior_cfg = prior
+        .study_config(prior_study)
+        .map_err(TransferError::unstarted)?;
     let mut view = StudyView::new(
         prior_study,
         prior_cfg.directions().to_vec(),
         prior_cfg.space().cloned(),
     );
-    let (deltas, cursor) = prior.sync(prior_study, Cursor::BEGIN)?;
-    view.apply(deltas, cursor)?;
+    let (deltas, cursor) = prior
+        .sync(prior_study, Cursor::BEGIN)
+        .map_err(TransferError::unstarted)?;
+    view.apply(deltas, cursor)
+        .map_err(TransferError::unstarted)?;
 
     // The destination's objective arity: a prior whose objective vector is a
     // different width is not a compatible warm-start source, trial by trial.
-    let into_arity = into.study_config(into_study)?.directions().len();
+    let into_arity = into
+        .study_config(into_study)
+        .map_err(TransferError::unstarted)?
+        .directions()
+        .len();
     let lifecycle = into.trial_lifecycle().ok_or_else(|| {
-        Error::Unsupported("warm-start transfer requires trial lifecycle capability".into())
+        TransferError::unstarted(Error::Unsupported(
+            "warm-start transfer requires trial lifecycle capability".into(),
+        ))
     })?;
 
     let mut report = TransferReport::default();
@@ -214,7 +356,7 @@ pub fn seed_study_with_report(
             }
             Err(error) => {
                 report.failed += 1;
-                return Err(aborted_with_report(error, report));
+                return Err(TransferError { error, report });
             }
         };
 
@@ -224,7 +366,7 @@ pub fn seed_study_with_report(
             Ok(SeedOutcome::Incompatible) => report.incompatible += 1,
             Err(error) => {
                 report.failed += 1;
-                return Err(aborted_with_report(error, report));
+                return Err(TransferError { error, report });
             }
         }
     }
@@ -469,24 +611,12 @@ fn cleanup_error(original: &Error, cleanup: &Error) -> Error {
     ))
 }
 
-fn aborted_with_report(error: Error, report: TransferReport) -> Error {
-    if matches!(error, Error::LostRace) {
-        // Preserve the typed race signal for callers that want to retry the
-        // cleanup decision directly; it is still an error, never a skip.
-        return error;
-    }
-    Error::Storage(format!(
-        "warm-start transfer aborted with {error}; report parsed={} attempted={} committed={} incompatible={} failed={}",
-        report.parsed, report.attempted, report.committed, report.incompatible, report.failed,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-    use super::{TransferReport, seed_study, seed_study_with_report};
+    use super::{TransferReport, seed_study, seed_study_detailed, seed_study_with_report};
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId, WorkerId};
     use atune_core::space::{Distribution, ParamValue};
@@ -593,6 +723,8 @@ mod tests {
         inner: MemStorage,
         fault: AtomicU8,
         report_calls: AtomicUsize,
+        /// Claims that pass through before an armed claim fault may fire.
+        claims_before_fault: AtomicUsize,
         abandon_race: bool,
     }
 
@@ -602,6 +734,7 @@ mod tests {
                 inner: MemStorage::new(),
                 fault: AtomicU8::new(fault),
                 report_calls: AtomicUsize::new(0),
+                claims_before_fault: AtomicUsize::new(0),
                 abandon_race: false,
             }
         }
@@ -610,6 +743,15 @@ mod tests {
             Self {
                 abandon_race: true,
                 ..Self::new(fault)
+            }
+        }
+
+        /// Loses the reservation cleanup race at the claim after `claims`
+        /// successful ones, so earlier trials commit first.
+        fn with_abandon_race_after(claims: usize) -> Self {
+            Self {
+                claims_before_fault: AtomicUsize::new(claims),
+                ..Self::with_abandon_race(FAULT_CLAIM)
             }
         }
 
@@ -735,7 +877,25 @@ mod tests {
         }
 
         fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
-            if self.take_fault(FAULT_CLAIM) {
+            // A checked decrement, spelled as a compare-exchange loop because
+            // `fetch_update` is deprecated and its replacement, `try_update`,
+            // is newer than the 1.92 MSRV.
+            let mut left = self.claims_before_fault.load(Ordering::SeqCst);
+            let passed = loop {
+                let Some(next) = left.checked_sub(1) else {
+                    break false;
+                };
+                match self.claims_before_fault.compare_exchange_weak(
+                    left,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => left = actual,
+                }
+            };
+            if !passed && self.take_fault(FAULT_CLAIM) {
                 return Err(Error::Storage("injected claim fault".into()));
             }
             TrialLifecycleStorage::claim(&self.inner, request)
@@ -1121,5 +1281,99 @@ mod tests {
         let retry = seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
         assert_eq!(retry.committed, 1);
         assert_eq!(retry.failed, 0);
+    }
+
+    #[test]
+    fn a_lost_race_returns_the_counters_reached_before_it() {
+        let prior_storage = MemStorage::new();
+        let prior = prior_with(&prior_storage, "prior", &[(0.4, 0.3), (0.6, 0.5)]);
+        // The first trial commits; the second loses its cleanup race after
+        // `parsed` and `attempted` were already incremented for it.
+        let destination = FaultStorage::with_abandon_race_after(1);
+        let study = destination
+            .create_study(StudyConfig::new("race-destination"))
+            .unwrap();
+
+        let aborted = seed_study_detailed(&prior_storage, prior, &destination, study)
+            .expect_err("the second trial loses its race");
+        assert!(matches!(aborted.error, Error::LostRace), "{aborted:?}");
+        assert!(aborted.is_retryable());
+        assert_eq!(
+            aborted.report,
+            TransferReport {
+                parsed: 2,
+                attempted: 2,
+                committed: 1,
+                incompatible: 0,
+                failed: 1,
+            },
+            "the counters incremented before the losing attempt survive"
+        );
+        assert!(
+            aborted
+                .to_string()
+                .contains("report parsed=2 attempted=2 committed=1 incompatible=0 failed=1"),
+            "{aborted}"
+        );
+        // Folded into the crate error, the race keeps its typed retry signal,
+        // exactly as `seed_study_with_report` returns it.
+        assert!(matches!(Error::from(aborted), Error::LostRace));
+        assert!(
+            states_of(&destination, study)
+                .iter()
+                .all(|state| state.is_finished()),
+            "a losing cleanup race must not leave an active ghost"
+        );
+        assert_eq!(view_of(&destination, study).completed().count(), 1);
+
+        // The race stays retryable. A retry reconstructs every source trial
+        // again (the transfer is not incremental), so the first attempt's
+        // `committed` is what tells the caller what is already history.
+        let retry = seed_study_detailed(&prior_storage, prior, &destination, study).unwrap();
+        assert_eq!(
+            retry,
+            TransferReport {
+                parsed: 2,
+                attempted: 2,
+                committed: 2,
+                incompatible: 0,
+                failed: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_detailed_abort_keeps_the_original_typed_error_and_counters() {
+        let prior_storage = MemStorage::new();
+        let prior = prior_with(&prior_storage, "prior", &[(0.4, 0.3)]);
+        let destination = FaultStorage::new(FAULT_RESERVE);
+        let study = destination
+            .create_study(StudyConfig::new("fault-destination"))
+            .unwrap();
+
+        let aborted = seed_study_detailed(&prior_storage, prior, &destination, study)
+            .expect_err("the injected reserve fault aborts");
+        assert!(
+            matches!(&aborted.error, Error::Storage(message) if message == "injected reserve fault"),
+            "{aborted:?}"
+        );
+        assert!(!aborted.is_retryable());
+        assert_eq!(
+            aborted.report,
+            TransferReport {
+                parsed: 1,
+                attempted: 1,
+                committed: 0,
+                incompatible: 0,
+                failed: 1,
+            }
+        );
+
+        // An error before the first trial carries zero counters and folds to
+        // itself.
+        let missing = seed_study_detailed(&prior_storage, StudyId::new(999), &destination, study)
+            .expect_err("a missing prior study is an error");
+        assert_eq!(missing.report, TransferReport::default());
+        assert!(matches!(Error::from(missing), Error::NotFound(_)));
     }
 }

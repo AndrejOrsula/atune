@@ -649,6 +649,8 @@ mod tests {
             "\"atune.Study\": \"api/python.md#atune.Study\"",
             "\"atune.Study.optimize\": \"api/python.md#atune.Study.optimize\"",
             "\"atune.create_study\": \"api/python.md#atune.create_study\"",
+            // A `#[new]` constructor is documented on its class's heading.
+            "\"atune.OnlineTuner.__init__\": \"api/python.md#atune.OnlineTuner\"",
             "\"atune.samplers.Tpe\": \"api/python.md#atunesamplers\"",
             "\"atune.schedulers.Asha\": \"api/python.md#atuneschedulers\"",
         ] {

@@ -113,7 +113,14 @@ fn doctor_exits_three_on_a_finding_and_zero_on_a_clean_study() {
         .arg(&clean)
         .assert()
         .success()
-        .stdout("16 completed trial(s) checked: nothing looks like it is costing you budget\n");
+        .stdout(
+            "16 completed trial(s) checked: nothing the checks that ran found is costing you \
+             budget\n\
+             Not checked:\n  \
+             - Inert: needs at least 32 completed trials (16 so far)\n  \
+             - SamplerMismatch: needs the study's configured sampler, which was not given\n  \
+             - BudgetStarved: needs the study's configured sampler, which was not given\n",
+        );
 }
 
 #[test]

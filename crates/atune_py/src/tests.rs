@@ -16,6 +16,7 @@ mod categorical;
 mod enqueue;
 mod frozen_trial;
 mod module;
+mod online;
 mod pbt;
 mod population;
 mod run_control;
@@ -451,6 +452,42 @@ n_total = len(states)
         let n_total: usize = module.getattr("n_total").unwrap().extract().unwrap();
         assert_eq!(n_total, 30);
         assert!(n_pruned >= 1, "ASHA must prune at least one weak trial");
+    });
+}
+
+/// `Wilcoxon(alpha=)` is validated when the scheduler is built: a level
+/// outside the open interval `(0, 1)` — either endpoint, beyond it, or `NaN` —
+/// raises the core error as `atune.AtuneError`, while an interior level builds.
+#[test]
+fn wilcoxon_refuses_an_alpha_outside_the_open_unit_interval() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = run(
+            py,
+            c"wilcoxon_alpha",
+            cr#"
+import atune
+refused = []
+for alpha in [0.0, 1.0, -0.1, 1.1, float("inf"), float("-inf"), float("nan")]:
+    try:
+        atune.schedulers.Wilcoxon(alpha=alpha)
+    except atune.AtuneError as error:
+        refused.append(str(error))
+accepted = [type(atune.schedulers.Wilcoxon(alpha=a)).__name__ for a in (0.05, 0.5)]
+"#,
+        );
+        let refused: Vec<String> = module.getattr("refused").unwrap().extract().unwrap();
+        assert_eq!(
+            refused.len(),
+            7,
+            "every out-of-range alpha is refused: {refused:?}"
+        );
+        assert!(
+            refused.iter().all(|message| message.contains("alpha")),
+            "{refused:?}"
+        );
+        let accepted: Vec<String> = module.getattr("accepted").unwrap().extract().unwrap();
+        assert_eq!(accepted, ["Scheduler", "Scheduler"]);
     });
 }
 

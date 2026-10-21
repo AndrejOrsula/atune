@@ -188,6 +188,10 @@ where
             return Ok(());
         }
         reader.refresh()?;
+        // A full rebuild, not a fold: `refresh` is itself a full hydrated
+        // `StudySnapshot::read` and exposes no changed-trial delta, so an
+        // exact fold would need a new snapshot seam, and would save only work
+        // linear in the trials that read already walked.
         summary = StudySummary::from_reader(reader)?;
     }
 }

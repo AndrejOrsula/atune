@@ -18,6 +18,15 @@ The top-level ``passed`` field is scoped by ``acceptance_scope``: it includes
 ownership and traced-growth checks for the default observer, and ownership
 checks only when the unprofiled sanitizer observer is selected. Native handle
 release always remains a separate sanitizer gate.
+
+``--atune-free-control`` is the sanitizer run's same-process-shape control: it
+imports NumPy through the probe's own call chain, holds the NumPy capsule
+references rust-numpy holds, and exits without importing atune. Its leak
+report is what ``check_python_safety.py --control-log`` compares the probe's
+report with. Give the probe ``--no-atune-free-control`` and otherwise the same
+arguments: CPython's free lists recycle objects, so the allocation stack a leak
+report shows for an object depends on every allocation before it, and both
+processes must parse the same arguments before NumPy is imported.
 """
 
 from __future__ import annotations
@@ -44,6 +53,10 @@ TRIALS_PER_CASE = 4
 MAX_CYCLES = 64
 MAX_WARMUP = 16
 MIN_MEASURED_CYCLES = 2
+# rust-numpy 0.30 (`get_numpy_api` in `npyffi/mod.rs`) takes one reference to
+# each NumPy C-API capsule it uses and never releases it, so the capsule
+# outlives interpreter finalization.  atune uses the array API only.
+RUST_NUMPY_PINNED_CAPSULES = (("numpy._core.multiarray", "_ARRAY_API"),)
 
 # This is a reviewed fixed bound for the lifecycle workload.  It is deliberately
 # independent of observed snapshots and is not scaled by the process RSS or by
@@ -56,9 +69,12 @@ ALLOCATOR_LABELS = ("default", "pymalloc", "malloc", "sanitizer")
 MEMORY_OBSERVERS = ("tracemalloc", "none")
 NATIVE_SANITIZER_GATE = "native_sanitizer"
 TRACED_GROWTH_GATE = "traced_growth_normal_and_malloc"
+# GCC's `libasan`, and Clang's runtime under either layout: the per-arch name
+# (`lib/linux/libclang_rt.asan-x86_64.so`) or the per-target directory's
+# (`lib/x86_64-unknown-linux-gnu/libclang_rt.asan.so`, LLVM's release builds).
 _ASAN_RUNTIME_NAME = re.compile(
     r"(?:libasan\.so(?:\.[0-9]+(?:\.[0-9]+)*)?|"
-    r"libclang_rt\.asan-[^/]+\.so(?:\.[0-9]+(?:\.[0-9]+)*)?)$"
+    r"libclang_rt\.asan(?:-[^/]+)?\.so(?:\.[0-9]+(?:\.[0-9]+)*)?)$"
 )
 
 CASE_NAMES = (
@@ -246,6 +262,16 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "retain 128 KiB of Python byte buffers per cycle without the watched "
             "object graph; expected to fail memory growth"
+        ),
+    )
+    controls.add_argument(
+        "--atune-free-control",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "import NumPy as the probe does, hold rust-numpy's capsule "
+            "references, and exit without importing atune; give the probe it "
+            "is compared with --no-atune-free-control"
         ),
     )
     if default_allocator not in ALLOCATOR_LABELS:
@@ -437,17 +463,8 @@ def _source_package_paths() -> tuple[Path, ...]:
     return (source,)
 
 
-def _load_installed_packages() -> tuple[Any, Any, dict[str, Any], dict[str, Any]]:
-    """Import atune/NumPy and prove both came from installed distributions."""
-
-    try:
-        import numpy
-
-        import atune
-    except Exception as error:  # pragma: no cover - depends on test runtime
-        raise ProbeError(
-            "import", f"installed wheel import failed: {error!r}"
-        ) from error
+def _installed_atune_identity(atune: Any) -> dict[str, Any]:
+    """Prove that atune came from its installed distribution."""
 
     package_file_value = getattr(atune, "__file__", None)
     if not package_file_value:
@@ -512,6 +529,30 @@ def _load_installed_packages() -> tuple[Any, Any, dict[str, Any], dict[str, Any]
         "installed": True,
         "source_shadow_paths": shadowed,
     }
+    return package
+
+
+def _load_installed_packages(
+    include_atune: bool,
+) -> tuple[Any, Any, dict[str, Any] | None, dict[str, Any]]:
+    """Import atune/NumPy and prove both came from installed distributions.
+
+    Without ``include_atune`` only NumPy is imported, from this same frame, so
+    the atune-free control imports it through the probe's call chain.
+    """
+
+    try:
+        import numpy
+
+        atune = None
+        if include_atune:
+            import atune
+    except Exception as error:  # pragma: no cover - depends on test runtime
+        raise ProbeError(
+            "import", f"installed wheel import failed: {error!r}"
+        ) from error
+
+    package = _installed_atune_identity(atune) if atune is not None else None
     try:
         numpy_distribution = importlib.metadata.distribution("numpy")
         numpy_distribution_version = str(numpy_distribution.version)
@@ -548,6 +589,36 @@ def _load_installed_packages() -> tuple[Any, Any, dict[str, Any], dict[str, Any]
         "installed": True,
     }
     return atune, numpy, package, numpy_info
+
+
+def _pin_rust_numpy_capsules() -> list[str]:
+    """Hold the NumPy capsule references rust-numpy holds, without atune.
+
+    Each listed capsule gets one reference that is never released, as
+    rust-numpy's ``get_numpy_api`` takes, so this process's leak report
+    carries the same capsule records as the probe's. Nothing else is held.
+    """
+
+    import ctypes
+
+    pinned: list[str] = []
+    for module_name, attribute in RUST_NUMPY_PINNED_CAPSULES:
+        capsule = getattr(importlib.import_module(module_name), attribute, None)
+        if type(capsule).__name__ != "PyCapsule":
+            raise ProbeError(
+                "atune_free_control", f"{module_name}.{attribute} is not a capsule"
+            )
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(capsule))
+        pinned.append(f"{module_name}.{attribute}")
+    return pinned
+
+
+def _atune_modules() -> list[str]:
+    """Return every imported atune module name."""
+
+    return sorted(
+        name for name in sys.modules if name == "atune" or name.startswith("atune.")
+    )
 
 
 def _watch(
@@ -1237,6 +1308,9 @@ def _base_report(args: argparse.Namespace) -> dict[str, Any]:
             "kind": "retained_python_byte_buffers",
             "bytes_per_cycle": GROWTH_CONTROL_BYTES_PER_CYCLE,
         }
+    elif args.atune_free_control:
+        mode = "atune-free-control"
+        control = {"kind": "atune_free_numpy_import", "bytes_per_cycle": None}
     else:
         mode = "normal"
         control = {"kind": "none", "bytes_per_cycle": None}
@@ -1330,9 +1404,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     allocator = report["allocator"]
     _validate_allocator_request(allocator)
     _validate_memory_observer(args, allocator)
-    atune, numpy, package, numpy_info = _load_installed_packages()
-    report["package"] = package
+    atune, numpy, package, numpy_info = _load_installed_packages(
+        include_atune=not args.atune_free_control
+    )
     report["numpy"] = numpy_info
+    if package is None:
+        report["pinned_references"] = _pin_rust_numpy_capsules()
+        report["atune_modules"] = _atune_modules()
+        if report["atune_modules"]:
+            report["failures"] = [
+                {
+                    "kind": "atune_free_control",
+                    "message": "the atune-free control imported atune",
+                }
+            ]
+        report["passed"] = not report["failures"]
+        return report
+    report["package"] = package
 
     memory_observer = str(args.memory_observer)
     if memory_observer == "tracemalloc":
@@ -1408,6 +1496,9 @@ def main(argv: list[str] | None = None) -> int:
         ]
     _write_report(output, report)
     scope = report["acceptance_scope"]
+    if report["passed"] and report["mode"] == "atune-free-control":
+        print(f"atune-free control passed; evidence={output}")
+        return 0
     if report["passed"]:
         print(f"lifecycle probe passed; acceptance_scope={scope}; evidence={output}")
         return 0

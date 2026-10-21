@@ -356,6 +356,19 @@ impl Dom {
                 .model_points()
                 .map_or_else(String::new, |points| points.to_string()),
         );
+        self.attribute(
+            "root",
+            "data-model-source",
+            session.model_source().to_owned(),
+        );
+        // `{:?}` prints the shortest text that parses back to the same bits.
+        self.attribute(
+            "root",
+            "data-model-hover",
+            session
+                .model_reading()
+                .map_or_else(String::new, |(mean, sd)| format!("{mean:?} {sd:?}")),
+        );
     }
 
     /// Shows the formula panel for the custom function, writes the field only

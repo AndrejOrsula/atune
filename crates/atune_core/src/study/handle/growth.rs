@@ -110,6 +110,11 @@ impl Study {
     /// [`StudyEvent::SpaceGrowthDecided`] per new decision, and returns the
     /// widened space — or `space` untouched when no parameter is open.
     ///
+    /// The replay is advanced in place under the growth lock, so an error
+    /// leaves it, and the count of decisions already emitted, intact for the
+    /// next call. Events are delivered after the lock is released, so an
+    /// observer may re-enter this handle (an `ask` from its callback).
+    ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] when a policy exists and either the study is
@@ -122,13 +127,30 @@ impl Study {
         space: SpaceSchema,
         operation: OperationId,
     ) -> Result<SpaceSchema> {
+        let (widened, events) = self.widen_and_collect(view, space, operation)?;
+        for event in events {
+            self.emit(event);
+        }
+        Ok(widened)
+    }
+
+    /// [`widened_space`](Self::widened_space) under the growth lock: the
+    /// widened space and the events of decisions not emitted before. The
+    /// emitted count advances here, so each decision is delivered once even
+    /// when concurrent asks deliver theirs in either order.
+    fn widen_and_collect(
+        &self,
+        view: &StudyView,
+        space: SpaceSchema,
+        operation: OperationId,
+    ) -> Result<(SpaceSchema, Vec<StudyEvent>)> {
         let mut cache = self
             .growth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.refresh_policy(&*self.storage, self.id, self.config.space(), view)?;
         if cache.policy.is_empty() {
-            return Ok(space);
+            return Ok((space, Vec::new()));
         }
         // Both refusals, fail-closed — also asserted at `create` by
         // `register_policy`; re-checked here because a policy can be born
@@ -152,40 +174,43 @@ impl Study {
             cache.replay = Some(GrowthReplay::new(&policy, self.config.directions()));
             cache.emitted = 0;
         }
-        let Some(mut replay) = cache.replay.take() else {
-            return Ok(space);
-        };
         // Growth is an observer decision, so it must see the same hydrated
         // population as `best_trial` and the other canonical readers. Keep
         // the raw view above for sampler/scheduler seams and policy-name
         // discovery; only the growth replay consumes the side-state-bearing
         // snapshot.
         let snapshot = self.snapshot()?;
+        let GrowthCache {
+            replay, emitted, ..
+        } = &mut *cache;
+        let Some(replay) = replay.as_mut() else {
+            return Ok((space, Vec::new()));
+        };
         replay.advance(snapshot.view());
 
-        let widened = crate::space::widen_with(&replay, &policy, space)?;
+        let widened = crate::space::widen_with(replay, &policy, space)?;
         // One event per new decision, the parameter as an index into
         // the widened space's name-sorted list.
         let mut sorted: Vec<&str> = widened.names().collect();
         sorted.sort_unstable();
         let decisions = replay.decisions();
-        for decision in decisions.iter().skip(cache.emitted) {
-            let param = sorted
-                .iter()
-                .position(|name| *name == decision.name)
-                .and_then(|index| u32::try_from(index).ok())
-                .unwrap_or(u32::MAX);
-            self.emit(StudyEvent::SpaceGrowthDecided {
+        let events = decisions
+            .iter()
+            .skip(*emitted)
+            .map(|decision| StudyEvent::SpaceGrowthDecided {
                 study: self.id,
-                param,
+                param: sorted
+                    .iter()
+                    .position(|name| *name == decision.name)
+                    .and_then(|index| u32::try_from(index).ok())
+                    .unwrap_or(u32::MAX),
                 side: decision.side,
                 reason: decision.reason,
                 operation,
-            });
-        }
-        cache.emitted = decisions.len();
-        cache.replay = Some(replay);
-        Ok(widened)
+            })
+            .collect();
+        *emitted = decisions.len();
+        Ok((widened, events))
     }
 
     /// Reads the stored policy slot for `name`, if one was ever declared —

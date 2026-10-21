@@ -10,8 +10,10 @@
 //! Existing-output access retention includes [`std::fs::Permissions`] plus the
 //! supported platform access metadata: Unix owner/group and mode, Linux POSIX
 //! access ACLs, macOS extended ACLs, and Windows owner/group/DACL protection.
-//! Arbitrary xattrs, audit SACLs, mandatory labels, alternate streams, and
-//! hostile-directory races remain outside this contract.
+//! On a target that is neither Unix nor Windows only the portable
+//! [`std::fs::Permissions`] (the read-only bit) is retained. Arbitrary xattrs,
+//! audit SACLs, mandatory labels, alternate streams, and hostile-directory
+//! races remain outside this contract.
 
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -187,7 +189,10 @@ impl OutputPlan {
     /// `path` may use a relative spelling or an aliased parent; it must name
     /// one of the destinations supplied to [`Self::new`]. Existing destination
     /// access metadata is applied to the staged inode before publication. New
-    /// targets are made owner-only before this method returns.
+    /// targets are made owner-only before this method returns on Unix (mode
+    /// `0600`, inherited access ACL removed) and on Windows (a protected,
+    /// owner-only DACL). Elsewhere the fallback can only clear the portable
+    /// read-only bit, so a new target keeps the platform's default access.
     ///
     /// # Errors
     ///
@@ -254,11 +259,19 @@ impl StagedOutput {
 
     /// Flushes, closes, revalidates, and publishes the staged artifact.
     ///
-    /// Existing destinations with known provenance are atomically replaced;
+    /// Existing destinations with known provenance are replaced by a rename;
     /// new destinations use no-clobber publication. Any source or destination
     /// identity change aborts publication and leaves the destination untouched.
-    /// A parent-directory synchronization failure after a successful rename
+    ///
+    /// The staged contents are synced before the rename on every target. On
+    /// Unix the rename is atomic and is followed by a sync of the parent
+    /// directory, so the published name survives a power loss once this
+    /// returns; a directory synchronization failure after a successful rename
     /// returns an error that explicitly says publication already occurred.
+    /// Other targets have no directory sync here: on Windows the rename is
+    /// `MoveFileExW` without write-through, which Windows does not document as
+    /// atomic, so a power loss soon after this returns can still show the
+    /// previous destination, or no file for a new one.
     ///
     /// # Errors
     ///
@@ -629,9 +642,16 @@ fn normalize_path(path: &Path) -> Result<PathBuf> {
     Ok(canonical_parent.join(file_name))
 }
 
+/// Makes a completed rename durable by syncing the directory that holds it.
+///
+/// Only Unix can do this here: a directory opens as a file and `fsync`
+/// persists its entries. The standard library offers no directory sync on
+/// Windows or the remaining targets, and this crate adds no unsafe platform
+/// call for one, so there this is a documented no-op (see
+/// [`StagedOutput::publish`]).
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "Windows has no portable directory fsync, but publication reports the same Result"
+    reason = "non-Unix targets have no directory fsync, but publication reports the same Result"
 )]
 fn sync_parent_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -659,6 +679,7 @@ fn sync_parent_directory(path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        // The durability gap documented on `StagedOutput::publish`.
         let _ = path;
     }
     Ok(())

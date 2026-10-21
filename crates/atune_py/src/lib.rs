@@ -13,29 +13,15 @@
 //! `Study.optimize(objective, n_trials, ..., n_jobs, ...)` releases the GIL around the
 //! Rust ask/tell bookkeeping and re-takes it only for each objective call, so
 //! Python callers get real parallel bookkeeping even though the objectives
-//! themselves serialize on the GIL. On a
-//! free-threaded `CPython` that serialization disappears with no atune change,
-//! because the Rust side already releases the GIL.
+//! themselves serialize on the GIL. Free-threaded `CPython` builds are not
+//! shipped (`Cargo.toml`); supporting them needs its own native install proof
 //!
-//! # `cargo test --all-features` cannot build this crate
+//! # Extension builds and embedded tests
 //!
-//! Not a defect, and stated here rather than only on [`init_python`] because of
-//! where the failure is met. The `extension-module` feature tells pyo3 to leave
-//! every `Py*` symbol unresolved — a wheel gets them from the interpreter that
-//! loads it — and a **test binary** has no such host: it is a program, and it
-//! has to link. So `--all-features`, which turns the feature on, produces a
-//! screen of `mold: error: undefined symbol: PySet_Type` naming an object file
-//! in `target/debug/deps`, with no crate, no feature and no cause in it.
-//!
-//! `--all-features` is fine for `clippy`, `doc` and `check`, which build the
-//! test targets without linking them, and the repository gates all three that
-//! way. For tests, name the features, or pass `--exclude atune_py`.
-//!
-//! This cannot be turned into a `compile_error!` on
-//! `cfg(all(test, feature = "extension-module"))`, which was tried: `cfg(test)`
-//! is equally true for the check that works and the link that cannot, so the
-//! guard fires during `clippy --all-targets --all-features` and takes two green
-//! gates with it.
+//! `maturin` sets `PyO3`'s `PYO3_BUILD_EXTENSION_MODULE` environment variable for
+//! wheel builds. It leaves the deprecated Cargo `extension-module` feature out
+//! of workspace feature unification, so the embedded-Python test binary links
+//! libpython even when Cargo builds all features.
 //!
 //! # A note on `unsafe`
 //!
@@ -63,11 +49,13 @@ mod errors;
 mod frozen;
 mod history;
 mod objective;
+mod online;
 mod ownership;
 mod pb2;
 mod report;
 mod sampler;
 mod scheduler;
+mod state_blob;
 mod study;
 mod trial;
 
@@ -675,6 +663,9 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<report::LineageNode>()?;
     module.add_class::<report::ResourceLedger>()?;
     module.add_class::<report::LedgerEntry>()?;
+    module.add_class::<online::Mabc>()?;
+    module.add_class::<online::PbtLite>()?;
+    module.add_class::<online::OnlineTuner>()?;
     module.add_function(wrap_pyfunction!(callback::max_trials_callback, module)?)?;
     module.add_function(wrap_pyfunction!(history::create_trial, module)?)?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
@@ -684,9 +675,11 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module,
         "samplers",
         "Sampler factories.\n\nEach returns an opaque `Sampler` handle for \
-         `atune.create_study(sampler=...)`. Every core sampler is seedless: \
-         determinism comes from `create_study(seed=...)`, from which each \
-         per-trial sampler seed is derived.",
+         `atune.create_study(sampler=...)`. Every sampler except a scrambled \
+         `Qmc` is seedless: determinism comes from `create_study(seed=...)`, \
+         from which each per-trial sampler seed is derived. \
+         `Qmc(scramble=True)` needs its own `seed`, because a sampler does not \
+         see the study seed.",
     )?;
     samplers.add_class::<Sampler>()?;
     samplers.add_function(wrap_pyfunction!(sampler::random, &samplers)?)?;
@@ -735,7 +728,7 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// `append_to_inittab!` makes `import atune` resolve inside the embedded
 /// interpreter, so a caller exercises the real FFI without a built wheel. It
 /// must run before the interpreter is initialized and only once; the `Once`
-/// guarantees both. `Python::initialize()` is pyo3 0.29's replacement for the
+/// guarantees both. `Python::initialize()` is `PyO3`'s replacement for the
 /// `prepare_freethreaded_python()` named in older docs.
 ///
 /// Two callers, and the second is why this is `pub` rather than `#[cfg(test)]`:
@@ -746,12 +739,9 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// # Linking
 ///
-/// Calling this requires `libpython`, so it only links when the
-/// `extension-module` feature is **off** — the crate's default, and the reason
-/// the feature is off by default (see `Cargo.toml`). Under
-/// `--all-features` `pyo3/extension-module` suppresses the link and any target
-/// that calls this fails to link; that was already true of this crate's own
-/// test binary before `atune_dev` existed.
+/// Calling this requires `libpython`, which the default Cargo build links.
+/// `maturin` sets `PYO3_BUILD_EXTENSION_MODULE` for wheel builds only, so that
+/// setting does not leak into Cargo test binaries or all-feature builds.
 #[allow(
     unsafe_code,
     reason = "PyO3's module registration expands to a bare `unsafe` block; see the comment inside"

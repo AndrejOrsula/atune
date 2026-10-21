@@ -5,6 +5,37 @@ use super::{
 use crate::telemetry::OperationId;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Consecutive backpressure retries of `ask` that only yield before a worker
+/// starts sleeping between attempts.
+#[cfg(feature = "system")]
+const BACKPRESSURE_YIELDS: u32 = 8;
+/// The longest sleep between consecutive backpressure retries.
+#[cfg(feature = "system")]
+const BACKPRESSURE_MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How long a worker waits before retrying an `ask` that met backpressure for
+/// the `retries`-th consecutive time: `None` yields, then the wait doubles from
+/// 50 µs up to [`BACKPRESSURE_MAX_SLEEP`].
+#[cfg(feature = "system")]
+fn backpressure_backoff(retries: u32) -> Option<std::time::Duration> {
+    let doublings = retries.checked_sub(BACKPRESSURE_YIELDS)?;
+    let micros = 50_u64.saturating_mul(1_u64 << doublings.min(16));
+    Some(std::time::Duration::from_micros(micros).min(BACKPRESSURE_MAX_SLEEP))
+}
+
+/// Waits out one backpressure retry: a yield first, then a capped exponential
+/// sleep, so a worker repeatedly refused admission stops spinning a core.
+/// Builds without `system` have no worker threads and only yield.
+fn back_off(retries: u32) {
+    #[cfg(feature = "system")]
+    if let Some(wait) = backpressure_backoff(retries) {
+        std::thread::sleep(wait);
+        return;
+    }
+    let _ = retries;
+    std::thread::yield_now();
+}
+
 impl Study {
     /// Runs trials until the budget is spent.
     ///
@@ -28,6 +59,17 @@ impl Study {
     /// | a failing objective | the trial is recorded `Failed` (and maybe retried); the loop continues |
     /// | a panicking objective | as a failure, when it can be caught — see below |
     /// | a storage or sampler fault | `Err(..)`, after the trial in flight is recorded |
+    ///
+    /// "Recorded" holds for successful terminal writes and for finalization
+    /// fallbacks that can commit the trial's state without replacement effects.
+    /// If the backend refuses every terminal write, the trial remains `Running`
+    /// for stale-lease fail-over.
+    ///
+    /// A terminal that overlapped another sampler or scheduler call commits
+    /// without draining its callbacks and effects. Once the workers join,
+    /// `optimize` recovers those finalizations; when that creates a retry or
+    /// fork child, the workers run again, under the same stop conditions, to
+    /// evaluate it.
     ///
     /// # Panics in the objective
     ///
@@ -89,7 +131,48 @@ impl Study {
             parallelism: self.parallelism,
             operation,
         });
-        let result = if self.parallelism <= 1 {
+        let result = self.optimize_rounds(objective);
+        self.emit(StudyEvent::OptimizationFinished {
+            study: self.id,
+            worker: self.worker,
+            succeeded: result.is_ok(),
+            operation,
+        });
+        result
+    }
+
+    /// Runs the workers, then recovers deferred finalizations, until a
+    /// recovery pass queues no new work for asks.
+    ///
+    /// A terminal call that raced an in-flight seam callback may have
+    /// committed a state-free outbox without becoming its drainer. All
+    /// parallel workers have left their callbacks once they join, so a
+    /// recovery pass closes that deferred handoff before optimize reports
+    /// success. Replaying its effects can create a retry or fork child, or
+    /// queue a paused trial's resume, after every worker has already stopped
+    /// asking; the workers then run again so the child is evaluated, and the
+    /// paused trial resumed, rather than left `Waiting` or `Paused`. Each
+    /// further round needs queued work that did not exist before its
+    /// recovery, so a round whose asks stop early (a cooperative stop, a
+    /// deadline) ends the loop.
+    fn optimize_rounds(&self, objective: &dyn Objective) -> Result<()> {
+        loop {
+            let result = self.run_workers(objective);
+            let queued = self.queued_asks();
+            let recovery = self.recover_finalizations();
+            match (result, recovery) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(error)) | (Err(error), _) => return Err(error),
+            }
+            if self.queued_asks()? <= queued? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One round of workers: sequential, or on scoped threads.
+    fn run_workers(&self, objective: &dyn Objective) -> Result<()> {
+        if self.parallelism <= 1 {
             self.run_worker(objective, None)
         } else {
             #[cfg(feature = "system")]
@@ -103,24 +186,14 @@ impl Study {
                     self.parallelism
                 )))
             }
-        };
-        // A terminal call that raced an in-flight seam callback may have
-        // committed a state-free outbox without becoming its drainer. All
-        // parallel workers have left their callbacks by this point, so one
-        // final recovery pass closes that deferred handoff before optimize
-        // reports success.
-        let recovery = self.recover_finalizations();
-        let result = match (result, recovery) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Ok(()), Err(error)) | (Err(error), _) => Err(error),
-        };
-        self.emit(StudyEvent::OptimizationFinished {
-            study: self.id,
-            worker: self.worker,
-            succeeded: result.is_ok(),
-            operation,
-        });
-        result
+        }
+    }
+
+    /// How many durable retry/fork children and paused-trial resumes wait for
+    /// this handle's asks.
+    fn queued_asks(&self) -> Result<usize> {
+        let replacements = self.lock_replacements()?.len();
+        Ok(replacements.saturating_add(self.lock_resume_queue()?.len()))
     }
 
     /// `optimize` on scoped threads.
@@ -141,7 +214,7 @@ impl Study {
             let handles: Vec<_> = (0..self.parallelism)
                 .map(|_| {
                     let stop = &stop;
-                    scope.spawn(move || self.run_worker(objective, Some(stop)))
+                    scope.spawn(move || self.run_guarded_worker(objective, stop))
                 })
                 .collect();
             for handle in handles {
@@ -161,6 +234,30 @@ impl Study {
             }
         });
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// One parallel worker, with its panic boundary.
+    ///
+    /// A panic that escapes the worker (a library fault outside the
+    /// objective's own `catch_unwind`) sets the shared stop flag right here,
+    /// as it unwinds, so the surviving workers stop after the trial they hold
+    /// instead of only when `optimize_scoped`'s in-order joins reach this
+    /// worker.
+    #[cfg(feature = "system")]
+    pub(in crate::study) fn run_guarded_worker(
+        &self,
+        objective: &dyn Objective,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_worker(objective, Some(stop))
+        }))
+        .unwrap_or_else(|_| {
+            stop.store(true, Ordering::SeqCst);
+            Err(Error::Storage(
+                "a worker thread panicked outside the objective".into(),
+            ))
+        })
     }
 
     /// One worker's loop: ask, evaluate, tell, repeat.
@@ -184,6 +281,7 @@ impl Study {
     /// the stop flag on every exit path.
     fn worker_loop(&self, objective: &dyn Objective, stop: Option<&AtomicBool>) -> Result<()> {
         let mut lost = 0_u32;
+        let mut refused = 0_u32;
         loop {
             if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
                 // Another worker has failed. This one holds nothing (the trial
@@ -194,6 +292,7 @@ impl Study {
             match self.ask() {
                 Ok(Some(ctx)) => {
                     lost = 0;
+                    refused = 0;
                     self.run_trial(objective, ctx)?;
                 }
                 // The budget is spent, or an exhaustive sampler has handed out
@@ -203,8 +302,12 @@ impl Study {
                 // a callback may join a worker that touches this handle. This
                 // branch retries only the pre-objective ask boundary; any
                 // already-running objective still follows its normal terminal
-                // result path and is never replayed here.
-                Err(Error::Backpressure(_)) => std::thread::yield_now(),
+                // result path and is never replayed here. Repeated refusals
+                // back off rather than spin.
+                Err(Error::Backpressure(_)) => {
+                    back_off(refused);
+                    refused = refused.saturating_add(1);
+                }
                 Err(err) if err.is_retryable() => {
                     lost += 1;
                     if lost > MAX_CONSECUTIVE_LOST_RACES {
@@ -271,5 +374,28 @@ impl Study {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "system"))]
+mod tests {
+    use super::{BACKPRESSURE_MAX_SLEEP, BACKPRESSURE_YIELDS, backpressure_backoff};
+    use std::time::Duration;
+
+    /// Backpressure retries yield first, then sleep for a doubling, capped
+    /// interval, so a refused worker never spins a core indefinitely.
+    #[test]
+    fn backpressure_retries_yield_then_back_off_up_to_a_cap() {
+        for retry in 0..BACKPRESSURE_YIELDS {
+            assert_eq!(backpressure_backoff(retry), None, "retry {retry} yields");
+        }
+        let sleeps: Vec<Duration> = (BACKPRESSURE_YIELDS..BACKPRESSURE_YIELDS + 12)
+            .map(|retry| backpressure_backoff(retry).expect("later retries sleep"))
+            .collect();
+        assert_eq!(sleeps[0], Duration::from_micros(50));
+        assert_eq!(sleeps[1], Duration::from_micros(100));
+        assert!(sleeps.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(sleeps.last().copied(), Some(BACKPRESSURE_MAX_SLEEP));
+        assert_eq!(backpressure_backoff(u32::MAX), Some(BACKPRESSURE_MAX_SLEEP));
     }
 }

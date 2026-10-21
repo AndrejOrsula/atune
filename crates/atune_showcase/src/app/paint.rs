@@ -7,13 +7,12 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, pos2, vec2,
 };
 
-use super::{
-    BEST, CMAES, Colors, FunctionMap, LEARNER_SMOOTHING, MAP_LEFT, ModelJob, ModelPicture, tick,
-};
+use super::{BEST, CMAES, Colors, FunctionMap, LEARNER_SMOOTHING, MAP_LEFT, ModelPicture, tick};
 use crate::belief::{self, ModelMap};
 use crate::cartpole;
 use crate::controller::{SearchDistribution, TrialOutcome, TrialRecord};
 use crate::heatmap::{self, Field, Ramp, Shaded};
+use crate::model_job::ModelRaster;
 use crate::problem::Problem;
 
 /// CMA-ES's search distribution: its mean, and the ellipses one (solid) and
@@ -40,12 +39,13 @@ pub(super) fn picture(
     ctx: &egui::Context,
     problem: &Problem,
     map: ModelMap,
-    job: ModelJob,
+    raster: ModelRaster,
     function_range: Option<(f64, f64)>,
 ) -> ModelPicture {
+    let points = raster.points;
     let field = Field {
-        size: job.size,
-        values: job.values,
+        size: raster.size,
+        values: raster.values,
     };
     let (raster, contours, marker) = match map {
         ModelMap::Mean | ModelMap::Off => {
@@ -78,7 +78,8 @@ pub(super) fn picture(
         }
     };
     ModelPicture {
-        belief: job.belief,
+        belief: None,
+        points,
         texture: upload(ctx, "model-map", &raster),
         contours,
         marker,

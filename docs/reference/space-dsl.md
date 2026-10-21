@@ -29,7 +29,8 @@ Generated from the `//!` documentation of `crates/atune_core/src/space/dsl.rs`, 
 
 ### Grammar
 
-Whitespace (ASCII or Unicode) is insignificant everywhere. Function names
+Whitespace (ASCII or Unicode) between tokens and around arguments is
+insignificant; spaces inside a choice label are part of the label. Function names
 and the keywords `bool`, `log`, `step`, `open`, `limit`, `times`, `plus`,
 `up` and `down` are lower-case and case-sensitive.
 
@@ -166,8 +167,10 @@ Generated from the `//!` documentation of `crates/atune_derive/src/lib.rs`, whic
 
 ### The attribute grammar
 
-Every field carries exactly one `#[space(...)]` attribute (a field with no
-attribute is a compile error, so nothing is silently dropped). The forms:
+Every field carries at least one `#[space(...)]` attribute (a field with no
+attribute is a compile error, so nothing is silently dropped). Its options
+may be split across several attributes, but an option given twice is an
+error. The forms:
 
 | Attribute | Field types | Lowers to |
 |---|---|---|
